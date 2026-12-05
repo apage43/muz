@@ -1,11 +1,14 @@
 mod denormal;
 mod kernel_swap;
+mod dezipper;
 mod offline;
 mod section;
 use super::*;
+pub use dezipper::FADER_RAMP_SECONDS;
+use dezipper::Level;
 use muz_perform::{TempoMap, TransportClock};
 use muz_rt::AudioBlock;
-use muz_types::{GestureEvent, TransportSlice};
+use muz_types::{GestureEvent, ParamIdx, TransportSlice};
 pub use section::*;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -84,6 +87,16 @@ impl Delay {
             }
         }
     }
+    /// [`Self::mix`] with a gain that glides along `level`.
+    fn mix_gliding(&mut self, src: &Block, dest: &mut Block, n: usize, level: &mut Level) {
+        for i in 0..n {
+            let pair = self.push([src[0][i], src[1][i]]);
+            let gain = level.next();
+            for ch in 0..2 {
+                dest[ch][i] += gain * pair[ch];
+            }
+        }
+    }
     fn push(&mut self, input: [f32; 2]) -> [f32; 2] {
         if self.ring.is_empty() {
             return input;
@@ -141,6 +154,12 @@ struct NodeBlock {
     has_side: bool,
     events: Vec<GestureEvent>,
     mix: Option<LiveMixOverride>,
+    /// Left and right gains `mix` was last applied with; they glide to each new override.
+    mix_level: [Level; 2],
+    /// Jump to the next override instead of gliding: the live stream (re)starts.
+    snap_mix: bool,
+    /// `gain_db` and `pan` parameters, whose steps the executor turns into glides.
+    fader_params: Vec<ParamIdx>,
     frozen: Option<Arc<StereoBuffer>>,
     needs_reset: bool,
     profile: bool,
@@ -149,6 +168,8 @@ struct NodeBlock {
     peak_us: u32,
     needed: bool,
     chain_gain: f32,
+    /// The gain `route_previous` applies, gliding to `chain_gain`.
+    chain_level: Level,
     /// Latency the graph's compensation currently assumes for this kernel.
     latency: u32,
     // The rest is the plan for one block, written by `BlockPlan::apply` on
@@ -171,11 +192,62 @@ impl NodeBlock {
             self.side[1][..n].fill(0.);
         }
     }
-    fn route_previous(&mut self, source: &Block, frames: usize) {
-        for (dest, src) in self.main.iter_mut().zip(source) {
-            for (d, s) in dest[..frames].iter_mut().zip(src) {
-                *d = 0. + self.chain_gain * s;
+    fn route_previous(&mut self, source: &Block, frames: usize, rate: u32) {
+        self.chain_level
+            .retarget(self.chain_gain, dezipper::ramp_frames(rate));
+        if self.chain_level.steady() {
+            for (dest, src) in self.main.iter_mut().zip(source) {
+                for (d, s) in dest[..frames].iter_mut().zip(src) {
+                    *d = 0. + self.chain_gain * s;
+                }
             }
+            return;
+        }
+        let [left, right] = &mut self.main;
+        for i in 0..frames {
+            let gain = self.chain_level.next();
+            left[i] = 0. + gain * source[0][i];
+            right[i] = 0. + gain * source[1][i];
+        }
+    }
+    /// Applies the live mix override, gliding from the gains of the previous block.
+    fn apply_mix(&mut self, n: usize, rate: u32) {
+        let target = match self.mix {
+            None => [1.; 2],
+            Some(mix) if mix.audible => {
+                let pan = mix.pan.clamp(-1., 1.);
+                [
+                    mix.gain_scale * (1. - pan.max(0.)),
+                    mix.gain_scale * (1. + pan.min(0.)),
+                ]
+            }
+            Some(_) => [0.; 2],
+        };
+        let frames = dezipper::ramp_frames(rate);
+        for (level, target) in self.mix_level.iter_mut().zip(target) {
+            if self.snap_mix {
+                level.snap(target);
+            } else {
+                level.retarget(target, frames);
+            }
+        }
+        self.snap_mix = false;
+        let [l, r] = &mut self.output;
+        let [left, right] = &mut self.mix_level;
+        if left.steady() && right.steady() {
+            if self.mix.is_none() && left.value == 1. && right.value == 1. {
+                return;
+            }
+            let (left, right) = (left.value, right.value);
+            for i in 0..n {
+                l[i] *= left;
+                r[i] *= right;
+            }
+            return;
+        }
+        for i in 0..n {
+            l[i] *= left.next();
+            r[i] *= right.next();
         }
     }
     fn process(&mut self, n: usize, rate: u32) {
@@ -227,20 +299,7 @@ impl NodeBlock {
                 );
             }
         }
-        if let Some(mix) = self.mix {
-            if mix.audible {
-                let pan = mix.pan.clamp(-1., 1.);
-                let left = mix.gain_scale * (1. - pan.max(0.));
-                let right = mix.gain_scale * (1. + pan.min(0.));
-                for i in 0..n {
-                    l[i] *= left;
-                    r[i] *= right;
-                }
-            } else {
-                l[..n].fill(0.);
-                r[..n].fill(0.);
-            }
-        }
+        self.apply_mix(n, rate);
         if let Some(time) = time {
             self.micros = time.elapsed().as_micros().min(u32::MAX.into()) as u32;
             self.total_us = self.total_us.saturating_add(u64::from(self.micros));
@@ -326,7 +385,7 @@ fn process_chain(nodes: &mut [Box<NodeBlock>], frames: usize, rate: u32, at: &mu
             continue;
         }
         if let Some(source) = prior.last() {
-            node.route_previous(&source.output, frames);
+            node.route_previous(&source.output, frames, rate);
         }
         node.process(frames, rate);
     }
@@ -376,6 +435,8 @@ struct Input {
     gain: f32,
     side: bool,
     audible: bool,
+    /// The gain applied, gliding to `gain` or to silence when the edge is muted.
+    level: Level,
 }
 struct Slot {
     id: NodeId,
@@ -488,6 +549,8 @@ pub struct GraphExecutor {
     /// Frame a live call must start on to continue the last one.
     live_next: Option<u64>,
     live_event_compensation: bool,
+    /// Frames of a fader, pan or mute glide at the current sample rate.
+    ramp_frames: u32,
     /// Set once a kernel panicked or a worker vanished.
     failed: Option<GraphError>,
     /// Set when a pipeline render stopped with chains at different positions;
@@ -587,12 +650,14 @@ impl GraphExecutor {
                         .iter()
                         .map(|&ei| {
                             let edge = &graph.edges[ei];
+                            let gain = 10f32.powf(edge.gain_db / 20.);
                             Input {
                                 slot: indices[&edge.from],
                                 delay: ei,
-                                gain: 10f32.powf(edge.gain_db / 20.),
+                                gain,
                                 side: edge.is_sidechain,
                                 audible: true,
+                                level: Level::new(gain),
                             }
                         })
                         .collect();
@@ -608,6 +673,9 @@ impl GraphExecutor {
                             has_side: inputs.iter().any(|e| e.side),
                             events: Vec::new(),
                             mix: None,
+                            mix_level: [Level::new(1.); 2],
+                            snap_mix: false,
+                            fader_params: dezipper::fader_params(&graph.nodes[&id].spec),
                             frozen: None,
                             needs_reset: false,
                             profile: false,
@@ -616,6 +684,7 @@ impl GraphExecutor {
                             peak_us: 0,
                             needed: true,
                             chain_gain: inputs.first().map_or(1., |e| e.gain),
+                            chain_level: Level::new(inputs.first().map_or(1., |e| e.gain)),
                             latency: 0,
                             lead: 0,
                             lead_slice: idle_slice,
@@ -672,6 +741,7 @@ impl GraphExecutor {
             aligned_next: None,
             live_next: None,
             live_event_compensation: false,
+            ramp_frames: dezipper::ramp_frames(48_000),
             failed: None,
             desynced: false,
         };
@@ -900,6 +970,7 @@ impl GraphExecutor {
         events: &mut impl FnMut(NodeId, TransportSlice, &mut Vec<GestureEvent>),
     ) -> Result<(), GraphError> {
         self.check_usable()?;
+        self.ramp_frames = dezipper::ramp_frames(rate);
         // Chains that run on this thread get the same float mode as workers.
         let _flush = denormal::Guard::new();
         let mut plan = BlockPlan::new(clock, rate, step, frames, self.origin);
@@ -917,6 +988,15 @@ impl GraphExecutor {
             plan.apply(node, arrival, slot.finish);
             if node.lead < frames {
                 events(node.id, node.slice, &mut node.events);
+                if !node.fader_params.is_empty() {
+                    dezipper::glide_fader_steps(
+                        &mut node.events,
+                        &node.fader_params,
+                        self.ramp_frames,
+                        node.slice.start_frame,
+                        self.origin,
+                    );
+                }
             }
         }
         // Start the longest dependency paths first, by measured cost when
@@ -1041,8 +1121,11 @@ impl GraphExecutor {
             node.needed = slot.needed;
             if node.needed && i == 0 {
                 node.clear_inputs(n);
-                for input in &slot.inputs {
-                    if !input.audible {
+                for input in &mut slot.inputs {
+                    let target = if input.audible { input.gain } else { 0. };
+                    input.level.retarget(target, self.ramp_frames);
+                    let steady = input.level.steady();
+                    if steady && !input.audible {
                         continue;
                     }
                     let Some(source) = ready[input.slot].node.as_ref() else {
@@ -1054,7 +1137,11 @@ impl GraphExecutor {
                         &mut node.main
                     };
                     let delay = &mut self.delays[input.delay];
-                    delay.mix(&source.output, dest, n, input.gain);
+                    if steady {
+                        delay.mix(&source.output, dest, n, input.gain);
+                    } else {
+                        delay.mix_gliding(&source.output, dest, n, &mut input.level);
+                    }
                 }
             }
             chain.nodes.push(node);
@@ -1375,6 +1462,25 @@ impl GraphExecutor {
                 node.chain_gain = slot.inputs.first().map_or(1., |e| e.gain);
             }
         }
+        self.snap_levels();
+    }
+
+    /// Puts every gliding level at its target: a new stream has nothing to glide from.
+    fn snap_levels(&mut self) {
+        for slot in &mut self.slots {
+            for input in &mut slot.inputs {
+                input
+                    .level
+                    .snap(if input.audible { input.gain } else { 0. });
+            }
+            if let Some(node) = slot.node.as_mut() {
+                node.chain_level.snap(node.chain_gain);
+                node.snap_mix = true;
+                if node.mix.is_none() {
+                    node.mix_level = [Level::new(1.); 2];
+                }
+            }
+        }
     }
 
     /// Prepares an offline call at timeline frame `start`. Returns whether it
@@ -1548,6 +1654,7 @@ impl GraphExecutor {
         self.aligned_next = None;
         self.live_next = None;
         self.desynced = false;
+        self.snap_levels();
         self.refresh_latency();
     }
 
@@ -1638,6 +1745,7 @@ impl GraphExecutor {
         }
         if self.live_next != Some(start_frame) {
             self.origin = start_frame;
+            self.snap_levels();
         }
         self.aligned_next = None;
         self.live_next = None;

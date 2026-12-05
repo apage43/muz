@@ -123,6 +123,45 @@ impl std::fmt::Display for SfzParseError {
 
 impl std::error::Error for SfzParseError {}
 
+/// A region's sample file that could not be read, carried inside the `io::Error` the loaders
+/// return (`err.get_ref().and_then(|e| e.downcast_ref::<SfzSampleError>())`). The `io::Error`
+/// keeps the read failure's kind, so a sample that is not installed stays `NotFound`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SfzSampleError {
+    /// The sample file, as the region's `sample` opcode resolves it.
+    pub sample: PathBuf,
+    /// The SFZ file of the first `<region>` header that uses this sample (`None` for inline
+    /// program text); for a sample directory, the sample file itself.
+    pub region_file: Option<PathBuf>,
+    /// One-based line of that `<region>` header (0 for a sample directory).
+    pub region_line: usize,
+    pub kind: io::ErrorKind,
+}
+
+impl std::fmt::Display for SfzSampleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cannot read sample `{}` ({})",
+            self.sample.display(),
+            self.kind
+        )?;
+        match &self.region_file {
+            Some(file) if self.region_line > 0 => {
+                write!(
+                    f,
+                    " for the region at {}:{}",
+                    file.display(),
+                    self.region_line
+                )
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for SfzSampleError {}
+
 pub(super) fn key(s: &str) -> Option<u8> {
     if let Ok(n) = s.parse::<u8>() {
         return (n < 128).then_some(n);

@@ -1,10 +1,14 @@
 use crate::mono::{HeldNotes, expression_events, is_mono, overlap_glide_frames};
 use crate::{
+    UnansweredNotes,
     engine::{Engine, Unit},
+    fx::FilterState,
+    notes_report::KeyCoverage,
     samples::{self, Stereo},
     sfz_parse::{self, Opcodes, Program, SfzParseErrorKind},
 };
 use dsp::{RegionDsp, VoiceDsp};
+use muz_types::devices::param::{sampler_clean_strat, sampler_dir, sampler_sfz};
 use muz_types::*;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -13,17 +17,28 @@ use std::{
     sync::Arc,
 };
 
+/// Decodes each sample once. `paths` pairs a sample with the first region that uses it, so a
+/// sample that cannot be read is an [`sfz_parse::SfzSampleError`] naming both.
 fn decode_samples(
-    paths: &[&std::path::PathBuf],
+    paths: &[(&std::path::PathBuf, &sfz_parse::SourceLine)],
     rate: u32,
 ) -> io::Result<Vec<(Stereo, samples::SampleMetadata)>> {
-    let decode = |path: &std::path::PathBuf| {
+    let decode = |&(path, origin): &(&std::path::PathBuf, &sfz_parse::SourceLine)| {
         if path.as_os_str().is_empty() {
             return Ok(((rate, Vec::new(), Vec::new()), Default::default()));
         }
         let path = sfz_parse::case_path(path);
-        let data = samples::decode(&path)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        let data = samples::decode(&path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                sfz_parse::SfzSampleError {
+                    sample: path.clone(),
+                    region_file: origin.path.clone(),
+                    region_line: origin.line,
+                    kind: e.kind(),
+                },
+            )
+        })?;
         Ok((data.stereo, data.meta))
     };
     let workers = std::thread::available_parallelism()
@@ -31,7 +46,7 @@ fn decode_samples(
         .min(12)
         .min(paths.len());
     if workers < 2 {
-        return paths.iter().map(|p| decode(p)).collect();
+        return paths.iter().map(&decode).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let work = || {
@@ -190,6 +205,124 @@ state!(
         fade_step: f32,
     }
 );
+// The studio voicing a `sampler.clean_strat` applies to each sample voice.
+state!(
+    struct StudioVoice {
+        stage: u32,
+        env: f32,
+        release_level: f32,
+        lfo: f32,
+        filter: [FilterState; 2],
+    }
+);
+/// Which device's parameters the engine reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// `gain_db` only (`sampler.dir`, and programs built directly).
+    #[default]
+    GainOnly,
+    /// `sampler.sfz`: `gain_db` and `pan` act on the output; `release_s` and `attack_ms` were
+    /// applied to the regions when the program loaded.
+    Sfz,
+    /// `sampler.clean_strat` with an asset: the program replaces the studio oscillator and the
+    /// rest of the studio voicing (envelope, filter, drive, vibrato, gain) shapes each voice.
+    CleanStrat,
+}
+const _: () = assert!(
+    sampler_sfz::GAIN_DB == sampler_dir::GAIN_DB
+        && sampler_sfz::GAIN_DB == sampler_clean_strat::GAIN_DB,
+    "every SFZ layout reads `gain_db` from one slot"
+);
+/// The studio voicing parameters, read once per frame.
+#[derive(Clone, Copy)]
+struct Voicing {
+    attack: f32,
+    decay: f32,
+    sustain: f32,
+    release: f32,
+    g: f32,
+    k: f32,
+    mode: u32,
+    drive: f32,
+    vibrato_step: f32,
+    vibrato_depth: f32,
+}
+impl Voicing {
+    fn new(p: &[f32], rate: f32) -> Self {
+        use muz_types::devices::param::sampler_clean_strat::*;
+        let cutoff = p[CUTOFF_HZ];
+        Self {
+            attack: 1. / (p[ATTACK_S] * rate).max(1.),
+            decay: (p[DECAY_S] * rate).max(1.),
+            sustain: p[SUSTAIN].clamp(0., 1.),
+            release: (p[RELEASE_S] * rate).max(1.),
+            // The studio synth's state-variable filter.
+            g: (std::f32::consts::PI * (cutoff / rate).clamp(0.00001, 0.48)).tan(),
+            k: p[RESONANCE].clamp(0.1, 30.).recip(),
+            mode: p[FILTER_MODE].round() as u32,
+            drive: p[DRIVE],
+            vibrato_step: p[VIBRATO_HZ].clamp(0., 30.) / rate,
+            vibrato_depth: p[VIBRATO_SEMITONES],
+        }
+    }
+}
+impl StudioVoice {
+    fn start() -> Self {
+        Self {
+            stage: 1,
+            ..Default::default()
+        }
+    }
+    /// Advances the studio envelope (the synth's linear ADSR); false once its release ends.
+    fn envelope(&mut self, s: &Voicing, released: bool) -> bool {
+        if released && (1..=3).contains(&self.stage) {
+            self.release_level = self.env;
+            self.stage = 4;
+        }
+        match self.stage {
+            1 => {
+                self.env += s.attack;
+                if self.env >= 1. {
+                    self.env = 1.;
+                    self.stage = 2;
+                }
+            }
+            2 => {
+                self.env -= (1. - s.sustain) / s.decay;
+                if self.env <= s.sustain {
+                    self.env = s.sustain;
+                    self.stage = 3;
+                }
+            }
+            3 => self.env = s.sustain,
+            4 => {
+                self.env -= self.release_level / s.release;
+                if self.env <= 0. {
+                    self.env = 0.;
+                    self.stage = 0;
+                }
+            }
+            _ => {}
+        }
+        self.stage != 0
+    }
+    /// Vibrato offset in semitones for this frame.
+    fn vibrato(&mut self, s: &Voicing) -> f64 {
+        if s.vibrato_depth == 0. {
+            return 0.;
+        }
+        let offset = s.vibrato_depth * (std::f32::consts::TAU * self.lfo).sin();
+        self.lfo = (self.lfo + s.vibrato_step).fract();
+        offset.into()
+    }
+    /// Filter, drive and envelope, in the studio synth's order.
+    fn shape(&mut self, s: &Voicing, y: [f32; 2]) -> [f32; 2] {
+        std::array::from_fn(|ch| {
+            let filtered = self.filter[ch].with_coefficients(y[ch], s.g, s.k, s.mode);
+            (filtered * s.drive).tanh() * self.env
+        })
+    }
+}
 state!(
     struct Sequence {
         event: u64,
@@ -239,10 +372,16 @@ pub struct Sfz {
     labels: BTreeMap<u8, String>,
     switch_labels: BTreeMap<u8, String>,
     lanes: Vec<u16>,
+    layout: Layout,
+    /// One per sample voice for `Layout::CleanStrat`, else empty.
+    studio: Vec<StudioVoice>,
+    /// Notes no region answered; a diagnostic count, not voice state.
+    unanswered: UnansweredNotes,
 }
 payload!(
     Sfz,
     voices,
+    studio,
     dsp,
     held,
     mono_notes,
@@ -356,6 +495,19 @@ impl SfzKernel {
             VoiceMode::Poly,
         )
     }
+    /// Reads the parameters of `layout`'s device, `defaults` in its `ParamIdx` order.
+    pub(crate) fn with_layout(mut self, layout: Layout, defaults: Vec<f32>) -> Self {
+        self.unit.layout = layout;
+        self.unit.studio = match layout {
+            Layout::CleanStrat => vec![StudioVoice::default(); self.unit.voices.len()],
+            _ => Vec::new(),
+        };
+        self.with_defaults(defaults)
+    }
+    /// Counts the notes this kernel was sent that no region answered (shared handle).
+    pub fn unanswered_notes(&self) -> UnansweredNotes {
+        self.unit.unanswered.clone()
+    }
     pub fn controller_label(&self, cc: u8) -> Option<&str> {
         self.unit.labels.get(&cc).map(String::as_str)
     }
@@ -393,7 +545,10 @@ impl SfzKernel {
         };
         Ok(Self::program_lanes(&program))
     }
-    fn program_lanes(program: &Program) -> Vec<u16> {
+    pub(crate) fn program_coverage(program: &Program) -> KeyCoverage {
+        crate::notes_report::sfz_program_coverage(program)
+    }
+    pub(crate) fn program_lanes(program: &Program) -> Vec<u16> {
         crate::expression_lanes::sfz_program_lanes(
             program
                 .regions
@@ -425,7 +580,7 @@ impl SfzKernel {
         let mut unique = Vec::new();
         for r in &program.regions {
             paths.entry(r.path.clone()).or_insert_with(|| {
-                unique.push(&r.path);
+                unique.push((&r.path, &r.origin));
                 unique.len() - 1
             });
         }
@@ -694,6 +849,9 @@ impl SfzKernel {
                 labels: program.labels,
                 switch_labels,
                 lanes,
+                layout: Layout::GainOnly,
+                studio: Vec::new(),
+                unanswered: UnansweredNotes::default(),
             },
             vec![0.],
         ))
@@ -765,6 +923,18 @@ impl Sfz {
         let candidates = controller.map_or(&self.keys[h.key as usize], |(cc, _)| {
             &self.cc_regions[cc as usize]
         });
+        // A struck note that starts no voice, on a key that is not a keyswitch and has no
+        // release-triggered region to sound later, is dropped: count it.
+        let counts = controller.is_none()
+            && trigger == Trigger::Attack
+            && !self.switch_keys[h.key as usize]
+            && !candidates.iter().any(|&idx| {
+                matches!(
+                    self.regions[idx as usize].trigger,
+                    Trigger::Release | Trigger::ReleaseKey
+                )
+            });
+        let mut started = false;
         for &idx in candidates {
             let r = &self.regions[idx as usize];
             let matches = match (trigger, r.trigger) {
@@ -905,6 +1075,10 @@ impl Sfz {
                 dsp.latch(&r.dsp, &self.cc, &virtual_cc)
             }
             self.dsp[i] = dsp;
+            if let Some(studio) = self.studio.get_mut(i) {
+                *studio = StudioVoice::start();
+            }
+            started = true;
             let gain = if matches!(trigger, Trigger::Release | Trigger::ReleaseKey) {
                 crate::processor::db_gain(
                     -r.rt_decay * self.frame.saturating_sub(h.started) as f32 / rate as f32,
@@ -936,6 +1110,9 @@ impl Sfz {
                 fade: 1.,
                 ..Default::default()
             };
+        }
+        if counts && !started {
+            self.unanswered.record(h.key);
         }
     }
     fn release(&mut self, slot: u32, h: Held, pedals: bool) -> bool {
@@ -1293,11 +1470,12 @@ impl Sfz {
     }
 }
 impl Unit for Sfz {
-    // 0x53465a37: per-voice volume, level and pan lanes; held-note voicing for PolyLegato.
-    const MAGIC: u32 = 0x53465a37;
+    // 0x53465a38: per-voice studio voicing for `sampler.clean_strat` programs.
+    const MAGIC: u32 = 0x53465a38;
     fn reset(&mut self, _: u32) {
         self.active_slots.clear();
         self.voices.fill(Default::default());
+        self.studio.fill(Default::default());
         self.dsp.fill(Default::default());
         self.held.fill(Default::default());
         self.mono_notes = HeldNotes::default();
@@ -1405,6 +1583,7 @@ impl Unit for Sfz {
         if self.active_slots.is_empty() {
             return out;
         }
+        let voicing = (self.layout == Layout::CleanStrat).then(|| Voicing::new(p, rate));
         for &i in &self.active_slots {
             let v = &mut self.voices[i];
             if v.delay > 0 {
@@ -1444,7 +1623,7 @@ impl Unit for Sfz {
 
             let dsp = &mut self.dsp[i];
             let cents = dsp.pitch_cents_with_generation(&r.dsp, &self.cc, self.generation);
-            let y = dsp.next_with_generation(
+            let mut y = dsp.next_with_generation(
                 &r.dsp,
                 input,
                 &self.cc,
@@ -1452,6 +1631,16 @@ impl Unit for Sfz {
                 v.expression * v.volume * v.level * v.gain * v.fade,
                 self.generation,
             );
+            let mut vibrato = 0.;
+            if let (Some(s), Some(studio)) = (&voicing, self.studio.get_mut(i)) {
+                if !studio.envelope(s, v.released) {
+                    self.voices_changed = true;
+                    v.active = false;
+                    continue;
+                }
+                y = studio.shape(s, y);
+                vibrato = studio.vibrato(s);
+            }
             let lane_pan = crate::expression_lanes::pan_gains(v.lane_pan);
             for ch in 0..2 {
                 out[ch] += y[ch] * v.pan[ch] * lane_pan[ch]
@@ -1464,6 +1653,7 @@ impl Unit for Sfz {
                 + r.transpose
                 + v.tuning
                 + v.pitch_random
+                + vibrato
                 + cents as f64 / 100.
                 + self.bend as f64 * r.bend[usize::from(self.bend >= 0.)];
             if v.cached_pitch != Some(semis) {
@@ -1482,7 +1672,15 @@ impl Unit for Sfz {
                 v.active = false
             }
         }
-        out.map(|v| v * crate::processor::db_gain(p[0]))
+        // Every layout keeps `gain_db` in the same slot (asserted beside `Layout`).
+        let out = out.map(|v| v * crate::processor::db_gain(p[sampler_sfz::GAIN_DB]));
+        match self.layout {
+            Layout::Sfz => {
+                let pan = crate::expression_lanes::pan_gains(p[sampler_sfz::PAN]);
+                [out[0] * pan[0], out[1] * pan[1]]
+            }
+            Layout::GainOnly | Layout::CleanStrat => out,
+        }
     }
 }
 

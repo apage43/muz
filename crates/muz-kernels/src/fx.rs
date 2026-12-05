@@ -2,6 +2,7 @@ use super::processor::*;
 use crate::registry::catalogue_defaults;
 use crate::{creative_fx::halfband_taps, patch_interp::Fir};
 use muz_types::NodeId;
+use muz_types::devices::param::{fx_delay, fx_eq, fx_gain};
 #[derive(Clone, Copy, Debug)]
 pub enum FilterMode {
     LowPass,
@@ -232,7 +233,8 @@ state!(
 impl Dsp for PolarityGain {
     const MAGIC: u32 = 0x47414932;
     fn prepare(&mut self, p: &Params, _: f32) {
-        self.gain.0 = db_gain(p[0].clamp(-160., 60.)) * if p[1] >= 0.5 { -1. } else { 1. };
+        self.gain.0 = db_gain(p[fx_gain::GAIN_DB].clamp(-160., 60.))
+            * if p[fx_gain::INVERT] >= 0.5 { -1. } else { 1. };
     }
     fn sample(&mut self, _: &Params, _: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
         x.map(|v| v * self.gain.0)
@@ -312,7 +314,13 @@ impl Dsp for Eq {
     }
     const MAGIC: u32 = 0x45514233;
     fn prepare(&mut self, p: &Params, rate: f32) {
-        self.coefficients.0 = eq_coeff(p[0], p[1], p[2], p[3].round() as u32, rate);
+        self.coefficients.0 = eq_coeff(
+            p[fx_eq::FREQUENCY_HZ],
+            p[fx_eq::Q],
+            p[fx_eq::GAIN_DB],
+            p[fx_eq::MODE].round() as u32,
+            rate,
+        );
     }
     fn sample(&mut self, _: &Params, _: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
         let c = self.coefficients.0;
@@ -397,8 +405,12 @@ impl Unit for StereoDelay {
         self.filtered = [0.; 2];
     }
     fn tick(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let wet = self.line.read(p[0].clamp(0., 2.) * rate);
-        let damping = p.get(4).copied().unwrap_or(0.).clamp(0., 0.999);
+        let wet = self.line.read(p[fx_delay::TIME_S].clamp(0., 2.) * rate);
+        let damping = p
+            .get(fx_delay::DAMPING)
+            .copied()
+            .unwrap_or(0.)
+            .clamp(0., 0.999);
         if damping == 0. {
             self.filtered = wet;
         } else {
@@ -406,13 +418,13 @@ impl Unit for StereoDelay {
                 *v += (1. - damping) * (wet[ch] - *v);
             }
         }
-        let ping = p[3].clamp(0., 1.);
-        let feedback = p[1].clamp(-0.999, 0.999);
+        let ping = p[fx_delay::PING_PONG].clamp(0., 1.);
+        let feedback = p[fx_delay::FEEDBACK].clamp(-0.999, 0.999);
         self.line.push(std::array::from_fn(|ch| {
             let f = self.filtered[ch] + ping * (self.filtered[1 - ch] - self.filtered[ch]);
             x[ch] + f * feedback
         }));
-        wet_mix(x, wet, p[2])
+        wet_mix(x, wet, p[fx_delay::MIX])
     }
 }
 

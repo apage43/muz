@@ -125,10 +125,20 @@ fn sfz_program_with_one_missing_region_sample_fails_whole() {
     let err = instantiate_kernel(&with_asset("sampler.sfz", s(&sfz)), RATE)
         .err()
         .unwrap();
-    assert!(
-        matches!(&err, KernelError::AssetLoad { asset, kind: ErrorKind::NotFound, .. } if asset == &sfz),
-        "{err:?}"
-    );
+    let KernelError::SfzLoad { program, error, .. } = &err else {
+        panic!("{err:?}");
+    };
+    let SfzLoadError::Sample(sample) = &**error else {
+        panic!("{err:?}");
+    };
+    assert_eq!(program, &sfz);
+    // The missing region sample is named, with the region that uses it.
+    assert_eq!(sample.sample, dir.path().join("b_not_installed.wav"));
+    assert_eq!(sample.kind, ErrorKind::NotFound);
+    assert_eq!(sample.region_file.as_deref(), Some(sfz.as_path()));
+    assert_eq!(sample.region_line, 2);
+    assert!(err.is_missing_external_asset(), "{err:?}");
+    assert!(err.to_string().contains("b_not_installed.wav"), "{err}");
 }
 
 #[test]

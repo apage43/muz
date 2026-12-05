@@ -9,6 +9,11 @@ use crate::{
     processor::{Dsp, Processor, db_gain},
 };
 use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob, SnapshotError};
+use muz_types::devices::param::{
+    fx_allpass, fx_bitcrusher, fx_chorus, fx_drive, fx_dynamic_eq, fx_envelope_filter,
+    fx_freq_shift, fx_gate, fx_granular, fx_limiter, fx_morph_filter, fx_pitch_shift, fx_rotary,
+    fx_spring, fx_stereo, fx_stutter, fx_sympathetic, fx_tape, fx_transient,
+};
 use muz_types::{GestureEvent, NodeId, RenderHorizon, TransportSlice};
 use std::{f32::consts::TAU, f64::consts::PI};
 
@@ -109,11 +114,13 @@ fn intersample_peak(x0: [f32; 2], x1: [f32; 2], x2: [f32; 2], x3: [f32; 2]) -> f
 impl Limiter {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
         let (gain, ceiling) = match self.gains {
-            Some((a, b, g, c)) if a == p[3] && b == p[0] => (g, c),
+            Some((a, b, g, c)) if a == p[fx_limiter::GAIN_DB] && b == p[fx_limiter::CEILING_DB] => {
+                (g, c)
+            }
             _ => {
-                let g = db_gain(p[3].clamp(-96., 48.));
-                let c = db_gain(p[0].clamp(-96., 0.));
-                self.gains = Some((p[3], p[0], g, c));
+                let g = db_gain(p[fx_limiter::GAIN_DB].clamp(-96., 48.));
+                let c = db_gain(p[fx_limiter::CEILING_DB].clamp(-96., 0.));
+                self.gains = Some((p[fx_limiter::GAIN_DB], p[fx_limiter::CEILING_DB], g, c));
                 (g, c)
             }
         };
@@ -145,13 +152,22 @@ impl Limiter {
             // Guaranteed-convergence linear lookahead ramp: reaches `window_gain` smoothly
             // within `ramp_frames <= delay - 2` (accounting for 4-tap intersample lookahead)
             // so peaks never experience exponential shortfall or hard-clip flat-topping.
-            let lookahead_frames =
-                frames(p[2].clamp(0., self.initial_ms), rate as u32).min(self.delay as usize);
+            let lookahead_frames = frames(
+                p[fx_limiter::LOOKAHEAD_MS].clamp(0., self.initial_ms),
+                rate as u32,
+            )
+            .min(self.delay as usize);
             let ramp_frames = lookahead_frames.saturating_sub(2).max(1) as f32;
             let step = (1.0 - window_gain) / ramp_frames;
             self.gain = (self.gain - step).max(window_gain);
         } else {
-            self.gain = follow(self.gain, window_gain, p[1], p[1], rate);
+            self.gain = follow(
+                self.gain,
+                window_gain,
+                p[fx_limiter::RELEASE_MS],
+                p[fx_limiter::RELEASE_MS],
+                rate,
+            );
         }
         let delayed = if self.delay == 0 {
             input
@@ -206,11 +222,11 @@ effect!(Chorus, 0x43485232, s, rate, {
 });
 impl Chorus {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let phase = phase_step(&mut self.phase, p[0].clamp(0., 20.), rate);
-        let voices = (p[4].round() as usize).clamp(1, 8);
-        let offset = p[5].clamp(0., 1.) * 0.5;
-        let depth = p[1].clamp(0., 40.);
-        let center = p[2].clamp(0., 60.);
+        let phase = phase_step(&mut self.phase, p[fx_chorus::RATE_HZ].clamp(0., 20.), rate);
+        let voices = (p[fx_chorus::VOICES].round() as usize).clamp(1, 8);
+        let offset = p[fx_chorus::SPREAD].clamp(0., 1.) * 0.5;
+        let depth = p[fx_chorus::DEPTH_MS].clamp(0., 40.);
+        let center = p[fx_chorus::DELAY_MS].clamp(0., 60.);
         let mut y = [0.; 2];
         for i in 0..voices {
             let ph = phase + i as f32 / voices as f32;
@@ -226,9 +242,9 @@ impl Chorus {
             }
         }
         self.delay.push(std::array::from_fn(|ch| {
-            x[ch] + p[3].clamp(-0.95, 0.95) * y[ch]
+            x[ch] + p[fx_chorus::FEEDBACK].clamp(-0.95, 0.95) * y[ch]
         }));
-        wet_mix(x, y, p[6])
+        wet_mix(x, y, p[fx_chorus::MIX])
     }
 }
 
@@ -262,8 +278,15 @@ effect!(
         if !self.settled || ramps.iter().any(|r| r.remaining != 0) {
             return false;
         }
-        let count = (p[1].round() as usize).clamp(1, 32);
-        if self.key != Some((p[0], count, p[4], rate)) {
+        let count = (p[fx_allpass::STAGES].round() as usize).clamp(1, 32);
+        if self.key
+            != Some((
+                p[fx_allpass::FREQUENCY_HZ],
+                count,
+                p[fx_allpass::PINCH],
+                rate,
+            ))
+        {
             return false;
         }
         if self.last.iter().all(|x| x.abs() < 1e-100)
@@ -282,7 +305,7 @@ effect!(
             }
             return true;
         }
-        if p[2] != 0. || a.outputs.len() != 2 {
+        if p[fx_allpass::FEEDBACK] != 0. || a.outputs.len() != 2 {
             return false;
         }
         // With zero feedback a stage can run across a whole channel tile.
@@ -307,7 +330,7 @@ effect!(
                     *state = z;
                 }
                 self.last[ch] = wet[wet.len() - 1];
-                let mix = p[3].clamp(0., 1.);
+                let mix = p[fx_allpass::MIX].clamp(0., 1.);
                 for (i, v) in tile.iter_mut().enumerate() {
                     let x = dry(i);
                     *v = safe(x + mix * (wet[i] as f32 - x));
@@ -323,14 +346,20 @@ effect!(
 );
 impl Disperser {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let count = (p[1].round() as usize).clamp(1, 32);
-        let key = (p[0], count, p[4], rate);
+        let count = (p[fx_allpass::STAGES].round() as usize).clamp(1, 32);
+        let key = (
+            p[fx_allpass::FREQUENCY_HZ],
+            count,
+            p[fx_allpass::PINCH],
+            rate,
+        );
         let previous = self.active.min(32) as usize;
         if self.key != Some(key) {
             for (i, target) in self.target[..count].iter_mut().enumerate() {
                 let octave = (2. * i as f64 / (count - 1).max(1) as f64 - 1.)
-                    * f64::from(p[4].clamp(-4., 4.));
-                let hz = (f64::from(p[0]) * octave.exp2() / f64::from(rate)).clamp(0.00001, 0.49);
+                    * f64::from(p[fx_allpass::PINCH].clamp(-4., 4.));
+                let hz = (f64::from(p[fx_allpass::FREQUENCY_HZ]) * octave.exp2() / f64::from(rate))
+                    .clamp(0.00001, 0.49);
                 *target = (PI * hz).tan();
                 if i >= previous {
                     self.current[i] = *target;
@@ -359,7 +388,8 @@ impl Disperser {
             }
         }
         let y = std::array::from_fn(|ch| {
-            let mut wet = f64::from(x[ch]) + f64::from(p[2].clamp(-0.95, 0.95)) * self.last[ch];
+            let mut wet = f64::from(x[ch])
+                + f64::from(p[fx_allpass::FEEDBACK].clamp(-0.95, 0.95)) * self.last[ch];
             for (state, gain) in self.stages[ch][..count].iter_mut().zip(&self.gains) {
                 let v = (wet - *state) * gain;
                 let low = v + *state;
@@ -369,7 +399,7 @@ impl Disperser {
             self.last[ch] = wet;
             wet as f32
         });
-        wet_mix(x, y, p[3])
+        wet_mix(x, y, p[fx_allpass::MIX])
     }
 }
 
@@ -385,8 +415,11 @@ effect!(PitchShift, 0x50534832, s, rate, {
 });
 impl PitchShift {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let ratio = ((p[0] + p[1] * 0.01).clamp(-48., 48.) / 12.).exp2();
-        let window = p[2].clamp(5., 250.) * 0.001 * rate;
+        let ratio = ((p[fx_pitch_shift::SEMITONES] + p[fx_pitch_shift::CENTS] * 0.01)
+            .clamp(-48., 48.)
+            / 12.)
+            .exp2();
+        let window = p[fx_pitch_shift::WINDOW_MS].clamp(5., 250.) * 0.001 * rate;
         let phase = phase_step(&mut self.phase, (1. - ratio) * rate / window.max(1.), rate);
         let other = (phase + 0.5).fract();
         let a = self.delay.read(1. + phase * window);
@@ -394,7 +427,11 @@ impl PitchShift {
         let w = 0.5 - 0.5 * (TAU * phase).cos();
         self.delay.push(x);
         let shifted = wet_mix(b, a, w);
-        wet_mix(x, shifted, p[3] * ((ratio - 1.).abs() * 100.).min(1.))
+        wet_mix(
+            x,
+            shifted,
+            p[fx_pitch_shift::MIX] * ((ratio - 1.).abs() * 100.).min(1.),
+        )
     }
 }
 
@@ -411,7 +448,7 @@ impl Sympathetic {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
         let input = 0.5 * (x[0] + x[1]);
         let low = lowpass(&mut self.low, input, 1800., rate);
-        let damping = p[1].clamp(0., 1.);
+        let damping = p[fx_sympathetic::DAMPING].clamp(0., 1.);
         let input = input + damping * (low - input);
         let mut y = [0.; 2];
         for (i, z) in self.modes.iter_mut().enumerate() {
@@ -419,8 +456,9 @@ impl Sympathetic {
             if f >= rate * 0.45 {
                 break;
             }
-            let pole =
-                (-6.907755 * (1. + damping * i as f32 / 6.) / (p[0].clamp(0.01, 30.) * rate)).exp();
+            let pole = (-6.907755 * (1. + damping * i as f32 / 6.)
+                / (p[fx_sympathetic::DECAY_S].clamp(0.01, 30.) * rate))
+                .exp();
             let (sin, cos) = (TAU * f / rate).sin_cos();
             let re = pole * (cos * z[0] - sin * z[1]) + (1. - pole) * input;
             z[1] = pole * (sin * z[0] + cos * z[1]);
@@ -429,7 +467,11 @@ impl Sympathetic {
             y[ch] += re * 0.5;
             y[1 - ch] += re * 0.2;
         }
-        wet_mix(x, y.map(|v| v * db_gain(p[3].clamp(-96., 36.))), p[2])
+        wet_mix(
+            x,
+            y.map(|v| v * db_gain(p[fx_sympathetic::GAIN_DB].clamp(-96., 36.))),
+            p[fx_sympathetic::MIX],
+        )
     }
 }
 
@@ -458,12 +500,15 @@ effect!(Granular, 0x47524e32, s, rate, {
 });
 impl Granular {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let length = (p[0].clamp(5., 300.) * 0.001 * rate).round().max(2.) as u32;
+        let length = (p[fx_granular::GRAIN_MS].clamp(5., 300.) * 0.001 * rate)
+            .round()
+            .max(2.) as u32;
         if self.spawn >= 1. {
             self.spawn = self.spawn.fract();
             if let Some(grain) = self.grains.iter_mut().find(|g| g.length == 0) {
-                let step = f64::from((p[2].clamp(-24., 24.) / 12.).exp2());
-                let spray = f64::from(p[3].clamp(0., 1.) * rate * random(&mut self.rng));
+                let step = f64::from((p[fx_granular::PITCH_ST].clamp(-24., 24.) / 12.).exp2());
+                let spray =
+                    f64::from(p[fx_granular::SPRAY].clamp(0., 1.) * rate * random(&mut self.rng));
                 let back = (step.max(1.) * f64::from(length) + spray + 2.)
                     .min(self.line.capacity() as f64 - 2.);
                 *grain = Grain {
@@ -475,7 +520,7 @@ impl Granular {
                 };
             }
         }
-        self.spawn += f64::from(p[1].clamp(0., 150.) / rate);
+        self.spawn += f64::from(p[fx_granular::DENSITY].clamp(0., 150.) / rate);
         let mut wet = [0.; 2];
         let mut weight = 0.;
         for g in self.grains.iter_mut().filter(|g| g.length > 0) {
@@ -492,10 +537,10 @@ impl Granular {
                 g.length = 0;
             }
         }
-        if p[4] < 0.5 {
+        if p[fx_granular::FREEZE] < 0.5 {
             self.line.push(x);
         }
-        wet_mix(x, wet.map(|v| v / weight.max(1.)), p[5])
+        wet_mix(x, wet.map(|v| v / weight.max(1.)), p[fx_granular::MIX])
     }
 }
 
@@ -512,16 +557,24 @@ effect!(Stereo, 0x53544532, s, rate, {
 impl Stereo {
     fn sample(&mut self, p: &[f32], rate: f32, mut x: [f32; 2]) -> [f32; 2] {
         let dry = x;
-        if p[1].abs() >= 0.001 {
-            let ch = usize::from(p[1] >= 0.);
-            x[ch] = self.delay.read(p[1].abs().min(60.) * 0.001 * rate)[ch];
+        if p[fx_stereo::HAAS_MS].abs() >= 0.001 {
+            let ch = usize::from(p[fx_stereo::HAAS_MS] >= 0.);
+            x[ch] = self
+                .delay
+                .read(p[fx_stereo::HAAS_MS].abs().min(60.) * 0.001 * rate)[ch];
         }
         self.delay.push(dry);
         let mid = 0.5 * (x[0] + x[1]);
         let side = 0.5 * (x[0] - x[1]);
-        let bass = lowpass(&mut self.side_low, side, p[2], rate);
-        let side = (side - if p[2] > 0. { bass } else { 0. }) * p[0].clamp(0., 4.);
-        let pan = p[3].clamp(-1., 1.);
+        let bass = lowpass(&mut self.side_low, side, p[fx_stereo::MONO_BELOW_HZ], rate);
+        let side = (side
+            - if p[fx_stereo::MONO_BELOW_HZ] > 0. {
+                bass
+            } else {
+                0.
+            })
+            * p[fx_stereo::WIDTH].clamp(0., 4.);
+        let pan = p[fx_stereo::PAN].clamp(-1., 1.);
         [
             (mid + side) * (1. - pan).sqrt(),
             (mid - side) * (1. + pan).sqrt(),
@@ -661,10 +714,17 @@ impl Drive {
     }
 
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let mode = p[1].round() as u32;
-        let drive = p[0].clamp(0., 64.);
-        let bias = p[3].clamp(-1., 1.) * drive;
-        let controls = [drive, p[1], bias, p[2], p[5], rate];
+        let mode = p[fx_drive::MODE].round() as u32;
+        let drive = p[fx_drive::DRIVE].clamp(0., 64.);
+        let bias = p[fx_drive::ASYMMETRY].clamp(-1., 1.) * drive;
+        let controls = [
+            drive,
+            p[fx_drive::MODE],
+            bias,
+            p[fx_drive::TONE_HZ],
+            p[fx_drive::OUTPUT_DB],
+            rate,
+        ];
         if self.controls != controls {
             self.controls = controls;
             self.coefficients = [
@@ -675,8 +735,8 @@ impl Drive {
                 },
                 shaper(bias, mode),
                 (-TAU * 10. / rate).exp(),
-                -(-TAU * (p[2] / rate).clamp(0., 0.49)).exp_m1(),
-                db_gain(p[5].clamp(-96., 36.)),
+                -(-TAU * (p[fx_drive::TONE_HZ] / rate).clamp(0., 0.49)).exp_m1(),
+                db_gain(p[fx_drive::OUTPUT_DB].clamp(-96., 36.)),
             ];
         }
         let [norm, offset, pole, tone, gain] = self.coefficients;
@@ -705,14 +765,14 @@ impl Drive {
                 self.dc_out[ch] = blocked;
                 *sample = blocked;
             }
-            if p[2] < 19500. {
+            if p[fx_drive::TONE_HZ] < 19500. {
                 self.tone[ch] += tone * (*sample - self.tone[ch]);
                 *sample = self.tone[ch];
             } else {
                 self.tone[ch] = *sample;
             }
         }
-        wet_mix(dry, wet, p[4]).map(|v| v * gain)
+        wet_mix(dry, wet, p[fx_drive::MIX]).map(|v| v * gain)
     }
 }
 
@@ -732,21 +792,30 @@ effect!(Tape, 0x54415032, s, rate, {
 });
 impl Tape {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let wow = TAU * phase_step(&mut self.phase[0], p[1].clamp(0., 20.), rate);
-        let flutter = TAU * phase_step(&mut self.phase[1], p[3].clamp(0., 150.), rate);
-        let depth = [p[2].clamp(0., 10.), p[4].clamp(0., 5.)];
-        let drive = p[0].clamp(0.01, 64.);
+        let wow = TAU * phase_step(&mut self.phase[0], p[fx_tape::WOW_HZ].clamp(0., 20.), rate);
+        let flutter = TAU
+            * phase_step(
+                &mut self.phase[1],
+                p[fx_tape::FLUTTER_HZ].clamp(0., 150.),
+                rate,
+            );
+        let depth = [
+            p[fx_tape::WOW_DEPTH].clamp(0., 10.),
+            p[fx_tape::FLUTTER_DEPTH].clamp(0., 5.),
+        ];
+        let drive = p[fx_tape::DRIVE].clamp(0.01, 64.);
         self.delay
             .push(x.map(|v| (drive * v).tanh() / drive.tanh().max(0.01)));
-        let noise = db_gain(p[5].clamp(-160., -12.));
+        let noise = db_gain(p[fx_tape::HISS_DB].clamp(-160., -12.));
         let wet = std::array::from_fn(|ch| {
             let jitter = depth[0] * (wow + ch as f32 * 0.19).sin()
                 + depth[1] * (flutter + ch as f32 * 0.4).sin();
             let back = (1. + (1. + depth[0] + depth[1] + jitter) * rate * 0.001).max(1.);
             let dry = self.delay.read(back)[ch];
-            lowpass(&mut self.low[ch], dry, p[6], rate) + noise * (2. * random(&mut self.rng) - 1.)
+            lowpass(&mut self.low[ch], dry, p[fx_tape::TONE_HZ], rate)
+                + noise * (2. * random(&mut self.rng) - 1.)
         });
-        wet_mix(x, wet, p[7])
+        wet_mix(x, wet, p[fx_tape::MIX])
     }
 }
 
@@ -773,9 +842,9 @@ effect!(Spring, 0x53505232, s, rate, {
 });
 impl Spring {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let boing = p[1].clamp(0., 1.);
-        let decay = p[0].clamp(0.05, 20.);
-        let damping = p[2].clamp(0., 1.);
+        let boing = p[fx_spring::BOING].clamp(0., 1.);
+        let decay = p[fx_spring::DECAY].clamp(0.05, 20.);
+        let damping = p[fx_spring::DAMPING].clamp(0., 1.);
         let freq = 10_000. * (1. - 0.95 * damping).powi(2) + 350.;
         let excitation: [f32; 2] = std::array::from_fn(|ch| {
             let dry = x[ch] - lowpass(&mut self.input_low[ch], x[ch], 80., rate);
@@ -802,7 +871,11 @@ impl Spring {
             let v = lowpass(&mut self.damping[i], 0.9 * y[i] - 0.1 * cross, freq, rate);
             self.lines[i].push([0.35 * drives[i] + feedback * v; 2]);
         }
-        wet_mix(x, [y[0] + 0.45 * y[1], y[2] + 0.45 * y[1]], p[3])
+        wet_mix(
+            x,
+            [y[0] + 0.45 * y[1], y[2] + 0.45 * y[1]],
+            p[fx_spring::MIX],
+        )
     }
 }
 
@@ -824,7 +897,7 @@ effect!(Rotary, 0x524f5432, s, rate, {
 });
 impl Rotary {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let drive = p[3].clamp(0., 32.);
+        let drive = p[fx_rotary::DRIVE].clamp(0., 32.);
         let input = 0.5 * (x[0] + x[1]);
         let input = if drive <= 0.001 {
             input
@@ -837,18 +910,18 @@ impl Rotary {
         self.drum.push([low; 2]);
         let mut y = [0.; 2];
         for (i, line) in [&self.horn, &self.drum].into_iter().enumerate() {
-            let target = p[0].clamp(0., 16.) * [1., 0.79][i];
+            let target = p[fx_rotary::SPEED_HZ].clamp(0., 16.) * [1., 0.79][i];
             let accel = [7., 3.5][i] / rate;
             self.speed[i] += (target - self.speed[i]).clamp(-accel, accel);
             let ph = phase_step(&mut self.phase[i], self.speed[i], rate);
-            let depth = p[i + 1].clamp(0., 1.);
+            let depth = p[[fx_rotary::HORN_DEPTH, fx_rotary::DRUM_DEPTH][i]].clamp(0., 1.);
             for (ch, v) in y.iter_mut().enumerate() {
                 let facing = (TAU * (ph + if ch == 0 { 0.16 } else { -0.16 })).cos();
                 let delay = 1. + (5. - facing * depth * [2.8, 1.6][i]) * 0.001 * rate;
                 *v += line.read(delay)[ch] * (1. - 0.42 * depth * (1. - facing));
             }
         }
-        wet_mix(x, y, p[4])
+        wet_mix(x, y, p[fx_rotary::MIX])
     }
 }
 
@@ -870,14 +943,22 @@ effect!(EnvelopeFilter, 0x454e4632, s, _rate, {
 });
 impl EnvelopeFilter {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        self.envelope = follow(self.envelope, peak(x), p[3], p[4], rate);
-        let f = p[0].clamp(0., rate)
-            + p[1].clamp(-rate, rate) * (p[5].clamp(0., 100.) * self.envelope).clamp(0., 1.);
-        let q = p[2].clamp(0.1, 30.);
-        let mode = p[6].round() as u32;
+        self.envelope = follow(
+            self.envelope,
+            peak(x),
+            p[fx_envelope_filter::ATTACK_MS],
+            p[fx_envelope_filter::RELEASE_MS],
+            rate,
+        );
+        let f = p[fx_envelope_filter::BASE_HZ].clamp(0., rate)
+            + p[fx_envelope_filter::RANGE_HZ].clamp(-rate, rate)
+                * (p[fx_envelope_filter::SENSITIVITY].clamp(0., 100.) * self.envelope)
+                    .clamp(0., 1.);
+        let q = p[fx_envelope_filter::Q].clamp(0.1, 30.);
+        let mode = p[fx_envelope_filter::MODE].round() as u32;
         let y =
             std::array::from_fn(|ch| filter_mode(&mut self.filters[ch], x[ch], f, q, mode, rate));
-        wet_mix(x, y, p[7])
+        wet_mix(x, y, p[fx_envelope_filter::MIX])
     }
 }
 
@@ -894,7 +975,7 @@ effect!(Bitcrusher, 0x42544333, s, _rate, {
 });
 impl Bitcrusher {
     fn sample(&mut self, p: &[f32], _: f32, x: [f32; 2]) -> [f32; 2] {
-        let period = f64::from(p[1].clamp(1., 256.));
+        let period = f64::from(p[fx_bitcrusher::DOWNSAMPLE].clamp(1., 256.));
         if self.period != period {
             self.remaining *= period / self.period;
             self.period = period;
@@ -904,9 +985,9 @@ impl Bitcrusher {
             self.remaining += period;
         }
         self.remaining -= 1.;
-        let scale = (p[0].clamp(1., 24.) - 1.).exp2();
+        let scale = (p[fx_bitcrusher::BITS].clamp(1., 24.) - 1.).exp2();
         let wet = self.held.map(|v| (v * scale).round() / scale);
-        wet_mix(x, wet, p[2])
+        wet_mix(x, wet, p[fx_bitcrusher::MIX])
     }
 }
 
@@ -928,13 +1009,17 @@ impl Dsp for DynamicEq {
     ) -> [f32; 2] {
         let x = x.map(safe);
         let detector = f64::from(peak(key.map(safe)));
-        let ms = if detector > self.envelope { p[5] } else { p[6] };
+        let ms = if detector > self.envelope {
+            p[fx_dynamic_eq::ATTACK_MS]
+        } else {
+            p[fx_dynamic_eq::RELEASE_MS]
+        };
         self.envelope = envelope_step(
             self.envelope,
             detector,
             time_coefficient(f64::from(ms), rate),
         );
-        let over = db_level(self.envelope) - f64::from(p[2]);
+        let over = db_level(self.envelope) - f64::from(p[fx_dynamic_eq::THRESHOLD_DB]);
         let knee = if over <= -3. {
             0.
         } else if over >= 3. {
@@ -942,12 +1027,12 @@ impl Dsp for DynamicEq {
         } else {
             (over + 3.).powi(2) / 12.
         };
-        let cut = (knee * (1. - f64::from(p[3].clamp(1., 40.)).recip()))
-            .min(f64::from(p[4].abs().min(60.)));
-        let q = p[1].clamp(0.1, 30.);
-        let mode = (p[7].round() as u32).min(3);
+        let cut = (knee * (1. - f64::from(p[fx_dynamic_eq::RATIO].clamp(1., 40.)).recip()))
+            .min(f64::from(p[fx_dynamic_eq::MAX_CUT_DB].abs().min(60.)));
+        let q = p[fx_dynamic_eq::Q].clamp(0.1, 30.);
+        let mode = (p[fx_dynamic_eq::MODE].round() as u32).min(3);
         let coeff = eq_coeff(
-            p[0],
+            p[fx_dynamic_eq::FREQUENCY_HZ],
             q,
             -(cut as f32),
             if mode == 3 { 0 } else { mode },
@@ -984,11 +1069,11 @@ effect!(Transient, 0x54524133, s, _rate, {
 });
 impl Transient {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let times = [p[2], p[3], rate];
+        let times = [p[fx_transient::FAST_MS], p[fx_transient::SLOW_MS], rate];
         if self.times.0 != times {
             self.times.0 = times;
-            let attack = f64::from(p[2].clamp(0.5, 50.));
-            let release = f64::from(p[3].clamp(10., 300.));
+            let attack = f64::from(p[fx_transient::FAST_MS].clamp(0.5, 50.));
+            let release = f64::from(p[fx_transient::SLOW_MS].clamp(10., 300.));
             self.coefficients.0 = [
                 [0.15, attack],
                 [attack * 3.5, release],
@@ -1007,8 +1092,8 @@ impl Transient {
         let floor = ((fast.max(slow) + 78.) / 6.).clamp(0., 1.);
         let gate = floor * floor * (3. - 2. * floor);
         let target = gate
-            * (attack * f64::from(p[0].clamp(-36., 36.))
-                + sustain * f64::from(p[1].clamp(-36., 36.)));
+            * (attack * f64::from(p[fx_transient::ATTACK].clamp(-36., 36.))
+                + sustain * f64::from(p[fx_transient::SUSTAIN].clamp(-36., 36.)));
         self.gain_db = envelope_step(self.gain_db, target.clamp(-24., 24.), self.smooth.0);
         let gain = 10f64.powf(self.gain_db / 20.);
         wet_mix(
@@ -1022,7 +1107,7 @@ impl Transient {
                     (wet.signum() * (2. + (amplitude - 2.).tanh())) as f32
                 }
             }),
-            p[4],
+            p[fx_transient::MIX],
         )
     }
 }
@@ -1038,14 +1123,14 @@ effect!(MorphFilter, 0x4d4f5233, s, _rate, {
 });
 impl MorphFilter {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        if p[5].round() < 6. {
+        if p[fx_morph_filter::PRESET].round() < 6. {
             return self.z_plane.tick(p, rate, x);
         }
-        let morph = p[2].clamp(0., 1.5) * 2.;
+        let morph = p[fx_morph_filter::MORPH].clamp(0., 1.5) * 2.;
         let i = (morph as usize).min(2);
         let mix = morph - i as f32;
-        let q = p[1].clamp(0.1, 30.);
-        let drive = p[3].clamp(0., 32.);
+        let q = p[fx_morph_filter::Q].clamp(0.1, 30.);
+        let drive = p[fx_morph_filter::DRIVE].clamp(0., 32.);
         let y = std::array::from_fn(|ch| {
             let v = if drive <= 0.001 {
                 x[ch]
@@ -1054,13 +1139,13 @@ impl MorphFilter {
             };
             let filter = &mut self.filters[ch];
             let previous = *filter;
-            let low = filter.filter(v, p[0], q, 0, rate);
+            let low = filter.filter(v, p[fx_morph_filter::CUTOFF_HZ], q, 0, rate);
             let band = 0.5 * (filter.ic1 + previous.ic1);
             let high = v - band / q - low;
             let modes = [low, band / q, high, high + low];
             modes[i] + (modes[i + 1] - modes[i]) * mix
         });
-        wet_mix(x, y, p[4])
+        wet_mix(x, y, p[fx_morph_filter::MIX])
     }
 }
 
@@ -1168,10 +1253,12 @@ effect!(FrequencyShift, 0x46515332, s, rate, {
 impl FrequencyShift {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
         let y = std::array::from_fn(|ch| {
-            let v = f64::from(x[ch] + p[2].clamp(-0.95, 0.95) * self.last[ch]);
+            let v =
+                f64::from(x[ch] + p[fx_freq_shift::FEEDBACK].clamp(-0.95, 0.95) * self.last[ch]);
             let a = allpass_cascade(&self.gains[0], &mut self.state_i[ch], v);
             let b = allpass_cascade(&self.gains[1], &mut self.state_q[ch], v);
-            let hz = p[0] + p[1] * if ch == 0 { 1. } else { -1. };
+            let hz = p[fx_freq_shift::SHIFT_HZ]
+                + p[fx_freq_shift::STEREO_OFFSET_HZ] * if ch == 0 { 1. } else { -1. };
             let phase = phase_step(
                 &mut self.phase[ch],
                 hz.clamp(-rate * 0.49, rate * 0.49),
@@ -1182,7 +1269,7 @@ impl FrequencyShift {
             self.last[ch] = wet;
             wet
         });
-        wet_mix(x, y, p[3])
+        wet_mix(x, y, p[fx_freq_shift::MIX])
     }
 }
 
@@ -1335,11 +1422,20 @@ impl Stutter {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
         let capacity = self.line.capacity() as f64;
         let max = capacity - 16.;
-        let length = (f64::from(p[1].clamp(0.005, 4.)) * f64::from(rate)).clamp(16., max);
+        let length =
+            (f64::from(p[fx_stutter::SLICE_S].clamp(0.005, 4.)) * f64::from(rate)).clamp(16., max);
         let fade = (0.004 * f64::from(rate)).min(length * 0.45);
-        let reverse = if p[3] >= 0.5 { -1. } else { 1. };
-        let speed = f64::from(p[2].clamp(-2., 4.) * reverse * (1. - p[4].clamp(0., 1.)));
-        let active = p[0] >= 0.5;
+        let reverse = if p[fx_stutter::REVERSE] >= 0.5 {
+            -1.
+        } else {
+            1.
+        };
+        let speed = f64::from(
+            p[fx_stutter::RATE].clamp(-2., 4.)
+                * reverse
+                * (1. - p[fx_stutter::TAPE_STOP].clamp(0., 1.)),
+        );
+        let active = p[fx_stutter::ACTIVE] >= 0.5;
 
         if active && !self.holding {
             let write = self.line.position();
@@ -1364,7 +1460,7 @@ impl Stutter {
                 wet = core::array::from_fn(|ch| wet[ch] * (1. - weight) + pre[ch] * weight);
             }
 
-            let feedback = p[5].clamp(-0.95, 0.95);
+            let feedback = p[fx_stutter::FEEDBACK].clamp(-0.95, 0.95);
             if feedback != 0. {
                 let i = position.round().rem_euclid(capacity) as usize % self.frozen.len();
                 let sample = self.captured_frame(i);
@@ -1406,7 +1502,7 @@ impl Stutter {
         if !active && !fading {
             return x;
         }
-        let mix = p[6].clamp(0., 1.);
+        let mix = p[fx_stutter::MIX].clamp(0., 1.);
         core::array::from_fn(|ch| x[ch] * (1. - mix) + wet[ch] * mix)
     }
 }
@@ -1423,23 +1519,29 @@ effect!(Gate, 0x47415432, s, _rate, {
 });
 impl Gate {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let floor = -p[5].abs().min(120.);
-        let delta = level(peak(x)) - p[0];
+        let floor = -p[fx_gate::RANGE_DB].abs().min(120.);
+        let delta = level(peak(x)) - p[fx_gate::THRESHOLD_DB];
         if delta >= 0. {
-            self.hold = (p[3].clamp(0., 5000.) * 0.001 * rate) as u32;
+            self.hold = (p[fx_gate::HOLD_MS].clamp(0., 5000.) * 0.001 * rate) as u32;
         }
         let target = if self.hold > 0 {
             self.hold -= 1;
             1.
         } else {
-            db_gain((delta.min(0.) * (p[1].clamp(1., 40.) - 1.)).max(floor))
+            db_gain((delta.min(0.) * (p[fx_gate::RATIO].clamp(1., 40.) - 1.)).max(floor))
         };
         if self.initialized == 0 {
             self.gain = db_gain(floor);
             self.initialized = 1;
         }
-        self.gain +=
-            smoothing(if target > self.gain { p[2] } else { p[4] }, rate) * (target - self.gain);
+        self.gain += smoothing(
+            if target > self.gain {
+                p[fx_gate::ATTACK_MS]
+            } else {
+                p[fx_gate::RELEASE_MS]
+            },
+            rate,
+        ) * (target - self.gain);
         x.map(|v| v * self.gain)
     }
 }
@@ -1458,7 +1560,7 @@ pub(crate) fn create(
     Some(match kind {
         "fx.limiter" => {
             let mut limiter = Limiter {
-                initial_ms: params[2].clamp(0., 100.),
+                initial_ms: params[fx_limiter::LOOKAHEAD_MS].clamp(0., 100.),
                 ..Limiter::default()
             };
             limiter.reset(rate);
@@ -1471,7 +1573,7 @@ pub(crate) fn create(
         "fx.granular" => boxed!(Granular),
         "fx.stereo" => boxed!(Stereo),
         "fx.drive" => {
-            let stages = match params[6].round() as u32 {
+            let stages = match params[fx_drive::OVERSAMPLE].round() as u32 {
                 0 | 1 => 0,
                 2 | 3 => 1,
                 _ => 2,

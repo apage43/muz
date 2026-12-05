@@ -4,6 +4,7 @@ use crate::{
     processor::{Ramp, db_gain, flush_denormal},
 };
 use muz_rt::AudioBlock;
+use muz_types::devices::param::{fx_delay, fx_reverb, synth_waveguide};
 use muz_types::*;
 
 state!(
@@ -131,7 +132,7 @@ impl Unit for Waveguide {
                 v.burst -= 1;
                 noise * v.drive()
             } else if v.release == 0 {
-                match p[3].round() as u32 {
+                match p[synth_waveguide::EXCITATION].round() as u32 {
                     1 => {
                         let speed = 0.12 * v.drive() - line[2];
                         speed * (-3. * speed.abs()).exp() * 0.18
@@ -146,8 +147,12 @@ impl Unit for Waveguide {
                 line,
                 excitation,
                 v.frequency.value,
-                if v.release == 0 { p[1] } else { 0.7 },
-                p[2],
+                if v.release == 0 {
+                    p[synth_waveguide::FEEDBACK]
+                } else {
+                    0.7
+                },
+                p[synth_waveguide::DAMPING],
                 rate,
             );
             v.frequency.advance();
@@ -158,7 +163,7 @@ impl Unit for Waveguide {
                 }
             }
         }
-        [sum * db_gain(p[0]); 2]
+        [sum * db_gain(p[synth_waveguide::GAIN_DB]); 2]
     }
 }
 
@@ -191,13 +196,14 @@ impl Unit for Delay {
     fn tick(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
         let n = self.line.len();
         let i = self.cursor as usize % n;
-        let d = (p[0] * rate).clamp(1., (n - 1) as f32);
+        let d = (p[fx_delay::TIME_S] * rate).clamp(1., (n - 1) as f32);
         let a = self.line[(i + n - d as usize) % n];
         let b = self.line[(i + n - d as usize - 1) % n];
         let wet: [f32; 2] = std::array::from_fn(|ch| a[ch] + d.fract() * (b[ch] - a[ch]));
-        self.line[i] = std::array::from_fn(|ch| x[ch] + wet[ch] * p[1].clamp(-0.999, 0.999));
+        self.line[i] =
+            std::array::from_fn(|ch| x[ch] + wet[ch] * p[fx_delay::FEEDBACK].clamp(-0.999, 0.999));
         self.cursor = ((i + 1) % n) as u32;
-        std::array::from_fn(|ch| x[ch] + p[2].clamp(0., 1.) * (wet[ch] - x[ch]))
+        std::array::from_fn(|ch| x[ch] + p[fx_delay::MIX].clamp(0., 1.) * (wet[ch] - x[ch]))
     }
 }
 const ROOM_DELAYS: [f32; 8] = [1423., 1559., 1747., 1999., 2137., 2411., 2683., 2953.];
@@ -339,7 +345,7 @@ impl Unit for Reverb {
 
     fn tick(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
         let rate = rate.max(1.);
-        let mix = p[2].clamp(0., 1.);
+        let mix = p[fx_reverb::MIX].clamp(0., 1.);
         let loud = x[0].abs().max(x[1].abs()) >= REVERB_QUIET;
         if self.asleep != 0 {
             if !loud {
@@ -349,27 +355,32 @@ impl Unit for Reverb {
             self.asleep = 0;
             self.quiet = 0;
         }
-        let config = (p[0], p[1], p[3], p[6]);
+        let config = (
+            p[fx_reverb::FEEDBACK],
+            p[fx_reverb::DAMPING],
+            p[fx_reverb::SIZE],
+            p[fx_reverb::EARLY_MS],
+        );
         if self.config != Some(config) {
             self.config = Some(config);
-            let size = p[3].clamp(0.25, 2.5);
+            let size = p[fx_reverb::SIZE].clamp(0.25, 2.5);
             let depth = ROOM_MOD_DEPTH * rate / 48000.;
             self.delays = ROOM_DELAYS.map(|d| (d * size * rate / 48000.).max(depth + 1.));
-            let feedback = p[0].clamp(0., 1.);
+            let feedback = p[fx_reverb::FEEDBACK].clamp(0., 1.);
             // The reference feedback is for the 1423-sample line at 48 kHz.
             self.feedback = self
                 .delays
                 .map(|d| feedback.powf(d * 48000. / (rate * ROOM_DELAYS[0])));
-            self.damping = 1. - p[1].clamp(0., 1.).powf(48000. / rate);
+            self.damping = 1. - p[fx_reverb::DAMPING].clamp(0., 1.).powf(48000. / rate);
             self.early_taps = EARLY.map(|side| {
                 side.map(|(fraction, _)| {
-                    (fraction * (p[6].clamp(1., 100.) / 1000.) * rate)
+                    (fraction * (p[fx_reverb::EARLY_MS].clamp(1., 100.) / 1000.) * rate)
                         .round()
                         .max(1.) as usize
                 })
             });
         }
-        let predelay = (p[4].clamp(0., 500.) / 1000. * rate).round() as usize;
+        let predelay = (p[fx_reverb::PRE_DELAY_MS].clamp(0., 500.) / 1000. * rate).round() as usize;
         let mut peak = x[0].abs().max(x[1].abs());
         // Each input channel has its own high-pass, pre-delay and diffuser chain: left feeds the
         // even lines and right the odd ones, so a one-sided source starts on its own side.
@@ -407,7 +418,7 @@ impl Unit for Reverb {
             (taps[0] + taps[2] - taps[4] + taps[6]) * 0.5,
             (taps[1] + taps[3] - taps[5] + taps[7]) * 0.5,
         ];
-        let early = p[5].clamp(0., 1.);
+        let early = p[fx_reverb::EARLY].clamp(0., 1.);
         if early > 0. {
             for (ch, y) in wet.iter_mut().enumerate() {
                 let sum = EARLY[ch]

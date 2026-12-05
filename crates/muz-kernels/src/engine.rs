@@ -60,6 +60,11 @@ impl<U: Unit> Engine<U> {
             unit,
         }
     }
+    /// The same unit with one parameter slot per value of `defaults`, for units whose device
+    /// (and so parameter layout) is chosen after construction.
+    pub(crate) fn with_defaults(self, defaults: Vec<f32>) -> Self {
+        Self::build(self.id, self.rate, self.unit, defaults)
+    }
     pub(crate) fn apply_event(&mut self, kind: GestureKind) {
         let (idx, value, frames) = match kind {
             GestureKind::ParamSet { param, value } => (param, value, 0),

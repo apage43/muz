@@ -22,6 +22,8 @@ const VELOCITY_ONLY: &[u16] = &[0];
 const SFZ: &[u16] = &[0, 1, 2, 3, 4];
 const ZONES: &[u16] = &[0, 1, 2, 3, 4];
 const WAVEGUIDE: &[u16] = &[0, 4];
+// Kit pads are patch voices: volume, pan and level scale every pad (see `patch_expression_lanes`).
+const KIT: &[u16] = &[0, 1, 4];
 const ALL: &[u16] = &[0, 1, 2, 3, 4, 5, 6, 7];
 
 /// Lanes the built-in device `type_id` responds to whatever its program, ascending; `None` for
@@ -29,8 +31,9 @@ const ALL: &[u16] = &[0, 1, 2, 3, 4, 5, 6, 7];
 /// expressions). For `sampler.sfz` and `sampler.dir` this is the set every program consumes;
 /// `SfzKernel::program_expression_lanes` adds brightness and pressure for programs that route
 /// controllers 74 and 129.
-/// `sampler.clean_strat` lists what both its SFZ and its synth fallback consume. A device
-/// instantiated from a patch program consumes `patch_expression_lanes` instead.
+/// `sampler.clean_strat` lists what both its SFZ and its synth fallback consume. For
+/// `synth.kit` this is what every pad consumes; a patch pad adds the lanes its program reads.
+/// A device instantiated from a patch program consumes `patch_expression_lanes` instead.
 pub fn consumed_expression_lanes(type_id: &str) -> Option<&'static [u16]> {
     Some(match type_id {
         "sampler.sfz" | "sampler.dir" => SFZ,
@@ -38,7 +41,8 @@ pub fn consumed_expression_lanes(type_id: &str) -> Option<&'static [u16]> {
         "synth.studio" | "vocal.synth" | "sampler.clean_strat" => VELOCITY_ONLY,
         "synth.waveguide" => WAVEGUIDE,
         "synth.bowed_string" => ALL,
-        "synth.drums" | "synth.kit" => NONE,
+        "synth.kit" => KIT,
+        "synth.drums" => NONE,
         id if id.starts_with("fx.") || id.starts_with("bus.") => NONE,
         _ => return None,
     })

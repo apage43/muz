@@ -1,11 +1,13 @@
 //! Sample slices are decoded and warped at construction. Timeline zones use project frames.
 use crate::{
+    UnansweredNotes,
     engine::{Engine, Unit},
     mono::{HeldNotes, is_mono, overlap_glide_frames},
     processor::{Ramp, db_gain},
     samples, warp,
 };
 use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob, SnapshotError};
+use muz_types::devices::param::sampler_zones;
 use muz_types::*;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -389,6 +391,8 @@ struct Zones {
     bend: f32,
     frame: u64,
     next: u64,
+    /// Notes no zone answered; a diagnostic count, not voice state.
+    unanswered: UnansweredNotes,
 }
 payload!(Zones, voices, held, sustain, bend, frame, next);
 pub struct SampleZoneKernel(Engine<Zones>);
@@ -396,6 +400,10 @@ impl SampleZoneKernel {
     pub const DEVICE_ID: &'static str = "sampler.zones";
     pub fn configure(&mut self, param: ParamIdx, value: f32) {
         self.0.configure(param, value);
+    }
+    /// Counts the notes this kernel was sent that no zone answered (shared handle).
+    pub fn unanswered_notes(&self) -> UnansweredNotes {
+        self.0.unit.unanswered.clone()
     }
     pub fn new(id: NodeId, rate: u32, zones: Vec<SampleZoneSpec>) -> io::Result<Self> {
         Self::with_pans(id, rate, zones.into_iter().map(|z| (z, 0.)))
@@ -521,6 +529,7 @@ impl SampleZoneKernel {
                 bend: 0.,
                 frame: 0,
                 next: 0,
+                unanswered: UnansweredNotes::default(),
             },
             crate::registry::catalogue_defaults(Self::DEVICE_ID),
         )))
@@ -631,6 +640,7 @@ impl Unit for Zones {
                 });
                 let n = matches.clone().count();
                 if n == 0 {
+                    self.unanswered.record(key);
                     return;
                 }
                 let (idx, z) = matches
@@ -743,8 +753,8 @@ impl Unit for Zones {
     }
     fn tick(&mut self, p: &[f32], rate: f32, _: [f32; 2]) -> [f32; 2] {
         let mut out = [0.; 2];
-        let attack = 1. / (p[4].clamp(0., 500.) * rate / 1000.).max(1.);
-        let tracking = p[3].clamp(0., 2.);
+        let attack = 1. / (p[sampler_zones::ATTACK_MS].clamp(0., 500.) * rate / 1000.).max(1.);
+        let tracking = p[sampler_zones::VELOCITY_TRACK].clamp(0., 2.);
         for &i in &self.timeline {
             let z = &self.zones[i];
             let elapsed =
@@ -790,7 +800,7 @@ impl Unit for Zones {
                     }
                     level.min(1.)
                 }
-                2 => v.level - 1. / (p[2].clamp(0., 20.) * rate).max(1.),
+                2 => v.level - 1. / (p[sampler_zones::RELEASE_S].clamp(0., 20.) * rate).max(1.),
                 _ => v.level - 1. / (0.006 * rate).max(1.),
             };
             if v.level <= 0. {
@@ -827,8 +837,8 @@ impl Unit for Zones {
             v.pos += if z.spec.reverse { -v.step } else { v.step };
             v.pitch.advance();
         }
-        let gain = db_gain(p[0]);
-        let pan = p[1].clamp(-1., 1.);
+        let gain = db_gain(p[sampler_zones::GAIN_DB]);
+        let pan = p[sampler_zones::PAN].clamp(-1., 1.);
         [
             out[0] * gain * (1. - pan).sqrt(),
             out[1] * gain * (1. + pan).sqrt(),

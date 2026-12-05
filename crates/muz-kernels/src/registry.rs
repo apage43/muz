@@ -6,7 +6,9 @@
 
 use crate::{
     fx::{Eq, PolarityGain, StereoDelay, make_unit},
+    notes_report::UnansweredNotes,
     processor::{Dsp, Processor},
+    sfz_parse::SfzSampleError,
     *,
 };
 use muz_types::{devices::param, *};
@@ -76,6 +78,35 @@ pub enum KernelError {
         pad: Option<usize>,
         error: PatchError,
     },
+    /// The SFZ program (or sample directory) `program` was found but cannot be loaded: its
+    /// source is malformed, or one of its regions' samples cannot be read.
+    #[error("`{path}`: cannot load `{}` for `{type_id}`: {error}", .program.display())]
+    SfzLoad {
+        path: String,
+        type_id: String,
+        program: PathBuf,
+        error: Box<SfzLoadError>,
+    },
+    /// A parameter that has no meaning for this device as configured, set to a value other
+    /// than its default: `waveform` on a `sampler.clean_strat` that plays an SFZ program (the
+    /// program replaces the oscillator).
+    #[error("`{path}`: `{param}` has no effect on `{type_id}` with an asset")]
+    ParamWithoutEffect {
+        path: String,
+        type_id: String,
+        param: String,
+    },
+}
+
+/// Why an SFZ program that exists could not be loaded.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SfzLoadError {
+    /// The source text (or an included file) is malformed; located to file and line.
+    #[error("{0}")]
+    Parse(SfzParseError),
+    /// A region's sample cannot be read; names the sample and the region using it.
+    #[error("{0}")]
+    Sample(SfzSampleError),
 }
 
 impl KernelError {
@@ -83,16 +114,22 @@ impl KernelError {
     /// machine (for example an uninstalled sample pack), as opposed to a
     /// malformed piece or a corrupt file.
     pub fn is_missing_external_asset(&self) -> bool {
-        matches!(
-            self,
-            Self::AssetLoad {
-                kind: io::ErrorKind::NotFound,
-                ..
-            } | Self::ZoneLoad {
-                kind: io::ErrorKind::NotFound,
-                ..
+        match self {
+            Self::AssetLoad { kind, .. } | Self::ZoneLoad { kind, .. } => {
+                *kind == io::ErrorKind::NotFound
             }
-        )
+            Self::SfzLoad { error, .. } => matches!(
+                **error,
+                SfzLoadError::Sample(SfzSampleError {
+                    kind: io::ErrorKind::NotFound,
+                    ..
+                }) | SfzLoadError::Parse(SfzParseError {
+                    kind: SfzParseErrorKind::IncludeNotFound,
+                    ..
+                })
+            ),
+            _ => false,
+        }
     }
 
     /// The device path (`track.slot`) the error belongs to.
@@ -104,7 +141,9 @@ impl KernelError {
             | Self::ZoneLoad { path, .. }
             | Self::ZoneWithoutPath { path, .. }
             | Self::EmptyZone { path, .. }
-            | Self::InvalidPatch { path, .. } => path,
+            | Self::InvalidPatch { path, .. }
+            | Self::SfzLoad { path, .. }
+            | Self::ParamWithoutEffect { path, .. } => path,
         }
     }
 }
@@ -288,16 +327,74 @@ fn sfz_overrides(device: &BuiltinDevice, instance: &DeviceInstanceSpec) -> Vec<(
     out
 }
 
+/// The resolved program path of an SFZ-playing device, or `MissingAsset`.
+pub(crate) fn sfz_program_path(
+    device: &BuiltinDevice,
+    instance: &DeviceInstanceSpec,
+) -> Result<PathBuf, KernelError> {
+    instance
+        .asset_path
+        .as_deref()
+        .filter(|path| !blank(path))
+        .map(|path| samples::resolve(Path::new(path)))
+        .ok_or_else(|| KernelError::MissingAsset {
+            path: instance.path.clone(),
+            type_id: device.type_id.into(),
+        })
+}
+
+/// A loader `io::Error` for the program at `program` as a [`KernelError`]: located parse and
+/// sample errors become [`KernelError::SfzLoad`], anything else (the program itself missing or
+/// unreadable) [`KernelError::AssetLoad`].
+pub(crate) fn sfz_load_error(
+    device: &BuiltinDevice,
+    instance: &DeviceInstanceSpec,
+    program: &Path,
+    err: io::Error,
+) -> KernelError {
+    let inner = err.get_ref();
+    let error = if let Some(parse) = inner.and_then(|e| e.downcast_ref::<SfzParseError>()) {
+        SfzLoadError::Parse(parse.clone())
+    } else if let Some(sample) = inner.and_then(|e| e.downcast_ref::<SfzSampleError>()) {
+        SfzLoadError::Sample(sample.clone())
+    } else {
+        return KernelError::AssetLoad {
+            path: instance.path.clone(),
+            type_id: device.type_id.into(),
+            asset: program.into(),
+            kind: err.kind(),
+        };
+    };
+    KernelError::SfzLoad {
+        path: instance.path.clone(),
+        type_id: device.type_id.into(),
+        program: program.into(),
+        error: Box::new(error),
+    }
+}
+
 fn sfz_kernel(
     device: &BuiltinDevice,
     instance: &DeviceInstanceSpec,
-    asset: Option<PathBuf>,
     sample_rate: u32,
-) -> Result<Box<dyn AudioKernel>, KernelError> {
-    let path = asset.ok_or_else(|| KernelError::MissingAsset {
-        path: instance.path.clone(),
-        type_id: device.type_id.into(),
-    })?;
+) -> Result<(Box<dyn AudioKernel>, UnansweredNotes), KernelError> {
+    let path = sfz_program_path(device, instance)?;
+    let layout = match device.type_id {
+        param::sampler_sfz::TYPE_ID => sfz::Layout::Sfz,
+        param::sampler_clean_strat::TYPE_ID => {
+            // The program replaces the studio oscillator; every other voicing parameter acts.
+            let waveform = param::sampler_clean_strat::WAVEFORM;
+            if values(device, instance)[waveform] != device.params[waveform].default_value {
+                return Err(KernelError::ParamWithoutEffect {
+                    path: instance.path.clone(),
+                    type_id: device.type_id.into(),
+                    param: device.params[waveform].id.into(),
+                });
+            }
+            sfz::Layout::CleanStrat
+        }
+        _ => sfz::Layout::GainOnly,
+    };
     let kernel = SfzKernel::from_path_with_overrides(
         instance.node_id,
         sample_rate,
@@ -309,13 +406,10 @@ fn sfz_kernel(
         instance.voice_mode.clone(),
         &sfz_overrides(device, instance),
     )
-    .map_err(|err| KernelError::AssetLoad {
-        path: instance.path.clone(),
-        type_id: device.type_id.into(),
-        asset: path.clone(),
-        kind: err.kind(),
-    })?;
-    Ok(setup(kernel, device, instance))
+    .map_err(|err| sfz_load_error(device, instance, &path, err))?
+    .with_layout(layout, device.defaults());
+    let unanswered = kernel.unanswered_notes();
+    Ok((setup(kernel, device, instance), unanswered))
 }
 
 fn convolution_kernel(
@@ -371,6 +465,33 @@ pub fn instantiate_kernel(
     instance: &DeviceInstanceSpec,
     sample_rate: u32,
 ) -> Result<Box<dyn AudioKernel>, KernelError> {
+    instantiate_kernel_with_report(instance, sample_rate).map(|k| k.kernel)
+}
+
+/// A kernel and the render-time reports it keeps.
+pub struct InstantiatedKernel {
+    pub kernel: Box<dyn AudioKernel>,
+    /// For a sampled instrument (`sampler.sfz`, `sampler.dir`, `sampler.clean_strat` with an
+    /// asset, `sampler.zones`, `synth.kit`): the notes it was sent that nothing answered.
+    /// Read it after rendering; a non-zero count means notes were dropped silently.
+    pub unanswered_notes: Option<UnansweredNotes>,
+}
+
+/// [`instantiate_kernel`], keeping a handle on the kernel's render-time reports.
+pub fn instantiate_kernel_with_report(
+    instance: &DeviceInstanceSpec,
+    sample_rate: u32,
+) -> Result<InstantiatedKernel, KernelError> {
+    let (kernel, unanswered_notes) = build_kernel(instance, sample_rate)?;
+    Ok(InstantiatedKernel {
+        kernel,
+        unanswered_notes,
+    })
+}
+
+type Built = (Box<dyn AudioKernel>, Option<UnansweredNotes>);
+
+fn build_kernel(instance: &DeviceInstanceSpec, sample_rate: u32) -> Result<Built, KernelError> {
     let id = instance.node_id;
     if let Some(p) = &instance.patch {
         zone_without_path(instance, None, &p.sample_zones)?;
@@ -387,7 +508,7 @@ pub fn instantiate_kernel(
         for &(idx, value) in &instance.param_values {
             k.configure(idx, value);
         }
-        return Ok(Box::new(k));
+        return Ok((Box::new(k), None));
     }
     let type_id = instance.spec.type_id.as_str();
     let device = builtin_device(type_id).ok_or_else(|| KernelError::UnknownDevice {
@@ -403,121 +524,133 @@ pub fn instantiate_kernel(
         .as_deref()
         .filter(|path| !blank(path))
         .map(|path| samples::resolve(Path::new(path)));
-    Ok(match type_id {
-        "sampler.sfz" | "sampler.dir" => return sfz_kernel(device, instance, asset, sample_rate),
-        // `sampler.clean_strat` is the studio voicing only when no asset was
-        // written at all; a blank one is a missing asset.
-        "sampler.clean_strat" if given_asset => {
-            return sfz_kernel(device, instance, asset, sample_rate);
-        }
-        "synth.studio" | "sampler.clean_strat" | "vocal.synth" => {
-            configured(StudioSynthKernel::new(id, sample_rate), device, instance)
-        }
-        "synth.drums" => configured(DrumSynthKernel::new(id, sample_rate), device, instance),
-        "synth.waveguide" => setup(WaveguideKernel::new(id, sample_rate), device, instance),
-        "synth.bowed_string" => {
-            let vals = values(device, instance);
-            let mut k = BowedStringKernel::new(id, sample_rate);
-            for (idx, &v) in vals.iter().enumerate() {
-                k.configure(ParamIdx(idx as u16), v);
+    let sampled = |(kernel, notes): (Box<dyn AudioKernel>, UnansweredNotes)| (kernel, Some(notes));
+    Ok((
+        match type_id {
+            "sampler.sfz" | "sampler.dir" => {
+                return sfz_kernel(device, instance, sample_rate).map(sampled);
             }
-            k.sync_initial_params(&vals);
-            Box::new(k)
-        }
-        "fx.gain" => configured(
-            Processor::<PolarityGain>::build(id, sample_rate, &device.defaults()),
-            device,
-            instance,
-        ),
-        "fx.hp" | "fx.lp" | "fx.bp" => {
-            let mode = match type_id {
-                "fx.hp" => FilterMode::HighPass,
-                "fx.bp" => FilterMode::BandPass,
-                _ => FilterMode::LowPass,
-            };
-            configured(
-                SvfFilterKernel::new(id, sample_rate, mode),
+            // `sampler.clean_strat` is the studio voicing only when no asset was
+            // written at all; a blank one is a missing asset.
+            "sampler.clean_strat" if given_asset => {
+                return sfz_kernel(device, instance, sample_rate).map(sampled);
+            }
+            "synth.studio" | "sampler.clean_strat" | "vocal.synth" => {
+                configured(StudioSynthKernel::new(id, sample_rate), device, instance)
+            }
+            "synth.drums" => configured(DrumSynthKernel::new(id, sample_rate), device, instance),
+            "synth.waveguide" => setup(WaveguideKernel::new(id, sample_rate), device, instance),
+            "synth.bowed_string" => {
+                let vals = values(device, instance);
+                let mut k = BowedStringKernel::new(id, sample_rate);
+                for (idx, &v) in vals.iter().enumerate() {
+                    k.configure(ParamIdx(idx as u16), v);
+                }
+                k.sync_initial_params(&vals);
+                Box::new(k)
+            }
+            "fx.gain" => configured(
+                Processor::<PolarityGain>::build(id, sample_rate, &device.defaults()),
                 device,
                 instance,
-            )
-        }
-        "fx.comp" => configured(CompressorKernel::new(id, sample_rate), device, instance),
-        "fx.amp_crunch" => configured(AmpCrunchKernel::new(id, sample_rate), device, instance),
-        "bus.stereo" => configured(StereoBusKernel::new(id, sample_rate), device, instance),
-        "fx.eq" => configured(
-            Processor::<Eq>::build(id, sample_rate, &device.defaults()),
-            device,
-            instance,
-        ),
-        "fx.delay" => Box::new(make_unit::<StereoDelay>(
-            id,
-            sample_rate,
-            values(device, instance),
-        )),
-        "fx.reverb" => Box::new(make_unit::<physical::Reverb>(
-            id,
-            sample_rate,
-            values(device, instance),
-        )),
-        "fx.stage" => {
-            let mut k = StageKernel::new(id, sample_rate);
-            for (idx, v) in values(device, instance).into_iter().enumerate() {
-                k.configure(ParamIdx(idx as u16), v);
+            ),
+            "fx.hp" | "fx.lp" | "fx.bp" => {
+                let mode = match type_id {
+                    "fx.hp" => FilterMode::HighPass,
+                    "fx.bp" => FilterMode::BandPass,
+                    _ => FilterMode::LowPass,
+                };
+                configured(
+                    SvfFilterKernel::new(id, sample_rate, mode),
+                    device,
+                    instance,
+                )
             }
-            Box::new(k)
-        }
-        "fx.convolution" => return convolution_kernel(device, instance, asset, sample_rate),
-        "fx.rack" => {
-            let mut k = match extra.and_then(|e| e.rack.as_ref()) {
-                Some(spec) => RackKernel::from_spec(id, sample_rate, spec)?,
-                None => RackKernel::new(id, sample_rate, vec![]),
-            };
-            let params = values(device, instance);
-            k.configure([params[param::fx_rack::MIX], params[param::fx_rack::GAIN_DB]]);
-            Box::new(k)
-        }
-        "synth.kit" => {
-            let empty = KitSpec::default();
-            let spec = extra.and_then(|e| e.kit.as_ref()).unwrap_or(&empty);
-            kit_zones_without_path(instance, spec)?;
-            let mut k = KitKernel::new(id, sample_rate, spec)
-                .map_err(|(pad, error)| kit_error(instance, spec, pad, error))?;
-            for (idx, value) in values(device, instance).into_iter().enumerate() {
-                k.configure(ParamIdx(idx as u16), value);
-            }
-            Box::new(k)
-        }
-        "sampler.zones" => {
-            let zones = extra.map(|e| e.zones.clone()).unwrap_or_default();
-            zone_without_path(instance, None, &zones)?;
-            let mut k = SampleZoneKernel::with_voice_mode(
+            "fx.comp" => configured(CompressorKernel::new(id, sample_rate), device, instance),
+            "fx.amp_crunch" => configured(AmpCrunchKernel::new(id, sample_rate), device, instance),
+            "bus.stereo" => configured(StereoBusKernel::new(id, sample_rate), device, instance),
+            "fx.eq" => configured(
+                Processor::<Eq>::build(id, sample_rate, &device.defaults()),
+                device,
+                instance,
+            ),
+            "fx.delay" => Box::new(make_unit::<StereoDelay>(
                 id,
                 sample_rate,
-                zones.iter().cloned().map(|z| (z, 0.)),
-                instance.voice_mode.clone(),
-            )
-            .map_err(|(zone, err)| KernelError::ZoneLoad {
-                path: instance.path.clone(),
-                type_id: type_id.into(),
-                pad: None,
-                zone,
-                asset: zones
-                    .get(zone)
-                    .map_or_else(PathBuf::new, |z| zone_asset(&z.path)),
-                kind: err.kind(),
-            })?;
-            for (idx, value) in values(device, instance).into_iter().enumerate() {
-                k.configure(ParamIdx(idx as u16), value);
+                values(device, instance),
+            )),
+            "fx.reverb" => Box::new(make_unit::<physical::Reverb>(
+                id,
+                sample_rate,
+                values(device, instance),
+            )),
+            "fx.stage" => {
+                let mut k = StageKernel::new(id, sample_rate);
+                for (idx, v) in values(device, instance).into_iter().enumerate() {
+                    k.configure(ParamIdx(idx as u16), v);
+                }
+                Box::new(k)
             }
-            Box::new(k)
-        }
-        _ => creative_fx::create(type_id, id, sample_rate, values(device, instance)).ok_or_else(
-            || KernelError::UnknownDevice {
-                path: instance.path.clone(),
-                type_id: type_id.into(),
-            },
-        )?,
-    })
+            "fx.convolution" => {
+                return Ok((
+                    convolution_kernel(device, instance, asset, sample_rate)?,
+                    None,
+                ));
+            }
+            "fx.rack" => {
+                let mut k = match extra.and_then(|e| e.rack.as_ref()) {
+                    Some(spec) => RackKernel::from_spec(id, sample_rate, spec)?,
+                    None => RackKernel::new(id, sample_rate, vec![]),
+                };
+                let params = values(device, instance);
+                k.configure([params[param::fx_rack::MIX], params[param::fx_rack::GAIN_DB]]);
+                Box::new(k)
+            }
+            "synth.kit" => {
+                let notes = UnansweredNotes::default();
+                let empty = KitSpec::default();
+                let spec = extra.and_then(|e| e.kit.as_ref()).unwrap_or(&empty);
+                kit_zones_without_path(instance, spec)?;
+                let mut k = KitKernel::new(id, sample_rate, spec)
+                    .map_err(|(pad, error)| kit_error(instance, spec, pad, error))?;
+                for (idx, value) in values(device, instance).into_iter().enumerate() {
+                    k.configure(ParamIdx(idx as u16), value);
+                }
+                return Ok((Box::new(k.with_unanswered(notes.clone())), Some(notes)));
+            }
+            "sampler.zones" => {
+                let zones = extra.map(|e| e.zones.clone()).unwrap_or_default();
+                zone_without_path(instance, None, &zones)?;
+                let mut k = SampleZoneKernel::with_voice_mode(
+                    id,
+                    sample_rate,
+                    zones.iter().cloned().map(|z| (z, 0.)),
+                    instance.voice_mode.clone(),
+                )
+                .map_err(|(zone, err)| KernelError::ZoneLoad {
+                    path: instance.path.clone(),
+                    type_id: type_id.into(),
+                    pad: None,
+                    zone,
+                    asset: zones
+                        .get(zone)
+                        .map_or_else(PathBuf::new, |z| zone_asset(&z.path)),
+                    kind: err.kind(),
+                })?;
+                for (idx, value) in values(device, instance).into_iter().enumerate() {
+                    k.configure(ParamIdx(idx as u16), value);
+                }
+                let notes = k.unanswered_notes();
+                return Ok((Box::new(k), Some(notes)));
+            }
+            _ => creative_fx::create(type_id, id, sample_rate, values(device, instance))
+                .ok_or_else(|| KernelError::UnknownDevice {
+                    path: instance.path.clone(),
+                    type_id: type_id.into(),
+                })?,
+        },
+        None,
+    ))
 }
 
 pub fn write_wav_stereo(

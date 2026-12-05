@@ -22,6 +22,7 @@ use crate::{
     state::{Derived, State},
 };
 use muz_rt::{SnapshotError, SnapshotReader, SnapshotWriter};
+use muz_types::devices::param::synth_bowed_string;
 use muz_types::{GestureKind, NodeId};
 use std::f64::consts::TAU;
 
@@ -33,6 +34,8 @@ const NUT_MASK: usize = NUT_LEN - 1;
 const TORS_LEN: usize = 1024;
 const TORS_MASK: usize = TORS_LEN - 1;
 const MAX_ENSEMBLE: usize = 16;
+/// Bow force at the centre of the playable window for `beta = 0.125`, per unit `Z0 * v_bow`.
+const SCHELLENG_CENTRE: f64 = 3.86;
 
 /// Physical acoustic specification for each orchestral string family.
 #[derive(Clone, Copy)]
@@ -364,22 +367,25 @@ state!(
     }
 );
 
-/// Cached per-slot waveguide delay/filter coeffs updated at control rate (every 16 samples).
-#[derive(Default, Clone, Copy)]
-struct LoopCache {
-    valid: bool,
-    a_bridge: f64,
-    a_nut: f64,
-    a_tors: f64,
-    disp_c: f64,
-    d_bridge_h: f64,
-    d_nut_h: f64,
-    d_bridge_v: f64,
-    d_nut_v: f64,
-    d_tors: f64,
-    high_reg: f64,
-    beta: f64,
-}
+// Per-slot waveguide delay/filter coeffs updated at control rate (every 16 samples). They
+// are held between updates, so they are state: a checkpoint restored mid-note must resume
+// with the values the uninterrupted render holds, not recompute them out of phase.
+state!(
+    struct LoopCache {
+        valid: u32,
+        a_bridge: f64,
+        a_nut: f64,
+        a_tors: f64,
+        disp_c: f64,
+        d_bridge_h: f64,
+        d_nut_h: f64,
+        d_bridge_v: f64,
+        d_nut_v: f64,
+        d_tors: f64,
+        high_reg: f64,
+        beta: f64,
+    }
+);
 
 /// Full physical string slot: scalar core + delay lines.
 struct StringSlot {
@@ -394,7 +400,7 @@ struct StringSlot {
     corpus_g: Derived<[f32; 4]>,
     corpus_k: Derived<[f32; 4]>,
     corpus_gain: Derived<[f32; 4]>,
-    loop_cache: Derived<LoopCache>,
+    loop_cache: LoopCache,
 }
 
 impl StringSlot {
@@ -410,7 +416,7 @@ impl StringSlot {
             corpus_g: Derived([0.0; 4]),
             corpus_k: Derived([0.0; 4]),
             corpus_gain: Derived([0.0; 4]),
-            loop_cache: Derived(LoopCache::default()),
+            loop_cache: LoopCache::default(),
         }
     }
 
@@ -451,7 +457,7 @@ impl StringSlot {
         self.core.mode_s2 = [0.0; 4];
         self.core.env_energy = 0.0;
         self.core.pluck_lp = 0.0;
-        self.loop_cache.0.valid = false;
+        self.loop_cache.valid = 0;
     }
 
     fn ensure_corpus(&mut self, family_idx: usize, rate: f32) {
@@ -483,6 +489,7 @@ impl State for StringSlot {
     const SIZE: usize = 0;
     fn bytes(&self) -> usize {
         self.core.bytes()
+            + self.loop_cache.bytes()
             + self.bridge_h.bytes()
             + self.nut_h.bytes()
             + self.bridge_v.bytes()
@@ -491,6 +498,7 @@ impl State for StringSlot {
     }
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
         self.core.encode(w)?;
+        self.loop_cache.encode(w)?;
         self.bridge_h.encode(w)?;
         self.nut_h.encode(w)?;
         self.bridge_v.encode(w)?;
@@ -500,13 +508,13 @@ impl State for StringSlot {
     }
     fn decode(&mut self, r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError> {
         self.core.decode(r)?;
+        self.loop_cache.decode(r)?;
         self.bridge_h.decode(r)?;
         self.nut_h.decode(r)?;
         self.bridge_v.decode(r)?;
         self.nut_v.decode(r)?;
         self.tors.decode(r)?;
         self.corpus_key.0 = (u32::MAX, 0);
-        self.loop_cache.0.valid = false;
         Ok(())
     }
 }
@@ -523,8 +531,17 @@ pub struct BowedString {
     has_cc11: u32,
     has_cc74: u32,
     pitch_bend_st: f32,
-    /// Active keyswitch override (`u32::MAX` = use `articulation` param).
+    /// Latched keyswitch override from a keyswitch sent on its own (`u32::MAX` = use the
+    /// `articulation` param).
     keyswitch_art: u32,
+    /// A keyswitch sent at frame `ks_note_at`: it belongs to the notes struck at that frame
+    /// and to no later note. Sent with no note at that frame, it latches into `keyswitch_art`.
+    ks_note: u32,
+    ks_note_at: u64,
+    ks_note_used: u32,
+    /// Frame at which each voice slot's expression was last set: a note struck at another
+    /// frame starts from the default expression instead of inheriting the previous note's.
+    expr_at: [u64; 16],
     /// Alternates +1 / -1 on detached notes for authentic up/down bowing.
     next_bow_sign: f32,
     /// Cached params snapshot for NoteOn event handling (set during tick / configure).
@@ -551,6 +568,10 @@ payload!(
     has_cc74,
     pitch_bend_st,
     keyswitch_art,
+    ks_note,
+    ks_note_at,
+    ks_note_used,
+    expr_at,
     next_bow_sign,
     last_ensemble_size,
     last_seed,
@@ -602,6 +623,10 @@ impl BowedString {
             has_cc74: 0,
             pitch_bend_st: 0.0,
             keyswitch_art: u32::MAX,
+            ks_note: u32::MAX,
+            ks_note_at: 0,
+            ks_note_used: 0,
+            expr_at: [u64::MAX; 16],
             next_bow_sign: 1.0,
             last_ensemble_size: 1,
             last_seed: 1,
@@ -617,25 +642,43 @@ impl BowedString {
 
     #[inline]
     fn sync_params(&mut self, p: &[f32]) {
-        if p.len() < 18 {
+        if p.len() < synth_bowed_string::COUNT {
             return;
         }
-        self.last_family = (p[1].round() as i32).clamp(0, 3) as u32;
-        self.last_articulation = (p[2].round() as i32).clamp(0, 5) as u32;
-        self.last_ensemble_size = (p[11].round() as i32).clamp(1, MAX_ENSEMBLE as i32) as u32;
-        self.last_spread = p[12].clamp(0.0, 1.0);
-        self.last_detune_cents = p[13].clamp(0.0, 30.0);
-        self.last_timing_ms = p[14].clamp(0.0, 50.0);
-        self.last_seed = p[16].round().max(0.0) as u32;
-        self.last_glide_ms = p[17].clamp(0.0, 500.0);
+        self.last_family = (p[synth_bowed_string::FAMILY].round() as i32).clamp(0, 3) as u32;
+        self.last_articulation =
+            (p[synth_bowed_string::ARTICULATION].round() as i32).clamp(0, 5) as u32;
+        self.last_ensemble_size = (p[synth_bowed_string::ENSEMBLE_SIZE].round() as i32)
+            .clamp(1, MAX_ENSEMBLE as i32) as u32;
+        self.last_spread = p[synth_bowed_string::ENSEMBLE_SPREAD].clamp(0.0, 1.0);
+        self.last_detune_cents = p[synth_bowed_string::ENSEMBLE_DETUNE].clamp(0.0, 30.0);
+        self.last_timing_ms = p[synth_bowed_string::ENSEMBLE_TIMING_MS].clamp(0.0, 50.0);
+        self.last_seed = p[synth_bowed_string::SEED].round().max(0.0) as u32;
+        self.last_glide_ms = p[synth_bowed_string::GLIDE_MS].clamp(0.0, 500.0);
     }
 
+    /// The articulation of a note struck now: its own keyswitch, else the latched one, else
+    /// the `articulation` parameter.
     #[inline]
-    fn active_articulation(&self) -> u32 {
-        if self.keyswitch_art != u32::MAX {
+    fn active_articulation(&mut self) -> u32 {
+        if self.ks_note != u32::MAX && self.ks_note_at == self.sample_counter {
+            self.ks_note_used = 1;
+            self.ks_note
+        } else if self.keyswitch_art != u32::MAX {
             self.keyswitch_art
         } else {
             self.last_articulation
+        }
+    }
+
+    /// Ends the frame's per-note keyswitch: latched if no note took it.
+    #[inline]
+    fn settle_keyswitch(&mut self) {
+        if self.ks_note != u32::MAX && self.ks_note_at == self.sample_counter {
+            if self.ks_note_used == 0 {
+                self.keyswitch_art = self.ks_note;
+            }
+            self.ks_note = u32::MAX;
         }
     }
 
@@ -846,8 +889,12 @@ impl BowedString {
         let bow_sign = self.next_bow_sign;
         self.next_bow_sign = -self.next_bow_sign;
 
-        // Reset voice expression defaults only if not already pre-populated for this onset
+        // A new note starts from the default expression unless its own lanes were sent
+        // before it in this frame.
         let vidx = voice_slot as usize % 16;
+        if self.expr_at[vidx] != self.sample_counter {
+            self.expr[vidx].reset_defaults();
+        }
         // Release any stale held slots on the same voice_slot
         for s in &mut self.slots {
             if s.core.active != 0 && s.core.releasing == 0 && s.core.voice_slot == voice_slot as u32
@@ -875,7 +922,6 @@ impl BowedString {
                 self.last_spread,
                 rate,
             );
-            let _ = vidx;
             return;
         }
 
@@ -1086,7 +1132,7 @@ fn solve_thermal_bow(
 }
 
 impl Unit for BowedString {
-    const MAGIC: u32 = 0x424f5732; // "BOW2"
+    const MAGIC: u32 = 0x424f5734; // "BOW4"
 
     fn reset(&mut self, _rate: u32) {
         for s in &mut self.slots {
@@ -1105,6 +1151,10 @@ impl Unit for BowedString {
         self.has_cc74 = 0;
         self.pitch_bend_st = 0.0;
         self.keyswitch_art = u32::MAX;
+        self.ks_note = u32::MAX;
+        self.ks_note_at = 0;
+        self.ks_note_used = 0;
+        self.expr_at = [u64::MAX; 16];
         self.next_bow_sign = 1.0;
         self.sample_counter = 0;
     }
@@ -1168,6 +1218,7 @@ impl Unit for BowedString {
                 if !value.is_finite() {
                     return;
                 }
+                self.expr_at[voice_slot as usize % 16] = self.sample_counter;
                 let ex = &mut self.expr[voice_slot as usize % 16];
                 match param.0 {
                     0 | 4 => ex.volume = value.clamp(0.0, 2.0),
@@ -1234,7 +1285,9 @@ impl Unit for BowedString {
                     _ => None,
                 };
                 if let Some(m) = mapped {
-                    self.keyswitch_art = m;
+                    self.ks_note = m;
+                    self.ks_note_at = self.sample_counter;
+                    self.ks_note_used = 0;
                 }
             }
             _ => {}
@@ -1243,6 +1296,7 @@ impl Unit for BowedString {
 
     fn tick(&mut self, p: &[f32], rate: f32, _input: [f32; 2]) -> [f32; 2] {
         self.sync_params(p);
+        self.settle_keyswitch();
         self.sample_counter = self.sample_counter.wrapping_add(1);
 
         let rate = rate.max(8000.0);
@@ -1252,17 +1306,17 @@ impl Unit for BowedString {
         let fam_idx = self.last_family as usize;
         let fam = &FAMILIES[fam_idx];
 
-        let master_gain = db_gain(p[0]) * fam.family_gain;
-        let p_force = f64::from(p[3].clamp(0.0, 2.0));
-        let p_speed = f64::from(p[4].clamp(0.0, 2.0));
-        let p_beta = f64::from(p[5].clamp(0.04, 0.28));
-        let p_rosin = f64::from(p[6].clamp(0.0, 1.0));
-        let p_bright = f64::from(p[7].clamp(600.0, 16_000.0));
-        let p_vib_depth = f64::from(p[8].clamp(0.0, 1.2));
-        let p_vib_rate = f64::from(p[9].clamp(2.0, 9.0));
-        let p_mute = p[10].clamp(0.0, 1.0);
+        let master_gain = db_gain(p[synth_bowed_string::GAIN_DB]) * fam.family_gain;
+        let p_force = f64::from(p[synth_bowed_string::BOW_FORCE].clamp(0.0, 2.0));
+        let p_speed = f64::from(p[synth_bowed_string::BOW_SPEED].clamp(0.0, 2.0));
+        let p_beta = f64::from(p[synth_bowed_string::BOW_POS].clamp(0.04, 0.28));
+        let p_rosin = f64::from(p[synth_bowed_string::ROSIN].clamp(0.0, 1.0));
+        let p_bright = f64::from(p[synth_bowed_string::BRIGHTNESS].clamp(600.0, 16_000.0));
+        let p_vib_depth = f64::from(p[synth_bowed_string::VIBRATO_DEPTH].clamp(0.0, 1.2));
+        let p_vib_rate = f64::from(p[synth_bowed_string::VIBRATO_RATE].clamp(2.0, 9.0));
+        let p_mute = p[synth_bowed_string::MUTE].clamp(0.0, 1.0);
         let ens_size = self.last_ensemble_size.max(1) as f32;
-        let p_body_mix = p[15].clamp(0.0, 1.0);
+        let p_body_mix = p[synth_bowed_string::BODY_MIX].clamp(0.0, 1.0);
 
         // Energy-conserving ensemble gain normalization (`1 / sqrt(N)` with slight fullness boost).
         let ens_norm = 1.0 / ens_size.powf(0.52);
@@ -1418,7 +1472,7 @@ impl Unit for BowedString {
                 0.0
             };
 
-            if !slot.loop_cache.0.valid
+            if slot.loop_cache.valid == 0
                 || (slot.core.age_samples & 15) == 1
                 || slot.core.glide_remaining > 0
             {
@@ -1505,8 +1559,8 @@ impl Unit for BowedString {
                     - one_pole_phase_delay(a_tors, w0))
                 .clamp(2.0, (TORS_LEN - 5) as f64);
 
-                slot.loop_cache.0 = LoopCache {
-                    valid: true,
+                slot.loop_cache = LoopCache {
+                    valid: 1,
                     a_bridge,
                     a_nut,
                     a_tors,
@@ -1520,24 +1574,24 @@ impl Unit for BowedString {
                     beta,
                 };
             }
-            let lc = slot.loop_cache.0;
+            let lc = slot.loop_cache;
             let high_reg = lc.high_reg;
             let beta = lc.beta;
 
             let reg_v_scale = 1.0 - 0.06 * high_reg;
             let hit_var = f64::from(slot.core.hit_force_var);
-            // Linear Helmholtz bow velocity (`0.05..0.15`) paired with TRUE Schelleng playable bow force
-            // (`F_opt ≈ sqrt(F_min * F_max) ≈ 9.5..12.5 * Z0 * v_bow` at beta=0.125, scaling as beta^-1.20)!
-            // This locks pure fundamental Helmholtz motion (strong H1 + smooth 1/k overtones) across
-            // the entire compass instead of falling below F_min into 3rd/4th-harmonic multiple-slip!
+            // Bow force sits inside Schelleng's playable window: below F_min (which grows as
+            // beta^-2) the string slips more than once per period and jumps to its octave, above
+            // F_max (beta^-1) it stops oscillating. The window's centre scales as beta^-1.5 and
+            // its width shrinks with beta, so the bow-force, pressure-lane and per-hit factors
+            // move the force within the window (a fourth root keeps their full range inside it)
+            // rather than across its edges.
             let base_v_bow = (0.095 + 0.175 * intensity) * p_speed * reg_v_scale * bow_arm_drift;
-            let low_reg_f = 0.44 + 0.22 * (1.0 - high_reg);
-            let schelleng_f = z0
-                * base_v_bow
-                * (low_reg_f / beta.powf(0.85))
-                * p_force
-                * (0.76 + 0.48 * dyn_press)
-                * hit_var;
+            let window_pos = (p_force * (0.76 + 0.48 * dyn_press) * hit_var)
+                .max(0.0)
+                .powf(0.25);
+            let schelleng_f =
+                z0 * base_v_bow * SCHELLENG_CENTRE * (beta / 0.125).powf(-1.5) * window_pos;
 
             // Track transient bow-catch rosin scrape (Guettler bow-hair bite at onset & reversals!)
             let mut trem_damp_pulse = 0.0_f64;
