@@ -681,7 +681,7 @@ fn an_assertion_that_is_not_a_boolean_is_an_error() {
     // An undefined name is either not a boolean or an evaluation error,
     // depending on whether the evaluator rejects unbound names itself.
     let (code, at) = error("check undefined_name, \"undefined name\"");
-    assert!(code == "E0422" || code == "E0401", "{code}");
+    assert!(["E0422", "E0401", "E0320"].contains(&code.as_str()), "{code}");
     assert_eq!(at, "check undefined_name, \"undefined name\"");
     expect("check [1, 2]", "E0422", "check [1, 2]");
     expect("check 1 + 1", "E0422", "check 1 + 1");

@@ -217,6 +217,9 @@ pub enum CheckErrorKind {
     },
     AssertionEval {
         message: String,
+        /// The evaluator's own code for the failure, when it has one (`E0357` for
+        /// runaway recursion, `E0320` for an undefined name, ...).
+        code: Option<&'static str>,
     },
 }
 
@@ -231,7 +234,7 @@ pub struct CheckError {
 impl CheckError {
     pub fn code(&self) -> &'static str {
         match self.kind {
-            CheckErrorKind::AssertionEval { .. } => "E0401",
+            CheckErrorKind::AssertionEval { code, .. } => code.unwrap_or("E0401"),
             CheckErrorKind::UnknownRule { .. } => "E0410",
             CheckErrorKind::ArgumentCount { .. } => "E0411",
             CheckErrorKind::UnknownArgument { .. } => "E0412",
@@ -363,7 +366,7 @@ impl CheckError {
             CheckErrorKind::AssertionNotBool { found } => {
                 format!("`check <expr>` needs a boolean, found {found}")
             }
-            CheckErrorKind::AssertionEval { message } => {
+            CheckErrorKind::AssertionEval { message, .. } => {
                 format!("error evaluating check assertion: {message}")
             }
         }
@@ -1255,7 +1258,12 @@ pub fn evaluate_assertion(
                 found: value_kind(&other),
             }));
         }
-        Err(err) => return Err(fail(CheckErrorKind::AssertionEval { message: err })),
+        Err(err) => {
+            return Err(fail(CheckErrorKind::AssertionEval {
+                message: err,
+                code: None,
+            }));
+        }
     };
     let mut comparison = None;
     let mut operands = None;

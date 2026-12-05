@@ -91,6 +91,14 @@ fn v_recursion_in_a_check() {
          let z = forever(0)\n"
     ));
     assert!(d.iter().any(|d| d.code == "E0357"), "{d:#?}");
+    // Inside a `check` assertion the failure keeps the evaluator's code.
+    let d = errs(&format!(
+        "{HEAD}form a:1\npart p {{ score {{ | c4:w | }} }}\n\
+         fn forever(n) = forever(n + 1)\n\
+         check forever(0) == 1\n"
+    ));
+    assert!(d.iter().any(|d| d.code == "E0357"), "{d:#?}");
+    assert!(d.iter().all(|d| d.code != "E0401"), "{d:#?}");
 }
 
 #[test]

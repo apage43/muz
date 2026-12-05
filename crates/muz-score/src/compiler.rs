@@ -2542,7 +2542,17 @@ fn compile_pass(
         };
         match evaluate_assertion(expr, message.as_deref(), location, line, &mut eval_arg) {
             Ok(result) => check_assertions.push(result),
-            Err(err) => check_errors.push(err),
+            Err(mut err) => {
+                // An evaluation failure keeps the evaluator's code.
+                if let crate::check_rules::CheckErrorKind::AssertionEval { message, code } =
+                    &mut err.kind
+                    && let Some(failure) = eval.take_error()
+                    && failure.message == *message
+                {
+                    *code = failure.kind.code();
+                }
+                check_errors.push(err);
+            }
         }
     }
     diagnostics.extend(check_errors.drain(..).map(CheckError::into_diagnostic));
