@@ -566,10 +566,13 @@ struct Built {
 /// A note tied onward (`~`) continues into a note of the same pitch that starts
 /// where it ends. A slurred note, or the note after a tie to a different pitch,
 /// continues from the tone in the same position of the voicing that ends where
-/// it starts; a slurred note that overlaps the voicing before it (nothing ends
-/// where it starts) continues from the latest voicing still sounding at its
-/// onset whose tone in that position no other slur has taken over, and cuts
-/// that tone off. A tie with nothing starting where the note ends rings on.
+/// it starts. A slurred note that nothing ends at instead continues a voicing it
+/// overlaps: one started at the part's latest onset before it, still sounding
+/// in that position (no other slur took that tone over), the one that ends
+/// soonest; it cuts that tone off. When a voicing started at that latest onset
+/// has already ended, the slur follows a rest and joins nothing, so it never
+/// cuts off an unrelated held note. A tie with nothing starting where the note
+/// ends rings on.
 fn build_events(pl: &Placement, out: &mut Placed) {
     let ids = IdScope::new(pl.part, pl.scope);
     let notes = &out.notes;
@@ -599,7 +602,10 @@ fn build_events(pl: &Placement, out: &mut Placed) {
         let dur = ScoreTick(first.dur_ticks.max(1));
         // Voicings that end where this one starts, latest first.
         let before: Vec<&Built> = built.iter().rev().filter(|b| b.end == at).collect();
-        // Otherwise a slur joins the latest voicing still sounding here (see below).
+        // Otherwise a slur joins a voicing started at the latest onset before this
+        // one, unless it follows a rest (see above).
+        let latest = built.iter().map(|b| b.start).filter(|&s| s < at).max();
+        let after_rest = built.iter().any(|b| Some(b.start) == latest && b.end < at);
         let mut took: Vec<(usize, usize)> = Vec::new();
         let starting_here = |pitch: &PitchSpec| {
             notes
@@ -625,11 +631,14 @@ fn build_events(pl: &Placement, out: &mut Placed) {
             let from = tied_into.or_else(|| {
                 if let Some(b) = before.first().filter(|_| n.slur || tie_elsewhere) {
                     b.tones.get(k).map(|t| t.0)
-                } else if n.slur && before.is_empty() {
-                    // The latest voicing sounding here whose tone `k` still sounds.
-                    let (j, b) = built.iter().enumerate().rev().find(|(_, b)| {
-                        b.start < at && b.end > at && b.taken.get(k) == Some(&false)
-                    })?;
+                } else if n.slur && before.is_empty() && !after_rest {
+                    let (j, b) = built
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| {
+                            Some(b.start) == latest && b.end > at && b.taken.get(k) == Some(&false)
+                        })
+                        .min_by_key(|(j, b)| (b.end, std::cmp::Reverse(*j)))?;
                     took.push((j, k));
                     Some(b.tones[k].0)
                 } else {

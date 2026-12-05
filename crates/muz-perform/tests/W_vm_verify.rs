@@ -80,6 +80,42 @@ fn W_vm_a_slur_joins_only_a_voice_no_other_slur_took_over() {
     );
 }
 
+/// A slurred note that follows a rest joins nothing, even when another note of the part
+/// (a held pad, the other hand of a keyboard part) is sounding: it used to take over that
+/// note's voice and cut it off.
+#[test]
+fn W_vm_a_slur_after_a_rest_never_cuts_off_another_held_note() {
+    let part = |pattern: &str| {
+        let ws = compile(&format!(
+            "{HEAD}part v in a : Poly = {pattern}\ntrack t = v -> synth.studio() -> master\n"
+        ));
+        perform(&ws, "v")
+    };
+    // A slur over a rest in the melody, over a whole-note pad that starts with it.
+    let p = part("stack([note(C3, 4beats), score { | e4:q( r:q d4:q) r:q | }])");
+    assert_eq!(
+        joins(&p),
+        [(48.0, None), (64.0, None), (62.0, None)],
+        "{:?}",
+        p.tones
+    );
+    // The same with records: the slurred D4 follows a gap after E4.
+    assert_eq!(
+        joins(&slurred(
+            "{at: 0beats, dur: 4beats, pitch: C3}, {at: 0beats, dur: 1beats, pitch: E4}, {at: 2beats, dur: 1beats, pitch: D4, slur: true}"
+        )),
+        [(48.0, None), (64.0, None), (62.0, None)]
+    );
+    // An overlapping slurred note joins the melody note it overlaps, not the pad that
+    // started with it: of the two, the one that ends soonest.
+    assert_eq!(
+        joins(&slurred(
+            "{at: 0beats, dur: 4beats, pitch: C3}, {at: 0beats, dur: 1.25beats, pitch: E4}, {at: 1beats, dur: 1beats, pitch: D4, slur: true}"
+        )),
+        [(48.0, None), (64.0, None), (62.0, Some(64.0))]
+    );
+}
+
 const REED: &str = "patch reed(air: Ratio = 0.0) : Instrument {\n  node tone = osc.saw(note.freq)\n  node env = env.adsr(5ms, 10ms, 100%, 50ms)\n  out stereo(tone * env * (1.0 + air))\n}\n";
 
 /// The automation points `(beat, value)` and smoothness of the lane `air` on track `t`.
