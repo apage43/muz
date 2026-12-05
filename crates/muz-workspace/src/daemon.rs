@@ -17,6 +17,7 @@ use crate::{
 };
 use anyhow::Result;
 use muz_proto::*;
+use muz_score::CompileSession;
 use muz_types::FencedCommand;
 use std::{
     collections::{HashMap, VecDeque},
@@ -112,6 +113,10 @@ pub enum ErrorCode {
     PluginResolve,
     /// An external plugin resolved but could not be loaded or inspected.
     PluginInspect,
+    /// A `Compile` client resolves library modules with other settings than the daemon.
+    CompileEnvironment,
+    /// The compiler panicked on a `Compile`; the daemon dropped that piece's session.
+    CompilePanicked,
     /// Malformed or unsupported request, or an untyped store error. Typed store errors
     /// travel as `Other` with their `StoreError::code()`.
     Request,
@@ -140,6 +145,8 @@ impl ErrorCode {
             Self::SourcesChanged => "render.sources_changed",
             Self::PluginResolve => "plugin.resolve",
             Self::PluginInspect => "plugin.inspect",
+            Self::CompileEnvironment => "compile.environment",
+            Self::CompilePanicked => "compile.panicked",
             Self::Request => "daemon.request",
             Self::Other(code) => code,
         }
@@ -166,6 +173,8 @@ impl ErrorCode {
             Self::SourcesChanged,
             Self::PluginResolve,
             Self::PluginInspect,
+            Self::CompileEnvironment,
+            Self::CompilePanicked,
             Self::Request,
         ]
         .into_iter()
@@ -573,7 +582,8 @@ impl DaemonState {
             | ScanPlugins { .. }
             | RunGates { .. }
             | Render(_)
-            | InspectPlugin { .. } => {
+            | InspectPlugin { .. }
+            | Compile { .. } => {
                 return Err(DaemonError::NotCollaboration.into());
             }
         })
@@ -619,6 +629,11 @@ fn claimed_client(request: &DaemonRequest) -> Option<u64> {
     }
 }
 
+/// Requests only a running daemon serves: worker jobs, and compiles through its sessions.
+pub(crate) fn is_daemon_only(request: &DaemonRequest) -> bool {
+    is_worker_job(request) || matches!(request, DaemonRequest::Compile { .. })
+}
+
 pub(crate) fn is_worker_job(request: &DaemonRequest) -> bool {
     matches!(
         request,
@@ -635,6 +650,7 @@ struct Service {
     root: PathBuf,
     state: Mutex<DaemonState>,
     pool: SupervisedWorkerPool,
+    compiles: CompileSessions,
     telemetry_path: PathBuf,
     next_connection: AtomicU64,
 }
@@ -649,6 +665,12 @@ impl Service {
         closed: &AtomicBool,
         request: DaemonRequest,
     ) -> Option<DaemonResponse> {
+        if let DaemonRequest::Compile { path, context } = &request {
+            if closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            return Some(self.compiles.compile(&self.root, path, context));
+        }
         if is_worker_job(&request) {
             if closed.load(Ordering::SeqCst) {
                 return None;
@@ -724,6 +746,143 @@ impl Service {
         self.close(conn, &closed);
         drop(tx);
         let _ = handler.join();
+    }
+}
+
+/// How many pieces the daemon keeps a compile session for; the least recently compiled one
+/// is dropped beyond that.
+pub const COMPILE_SESSIONS: usize = 8;
+
+/// Variables whose value changes where `use "std/..."` and `use "packs/..."` resolve.
+const COMPILE_ENVIRONMENT: [&str; 3] = ["MZ_STD_DIR", "XDG_DATA_HOME", "HOME"];
+
+/// One long-lived [`CompileSession`] per piece the daemon's clients compile (DESIGN 29). The
+/// daemon serves one project, but a project may hold several pieces; each keeps its own
+/// session because a session drops the memo of files its last compile did not load.
+#[derive(Default)]
+struct CompileSessions {
+    /// Least recently used first.
+    entries: Mutex<Vec<(PathBuf, Arc<Mutex<CompileSession>>)>>,
+}
+impl CompileSessions {
+    fn entries(&self) -> MutexGuard<'_, Vec<(PathBuf, Arc<Mutex<CompileSession>>)>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn targets(&self) -> Vec<PathBuf> {
+        self.entries()
+            .iter()
+            .map(|(target, _)| target.clone())
+            .collect()
+    }
+    fn session(&self, target: &Path) -> Arc<Mutex<CompileSession>> {
+        let mut entries = self.entries();
+        let entry = match entries.iter().position(|(t, _)| t == target) {
+            Some(i) => entries.remove(i),
+            None => (target.to_owned(), Arc::default()),
+        };
+        let session = entry.1.clone();
+        entries.push(entry);
+        if entries.len() > COMPILE_SESSIONS {
+            entries.remove(0);
+        }
+        session
+    }
+    fn forget(&self, target: &Path) {
+        self.entries().retain(|(t, _)| t != target);
+    }
+    /// Compiles `path` (relative to the client's working directory) inside `root` through its
+    /// session. Library modules resolve with the daemon's environment, so a client whose
+    /// resolution settings differ is refused rather than given other modules than its own.
+    fn compile(&self, root: &Path, path: &str, context: &JobContext) -> DaemonResponse {
+        let refuse = |code: ErrorCode, message: String| DaemonResponse::Error {
+            code: code.as_str().into(),
+            message,
+        };
+        let differing: Vec<&str> = COMPILE_ENVIRONMENT
+            .into_iter()
+            .filter(|name| {
+                let client = context.env.iter().find(|(n, _)| n == name);
+                let daemon = std::env::var_os(name);
+                client.map(|(_, v)| std::ffi::OsStr::new(v)) != daemon.as_deref()
+            })
+            .collect();
+        if !differing.is_empty() {
+            return refuse(
+                ErrorCode::CompileEnvironment,
+                format!(
+                    "the daemon resolves library modules with another {} than this client",
+                    differing.join(", ")
+                ),
+            );
+        }
+        let target = Path::new(&context.cwd).join(path);
+        let target = match target.canonicalize() {
+            Ok(target) => target,
+            Err(e) => return refuse(ErrorCode::Request, format!("{}: {e}", target.display())),
+        };
+        if !target.starts_with(root) {
+            return refuse(
+                ErrorCode::Request,
+                format!(
+                    "{} is outside the project {} this daemon serves",
+                    target.display(),
+                    root.display()
+                ),
+            );
+        }
+        let session = self.session(&target);
+        let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
+        let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session.compile_target(&target)
+        }));
+        let compiled = match compiled {
+            Ok(compiled) => compiled,
+            Err(payload) => {
+                drop(session);
+                self.forget(&target);
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                return refuse(ErrorCode::CompilePanicked, message);
+            }
+        };
+        let report = session.last_report();
+        let recompiled = RecompileSummary {
+            reparsed_files: report.reparsed_files.clone(),
+            analysis_recomputed: report
+                .analysis_recomputed
+                .iter()
+                .map(|d| format!("{}: {} {}", d.file, d.kind, d.name))
+                .collect(),
+            patches_recomputed: report
+                .patches_recomputed
+                .iter()
+                .map(|p| format!("{}: {}", p.file, p.name))
+                .collect(),
+            part_bodies_recomputed: report
+                .part_bodies_recomputed
+                .iter()
+                .map(|b| format!("{}: {} in {}", b.file, b.part, b.place))
+                .collect(),
+            dropped_files: report.dropped_files.clone(),
+        };
+        let (ok, diagnostics, source_digest) = match compiled {
+            Ok(ws) => (
+                true,
+                ws.warnings.clone(),
+                Some(crate::attach::source_digest(&ws)),
+            ),
+            Err(errors) => (false, errors, None),
+        };
+        DaemonResponse::Compiled(CompileOutcome {
+            target: target.to_string_lossy().into_owned(),
+            ok,
+            diagnostics,
+            source_digest,
+            recompiled,
+        })
     }
 }
 
@@ -818,6 +977,7 @@ impl DaemonServer {
                 root,
                 state: Mutex::new(state),
                 pool,
+                compiles: CompileSessions::default(),
                 telemetry_path,
                 next_connection: AtomicU64::new(1),
             }),
@@ -903,6 +1063,10 @@ impl DaemonHandle {
     pub fn lease_holders(&self) -> (Option<u64>, Option<u64>) {
         let state = self.service.state();
         (state.edit_lease_holder(), state.transport_lease_holder())
+    }
+    /// Canonical pieces the daemon keeps a compile session for, least recently used first.
+    pub fn compile_session_targets(&self) -> Vec<PathBuf> {
+        self.service.compiles.targets()
     }
     /// Stops accepting, removes the socket and releases the socket lock. Connections already
     /// accepted finish on their own threads.

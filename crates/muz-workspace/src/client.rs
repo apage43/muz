@@ -375,6 +375,7 @@ fn request_name(request: &DaemonRequest) -> &'static str {
         DaemonRequest::ScanPlugins { .. } => "ScanPlugins",
         DaemonRequest::Render(_) => "Render",
         DaemonRequest::InspectPlugin { .. } => "InspectPlugin",
+        DaemonRequest::Compile { .. } => "Compile",
         _ => "request",
     }
 }
@@ -390,6 +391,7 @@ fn retry_safe(request: &DaemonRequest) -> bool {
             | RunGates { .. }
             | ScanPlugins { .. }
             | InspectPlugin { .. }
+            | Compile { .. }
             | ListCollaborationRecords
             | RecordNote { .. }
             | RecordRequest { .. }
@@ -530,7 +532,7 @@ impl Session {
         let timeout = self.timeout_for(request);
         match &mut self.backend {
             Backend::InProcess(state) => {
-                if crate::daemon::is_worker_job(request) {
+                if crate::daemon::is_daemon_only(request) {
                     return Err(ClientError::RequiresDaemon {
                         request: request_name(request),
                     });

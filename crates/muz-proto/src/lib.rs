@@ -363,6 +363,14 @@ pub enum DaemonRequest {
         reference: String,
         context: JobContext,
     },
+    /// Compiles a piece through the daemon's long-lived compile session for it, so a
+    /// recompile after an edit reuses every result the edit did not touch. Runs in the daemon
+    /// itself (compiling loads no plugins), not in a worker.
+    Compile {
+        /// The `.mz` file or piece directory (relative paths are relative to `context.cwd`).
+        path: String,
+        context: JobContext,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -421,6 +429,7 @@ pub enum DaemonResponse {
     Rendered(RenderedCaptures),
     RenderFailed(RenderFailure),
     PluginInspected(PluginInspection),
+    Compiled(CompileOutcome),
 }
 
 /// Working directory and render-relevant environment of the client that asked for a worker
@@ -560,6 +569,45 @@ pub struct PluginInspection {
     pub format: String,
     pub plugin_id: Option<String>,
     pub params: Vec<PluginParamInfo>,
+}
+
+/// What the daemon's compile session recomputed for one `Compile`; anything not listed was
+/// taken from its memo.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecompileSummary {
+    /// Files whose text changed since the session's previous compile (all on the first).
+    pub reparsed_files: Vec<String>,
+    /// `<file>: <kind> <name>` of each declaration whose analysis was recomputed.
+    pub analysis_recomputed: Vec<String>,
+    /// `<file>: <patch>` of each patch lowered afresh.
+    pub patches_recomputed: Vec<String>,
+    /// `<file>: <part> in <place>` of each part body lowered afresh.
+    pub part_bodies_recomputed: Vec<String>,
+    /// Files the previous compile loaded and this one did not.
+    pub dropped_files: Vec<String>,
+}
+
+impl RecompileSummary {
+    /// True when nothing was analysed or lowered afresh (files may have been read again).
+    pub fn recomputed_nothing(&self) -> bool {
+        self.analysis_recomputed.is_empty()
+            && self.patches_recomputed.is_empty()
+            && self.part_bodies_recomputed.is_empty()
+    }
+}
+
+/// The answer to `Compile`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompileOutcome {
+    /// The canonical path the session compiled.
+    pub target: String,
+    /// Whether the piece compiled.
+    pub ok: bool,
+    /// The errors when it did not compile, its warnings when it did.
+    pub diagnostics: Vec<Diagnostic>,
+    /// Digest of the compiled sources (the one a `RenderJob` carries), when it compiled.
+    pub source_digest: Option<String>,
+    pub recompiled: RecompileSummary,
 }
 
 #[cfg(test)]

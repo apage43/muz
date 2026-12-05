@@ -16,8 +16,9 @@ use crate::{
 };
 use muz_graph::StereoBuffer;
 use muz_proto::{
-    DaemonRequest, DaemonResponse, JobCache, JobContext, JobExactness, JobScope, JobSelection,
-    JobVocalFallback, JobWarning, PluginInspection, RenderFailure, RenderJob, RenderedCaptures,
+    CompileOutcome, DaemonRequest, DaemonResponse, JobCache, JobContext, JobExactness, JobScope,
+    JobSelection, JobVocalFallback, JobWarning, PluginInspection, RenderFailure, RenderJob,
+    RenderedCaptures,
 };
 use muz_render::{
     Checkpoints, Exactness, RenderOutput, RenderRequest, RenderScope, RenderWarning, SectionMode,
@@ -271,7 +272,9 @@ pub fn current_job_context() -> io::Result<JobContext> {
 pub fn job_context(request: &DaemonRequest) -> Option<&JobContext> {
     match request {
         DaemonRequest::Render(job) => Some(&job.context),
-        DaemonRequest::InspectPlugin { context, .. } => Some(context),
+        DaemonRequest::InspectPlugin { context, .. } | DaemonRequest::Compile { context, .. } => {
+            Some(context)
+        }
         _ => None,
     }
 }
@@ -706,7 +709,26 @@ pub fn inspect_plugin(
     }
 }
 
+/// Compiles `path` through the daemon's compile session for it: a recompile after an edit
+/// reuses what the edit did not touch. Compile errors are an outcome (`ok == false`), not an
+/// `Err`.
+pub fn compile(session: &mut Session, path: &Path) -> Result<CompileOutcome, AttachError> {
+    let context = current_job_context().map_err(AttachError::WorkingDirectory)?;
+    match session.request(&DaemonRequest::Compile {
+        path: path.to_string_lossy().into_owned(),
+        context,
+    })? {
+        DaemonResponse::Compiled(outcome) => Ok(outcome),
+        other => Err(ClientError::UnexpectedResponse(Box::new(other)).into()),
+    }
+}
+
 #[cfg(test)]
 #[allow(non_snake_case)]
 #[path = "W_attach_tests.rs"]
 mod W_attach_tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+#[path = "W_attach_session_tests.rs"]
+mod W_attach_session_tests;
