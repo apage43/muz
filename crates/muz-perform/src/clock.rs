@@ -13,6 +13,8 @@ pub struct BarPosition {
     pub bar_in_run: i64,
     /// Ticks since the start of the section.
     pub in_section: i64,
+    /// Index of the section occurrence in the form (0 on a spine with no sections).
+    pub section: usize,
 }
 
 struct Bar {
@@ -91,10 +93,8 @@ impl<'a> PartClock<'a> {
     pub fn locate(&self, tick: ScoreTick) -> BarPosition {
         // The last section starting at or before `tick` (the first one for a tick before it).
         let upto = self.sections.partition_point(|s| s.span.start <= tick);
-        let section = self
-            .sections
-            .get(upto.saturating_sub(1))
-            .filter(|s| !s.bars.is_empty());
+        let index = upto.saturating_sub(1);
+        let section = self.sections.get(index).filter(|s| !s.bars.is_empty());
         let Some(section) = section else {
             let bar_ticks = 4 * CANONICAL_PPQ;
             return BarPosition {
@@ -102,6 +102,7 @@ impl<'a> PartClock<'a> {
                 bar_ticks,
                 bar_in_run: tick.0.div_euclid(bar_ticks),
                 in_section: tick.0,
+                section: index,
             };
         };
         let upto = section.bars.partition_point(|b| b.start <= tick.0);
@@ -112,6 +113,7 @@ impl<'a> PartClock<'a> {
             bar_ticks: bar.len,
             bar_in_run: bar.index_in_run + past,
             in_section: tick.0 - section.span.start.0,
+            section: index,
         }
     }
 }

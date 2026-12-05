@@ -102,11 +102,6 @@ impl ToneTable {
         self.source.push(other.source[row]);
     }
 
-    /// Index of the last row.
-    pub(crate) fn last(&self) -> usize {
-        self.len() - 1
-    }
-
     /// Reorders the rows so that row `i` becomes old row `order[i]`.
     pub(crate) fn permute(&mut self, order: &[usize]) {
         fn take<T: Copy>(col: &mut Vec<T>, order: &[usize]) {

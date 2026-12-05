@@ -10,8 +10,8 @@
 #![allow(non_snake_case)]
 
 use muz_perform::{
-    PartClock, PerformOp, PerformProgram, PerformanceOutcome, PerformedTone,
-    apply_part_performance, lower_part,
+    PartClock, PerformProgram, PerformanceOutcome, PerformedTone, apply_part_performance, builtin,
+    lower_part,
 };
 use muz_score::{PartPerformanceData, PartScore, PerformModifier, PitchSpec, ScoreEvent, ToneAtom};
 use muz_types::{
@@ -280,92 +280,54 @@ enum Op {
 }
 
 /// The program that runs `op` alone.
+/// The program that runs `op` alone. Each instruction the performance layer used to have
+/// one op for is now a built-in program in the VM's instruction set.
 fn program(op: &Op) -> PerformProgram {
     let mut consts = Vec::new();
-    let mut pool = |values: &[f64]| {
-        let start = consts.len() as u32;
-        consts.extend_from_slice(values);
-        muz_perform::ConstRange {
-            start,
-            len: values.len() as u32,
-        }
-    };
     let ops = match op.clone() {
         Op::HumanizeTiming(max_seconds, seed) => {
-            vec![PerformOp::HumanizeTiming { max_seconds, seed }]
+            vec![builtin::humanize_timing(max_seconds, seed)]
         }
         Op::HumanizeVelocity(max_delta, seed) => {
-            vec![PerformOp::HumanizeVelocity { max_delta, seed }]
+            vec![builtin::humanize_velocity(max_delta, seed)]
         }
-        Op::SwingEighths(ratio) => vec![PerformOp::SwingEighths { ratio }],
-        Op::SwingGrid(ratio, grid_ticks) => vec![PerformOp::SwingGrid { ratio, grid_ticks }],
-        Op::Displace(offset_seconds) => vec![PerformOp::Displace { offset_seconds }],
-        Op::Rubato(amount_seconds, period_beats) => vec![PerformOp::Rubato {
-            amount_seconds,
-            period_beats,
-        }],
-        Op::GateScale(factor) => vec![PerformOp::GateScale { factor }],
-        Op::AccentBarStart(boost) => vec![PerformOp::AccentBarStart { boost }],
-        Op::GrooveTiming(offsets, grid_ticks) => vec![PerformOp::GrooveTiming {
-            offsets: pool(&offsets),
-            grid_ticks,
-        }],
-        Op::GrooveVelocity(scales, grid_ticks) => vec![PerformOp::GrooveVelocity {
-            scales: pool(&scales),
-            grid_ticks,
-        }],
-        Op::Ramp(start_scale, end_scale) => vec![
-            PerformOp::OnsetSpan,
-            PerformOp::RampVelocity {
-                start_scale,
-                end_scale,
-            },
-        ],
-        Op::Vibrato(rate_hz, depth_cents, delay_s) => vec![PerformOp::Vibrato {
-            rate_hz,
-            depth_cents,
-            delay_s,
-        }],
-        Op::NeighborVelocitySmooth(weight) => vec![PerformOp::NeighborVelocitySmooth { weight }],
-        Op::MixNeighbor(neighbor_offset, weight) => vec![
-            PerformOp::LoadVelocity {
-                register: 0,
-                neighbor_offset,
-            },
-            PerformOp::MixVelocity {
-                register: 0,
-                weight,
-            },
-        ],
-        Op::TieToPrevious(glide_s, max_gap_ticks) => vec![PerformOp::TieToPrevious {
-            glide_s,
-            max_gap_ticks,
-        }],
-        Op::SortByOnset => vec![PerformOp::SortByOnset],
-        Op::Flam(grace_offset_s, velocity_scale, ordinal) => vec![PerformOp::Flam {
-            grace_offset_s,
-            velocity_scale,
-            ordinal,
-        }],
-        Op::Roll(subdivisions, start_vel_scale, end_vel_scale, ordinal) => vec![PerformOp::Roll {
-            subdivisions,
-            start_vel_scale,
-            end_vel_scale,
-            ordinal,
-        }],
+        // Swung eighths are the swing of an eighth-note grid.
+        Op::SwingEighths(ratio) => vec![builtin::swing(ratio, BEAT / 2)],
+        Op::SwingGrid(ratio, grid_ticks) => vec![builtin::swing(ratio, grid_ticks)],
+        Op::Displace(offset_seconds) => vec![builtin::displace(offset_seconds)],
+        Op::Rubato(amount_seconds, period_beats) => {
+            vec![builtin::rubato(amount_seconds, period_beats)]
+        }
+        Op::GateScale(factor) => vec![builtin::gate_scale(factor)],
+        Op::AccentBarStart(boost) => vec![builtin::accent_bar_start(boost)],
+        Op::GrooveTiming(offsets, grid_ticks) => {
+            vec![builtin::groove_timing(&offsets, grid_ticks, &mut consts)]
+        }
+        Op::GrooveVelocity(scales, grid_ticks) => {
+            vec![builtin::groove_velocity(&scales, grid_ticks, &mut consts)]
+        }
+        Op::Ramp(start_scale, end_scale) => builtin::dynamics(start_scale, end_scale).into(),
+        Op::Vibrato(rate_hz, depth_cents, delay_s) => {
+            vec![builtin::vibrato(rate_hz, depth_cents, delay_s)]
+        }
+        Op::NeighborVelocitySmooth(weight) => vec![builtin::smooth_velocity(weight)],
+        Op::MixNeighbor(offset, weight) => vec![builtin::mix_neighbor_velocity(offset, weight)],
+        Op::TieToPrevious(glide_s, max_gap_ticks) => {
+            vec![builtin::tie_to_previous(glide_s, max_gap_ticks)]
+        }
+        Op::SortByOnset => vec![builtin::sort_by_onset()],
+        Op::Flam(grace_offset_s, velocity_scale, ordinal) => {
+            builtin::flam(grace_offset_s, velocity_scale, ordinal).into()
+        }
+        Op::Roll(subdivisions, start_vel_scale, end_vel_scale, ordinal) => {
+            builtin::roll(subdivisions, start_vel_scale, end_vel_scale, ordinal).into()
+        }
         Op::Releases(pitch_offset, velocity_scale, duration_s, ordinal) => {
-            vec![PerformOp::Releases {
-                pitch_offset,
-                velocity_scale,
-                duration_s,
-                ordinal,
-            }]
+            builtin::releases(pitch_offset, velocity_scale, duration_s, ordinal).into()
         }
-        Op::Pedal(cc, re_pedal_gap_s, half_pedal) => vec![PerformOp::Pedal {
-            cc,
-            re_pedal_gap_s,
-            half_pedal,
-        }],
+        Op::Pedal(cc, re_pedal_gap_s, half_pedal) => {
+            vec![builtin::pedal(cc, re_pedal_gap_s, half_pedal)]
+        }
     };
     PerformProgram::new(ops, consts)
 }
