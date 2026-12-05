@@ -993,13 +993,20 @@ impl ParamCtx<'_> {
         let Some(chain) = chain else {
             return self.device_by_spelling(sub, exprs);
         };
-        let matches: Vec<&ChainDevice<'_>> = chain
+        // The compiled device path (what the desk stages) decides; the written callee spelling
+        // is the fallback for paths that name no compiled device.
+        let by_path: Vec<&ChainDevice<'_>> = chain
             .iter()
-            .filter(|d| {
-                d.device.path == self.op.node_path
-                    || callee_name(d.expr).is_some_and(|n| written_name_matches(&n, sub))
-            })
+            .filter(|d| d.device.path == self.op.node_path)
             .collect();
+        let matches: Vec<&ChainDevice<'_>> = if by_path.is_empty() {
+            chain
+                .iter()
+                .filter(|d| callee_name(d.expr).is_some_and(|n| written_name_matches(&n, sub)))
+                .collect()
+        } else {
+            by_path
+        };
         let dev = match matches.as_slice() {
             [one] => *one,
             [] => {

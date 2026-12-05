@@ -319,3 +319,26 @@ fn a_literal_that_does_not_read_as_the_compiled_value_is_not_rewritten() {
         "{err:?}"
     );
 }
+
+#[test]
+fn a_device_path_from_the_topology_wins_over_a_matching_callee_spelling() {
+    let src = format!(
+        "{HEAD}track lead_trk = lead -> synth.studio() -> [fx.comp(ratio = 2), fx.comp(id = \"glue\", ratio = 3)] -> master @ -3dB\n"
+    );
+    let out = put(&src, &param("lead_trk.comp", "ratio", 2.0, 4.0)).unwrap();
+    assert!(
+        out.contains("[fx.comp(ratio = 4), fx.comp(id = \"glue\", ratio = 3)]"),
+        "{out}"
+    );
+    let out = put(&src, &param("lead_trk.glue", "ratio", 3.0, 5.0)).unwrap();
+    assert!(
+        out.contains("[fx.comp(ratio = 2), fx.comp(id = \"glue\", ratio = 5)]"),
+        "{out}"
+    );
+    // Two devices compiled under one path cannot be told apart.
+    let twins = src.replace("fx.comp(id = \"glue\", ratio = 3)", "fx.comp(ratio = 3)");
+    assert!(matches!(
+        put(&twins, &param("lead_trk.comp", "ratio", 2.0, 4.0)),
+        Err(LensEditError::DeviceAmbiguous { .. })
+    ));
+}
