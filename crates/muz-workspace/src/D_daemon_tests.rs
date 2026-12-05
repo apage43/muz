@@ -504,6 +504,48 @@ fn worker_failure_reports_signal_and_stderr_tail() -> Result<()> {
     Ok(())
 }
 
+fn sh_pool(script: &str, timeout: Duration) -> SupervisedWorkerPool {
+    SupervisedWorkerPool::new("/bin/sh", vec!["-c".into(), script.into()], timeout)
+}
+
+/// A job that leaves a child process behind (a plugin helper, a backend server) still holding
+/// the worker's output pipe must not turn into a timeout or wait for that child.
+#[test]
+fn worker_leftover_child_holding_the_pipe_does_not_stall_the_job() -> Result<()> {
+    let dir = tempdir()?;
+    let timeout = Duration::from_secs(4);
+    let answered = sh_pool(
+        r#"sleep 30 & echo '{"PluginScanCompleted":{"discovered_count":3}}'"#,
+        timeout,
+    );
+    let started = std::time::Instant::now();
+    let response = answered.try_execute(dir.path(), &DaemonRequest::Ping);
+    assert!(
+        matches!(
+            response,
+            Ok(DaemonResponse::PluginScanCompleted {
+                discovered_count: 3
+            })
+        ),
+        "{response:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+
+    // The worker dies without answering while its child keeps the pipe open: reported as the
+    // crash it is, at once, not as a timeout.
+    let crashed = sh_pool("sleep 30 & ulimit -c 0; kill -ABRT $$", timeout);
+    let started = std::time::Instant::now();
+    let failure = crashed
+        .try_execute(dir.path(), &DaemonRequest::Ping)
+        .unwrap_err();
+    assert!(
+        matches!(failure, WorkerFailure::Signal { signal, .. } if signal == libc::SIGABRT),
+        "{failure:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    Ok(())
+}
+
 #[test]
 fn error_codes_round_trip() {
     for code in [

@@ -164,9 +164,10 @@ impl SupervisedWorkerPool {
             .spawn()
             .map_err(WorkerFailure::Spawn)?;
         let stderr = StderrTail::start(child.stderr.take());
+        let pid = child.id();
         let mut child = ChildGuard(Some(child));
         let deadline = Instant::now() + self.timeout;
-        let exchanged = exchange(&mut stream, request, deadline);
+        let exchanged = exchange(&mut stream, request, deadline, || exited(pid));
         let status = child.wait_until(deadline);
         drop(child); // kills and reaps the group if the worker outlived the deadline
         let stderr_tail = stderr.finish();
@@ -218,11 +219,17 @@ impl SupervisedWorkerPool {
     }
 }
 
-/// Sends the request and reads the response until the worker closes its end.
+/// How often a response read wakes up to see whether the worker has exited.
+const EXIT_POLL: Duration = Duration::from_millis(20);
+
+/// Sends the request and reads the response: one newline-terminated frame, or whatever the
+/// worker wrote before it closed its end or exited. The end of the pipe is not waited for,
+/// because a child the job left behind may hold it open; the exit status tells the rest.
 fn exchange(
     stream: &mut UnixStream,
     request: &DaemonRequest,
     deadline: Instant,
+    mut exited: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<Vec<u8>> {
     let remaining = || {
         deadline
@@ -244,13 +251,24 @@ fn exchange(
     stream.shutdown(std::net::Shutdown::Write)?;
     let mut response = Vec::new();
     let mut buf = [0; 8192];
+    let mut worker_gone = false;
     loop {
-        stream.set_read_timeout(Some(remaining()?))?;
+        if worker_gone {
+            // Everything the worker wrote is already buffered: drain it without waiting.
+            stream.set_nonblocking(true)?;
+        } else {
+            stream.set_read_timeout(Some(remaining()?.min(EXIT_POLL)))?;
+        }
         let n = match stream.read(&mut buf) {
             Ok(n) => n,
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock) => {
-                return Err(io::ErrorKind::TimedOut.into());
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                if worker_gone {
+                    return Ok(response);
+                }
+                worker_gone = exited()?;
+                continue;
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             // The worker closed its end without reading all of its input (it answered early
             // or died): what it sent is all there is; its exit status tells the rest.
             Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(response),
@@ -263,7 +281,24 @@ fn exchange(
             return Err(io::Error::new(io::ErrorKind::InvalidData, "worker.frame"));
         }
         response.extend_from_slice(&buf[..n]);
+        if let Some(end) = response.iter().position(|&b| b == b'\n') {
+            response.truncate(end + 1);
+            return Ok(response);
+        }
     }
+}
+
+/// Whether the worker has exited, without reaping it (the process group id stays reserved
+/// until the group is killed).
+fn exited(pid: u32) -> io::Result<bool> {
+    // SAFETY: zeroed `siginfo_t` is valid; `waitid` writes it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
+    if unsafe { libc::waitid(libc::P_PID, pid, &mut info, flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `si_pid` is valid to read after a successful `waitid`.
+    Ok(unsafe { info.si_pid() } != 0)
 }
 
 /// Collects the last `STDERR_TAIL` bytes of the worker's stderr on a helper thread.
@@ -313,14 +348,7 @@ impl ChildGuard {
         loop {
             // Detect exit without reaping, so the process group id cannot be reused before
             // the group is killed below.
-            // SAFETY: zeroed `siginfo_t` is valid; `waitid` writes it.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let flags = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
-            if unsafe { libc::waitid(libc::P_PID, pid, &mut info, flags) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: `si_pid` is valid to read after a successful `waitid`.
-            if unsafe { info.si_pid() } != 0 {
+            if exited(pid)? {
                 break;
             }
             if Instant::now() >= deadline {
@@ -380,5 +408,10 @@ pub fn worker_main_with(job: impl FnOnce(DaemonRequest) -> Result<DaemonResponse
                 .unwrap_or_default(),
         },
     };
-    Ok(serde_json::to_writer(io::stdout().lock(), &response)?)
+    // One newline-terminated frame: the supervisor stops reading at the newline.
+    let mut frame = serde_json::to_vec(&response)?;
+    frame.push(b'\n');
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(&frame)?;
+    Ok(stdout.flush()?)
 }
