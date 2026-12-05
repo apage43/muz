@@ -6,7 +6,7 @@
 mod E_graph_support;
 use E_graph_support::*;
 use muz_graph::{GraphExecutor, LiveMixOverride, WorkerSetup};
-use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob, SnapshotError};
+use muz_rt::{AudioBlock, AudioKernel, ProcessStatus, SnapshotBlob, SnapshotError};
 use muz_types::*;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, mpsc};
@@ -33,11 +33,12 @@ impl AudioKernel for Dc {
         RenderHorizon::ExactFiniteHistory { frames: 0 }
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) -> ProcessStatus {
         for i in 0..audio.frames {
             audio.outputs[0][i] = 0.5;
             audio.outputs[1][i] = 0.5;
         }
+        ProcessStatus::SOUNDING
     }
 }
 
@@ -80,13 +81,14 @@ impl AudioKernel for SnapDelay {
         self.ring.fill(0.);
         self.cursor = 0;
     }
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], audio: &mut AudioBlock<'_>) -> ProcessStatus {
         for i in 0..audio.frames {
             let out = std::mem::replace(&mut self.ring[self.cursor], audio.inputs[0][i]);
             self.cursor = (self.cursor + 1) % self.ring.len();
             audio.outputs[0][i] = out;
             audio.outputs[1][i] = out;
         }
+        ProcessStatus::SOUNDING
     }
 }
 
@@ -118,7 +120,7 @@ impl AudioKernel for Level {
     fn reset(&mut self, _: u32) {
         self.level = 0.;
     }
-    fn process(&mut self, _: TransportSlice, events: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+    fn process(&mut self, _: TransportSlice, events: &[GestureEvent], audio: &mut AudioBlock<'_>) -> ProcessStatus {
         let mut next = events.iter().peekable();
         for i in 0..audio.frames {
             while let Some(event) = next.next_if(|e| e.sample_offset as usize <= i) {
@@ -129,6 +131,7 @@ impl AudioKernel for Level {
             audio.outputs[0][i] = audio.inputs[0][i] * self.level;
             audio.outputs[1][i] = audio.inputs[1][i] * self.level;
         }
+        ProcessStatus::SOUNDING
     }
 }
 

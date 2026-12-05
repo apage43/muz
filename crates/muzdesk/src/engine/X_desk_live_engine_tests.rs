@@ -3,6 +3,7 @@
 //! sampled CPU meters and real-time setup of the DSP threads. Nothing reaches a device.
 
 use super::*;
+use muz_rt::ProcessStatus;
 
 const HELD_PIECE: &str = r#"piece desk_live_held
 meter 4/4
@@ -279,7 +280,12 @@ impl AudioKernel for Exploding {
         RenderHorizon::ExactFiniteHistory { frames: 0 }
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], _: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        _: &mut AudioBlock<'_>,
+    ) -> ProcessStatus {
         panic!("synthetic kernel failure");
     }
 }
@@ -305,11 +311,17 @@ impl AudioKernel for Busy {
         RenderHorizon::ExactFiniteHistory { frames: 0 }
     }
     fn reset(&mut self, _: u32) {}
-    fn process(&mut self, _: TransportSlice, _: &[GestureEvent], _: &mut AudioBlock<'_>) {
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        _: &mut AudioBlock<'_>,
+    ) -> ProcessStatus {
         let until = Instant::now() + Duration::from_micros(300);
         while Instant::now() < until {
             std::hint::spin_loop();
         }
+        ProcessStatus::SOUNDING
     }
 }
 

@@ -245,7 +245,6 @@ fn synth_piece() -> (SessionTopology, GestureSchedule) {
         output_bus: "master".into(),
         send_gain_db: 0.,
         pan: 0.,
-        mute: false,
         solo: false,
         extra_sends: vec![],
     });
@@ -426,8 +425,9 @@ fn X_kernels_captures_do_not_change_where_the_tail_stops() {
     assert_eq!(master_only.tail_frames, u64::from(RATE) / 2);
 
     let (_, mut exec) = hidden_drone();
-    let mut stems = BTreeMap::new();
-    let mut nodes = BTreeMap::from([(NodeId(1), Default::default())]);
+    let mut stems: BTreeMap<String, muz_graph::StereoBuffer> = BTreeMap::new();
+    let mut nodes: BTreeMap<NodeId, muz_graph::StereoBuffer> =
+        BTreeMap::from([(NodeId(1), Default::default())]);
     let captured = exec
         .render_exact(
             &schedule,
