@@ -2,7 +2,7 @@ use crate::{
     engine::{Engine, Unit},
     fx::FilterState,
     mono::{HeldNotes, is_mono},
-    patch_jit::Native,
+    patch_jit::{Arenas, Frame, JitReport, JitStage, Native},
     processor::Ramp,
     state::State,
 };
@@ -224,9 +224,12 @@ fn node(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatchError {
     InvalidProgram,
+    /// The host has no native code generator.
     UnsupportedTarget,
+    /// Native code generation stopped at the named stage.
+    Jit(JitStage),
 }
-fn validate(p: &PatchProgram) -> Result<(), PatchError> {
+pub(crate) fn validate(p: &PatchProgram) -> Result<(), PatchError> {
     use PatchOp::*;
     let len = p.ops.len();
     if len > 65536 || usize::from(p.out_left) >= len || usize::from(p.out_right) >= len {
@@ -406,13 +409,16 @@ fn validate(p: &PatchProgram) -> Result<(), PatchError> {
     Ok(())
 }
 
+// Evaluates every instruction of one voice for one sample into `r`.
 pub(crate) trait Backend: Send {
-    fn try_step(&self, r: &mut [f32], frame: &mut StepContext<'_>) -> bool;
+    fn step(&self, r: &mut [f32], frame: &mut StepContext<'_>);
 }
 pub struct Interpreter;
 impl Backend for Interpreter {
-    fn try_step(&self, _: &mut [f32], _: &mut StepContext<'_>) -> bool {
-        false
+    fn step(&self, r: &mut [f32], frame: &mut StepContext<'_>) {
+        for i in 0..r.len() {
+            r[i] = frame.eval(i, r);
+        }
     }
 }
 
@@ -440,7 +446,7 @@ state!(
     }
 );
 state!(
-    struct NodeState {
+    pub(crate) struct NodeState {
         position: f64,
         data: [f32; 6],
     }
@@ -835,6 +841,26 @@ impl Zone {
 fn finite(x: f32) -> f32 {
     if x.is_finite() { x } else { 0. }
 }
+// The comparison forms below fix the sign of a zero result, which `f32::min`
+// and `f32::max` leave open, so every backend agrees bit for bit.
+#[inline]
+pub(crate) fn non_negative(x: f32) -> f32 {
+    if x > 0. { x } else { 0. }
+}
+// Equal bounds, including zeros of either sign, both resolve to `lo`.
+#[inline]
+pub(crate) fn clamp_bounds(lo: f32, hi: f32) -> (f32, f32) {
+    (if hi < lo { hi } else { lo }, if hi > lo { hi } else { lo })
+}
+#[inline]
+pub(crate) fn segment_seconds(seconds: f32) -> f64 {
+    f64::from(finite(seconds).max(0.))
+}
+// Normalizes the exponential segment curve to reach one at the segment end.
+#[inline]
+pub(crate) fn exponential_curve_scale() -> f32 {
+    -(-5f32).exp_m1()
+}
 #[inline]
 fn advance_phase(phase: f32, step: f32) -> f32 {
     let next = phase + step;
@@ -936,7 +962,7 @@ fn envelope(
             }
             return *value;
         };
-        let frames = f64::from(finite(seconds).max(0.)) * f64::from(rate);
+        let frames = segment_seconds(seconds) * f64::from(rate);
         let frames = frames.round();
         if frames == 0. {
             *value = target;
@@ -948,7 +974,7 @@ fn envelope(
         let t = (state.position / frames).min(1.) as f32;
         let t = match curve.round() as u32 {
             1 => t * t * (3. - 2. * t),
-            2 => -(-5. * t).exp_m1() / -(-5f32).exp_m1(),
+            2 => -(-5. * t).exp_m1() / exponential_curve_scale(),
             _ => t,
         };
         *value = *start + (target - *start) * t;
@@ -993,8 +1019,40 @@ impl StepContext<'_> {
         self.p.ops.len()
     }
 
-    pub(crate) fn note(&self) -> [f32; 4] {
-        self.c.note
+    // Raw views of this voice for native code. Call `refresh` after any use of
+    // `self` so the arena pointers are derived again.
+    pub(crate) fn native_frame(&mut self) -> Frame {
+        Frame {
+            state: self.s.as_mut_ptr(),
+            nodes: self.nodes.as_mut_ptr(),
+            params: self.params.as_ptr(),
+            expression: self.c.expression.as_ptr(),
+            note: self.c.note,
+            target: self.c.target,
+            age: self.c.age,
+            beats: self.c.beats,
+            seconds: self.c.seconds,
+            tempo: self.c.tempo,
+            input: self.c.input,
+            voice_age: self.c.voice_age as f32,
+            voice: u32::from(self.c.voice),
+            scratch: [0.; 2],
+        }
+    }
+
+    pub(crate) fn refresh(&mut self, frame: &mut Frame) {
+        frame.state = self.s.as_mut_ptr();
+        frame.nodes = self.nodes.as_mut_ptr();
+    }
+
+    pub(crate) fn arenas(&self, regs: usize) -> Arenas {
+        Arenas {
+            regs,
+            state: self.s.len(),
+            nodes: self.nodes.len(),
+            params: self.params.len(),
+            expression: self.c.expression.len(),
+        }
     }
 
     pub(crate) fn eval(&mut self, i: usize, r: &[f32]) -> f32 {
@@ -1294,8 +1352,8 @@ impl StepContext<'_> {
                 st[1]
             }
             Clamp { src, min, max } => {
-                let (lo, hi) = (finite(at(min)), finite(at(max)));
-                at(src).clamp(lo.min(hi), lo.max(hi))
+                let (lo, hi) = clamp_bounds(finite(at(min)), finite(at(max)));
+                at(src).clamp(lo, hi)
             }
             Abs(x) => at(x).abs(),
             Recip(x) => {
@@ -1307,7 +1365,7 @@ impl StepContext<'_> {
             }
             Exp2(x) => at(x).clamp(-100., 100.).exp2(),
             Log2(x) => at(x).max(1e-20).log2(),
-            Sqrt(x) => at(x).max(0.).sqrt(),
+            Sqrt(x) => non_negative(at(x)).sqrt(),
             ZoneReader { channel, speed, .. } => {
                 let state = &mut nodes[plan.slots[i]];
                 if state.data[1] == 0. {
@@ -1589,7 +1647,7 @@ pub type PatchJitKernel = PatchKernel<Native>;
 impl VoicePatchKernel {
     pub fn new(id: NodeId, rate: u32, p: PatchProgram) -> Result<Self, PatchError> {
         validate(&p)?;
-        Ok(build(id, rate, p, Interpreter, VoiceMode::Poly))
+        build(id, rate, p, VoiceMode::Poly, |_, _| Ok(Interpreter))
     }
 }
 impl PatchJitKernel {
@@ -1604,8 +1662,14 @@ impl PatchJitKernel {
         mode: VoiceMode,
     ) -> Result<Self, PatchError> {
         validate(&p)?;
-        let native = Native::compile(&p);
-        Ok(build(id, rate, p, native, mode))
+        build(id, rate, p, mode, |p, plan| {
+            Native::compile(p, &plan.slots, plan.nodes)
+        })
+    }
+
+    /// How this program's instructions were lowered to native code.
+    pub fn jit_report(&self) -> JitReport {
+        self.0.unit.backend.report()
     }
 }
 #[allow(private_bounds)]
@@ -1706,15 +1770,16 @@ fn build<B: Backend>(
     id: NodeId,
     rate: u32,
     p: PatchProgram,
-    backend: B,
     mode: VoiceMode,
-) -> PatchKernel<B> {
+    backend: impl FnOnce(&PatchProgram, &Plan) -> Result<B, PatchError>,
+) -> Result<PatchKernel<B>, PatchError> {
     let factor = match p.oversample {
         2 => 2,
         4 => 4,
         _ => 1,
     };
     let plan = Plan::new(&p, rate.saturating_mul(factor));
+    let backend = backend(&p, &plan)?;
     let mut fft = FftPlanner::new();
     let assets = Assets {
         waves: p
@@ -1787,7 +1852,7 @@ fn build<B: Backend>(
     let memory = vec![0.; voices * plan.stride];
     let nodes = vec![NodeState::default(); voices * plan.nodes];
     let regs = vec![0.; p.ops.len()];
-    PatchKernel(Engine::build(
+    Ok(PatchKernel(Engine::build(
         id,
         rate,
         Patch {
@@ -1829,7 +1894,7 @@ fn build<B: Backend>(
             },
         },
         vec![0.; count],
-    ))
+    )))
 }
 
 impl<B: Backend> Patch<B> {
@@ -1944,11 +2009,7 @@ impl<B: Backend> Patch<B> {
                     gains: n.gains,
                 },
             };
-            if !self.backend.try_step(&mut self.regs, &mut frame) {
-                for i in 0..self.regs.len() {
-                    self.regs[i] = frame.eval(i, &self.regs);
-                }
-            }
+            self.backend.step(&mut self.regs, &mut frame);
             frame.finish(&self.regs);
             let mut gains = if self.program.is_fx { [1.; 2] } else { n.gains };
             if n.choke_total != 0 {

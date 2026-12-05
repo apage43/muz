@@ -226,9 +226,11 @@ impl Tiles {
                 }
                 Clamp { src, min, max } => {
                     for (k, v) in dest.iter_mut().enumerate() {
-                        let lo = finite(prior[min as usize][k]);
-                        let hi = finite(prior[max as usize][k]);
-                        *v = prior[src as usize][k].clamp(lo.min(hi), lo.max(hi));
+                        let (lo, hi) = clamp_bounds(
+                            finite(prior[min as usize][k]),
+                            finite(prior[max as usize][k]),
+                        );
+                        *v = prior[src as usize][k].clamp(lo, hi);
                     }
                 }
                 FilterSvfLp {

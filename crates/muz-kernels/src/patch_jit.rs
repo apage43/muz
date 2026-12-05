@@ -1,18 +1,91 @@
-use crate::patch_interp::{Backend, PatchError, StepContext};
+//! Cranelift backend for patch programs.
+//!
+//! Pure and simple-state instructions are emitted as native code that reads and
+//! writes the per-voice arenas the interpreter snapshots, so the two backends
+//! exchange state freely. Each lowering mirrors the interpreter's operation
+//! order exactly; transcendental functions reach the same maths-library entry
+//! points. Instructions that own tables, sample data or delay memory call back
+//! into the interpreter and are counted in [`JitReport`].
+
+use crate::patch_interp::{
+    Backend, NodeState, PatchError, StepContext, exponential_curve_scale, segment_seconds, validate,
+};
 use cranelift_codegen::{
-    ir::{AbiParam, InstBuilder, MemFlagsData, types},
+    ir::{
+        AbiParam, BlockArg, FuncRef, InstBuilder, MemFlagsData, Type, Value,
+        condcodes::{FloatCC, IntCC},
+        types,
+    },
     settings::{self, Configurable},
 };
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module, default_libcall_names};
 use muz_types::{PatchOp, PatchProgram};
-use std::ffi::c_void;
+use std::{
+    f32::consts::{PI, TAU},
+    ffi::c_void,
+    mem::{offset_of, size_of},
+};
 
-type Step = unsafe extern "C" fn(*mut f32, *mut c_void, *const f32, f32, f32, f32);
+const F32: Type = types::F32;
+const F64: Type = types::F64;
+const I32: Type = types::I32;
+const NO_ARGS: &[BlockArg] = &[];
+
+/// Where native compilation of a validated program stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JitStage {
+    Settings,
+    Declare,
+    Define,
+    Finalize,
+}
+
+/// How a compiled program's instructions were lowered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JitReport {
+    /// Instructions emitted as native code, including direct maths-library calls.
+    pub native_ops: usize,
+    /// Instructions that call back into the interpreter once per sample.
+    pub interpreted_ops: usize,
+}
+
+// One voice's view of a sample, shared with native code by fixed offsets.
+#[repr(C)]
+pub(crate) struct Frame {
+    pub(crate) state: *mut f32,
+    pub(crate) nodes: *mut NodeState,
+    pub(crate) params: *const f32,
+    pub(crate) expression: *const f32,
+    pub(crate) note: [f32; 4],
+    pub(crate) target: f32,
+    pub(crate) age: f32,
+    pub(crate) beats: f32,
+    pub(crate) seconds: f32,
+    pub(crate) tempo: f32,
+    pub(crate) input: [f32; 2],
+    pub(crate) voice_age: f32,
+    pub(crate) voice: u32,
+    pub(crate) scratch: [f32; 2],
+}
+
+// Element counts of the arenas a compiled program addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Arenas {
+    pub(crate) regs: usize,
+    pub(crate) state: usize,
+    pub(crate) nodes: usize,
+    pub(crate) params: usize,
+    pub(crate) expression: usize,
+}
+
+type Step = unsafe extern "C" fn(*mut f32, *mut c_void, *mut Frame);
 pub struct Native {
     module: Option<JITModule>,
-    step: Option<Step>,
+    step: Step,
+    arenas: Arenas,
+    report: JitReport,
 }
 impl Drop for Native {
     fn drop(&mut self) {
@@ -22,117 +95,1226 @@ impl Drop for Native {
         }
     }
 }
-unsafe extern "C" fn run_node(frame: *mut c_void, regs: *const f32, index: usize) -> f32 {
-    // The private entry point receives these disjoint arenas from try_step.
+
+unsafe extern "C" fn run_node(
+    ctx: *mut c_void,
+    regs: *const f32,
+    index: usize,
+    frame: *mut Frame,
+) -> f32 {
+    // The private entry point receives these disjoint arenas from `step`.
     // It only reads registers written by preceding instructions.
     unsafe {
-        let frame = &mut *frame.cast::<StepContext<'_>>();
-        frame.eval(index, std::slice::from_raw_parts(regs, frame.len()))
+        let ctx = &mut *ctx.cast::<StepContext<'_>>();
+        let value = ctx.eval(index, std::slice::from_raw_parts(regs, ctx.len()));
+        ctx.refresh(&mut *frame);
+        value
     }
 }
-impl Native {
-    pub(crate) fn compile(p: &PatchProgram) -> Self {
-        Self::compile_inner(p).unwrap_or(Self {
-            module: None,
-            step: None,
-        })
-    }
 
-    fn compile_inner(p: &PatchProgram) -> Result<Self, PatchError> {
-        let err = |_| PatchError::UnsupportedTarget;
+// The interpreter reaches the platform maths library through these `f32`
+// methods. Native code calls the same entry points, which keeps transcendental
+// results bit-identical between the backends.
+#[derive(Clone, Copy)]
+enum Math {
+    Tanh,
+    Sin,
+    Tan,
+    Exp,
+    ExpM1,
+    Exp2,
+    Log2,
+}
+extern "C" fn math_tanh(x: f32) -> f32 {
+    x.tanh()
+}
+extern "C" fn math_sin(x: f32) -> f32 {
+    x.sin()
+}
+extern "C" fn math_tan(x: f32) -> f32 {
+    x.tan()
+}
+extern "C" fn math_exp(x: f32) -> f32 {
+    x.exp()
+}
+extern "C" fn math_exp_m1(x: f32) -> f32 {
+    x.exp_m1()
+}
+extern "C" fn math_exp2(x: f32) -> f32 {
+    x.exp2()
+}
+extern "C" fn math_log2(x: f32) -> f32 {
+    x.log2()
+}
+unsafe extern "C" fn math_sin_cos(x: f32, out: *mut f32) {
+    let (sin, cos) = x.sin_cos();
+    // `out` addresses the two scratch slots of the caller's frame.
+    unsafe {
+        out.write(sin);
+        out.add(1).write(cos);
+    }
+}
+const MATH: [&str; 7] = [
+    "mz_tanh", "mz_sin", "mz_tan", "mz_exp", "mz_expm1", "mz_exp2", "mz_log2",
+];
+
+#[cfg(test)]
+thread_local! {
+    // Forces the named stage to fail so tests can observe the reported outcome.
+    pub(crate) static FAIL_AT: std::cell::Cell<Option<JitStage>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn stage<T, E>(stage: JitStage, result: Result<T, E>) -> Result<T, PatchError> {
+    #[cfg(test)]
+    if FAIL_AT.get() == Some(stage) {
+        return Err(PatchError::Jit(stage));
+    }
+    result.map_err(|_| PatchError::Jit(stage))
+}
+
+impl Native {
+    // `slots` and `nodes` are the per-instruction node indices and node count
+    // of the plan the program runs under.
+    pub(crate) fn compile(
+        p: &PatchProgram,
+        slots: &[usize],
+        nodes: usize,
+    ) -> Result<Self, PatchError> {
+        validate(p)?;
+        if slots.len() != p.ops.len()
+            || p.ops
+                .iter()
+                .zip(slots)
+                .any(|(op, &slot)| uses_node(op) && slot >= nodes)
+        {
+            return Err(PatchError::InvalidProgram);
+        }
         let mut flags = settings::builder();
-        flags.set("use_colocated_libcalls", "false").map_err(err)?;
-        flags.set("opt_level", "speed").map_err(err)?;
-        flags.set("is_pic", "false").map_err(err)?;
-        let isa = cranelift_native::builder()
-            .map_err(|_| PatchError::UnsupportedTarget)?
-            .finish(settings::Flags::new(flags))
-            .map_err(|_| PatchError::UnsupportedTarget)?;
+        for (name, value) in [
+            ("use_colocated_libcalls", "false"),
+            ("opt_level", "speed"),
+            ("is_pic", "false"),
+        ] {
+            stage(JitStage::Settings, flags.set(name, value))?;
+        }
+        let isa = stage(
+            JitStage::Settings,
+            cranelift_native::builder()
+                .map_err(|_| PatchError::UnsupportedTarget)?
+                .finish(settings::Flags::new(flags)),
+        )?;
         let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
         builder.symbol("mz_node", run_node as *const u8);
+        builder.symbol("mz_sin_cos", math_sin_cos as *const u8);
+        let entries: [extern "C" fn(f32) -> f32; 7] = [
+            math_tanh,
+            math_sin,
+            math_tan,
+            math_exp,
+            math_exp_m1,
+            math_exp2,
+            math_log2,
+        ];
+        for (name, entry) in MATH.into_iter().zip(entries) {
+            builder.symbol(name, entry as *const u8);
+        }
         let mut module = JITModule::new(builder);
         let ptr = module.target_config().pointer_type();
-        let f = types::F32;
         let mut sig = module.make_signature();
-        sig.params
-            .extend([ptr, ptr, ptr, f, f, f].map(AbiParam::new));
+        sig.params.extend([ptr, ptr, ptr].map(AbiParam::new));
         let mut helper = module.make_signature();
-        helper.params.extend([ptr, ptr, ptr].map(AbiParam::new));
-        helper.returns.push(AbiParam::new(f));
-        let fail = |_| PatchError::UnsupportedTarget;
-        let cb = module
-            .declare_function("mz_node", Linkage::Import, &helper)
-            .map_err(fail)?;
-        let entry = module
-            .declare_function("step", Linkage::Local, &sig)
-            .map_err(fail)?;
+        helper
+            .params
+            .extend([ptr, ptr, ptr, ptr].map(AbiParam::new));
+        helper.returns.push(AbiParam::new(F32));
+        let mut unary = module.make_signature();
+        unary.params.push(AbiParam::new(F32));
+        unary.returns.push(AbiParam::new(F32));
+        let mut pair = module.make_signature();
+        pair.params.extend([F32, ptr].map(AbiParam::new));
+        let mut import = |name: &str, signature| {
+            stage(
+                JitStage::Declare,
+                module.declare_function(name, Linkage::Import, signature),
+            )
+        };
+        let callback = import("mz_node", &helper)?;
+        let sin_cos = import("mz_sin_cos", &pair)?;
+        let mut math = Vec::with_capacity(MATH.len());
+        for name in MATH {
+            math.push(import(name, &unary)?);
+        }
+        let entry = stage(
+            JitStage::Declare,
+            module.declare_function("step", Linkage::Local, &sig),
+        )?;
         let mut ctx = module.make_context();
         ctx.func.signature = sig;
-        let callback = module.declare_func_in_func(cb, &mut ctx.func);
+        let callback = module.declare_func_in_func(callback, &mut ctx.func);
+        let sin_cos = module.declare_func_in_func(sin_cos, &mut ctx.func);
+        let math: Vec<_> = math
+            .into_iter()
+            .map(|id| module.declare_func_in_func(id, &mut ctx.func))
+            .collect();
         let mut fc = FunctionBuilderContext::new();
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fc);
         let block = b.create_block();
         b.switch_to_block(block);
         b.append_block_params_for_function_params(block);
         let args = b.block_params(block).to_vec();
+        let mem = MemFlagsData::trusted();
+        let field = |b: &mut FunctionBuilder<'_>, ty, offset: usize| {
+            b.ins().load(ty, mem, args[2], offset as i32)
+        };
+        let scalar = |b: &mut FunctionBuilder<'_>, offset: usize| field(b, F32, offset);
+        let note = offset_of!(Frame, note);
+        let input = offset_of!(Frame, input);
+        let mut g = Gen {
+            mem,
+            ptr,
+            slots,
+            math,
+            sin_cos,
+            callback,
+            regs: args[0],
+            ctx: args[1],
+            frame: args[2],
+            state: field(&mut b, ptr, offset_of!(Frame, state)),
+            nodes: field(&mut b, ptr, offset_of!(Frame, nodes)),
+            params: field(&mut b, ptr, offset_of!(Frame, params)),
+            expression: field(&mut b, ptr, offset_of!(Frame, expression)),
+            freq: scalar(&mut b, note),
+            velocity: scalar(&mut b, note + 4),
+            gate: scalar(&mut b, note + 8),
+            rate: scalar(&mut b, note + 12),
+            target: scalar(&mut b, offset_of!(Frame, target)),
+            age: scalar(&mut b, offset_of!(Frame, age)),
+            beats: scalar(&mut b, offset_of!(Frame, beats)),
+            seconds: scalar(&mut b, offset_of!(Frame, seconds)),
+            tempo: scalar(&mut b, offset_of!(Frame, tempo)),
+            input: [scalar(&mut b, input), scalar(&mut b, input + 4)],
+            voice_age: scalar(&mut b, offset_of!(Frame, voice_age)),
+            voice: field(&mut b, I32, offset_of!(Frame, voice)),
+            b,
+        };
         let mut regs = Vec::with_capacity(p.ops.len());
-        let flags = MemFlagsData::trusted();
+        let mut report = JitReport {
+            native_ops: 0,
+            interpreted_ops: 0,
+        };
         for (i, op) in p.ops.iter().enumerate() {
-            use PatchOp::*;
-            let at = |j: u16| regs[j as usize];
-            let value = match op {
-                &Const(v) => b.ins().f32const(v),
-                &Param(idx) => b.ins().load(f, flags, args[2], i32::from(idx.0) * 4),
-                NoteFreq => args[3],
-                NoteVelocity => args[4],
-                NoteGate => args[5],
-                &DetuneRatio { cents } => b.ins().f32const(2f32.powf(cents / 1200.)),
-                &Add(a, c) => b.ins().fadd(at(a), at(c)),
-                &Sub(a, c) => b.ins().fsub(at(a), at(c)),
-                &Mul(a, c) => b.ins().fmul(at(a), at(c)),
-                &Div(a, c) => b.ins().fdiv(at(a), at(c)),
-                &Abs(a) => b.ins().fabs(at(a)),
-                _ => {
-                    let index = b.ins().iconst(ptr, i as i64);
-                    let call = b.ins().call(callback, &[args[1], args[0], index]);
-                    b.inst_results(call)[0]
+            let value = match g.lower(i, op, &regs) {
+                Some(value) => {
+                    report.native_ops += 1;
+                    value
+                }
+                None => {
+                    report.interpreted_ops += 1;
+                    g.interpret(i)
                 }
             };
-            b.ins().store(flags, value, args[0], (i * 4) as i32);
+            g.b.ins().store(mem, value, g.regs, (i * 4) as i32);
             regs.push(value);
         }
-        b.ins().return_(&[]);
-        b.seal_all_blocks();
-        b.finalize(module.target_config());
-        module.define_function(entry, &mut ctx).map_err(fail)?;
-        module.finalize_definitions().map_err(fail)?;
+        g.b.ins().return_(&[]);
+        g.b.seal_all_blocks();
+        g.b.finalize(module.target_config());
+        stage(JitStage::Define, module.define_function(entry, &mut ctx))?;
+        stage(JitStage::Finalize, module.finalize_definitions())?;
         // The entry signature above uses the native C calling convention.
         let step =
             unsafe { std::mem::transmute::<*const u8, Step>(module.get_finalized_function(entry)) };
+        let count = |index: fn(&PatchOp) -> Option<usize>| {
+            p.ops.iter().filter_map(index).max().map_or(0, |i| i + 1)
+        };
         Ok(Self {
             module: Some(module),
-            step: Some(step),
+            step,
+            arenas: Arenas {
+                regs: p.ops.len(),
+                state: usize::from(p.state_f32_slots),
+                nodes,
+                params: count(|op| match op {
+                    PatchOp::Param(idx) => Some(usize::from(idx.0)),
+                    _ => None,
+                }),
+                expression: count(|op| match op {
+                    PatchOp::NoteExpr { slot } => Some(usize::from(*slot)),
+                    _ => None,
+                }),
+            },
+            report,
         })
+    }
+
+    pub(crate) fn report(&self) -> JitReport {
+        self.report
     }
 }
 impl Backend for Native {
-    fn try_step(&self, r: &mut [f32], frame: &mut StepContext<'_>) -> bool {
-        let Some(step) = self.step else {
-            return false;
-        };
-        let [freq, vel, gate, _] = frame.note();
-        let params = frame.params.as_ptr();
-        // The code and these pre-sized arenas belong to the same validated program.
+    fn step(&self, r: &mut [f32], frame: &mut StepContext<'_>) {
+        let need = self.arenas;
+        let have = frame.arenas(r.len());
+        // The code addresses these arenas by offsets fixed at compile time.
+        assert!(
+            have.regs == need.regs
+                && have.state >= need.state
+                && have.nodes >= need.nodes
+                && have.params >= need.params
+                && have.expression >= need.expression,
+            "patch arenas do not match the compiled program"
+        );
+        let mut native = frame.native_frame();
+        // The code and these checked arenas belong to the same validated program.
         unsafe {
-            step(
+            (self.step)(
                 r.as_mut_ptr(),
                 (frame as *mut StepContext<'_>).cast(),
-                params,
-                freq,
-                vel,
-                gate,
+                &mut native,
             )
         }
-        true
     }
 }
+
+// Natively lowered instructions that keep state in a plan node.
+fn uses_node(op: &PatchOp) -> bool {
+    use PatchOp::*;
+    matches!(
+        op,
+        Osc { .. }
+            | OscTriangle { .. }
+            | Resonator { .. }
+            | FilterNotch { .. }
+            | Mseg { .. }
+            | Slew { .. }
+            | Hold { .. }
+            | KeysHeld { .. }
+    )
+}
+
+struct Gen<'a> {
+    b: FunctionBuilder<'a>,
+    mem: MemFlagsData,
+    ptr: Type,
+    slots: &'a [usize],
+    math: Vec<FuncRef>,
+    sin_cos: FuncRef,
+    callback: FuncRef,
+    regs: Value,
+    ctx: Value,
+    frame: Value,
+    state: Value,
+    nodes: Value,
+    params: Value,
+    expression: Value,
+    freq: Value,
+    velocity: Value,
+    gate: Value,
+    rate: Value,
+    target: Value,
+    age: Value,
+    beats: Value,
+    seconds: Value,
+    tempo: Value,
+    input: [Value; 2],
+    voice_age: Value,
+    voice: Value,
+}
+
+impl Gen<'_> {
+    fn k(&mut self, x: f32) -> Value {
+        self.b.ins().f32const(x)
+    }
+    fn add(&mut self, a: Value, b: Value) -> Value {
+        self.b.ins().fadd(a, b)
+    }
+    fn sub(&mut self, a: Value, b: Value) -> Value {
+        self.b.ins().fsub(a, b)
+    }
+    fn mul(&mut self, a: Value, b: Value) -> Value {
+        self.b.ins().fmul(a, b)
+    }
+    fn div(&mut self, a: Value, b: Value) -> Value {
+        self.b.ins().fdiv(a, b)
+    }
+    fn neg(&mut self, a: Value) -> Value {
+        self.b.ins().fneg(a)
+    }
+    fn scale(&mut self, k: f32, a: Value) -> Value {
+        let k = self.k(k);
+        self.mul(k, a)
+    }
+    fn lt(&mut self, a: Value, b: Value) -> Value {
+        self.b.ins().fcmp(FloatCC::LessThan, a, b)
+    }
+    fn gt(&mut self, a: Value, b: Value) -> Value {
+        self.b.ins().fcmp(FloatCC::GreaterThan, a, b)
+    }
+    fn ge(&mut self, a: Value, b: Value) -> Value {
+        self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, a, b)
+    }
+    fn eq(&mut self, a: Value, b: Value) -> Value {
+        self.b.ins().fcmp(FloatCC::Equal, a, b)
+    }
+    fn is_zero(&mut self, a: Value) -> Value {
+        let zero = self.k(0.);
+        self.eq(a, zero)
+    }
+    fn sel(&mut self, c: Value, a: Value, b: Value) -> Value {
+        self.b.ins().select(c, a, b)
+    }
+    fn call(&mut self, f: Math, x: Value) -> Value {
+        let call = self.b.ins().call(self.math[f as usize], &[x]);
+        self.b.inst_results(call)[0]
+    }
+
+    // `if x.is_finite() { x } else { 0. }`
+    fn finite(&mut self, x: Value) -> Value {
+        let magnitude = self.b.ins().fabs(x);
+        let inf = self.k(f32::INFINITY);
+        let ok = self.lt(magnitude, inf);
+        let zero = self.k(0.);
+        self.sel(ok, x, zero)
+    }
+    // `f32::clamp`: a NaN input passes through.
+    fn clamp(&mut self, x: Value, lo: Value, hi: Value) -> Value {
+        let below = self.lt(x, lo);
+        let x = self.sel(below, lo, x);
+        let above = self.gt(x, hi);
+        self.sel(above, hi, x)
+    }
+    fn clamp_k(&mut self, x: Value, lo: f32, hi: f32) -> Value {
+        let (lo, hi) = (self.k(lo), self.k(hi));
+        self.clamp(x, lo, hi)
+    }
+    // `if x > lo { x } else { lo }`
+    fn at_least(&mut self, x: Value, lo: f32) -> Value {
+        let lo = self.k(lo);
+        let above = self.gt(x, lo);
+        self.sel(above, x, lo)
+    }
+    // `f32::fract`
+    fn fract(&mut self, x: Value) -> Value {
+        let whole = self.b.ins().trunc(x);
+        self.sub(x, whole)
+    }
+    // `x.rem_euclid(1.)`. The remainder by one is exact and keeps the sign of `x`.
+    fn rem_euclid_one(&mut self, x: Value) -> Value {
+        let fract = self.fract(x);
+        let rem = self.b.ins().fcopysign(fract, x);
+        let zero = self.k(0.);
+        let negative = self.lt(rem, zero);
+        let one = self.k(1.);
+        let wrapped = self.add(rem, one);
+        self.sel(negative, wrapped, rem)
+    }
+
+    fn state_offset(slot: u16, k: usize) -> i32 {
+        ((usize::from(slot) + k) * 4) as i32
+    }
+    fn load_state(&mut self, slot: u16, k: usize) -> Value {
+        let offset = Self::state_offset(slot, k);
+        self.b.ins().load(F32, self.mem, self.state, offset)
+    }
+    fn store_state(&mut self, slot: u16, k: usize, value: Value) {
+        let offset = Self::state_offset(slot, k);
+        self.b.ins().store(self.mem, value, self.state, offset);
+    }
+    fn node_offset(&self, i: usize, k: usize) -> i32 {
+        (self.slots[i] * size_of::<NodeState>() + offset_of!(NodeState, data) + k * 4) as i32
+    }
+    fn load_node(&mut self, i: usize, k: usize) -> Value {
+        let offset = self.node_offset(i, k);
+        self.b.ins().load(F32, self.mem, self.nodes, offset)
+    }
+    fn store_node(&mut self, i: usize, k: usize, value: Value) {
+        let offset = self.node_offset(i, k);
+        self.b.ins().store(self.mem, value, self.nodes, offset);
+    }
+
+    // `(finite(hz) / rate).clamp(0., max)`
+    fn phase_step(&mut self, hz: Value, max: f32) -> Value {
+        let hz = self.finite(hz);
+        let step = self.div(hz, self.rate);
+        self.clamp_k(step, 0., max)
+    }
+    fn advance_phase(&mut self, phase: Value, step: Value) -> Value {
+        let next = self.add(phase, step);
+        let zero = self.k(0.);
+        let one = self.k(1.);
+        let two = self.k(2.);
+        let low = self.ge(next, zero);
+        let high = self.lt(next, two);
+        let inside = self.b.ins().band(low, high);
+        let wrap = self.ge(next, one);
+        let wrapped = self.sub(next, one);
+        let near = self.sel(wrap, wrapped, next);
+        let far = self.fract(next);
+        self.sel(inside, near, far)
+    }
+    fn blep(&mut self, phase: Value, step: Value) -> Value {
+        let one = self.k(1.);
+        let zero = self.k(0.);
+        // Rising edge: `2x - x^2 - 1` with `x = phase / step`.
+        let x = self.div(phase, step);
+        let twice = self.scale(2., x);
+        let square = self.mul(x, x);
+        let rise = self.sub(twice, square);
+        let rise = self.sub(rise, one);
+        // Falling edge: `x^2 + 2x + 1` with `x = (phase - 1) / step`.
+        let x = self.sub(phase, one);
+        let x = self.div(x, step);
+        let square = self.mul(x, x);
+        let twice = self.scale(2., x);
+        let fall = self.add(square, twice);
+        let fall = self.add(fall, one);
+        let limit = self.sub(one, step);
+        let late = self.gt(phase, limit);
+        let y = self.sel(late, fall, zero);
+        let early = self.lt(phase, step);
+        let y = self.sel(early, rise, y);
+        let still = self.eq(step, zero);
+        self.sel(still, zero, y)
+    }
+    // `if phase < width { 1. } else { -1. }`
+    fn pulse(&mut self, phase: Value, width: Value) -> Value {
+        let high = self.lt(phase, width);
+        let (up, down) = (self.k(1.), self.k(-1.));
+        self.sel(high, up, down)
+    }
+    fn triangle(&mut self, i: usize, phase: Value, step: Value) -> Value {
+        let half = self.k(0.5);
+        let square = self.pulse(phase, half);
+        let rise = self.blep(phase, step);
+        let square = self.add(square, rise);
+        let shifted = self.add(phase, half);
+        let shifted = self.fract(shifted);
+        let fall = self.blep(shifted, step);
+        let square = self.sub(square, fall);
+        let leak = self.scale(4., step);
+        let low = self.load_node(i, 0);
+        let driven = self.mul(leak, square);
+        let one = self.k(1.);
+        let keep = self.sub(one, leak);
+        let kept = self.mul(keep, low);
+        let low = self.add(driven, kept);
+        self.store_node(i, 0, low);
+        low
+    }
+    // `-(-TAU * ratio.clamp(0., 0.5)).exp_m1()`
+    fn pole(&mut self, hz: Value) -> Value {
+        let ratio = self.div(hz, self.rate);
+        let ratio = self.clamp_k(ratio, 0., 0.5);
+        let x = self.scale(-TAU, ratio);
+        let y = self.call(Math::ExpM1, x);
+        self.neg(y)
+    }
+    // `FilterState::filter`; returns the output and the updated state pair.
+    fn svf(
+        &mut self,
+        [ic1, ic2]: [Value; 2],
+        input: Value,
+        cutoff: Value,
+        q: Value,
+        mode: u32,
+    ) -> (Value, [Value; 2]) {
+        let ratio = self.div(cutoff, self.rate);
+        let ratio = self.clamp_k(ratio, 0.00001, 0.48);
+        let x = self.scale(PI, ratio);
+        let g = self.call(Math::Tan, x);
+        let q = self.clamp_k(q, 0.1, 30.);
+        let one = self.k(1.);
+        let k = self.div(one, q);
+        let x = self.sub(input, ic2);
+        let x = self.mul(g, x);
+        let top = self.add(ic1, x);
+        let x = self.add(g, k);
+        let x = self.mul(g, x);
+        let bottom = self.add(one, x);
+        let band = self.div(top, bottom);
+        let x = self.mul(g, band);
+        let low = self.add(ic2, x);
+        let x = self.scale(2., band);
+        let next1 = self.sub(x, ic1);
+        let x = self.scale(2., low);
+        let next2 = self.sub(x, ic2);
+        let y = match mode {
+            1 => {
+                let x = self.mul(k, band);
+                let x = self.sub(input, x);
+                self.sub(x, low)
+            }
+            2 => band,
+            _ => low,
+        };
+        (y, [next1, next2])
+    }
+
+    fn adsr(&mut self, slot: u16, [attack, decay, sustain, release]: [f32; 4], one_shot: bool) -> Value {
+        let attack = attack.clamp(0., 30.);
+        let decay = decay.clamp(0.0001, 60.);
+        let sustain = sustain.clamp(0., 1.);
+        let release = release.clamp(0.0001, 30.);
+        let (level, elapsed) = (Self::state_offset(slot, 0), Self::state_offset(slot, 1));
+        let held = self.b.create_block();
+        let done = self.b.create_block();
+        let out = self.b.declare_var(F32);
+        if one_shot {
+            self.b.ins().jump(held, NO_ARGS);
+        } else {
+            let released = self.b.create_block();
+            let zero = self.k(0.);
+            let open = self.gt(self.gate, zero);
+            self.b.ins().brif(open, held, NO_ARGS, released, NO_ARGS);
+            self.b.switch_to_block(released);
+            // The release clock is an integer frame count kept in the second slot.
+            let frames = self.b.ins().load(I32, self.mem, self.state, elapsed);
+            let next = self.b.ins().iadd_imm_u(frames, 1);
+            let wrapped = self.b.ins().icmp_imm_u(IntCC::Equal, next, 0);
+            let frames = self.b.ins().select(wrapped, frames, next);
+            self.b.ins().store(self.mem, frames, self.state, elapsed);
+            let t = self.b.ins().fcvt_from_uint(F32, frames);
+            let t = self.div(t, self.rate);
+            let x = self.scale(-5., t);
+            let release = self.k(release);
+            let x = self.div(x, release);
+            let fade = self.call(Math::Exp, x);
+            let from = self.b.ins().load(F32, self.mem, self.state, level);
+            let y = self.mul(from, fade);
+            self.b.def_var(out, y);
+            self.b.ins().jump(done, NO_ARGS);
+        }
+        self.b.switch_to_block(held);
+        let t = self.div(self.voice_age, self.rate);
+        let attack = self.k(attack);
+        let ramp = self.div(t, attack);
+        let x = self.sub(t, attack);
+        let x = self.scale(-5., x);
+        let decay = self.k(decay);
+        let x = self.div(x, decay);
+        let fall = self.call(Math::Exp, x);
+        let x = self.scale(1. - sustain, fall);
+        let sustain = self.k(sustain);
+        let body = self.add(sustain, x);
+        let rising = self.lt(t, attack);
+        let y = self.sel(rising, ramp, body);
+        self.b.ins().store(self.mem, y, self.state, level);
+        let zero = self.b.ins().iconst(I32, 0);
+        self.b.ins().store(self.mem, zero, self.state, elapsed);
+        self.b.def_var(out, y);
+        self.b.ins().jump(done, NO_ARGS);
+        self.b.switch_to_block(done);
+        self.b.use_var(out)
+    }
+
+    // `f64::round`: halves round away from zero.
+    fn round(&mut self, x: Value) -> Value {
+        let whole = self.b.ins().trunc(x);
+        let part = self.b.ins().fsub(x, whole);
+        let part = self.b.ins().fabs(part);
+        let half = self.b.ins().f64const(0.5);
+        let up = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, part, half);
+        let one = self.b.ins().f64const(1.);
+        let one = self.b.ins().fcopysign(one, x);
+        let next = self.b.ins().fadd(whole, one);
+        self.sel(up, next, whole)
+    }
+    fn var(&mut self, ty: Type, value: Value) -> Variable {
+        let var = self.b.declare_var(ty);
+        self.b.def_var(var, value);
+        var
+    }
+    fn mseg(
+        &mut self,
+        i: usize,
+        attack: &[(f32, f32, f32)],
+        release: &[(f32, f32, f32)],
+        sustain: f32,
+        one_shot: bool,
+    ) -> Value {
+        let position_offset =
+            (self.slots[i] * size_of::<NodeState>() + offset_of!(NodeState, position)) as i32;
+        let [index, start, value, releasing] = [0, 1, 2, 3].map(|k| {
+            let x = self.load_node(i, k);
+            self.var(F32, x)
+        });
+        let x = self
+            .b
+            .ins()
+            .load(F64, self.mem, self.nodes, position_offset);
+        let position = self.var(F64, x);
+        let zero = self.k(0.);
+        let one = self.k(1.);
+        let still = self.b.ins().f64const(0.);
+        if !one_shot {
+            // The first sample after the gate closes restarts on the release list.
+            let closed = self.eq(self.gate, zero);
+            let phase = self.b.use_var(releasing);
+            let fresh = self.eq(phase, zero);
+            let begin = self.b.ins().band(closed, fresh);
+            let x = self.sel(begin, one, phase);
+            self.b.def_var(releasing, x);
+            let x = self.b.use_var(index);
+            let x = self.sel(begin, zero, x);
+            self.b.def_var(index, x);
+            let (from, to) = (self.b.use_var(start), self.b.use_var(value));
+            let x = self.sel(begin, to, from);
+            self.b.def_var(start, x);
+            let x = self.b.use_var(position);
+            let x = self.sel(begin, still, x);
+            self.b.def_var(position, x);
+        }
+        let exit = self.b.create_block();
+        let heads = [self.b.create_block(), self.b.create_block()];
+        let phase = self.b.use_var(releasing);
+        let rising = self.eq(phase, zero);
+        let rate = self.b.ins().fpromote(F64, self.rate);
+        self.b
+            .ins()
+            .brif(rising, heads[0], NO_ARGS, heads[1], NO_ARGS);
+        for (head, segments, settle) in [(heads[0], attack, !one_shot), (heads[1], release, false)]
+        {
+            // Dispatch on the segment index; empty segments return here.
+            self.b.switch_to_block(head);
+            let end = self.b.create_block();
+            let blocks: Vec<_> = segments.iter().map(|_| self.b.create_block()).collect();
+            let at = self.b.use_var(index);
+            let at = self.b.ins().fcvt_to_uint_sat(I32, at);
+            let mut switch = Switch::new();
+            for (k, &block) in blocks.iter().enumerate() {
+                switch.set_entry(k as u128, block);
+            }
+            switch.emit(&mut self.b, at, end);
+            for (&(seconds, target, curve), block) in segments.iter().zip(blocks) {
+                self.b.switch_to_block(block);
+                let frames = self.b.ins().f64const(segment_seconds(seconds));
+                let frames = self.b.ins().fmul(frames, rate);
+                let frames = self.round(frames);
+                let empty = self.b.ins().fcmp(FloatCC::Equal, frames, still);
+                let (skip, run) = (self.b.create_block(), self.b.create_block());
+                let target = self.k(target);
+                self.b.ins().brif(empty, skip, NO_ARGS, run, NO_ARGS);
+
+                self.b.switch_to_block(skip);
+                self.b.def_var(value, target);
+                self.b.def_var(start, target);
+                let x = self.b.use_var(index);
+                let x = self.add(x, one);
+                self.b.def_var(index, x);
+                self.b.ins().jump(head, NO_ARGS);
+
+                self.b.switch_to_block(run);
+                let step = self.b.ins().f64const(1.);
+                let x = self.b.use_var(position);
+                let moved = self.b.ins().fadd(x, step);
+                let x = self.b.ins().fdiv(moved, frames);
+                let partial = self.b.ins().fcmp(FloatCC::LessThan, x, step);
+                let x = self.sel(partial, x, step);
+                let t = self.b.ins().fdemote(F32, x);
+                let t = match curve.round() as u32 {
+                    1 => {
+                        let square = self.mul(t, t);
+                        let x = self.scale(2., t);
+                        let three = self.k(3.);
+                        let x = self.sub(three, x);
+                        self.mul(square, x)
+                    }
+                    2 => {
+                        let x = self.scale(-5., t);
+                        let x = self.call(Math::ExpM1, x);
+                        let x = self.neg(x);
+                        let full = self.k(exponential_curve_scale());
+                        self.div(x, full)
+                    }
+                    _ => t,
+                };
+                let from = self.b.use_var(start);
+                let x = self.sub(target, from);
+                let x = self.mul(x, t);
+                let y = self.add(from, x);
+                self.b.def_var(value, y);
+                let done = self
+                    .b
+                    .ins()
+                    .fcmp(FloatCC::GreaterThanOrEqual, moved, frames);
+                let x = self.sel(done, y, from);
+                self.b.def_var(start, x);
+                let at = self.b.use_var(index);
+                let x = self.add(at, one);
+                let x = self.sel(done, x, at);
+                self.b.def_var(index, x);
+                let x = self.sel(done, still, moved);
+                self.b.def_var(position, x);
+                self.b.ins().jump(exit, NO_ARGS);
+            }
+            self.b.switch_to_block(end);
+            if settle {
+                let sustain = self.k(sustain);
+                self.b.def_var(value, sustain);
+            }
+            self.b.ins().jump(exit, NO_ARGS);
+        }
+        self.b.switch_to_block(exit);
+        for (k, var) in [index, start, value, releasing].into_iter().enumerate() {
+            let x = self.b.use_var(var);
+            self.store_node(i, k, x);
+        }
+        let x = self.b.use_var(position);
+        self.b
+            .ins()
+            .store(self.mem, x, self.nodes, position_offset);
+        self.b.use_var(value)
+    }
+
+    fn noise(&mut self, slot: u16) -> Value {
+        let offset = Self::state_offset(slot, 0);
+        let mix = |g: &mut Self, x: Value| {
+            let s = g.b.ins().ushr_imm_u(x, 16);
+            let x = g.b.ins().bxor(x, s);
+            let x = g.b.ins().imul_imm_u(x, 0x7feb_352d_i64);
+            let s = g.b.ins().ushr_imm_u(x, 15);
+            let x = g.b.ins().bxor(x, s);
+            let x = g.b.ins().imul_imm_u(x, 0x846c_a68b_i64);
+            let s = g.b.ins().ushr_imm_u(x, 16);
+            g.b.ins().bxor(x, s)
+        };
+        let stored = self.b.ins().load(I32, self.mem, self.state, offset);
+        // An unseeded slot derives its seed from the voice and the slot.
+        let voice = self.b.ins().iadd_imm_u(self.voice, 1);
+        let voice = self.b.ins().ishl_imm_u(voice, 16);
+        let salt = (u32::from(slot).wrapping_add(1)).wrapping_mul(0x9e37_79b9);
+        let salt = self.b.ins().iconst(I32, i64::from(salt));
+        let seed = self.b.ins().bxor(voice, salt);
+        let seed = mix(self, seed);
+        let empty = self.b.ins().icmp_imm_u(IntCC::Equal, seed, 0);
+        let fallback = self.b.ins().iconst(I32, 0x6d2b_79f5);
+        let seed = self.b.ins().select(empty, fallback, seed);
+        let unseeded = self.b.ins().icmp_imm_u(IntCC::Equal, stored, 0);
+        let x = self.b.ins().select(unseeded, seed, stored);
+        let s = self.b.ins().ishl_imm_u(x, 13);
+        let x = self.b.ins().bxor(x, s);
+        let s = self.b.ins().ushr_imm_u(x, 17);
+        let x = self.b.ins().bxor(x, s);
+        let s = self.b.ins().ishl_imm_u(x, 5);
+        let x = self.b.ins().bxor(x, s);
+        self.b.ins().store(self.mem, x, self.state, offset);
+        let x = mix(self, x);
+        let x = self.b.ins().fcvt_from_sint(F32, x);
+        self.scale(1.0 / 2_147_483_648.0, x)
+    }
+
+    // Lowers one instruction to native code, or reports that it needs the
+    // interpreter. `r` holds the values of the preceding instructions.
+    fn lower(&mut self, i: usize, op: &PatchOp, r: &[Value]) -> Option<Value> {
+        use PatchOp::*;
+        let at = |j: u16| r[usize::from(j)];
+        Some(match *op {
+            Const(x) => self.k(x),
+            Param(idx) => {
+                self.b
+                    .ins()
+                    .load(F32, self.mem, self.params, i32::from(idx.0) * 4)
+            }
+            NoteFreq => self.freq,
+            NoteVelocity => self.velocity,
+            NoteGate => self.gate,
+            DetuneRatio { cents } => self.k(2f32.powf(cents / 1200.)),
+            AudioInL => self.input[0],
+            AudioInR => self.input[1],
+            TargetFreq => self.target,
+            NoteAge => self.age,
+            SongBeats => self.beats,
+            SongSeconds => self.seconds,
+            Tempo => self.tempo,
+            SampleRate => self.rate,
+            KeysHeld { .. } => self.load_node(i, 0),
+            NoteExpr { slot } => {
+                let x = self.b.ins().load(
+                    F32,
+                    self.mem,
+                    self.expression,
+                    i32::from(slot) * 4,
+                );
+                let magnitude = self.b.ins().fabs(x);
+                let inf = self.k(f32::INFINITY);
+                let set = self.lt(magnitude, inf);
+                let unset = match slot {
+                    0 | 6 => self.velocity,
+                    5 => self.k(0.5),
+                    2 | 4 => self.k(1.),
+                    _ => self.k(0.),
+                };
+                self.sel(set, x, unset)
+            }
+            Add(a, b) => self.add(at(a), at(b)),
+            Sub(a, b) => self.sub(at(a), at(b)),
+            Mul(a, b) => self.mul(at(a), at(b)),
+            Div(a, b) => self.div(at(a), at(b)),
+            Abs(a) => self.b.ins().fabs(at(a)),
+            Tanh(a) => self.call(Math::Tanh, at(a)),
+            Clip { src, min, max } => self.clamp_k(at(src), min, max),
+            Clamp { src, min, max } => {
+                let lo = self.finite(at(min));
+                let hi = self.finite(at(max));
+                let swap = self.lt(hi, lo);
+                let low = self.sel(swap, hi, lo);
+                let keep = self.gt(hi, lo);
+                let high = self.sel(keep, hi, lo);
+                self.clamp(at(src), low, high)
+            }
+            Recip(a) => {
+                let magnitude = self.b.ins().fabs(at(a));
+                let tiny = self.k(1e-20);
+                let small = self.lt(magnitude, tiny);
+                let one = self.k(1.);
+                let y = self.div(one, at(a));
+                let zero = self.k(0.);
+                self.sel(small, zero, y)
+            }
+            Exp2(a) => {
+                let x = self.clamp_k(at(a), -100., 100.);
+                self.call(Math::Exp2, x)
+            }
+            Log2(a) => {
+                let x = self.at_least(at(a), 1e-20);
+                self.call(Math::Log2, x)
+            }
+            Sqrt(a) => {
+                let x = self.at_least(at(a), 0.);
+                self.b.ins().sqrt(x)
+            }
+            OscSine { state_slot, freq } | OscSaw { state_slot, freq } => {
+                let x = self.load_state(state_slot, 0);
+                let step = self.phase_step(at(freq), 0.5);
+                let next = self.advance_phase(x, step);
+                self.store_state(state_slot, 0, next);
+                if matches!(op, OscSine { .. }) {
+                    let x = self.scale(TAU, x);
+                    self.call(Math::Sin, x)
+                } else {
+                    let ramp = self.scale(2., x);
+                    let one = self.k(1.);
+                    let ramp = self.sub(ramp, one);
+                    let edge = self.blep(x, step);
+                    self.sub(ramp, edge)
+                }
+            }
+            OscSquare {
+                state_slot,
+                freq,
+                duty,
+            } => {
+                let x = self.load_state(state_slot, 0);
+                let step = self.phase_step(at(freq), 0.5);
+                let next = self.advance_phase(x, step);
+                self.store_state(state_slot, 0, next);
+                let width = self.finite(at(duty));
+                let width = self.clamp_k(width, 0.02, 0.98);
+                let y = self.pulse(x, width);
+                let rise = self.blep(x, step);
+                let y = self.add(y, rise);
+                let shifted = self.sub(x, width);
+                let shifted = self.rem_euclid_one(shifted);
+                let fall = self.blep(shifted, step);
+                self.sub(y, fall)
+            }
+            OscTriangle { state_slot, freq } => {
+                let step = self.phase_step(at(freq), 0.45);
+                let u = self.load_state(state_slot, 0);
+                let next = self.advance_phase(u, step);
+                self.store_state(state_slot, 0, next);
+                self.triangle(i, u, step)
+            }
+            Osc {
+                state_slot,
+                waveform,
+                freq,
+                duty,
+                fm,
+                phase,
+            } => {
+                let hz = self.add(at(freq), at(fm));
+                let step = self.phase_step(hz, 0.45);
+                let stored = self.load_state(state_slot, 0);
+                let offset = self.finite(at(phase));
+                let u = self.add(stored, offset);
+                let u = self.rem_euclid_one(u);
+                let next = self.advance_phase(stored, step);
+                self.store_state(state_slot, 0, next);
+                match waveform {
+                    0 => {
+                        let x = self.scale(TAU, u);
+                        self.call(Math::Sin, x)
+                    }
+                    1 => {
+                        let ramp = self.scale(2., u);
+                        let one = self.k(1.);
+                        let ramp = self.sub(ramp, one);
+                        let edge = self.blep(u, step);
+                        self.sub(ramp, edge)
+                    }
+                    2 => {
+                        let width = self.finite(at(duty));
+                        let width = self.clamp_k(width, 0.02, 0.98);
+                        let y = self.pulse(u, width);
+                        let rise = self.blep(u, step);
+                        let y = self.add(y, rise);
+                        let one = self.k(1.);
+                        let shifted = self.add(u, one);
+                        let shifted = self.sub(shifted, width);
+                        let shifted = self.fract(shifted);
+                        let fall = self.blep(shifted, step);
+                        self.sub(y, fall)
+                    }
+                    _ => self.triangle(i, u, step),
+                }
+            }
+            NoiseWhite { state_slot } => self.noise(state_slot),
+            FilterSvfLp {
+                state_slot,
+                input,
+                cutoff_hz,
+                q,
+            }
+            | FilterSvfHp {
+                state_slot,
+                input,
+                cutoff_hz,
+                q,
+            }
+            | FilterSvfBp {
+                state_slot,
+                input,
+                cutoff_hz,
+                q,
+            } => {
+                let mode = match op {
+                    FilterSvfHp { .. } => 1,
+                    FilterSvfBp { .. } => 2,
+                    _ => 0,
+                };
+                let ic = [
+                    self.load_state(state_slot, 0),
+                    self.load_state(state_slot, 1),
+                ];
+                let (y, [ic1, ic2]) = self.svf(ic, at(input), at(cutoff_hz), at(q), mode);
+                self.store_state(state_slot, 0, ic1);
+                self.store_state(state_slot, 1, ic2);
+                y
+            }
+            FilterNotch {
+                input,
+                cutoff_hz,
+                q,
+                ..
+            } => {
+                let ic = [self.load_node(i, 0), self.load_node(i, 1)];
+                let x = self.finite(at(input));
+                let q = self.finite(at(q));
+                let q = self.clamp_k(q, 0.1, 30.);
+                let cutoff = self.finite(at(cutoff_hz));
+                let (band, [ic1, ic2]) = self.svf(ic, x, cutoff, q, 2);
+                self.store_node(i, 0, ic1);
+                self.store_node(i, 1, ic2);
+                let band = self.div(band, q);
+                self.sub(x, band)
+            }
+            OnePoleLp {
+                state_slot,
+                input,
+                cutoff_hz,
+            } => {
+                let y = self.load_state(state_slot, 0);
+                let x = self.sub(at(input), y);
+                let pole = self.pole(at(cutoff_hz));
+                let x = self.mul(x, pole);
+                let y = self.add(y, x);
+                self.store_state(state_slot, 0, y);
+                y
+            }
+            OnePoleHp {
+                state_slot,
+                input,
+                cutoff_hz,
+            } => {
+                let low = self.load_state(state_slot, 0);
+                let x = self.finite(at(input));
+                let d = self.sub(x, low);
+                let cutoff = self.finite(at(cutoff_hz));
+                let pole = self.pole(cutoff);
+                let d = self.mul(d, pole);
+                let low = self.add(low, d);
+                self.store_state(state_slot, 0, low);
+                self.sub(x, low)
+            }
+            Allpass1 {
+                state_slot,
+                input,
+                freq_hz,
+            } => {
+                let stored = self.load_state(state_slot, 0);
+                let x = self.finite(at(input));
+                let hz = self.finite(at(freq_hz));
+                let ratio = self.div(hz, self.rate);
+                let ratio = self.clamp_k(ratio, 0.00001, 0.49);
+                let t = self.scale(PI, ratio);
+                let t = self.call(Math::Tan, t);
+                let one = self.k(1.);
+                let top = self.sub(t, one);
+                let bottom = self.add(t, one);
+                let a = self.div(top, bottom);
+                let y = self.mul(a, x);
+                let y = self.add(y, stored);
+                let fed = self.mul(a, y);
+                let next = self.sub(x, fed);
+                self.store_state(state_slot, 0, next);
+                y
+            }
+            EnvAdsr {
+                state_slot,
+                attack_s,
+                decay_s,
+                sustain,
+                release_s,
+                one_shot,
+            } => self.adsr(
+                state_slot,
+                [attack_s, decay_s, sustain, release_s],
+                one_shot,
+            ),
+            Mseg {
+                ref attack,
+                ref release,
+                sustain,
+                one_shot,
+                ..
+            } => self.mseg(i, attack, release, sustain, one_shot),
+            Slew {
+                state_slot,
+                input,
+                rise_s,
+                fall_s,
+            } => {
+                let y = self.load_state(state_slot, 0);
+                let started = self.load_node(i, 0);
+                let x = self.finite(at(input));
+                let rising = self.gt(x, y);
+                let time = self.sel(rising, at(rise_s), at(fall_s));
+                let time = self.finite(time);
+                let time = self.clamp_k(time, 0., 60.);
+                let span = self.mul(time, self.rate);
+                let minus_one = self.k(-1.);
+                let k = self.div(minus_one, span);
+                let k = self.call(Math::ExpM1, k);
+                let k = self.neg(k);
+                let fresh = self.is_zero(started);
+                let instant = self.is_zero(time);
+                let jump = self.b.ins().bor(fresh, instant);
+                let one = self.k(1.);
+                let k = self.sel(jump, one, k);
+                self.store_node(i, 0, one);
+                let d = self.sub(x, y);
+                let d = self.mul(d, k);
+                let y = self.add(y, d);
+                self.store_state(state_slot, 0, y);
+                y
+            }
+            Hold {
+                state_slot,
+                input,
+                rate_hz,
+            } => {
+                let phase = self.load_state(state_slot, 0);
+                let started = self.load_node(i, 0);
+                let held = self.load_node(i, 1);
+                let one = self.k(1.);
+                let due = self.ge(phase, one);
+                let fresh = self.is_zero(started);
+                let sample = self.b.ins().bor(due, fresh);
+                let wrapped = self.fract(phase);
+                let phase = self.sel(sample, wrapped, phase);
+                let started = self.sel(sample, one, started);
+                let held = self.sel(sample, at(input), held);
+                self.store_node(i, 0, started);
+                self.store_node(i, 1, held);
+                let hz = self.finite(at(rate_hz));
+                let step = self.div(hz, self.rate);
+                let step = self.clamp_k(step, 0., 1.);
+                let phase = self.add(phase, step);
+                self.store_state(state_slot, 0, phase);
+                held
+            }
+            Resonator {
+                input,
+                freq_hz,
+                decay_s,
+                ..
+            } => {
+                let hz = self.finite(at(freq_hz));
+                let ratio = self.div(hz, self.rate);
+                let ratio = self.clamp_k(ratio, 0., 0.49);
+                let w = self.scale(TAU, ratio);
+                let decay = self.finite(at(decay_s));
+                let decay = self.at_least(decay, 1e-5);
+                let span = self.mul(decay, self.rate);
+                let x = self.k(-6.907755);
+                let x = self.div(x, span);
+                let radius = self.call(Math::Exp, x);
+                let scratch = offset_of!(Frame, scratch) as i32;
+                let out = self.b.ins().iadd_imm_s(self.frame, i64::from(scratch));
+                self.b.ins().call(self.sin_cos, &[w, out]);
+                let sin = self.b.ins().load(F32, self.mem, self.frame, scratch);
+                let cos = self.b.ins().load(F32, self.mem, self.frame, scratch + 4);
+                let (re, im) = (self.load_node(i, 0), self.load_node(i, 1));
+                let a = self.mul(cos, re);
+                let b = self.mul(sin, im);
+                let x = self.sub(a, b);
+                let x = self.mul(radius, x);
+                let driven = self.finite(at(input));
+                let y = self.add(x, driven);
+                let a = self.mul(sin, re);
+                let b = self.mul(cos, im);
+                let x = self.add(a, b);
+                let x = self.mul(radius, x);
+                self.store_node(i, 1, x);
+                self.store_node(i, 0, y);
+                y
+            }
+            // The delay line itself is written after every instruction has run.
+            DelayWrite { input, .. } => {
+                if usize::from(input) < i {
+                    at(input)
+                } else {
+                    self.k(0.)
+                }
+            }
+            WaveguideString { .. }
+            | Wavetable { .. }
+            | Shape { .. }
+            | BowJunction { .. }
+            | DelayRead { .. }
+            | ZoneReader { .. } => return None,
+        })
+    }
+
+    // Evaluates instruction `i` through the interpreter, which may touch any
+    // arena, so the arena pointers are loaded again afterwards.
+    fn interpret(&mut self, i: usize) -> Value {
+        let index = self.b.ins().iconst(self.ptr, i as i64);
+        let call = self
+            .b
+            .ins()
+            .call(self.callback, &[self.ctx, self.regs, index, self.frame]);
+        let value = self.b.inst_results(call)[0];
+        let state = offset_of!(Frame, state) as i32;
+        let nodes = offset_of!(Frame, nodes) as i32;
+        self.state = self.b.ins().load(self.ptr, self.mem, self.frame, state);
+        self.nodes = self.b.ins().load(self.ptr, self.mem, self.frame, nodes);
+        value
+    }
+}
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod E_jit_failure;
