@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::ensure;
 use muz_gates::{evaluate_acoustic_gates, evaluate_static_gates_with_tracks};
 use muz_graph::GraphExecutor;
 use muz_kernels::{builtin_device_specs, instantiate_kernel, write_wav_stereo};

@@ -1,0 +1,433 @@
+//! Daemon state machine, telemetry ownership and worker reporting.
+use crate::{
+    daemon::{ConnectionId, DaemonServer, DaemonState, LeaseKind},
+    shm::{TelemetryRead, TelemetryShmReader, TelemetryShmWriter, publish_idle_if_unowned},
+    *,
+};
+use anyhow::Result;
+use muz_proto::*;
+use muz_types::FencedCommand;
+use std::{
+    fs,
+    os::unix::fs::{FileExt, PermissionsExt},
+    path::Path,
+    time::Duration,
+};
+use tempfile::tempdir;
+
+const A: ConnectionId = 1;
+const B: ConnectionId = 2;
+
+fn code(result: Result<DaemonResponse>) -> String {
+    match result {
+        Ok(DaemonResponse::Error { code, .. }) => code,
+        Ok(other) => panic!("expected an error, got {other:?}"),
+        Err(e) => ErrorCode::of(&e).as_str().to_owned(),
+    }
+}
+fn epoch(response: DaemonResponse) -> u64 {
+    match response {
+        DaemonResponse::LeaseGranted { lease_epoch, .. }
+        | DaemonResponse::Pong { lease_epoch, .. } => lease_epoch,
+        other => panic!("{other:?}"),
+    }
+}
+fn change(root: &Path, revision: u64) -> Result<ChangeRecord> {
+    Ok(ChangeRecord {
+        ulid: generate_ulid(),
+        base_revision: revision,
+        base_tree_digest: compute_mz_tree_digest(root)?,
+        summary: String::new(),
+        mutations: vec![],
+    })
+}
+fn stage(client_id: u64, lease_epoch: u64, op_id: u64, change: &ChangeRecord) -> DaemonRequest {
+    DaemonRequest::StageChange {
+        fence: FencedCommand {
+            client_id,
+            lease_epoch,
+            expected_revision: change.base_revision,
+            op_id,
+        },
+        change: change.clone(),
+    }
+}
+const ACCEPTED: DaemonResponse = DaemonResponse::FenceOutcome(FenceVerdict::Accepted);
+
+#[test]
+fn transport_lease_does_not_invalidate_edit_lease() -> Result<()> {
+    let dir = tempdir()?;
+    let mut state = DaemonState::open(dir.path())?;
+    let edit = epoch(state.handle(A, DaemonRequest::AcquireEditLease { client_id: 1 })?);
+    let transport = epoch(state.handle(B, DaemonRequest::AcquireTransportLease { client_id: 2 })?);
+    state.handle(
+        B,
+        DaemonRequest::ReleaseTransportLease {
+            client_id: 2,
+            lease_epoch: transport,
+        },
+    )?;
+    epoch(state.handle(B, DaemonRequest::AcquireTransportLease { client_id: 2 })?);
+    assert_eq!(state.lease_epoch(), edit);
+    let staged = change(dir.path(), 0)?;
+    assert_eq!(state.handle(A, stage(1, edit, 1, &staged))?, ACCEPTED);
+    state.handle(
+        A,
+        DaemonRequest::ReleaseEditLease {
+            client_id: 1,
+            lease_epoch: edit,
+        },
+    )?;
+    // Releasing the edit lease leaves the transport holder alone.
+    assert_eq!(state.transport_lease_holder(), Some(2));
+    Ok(())
+}
+
+#[test]
+fn fenced_commands_require_the_edit_lease() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let mut state = DaemonState::open(root)?;
+    let free_epoch = epoch(state.handle(B, DaemonRequest::Ping)?);
+    let staged = change(root, 0)?;
+    assert_eq!(code(state.handle(B, stage(2, free_epoch, 1, &staged))), "lease.required");
+    let apply = DaemonRequest::ApplyChange {
+        fence: FencedCommand {
+            client_id: 2,
+            lease_epoch: free_epoch,
+            expected_revision: 0,
+            op_id: 2,
+        },
+        change_ulid: staged.ulid.clone(),
+    };
+    assert_eq!(code(state.handle(B, apply)), "lease.required");
+    let rebase = DaemonRequest::RebaseChanges {
+        fence: FencedCommand {
+            client_id: 2,
+            lease_epoch: free_epoch,
+            expected_revision: 0,
+            op_id: 3,
+        },
+        new_tree_digest: staged.base_tree_digest.clone(),
+    };
+    assert_eq!(code(state.handle(B, rebase)), "lease.required");
+    // Another client's lease is a refusal too, whatever epoch the caller read.
+    let edit = epoch(state.handle(A, DaemonRequest::AcquireEditLease { client_id: 1 })?);
+    assert_eq!(
+        code(state.handle(B, stage(2, edit, 4, &staged))),
+        "fence.active_agent_lease"
+    );
+    assert!(state.store_is_untouched(&staged.ulid));
+    Ok(())
+}
+
+impl DaemonState {
+    fn store_is_untouched(&mut self, ulid: &str) -> bool {
+        matches!(
+            self.handle(0, DaemonRequest::ListCollaborationRecords),
+            Ok(DaemonResponse::CollaborationSnapshot { changes, .. }) if !changes.iter().any(|c| c.ulid == ulid)
+        )
+    }
+}
+
+#[test]
+fn client_identity_is_bound_to_its_connection() -> Result<()> {
+    let dir = tempdir()?;
+    let mut state = DaemonState::open(dir.path())?;
+    let edit = epoch(state.handle(A, DaemonRequest::AcquireEditLease { client_id: 7 })?);
+    // Another connection cannot claim client 7, so it cannot release or use 7's lease.
+    let release = DaemonRequest::ReleaseEditLease {
+        client_id: 7,
+        lease_epoch: edit,
+    };
+    assert_eq!(code(state.handle(B, release.clone())), "client.id_in_use");
+    let staged = change(dir.path(), 0)?;
+    assert_eq!(code(state.handle(B, stage(7, edit, 1, &staged))), "client.id_in_use");
+    // Nor can connection A switch identity.
+    assert_eq!(
+        code(state.handle(A, DaemonRequest::AcquireTransportLease { client_id: 8 })),
+        "client.mismatch"
+    );
+    assert_eq!(state.edit_lease_holder(), Some(7));
+    assert!(matches!(
+        state.handle(A, release)?,
+        DaemonResponse::LeaseReleased { .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn closing_a_connection_releases_its_leases_and_identity() -> Result<()> {
+    let dir = tempdir()?;
+    let mut state = DaemonState::open(dir.path())?;
+    let edit = epoch(state.handle(A, DaemonRequest::AcquireEditLease { client_id: 1 })?);
+    epoch(state.handle(A, DaemonRequest::AcquireTransportLease { client_id: 1 })?);
+    assert_eq!(
+        code(state.handle(B, DaemonRequest::AcquireEditLease { client_id: 2 })),
+        "fence.active_agent_lease"
+    );
+    let gone = state.disconnect(A);
+    assert_eq!(gone.client_id, Some(1));
+    assert_eq!(gone.released, [LeaseKind::Edit, LeaseKind::Transport]);
+    assert_eq!(state.edit_lease_holder(), None);
+    assert_ne!(state.lease_epoch(), edit);
+    epoch(state.handle(B, DaemonRequest::AcquireEditLease { client_id: 2 })?);
+    // The identity is free again for a reconnecting client 1.
+    assert!(matches!(
+        state.handle(
+            3,
+            DaemonRequest::Hello {
+                client_id: 1,
+                protocol: DAEMON_PROTOCOL_VERSION
+            }
+        )?,
+        DaemonResponse::Welcome { client_id: 1, .. }
+    ));
+    assert_eq!(state.disconnect(99), Default::default());
+    Ok(())
+}
+
+#[test]
+fn transport_lease_is_exclusive() -> Result<()> {
+    let dir = tempdir()?;
+    let mut state = DaemonState::open(dir.path())?;
+    let first = epoch(state.handle(A, DaemonRequest::AcquireTransportLease { client_id: 1 })?);
+    assert_eq!(
+        code(state.handle(B, DaemonRequest::AcquireTransportLease { client_id: 2 })),
+        "lease.held"
+    );
+    // Re-acquiring by the holder is idempotent.
+    assert_eq!(
+        epoch(state.handle(A, DaemonRequest::AcquireTransportLease { client_id: 1 })?),
+        first
+    );
+    assert_eq!(
+        code(state.handle(
+            A,
+            DaemonRequest::ReleaseTransportLease {
+                client_id: 1,
+                lease_epoch: first + 1
+            }
+        )),
+        "fence.stale_lease_epoch"
+    );
+    Ok(())
+}
+
+#[test]
+fn duplicate_op_id_is_ignored_and_retried_records_are_idempotent() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let mut state = DaemonState::open(root)?;
+    let edit = epoch(state.handle(A, DaemonRequest::AcquireEditLease { client_id: 1 })?);
+    let staged = change(root, 0)?;
+    assert_eq!(state.handle(A, stage(1, edit, 5, &staged))?, ACCEPTED);
+    assert_eq!(
+        state.handle(A, stage(1, edit, 5, &staged))?,
+        DaemonResponse::FenceOutcome(FenceVerdict::IdempotentDuplicateIgnored)
+    );
+    // A new op id restaging the identical record (a retry after a daemon restart) is fine.
+    assert_eq!(state.handle(A, stage(1, edit, 6, &staged))?, ACCEPTED);
+    let changed = ChangeRecord {
+        summary: "different".into(),
+        ..staged.clone()
+    };
+    assert_eq!(code(state.handle(A, stage(1, edit, 7, &changed))), "daemon.request");
+    let note = NoteRecord {
+        ulid: generate_ulid(),
+        base_revision: 0,
+        section: None,
+        span: None,
+        part_id: None,
+        body: "n".into(),
+        attached_changes: vec![],
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            state.handle(B, DaemonRequest::RecordNote { note: note.clone() })?,
+            ACCEPTED
+        );
+    }
+    let other = NoteRecord {
+        body: "m".into(),
+        ..note
+    };
+    assert_eq!(
+        code(state.handle(B, DaemonRequest::RecordNote { note: other })),
+        "daemon.request"
+    );
+    Ok(())
+}
+
+#[test]
+fn hello_refuses_another_protocol_version() -> Result<()> {
+    let dir = tempdir()?;
+    let mut state = DaemonState::open(dir.path())?;
+    let hello = DaemonRequest::Hello {
+        client_id: 1,
+        protocol: DAEMON_PROTOCOL_VERSION + 1,
+    };
+    assert_eq!(code(state.handle(A, hello)), "daemon.protocol");
+    assert_eq!(state.client_of(A), None);
+    Ok(())
+}
+
+fn playing_frame(n: u64) -> ShmTelemetrySnapshot {
+    let mut frame = ShmTelemetrySnapshot {
+        playing: 1,
+        current_frame: n,
+        master_peak_l: 0.5,
+        ..Default::default()
+    };
+    frame.strip_peak_l[0] = 0.25;
+    frame
+}
+
+/// Leaves `frame` in the region the way a writer that crashed would: no lock held.
+fn write_without_lock(path: &Path, frame: ShmTelemetrySnapshot) -> Result<()> {
+    drop(TelemetryShmWriter::try_acquire(path)?.expect("region free"));
+    let mut frame = frame;
+    frame.magic = SHM_TELEMETRY_MAGIC;
+    frame.sequence = 1000;
+    let bytes: [u8; size_of::<ShmTelemetrySnapshot>()] = unsafe { std::mem::transmute(frame) };
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .write_all_at(&bytes, 0)?;
+    Ok(())
+}
+
+#[test]
+fn telemetry_has_one_writer_and_readers_see_liveness() -> Result<()> {
+    let dir = tempdir()?;
+    let runtime = dir.path().join("not/yet/created");
+    let path = runtime.join("telemetry.shm");
+    let mut desk = TelemetryShmWriter::create(&path)?;
+    assert_eq!(fs::metadata(&runtime)?.permissions().mode() & 0o777, 0o700);
+    // A second would-be writer is told the region is owned; it is not an error to exist.
+    assert!(TelemetryShmWriter::try_acquire(&path)?.is_none());
+    assert!(!publish_idle_if_unowned(&path)?);
+    let reader = TelemetryShmReader::open(&path)?;
+    desk.publish(&playing_frame(64));
+    assert!(matches!(reader.read()?, TelemetryRead::Live(s) if s.current_frame == 64 && s.playing == 1));
+    drop(desk);
+    // A writer that goes away publishes a final idle frame.
+    match reader.read()? {
+        TelemetryRead::Idle(s) => {
+            assert_eq!((s.current_frame, s.master_peak_l, s.strip_peak_l[0]), (64, 0.0, 0.0))
+        }
+        other => panic!("{other:?}"),
+    }
+    // A writer that died mid-run leaves "playing" behind: reported as stale, not live.
+    write_without_lock(&path, playing_frame(128))?;
+    assert!(matches!(reader.read()?, TelemetryRead::Stale(s) if s.current_frame == 128));
+    assert!(publish_idle_if_unowned(&path)?);
+    assert!(matches!(reader.read()?, TelemetryRead::Idle(s) if s.current_frame == 128));
+    Ok(())
+}
+
+fn exit_pool() -> SupervisedWorkerPool {
+    SupervisedWorkerPool::new(
+        "/bin/sh",
+        vec!["-c".into(), "exit 1".into()],
+        Duration::from_secs(1),
+    )
+}
+
+#[test]
+fn daemon_and_desk_share_telemetry_in_either_start_order() -> Result<()> {
+    let dir = tempdir()?;
+    let project = dir.path().join("project");
+    fs::create_dir(&project)?;
+    let runtime = dir.path().join("run");
+    let socket = runtime.join("daemon.sock");
+    let shm = runtime.join("telemetry.shm");
+
+    // Desk first: the daemon still binds.
+    let mut desk = TelemetryShmWriter::create(&shm)?;
+    desk.publish(&playing_frame(1));
+    let daemon = DaemonServer::bind(&project, &socket, exit_pool())?;
+    assert!(matches!(
+        TelemetryShmReader::open(&shm)?.read()?,
+        TelemetryRead::Live(s) if s.playing == 1
+    ));
+    drop(desk);
+    drop(daemon);
+
+    // Daemon first: the desk still becomes the writer.
+    let daemon = DaemonServer::bind(&project, &socket, exit_pool())?;
+    let mut desk = TelemetryShmWriter::create(&shm)?;
+    desk.publish(&playing_frame(2));
+    assert!(matches!(
+        TelemetryShmReader::open(&shm)?.read()?,
+        TelemetryRead::Live(s) if s.current_frame == 2
+    ));
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn daemon_bind_publishes_idle_over_a_dead_engine_frame() -> Result<()> {
+    let dir = tempdir()?;
+    let runtime = dir.path().join("run");
+    let shm = runtime.join("telemetry.shm");
+    write_without_lock(&shm, playing_frame(9))?;
+    let _daemon = DaemonServer::bind(dir.path(), &runtime.join("daemon.sock"), exit_pool())?;
+    assert!(matches!(
+        TelemetryShmReader::open(&shm)?.read()?,
+        TelemetryRead::Idle(s) if s.current_frame == 9
+    ));
+    Ok(())
+}
+
+#[test]
+fn second_daemon_on_the_same_socket_is_refused() -> Result<()> {
+    let dir = tempdir()?;
+    let socket = dir.path().join("run/daemon.sock");
+    let _first = DaemonServer::bind(dir.path(), &socket, exit_pool())?;
+    let err = DaemonServer::bind(dir.path(), &socket, exit_pool()).err().unwrap();
+    assert!(matches!(
+        err.downcast_ref::<BindError>(),
+        Some(BindError::AlreadyRunning { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn worker_failure_reports_signal_and_stderr_tail() -> Result<()> {
+    let dir = tempdir()?;
+    let pool = SupervisedWorkerPool::new(
+        "/bin/sh",
+        vec![
+            "-c".into(),
+            "echo 'simulated plugin crash' >&2; ulimit -c 0; kill -ABRT $$".into(),
+        ],
+        Duration::from_secs(5),
+    );
+    let failure = pool
+        .try_execute(dir.path(), &DaemonRequest::Ping)
+        .unwrap_err();
+    assert!(
+        matches!(&failure, WorkerFailure::Signal { signal, stderr_tail } if *signal == libc::SIGABRT && stderr_tail == "simulated plugin crash"),
+        "{failure:?}"
+    );
+    assert_eq!(failure.code(), ErrorCode::WorkerCrashed);
+    assert!(failure.to_string().contains("SIGABRT"));
+    Ok(())
+}
+
+#[test]
+fn error_codes_round_trip() {
+    for code in [
+        "fence.stale_revision",
+        "lease.required",
+        "worker.panicked",
+        "daemon.request",
+    ] {
+        assert_eq!(ErrorCode::parse(code).as_str(), code);
+    }
+    assert_eq!(
+        ErrorCode::parse("future.code"),
+        ErrorCode::Other("future.code".into())
+    );
+}

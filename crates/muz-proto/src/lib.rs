@@ -207,7 +207,9 @@ pub struct VocalSynthResponse {
     pub error: Option<String>,
 }
 
-/// Fixed-layout shared-memory telemetry snapshot published by `mz-daemon` for `mz desk`.
+/// Fixed-layout shared-memory telemetry snapshot at `$XDG_RUNTIME_DIR/mz/telemetry.shm`.
+/// The process running the audio engine (`mz desk`) publishes it while it runs; `mz-daemon`
+/// publishes an idle frame when no engine owns the region. See `muz_workspace::shm`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShmTelemetrySnapshot {
@@ -248,6 +250,10 @@ impl Default for ShmTelemetrySnapshot {
     }
 }
 
+/// Version of the `DaemonRequest`/`DaemonResponse` wire protocol spoken over `daemon.sock`.
+/// A client states it in `DaemonRequest::Hello`; a daemon speaking another version refuses.
+pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DaemonRequest {
     Ping,
@@ -283,6 +289,10 @@ pub enum DaemonRequest {
         path: String,
         section: Option<String>,
     },
+    /// Binds `client_id` to the sending connection and checks the protocol version.
+    /// The binding (and every lease it holds) ends when the connection closes.
+    Hello { client_id: u64, protocol: u32 },
+    ReleaseTransportLease { client_id: u64, lease_epoch: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -328,6 +338,16 @@ pub enum DaemonResponse {
         code: String,
         message: String,
     },
+    /// Answer to `Hello`: `lease_epoch` is the edit-lease epoch that fences commands, and
+    /// `root` is the canonical project directory this daemon serves.
+    Welcome {
+        client_id: u64,
+        protocol: u32,
+        lease_epoch: u64,
+        revision: u64,
+        root: String,
+    },
+    TransportLeaseReleased,
 }
 
 #[cfg(test)]

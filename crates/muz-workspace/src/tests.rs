@@ -1,7 +1,7 @@
 use super::*;
 use anyhow::Result;
 use muz_proto::*;
-use muz_types::{FencedCommand, ParamIdx};
+use muz_types::ParamIdx;
 use std::{
     fs,
     path::Path,
@@ -270,81 +270,6 @@ fn is_error(response: DaemonResponse, expected: &str) {
     );
 }
 #[test]
-fn concurrent_clients_enforce_leases_revisions_and_retries() -> Result<()> {
-    use DaemonRequest::*;
-    let dir = tempdir()?;
-    let root = dir.path();
-    let socket = root.join("daemon.sock");
-    let server = DaemonServer::bind(root, &socket, pool("exit 1", Duration::from_secs(1)))?;
-    let mut a = DaemonClient::connect(&socket)?;
-    let t1 = server.serve_connection()?;
-    let mut b = DaemonClient::connect(&socket)?;
-    let t2 = server.serve_connection()?;
-    let DaemonResponse::LeaseGranted {
-        lease_epoch: first, ..
-    } = a.request(&AcquireTransportLease { client_id: 1 })?
-    else {
-        panic!()
-    };
-    let DaemonResponse::LeaseGranted {
-        lease_epoch: edit, ..
-    } = b.request(&AcquireEditLease { client_id: 2 })?
-    else {
-        panic!()
-    };
-    let staged = change(root, vec![])?;
-    let mut fence = FencedCommand {
-        client_id: 1,
-        lease_epoch: first,
-        expected_revision: 0,
-        op_id: 42,
-    };
-    let apply = |fence| ApplyChange {
-        fence,
-        change_ulid: staged.ulid.clone(),
-    };
-    is_error(a.request(&apply(fence))?, "fence.stale_lease_epoch");
-    fence.lease_epoch = edit;
-    is_error(a.request(&apply(fence))?, "fence.active_agent_lease");
-    assert!(matches!(
-        b.request(&ReleaseEditLease {
-            client_id: 2,
-            lease_epoch: edit
-        })?,
-        DaemonResponse::LeaseReleased { .. }
-    ));
-    let DaemonResponse::Pong { lease_epoch, .. } = a.request(&Ping)? else {
-        panic!()
-    };
-    fence.lease_epoch = lease_epoch;
-    assert_eq!(
-        a.request(&StageChange {
-            fence,
-            change: staged.clone()
-        })?,
-        DaemonResponse::FenceOutcome(FenceVerdict::Accepted)
-    );
-    fence.op_id += 1;
-    assert_eq!(
-        a.request(&apply(fence))?,
-        DaemonResponse::FenceOutcome(FenceVerdict::Accepted)
-    );
-    assert_eq!(
-        a.request(&apply(fence))?,
-        DaemonResponse::FenceOutcome(FenceVerdict::IdempotentDuplicateIgnored)
-    );
-    fence.op_id += 1;
-    is_error(a.request(&apply(fence))?, "fence.stale_revision");
-    assert!(matches!(
-        b.request(&Ping)?,
-        DaemonResponse::Pong { revision: 1, .. }
-    ));
-    drop((a, b));
-    t1.join().unwrap();
-    t2.join().unwrap();
-    Ok(())
-}
-#[test]
 fn worker_crash_isolated_from_daemon_and_next_job() -> Result<()> {
     let dir = tempdir()?;
     let root = dir.path();
@@ -377,12 +302,12 @@ echo '{"PluginScanCompleted":{"discovered_count":0}}'"#;
 #[test]
 fn timeout_signal_and_invalid_frame_are_reaped() -> Result<()> {
     let dir = tempdir()?;
-    for script in [
-        "exec sleep 60",
-        "ulimit -c 0; kill -ABRT $$",
-        "echo invalid",
+    for (script, code, timeout) in [
+        ("exec sleep 60", "worker.timeout", 100),
+        ("ulimit -c 0; kill -ABRT $$", "worker.crashed", 5000),
+        ("echo invalid", "worker.protocol", 5000),
     ] {
-        let pool = pool(script, Duration::from_millis(100));
+        let pool = pool(script, Duration::from_millis(timeout));
         is_error(
             pool.execute(
                 dir.path(),
@@ -390,7 +315,7 @@ fn timeout_signal_and_invalid_frame_are_reaped() -> Result<()> {
                     search_dirs: vec![],
                 },
             ),
-            "worker.crashed",
+            code,
         );
         assert_eq!(pool.worker_crash_count(), 1);
     }
