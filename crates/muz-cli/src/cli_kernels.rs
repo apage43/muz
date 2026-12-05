@@ -174,6 +174,17 @@ fn kernel_diagnostic(err: &KernelError, file: String, span: ByteSpan) -> Diagnos
 
 /// Instantiates every device of `topo` that `skip` does not exclude, at
 /// `sample_rate`, and reports each one that cannot be built.
+/// E0249 at the patch expression whose instruction the engine refused, when `err` is a
+/// refused `patch` program. Every instance of a patch has its declaration's
+/// instruction layout, so the declaration's compiled program locates it.
+pub(crate) fn patch_rejection(ws: &CompiledWorkspace, err: &KernelError) -> Option<Diagnostic> {
+    let KernelError::InvalidPatch { type_id, error, .. } = err else {
+        return None;
+    };
+    let compiled = ws.patches.get(type_id.strip_prefix("patch.")?)?;
+    Some(compiled.engine_rejection(error.op(), &format!("{error:?}")))
+}
+
 pub(crate) fn kernel_diagnostics(
     ws: &CompiledWorkspace,
     topo: &SessionTopology,
@@ -188,10 +199,55 @@ pub(crate) fn kernel_diagnostics(
             continue;
         }
         if let Err(err) = instantiate_kernel(&resolved, sample_rate) {
+            if let Some(d) = patch_rejection(ws, &err) {
+                out.push(d);
+                continue;
+            }
             let decls = decls.get_or_insert_with(|| route_decls(ws));
             let (file, span) = device_location(decls, ws, topo, dev.node_id, err.device_path());
             out.push(kernel_diagnostic(&err, file, span));
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use muz_types::PatchOp;
+
+    const SRC: &str = "piece probe\nform a:1\n\
+                       patch echo(fb: Float = 0.4) : Fx {\n  \
+                       node d = delay.read(120ms, max_s = 0.5s)\n  \
+                       delay.write(d, audio.in_l, fb, 0.1)\n  \
+                       out stereo(audio.in_l + d)\n}\n\
+                       part p { score { | c4:w | } }\n\
+                       track t = p -> synth.studio() -> [echo()] -> master\n";
+
+    /// A program the engine refuses is reported at the patch expression its
+    /// instruction came from (E0249), not as a bare device error.
+    #[test]
+    fn a_refused_patch_program_points_at_its_expression() {
+        let ws = muz_score::compile_source_str("probe.mz", SRC).unwrap();
+        let mut topo = muz_render::ensure_renderable_topology(&ws);
+        let dev = topo
+            .devices
+            .iter_mut()
+            .find(|d| d.spec.type_id == "patch.echo")
+            .expect("the echo insert");
+        let program = dev.patch.as_mut().expect("a patch program");
+        for op in &mut program.ops {
+            if let PatchOp::DelayRead { max_s, .. } = op {
+                *max_s = 1.0e6;
+            }
+        }
+        let diags = kernel_diagnostics(&ws, &topo, 48_000, |_| false);
+        assert_eq!(diags.len(), 1, "{diags:#?}");
+        let d = &diags[0];
+        assert_eq!(d.code, "E0249", "{d:#?}");
+        assert_eq!(
+            &SRC[d.span.start as usize..d.span.end as usize],
+            "delay.read(120ms, max_s = 0.5s)"
+        );
+    }
 }

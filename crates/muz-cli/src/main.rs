@@ -868,7 +868,15 @@ fn prepare_render(
         audition,
         ..Default::default()
     };
-    let prepared = PreparedRender::prepare(ws, topology, &options).map_err(render_error)?;
+    let prepared = PreparedRender::prepare(ws, topology, &options).map_err(|error| {
+        // A refused patch program is shown at the expression it came from.
+        if let RenderError::Device(kernel_error) = &error
+            && let Some(d) = cli_kernels::patch_rejection(ws, kernel_error)
+        {
+            eprintln!("{}", render_diagnostics(&[d]));
+        }
+        render_error(error)
+    })?;
     emit_render_warnings(&prepared.warnings);
     if matches!(std::env::var("MZ_PROFILE").as_deref(), Ok("1" | "full")) {
         for (node, mode) in &prepared.plugin_modes {
