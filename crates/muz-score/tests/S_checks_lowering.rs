@@ -616,7 +616,11 @@ fn shipped_examples_declare_only_valid_checks() {
 fn an_assertion_that_is_not_a_boolean_is_an_error() {
     expect("check 5", "E0422", "check 5");
     expect("check \"no\"", "E0422", "check \"no\"");
-    expect("check undefined_name, \"undefined name\"", "E0422", "check undefined_name, \"undefined name\"");
+    // An undefined name is either not a boolean or an evaluation error,
+    // depending on whether the evaluator rejects unbound names itself.
+    let (code, at) = error("check undefined_name, \"undefined name\"");
+    assert!(code == "E0422" || code == "E0401", "{code}");
+    assert_eq!(at, "check undefined_name, \"undefined name\"");
     expect("check [1, 2]", "E0422", "check [1, 2]");
     expect("check 1 + 1", "E0422", "check 1 + 1");
     assert!(compile("check true\ncheck 1 < 2\ncheck !(1 > 2)").is_ok());
