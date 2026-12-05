@@ -1,6 +1,15 @@
 //! Layer `G` (`muz-graph`): audio/modulation DAG topology, topological wave
 //! scheduling, latency-compensation alignment, and four-tier `RenderHorizon`
 //! section/stem planning.
+//!
+//! Latency model. Every node has an *arrival* latency (the largest latency
+//! accumulated on any path into it) and an *output* latency (arrival plus its
+//! own). Edges into a node are delayed so all inputs share the node's arrival.
+//! Offline renders process the graph's total latency ahead of the requested
+//! timeline range and delay every tapped output to that total, so the master,
+//! track stems and node captures all start on the requested timeline frame
+//! and sum in phase. Each node receives the transport and gesture events of
+//! the timeline position its input audio belongs to.
 
 use muz_types::{DeviceSpec, NodeId, RenderHorizon};
 use serde::{Deserialize, Serialize};
@@ -22,6 +31,22 @@ use muz_rt::{AudioKernel, SnapshotError};
 use muz_types::{AudioEdge, DeviceCategory, FormSpine, SessionTopology};
 use std::collections::BTreeMap;
 
+/// Which rendered output a [`GraphError::NonFiniteOutput`] was found on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GraphOutput {
+    Master,
+    Stem(String),
+    Node(NodeId),
+}
+
+/// A kernel reported a latency different from the one the graph was compensated for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatencyChange {
+    pub node: NodeId,
+    pub from_frames: u32,
+    pub to_frames: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GraphError {
     CycleDetected,
@@ -30,6 +55,28 @@ pub enum GraphError {
     UnknownSection,
     PreviewDisallowedForMaster,
     KernelSnapshot(SnapshotError),
+    /// `node`'s kernel panicked while processing a block. Its state is no
+    /// longer trustworthy, so the executor refuses all further processing.
+    KernelPanicked { node: NodeId },
+    /// A DSP worker or offline stage thread stopped without handing its chain
+    /// back. The executor refuses all further processing.
+    WorkerLost,
+    /// An offline render produced a NaN or infinite sample. `frame` is the
+    /// timeline frame of the first one on `output`. `source` is a hint: the
+    /// earliest node in processing order whose own output was non-finite in
+    /// the block where the sample reached `output`. A value that passed
+    /// through a latent device surfaces blocks later, so the hint can name a
+    /// node downstream of the true origin on the same path.
+    NonFiniteOutput {
+        output: GraphOutput,
+        frame: u64,
+        channel: u8,
+        source: Option<NodeId>,
+    },
+    /// A kernel's latency changed in the middle of a contiguous offline
+    /// render. Compensation has already been recomputed; the audio rendered so
+    /// far is misaligned with what would follow, so the render must restart.
+    LatencyChanged(LatencyChange),
 }
 impl From<SnapshotError> for GraphError {
     fn from(error: SnapshotError) -> Self {
@@ -44,6 +91,13 @@ pub struct CompiledGraph {
     edges: Vec<AudioEdge>,
     incoming: BTreeMap<NodeId, Vec<usize>>,
     input_digests: BTreeMap<NodeId, u64>,
+    arrival_frames: BTreeMap<NodeId, u64>,
+    total_latency_frames: u64,
+    // Per-node digest of everything except upstream state, kept so the
+    // propagated digests can be rebuilt when compensation changes.
+    local_digests: BTreeMap<NodeId, [u8; 32]>,
+    // Nodes whose horizon digest is derived from the propagated input digest.
+    derived_horizons: std::collections::BTreeSet<NodeId>,
 }
 #[derive(Debug, Default)]
 pub struct SectionRenderPlan {
@@ -151,20 +205,11 @@ impl CompiledGraph {
             .filter(|id| pending[id] == 0)
             .collect();
         let mut waves = vec![];
-        let mut compensation = vec![0; edges.len()];
-        let mut finish = BTreeMap::new();
+        let mut placed = 0;
         while !wave.is_empty() {
             let mut next = vec![];
             for &id in &wave {
-                let arrival = incoming[&id]
-                    .iter()
-                    .map(|&i| finish[&edges[i].from])
-                    .max()
-                    .unwrap_or(0u64);
-                for &i in &incoming[&id] {
-                    compensation[i] = arrival - finish[&edges[i].from];
-                }
-                finish.insert(id, arrival + u64::from(map[&id].latency_frames));
+                placed += 1;
                 for &i in &outgoing[&id] {
                     let dest = edges[i].to;
                     let n = pending.get_mut(&dest).unwrap();
@@ -178,17 +223,79 @@ impl CompiledGraph {
             next.sort_unstable();
             wave = next;
         }
-        if finish.len() != map.len() {
+        if placed != map.len() {
             return Err(GraphError::CycleDetected);
         }
-        Ok(Self {
+        let mut graph = Self {
             waves,
-            edge_compensation_frames: compensation,
+            edge_compensation_frames: vec![0; edges.len()],
             nodes: map,
             edges: edges.to_vec(),
             incoming,
             input_digests: BTreeMap::new(),
-        })
+            arrival_frames: BTreeMap::new(),
+            total_latency_frames: 0,
+            local_digests: BTreeMap::new(),
+            derived_horizons: Default::default(),
+        };
+        graph.compensate();
+        Ok(graph)
+    }
+    /// Recomputes arrival latencies, edge compensation delays and the total
+    /// from the nodes' current `latency_frames`.
+    fn compensate(&mut self) {
+        let mut finish = BTreeMap::new();
+        self.total_latency_frames = 0;
+        for &id in self.waves.iter().flatten() {
+            let inputs = &self.incoming[&id];
+            let arrival = inputs
+                .iter()
+                .map(|&i| finish[&self.edges[i].from])
+                .max()
+                .unwrap_or(0u64);
+            for &i in inputs {
+                self.edge_compensation_frames[i] = arrival - finish[&self.edges[i].from];
+            }
+            let done = arrival + u64::from(self.nodes[&id].latency_frames);
+            self.arrival_frames.insert(id, arrival);
+            finish.insert(id, done);
+            self.total_latency_frames = self.total_latency_frames.max(done);
+        }
+    }
+    /// Largest output latency of any node: how far an offline render runs
+    /// ahead of the timeline range it returns.
+    pub fn total_latency_frames(&self) -> u64 {
+        self.total_latency_frames
+    }
+    /// Latency accumulated upstream of `id`. The audio at its input on
+    /// processing step `p` belongs to timeline frame `p - arrival`.
+    pub fn node_arrival_frames(&self, id: NodeId) -> Option<u64> {
+        self.arrival_frames.get(&id).copied()
+    }
+    /// Arrival latency plus the node's own latency.
+    pub fn node_output_latency_frames(&self, id: NodeId) -> Option<u64> {
+        Some(self.arrival_frames.get(&id)? + u64::from(self.nodes.get(&id)?.latency_frames))
+    }
+    /// Replaces the latency of the listed nodes, then recomputes compensation
+    /// and the propagated digests. Returns whether anything changed.
+    pub fn set_node_latencies(
+        &mut self,
+        latencies: impl IntoIterator<Item = (NodeId, u32)>,
+    ) -> bool {
+        let mut changed = false;
+        for (id, frames) in latencies {
+            if let Some(node) = self.nodes.get_mut(&id)
+                && node.latency_frames != frames
+            {
+                node.latency_frames = frames;
+                changed = true;
+            }
+        }
+        if changed {
+            self.compensate();
+            self.propagate_digests();
+        }
+        changed
     }
     fn bind_inputs(mut self, topology: &SessionTopology, sources: &BTreeMap<NodeId, u64>) -> Self {
         use sha2::{Digest, Sha256};
@@ -196,7 +303,8 @@ impl CompiledGraph {
         let transport = Sha256::digest(format!("{:?}", topology.spine).as_bytes());
         for &id in self.waves.iter().flatten() {
             let mut hash = Sha256::new();
-            hash.update(b"muz-graph-v1");
+            // v2: stems and node captures are timeline-aligned (latency trimmed).
+            hash.update(b"muz-graph-v2");
             hash.update(transport);
             hash.update(format!("{:?}", devices[&id]).as_bytes());
             for automation in topology.automations.iter().filter(|a| a.target_node == id) {
@@ -205,6 +313,30 @@ impl CompiledGraph {
             if let Some(seed) = sources.get(&id) {
                 hash.update(seed.to_le_bytes());
             }
+            self.local_digests.insert(id, hash.finalize().into());
+            if matches!(
+                self.nodes[&id].horizon,
+                RenderHorizon::OpaqueCachedStem { input_digest: 0 }
+                    | RenderHorizon::ExactCheckpoint {
+                        prefix_digest: 0,
+                        ..
+                    }
+            ) {
+                self.derived_horizons.insert(id);
+            }
+        }
+        self.propagate_digests();
+        self
+    }
+    fn propagate_digests(&mut self) {
+        use sha2::{Digest, Sha256};
+        for &id in self.waves.iter().flatten() {
+            let (Some(local), Some(node)) = (self.local_digests.get(&id), self.nodes.get_mut(&id))
+            else {
+                continue;
+            };
+            let mut hash = Sha256::new();
+            hash.update(local);
             for &i in &self.incoming[&id] {
                 let edge = &self.edges[i];
                 hash.update(edge.from.0.to_le_bytes());
@@ -213,21 +345,24 @@ impl CompiledGraph {
                 hash.update([edge.is_sidechain as u8]);
                 hash.update(self.edge_compensation_frames[i].to_le_bytes());
             }
-            let node = self.nodes.get_mut(&id).unwrap();
-            hash.update(format!("{:?}", node.horizon).as_bytes());
-            let digest = u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap());
-            self.input_digests.insert(id, digest);
-            match &mut node.horizon {
-                RenderHorizon::OpaqueCachedStem { input_digest } if *input_digest == 0 => {
-                    *input_digest = digest
+            // A derived horizon digest is hashed as zero so a recomputation
+            // reproduces the digest of a freshly compiled graph.
+            let derived = self.derived_horizons.contains(&id);
+            let bind = |node: &mut GraphNode, value: u64| match &mut node.horizon {
+                RenderHorizon::OpaqueCachedStem { input_digest } if derived => {
+                    *input_digest = value
                 }
-                RenderHorizon::ExactCheckpoint { prefix_digest, .. } if *prefix_digest == 0 => {
-                    *prefix_digest = digest
+                RenderHorizon::ExactCheckpoint { prefix_digest, .. } if derived => {
+                    *prefix_digest = value
                 }
                 _ => {}
-            }
+            };
+            bind(node, 0);
+            hash.update(format!("{:?}", node.horizon).as_bytes());
+            let digest = u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap());
+            bind(node, digest);
+            self.input_digests.insert(id, digest);
         }
-        self
     }
     /// Returns the propagated content digest for `id`, including upstream topology,
     /// device configuration, automations, and caller-supplied source digests.

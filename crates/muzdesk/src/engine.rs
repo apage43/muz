@@ -1103,6 +1103,7 @@ pub fn measure_piece_cpu_offline(
         }
     };
     exec.reserve_gestures(&schedule);
+    exec.set_node_profiling(true);
 
     let start_tick = first_sounding_tick(ws);
     let start_sec = topo.spine.ticks_to_seconds(start_tick).0;
@@ -1823,6 +1824,8 @@ fn run_loader_reaper_thread(
                 let mut executor = GraphExecutor::new(&topo, kernels).ok();
                 if let Some(exec) = &mut executor {
                     exec.reserve_gestures(&schedule);
+                    // The mixer's per-node CPU meters read `node_micros`.
+                    exec.set_node_profiling(true);
                 }
 
                 // Check again after building: if a newer save superseded us, retire immediately!

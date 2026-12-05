@@ -2,6 +2,7 @@
 //! can consume an earlier batch while its predecessor computes the next one.
 use super::*;
 use muz_perform::GestureSchedule;
+use std::cell::Cell;
 
 const BATCH: usize = 32;
 type AudioBatch = Arc<Vec<Block>>;
@@ -19,7 +20,45 @@ struct Ports<'a> {
     sends: Vec<mpsc::SyncSender<AudioBatch>>,
 }
 
+/// What every stage of one pipeline run shares.
+#[derive(Clone, Copy)]
+struct Run<'a> {
+    schedule: &'a GestureSchedule,
+    rate: u32,
+    /// First timeline frame of the aligned output.
+    start: u64,
+    /// Total latency: processing runs this far ahead of the output.
+    lead: u64,
+    frames: usize,
+    origin: u64,
+    fresh: bool,
+}
+
+/// Why a stage stopped before the end.
+enum StageError {
+    Graph(GraphError),
+    /// A neighbouring stage hung up first; that stage reports the cause.
+    Disconnected,
+}
+
+/// Events of a scheduled render. On a new stream, a node's automation is
+/// chased at the moment its timeline reaches the stream origin; a continuing
+/// stream needs no chase.
+fn scheduled_events(
+    schedule: &GestureSchedule,
+    origin: u64,
+    fresh: bool,
+) -> impl FnMut(NodeId, TransportSlice, &mut Vec<GestureEvent>) + '_ {
+    move |id, slice, out| {
+        if fresh && origin != 0 && slice.start_frame == origin {
+            schedule.append_initial_state(id, origin, out);
+        }
+        schedule.events_for_block(id, slice.start_frame, slice.frames, out);
+    }
+}
+
 impl GraphExecutor {
+    /// Panics if rendering fails; [`Self::try_render_scheduled`] returns the error.
     pub fn render_scheduled(
         &mut self,
         schedule: &GestureSchedule,
@@ -27,39 +66,69 @@ impl GraphExecutor {
         start: u64,
         frames: usize,
     ) -> StereoBuffer {
-        if let Some(audio) = self.pipeline(schedule, rate, start, frames) {
-            return audio;
+        expect_rendered(self.try_render_scheduled(schedule, rate, start, frames))
+    }
+
+    /// Offline master render of timeline frames `start..start + frames`
+    /// driven directly by a schedule, using the parallel pipeline when the
+    /// graph and length suit it. Alignment, continuation and errors are those
+    /// of [`Self::try_render_with_events_and_nodes`]; both paths produce the
+    /// same samples.
+    pub fn try_render_scheduled(
+        &mut self,
+        schedule: &GestureSchedule,
+        rate: u32,
+        start: u64,
+        frames: usize,
+    ) -> Result<StereoBuffer, GraphError> {
+        self.clear_live_overrides();
+        if frames == 0 {
+            return Ok(Default::default());
         }
-        self.render_with_events(
+        let fresh = self.open_stream(start)?;
+        let mut events = scheduled_events(schedule, self.origin, fresh);
+        if fresh {
+            self.prime(&schedule.tempo, rate, start, &mut events)?;
+        }
+        if let Some(audio) = self.pipeline(schedule, rate, start, frames, fresh)? {
+            return Ok(audio);
+        }
+        self.render_aligned(
             &schedule.tempo,
             rate,
             start,
             frames,
-            schedule.render_events(),
+            &mut events,
+            None,
             None,
         )
     }
 
+    /// `Ok(None)` means the pipeline does not apply or could not start, with
+    /// no kernel or delay advanced.
     fn pipeline(
         &mut self,
         schedule: &GestureSchedule,
         rate: u32,
         start: u64,
         frames: usize,
-    ) -> Option<StereoBuffer> {
-        let master = self.master?;
+        fresh: bool,
+    ) -> Result<Option<StereoBuffer>, GraphError> {
+        let Some(master) = self.master else {
+            return Ok(None);
+        };
         if frames < BLOCK * BATCH * 4
             || self.chains.len() < 2
             || self.workers.is_empty()
-            || self.slots.iter().any(|s| !s.needed)
+            || self.slots.iter().any(|s| !s.needed || s.node.is_none())
         {
-            return None;
+            return Ok(None);
         }
         // Offline batches amortize dispatch, so an expensive source and its
         // inserts can overlap across consecutive batches on different cores.
         let cores = thread::available_parallelism().map_or(1, usize::from);
         if self.chains.len() > cores.saturating_mul(2) {
-            return None;
+            return Ok(None);
         }
         let mut extra = cores.saturating_sub(self.chains.len());
         let mut ranges = Vec::with_capacity(self.chains.len() + extra);
@@ -98,17 +167,29 @@ impl GraphExecutor {
         let mut delays: Vec<_> = self.delays.iter_mut().map(Some).collect();
         for (dst, slots) in ranges.iter().enumerate() {
             for input in &self.slots[slots.start].inputs {
+                let Some(delay) = delays[input.delay].take() else {
+                    return Ok(None);
+                };
                 let (send, receive) = mpsc::sync_channel(depth);
                 ports[owner[input.slot]].sends.push(send);
                 ports[dst].inputs.push(Inlet {
                     receive,
                     gain: input.gain,
                     side: input.side,
-                    delay: delays[input.delay].take().unwrap(),
+                    delay,
                 });
             }
         }
-        let rendered = thread::scope(|scope| {
+        let run = Run {
+            schedule,
+            rate,
+            start,
+            lead: self.total_latency,
+            frames,
+            origin: self.origin,
+            fresh,
+        };
+        let results = thread::scope(|scope| {
             let mut slots = self.slots.as_mut_slice();
             let mut threads = Vec::with_capacity(ports.len());
             let mut starts = Vec::with_capacity(ports.len());
@@ -122,55 +203,131 @@ impl GraphExecutor {
                 let worker = thread::Builder::new()
                     .name("mz-offline".into())
                     .spawn_scoped(scope, move || {
-                        receive.recv().ok()?;
-                        run_chain(nodes, ports, schedule, rate, start, frames, master_slot)
+                        if receive.recv().is_err() {
+                            return Ok(None);
+                        }
+                        denormal::enable_for_thread();
+                        // A panic drops this stage's ports, which wakes every
+                        // neighbour blocked on it; the slots stay in place.
+                        let at = Cell::new(None);
+                        catch_unwind(AssertUnwindSafe(|| {
+                            run_chain(nodes, ports, run, master_slot, &at)
+                        }))
+                        .unwrap_or_else(|_| {
+                            Err(StageError::Graph(match at.get() {
+                                Some(node) => GraphError::KernelPanicked { node },
+                                None => GraphError::WorkerLost,
+                            }))
+                        })
                     })
                     .ok()?;
                 starts.push(send);
                 threads.push(worker);
             }
             for signal in starts {
-                signal.send(()).unwrap();
+                // A stage that is gone reports itself when joined.
+                let _ = signal.send(());
             }
-            let mut result = None;
-            for worker in threads {
-                if let Some(audio) = worker.join().unwrap() {
-                    result = Some(audio);
+            Some(
+                threads
+                    .into_iter()
+                    .map(|worker| {
+                        worker
+                            .join()
+                            .unwrap_or(Err(StageError::Graph(GraphError::WorkerLost)))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let Some(results) = results else {
+            return Ok(None);
+        };
+        self.aligned_next = None;
+        let mut audio = None;
+        let mut error: Option<GraphError> = None;
+        let mut disconnected = false;
+        // Report the cause, not the stages that merely noticed it.
+        let rank = |error: &GraphError| match error {
+            GraphError::KernelPanicked { .. } => 0,
+            GraphError::NonFiniteOutput { .. } => 1,
+            GraphError::LatencyChanged(_) => 2,
+            _ => 3,
+        };
+        for result in results {
+            match result {
+                Ok(Some(pcm)) => audio = Some(pcm),
+                Ok(None) => {}
+                Err(StageError::Disconnected) => disconnected = true,
+                Err(StageError::Graph(found)) => {
+                    if error.as_ref().is_none_or(|held| rank(&found) < rank(held)) {
+                        error = Some(found);
+                    }
                 }
             }
-            result
-        });
-        if rendered.is_some() {
-            for (slot, timing) in self.slots.iter().zip(&mut self.node_micros) {
-                timing.1 = slot.node.as_ref().unwrap().micros;
+        }
+        if error.is_none() && (disconnected || audio.is_none()) {
+            error = Some(GraphError::WorkerLost);
+        }
+        match error {
+            None => {}
+            Some(GraphError::NonFiniteOutput {
+                output,
+                frame,
+                channel,
+                ..
+            }) => return Err(self.non_finite(output, frame, channel, BLOCK)),
+            Some(GraphError::LatencyChanged(change)) => {
+                self.refresh_latency();
+                return Err(GraphError::LatencyChanged(change));
+            }
+            Some(error) => {
+                self.failed = Some(error.clone());
+                return Err(error);
             }
         }
-        rendered
+        for (slot, timing) in self.slots.iter().zip(&mut self.node_micros) {
+            if let Some(node) = slot.node.as_ref() {
+                timing.1 = node.micros;
+            }
+        }
+        self.aligned_next = Some(start.saturating_add(frames as u64));
+        self.live_next = None;
+        Ok(audio)
     }
 }
 
 fn run_chain(
     slots: &mut [Slot],
     mut ports: Ports<'_>,
-    schedule: &GestureSchedule,
-    rate: u32,
-    start: u64,
-    frames: usize,
+    run: Run<'_>,
     master_slot: Option<usize>,
-) -> Option<StereoBuffer> {
+    at: &Cell<Option<NodeId>>,
+) -> Result<Option<StereoBuffer>, StageError> {
+    let Run {
+        schedule,
+        rate,
+        start,
+        lead,
+        frames,
+        origin,
+        fresh,
+    } = run;
+    let lost = || StageError::Graph(GraphError::WorkerLost);
     let mut master = master_slot.map(|_| (Vec::with_capacity(frames), Vec::with_capacity(frames)));
     let start_time = Instant::now();
     let mut wait = std::time::Duration::ZERO;
     let mut incoming = Vec::with_capacity(ports.inputs.len());
-    let mut emit = schedule.render_events();
-    for slot in slots.iter_mut() {
-        slot.node.as_mut().unwrap().mix = None;
-    }
+    let mut emit = scheduled_events(schedule, origin, fresh);
     for base in (0..frames).step_by(BLOCK * BATCH) {
         let receive_start = Instant::now();
         incoming.clear();
         for inlet in &ports.inputs {
-            incoming.push(inlet.receive.recv().unwrap());
+            incoming.push(
+                inlet
+                    .receive
+                    .recv()
+                    .map_err(|_| StageError::Disconnected)?,
+            );
         }
         wait += receive_start.elapsed();
         let length = (frames - base).min(BLOCK * BATCH);
@@ -181,15 +338,25 @@ fn run_chain(
         });
         for (b, offset) in (0..length).step_by(BLOCK).enumerate() {
             let n = (length - offset).min(BLOCK);
-            let t =
-                schedule
-                    .tempo
-                    .block(rate, start.saturating_add((base + offset) as u64), n as u32);
+            let frame = start.saturating_add((base + offset) as u64);
+            let mut plan = BlockPlan::new(&schedule.tempo, rate, frame.saturating_add(lead), n, origin);
             for i in 0..slots.len() {
                 let (prior, rest) = slots.split_at_mut(i);
-                let node = rest[0].node.as_mut().unwrap();
+                let slot = &mut rest[0];
+                let node = slot.node.as_mut().ok_or_else(lost)?;
+                let latency = node.kernel.latency_frames();
+                if latency != node.latency {
+                    return Err(StageError::Graph(GraphError::LatencyChanged(
+                        LatencyChange {
+                            node: node.id,
+                            from_frames: node.latency,
+                            to_frames: latency,
+                        },
+                    )));
+                }
                 if let Some(source) = prior.last() {
-                    node.route_previous(&source.node.as_ref().unwrap().output, n);
+                    let source = source.node.as_ref().ok_or_else(lost)?;
+                    node.route_previous(&source.output, n);
                 } else {
                     node.clear_inputs(n);
                     for (inlet, buffers) in ports.inputs.iter_mut().zip(&incoming) {
@@ -202,26 +369,46 @@ fn run_chain(
                     }
                 }
                 node.events.clear();
-                emit(node.kernel.node_id(), t, &mut node.events);
-                node.process(t, rate);
+                plan.apply(node, slot.arrival, slot.finish);
+                if node.lead < n {
+                    emit(node.id, node.slice, &mut node.events);
+                }
+                at.set(Some(node.id));
+                node.process(n, rate);
+                at.set(None);
+                slot.advance_tap(n);
                 if master_slot == Some(i) {
-                    append(master.as_mut().unwrap(), &node.output, n);
+                    let (Some(block), Some(master)) = (slot.aligned(), master.as_mut()) else {
+                        return Err(lost());
+                    };
+                    if let Some((sample, channel)) = append(master, block, n) {
+                        return Err(StageError::Graph(GraphError::NonFiniteOutput {
+                            output: GraphOutput::Master,
+                            frame: frame + sample as u64,
+                            channel,
+                            source: None,
+                        }));
+                    }
                 }
             }
             if !ports.sends.is_empty() {
-                output.push(slots.last().unwrap().node.as_ref().unwrap().output);
+                let last = slots.last().and_then(|slot| slot.node.as_ref());
+                output.push(last.ok_or_else(lost)?.output);
             }
         }
         if !ports.sends.is_empty() {
             let send_start = Instant::now();
             let batch = Arc::new(output);
             for send in &ports.sends {
-                send.send(batch.clone()).unwrap();
+                send.send(batch.clone())
+                    .map_err(|_| StageError::Disconnected)?;
             }
             wait += send_start.elapsed();
         }
     }
-    slots[0].offline_elapsed += start_time.elapsed();
-    slots[0].offline_wait += wait;
-    master
+    if let Some(first) = slots.first_mut() {
+        first.offline_elapsed += start_time.elapsed();
+        first.offline_wait += wait;
+    }
+    Ok(master)
 }
