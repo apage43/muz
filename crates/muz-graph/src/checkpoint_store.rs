@@ -119,7 +119,7 @@ impl CheckpointStore {
             .unwrap_or(u64::from(sample_rate) * Self::DEFAULT_INTERVAL_SECONDS)
     }
 
-    fn entry_dir(&self, key: u64) -> PathBuf {
+    pub(crate) fn entry_dir(&self, key: u64) -> PathBuf {
         self.dir.join(format!("{key:016x}"))
     }
     pub(crate) fn path(&self, key: u64, frame: u64) -> PathBuf {

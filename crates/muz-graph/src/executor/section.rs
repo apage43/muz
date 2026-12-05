@@ -230,7 +230,7 @@ impl GraphExecutor {
                 Ok(frames) => frames,
                 Err(error) => {
                     issues.push(CheckpointIssue {
-                        path: writer.store.path(writer.key, 0),
+                        path: writer.store.entry_dir(writer.key),
                         kind: CheckpointIssueKind::Io(error.kind()),
                     });
                     Vec::new()
