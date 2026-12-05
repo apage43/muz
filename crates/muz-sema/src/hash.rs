@@ -236,6 +236,12 @@ fn hash_item_into(item: &Item, h: &mut SemanticHasher) {
             h.u8(8);
             h.u8(d.root.semitone());
             h.u8(d.mode as u8);
+            h.u32(d.overrides.len() as u32);
+            for ov in &d.overrides {
+                hash_section_ref(&ov.section, h);
+                h.u8(ov.root.semitone());
+                h.u8(ov.mode as u8);
+            }
         }
         Item::Form(d) => {
             h.u8(9);

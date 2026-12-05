@@ -158,6 +158,40 @@ fn a_repeat_in_another_file_names_the_first_file() {
     assert!(d.message.contains("spine.mz"), "{d:?}");
 }
 
+// ------------------------------------------------------- per-section keys
+
+#[test]
+fn a_section_can_change_key() {
+    let ws = ok("piece p\nkey C major, b: E minor\nform a:1 b:1 a:1\n");
+    let sp = spine(&ws);
+    assert_eq!(sp.section_keys.len(), 1);
+    assert_eq!(
+        sp.key_at(ScoreTick(4 * BEAT)).map(|k| k.root),
+        Some(muz_types::PitchClass::E)
+    );
+    assert_eq!(sp.key_at(ScoreTick(8 * BEAT)), sp.key);
+    // A degree step the chord lacks comes from the key of its section.
+    let ws = ok("piece p\nkey C major, b: E minor\nform a:1 b:1\nharmony a = | Em |\nharmony b = | Em |\n\
+         part lead : Mono { score { | ^2:w | ^2:w | } }\n");
+    // Over E minor, ^2 is F in C major and F# in E minor.
+    assert_eq!(notes(&ws, "lead"), [(0.0, vec![65]), (4.0, vec![66])]);
+    let json = serde_json::to_value(&ws.topology).unwrap();
+    assert_eq!(json["spine"]["section_keys"]["b#1"]["root"], "E");
+}
+
+#[test]
+fn a_spine_entry_for_a_section_not_in_the_form_is_an_error() {
+    for src in [
+        "key C major, brdge: G major\n",
+        "tempo 90bpm, brdge: 80bpm\n",
+        "meter 4/4, brdge: 3/4\n",
+        "harmony brdge = | C |\n",
+    ] {
+        expect_code(&format!("piece p\nform a:1 bridge:1\n{src}"), "E0360");
+    }
+    expect_code("piece p\nform a:1\nkey C major, a#2: G major\n", "E0361");
+}
+
 // ------------------------------------------------------------ the pickup
 
 #[test]

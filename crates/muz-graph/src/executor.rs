@@ -1048,6 +1048,7 @@ mod live_tests {
                 harmony: vec![],
             }],
             part_overrides: BTreeMap::new(),
+            section_keys: BTreeMap::new(),
         };
         let topo = SessionTopology {
             piece_name: "live_test".into(),

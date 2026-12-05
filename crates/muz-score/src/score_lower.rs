@@ -20,7 +20,7 @@
 //! downward (`^0` is one step below the root). The pitch of a step is the
 //! chord's own member of that interval class when the chord has one (`^3` over
 //! `Cm` is E♭, `^7` over `G7` is F, `^9` over `C9` is D), otherwise the step of
-//! the piece's key scale above the root (`^2` over `G7` in C major is A, `^7`
+//! the key scale above the root (the section's own key, else the piece's) (`^2` over `G7` in C major is A, `^7`
 //! over a C triad in C major is B; with no `key`, C major). The written octave
 //! (`_4` by default) is the octave of the root; higher steps stack above it.
 //! `#` and `b` raise or lower the result by a semitone. The bass of a slash
@@ -506,7 +506,7 @@ pub(crate) fn place(pat: &PatternVal, pl: &Placement) -> Placed {
                 Some(chord) => {
                     n.pitch = PitchSpec::Midi(degree_midi(
                         chord,
-                        pl.spine.key,
+                        pl.spine.key_at(at),
                         degree,
                         accidental,
                         octave,

@@ -460,6 +460,11 @@ mod schema {
     pub struct FormSpine {
         #[serde(default)]
         pub key: Option<KeySignature>,
+        /// Keys of section occurrences declared with their own key
+        /// (`key E minor, bridge: G major`), by section id. Every other
+        /// section is in `key`.
+        #[serde(default)]
+        pub section_keys: BTreeMap<String, KeySignature>,
         pub sections: Vec<SectionSpine>,
         /// Part-local meter and harmony, keyed by `(section id, part id)`.
         /// Serialised as a list of `{ section, part, scope }` records, since
@@ -597,6 +602,13 @@ mod schema {
             // Rounded by hand: `f64::round` needs `std`.
             let ticks = (tail_s * bpm / 60.0 * CANONICAL_PPQ as f64 + 0.5) as i64;
             ScoreTick(last.span.end.0 + ticks)
+        }
+
+        /// The key in force at `tick`: its section's own key, else the piece's.
+        pub fn key_at(&self, tick: ScoreTick) -> Option<KeySignature> {
+            self.section_at(tick)
+                .and_then(|s| self.section_keys.get(&s.id).copied())
+                .or(self.key)
         }
 
         /// The section holding `tick`.
@@ -1505,6 +1517,7 @@ mod tests {
                 ],
             }],
             part_overrides: alloc::collections::BTreeMap::new(),
+            section_keys: alloc::collections::BTreeMap::new(),
         };
 
         // Beats [0, 4]: linear BPM ramp 60 -> 120 => exact integral = 4 * 60 * ln(2) / 60 = 4 * ln(2)

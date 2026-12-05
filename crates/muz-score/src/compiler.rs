@@ -1446,6 +1446,10 @@ fn compile_pass(
                     if once("`key`".into(), k.span, &mut diagnostics) {
                         key_decl = Some((mod_key.clone(), k.clone()));
                     }
+                    for o in &k.overrides {
+                        let item = format!("the key of `{}`", o.section.display_key());
+                        once(item, o.span, &mut diagnostics);
+                    }
                 }
                 Item::Form(f) => {
                     if once("`form`".into(), f.span, &mut diagnostics) {
@@ -2949,13 +2953,52 @@ fn build_form_spine(
         }
     });
 
-    FormSpine {
+    // Sections declared in a key of their own.
+    let mut section_keys = BTreeMap::new();
+    if let Some((_, k)) = key_decl {
+        for sec in &sections {
+            let name = section_name(&sec.id);
+            if let Some(ov) = entry_for_section(&k.overrides, |o| &o.section, &sec.id, name) {
+                let key = KeySignature {
+                    root: ov.root,
+                    mode: ov.mode,
+                };
+                section_keys.insert(sec.id.clone(), key);
+            }
+        }
+    }
+
+    let spine = FormSpine {
         key,
+        section_keys,
         sections,
         part_overrides: BTreeMap::new(),
         pickup_ticks: pickup.map_or(ScoreTick::ZERO, |(t, _)| t),
         tail_s,
+    };
+
+    // Every section a spine declaration names is in the form.
+    if let Some(sink) = issues {
+        let mut refs: Vec<(&str, &SectionRef)> = Vec::new();
+        if let Some((mk, m)) = meter_decl {
+            refs.extend(m.overrides.iter().map(|o| (mk.as_str(), &o.section)));
+        }
+        if let Some((mk, t)) = tempo_decl {
+            refs.extend(t.overrides.iter().map(|o| (mk.as_str(), &o.section)));
+        }
+        if let Some((mk, k)) = key_decl {
+            refs.extend(k.overrides.iter().map(|o| (mk.as_str(), &o.section)));
+        }
+        if form_decl.is_some() {
+            refs.extend(harmonies.iter().map(|(mk, h)| (mk.as_str(), &h.section)));
+        }
+        for (mk, sr) in refs {
+            if let Err(issue) = resolve_section_ref(&spine, sr) {
+                push_unique(sink, issue.diagnostic(mk, sr.span));
+            }
+        }
     }
+    spine
 }
 
 fn estimate_part_bars(p: &PartDecl) -> u32 {
