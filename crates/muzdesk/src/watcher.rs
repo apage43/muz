@@ -3,6 +3,8 @@
 //! `● rev ready · Switch` badge updates.
 
 use crate::state::PreparedSource;
+use muz_score::CompileSession;
+#[cfg(test)]
 use muz_score::compile_target;
 use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -120,6 +122,8 @@ struct WatchLoop {
     pending_collab: Option<Instant>,
     out_tx: mpsc::Sender<WatchEvent>,
     waker: Option<Waker>,
+    /// Recompiles reuse what an edit did not touch (DESIGN 29).
+    session: CompileSession,
 }
 
 impl WatchLoop {
@@ -167,7 +171,7 @@ impl WatchLoop {
             return;
         }
         self.last_mz_fingerprint = current_fp;
-        match compile_target(&self.compile_path) {
+        match self.session.compile_target(&self.compile_path) {
             Ok(ws) => {
                 let mut added_tracked = false;
                 for f in &ws.loaded_files {
@@ -287,6 +291,7 @@ impl WorkspaceWatcher {
             pending_collab: None,
             out_tx,
             waker,
+            session: CompileSession::new(),
         };
         let thread = std::thread::Builder::new()
             .name("mz-desk-watcher".into())
