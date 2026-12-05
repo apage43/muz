@@ -2129,11 +2129,32 @@ fn compile_pass(
         }
     }
 
-    if !diagnostics.is_empty() {
+    // A failed `let` holds back only what reads it: every independent part,
+    // track and check is still evaluated, so all errors show in one run. The
+    // spine holds everything, so a spine that reads a failed `let` stops here.
+    let blocked =
+        |mod_key: &str, item: Item, failed: &BTreeSet<NodeKey>, missing: &BTreeSet<String>| {
+            let mut free = FreeVars::default();
+            free.item(&item);
+            dep_graph.blocked(&scopes, mod_key, &free, failed, missing)
+        };
+    let spine_decls = (pickup_decl
+        .iter()
+        .map(|(m, d)| (m, Item::Pickup(d.clone()))))
+    .chain(tail_decl.iter().map(|(m, d)| (m, Item::Tail(d.clone()))))
+    .chain(meter_decl.iter().map(|(m, d)| (m, Item::Meter(d.clone()))))
+    .chain(tempo_decl.iter().map(|(m, d)| (m, Item::Tempo(d.clone()))))
+    .chain(harmonies.iter().map(|(m, d)| (m, Item::Harmony(d.clone()))));
+    if !failed_lets.is_empty()
+        && spine_decls
+            .into_iter()
+            .any(|(m, item)| blocked(m, item, &failed_lets, &BTreeSet::new()))
+    {
         return Err(diagnostics);
     }
 
     // Phase 3: Finalize `FormSpine` now that all module `let`/`fn` declarations are bound
+    let errors_before_spine = diagnostics.len();
     let mut spine = build_form_spine(
         pickup_decl.as_ref(),
         tail_decl.as_ref(),
@@ -2148,7 +2169,8 @@ fn compile_pass(
         Some(&mut diagnostics),
     );
     eval.spine = Some(spine.clone());
-    if !diagnostics.is_empty() {
+    // Everything is placed in the spine: without one nothing else can be checked.
+    if diagnostics.len() > errors_before_spine {
         return Err(diagnostics);
     }
     // A piece without `form` is first lowered open-ended to measure it.
@@ -2312,9 +2334,6 @@ fn compile_pass(
     for steps in override_steps.values_mut() {
         steps.sort_by_key(|s| (s.level, s.decl, s.window.start));
     }
-    if !diagnostics.is_empty() && !open_end {
-        return Err(diagnostics);
-    }
 
     // Phase 5: Lower every part (its `PartDecl`s, block body or `part x = expr`,
     // then its `OverrideDecl`s) and evaluate the `let` bindings that read parts,
@@ -2355,7 +2374,8 @@ fn compile_pass(
     let mut pending_parts: Vec<String> = part_order.clone();
     let mut lowered_parts: BTreeSet<String> = BTreeSet::new();
     let mut done_lets: BTreeSet<NodeKey> = BTreeSet::new();
-    let mut let_failed = false;
+    // Parts that read a failed `let` are not lowered; neither is what reads them.
+    let mut missing_parts: BTreeSet<String> = BTreeSet::new();
     loop {
         let mut progressed = false;
         let mut i = 0;
@@ -2369,6 +2389,13 @@ fn compile_pass(
             }
             let (key, ld, _) = deferred_lets.remove(i);
             progressed = true;
+            if dep_graph
+                .lets_read_by(&key)
+                .any(|dep| failed_lets.contains(dep))
+            {
+                failed_lets.insert(key);
+                continue;
+            }
             match eval.eval_let_in_module(&key.0, &ld) {
                 Ok(v) => {
                     eval.module_env_mut(&key.0).insert(ld.name.name.clone(), v);
@@ -2378,7 +2405,7 @@ fn compile_pass(
                     done_lets.insert(key);
                 }
                 Err(msg) => {
-                    let_failed = true;
+                    failed_lets.insert(key.clone());
                     diagnostics.push(eval.error_diagnostic("E0302", &key.0, ld.span, msg));
                 }
             }
@@ -2396,6 +2423,24 @@ fn compile_pass(
             }
             let name = pending_parts.remove(i);
             progressed = true;
+            let reads_failed = part_decls
+                .iter()
+                .map(|(m, p)| (m, Item::Part(p.clone())))
+                .chain(
+                    override_decls
+                        .iter()
+                        .map(|(m, o)| (m, Item::Override(o.clone()))),
+                )
+                .filter(|(_, item)| match item {
+                    Item::Part(p) => p.name.name == name,
+                    Item::Override(o) => o.part.name == name,
+                    _ => false,
+                })
+                .any(|(m, item)| blocked(m, item, &failed_lets, &missing_parts));
+            if reads_failed {
+                missing_parts.insert(name);
+                continue;
+            }
             let no_levels = BTreeMap::new();
             let levels = part_levels.get(&name).unwrap_or(&no_levels);
             let mut ordinal = 0;
@@ -2445,8 +2490,9 @@ fn compile_pass(
             break;
         }
     }
-    // What is left waits on itself. A failed `let` already has its own error.
-    if !let_failed && (!pending_parts.is_empty() || !deferred_lets.is_empty()) {
+    // What is left waits on itself, or on a failed `let` that has its own error.
+    let held_back = !failed_lets.is_empty() || !missing_parts.is_empty();
+    if !held_back && (!pending_parts.is_empty() || !deferred_lets.is_empty()) {
         let mut names: Vec<String> = pending_parts.clone();
         names.extend(deferred_lets.iter().map(|(k, _, _)| k.1.clone()));
         let (file, span) = match pending_parts.first() {
@@ -2462,6 +2508,8 @@ fn compile_pass(
         };
         diagnostics.push(BindIssue::DependencyCycle { names }.diagnostic(&file, span));
     }
+    missing_parts.extend(pending_parts);
+    failed_lets.extend(deferred_lets.into_iter().map(|(key, _, _)| key));
 
     let PartLowering {
         mut parts,
@@ -2530,9 +2578,6 @@ fn compile_pass(
         };
         return Ok(PassOutcome::Measured(bars.max(1)));
     }
-    if !diagnostics.is_empty() {
-        return Err(diagnostics);
-    }
 
     // Phase 6: Evaluate programmatic `check <bool_expr>` assertions.
     // A false assertion is recorded, not raised: it fails `mz check` without
@@ -2543,6 +2588,14 @@ fn compile_pass(
         let CheckKind::Assert { expr, message } = &chk.kind else {
             continue;
         };
+        if blocked(
+            mod_key,
+            Item::Check(chk.clone()),
+            &failed_lets,
+            &missing_parts,
+        ) {
+            continue;
+        }
         let mut eval_arg = |expr: &Expr| {
             eval.eval_in_module(mod_key, expr, &BTreeMap::new())
                 .map_err(|err| err.to_string())
@@ -2577,11 +2630,8 @@ fn compile_pass(
     // `mz eval <file> <expr>`: the expression sees what the target file sees.
     crate::eval_probe::run_pending(&mut eval, target_path, loaded_files);
 
-    if !diagnostics.is_empty() {
-        return Err(diagnostics);
-    }
-
     // Tracks and buses are named once, and a track plays a declared part.
+    let errors_before_routes = diagnostics.len();
     let mut routes_seen: BTreeSet<(&'static str, &str)> = BTreeSet::new();
     let track_names = track_decls.iter().map(|(m, t)| ("track", m, &t.name));
     let bus_names = bus_decls.iter().map(|(m, b)| ("bus", m, &b.name));
@@ -2597,6 +2647,7 @@ fn compile_pass(
     for (mod_key, tr) in &track_decls {
         if let Some(part) = &tr.part
             && !parts.contains_key(&part.name)
+            && !missing_parts.contains(&part.name)
         {
             let issue = BindIssue::UnknownPart {
                 name: part.name.clone(),
@@ -2607,9 +2658,55 @@ fn compile_pass(
             report(issue, mod_key, part.span, &mut diagnostics, &mut eval);
         }
     }
-    if !diagnostics.is_empty() {
+    if diagnostics.len() > errors_before_routes {
         return Err(diagnostics);
     }
+
+    // Routing that reads a failed `let` or plays a part that was not lowered is
+    // left out, and so is what routes into it.
+    let mut held_routes: BTreeSet<String> = BTreeSet::new();
+    let bus_decls: Vec<(String, BusDecl)> = bus_decls
+        .into_iter()
+        .filter(|(m, b)| {
+            let held = blocked(m, Item::Bus(b.clone()), &failed_lets, &missing_parts);
+            if held {
+                held_routes.insert(b.name.name.clone());
+            }
+            !held
+        })
+        .collect();
+    let track_decls: Vec<(String, TrackDecl)> = track_decls
+        .into_iter()
+        .filter(|(m, t)| {
+            let held = blocked(m, Item::Track(t.clone()), &failed_lets, &missing_parts)
+                || t.part
+                    .as_ref()
+                    .is_some_and(|p| missing_parts.contains(&p.name))
+                || held_routes.contains(&t.output_bus.name);
+            if held {
+                held_routes.insert(t.name.name.clone());
+            }
+            !held
+        })
+        .collect();
+    let routed_held = |path: &[Ident]| {
+        path.first()
+            .is_some_and(|id| held_routes.contains(&id.name))
+    };
+    let automate_decls: Vec<(String, AutomateDecl)> = automate_decls
+        .into_iter()
+        .filter(|(m, a)| {
+            !routed_held(&a.target_path)
+                && !blocked(m, Item::Automate(a.clone()), &failed_lets, &missing_parts)
+        })
+        .collect();
+    let mute_decls: Vec<(String, MuteDecl)> = mute_decls
+        .into_iter()
+        .filter(|(m, d)| {
+            !d.targets.iter().any(|t| routed_held(t))
+                && !blocked(m, Item::Mute(d.clone()), &failed_lets, &missing_parts)
+        })
+        .collect();
 
     // Phase 7: Build `SessionTopology` (devices, tracks, buses, chains, sends, pan, automations)
     let mut device_vocal_opts: BTreeMap<NodeId, VocalSynthOptions> = BTreeMap::new();
@@ -2636,9 +2733,6 @@ fn compile_pass(
         &mut eval,
         &mut diagnostics,
     );
-    if !diagnostics.is_empty() {
-        return Err(diagnostics);
-    }
 
     // A part nothing plays and nothing reads is probably a slip. With only
     // part of the project loaded its track may live in a sibling file.
@@ -2666,7 +2760,9 @@ fn compile_pass(
             .map(|(_, p)| p.name.name.clone())
             .chain(parts.keys().cloned())
             .collect(),
-        tracks: topology.tracks.iter().map(|t| t.track_id.clone()).collect(),
+        tracks: (topology.tracks.iter().map(|t| t.track_id.clone()))
+            .chain(held_routes.iter().cloned())
+            .collect(),
         buses: topology.buses.iter().map(|b| b.bus_id.clone()).collect(),
         sections: topology
             .spine
@@ -2679,6 +2775,15 @@ fn compile_pass(
         let CheckKind::Rules { target, rules } = &chk.kind else {
             continue;
         };
+        if blocked(
+            mod_key,
+            Item::Check(chk.clone()),
+            &failed_lets,
+            &missing_parts,
+        ) || held_routes.contains(&target.name)
+        {
+            continue;
+        }
         let mut eval_arg = |expr: &Expr| {
             eval.eval_in_module(mod_key, expr, &BTreeMap::new())
                 .map_err(|err| err.to_string())

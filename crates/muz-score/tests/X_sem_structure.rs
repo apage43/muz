@@ -330,3 +330,66 @@ fn e0365_counts_the_bars_that_were_written() {
     let d = expect_code(src, "E0365");
     assert!(d.message.contains("writes 2 bars"), "{}", d.message);
 }
+
+// ------------------------------------------------- every error in one run
+
+/// The messages of every error, in order.
+fn error_messages(src: &str) -> Vec<String> {
+    errors(src)
+        .iter()
+        .filter(|d| d.severity == muz_types::DiagnosticSeverity::Error)
+        .map(|d| format!("{} {}", d.code, d.message))
+        .collect()
+}
+
+#[test]
+fn independent_lets_parts_and_tracks_all_report_their_errors() {
+    let src = "piece e\nmeter 4/4\nform x:1\n\
+               fn deep(v) {\n  let q = v + 1\n  \"s\".nosuch(q)\n}\n\
+               let a = deep(1)\n\
+               let c = \"s\".zap()\n\
+               let b = score { | c4:w | }\n\
+               part p : Poly = b.transpose(12st)\n\
+               part q : Poly = \"s\".other()\n\
+               track t = p -> synth.studio() -> master\n\
+               track u = p -> \"s\".third() -> master\n";
+    let errors = error_messages(src);
+    for method in ["nosuch", "zap", "other", "third"] {
+        assert!(
+            errors.iter().any(|e| e.contains(&format!("`{method}`"))),
+            "{method} missing from {errors:#?}"
+        );
+    }
+    assert_eq!(errors.len(), 4, "{errors:#?}");
+}
+
+#[test]
+fn what_reads_a_failed_let_is_held_back_without_a_second_error() {
+    // `p` reads the failed `bad`, `t` plays `p`, the check reads `bad` and
+    // `late` reads `p`: none of them adds an error of its own. The
+    // independent track `v` still reports its own.
+    let src = "piece e\nmeter 4/4\nform x:1\n\
+               let bad = \"s\".zap()\n\
+               let ok_motif = score { | c4:w | }\n\
+               part p : Poly = bad\n\
+               part fine : Poly = ok_motif\n\
+               let late = part_lyrics(p)\n\
+               check len(bad) == 1\n\
+               track t = p -> synth.studio() -> master\n\
+               track v = fine -> synth.studio(nosuch_param = 1) -> master\n\
+               automate t.out.gain_db = curve([[0beats, -3.0dB], [4beats, 0.0dB]], \"smooth\")\n";
+    let errors = error_messages(src);
+    assert!(errors[0].contains("`zap`"), "{errors:#?}");
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    assert!(errors[1].contains("nosuch_param"), "{errors:#?}");
+}
+
+#[test]
+fn a_spine_that_reads_a_failed_let_reports_only_the_let() {
+    let src = "piece e\nmeter 4/4\nlet bpm = \"s\".zap()\ntempo bpm\nform x:1\n\
+               part p : Poly { score { | c4:w | } }\n\
+               track t = p -> synth.studio() -> master\n";
+    let errors = error_messages(src);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(errors[0].contains("`zap`"), "{errors:#?}");
+}

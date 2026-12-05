@@ -1236,6 +1236,33 @@ impl DepGraph {
         n
     }
 
+    /// Whether the free names of some expressions in `module` read a `let` in
+    /// `failed` (directly or through functions) or a part in `missing`: such
+    /// expressions are not evaluated, since the failure is reported already.
+    pub fn blocked(
+        &self,
+        scopes: &Scopes,
+        module: &str,
+        free: &FreeVars,
+        failed: &BTreeSet<NodeKey>,
+        missing: &BTreeSet<String>,
+    ) -> bool {
+        let mut parts = BTreeSet::new();
+        let mut nodes = BTreeSet::new();
+        for name in free.names.keys() {
+            scopes.resolve(module, name, &mut parts, &mut nodes);
+        }
+        parts.iter().any(|p| missing.contains(p))
+            || nodes.iter().any(|n| {
+                failed.contains(n)
+                    || self.lets_read_by(n).any(|d| failed.contains(d))
+                    || self
+                        .needs
+                        .get(n)
+                        .is_some_and(|needs| needs.parts.iter().any(|p| missing.contains(p)))
+            })
+    }
+
     /// What the free names of some expressions in `module` wait for.
     pub fn needs_of(&self, scopes: &Scopes, module: &str, free: &FreeVars) -> Needs {
         let mut out = Needs::default();
