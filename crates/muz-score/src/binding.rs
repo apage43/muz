@@ -74,7 +74,10 @@ pub enum BindIssue {
     /// Modules import each other.
     ImportCycle { chain: Vec<String> },
     /// A project file sits where a `std/` or `packs/` import would resolve.
-    ShadowsStd { import: String, project_file: String },
+    ShadowsStd {
+        import: String,
+        project_file: String,
+    },
     /// `pub` is not part of the language.
     PubRemoved,
     /// `let` bindings and parts that need each other.
@@ -361,7 +364,11 @@ pub(crate) fn nearest<'a>(name: &str, pool: impl IntoIterator<Item = &'a str>) -
         .collect();
     scored.sort();
     scored.dedup();
-    scored.into_iter().take(3).map(|(_, c)| c.to_owned()).collect()
+    scored
+        .into_iter()
+        .take(3)
+        .map(|(_, c)| c.to_owned())
+        .collect()
 }
 
 // ============================================================================
@@ -702,11 +709,7 @@ pub(crate) struct Scopes {
     pub parts: BTreeMap<String, (String, ByteSpan)>,
 }
 
-fn import_into(
-    scope: &mut ModuleScope,
-    target_key: &str,
-    target: &ModuleScope,
-) {
+fn import_into(scope: &mut ModuleScope, target_key: &str, target: &ModuleScope) {
     for (name, _) in target.exports() {
         match scope.names.get_mut(name) {
             Some(Binding::Own { .. }) => {}
@@ -754,37 +757,40 @@ impl Scopes {
                 is_project: input.is_project,
                 ..ModuleScope::default()
             };
-            let mut declare = |scope: &mut ModuleScope,
-                               name: &Ident,
-                               kind: DeclKind,
-                               target: Option<String>| {
-                if let Some(Binding::Own {
-                    kind: first_kind, ..
-                }) = scope.names.get(&name.name)
-                {
-                    issues.push(
-                        BindIssue::DuplicateName {
-                            name: name.name.clone(),
-                            first_kind: first_kind.noun(),
-                            second_kind: kind.noun(),
-                            first_file: None,
-                        }
-                        .diagnostic(&input.key, name.span),
+            let mut declare =
+                |scope: &mut ModuleScope, name: &Ident, kind: DeclKind, target: Option<String>| {
+                    if let Some(Binding::Own {
+                        kind: first_kind, ..
+                    }) = scope.names.get(&name.name)
+                    {
+                        issues.push(
+                            BindIssue::DuplicateName {
+                                name: name.name.clone(),
+                                first_kind: first_kind.noun(),
+                                second_kind: kind.noun(),
+                                first_file: None,
+                            }
+                            .diagnostic(&input.key, name.span),
+                        );
+                        return;
+                    }
+                    scope.names.insert(
+                        name.name.clone(),
+                        Binding::Own {
+                            kind,
+                            span: name.span,
+                            target,
+                        },
                     );
-                    return;
-                }
-                scope.names.insert(
-                    name.name.clone(),
-                    Binding::Own {
-                        kind,
-                        span: name.span,
-                        target,
-                    },
-                );
-            };
+                };
             for edge in &input.uses {
                 if let Some(alias) = &edge.alias {
-                    declare(&mut scope, alias, DeclKind::Alias, Some(edge.target.clone()));
+                    declare(
+                        &mut scope,
+                        alias,
+                        DeclKind::Alias,
+                        Some(edge.target.clone()),
+                    );
                 }
             }
             for item in input.items {
@@ -856,10 +862,9 @@ impl Scopes {
     /// Whether `name` read in `module` means the part of that name.
     pub fn reads_part(&self, module: &str, name: &str) -> bool {
         self.parts.contains_key(name)
-            && self
-                .modules
-                .get(module)
-                .is_some_and(|s| s.is_project && !matches!(s.names.get(name), Some(Binding::Own { .. })))
+            && self.modules.get(module).is_some_and(|s| {
+                s.is_project && !matches!(s.names.get(name), Some(Binding::Own { .. }))
+            })
     }
 
     /// Reports uses in `module` of names that have more than one meaning.

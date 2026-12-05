@@ -24,7 +24,11 @@ fn describe(diags: &[muz_types::Diagnostic]) -> String {
 fn shipped_examples_compile() {
     let root = repo_root();
     // `chamber_miniature.mz` fails on an unmatched automation target at this commit.
-    for name in ["centrifuge_band.mz", "midnight_arpeggio.mz", "polyrhythm_etude"] {
+    for name in [
+        "centrifuge_band.mz",
+        "midnight_arpeggio.mz",
+        "polyrhythm_etude",
+    ] {
         let path = root.join("examples").join(name);
         if let Err(diags) = compile_target(&path) {
             panic!("{name} failed:\n{}", describe(&diags));

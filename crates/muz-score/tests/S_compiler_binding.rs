@@ -67,7 +67,11 @@ fn spine_bindings_reach_every_file_of_a_directory_compile() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "spine.mz", SHARED_SPINE);
     write(dir.path(), "bass.mz", "part bass in a : Mono = riff\n");
-    write(dir.path(), "lead.mz", "part lead in a : Poly = up_oct(riff)\n");
+    write(
+        dir.path(),
+        "lead.mz",
+        "part lead in a : Poly = up_oct(riff)\n",
+    );
 
     let ws = compile_target(dir.path()).expect("directory compiles");
     assert_eq!(notes(&ws, "bass").len(), 4);
@@ -118,7 +122,11 @@ fn a_part_is_a_value_in_every_file_whatever_the_load_order() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "spine.mz", "piece order\nmeter 4/4\nform a:1\n");
     // `a_echo.mz` loads first and reads a part declared in the file after it.
-    write(dir.path(), "a_echo.mz", "part echo : Poly = source.transpose(12st)\n");
+    write(
+        dir.path(),
+        "a_echo.mz",
+        "part echo : Poly = source.transpose(12st)\n",
+    );
     write(
         dir.path(),
         "z_source.mz",
@@ -252,7 +260,10 @@ fn a_let_may_read_a_later_let_even_through_a_function() {
 #[test]
 fn lets_that_read_each_other_are_reported() {
     let d = expect_code("piece p\nform a:1\nlet a = b\nlet b = a\n", "E0372");
-    assert!(d.message.contains("`a`") && d.message.contains("`b`"), "{d:?}");
+    assert!(
+        d.message.contains("`a`") && d.message.contains("`b`"),
+        "{d:?}"
+    );
 }
 
 #[test]
@@ -286,7 +297,10 @@ fn a_part_may_read_a_part_declared_later_and_cycles_are_reported() {
         "piece p\nform a:1\nlet shifted = p.transpose(1st)\npart p : Poly = shifted\n",
         "E0372",
     );
-    assert!(d.message.contains("`p`") && d.message.contains("`shifted`"), "{d:?}");
+    assert!(
+        d.message.contains("`p`") && d.message.contains("`shifted`"),
+        "{d:?}"
+    );
 }
 
 // ---------------------------------------------------------------- parts and sections
@@ -299,7 +313,10 @@ fn an_unknown_section_or_occurrence_is_an_error() {
         &format!("{FORM}part lead in chorsu : Poly {{ score {{ | g5:w | }} }}\n"),
         "E0360",
     );
-    assert!(d.message.contains("`chorus`"), "names the nearest section: {d:?}");
+    assert!(
+        d.message.contains("`chorus`"),
+        "names the nearest section: {d:?}"
+    );
     let d = expect_code(
         &format!("{FORM}part lead in chorus#9 : Poly {{ score {{ | a5:w | }} }}\n"),
         "E0361",
@@ -345,10 +362,15 @@ fn a_block_without_in_covers_the_whole_form() {
 fn music_that_does_not_fit_its_section_is_diagnosed() {
     // Four bars written into a two-bar section.
     let d = expect_code(
-        &format!("{FORM}part lead in verse#2 : Mono {{ score {{ | b3:w | b3:w | b3:w | b3:w | }} }}\n"),
+        &format!(
+            "{FORM}part lead in verse#2 : Mono {{ score {{ | b3:w | b3:w | b3:w | b3:w | }} }}\n"
+        ),
         "E0365",
     );
-    assert!(d.message.contains("4 bars") && d.message.contains("verse#2"), "{d:?}");
+    assert!(
+        d.message.contains("4 bars") && d.message.contains("verse#2"),
+        "{d:?}"
+    );
     // A repeat that overruns.
     expect_code(
         &format!("{FORM}part lead in verse#2 : Mono {{ score {{ | b3:w | * 3 }} }}\n"),
@@ -377,7 +399,11 @@ fn music_that_does_not_fit_its_section_is_diagnosed() {
         "{FORM}part lead in verse#2 : Mono {{ score {{ | b3:w | b3:w | r:w | }} }}\n"
     ))
     .expect("rests past the end are not fatal");
-    assert!(ws.warnings.iter().any(|w| w.code == "W0311"), "{:?}", ws.warnings);
+    assert!(
+        ws.warnings.iter().any(|w| w.code == "W0311"),
+        "{:?}",
+        ws.warnings
+    );
 }
 
 #[test]
@@ -397,7 +423,10 @@ fn a_pattern_part_fills_every_occurrence_of_its_section() {
          part a in chorus : Poly = m\n",
         "E0365",
     );
-    assert!(d.message.contains("chorus#1") && d.message.contains("3 bars"), "{d:?}");
+    assert!(
+        d.message.contains("chorus#1") && d.message.contains("3 bars"),
+        "{d:?}"
+    );
     // Without `in`, the pattern must end with the form.
     let d = expect_code(
         "piece p\nmeter 4/4\nform a:1\nlet m = score { | c4:w | d4:w | }\npart x : Poly = m\n",
@@ -415,7 +444,10 @@ fn one_part_has_one_voice_mode() {
         ),
         "E0366",
     );
-    assert!(d.message.contains("Poly") && d.message.contains("Mono"), "{d:?}");
+    assert!(
+        d.message.contains("Poly") && d.message.contains("Mono"),
+        "{d:?}"
+    );
     // Two vocal voices for one part stay legal.
     compile(&format!(
         "{FORM}part vox in verse : Vocal(voice = \"a\", mode = Melody) {{ score {{ | c4:w | }} }}\n\
@@ -530,11 +562,23 @@ fn a_part_nothing_plays_is_a_warning() {
 fn a_file_compiled_beside_its_spine_only_warns_about_parts_it_cannot_see() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "spine.mz", "piece split\nmeter 4/4\nform a:1\n");
-    write(dir.path(), "lead.mz", "part lead : Poly { score { | c4:w | } }\n");
-    write(dir.path(), "mix.mz", "track t = lead -> synth.studio() -> master\n");
+    write(
+        dir.path(),
+        "lead.mz",
+        "part lead : Poly { score { | c4:w | } }\n",
+    );
+    write(
+        dir.path(),
+        "mix.mz",
+        "track t = lead -> synth.studio() -> master\n",
+    );
 
     let ws = compile_target(&dir.path().join("mix.mz")).expect("partial compile succeeds");
-    assert!(ws.warnings.iter().any(|w| w.code == "W0310"), "{:?}", ws.warnings);
+    assert!(
+        ws.warnings.iter().any(|w| w.code == "W0310"),
+        "{:?}",
+        ws.warnings
+    );
     let ws = compile_target(dir.path()).expect("whole project compiles");
     assert!(ws.warnings.is_empty(), "{:?}", ws.warnings);
 }
@@ -549,7 +593,10 @@ fn a_part_and_a_value_cannot_share_a_name() {
          track t = x -> x(0.1) -> master\n",
         "E0367",
     );
-    assert!(d.message.contains("`x`") && d.message.contains("`part`"), "{d:?}");
+    assert!(
+        d.message.contains("`x`") && d.message.contains("`part`"),
+        "{d:?}"
+    );
     expect_code("piece p\nform a:1\nlet a = 1\nlet a = 2\n", "E0367");
     expect_code("piece p\nform a:1\nlet a = 1\nfn a() = 2\n", "E0367");
 }
@@ -572,7 +619,11 @@ fn a_name_from_two_imports_is_ambiguous_only_when_used() {
 #[test]
 fn a_part_and_an_imported_function_of_one_name_are_ambiguous() {
     let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), "lib/inst.mz", "fn flute(r) = synth.studio(release_s = r)\n");
+    write(
+        dir.path(),
+        "lib/inst.mz",
+        "fn flute(r) = synth.studio(release_s = r)\n",
+    );
     write(
         dir.path(),
         "piece.mz",
@@ -588,7 +639,11 @@ fn a_part_and_an_imported_function_of_one_name_are_ambiguous() {
 fn a_use_brings_in_only_what_the_module_declares() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "lib/a.mz", "let secret = 41\n");
-    write(dir.path(), "lib/b.mz", "use \"lib/a.mz\"\nlet own = secret + 1\n");
+    write(
+        dir.path(),
+        "lib/b.mz",
+        "use \"lib/a.mz\"\nlet own = secret + 1\n",
+    );
     write(
         dir.path(),
         "ok.mz",
@@ -610,7 +665,11 @@ fn a_use_brings_in_only_what_the_module_declares() {
 #[test]
 fn an_import_cycle_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), "a.mz", "piece cyc\nform a:1\nuse \"b.mz\" as b\nlet x = 1\n");
+    write(
+        dir.path(),
+        "a.mz",
+        "piece cyc\nform a:1\nuse \"b.mz\" as b\nlet x = 1\n",
+    );
     write(dir.path(), "b.mz", "use \"a.mz\" as a\nlet y = 2\n");
     let diags = compile_target(&dir.path().join("a.mz")).unwrap_err();
     let d = diags.iter().find(|d| d.code == "E0369").expect("E0369");
