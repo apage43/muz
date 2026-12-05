@@ -832,6 +832,7 @@ impl PatternNote {
                             value: f,
                             min: 0.0,
                             max: u64::MAX as f64,
+                            unit: crate::perf_meta::ArgUnit::Whole,
                         });
                     }
                     Some(f as u64)
@@ -6029,6 +6030,7 @@ impl Evaluator {
                 value: pan,
                 min: -1.0,
                 max: 1.0,
+                unit: crate::perf_meta::ArgUnit::Plain,
             });
         }
         Ok(pan as f32)
