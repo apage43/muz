@@ -45,29 +45,31 @@ fn render(ws: &CompiledWorkspace, seconds: f64) -> Vec<f32> {
     let mut executor = GraphExecutor::new(topo, kernels).expect("graph");
     let tempo = TempoMap::new(&topo.spine);
     let frames = (seconds * f64::from(RATE)) as usize;
-    let (left, _) = executor.render_with_events_and_nodes(
-        &tempo,
-        RATE,
-        0,
-        frames,
-        |node, slice, out| {
-            let (tones, voices) = nodes
-                .get(&node)
-                .map_or((&[][..], &[][..]), |p| (p.0.as_slice(), p.1.as_slice()));
-            out.extend(lower_to_gestures(
-                tones,
-                voices,
-                &topo.automations,
-                Some(node),
-                &topo.spine,
-                RATE,
-                slice.start_frame,
-                slice.frames,
-            ));
-        },
-        None,
-        None,
-    );
+    let (left, _) = executor
+        .try_render_with_events_and_nodes(
+            &tempo,
+            RATE,
+            0,
+            frames,
+            |node, slice, out| {
+                let (tones, voices) = nodes
+                    .get(&node)
+                    .map_or((&[][..], &[][..]), |p| (p.0.as_slice(), p.1.as_slice()));
+                out.extend(lower_to_gestures(
+                    tones,
+                    voices,
+                    &topo.automations,
+                    Some(node),
+                    &topo.spine,
+                    RATE,
+                    slice.start_frame,
+                    slice.frames,
+                ));
+            },
+            None,
+            None,
+        )
+        .expect("render");
     left
 }
 

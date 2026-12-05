@@ -149,8 +149,24 @@ fn legacy_entry_points_panic_instead_of_hanging() {
             },
         )
         .build();
+        let mixes = BTreeMap::<NodeId, LiveMixOverride>::new();
+        let (mut l, mut r) = ([0.; 256], [0.; 256]);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            exec.render_with_events(&topo.spine, RATE, 0, 4096, no_events, None)
+            for block in 0..16 {
+                exec.render_block_live(
+                    &topo.spine,
+                    RATE,
+                    block * 256,
+                    256,
+                    no_events,
+                    &mixes,
+                    &[],
+                    &mut l,
+                    &mut r,
+                    &mut [],
+                    &mut [],
+                );
+            }
         }))
         .is_err()
     });

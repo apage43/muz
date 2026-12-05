@@ -1377,20 +1377,6 @@ impl GraphExecutor {
         Ok(())
     }
 
-    /// Offline render of timeline frames `start_frame..start_frame + frames`.
-    ///
-    /// Panics if rendering fails; [`Self::try_render`] returns the error.
-    pub fn render(
-        &mut self,
-        spine: &FormSpine,
-        sample_rate: u32,
-        start_frame: u64,
-        frames: usize,
-        events: impl FnMut(NodeId, TransportSlice) -> Vec<GestureEvent>,
-        stems: Option<&mut BTreeMap<String, StereoBuffer>>,
-    ) -> StereoBuffer {
-        expect_rendered(self.try_render(spine, sample_rate, start_frame, frames, events, stems))
-    }
     /// See [`Self::try_render_with_events_and_nodes`].
     pub fn try_render(
         &mut self,
@@ -1409,25 +1395,6 @@ impl GraphExecutor {
             |id, t, out| out.extend(events(id, t)),
             stems,
         )
-    }
-    /// Panics if rendering fails; [`Self::try_render_with_events`] returns the error.
-    pub fn render_with_events(
-        &mut self,
-        spine: &impl TransportClock,
-        sample_rate: u32,
-        start_frame: u64,
-        frames: usize,
-        events: impl FnMut(NodeId, TransportSlice, &mut Vec<GestureEvent>),
-        stems: Option<&mut BTreeMap<String, StereoBuffer>>,
-    ) -> StereoBuffer {
-        expect_rendered(self.try_render_with_events(
-            spine,
-            sample_rate,
-            start_frame,
-            frames,
-            events,
-            stems,
-        ))
     }
     /// See [`Self::try_render_with_events_and_nodes`].
     pub fn try_render_with_events(
@@ -1448,30 +1415,6 @@ impl GraphExecutor {
             stems,
             None,
         )
-    }
-
-    /// Panics if rendering fails; [`Self::try_render_with_events_and_nodes`]
-    /// returns the error.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_with_events_and_nodes(
-        &mut self,
-        spine: &impl TransportClock,
-        sample_rate: u32,
-        start_frame: u64,
-        frames: usize,
-        events: impl FnMut(NodeId, TransportSlice, &mut Vec<GestureEvent>),
-        stems: Option<&mut BTreeMap<String, StereoBuffer>>,
-        node_captures: Option<&mut BTreeMap<NodeId, StereoBuffer>>,
-    ) -> StereoBuffer {
-        expect_rendered(self.try_render_with_events_and_nodes(
-            spine,
-            sample_rate,
-            start_frame,
-            frames,
-            events,
-            stems,
-            node_captures,
-        ))
     }
 
     /// Offline render of timeline frames `start_frame..start_frame + frames`.

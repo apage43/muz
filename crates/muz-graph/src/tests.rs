@@ -151,7 +151,9 @@ fn branches_sum_in_phase_across_blocks() {
         [vec![NodeId(0), NodeId(1)], vec![NodeId(2)]]
     );
     assert_eq!(exec.graph().edge_compensation_frames, [64, 0]);
-    let (l, r) = exec.render(&t.spine, 1024, 0, 600, |_, _| vec![], None);
+    let (l, r) = exec
+        .try_render(&t.spine, 1024, 0, 600, |_, _| vec![], None)
+        .unwrap();
     assert_eq!(l, r);
     for (i, v) in l.into_iter().enumerate() {
         assert_eq!(v, if i % 97 == 0 { 2. } else { 0. });
@@ -160,18 +162,24 @@ fn branches_sum_in_phase_across_blocks() {
 #[test]
 fn section_checkpoint_restores_delay_and_kernel_state() {
     let t = session();
-    let full = executor(&t).render(&t.spine, 1024, 0, 1024, |_, _| vec![], None);
+    let full = executor(&t)
+        .try_render(&t.spine, 1024, 0, 1024, |_, _| vec![], None)
+        .unwrap();
     let mut running = executor(&t);
     // Section "1" starts on beat 1: frame 512 at 120 bpm and 1024 frames/s.
     let boundary = crate::plan_section_render(&t.spine, "1", 1024)
         .unwrap()
         .start_frame;
     assert_eq!(boundary, 512);
-    running.render(&t.spine, 1024, 0, boundary as usize, |_, _| vec![], None);
+    running
+        .try_render(&t.spine, 1024, 0, boundary as usize, |_, _| vec![], None)
+        .unwrap();
     let saved = running.save_checkpoints(1024).unwrap();
     let mut resumed = executor(&t);
     resumed.restore_checkpoints(1024, &saved).unwrap();
-    let section = resumed.render(&t.spine, 1024, boundary, 512, |_, _| vec![], None);
+    let section = resumed
+        .try_render(&t.spine, 1024, boundary, 512, |_, _| vec![], None)
+        .unwrap();
     assert_eq!(section.0, full.0[512..]);
     assert_eq!(section.1, full.1[512..]);
 }
@@ -213,7 +221,9 @@ fn sidechain_is_isolated_from_main_and_stems() {
         extra_sends: vec![],
     });
     let mut stems = BTreeMap::new();
-    let master = executor(&t).render(&t.spine, 1024, 0, 128, |_, _| vec![], Some(&mut stems));
+    let master = executor(&t)
+        .try_render(&t.spine, 1024, 0, 128, |_, _| vec![], Some(&mut stems))
+        .unwrap();
     assert_eq!(stems["a"].0[0], 1.);
     assert_eq!(master.0[0], 10f32.powf(-6. / 20.));
 }
@@ -226,26 +236,34 @@ fn scheduled_pipeline_preserves_compensation_and_continuation() {
     let mut sequential = executor(&t);
     let mut parallel = executor(&t);
     assert_eq!(
-        parallel.render_scheduled(&schedule, 48_000, 0, frames),
-        sequential.render_with_events(
-            &schedule.tempo,
-            48_000,
-            0,
-            frames,
-            schedule.render_events(),
-            None
-        )
+        parallel
+            .try_render_scheduled(&schedule, 48_000, 0, frames)
+            .unwrap(),
+        sequential
+            .try_render_with_events(
+                &schedule.tempo,
+                48_000,
+                0,
+                frames,
+                schedule.render_events(),
+                None
+            )
+            .unwrap()
     );
     assert_eq!(
-        parallel.render_scheduled(&schedule, 48_000, frames as u64, 257),
-        sequential.render_with_events(
-            &schedule.tempo,
-            48_000,
-            frames as u64,
-            257,
-            schedule.render_events(),
-            None
-        )
+        parallel
+            .try_render_scheduled(&schedule, 48_000, frames as u64, 257)
+            .unwrap(),
+        sequential
+            .try_render_with_events(
+                &schedule.tempo,
+                48_000,
+                frames as u64,
+                257,
+                schedule.render_events(),
+                None
+            )
+            .unwrap()
     );
 }
 
@@ -323,14 +341,10 @@ fn independent_opaque_processors_can_overlap() {
             counter: 0,
         }),
     );
-    GraphExecutor::new(&t, kernels).unwrap().render(
-        &t.spine,
-        48_000,
-        0,
-        256,
-        |_, _| Vec::new(),
-        None,
-    );
+    GraphExecutor::new(&t, kernels)
+        .unwrap()
+        .try_render(&t.spine, 48_000, 0, 256, |_, _| Vec::new(), None)
+        .unwrap();
 }
 
 #[test]
