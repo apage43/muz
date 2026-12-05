@@ -360,12 +360,15 @@ fn report_warnings(warnings: &[RenderWarning]) -> Vec<String> {
 
 /// Prepares `ws` for an offline desk render (A/B clips, freeze, Render & Play, CPU
 /// profile) through the shared render pipeline: the same topology, performed events,
-/// vocals and plugins as `mz render`.
+/// vocals and plugins as `mz render`. These are auditions, so a failing external
+/// vocal backend does not stop them: the built-in voice sings and the render reports
+/// it ([`RenderWarning::VocalBackendFailed`]); `mz render` and the desk's explicit
+/// vocal synthesis keep failing instead.
 fn prepare_offline(ws: &CompiledWorkspace, sample_rate: u32) -> Result<PreparedRender> {
     let options = PrepareOptions {
         sample_rate,
         vocals: VocalPolicy {
-            fallback: VocalFallback::from_env(),
+            fallback: VocalFallback::AllowBuiltin,
             ..Default::default()
         },
         ..Default::default()

@@ -183,3 +183,47 @@ fn W_render_desk_live_loop_restarts_a_plugin_that_asks_and_keeps_playing() {
     assert_eq!(error, None);
     assert_eq!(plugin.activations(), 2);
 }
+
+/// A/B clips and bounces are auditions: when the configured external vocal backend
+/// fails they keep sounding with the built-in voice (and report it), where `mz render`
+/// fails. The piece's own `vocals.json` names a backend that always fails, so the test
+/// does not depend on the machine's vocal configuration.
+#[test]
+fn W_render_desk_auditions_fall_back_to_the_builtin_voice_when_the_backend_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("vocals.json"),
+        r#"{ "default_backend": "broken", "backends": { "broken": { "command": ["/bin/false"] } } }"#,
+    )
+    .unwrap();
+    let piece = dir.path().join("sung.mz");
+    std::fs::write(
+        &piece,
+        "piece sung\nmeter 4/4\ntempo 120bpm\nform verse:1\n\
+         part lead_vox in verse#1 : Vocal(voice = \"alto\", mode = Melody) {\n  \
+         score { | c5:h e5:h | }\n  lyrics \"hold on\"\n}\n\
+         track vocal = lead_vox -> vocal.synth() -> master\n",
+    )
+    .unwrap();
+    let ws = muz_score::compile_target(&piece).unwrap();
+
+    let strict = PreparedRender::prepare(
+        &ws,
+        ensure_renderable_topology(&ws),
+        &PrepareOptions::default(),
+    );
+    assert!(
+        matches!(strict, Err(RenderError::Vocal { ref part, .. }) if part == "lead_vox"),
+        "the strict render must fail: {:?}",
+        strict.err()
+    );
+
+    let span = ws.topology.spine.sections[0].span;
+    let clip = render_workspace_span_clip("sung", &ws, span, DEFAULT_SAMPLE_RATE)
+        .expect("an audition falls back to the built-in voice");
+    let peak = clip
+        .frames
+        .iter()
+        .fold(0.0_f32, |acc, f| acc.max(f[0].abs()));
+    assert!(peak > 1e-3, "the built-in voice sings: peak {peak}");
+}
