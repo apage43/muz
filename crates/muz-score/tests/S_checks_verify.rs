@@ -158,6 +158,16 @@ fn implicit_buses_are_check_targets() {
     );
 }
 
+/// K8 variation: a misspelled `master` is suggested as `master`.
+#[test]
+fn a_misspelled_master_suggests_master() {
+    let src = format!("{BASE}check mastre: true_peak(< -1dBTP)\n");
+    let errs = compile_source_str("verify.mz", &src).unwrap_err();
+    assert_eq!(errs.len(), 1);
+    assert_eq!(errs[0].code, "E0419");
+    assert!(errs[0].message.contains("`master`"), "{}", errs[0].message);
+}
+
 /// K3 variation: arguments beyond those a rule reads are errors even when
 /// every one of them is well formed.
 #[test]
