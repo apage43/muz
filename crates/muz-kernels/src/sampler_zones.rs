@@ -245,13 +245,120 @@ impl Zones {
         (0..self.voices.len())
             .filter(|&i| {
                 let v = &self.voices[i];
-                v.stage == 1 && !v.sustained && v.voicing != voicing
+                held(v.stage) && !v.sustained && v.voicing != voicing
             })
             .min_by(|&a, &b| {
                 let distance = |i: usize| (f64::from(self.voices[i].pitch.target) - pitch).abs();
                 distance(a).total_cmp(&distance(b))
             })
     }
+
+    /// The zone a slur from voice `i` to `pitch` joins, when the sounding zone does not
+    /// cover the new key: one of the zones that do, chosen as for a new note.
+    fn join_zone(&mut self, i: usize, pitch: f64, velocity: f32) -> Option<usize> {
+        let key = pitch.round().clamp(0., 127.) as u8;
+        let sounding = &self.zones[self.voices[i].zone as usize].spec;
+        if (sounding.lokey..=sounding.hikey).contains(&key) {
+            return None;
+        }
+        let vel = (velocity * 127.).round() as u8;
+        let matching: Vec<usize> = (0..self.zones.len())
+            .filter(|&z| {
+                let s = &self.zones[z].spec;
+                s.song_seconds.is_none()
+                    && (s.lokey..=s.hikey).contains(&key)
+                    && (s.lovel..=s.hivel).contains(&vel)
+            })
+            .collect();
+        if matching.is_empty() {
+            return None;
+        }
+        let pick = matching[(self.next % matching.len() as u64) as usize];
+        self.next = self.next.wrapping_add(1);
+        Some(pick)
+    }
+
+    /// Joins voice `i` into zone `zone` without a new attack: the new zone starts as far
+    /// into its recording as the sounding one has played (past its recorded attack) and
+    /// fades in while the sounding voice fades out.
+    #[allow(clippy::too_many_arguments)]
+    fn join(
+        &mut self,
+        i: usize,
+        zone: usize,
+        slot: u16,
+        tone: u64,
+        voicing: u64,
+        pitch: f64,
+        velocity: f32,
+        lanes: &[f32; 8],
+    ) {
+        let old = self.voices[i];
+        let from = &self.zones[old.zone as usize];
+        let played = if from.spec.reverse {
+            from.end - 1. - old.pos
+        } else {
+            old.pos - from.start
+        };
+        let seconds = (played / from.rate).max(0.);
+        self.voices[i].stage = 3;
+        let z = &self.zones[zone];
+        let mut offset = seconds * z.rate;
+        match z.loops {
+            Some((a, b)) if !z.spec.reverse && b > a && z.start + offset >= b => {
+                offset = a - z.start + (z.start + offset - a).rem_euclid(b - a);
+            }
+            _ => {
+                // Keep some of a recording that would otherwise already be over.
+                let room = (z.end - z.start - 0.05 * z.rate).max(0.);
+                offset = offset.min(room);
+            }
+        }
+        let pos = if z.spec.reverse {
+            (z.end - 1. - offset).max(z.start)
+        } else {
+            z.start + offset
+        };
+        let j = self
+            .voices
+            .iter()
+            .enumerate()
+            .position(|(k, v)| k != i && v.stage == 0)
+            .unwrap_or_else(|| {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .filter(|&(k, _)| k != i)
+                    .min_by_key(|(_, v)| v.age)
+                    .map_or(i, |(k, _)| k)
+            });
+        let mut ramp = Ramp::default();
+        ramp.set(pitch as f32, 0);
+        self.voices[j] = Voice {
+            stage: JOINING,
+            zone: zone as u32,
+            slot: slot.into(),
+            tone,
+            voicing,
+            pos,
+            pitch: ramp,
+            step_pitch: f32::NAN,
+            velocity: velocity.clamp(0., 1.),
+            level: 0.,
+            age: self.next,
+            ..Default::default()
+        };
+        self.voices[j].apply_lanes(lanes);
+    }
+}
+
+/// Stage of a voice that joined a slur into another zone: held, and fading in quickly
+/// instead of through the attack.
+const JOINING: u32 = 4;
+
+/// Whether a voice stage is a held note.
+fn held(stage: u32) -> bool {
+    stage == 1 || stage == JOINING
 }
 impl Voice {
     /// Applies one per-note expression lane; see `consumed_expression_lanes("sampler.zones")`.
@@ -490,11 +597,22 @@ impl Unit for Zones {
                 let existing = self
                     .voices
                     .iter()
-                    .position(|v| v.stage == 1 && v.slot == u32::from(voice_slot));
+                    .position(|v| held(v.stage) && v.slot == u32::from(voice_slot));
                 let preserve = matches!(e, GestureKind::NoteGlide { .. })
                     && (self.mode != VoiceMode::Mono
                         || matches!(incoming, GestureKind::NoteGlide { .. }));
                 if let Some(i) = existing.filter(|_| preserve) {
+                    // A slur (no glide time) to a key the sounding zone does not cover
+                    // continues in the zone of the new key; a glide slides the sounding one.
+                    if frames == 0
+                        && let Some(zone) = self.join_zone(i, pitch_midi, velocity)
+                    {
+                        let slot = voice_slot;
+                        self.join(
+                            i, zone, slot, tone_id.0, voicing, pitch_midi, velocity, &lanes,
+                        );
+                        return;
+                    }
                     let v = &mut self.voices[i];
                     v.pitch.set(pitch_midi as f32, frames);
                     v.velocity = velocity.clamp(0., 1.);
@@ -575,7 +693,7 @@ impl Unit for Zones {
                 ..
             } => {
                 for v in &mut self.voices {
-                    if v.stage == 1
+                    if held(v.stage)
                         && v.slot == voice_slot as u32
                         && v.tone == tone_id.0
                         && !self.zones[v.zone as usize].spec.one_shot
@@ -615,7 +733,7 @@ impl Unit for Zones {
                 for v in self
                     .voices
                     .iter_mut()
-                    .filter(|v| v.stage == 1 && v.slot == u32::from(voice_slot))
+                    .filter(|v| held(v.stage) && v.slot == u32::from(voice_slot))
                 {
                     v.set_lane(param.0, value);
                 }
@@ -652,7 +770,7 @@ impl Unit for Zones {
                 continue;
             }
             let z = &self.zones[v.zone as usize];
-            let looping = v.stage == 1 || v.stage == 2;
+            let looping = matches!(v.stage, 1 | 2 | JOINING);
             if looping
                 && let Some((a, b)) = z.loops
                 && ((!z.spec.reverse && v.pos >= b) || (z.spec.reverse && v.pos < a))
@@ -665,6 +783,13 @@ impl Unit for Zones {
             }
             v.level = match v.stage {
                 1 => (v.level + attack).min(1.),
+                JOINING => {
+                    let level = v.level + 1. / (0.006 * rate).max(1.);
+                    if level >= 1. {
+                        v.stage = 1;
+                    }
+                    level.min(1.)
+                }
                 2 => v.level - 1. / (p[2].clamp(0., 20.) * rate).max(1.),
                 _ => v.level - 1. / (0.006 * rate).max(1.),
             };

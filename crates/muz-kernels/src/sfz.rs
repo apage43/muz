@@ -1158,6 +1158,12 @@ impl Sfz {
                     );
                     return;
                 };
+                // A slur (no glide time) to a key the sounding regions do not cover
+                // continues in the regions of the new key; a glide slides the sounding ones.
+                if glide_frames == 0 && self.slur_changes_regions(s, target_pitch_midi) {
+                    self.join(s, tone_id, voicing_id, target_pitch_midi, velocity, rate);
+                    return;
+                }
                 let h = &mut self.held[s];
                 for (v, dsp) in self.voices.iter_mut().zip(&mut self.dsp) {
                     if v.active && !v.released && v.slot == s as u32 && v.tone == h.tone {
@@ -1191,6 +1197,92 @@ impl Sfz {
                 }
             }
             _ => {}
+        }
+    }
+    /// Whether a slur of held note `s` to `pitch` leaves the regions it sounds: none of
+    /// them is mapped to the new key.
+    fn slur_changes_regions(&self, s: usize, pitch: f64) -> bool {
+        let key = pitch.round().clamp(0., 127.) as usize;
+        let tone = self.held[s].tone;
+        let mut sounding = self
+            .voices
+            .iter()
+            .filter(|v| v.active && !v.released && v.slot == s as u32 && v.tone == tone)
+            .peekable();
+        sounding.peek().is_some() && sounding.all(|v| !self.keys[key].contains(&v.region))
+    }
+
+    /// Joins held note `s` into the regions of `pitch` without a new attack: the sounding
+    /// voices fade out quickly, and the new key's regions start as far into their
+    /// recordings as the sounding ones have played (past the recorded attack), at their
+    /// sustain level, fading in. A region written for legato transitions (`trigger=legato`)
+    /// plays as written.
+    fn join(
+        &mut self,
+        s: usize,
+        tone: DefId,
+        voicing: DefId,
+        pitch: f64,
+        velocity: f32,
+        rate: u32,
+    ) {
+        let fast = 1. / (0.006 * rate as f32).max(1.);
+        let old = self.held[s];
+        let mut seconds = 0f64;
+        for v in &mut self.voices {
+            if v.active && !v.released && v.slot == s as u32 && v.tone == old.tone {
+                let r = &self.regions[v.region as usize];
+                let sr = f64::from(self.samples[r.sample].0).max(1.);
+                seconds = seconds.max(v.cursor / sr);
+                v.released = true;
+                v.fade_step = fast;
+                if v.delay > 0 {
+                    v.active = false;
+                }
+            }
+        }
+        let key = pitch.round().clamp(0., 127.) as u8;
+        let h = &mut self.held[s];
+        h.tone = tone.0;
+        h.voicing = voicing.0;
+        h.pitch = pitch;
+        h.velocity = velocity.clamp(0., 1.);
+        h.key = key;
+        let h = *h;
+        self.key_up(old.key);
+        self.down[key as usize] += 1;
+        if !self.switch_keys[key as usize] {
+            self.musical_keys += 1;
+        }
+        self.trigger(s as u32, h, Trigger::Attack, None, true, rate);
+        self.previous = Some(key);
+        if !self.switch_keys[key as usize] {
+            self.musical_previous = Some(key)
+        }
+        let clock = self.clock;
+        for (v, dsp) in self.voices.iter_mut().zip(&mut self.dsp) {
+            if !v.active || v.onset != clock || v.slot != s as u32 || v.tone != tone.0 {
+                continue;
+            }
+            let r = &self.regions[v.region as usize];
+            if r.trigger == Trigger::Legato {
+                continue;
+            }
+            let sr = f64::from(self.samples[r.sample].0).max(1.);
+            let mut cursor = (seconds * sr).max(v.cursor);
+            let (a, b) = (r.loops.0 as f64, r.loops.1 as f64);
+            if b > a && matches!(r.mode, Loop::Continuous | Loop::Sustain) && cursor >= b {
+                cursor = a + (cursor - a) % (b - a);
+                v.looped = true;
+            } else {
+                // Keep some of a recording that would otherwise already be over.
+                cursor = cursor.min((r.end as f64 - 0.05 * sr).max(v.cursor));
+            }
+            v.cursor = cursor;
+            v.delay = 0;
+            v.fade = 0.;
+            v.fade_step = -fast;
+            dsp.skip_attack();
         }
     }
     fn key_up(&mut self, key: u8) {
@@ -1380,6 +1472,11 @@ impl Unit for Sfz {
             }
             v.cursor += v.step;
             v.fade -= v.fade_step;
+            // A voice joined from a slur fades in (a negative step) up to full level.
+            if v.fade_step < 0. && v.fade >= 1. {
+                v.fade = 1.;
+                v.fade_step = 0.;
+            }
             if dsp.finished() || v.fade <= 0. {
                 self.voices_changed = true;
                 v.active = false
@@ -1714,6 +1811,21 @@ mod dsp {
                 self.stage = 5;
                 self.elapsed = 0.;
                 self.origin = self.value;
+            }
+        }
+        /// Goes straight to the sustain level, as if the attack had already been played;
+        /// an envelope without sustain goes to the start of its decay.
+        fn skip_attack(&mut self) {
+            if self.stage < 4 {
+                let (stage, value) = if self.sustain > 0. {
+                    (4, self.sustain)
+                } else {
+                    (3, 1.)
+                };
+                self.stage = stage;
+                self.value = value;
+                self.origin = value;
+                self.elapsed = 0.;
             }
         }
         fn step(
@@ -2854,6 +2966,11 @@ mod dsp {
 
         pub(super) fn legacy(&mut self, legacy: bool) {
             self.legacy = legacy;
+        }
+        /// Starts the amplitude envelope at its sustain level (see [`EnvState::skip_attack`]);
+        /// for a note joined from a slur. Call after [`Self::latch`].
+        pub(super) fn skip_attack(&mut self) {
+            self.env[0].skip_attack();
         }
         pub fn release(&mut self) {
             for e in &mut self.env {
