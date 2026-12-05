@@ -160,3 +160,93 @@ fn toggles_and_starting_values_are_set_at_once() {
     };
     assert_eq!(hosted_gain(0, 0, -24.0), native_gain(0, start));
 }
+
+/// `fx.gain` on a constant input in 512-frame blocks from frame `from` to
+/// `to`, with `before` called on the plugin ahead of the block at `at`.
+fn gain_blocks(
+    plugin: &mut Muz2ClapInstance,
+    from: usize,
+    to: usize,
+    at: usize,
+    mut before: impl FnMut(&mut Muz2ClapInstance) -> Vec<Muz2Event>,
+) -> Vec<f32> {
+    let input = vec![0.5_f32; 512];
+    let mut out = Vec::new();
+    for start in (from..to).step_by(512) {
+        let events = if start == at {
+            before(plugin)
+        } else {
+            Vec::new()
+        };
+        let (mut left, mut right) = (vec![0.0_f32; 512], vec![0.0_f32; 512]);
+        plugin.process(
+            &events,
+            Some([&input, &input]),
+            None,
+            [&mut left, &mut right],
+        );
+        out.extend(left);
+    }
+    out
+}
+
+/// A change the host flushes between blocks (`params.flush`) glides as one
+/// sent inside a block does.
+#[test]
+fn a_flushed_parameter_change_glides_like_a_live_move() {
+    let mut plugin = fx("fx.gain");
+    let hosted = gain_blocks(&mut plugin, 0, FRAMES, 1024, |p| {
+        p.queue_param(ParamIdx(0), -24.0);
+        Vec::new()
+    });
+    let spec = muz_types::builtin_device_spec("fx.gain").unwrap();
+    let live = native_gain(
+        1024,
+        live_param_gesture(Some(spec.params[0].scale), ParamIdx(0), -24.0, RATE),
+    );
+    assert_eq!(hosted, live);
+}
+
+/// A device restored from a snapshot continues exactly as the one it was
+/// taken from: a later host change glides on both (the restored device is
+/// not at the start of its stream), and a glide still queued when the
+/// snapshot was taken plays on the restored device.
+#[test]
+fn a_restored_snapshot_continues_host_changes_as_the_original() {
+    const TAKEN: usize = 1536;
+    let change = |_: &mut Muz2ClapInstance| {
+        vec![Muz2Event {
+            offset: 0,
+            kind: Muz2EventKind::ParamValue {
+                param: ParamIdx(0),
+                value: -24.0,
+            },
+        }]
+    };
+    let none = |_: &mut Muz2ClapInstance| Vec::new();
+    let restore = |original: &Muz2ClapInstance| {
+        let mut restored = Muz2ClapInstance::new(Muz2PluginKind::Fx, RATE).unwrap();
+        restored
+            .load_state(&original.save_state_with_snapshot().unwrap())
+            .unwrap();
+        restored
+    };
+
+    let mut original = fx("fx.gain");
+    gain_blocks(&mut original, 0, TAKEN, usize::MAX, none);
+    let mut restored = restore(&original);
+    let a = gain_blocks(&mut original, TAKEN, FRAMES, TAKEN, change);
+    let b = gain_blocks(&mut restored, TAKEN, FRAMES, TAKEN, change);
+    assert!(largest_step(&a) < 0.01, "the original steps");
+    assert_eq!(a, b);
+
+    let mut original = fx("fx.gain");
+    gain_blocks(&mut original, 0, TAKEN, usize::MAX, none);
+    original.queue_param(ParamIdx(0), -24.0);
+    let mut restored = restore(&original);
+    let a = gain_blocks(&mut original, TAKEN, FRAMES, usize::MAX, none);
+    let b = gain_blocks(&mut restored, TAKEN, FRAMES, usize::MAX, none);
+    assert!(largest_step(&a) < 0.01, "the queued change steps");
+    assert!(a[a.len() - 1] < 0.1, "the queued change is lost");
+    assert_eq!(a, b);
+}

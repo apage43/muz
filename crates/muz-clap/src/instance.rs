@@ -26,9 +26,9 @@ const EVENT_CAPACITY: usize = 4096;
 const EVENT_SOFT_LIMIT: usize = EVENT_CAPACITY - MUZ2_VOICES;
 const SNAPSHOT_MAGIC: &[u8; 4] = b"MZSB";
 const SNAPSHOT_VERSION: u32 = 3;
-/// Magic, version, rate, tone counter, controller state and the two section
-/// lengths.
-const SNAPSHOT_FIXED_BYTES: usize = 4 + 4 + 4 + 8 + CONTROLLER_BYTES + 4 + 4;
+/// Magic, version, rate, tone counter, stream position, controller state and
+/// the two section lengths.
+const SNAPSHOT_FIXED_BYTES: usize = 4 + 4 + 4 + 8 + 8 + CONTROLLER_BYTES + 4 + 4;
 /// Pitch-wheel range (semitones, cents) and the selected (N)RPN.
 const CONTROLLER_BYTES: usize = 4;
 const SNAPSHOT_VOICE_BYTES: usize = 1 + 4 + 3 * 2 + 8 + 4 + 8 + 8;
@@ -525,6 +525,9 @@ impl Muz2ClapInstance {
         w.write_u32(SNAPSHOT_VERSION)?;
         w.write_u32(self.sample_rate)?;
         w.write_u64(self.next_tone)?;
+        // The stream position: where the engine's block grid falls, whether a
+        // host change is the stream's starting value, and the age of voices.
+        w.write_u64(self.frame)?;
         let c = self.controllers;
         w.write_bytes(&[c.bend_semitones, c.bend_cents, c.rpn[0], c.rpn[1]])?;
         for v in &self.voices {
@@ -598,6 +601,7 @@ impl Muz2ClapInstance {
             .into());
         }
         let next_tone = r.read_u64()?;
+        let frame = r.read_u64()?;
         let controllers = match *r.read_bytes(CONTROLLER_BYTES)? {
             [bend_semitones, bend_cents, msb, lsb]
                 if [bend_semitones, bend_cents, msb, lsb]
@@ -646,6 +650,7 @@ impl Muz2ClapInstance {
         self.kernel.read_snapshot(self.sample_rate, kernel)?;
         self.voices = voices;
         self.next_tone = next_tone;
+        self.frame = frame;
         self.controllers = controllers;
         self.pending.clear();
         for (param, value, glide) in queued {
