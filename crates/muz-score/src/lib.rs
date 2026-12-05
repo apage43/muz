@@ -10,6 +10,7 @@ pub mod eval;
 pub mod lens;
 pub mod lyrics;
 pub mod perf_meta;
+pub mod perform_fn;
 pub mod pronunciation;
 pub mod score_lower;
 

@@ -18,6 +18,7 @@
 //! read, and every operand being in range.
 
 use crate::{PartClock, PerformedTone, ToneTable};
+use muz_score::perform_fn::FnFault;
 use muz_score::{
     ModifierError, PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta,
 };
@@ -129,6 +130,19 @@ pub enum UnaryOp {
     Sin,
     /// Rounds to the nearest `f32`.
     Single,
+    Ceil,
+    /// Toward zero.
+    Trunc,
+    Sqrt,
+    Exp,
+    Exp2,
+    /// Natural logarithm.
+    Ln,
+    Log2,
+    Cos,
+    Tan,
+    Tanh,
+    Atan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +165,15 @@ pub enum BinaryOp {
     Ge,
     Eq,
     Ne,
+    /// `a.rem_euclid(b)` of the operands as they are.
+    Rem,
+    Pow,
+    /// `a.atan2(b)`.
+    Atan2,
+    /// 1 when the operands are within `1e-6` of each other, as `.mz` `==` compares numbers.
+    ApproxEq,
+    /// 1 when [`BinaryOp::ApproxEq`] is 0 (so also when either operand is NaN).
+    ApproxNe,
 }
 
 /// The kind of gesture [`Insn::Emit`] adds; the value register supplies its amount.
@@ -274,6 +297,11 @@ pub enum Insn {
         at: u8,
         value: u8,
     },
+    /// Stops the program with [`PerformError::Fault`] when `cond` is true.
+    Fault {
+        cond: u8,
+        fault: FnFault,
+    },
     /// Runs the next `len` instructions only when `cond` is true.
     If {
         cond: u8,
@@ -312,6 +340,7 @@ impl Insn {
             Self::Emit { .. } => "emit",
             Self::If { .. } => "if",
             Self::While { .. } => "while",
+            Self::Fault { .. } => "fault",
         }
     }
 
@@ -339,6 +368,7 @@ impl Insn {
                 | Self::DeriveId { .. }
                 | Self::Tie { .. }
                 | Self::Untie
+                | Self::Fault { .. }
         )
     }
 
@@ -373,7 +403,9 @@ impl Insn {
             Self::Tie { glide, .. } => ([Some(glide), None, None], None),
             Self::Untie => ([None; 3], None),
             Self::Emit { at, value, .. } => ([Some(at), Some(value), None], None),
-            Self::If { cond, .. } | Self::While { cond, .. } => ([Some(cond), None, None], None),
+            Self::If { cond, .. } | Self::While { cond, .. } | Self::Fault { cond, .. } => {
+                ([Some(cond), None, None], None)
+            }
         }
     }
 }
@@ -491,6 +523,12 @@ pub enum PerformError {
         modifier: Option<usize>,
         error: Box<PerformError>,
     },
+    /// A performance function written in `.mz` raised `fault` on the note `tone_id`.
+    Fault {
+        kernel: &'static str,
+        fault: FnFault,
+        tone_id: DefId,
+    },
 }
 
 impl PerformError {
@@ -516,6 +554,7 @@ impl PerformError {
             Self::Lower(_) => "E0517",
             Self::Modifier(e) => e.code(),
             Self::OnsetBeforeStart { .. } => "E0518",
+            Self::Fault { .. } => "E0555",
         }
     }
 }
@@ -557,6 +596,7 @@ impl std::fmt::Display for PerformError {
             Self::Lower(msg) => f.write_str(msg),
             Self::Modifier(e) => e.fmt(f),
             Self::InClause { error, .. } => error.fmt(f),
+            Self::Fault { fault, .. } => write!(f, "performance function: {fault}"),
             Self::OnsetBeforeStart {
                 modifier, onset_s, ..
             } => write!(
@@ -717,6 +757,17 @@ fn unary(op: UnaryOp, x: f64) -> f64 {
         UnaryOp::Floor => x.floor(),
         UnaryOp::Sin => x.sin(),
         UnaryOp::Single => x as f32 as f64,
+        UnaryOp::Ceil => x.ceil(),
+        UnaryOp::Trunc => x.trunc(),
+        UnaryOp::Sqrt => x.sqrt(),
+        UnaryOp::Exp => x.exp(),
+        UnaryOp::Exp2 => x.exp2(),
+        UnaryOp::Ln => x.ln(),
+        UnaryOp::Log2 => x.log2(),
+        UnaryOp::Cos => x.cos(),
+        UnaryOp::Tan => x.tan(),
+        UnaryOp::Tanh => x.tanh(),
+        UnaryOp::Atan => x.atan(),
     }
 }
 
@@ -743,6 +794,11 @@ fn binary(op: BinaryOp, a: f64, b: f64) -> f64 {
         BinaryOp::Ge => truth(a >= b),
         BinaryOp::Eq => truth(a == b),
         BinaryOp::Ne => truth(a != b),
+        BinaryOp::Rem => a.rem_euclid(b),
+        BinaryOp::Pow => a.powf(b),
+        BinaryOp::Atan2 => a.atan2(b),
+        BinaryOp::ApproxEq => truth((a - b).abs() <= 1e-6),
+        BinaryOp::ApproxNe => truth(!((a - b).abs() <= 1e-6)),
     }
 }
 
@@ -949,6 +1005,16 @@ impl Machine<'_, '_> {
                         }
                     };
                     self.outcome.extra_gestures.push((Seconds(r(at)), kind));
+                    continue;
+                }
+                Insn::Fault { cond, fault } => {
+                    if r(cond) != 0.0 {
+                        return Err(PerformError::Fault {
+                            kernel: self.kernel,
+                            fault,
+                            tone_id: self.table.tone_id[i],
+                        });
+                    }
                     continue;
                 }
                 Insn::If { cond, len } => {
@@ -1373,6 +1439,9 @@ fn lower_modifiers_located(
                 depth_cents,
                 delay_s,
             } => ops.push(builtin::vibrato(*rate_hz, *depth_cents, *delay_s)),
+            PerformModifier::Function(f) => {
+                ops.push(builtin::user_fn(f).map_err(|e| (Some(index), PerformError::Modifier(e)))?)
+            }
         }
         origins.resize(origins.len() + (ops.len() - lowered_from), index);
     }

@@ -9,6 +9,8 @@
 use crate::program::{
     BinaryOp, Column, ConstRange, Gesture, IdColumn, Insn, Kernel, Layout, PerformOp, UnaryOp,
 };
+use muz_score::ModifierError;
+use muz_score::perform_fn::{FnBinary, FnNode, FnUnary, NoteField, PerformFn};
 use muz_types::CANONICAL_PPQ;
 
 /// A register.
@@ -856,4 +858,146 @@ pub fn voicing(gates: &[f64], ranks: &[f64], steps: &[f64], consts: &mut Vec<f64
     let onset = a.bin(BinaryOp::Add, onset, strum);
     a.store(Column::Onset, onset);
     a.kernel()
+}
+
+/// The kernel of a pure `.mz` performance function: its nodes in order, each in the
+/// register [`PerformFn::registers`] gives it; then its faults, in order; then its writes.
+/// A new onset passes through [`Insn::ClampAtStart`] like every built-in timing push.
+pub fn user_fn(f: &PerformFn) -> Result<PerformOp, ModifierError> {
+    let invalid = |reason| ModifierError::InvalidFunction { reason };
+    f.check().map_err(invalid)?;
+    let regs = f
+        .registers()
+        .ok_or(invalid("too many values are live at once"))?;
+    let mut row = Vec::with_capacity(f.nodes.len() + f.faults.len() + f.writes.len() + 1);
+    for (i, node) in f.nodes.iter().enumerate() {
+        let dst = regs[i];
+        let r = |n: u32| regs[n as usize];
+        row.push(match *node {
+            FnNode::Const(value) => Insn::Const { dst, value },
+            FnNode::Load { field, offset } => Insn::Load {
+                dst,
+                col: column(field),
+                offset: offset.into(),
+            },
+            FnNode::Exists { offset } => Insn::Exists {
+                dst,
+                offset: offset.into(),
+            },
+            FnNode::Count => Insn::RowCount { dst },
+            FnNode::Unary(op, a) => Insn::Unary {
+                op: unary_op(op),
+                dst,
+                src: r(a),
+            },
+            FnNode::Binary(op, a, b) => Insn::Binary {
+                op: binary_op(op),
+                dst,
+                a: r(a),
+                b: r(b),
+            },
+            FnNode::Select(cond, then, otherwise) => Insn::Select {
+                dst,
+                cond: r(cond),
+                then: r(then),
+                otherwise: r(otherwise),
+            },
+        });
+    }
+    for &(cond, fault) in &f.faults {
+        row.push(Insn::Fault {
+            cond: regs[cond as usize],
+            fault,
+        });
+    }
+    // Every other column first, so that the onset may be clamped in its own register.
+    let mut onset = None;
+    for &(field, node) in &f.writes {
+        let src = regs[node as usize];
+        if field == NoteField::Onset {
+            onset = Some(src);
+        } else {
+            row.push(Insn::Store {
+                col: column(field),
+                src,
+            });
+        }
+    }
+    if let Some(src) = onset {
+        row.push(Insn::ClampAtStart {
+            dst: src,
+            src,
+            modifier: "fn",
+        });
+        row.push(Insn::Store {
+            col: Column::Onset,
+            src,
+        });
+    }
+    Ok(PerformOp::Kernel(Kernel {
+        label: "fn",
+        init: Vec::new(),
+        row,
+        finish: Vec::new(),
+    }))
+}
+
+fn column(field: NoteField) -> Column {
+    match field {
+        NoteField::Onset => Column::Onset,
+        NoteField::Release => Column::Release,
+        NoteField::Pitch => Column::Pitch,
+        NoteField::Velocity => Column::Velocity,
+        NoteField::At => Column::TickStart,
+        NoteField::End => Column::TickEnd,
+        NoteField::InBar => Column::InBar,
+        NoteField::BarLen => Column::BarTicks,
+        NoteField::Bar => Column::BarInRun,
+        NoteField::InSection => Column::InSection,
+        NoteField::Occurrence => Column::Occurrence,
+        NoteField::Index => Column::Row,
+        NoteField::Tied => Column::Tied,
+    }
+}
+
+fn unary_op(op: FnUnary) -> UnaryOp {
+    match op {
+        FnUnary::Neg => UnaryOp::Neg,
+        FnUnary::Abs => UnaryOp::Abs,
+        FnUnary::Not => UnaryOp::Not,
+        FnUnary::Floor => UnaryOp::Floor,
+        FnUnary::Ceil => UnaryOp::Ceil,
+        FnUnary::Round => UnaryOp::Round,
+        FnUnary::Trunc => UnaryOp::Trunc,
+        FnUnary::Sqrt => UnaryOp::Sqrt,
+        FnUnary::Exp => UnaryOp::Exp,
+        FnUnary::Exp2 => UnaryOp::Exp2,
+        FnUnary::Ln => UnaryOp::Ln,
+        FnUnary::Log2 => UnaryOp::Log2,
+        FnUnary::Sin => UnaryOp::Sin,
+        FnUnary::Cos => UnaryOp::Cos,
+        FnUnary::Tan => UnaryOp::Tan,
+        FnUnary::Tanh => UnaryOp::Tanh,
+        FnUnary::Atan => UnaryOp::Atan,
+    }
+}
+
+fn binary_op(op: FnBinary) -> BinaryOp {
+    match op {
+        FnBinary::Add => BinaryOp::Add,
+        FnBinary::Sub => BinaryOp::Sub,
+        FnBinary::Mul => BinaryOp::Mul,
+        FnBinary::Div => BinaryOp::Div,
+        FnBinary::Rem => BinaryOp::Rem,
+        FnBinary::Pow => BinaryOp::Pow,
+        FnBinary::Atan2 => BinaryOp::Atan2,
+        FnBinary::Min => BinaryOp::Min,
+        FnBinary::Max => BinaryOp::Max,
+        FnBinary::Lt => BinaryOp::Lt,
+        FnBinary::Le => BinaryOp::Le,
+        FnBinary::Gt => BinaryOp::Gt,
+        FnBinary::Ge => BinaryOp::Ge,
+        FnBinary::Eq => BinaryOp::ApproxEq,
+        FnBinary::Ne => BinaryOp::ApproxNe,
+    }
 }

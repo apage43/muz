@@ -105,6 +105,8 @@ pub enum PerformModifier {
     AccentBarStart {
         boost: f32,
     },
+    /// A pure `.mz` function written in `with` position, lowered for the performance layer.
+    Function(Box<crate::perform_fn::PerformFn>),
 }
 
 /// Why a `with` item or a modifier constructor call was rejected.
@@ -114,6 +116,9 @@ pub enum ModifierError {
     NotAModifier { found: &'static str },
     /// A record in a `with` clause carries a key that is not a vocal synthesis option.
     UnknownSynthOption { name: String },
+    /// A lowered performance function that breaks the rules the performance layer relies
+    /// on (only a hand-built one can).
+    InvalidFunction { reason: &'static str },
     /// The value is not finite or lies outside `min..=max`.
     OutOfRange {
         modifier: &'static str,
@@ -130,6 +135,7 @@ impl ModifierError {
             Self::NotAModifier { .. } => "E0355",
             Self::UnknownSynthOption { .. } => "E0356",
             Self::OutOfRange { .. } => "E0358",
+            Self::InvalidFunction { .. } => "E0552",
         }
     }
 }
@@ -142,6 +148,9 @@ impl std::fmt::Display for ModifierError {
             }
             Self::UnknownSynthOption { name } => {
                 write!(f, "`with` record has no vocal synthesis option `{name}`")
+            }
+            Self::InvalidFunction { reason } => {
+                write!(f, "performance function is malformed: {reason}")
             }
             Self::OutOfRange {
                 modifier,
@@ -189,6 +198,7 @@ impl PerformModifier {
             Self::Vibrato { .. } => "vibrato",
             Self::Slur { .. } => "slur",
             Self::AccentBarStart { .. } => "accent_bar_start",
+            Self::Function(_) => "fn",
         }
     }
 
@@ -296,6 +306,9 @@ impl PerformModifier {
             }
             Self::Slur { glide_s } => within("glide", *glide_s, 0.0, ANY),
             Self::AccentBarStart { boost } => within("boost", f64::from(*boost), -1.0, 1.0),
+            Self::Function(f) => f
+                .check()
+                .map_err(|reason| ModifierError::InvalidFunction { reason }),
         }
     }
 }

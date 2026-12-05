@@ -147,7 +147,49 @@ impl Evaluator {
         }
         let result = self.eval_expr(expr, locals);
         self.builtin_modifier_first = false;
-        result
+        self.lower_with_functions(expr, result?)
+    }
+
+    /// A function in `with` position is a performance modifier: it is lowered to a
+    /// [`PerformModifier::Function`], or is an error naming why it cannot be. A list's
+    /// functions are lowered item by item.
+    fn lower_with_functions(
+        &mut self,
+        expr: &muz_syntax::ast::Expr,
+        value: Value,
+    ) -> Result<Value, String> {
+        use muz_syntax::ast::ExprKind;
+        match value {
+            Value::Closure(cl) => {
+                let name = match &expr.kind {
+                    ExprKind::Ident(name) => name.clone(),
+                    ExprKind::Field { field, .. } => field.name.clone(),
+                    ExprKind::Call { callee, .. } => match &callee.kind {
+                        ExprKind::Ident(name) => name.clone(),
+                        ExprKind::Field { field, .. } => field.name.clone(),
+                        _ => "fn".to_owned(),
+                    },
+                    _ => "fn".to_owned(),
+                };
+                let lowered = self.lower_perform_fn(&name, &cl, expr.span)?;
+                Ok(Value::Modifier(PerformModifier::Function(Box::new(
+                    lowered,
+                ))))
+            }
+            Value::List(items) if items.iter().any(|v| matches!(v, Value::Closure(_))) => {
+                let written = match &expr.kind {
+                    ExprKind::List(xs) if xs.len() == items.len() => Some(xs),
+                    _ => None,
+                };
+                let mut out = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    let at = written.map_or(expr, |xs| &xs[i]);
+                    out.push(self.lower_with_functions(at, item.clone())?);
+                }
+                Ok(Value::list(out))
+            }
+            other => Ok(other),
+        }
     }
 
     /// Evaluates the arguments of method `method` called on `receiver`. A pattern's

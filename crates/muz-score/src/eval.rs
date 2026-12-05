@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 mod errors;
+mod lower_fn;
 mod modifiers;
 mod signatures;
 mod units;
