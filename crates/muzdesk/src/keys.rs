@@ -119,7 +119,7 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(e.key, Key::Command('a' | 'A'))
         && (e.mods.ctrl || e.mods.cmd)
         && !e.mods.alt
-        && s.dock == Some(Dock::Sketch)
+        && s.shell.dock == Some(Dock::Sketch)
     {
         if !repeat {
             let count = s.sketch.select_all();
@@ -155,27 +155,29 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
             s.step_bars(1);
             true
         }
-        Key::Backspace if s.dock == Some(Dock::Flow) && s.flow_mode == FlowMode::Graph => {
+        Key::Backspace
+            if s.shell.dock == Some(Dock::Flow) && s.shell.flow_mode == FlowMode::Graph =>
+        {
             if !repeat {
-                match &s.flow_drill {
+                match &s.shell.flow_drill {
                     FlowDrill::Device(_) => {
-                        s.flow_drill = FlowDrill::Track(s.selected_track);
+                        s.shell.flow_drill = FlowDrill::Track(s.selected_track);
                     }
                     FlowDrill::Track(ti) => {
                         if let Some(tr) = s.topology.tracks.get(*ti) {
-                            s.flow_drill = FlowDrill::Bus(tr.output_bus.clone());
+                            s.shell.flow_drill = FlowDrill::Bus(tr.output_bus.clone());
                         } else {
-                            s.flow_drill = FlowDrill::Piece;
+                            s.shell.flow_drill = FlowDrill::Piece;
                         }
                     }
                     FlowDrill::Bus(_) | FlowDrill::Piece => {
-                        s.flow_drill = FlowDrill::Piece;
+                        s.shell.flow_drill = FlowDrill::Piece;
                     }
                 }
             }
             true
         }
-        Key::Delete | Key::Backspace if s.dock == Some(Dock::Sketch) => {
+        Key::Delete | Key::Backspace if s.shell.dock == Some(Dock::Sketch) => {
             if !repeat {
                 let removed = s.sketch.delete_selected();
                 if removed > 0 {
@@ -234,7 +236,7 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 true
             }
-            "d" | "D" if s.dock == Some(Dock::Sketch) => {
+            "d" | "D" if s.shell.dock == Some(Dock::Sketch) => {
                 if !repeat {
                     s.sketch_view.draw_mode = !s.sketch_view.draw_mode;
                     s.set_status(if s.sketch_view.draw_mode {
@@ -257,7 +259,7 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 true
             }
-            "a" | "A" if s.abx.compare_active || s.rail == Some(Rail::Review) => {
+            "a" | "A" if s.abx.compare_active || s.shell.rail == Some(Rail::Review) => {
                 if !repeat {
                     s.switch_abx(AbxSide::A);
                 }
@@ -269,13 +271,13 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 true
             }
-            "b" | "B" if s.abx.compare_active || s.rail == Some(Rail::Review) => {
+            "b" | "B" if s.abx.compare_active || s.shell.rail == Some(Rail::Review) => {
                 if !repeat {
                     s.switch_abx(AbxSide::B);
                 }
                 true
             }
-            "x" | "X" if s.abx.compare_active || s.rail == Some(Rail::Review) => {
+            "x" | "X" if s.abx.compare_active || s.shell.rail == Some(Rail::Review) => {
                 if !repeat {
                     s.switch_abx(AbxSide::X);
                 }
@@ -309,7 +311,7 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             "?" => {
                 if !repeat {
-                    s.show_shortcuts_popup = !s.show_shortcuts_popup;
+                    s.shell.show_shortcuts_popup = !s.shell.show_shortcuts_popup;
                 }
                 true
             }

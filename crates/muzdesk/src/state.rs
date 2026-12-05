@@ -1303,6 +1303,30 @@ pub struct DeskServices {
     pub telemetry_region: TelemetryRegion,
 }
 
+/// Which stage, dock and rail are open, their sizes, hint and shortcut overlays, and the
+/// mode of each sub-view (flow, mix, review, source).
+#[derive(Clone, Debug)]
+pub struct ShellView {
+    pub stage: Stage,
+    pub dock: Option<Dock>,
+    pub rail: Option<Rail>,
+    pub keys_open: bool,
+    pub dock_ratio: f32,
+    pub dock_maximized: bool,
+    pub show_key_hints: bool,
+    pub show_shortcuts_popup: bool,
+    pub flow_mode: FlowMode,
+    pub flow_sort: FlowSort,
+    pub flow_drill: FlowDrill,
+    pub mix_filter: MixFilter,
+    pub review_tab: ReviewTab,
+    pub source_tab: SourceTab,
+    pub source_follow_playhead: bool,
+    pub source_file_path: Option<PathBuf>,
+    pub source_focus_line: Option<usize>,
+    pub collapsed_source_groups: BTreeSet<String>,
+}
+
 /// Complete live state backing `mz desk`.
 #[derive(Clone, Debug)]
 pub struct DeskState {
@@ -1336,26 +1360,8 @@ pub struct DeskState {
     pub abx: AbxState,
 
     // Clean mutually exclusive shell state
-    pub stage: Stage,
-    pub dock: Option<Dock>,
-    pub rail: Option<Rail>,
-    pub keys_open: bool,
-    pub dock_ratio: f32,
-    pub dock_maximized: bool,
-    pub show_key_hints: bool,
-    pub show_shortcuts_popup: bool,
 
     // Sub-view modes
-    pub flow_mode: FlowMode,
-    pub flow_sort: FlowSort,
-    pub flow_drill: FlowDrill,
-    pub mix_filter: MixFilter,
-    pub review_tab: ReviewTab,
-    pub source_tab: SourceTab,
-    pub source_follow_playhead: bool,
-    pub source_file_path: Option<PathBuf>,
-    pub source_focus_line: Option<usize>,
-    pub collapsed_source_groups: BTreeSet<String>,
 
     // Grouped lanes collapse state (auto-collapsed > 12 tracks, remembered per piece)
     pub collapsed_buses: BTreeSet<String>,
@@ -1444,6 +1450,7 @@ pub struct DeskState {
     pub sketch_view: SketchView,
     pub review: ReviewDrafts,
     pub services: DeskServices,
+    pub shell: ShellView,
 }
 
 impl DeskState {
@@ -1734,24 +1741,6 @@ impl DeskState {
             lane_heights: BTreeMap::new(),
             lane_heights_memory: BTreeMap::new(),
             abx: AbxState::default(),
-            stage: Stage::Timeline,
-            dock: None,
-            rail: None,
-            keys_open: false,
-            dock_ratio: 0.46,
-            dock_maximized: false,
-            show_key_hints: true,
-            show_shortcuts_popup: false,
-            flow_mode: FlowMode::List,
-            flow_sort: FlowSort::Routing,
-            flow_drill: FlowDrill::Piece,
-            mix_filter: MixFilter::All,
-            review_tab: ReviewTab::ToAnswer,
-            source_tab: SourceTab::Source,
-            source_follow_playhead: false,
-            source_file_path: default_source,
-            source_focus_line: None,
-            collapsed_source_groups,
             collapsed_buses,
             bus_collapse_memory: BTreeMap::new(),
             automation_lanes,
@@ -1850,6 +1839,26 @@ impl DeskState {
                 watcher: None,
                 collab_scanner: None,
                 waker: DeskWaker(None),
+            },
+            shell: ShellView {
+                stage: Stage::Timeline,
+                dock: None,
+                rail: None,
+                keys_open: false,
+                dock_ratio: 0.46,
+                dock_maximized: false,
+                show_key_hints: true,
+                show_shortcuts_popup: false,
+                flow_mode: FlowMode::List,
+                flow_sort: FlowSort::Routing,
+                flow_drill: FlowDrill::Piece,
+                mix_filter: MixFilter::All,
+                review_tab: ReviewTab::ToAnswer,
+                source_tab: SourceTab::Source,
+                source_follow_playhead: false,
+                source_file_path: default_source,
+                source_focus_line: None,
+                collapsed_source_groups: collapsed_source_groups,
             },
         };
         st.sync_live_bindings();
@@ -2923,7 +2932,7 @@ impl DeskState {
             };
             self.sketch_drafts.clear();
             self.sketch_view.pinned_notice = None;
-            self.flow_drill = FlowDrill::Piece;
+            self.shell.flow_drill = FlowDrill::Piece;
             self.node_cpu_pct.clear();
             self.measured_cpu_pct.clear();
             self.freeze_states = self
@@ -2932,12 +2941,12 @@ impl DeskState {
                 .iter()
                 .map(|t| (t.track_id.clone(), FreezeStatus::Live))
                 .collect();
-            self.source_file_path = pick_default_source_path(
+            self.shell.source_file_path = pick_default_source_path(
                 &self.workspace,
                 self.project_root.as_deref(),
                 self.compile_target_path.as_deref(),
             );
-            self.source_focus_line = None;
+            self.shell.source_focus_line = None;
             if let Some(mem) = self.bus_collapse_memory.get(&self.topology.piece_name) {
                 self.collapsed_buses = mem.clone();
             } else {
@@ -2976,11 +2985,12 @@ impl DeskState {
             }
             // Keep selected source path if it still exists in workspace, else pick piece entry
             if self
+                .shell
                 .source_file_path
                 .as_ref()
                 .is_none_or(|p| !self.workspace.sources.contains_key(p))
             {
-                self.source_file_path = pick_default_source_path(
+                self.shell.source_file_path = pick_default_source_path(
                     &self.workspace,
                     self.project_root.as_deref(),
                     self.compile_target_path.as_deref(),
@@ -4183,8 +4193,8 @@ impl DeskState {
     }
 
     pub fn open_sketch_on_selection(&mut self) {
-        self.stage = Stage::Timeline;
-        self.dock = Some(Dock::Sketch);
+        self.shell.stage = Stage::Timeline;
+        self.shell.dock = Some(Dock::Sketch);
         if !self.is_sketch_dirty() {
             self.reload_sketch_for_target(false);
         }
@@ -5705,7 +5715,7 @@ impl DeskState {
     }
 
     pub fn active_source_entry(&self) -> Option<(&PathBuf, &String)> {
-        if let Some(p) = &self.source_file_path
+        if let Some(p) = &self.shell.source_file_path
             && let Some(src) = self.workspace.sources.get(p)
         {
             return Some((p, src));
@@ -5734,15 +5744,17 @@ impl DeskState {
     }
 
     pub fn select_source_file(&mut self, path: PathBuf) {
-        self.source_file_path = Some(path);
-        self.source_focus_line = None;
+        self.shell.source_file_path = Some(path);
+        self.shell.source_focus_line = None;
     }
 
     pub fn toggle_source_group(&mut self, group_id: &str) {
-        if self.collapsed_source_groups.contains(group_id) {
-            self.collapsed_source_groups.remove(group_id);
+        if self.shell.collapsed_source_groups.contains(group_id) {
+            self.shell.collapsed_source_groups.remove(group_id);
         } else {
-            self.collapsed_source_groups.insert(group_id.to_owned());
+            self.shell
+                .collapsed_source_groups
+                .insert(group_id.to_owned());
         }
     }
 
@@ -5783,10 +5795,10 @@ impl DeskState {
             if let Some(src) = self.workspace.sources.get(path) {
                 for (li, line) in src.lines().enumerate() {
                     if matches_decl(line) {
-                        self.source_file_path = Some(path.clone());
-                        self.source_focus_line = Some(li);
-                        self.stage = Stage::Source;
-                        self.source_tab = SourceTab::Source;
+                        self.shell.source_file_path = Some(path.clone());
+                        self.shell.source_focus_line = Some(li);
+                        self.shell.stage = Stage::Source;
+                        self.shell.source_tab = SourceTab::Source;
                         self.set_status(format!("Opened source for {needle_id} (line {})", li + 1));
                         self.sync_live_bindings();
                         return;
@@ -5794,15 +5806,15 @@ impl DeskState {
                 }
             }
         }
-        self.stage = Stage::Source;
-        self.source_tab = SourceTab::Source;
+        self.shell.stage = Stage::Source;
+        self.shell.source_tab = SourceTab::Source;
         self.sync_live_bindings();
     }
 
     /// Return the active section's matching source line in the currently open `.mz` file
     /// when `Follow playback` (`source_follow_playhead`) is enabled.
     pub fn active_source_playback_line(&self) -> Option<usize> {
-        if !self.source_follow_playhead {
+        if !self.shell.source_follow_playhead {
             return None;
         }
         let sec = self.active_section()?;
@@ -5813,22 +5825,22 @@ impl DeskState {
     // ---- Shell Transitions & Esc Ladder ----
 
     pub fn is_listen_mode(&self) -> bool {
-        self.stage == Stage::Timeline
-            && self.dock.is_none()
-            && self.rail.is_none()
-            && !self.keys_open
+        self.shell.stage == Stage::Timeline
+            && self.shell.dock.is_none()
+            && self.shell.rail.is_none()
+            && !self.shell.keys_open
     }
 
     /// Return to pure Listen mode (`1`).
     pub fn enter_listen_mode(&mut self) {
-        self.stage = Stage::Timeline;
-        self.dock = None;
-        self.rail = None;
-        self.dock_maximized = false;
-        self.keys_open = false;
+        self.shell.stage = Stage::Timeline;
+        self.shell.dock = None;
+        self.shell.rail = None;
+        self.shell.dock_maximized = false;
+        self.shell.keys_open = false;
         self.selected_flow_node = None;
         self.sketch_view.track_picker_open = false;
-        self.show_shortcuts_popup = false;
+        self.shell.show_shortcuts_popup = false;
         if self.qwerty_armed {
             self.qwerty_armed = false;
             self.panic_audition();
@@ -5838,20 +5850,20 @@ impl DeskState {
     }
 
     pub fn toggle_dock(&mut self, target: Dock) {
-        if self.stage == Stage::Source {
-            self.stage = Stage::Timeline;
+        if self.shell.stage == Stage::Source {
+            self.shell.stage = Stage::Timeline;
         }
-        if self.dock == Some(target) {
-            self.dock = None;
-            self.dock_maximized = false;
-            if self.rail == Some(Rail::Inspector) {
-                self.rail = None;
+        if self.shell.dock == Some(target) {
+            self.shell.dock = None;
+            self.shell.dock_maximized = false;
+            if self.shell.rail == Some(Rail::Inspector) {
+                self.shell.rail = None;
                 self.selected_flow_node = None;
             }
             self.set_status("Closed dock");
         } else {
-            self.dock = Some(target);
-            self.dock_maximized = target == Dock::Flow;
+            self.shell.dock = Some(target);
+            self.shell.dock_maximized = target == Dock::Flow;
             if target == Dock::Sketch && !self.is_sketch_dirty() {
                 self.reload_sketch_for_target(false);
             }
@@ -5878,12 +5890,12 @@ impl DeskState {
     }
 
     pub fn toggle_keys(&mut self) {
-        self.keys_open = !self.keys_open;
-        self.qwerty_armed = self.keys_open;
-        if !self.keys_open {
+        self.shell.keys_open = !self.shell.keys_open;
+        self.qwerty_armed = self.shell.keys_open;
+        if !self.shell.keys_open {
             self.panic_audition();
         }
-        self.set_status(if self.keys_open {
+        self.set_status(if self.shell.keys_open {
             "Keys opened · computer keyboard plays notes"
         } else {
             "Keys closed"
@@ -5892,23 +5904,23 @@ impl DeskState {
     }
 
     pub fn toggle_source(&mut self) {
-        if self.stage == Stage::Source {
-            self.stage = Stage::Timeline;
+        if self.shell.stage == Stage::Source {
+            self.shell.stage = Stage::Timeline;
             self.set_status("Arrangement view");
         } else {
-            self.stage = Stage::Source;
-            self.source_tab = SourceTab::Source;
+            self.shell.stage = Stage::Source;
+            self.shell.source_tab = SourceTab::Source;
             self.set_status(format!("Source · {}", self.active_source_rel_path()));
         }
         self.sync_live_bindings();
     }
 
     pub fn toggle_review(&mut self) {
-        if self.rail == Some(Rail::Review) {
-            self.rail = None;
+        if self.shell.rail == Some(Rail::Review) {
+            self.shell.rail = None;
             self.set_status("Review closed");
         } else {
-            self.rail = Some(Rail::Review);
+            self.shell.rail = Some(Rail::Review);
             self.set_status("Review opened");
         }
         self.sync_live_bindings();
@@ -5916,7 +5928,7 @@ impl DeskState {
 
     pub fn open_inspector_for_node(&mut self, nid: NodeId) {
         self.selected_flow_node = Some(nid);
-        self.rail = Some(Rail::Inspector);
+        self.shell.rail = Some(Rail::Inspector);
         if let Some(ti) = self
             .strips
             .iter()
@@ -5928,10 +5940,10 @@ impl DeskState {
     }
 
     pub fn close_rail(&mut self) {
-        if self.rail == Some(Rail::Inspector) {
+        if self.shell.rail == Some(Rail::Inspector) {
             self.selected_flow_node = None;
         }
-        self.rail = None;
+        self.shell.rail = None;
         self.sync_live_bindings();
     }
 
@@ -5961,8 +5973,8 @@ impl DeskState {
             self.library.close_picker();
             return true;
         }
-        if self.show_shortcuts_popup {
-            self.show_shortcuts_popup = false;
+        if self.shell.show_shortcuts_popup {
+            self.shell.show_shortcuts_popup = false;
             return true;
         }
         if self.sketch_view.track_picker_open {
@@ -5975,7 +5987,7 @@ impl DeskState {
             self.set_status("Computer keyboard disarmed · all notes off");
             return true;
         }
-        if self.dock == Some(Dock::Sketch)
+        if self.shell.dock == Some(Dock::Sketch)
             && (self.sketch_view.marquee.is_some() || self.sketch.selected_count() > 0)
         {
             self.sketch_view.marquee = None;
@@ -5989,20 +6001,20 @@ impl DeskState {
             self.set_status("Selection cleared");
             return true;
         }
-        if self.rail.is_some() {
+        if self.shell.rail.is_some() {
             self.close_rail();
             self.set_status("Closed side panel");
             return true;
         }
-        if self.dock.is_some() {
-            self.dock = None;
-            self.dock_maximized = false;
+        if self.shell.dock.is_some() {
+            self.shell.dock = None;
+            self.shell.dock_maximized = false;
             self.sync_live_bindings();
             self.set_status("Closed dock");
             return true;
         }
-        if self.stage == Stage::Source {
-            self.stage = Stage::Timeline;
+        if self.shell.stage == Stage::Source {
+            self.shell.stage = Stage::Timeline;
             self.sync_live_bindings();
             self.set_status("Returned to arrangement");
             return true;
@@ -6256,18 +6268,18 @@ impl DeskState {
         DeskLayout::compute(
             self.viewport,
             self.library.drawer_open,
-            self.stage,
-            self.dock,
-            self.rail,
-            self.keys_open,
-            self.dock_ratio,
-            self.dock_maximized,
+            self.shell.stage,
+            self.shell.dock,
+            self.shell.rail,
+            self.shell.keys_open,
+            self.shell.dock_ratio,
+            self.shell.dock_maximized,
         )
     }
 
     pub fn sync_live_bindings(&self) {
         let l = self.layout();
-        let map_w = if self.stage == Stage::Source || l.stage_h <= 84.0 {
+        let map_w = if self.shell.stage == Stage::Source || l.stage_h <= 84.0 {
             (l.center_w - 16.0).max(200.0)
         } else {
             l.timeline_w
@@ -6431,7 +6443,7 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
             if s.update_follow_playhead() {
                 structural_change = true;
             }
-            if s.dock == Some(Dock::Flow) && seq % 6 == 0 {
+            if s.shell.dock == Some(Dock::Flow) && seq % 6 == 0 {
                 s.node_cpu_pct = eng.node_cpu_pct();
                 structural_change = true;
             }

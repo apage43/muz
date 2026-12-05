@@ -38,20 +38,20 @@ pub fn apply_scene(state: &mut DeskState, name: &str) -> bool {
 
 /// Calm Listen-first landing view: ALL studio docks & rails closed, grouped lanes.
 pub fn scene_default(s: &mut DeskState) {
-    s.stage = Stage::Timeline;
-    s.dock = None;
-    s.rail = None;
-    s.dock_maximized = false;
-    s.keys_open = false;
+    s.shell.stage = Stage::Timeline;
+    s.shell.dock = None;
+    s.shell.rail = None;
+    s.shell.dock_maximized = false;
+    s.shell.keys_open = false;
     s.qwerty_armed = false;
-    s.flow_mode = FlowMode::List;
-    s.flow_drill = FlowDrill::Piece;
-    s.review_tab = ReviewTab::ToAnswer;
-    s.source_tab = SourceTab::Source;
+    s.shell.flow_mode = FlowMode::List;
+    s.shell.flow_drill = FlowDrill::Piece;
+    s.shell.review_tab = ReviewTab::ToAnswer;
+    s.shell.source_tab = SourceTab::Source;
     s.selected_flow_node = None;
     s.library.close_picker();
     s.library.drawer_open = false;
-    s.show_shortcuts_popup = false;
+    s.shell.show_shortcuts_popup = false;
     s.sketch_view.track_picker_open = false;
     if let Some(sec) = s
         .topology
@@ -88,8 +88,8 @@ pub fn scene_playing_meters(s: &mut DeskState) {
 /// Mix dock open with horizontal scrollable bus-grouped strips, pinned Master, and Inspector rail.
 pub fn scene_mix_view(s: &mut DeskState) {
     scene_playing_meters(s);
-    s.dock = Some(Dock::Mix);
-    s.dock_maximized = false;
+    s.shell.dock = Some(Dock::Mix);
+    s.shell.dock_maximized = false;
     if let Some(st) = s.strips.get(1) {
         s.open_inspector_for_node(st.node_id);
     }
@@ -98,9 +98,9 @@ pub fn scene_mix_view(s: &mut DeskState) {
 /// Signal Flow dock open in default `List` mode with realistic per-node CPU bars & Freeze state.
 pub fn scene_signal_flow_list(s: &mut DeskState) {
     scene_playing_meters(s);
-    s.dock = Some(Dock::Flow);
-    s.dock_maximized = true;
-    s.flow_mode = FlowMode::List;
+    s.shell.dock = Some(Dock::Flow);
+    s.shell.dock_maximized = true;
+    s.shell.flow_mode = FlowMode::List;
     seed_demo_cpu_and_freeze(s);
     if let Some(st) = s.strips.get(1) {
         s.open_inspector_for_node(st.node_id);
@@ -110,16 +110,16 @@ pub fn scene_signal_flow_list(s: &mut DeskState) {
 /// Signal Flow dock open in hierarchical `Graph` mode (bus-grouped overview, clipped `.scroll_xy()`).
 pub fn scene_signal_flow_graph(s: &mut DeskState) {
     scene_signal_flow_list(s);
-    s.flow_mode = FlowMode::Graph;
-    s.flow_drill = FlowDrill::Piece;
+    s.shell.flow_mode = FlowMode::Graph;
+    s.shell.flow_drill = FlowDrill::Piece;
 }
 
 /// Truthful Sketch workbench (fitted chromatic piano roll) + playable Keys strip.
 pub fn scene_sketch_keys(s: &mut DeskState) {
     scene_default(s);
-    s.dock = Some(Dock::Sketch);
-    s.dock_maximized = false;
-    s.keys_open = true;
+    s.shell.dock = Some(Dock::Sketch);
+    s.shell.dock_maximized = false;
+    s.shell.keys_open = true;
     s.qwerty_armed = true;
     s.sketch_view.highlight = SketchHighlight::Chord;
     s.reload_sketch_for_target(false);
@@ -134,8 +134,8 @@ const SCENE_ABX_TRIAL_SEED: u64 = 0x5CE7_E0AB;
 /// Truthful Review rail open with active level-matched A/B/X comparison and requests.
 pub fn scene_review_abx(s: &mut DeskState) {
     scene_default(s);
-    s.rail = Some(Rail::Review);
-    s.review_tab = ReviewTab::ToAnswer;
+    s.shell.rail = Some(Rail::Review);
+    s.shell.review_tab = ReviewTab::ToAnswer;
     s.abx.compare_active = true;
     s.abx.clips_loaded = true;
     s.abx.lufs_a = Some(-11.4);
@@ -155,8 +155,8 @@ pub fn scene_review_abx(s: &mut DeskState) {
 /// Piece-first full-stage vertical Source viewer (entry file selected, std/packs collapsed).
 pub fn scene_source_view(s: &mut DeskState) {
     scene_default(s);
-    s.stage = Stage::Source;
-    s.source_tab = SourceTab::Source;
+    s.shell.stage = Stage::Source;
+    s.shell.source_tab = SourceTab::Source;
 }
 
 /// `Ctrl+K` Piece Switcher modal + grouped Library sidebar drawer open.

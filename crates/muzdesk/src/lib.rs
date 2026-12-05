@@ -457,7 +457,7 @@ part lead_part in chorus : Poly {
             Path::new("/std/a_std_first.mz").to_path_buf(),
             "// standard library\n".into(),
         );
-        st.source_file_path = state::pick_default_source_path(
+        st.shell.source_file_path = state::pick_default_source_path(
             &st.workspace,
             st.project_root.as_deref(),
             st.compile_target_path.as_deref(),
@@ -484,8 +484,8 @@ part lead_part in chorus : Poly {
         let groups = st.source_tree_groups();
         assert_eq!(groups[0].title, "This piece");
         assert_eq!(groups[0].files[0].display_name, "spine.mz");
-        assert!(st.collapsed_source_groups.contains("packs"));
-        assert!(st.collapsed_source_groups.contains("std"));
+        assert!(st.shell.collapsed_source_groups.contains("packs"));
+        assert!(st.shell.collapsed_source_groups.contains("std"));
 
         // 2. Review truthfulness: 8 notes, 3 requests (2 unanswered), badge = 2!
         assert_eq!(st.notes.len(), 8, "all 8 notes loaded");
@@ -955,7 +955,7 @@ part lead_part in chorus : Poly {
 
         assert!(!st.qwerty_armed);
         st.toggle_keys();
-        assert!(st.keys_open && st.qwerty_armed);
+        assert!(st.shell.keys_open && st.qwerty_armed);
         assert!(!st.playing);
         let mut tx = rune::Tx::default();
         let space_ev = rune::KeyEvent {
@@ -1149,10 +1149,10 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         let mut st = DeskState::demo_session(true);
 
         assert!(st.is_listen_mode());
-        assert_eq!(st.dock, None);
-        assert_eq!(st.rail, None);
-        assert_eq!(st.stage, Stage::Timeline);
-        assert!(!st.keys_open);
+        assert_eq!(st.shell.dock, None);
+        assert_eq!(st.shell.rail, None);
+        assert_eq!(st.shell.stage, Stage::Timeline);
+        assert!(!st.shell.keys_open);
         assert!(!st.qwerty_armed);
 
         let mut tx = rune::Tx::default();
@@ -1166,17 +1166,17 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
 
         // 2 -> Mix, 3 -> Flow (replaces Mix, ONE dock at a time!), 4 -> Sketch (replaces Flow!)
         press_text(&mut st, "2", &mut tx);
-        assert_eq!(st.dock, Some(Dock::Mix));
+        assert_eq!(st.shell.dock, Some(Dock::Mix));
         press_text(&mut st, "3", &mut tx);
-        assert_eq!(st.dock, Some(Dock::Flow));
+        assert_eq!(st.shell.dock, Some(Dock::Flow));
         press_text(&mut st, "4", &mut tx);
-        assert_eq!(st.dock, Some(Dock::Sketch));
+        assert_eq!(st.shell.dock, Some(Dock::Sketch));
 
         // 5 -> Source stage, 6 -> Review rail
         press_text(&mut st, "5", &mut tx);
-        assert_eq!(st.stage, Stage::Source);
+        assert_eq!(st.shell.stage, Stage::Source);
         press_text(&mut st, "6", &mut tx);
-        assert_eq!(st.rail, Some(Rail::Review));
+        assert_eq!(st.shell.rail, Some(Rail::Review));
 
         // 1 -> Calm Listen mode
         press_text(&mut st, "1", &mut tx);
@@ -1199,9 +1199,9 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         assert!(keys::on_key(&mut st, &esc, &mut tx)); // clears selection
         assert!(st.selection.bars.is_none());
         assert!(keys::on_key(&mut st, &esc, &mut tx)); // closes rail
-        assert_eq!(st.rail, None);
+        assert_eq!(st.shell.rail, None);
         assert!(keys::on_key(&mut st, &esc, &mut tx)); // closes dock
-        assert_eq!(st.dock, None);
+        assert_eq!(st.shell.dock, None);
     }
 
     #[test]
@@ -1441,9 +1441,9 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         let tmp = tempfile::tempdir().expect("tempdir");
         let spine_path = build_25_track_12_bus_fixture(tmp.path());
         let mut st = DeskState::load_project_dir(&spine_path, true);
-        st.dock = Some(Dock::Flow);
-        st.flow_mode = FlowMode::Graph;
-        st.flow_drill = FlowDrill::Piece;
+        st.shell.dock = Some(Dock::Flow);
+        st.shell.flow_mode = FlowMode::Graph;
+        st.shell.flow_drill = FlowDrill::Piece;
 
         let layout = mixer_view::compute_flow_graph_layout(&st);
         assert!(
@@ -1502,7 +1502,7 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         assert!(hi_layout.edges.iter().any(|e| e.dimmed));
 
         // Drilled-in Bus view (`Open >`)
-        st.flow_drill = FlowDrill::Bus("drums_bus".into());
+        st.shell.flow_drill = FlowDrill::Bus("drums_bus".into());
         let bus_layout = mixer_view::compute_flow_graph_layout(&st);
         assert!(
             !bus_layout.edges.is_empty(),
@@ -1510,7 +1510,7 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         );
 
         // Drilled-in Track chain view
-        st.flow_drill = FlowDrill::Track(0);
+        st.shell.flow_drill = FlowDrill::Track(0);
         let trk_layout = mixer_view::compute_flow_graph_layout(&st);
         assert!(
             !trk_layout.edges.is_empty(),
@@ -1938,10 +1938,13 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         );
 
         st.jump_to_source_for_id("bass_sub");
-        assert_eq!(st.stage, Stage::Source);
-        assert_eq!(st.source_tab, SourceTab::Source);
-        assert_eq!(st.source_file_path.as_deref(), Some(spine_path.as_path()));
-        let bass_line = st.source_focus_line.expect("bass_sub focus line");
+        assert_eq!(st.shell.stage, Stage::Source);
+        assert_eq!(st.shell.source_tab, SourceTab::Source);
+        assert_eq!(
+            st.shell.source_file_path.as_deref(),
+            Some(spine_path.as_path())
+        );
+        let bass_line = st.shell.source_focus_line.expect("bass_sub focus line");
         let spine_src = st.workspace.sources[&spine_path].clone();
         assert!(
             spine_src
@@ -1952,7 +1955,7 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         );
 
         st.jump_to_source_for_id("bass_bus");
-        let bus_line = st.source_focus_line.expect("bass_bus focus line");
+        let bus_line = st.shell.source_focus_line.expect("bass_bus focus line");
         assert!(
             spine_src
                 .lines()
@@ -1962,12 +1965,15 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         );
 
         st.jump_to_source_for_id("warm_cello");
-        assert_eq!(st.source_file_path.as_deref(), Some(patch_path.as_path()));
-        assert_eq!(st.source_focus_line, Some(1));
+        assert_eq!(
+            st.shell.source_file_path.as_deref(),
+            Some(patch_path.as_path())
+        );
+        assert_eq!(st.shell.source_focus_line, Some(1));
 
         // 4. Follow playback tracks active section line across sections
         st.select_source_file(spine_path.clone());
-        st.source_follow_playhead = true;
+        st.shell.source_follow_playhead = true;
         st.seek_to_section(0); // intro
         let l_intro = st.active_source_playback_line().expect("intro line");
         assert!(
@@ -2003,15 +2009,15 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         assert!(group_ids.contains(&"piece"));
         assert!(group_ids.contains(&"std"));
         assert!(group_ids.contains(&"packs"));
-        assert!(st.collapsed_source_groups.contains("std"));
+        assert!(st.shell.collapsed_source_groups.contains("std"));
         st.toggle_source_group("std");
-        assert!(!st.collapsed_source_groups.contains("std"));
+        assert!(!st.shell.collapsed_source_groups.contains("std"));
         st.toggle_source_group("std");
-        assert!(st.collapsed_source_groups.contains("std"));
-        st.source_tab = SourceTab::Changes;
-        assert_eq!(st.source_tab, SourceTab::Changes);
-        st.source_tab = SourceTab::Source;
-        assert_eq!(st.source_tab, SourceTab::Source);
+        assert!(st.shell.collapsed_source_groups.contains("std"));
+        st.shell.source_tab = SourceTab::Changes;
+        assert_eq!(st.shell.source_tab, SourceTab::Changes);
+        st.shell.source_tab = SourceTab::Source;
+        assert_eq!(st.shell.source_tab, SourceTab::Source);
     }
 
     #[test]
@@ -2339,7 +2345,7 @@ track lead = lead -> synth.studio() -> master
         let src_path = tmp.path().join("sketch_marquee_noodle_test.mz");
         std::fs::write(&src_path, src).unwrap();
         let mut st = DeskState::load_default_or_path(Some(&src_path), true);
-        st.dock = Some(state::Dock::Sketch);
+        st.shell.dock = Some(state::Dock::Sketch);
         st.sketch_load_full_piece();
         assert_eq!(st.sketch.notes.len(), 8);
 
@@ -2392,7 +2398,7 @@ track lead = lead -> synth.studio() -> master
         // Escape clears Sketch selection before closing Sketch dock!
         assert!(st.handle_escape_step());
         assert_eq!(st.sketch.selected_count(), 0);
-        assert_eq!(st.dock, Some(state::Dock::Sketch));
+        assert_eq!(st.shell.dock, Some(state::Dock::Sketch));
 
         // 2. Score-mute toggle tracks by name cleanly
         assert!(!st.is_selected_track_score_muted());
@@ -2444,7 +2450,7 @@ track lead = lead -> synth.studio() -> master
         assert!(st.noodle.is_empty());
 
         // Render upgraded Keys + Replay Buffer + Sketch UI in Runtime and verify all controls present
-        st.keys_open = true;
+        st.shell.keys_open = true;
         st.viewport = (1280.0, 800.0);
         let mut rt = Runtime::new(st, view::desk_view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
@@ -2500,7 +2506,7 @@ track lead = lead -> synth.studio() -> master
     #[test]
     fn replay_buffer_right_edge_held_and_captured_notes_never_panic_on_clamp() {
         let mut st = DeskState::demo_session(true);
-        st.keys_open = true;
+        st.shell.keys_open = true;
         st.viewport = (1280.0, 800.0);
         let nid = st.selected_instrument_node().expect("instrument node");
         let q = CANONICAL_PPQ;
@@ -2660,7 +2666,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
 
         // Render full UI with Inspector open and verify top-bar lyric, lane badge, and clickable phrases
         st.select_track(0);
-        st.rail = Some(state::Rail::Inspector);
+        st.shell.rail = Some(state::Rail::Inspector);
         st.viewport = (1680.0, 980.0);
         let mut rt = Runtime::new(st, view::desk_view, (1680.0, 980.0), Env::new(true, 1.0));
         rt.frame(0.0);

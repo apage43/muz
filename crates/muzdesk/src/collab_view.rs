@@ -64,35 +64,35 @@ pub fn collab_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             tab(
                 "rail-tab-answer",
                 req_tab_lbl,
-                s.review_tab == ReviewTab::ToAnswer,
+                s.shell.review_tab == ReviewTab::ToAnswer,
                 open_reqs > 0,
                 "Listening requests waiting for your answer",
             )
-            .on_press(|st: &mut DeskState| st.review_tab = ReviewTab::ToAnswer),
+            .on_press(|st: &mut DeskState| st.shell.review_tab = ReviewTab::ToAnswer),
         )
         .child(
             tab(
                 "rail-tab-notes",
                 notes_tab_lbl,
-                s.review_tab == ReviewTab::Notes,
+                s.shell.review_tab == ReviewTab::Notes,
                 false,
                 "Timestamped and scoped listening notes",
             )
-            .on_press(|st: &mut DeskState| st.review_tab = ReviewTab::Notes),
+            .on_press(|st: &mut DeskState| st.shell.review_tab = ReviewTab::Notes),
         )
         .child(
             tab(
                 "rail-tab-edits",
                 edits_tab_lbl,
-                s.review_tab == ReviewTab::PendingEdits,
+                s.shell.review_tab == ReviewTab::PendingEdits,
                 false,
                 "Pending mix and sketch edits to compare or apply to source",
             )
-            .on_press(|st: &mut DeskState| st.review_tab = ReviewTab::PendingEdits),
+            .on_press(|st: &mut DeskState| st.shell.review_tab = ReviewTab::PendingEdits),
         );
 
     let mut body_col = col().w(inner_w).gap(gap);
-    match s.review_tab {
+    match s.shell.review_tab {
         ReviewTab::ToAnswer => {
             body_col = body_col.child(requests_section(s, inner_w, compact));
         }

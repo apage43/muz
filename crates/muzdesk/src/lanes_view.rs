@@ -231,7 +231,7 @@ impl ArrangementFrame {
         let sec_h = if listen_mode { 40.0 } else { 32.0 };
         let harmony_h = if listen_mode { 30.0 } else { 26.0 };
         let hscroll_h = if show_hscroll { 14.0 } else { 0.0 };
-        let hint_h = if listen_mode && s.show_key_hints {
+        let hint_h = if listen_mode && s.shell.show_key_hints {
             24.0
         } else {
             0.0
@@ -1442,7 +1442,7 @@ fn track_lane_rows(
                     st.synthesize_vocals(false);
                 } else {
                     st.select_track(ti);
-                    st.rail = Some(crate::state::Rail::Inspector);
+                    st.shell.rail = Some(crate::state::Rail::Inspector);
                 }
             })
             .child(meta_bold(if missing > 0 { "♪!" } else { "♪" }, badge_fg))
@@ -1695,7 +1695,7 @@ fn arrangement_hint_line(f: &ArrangementFrame) -> El {
         .child(meta_text(hint_msg, theme::faint()).truncate())
         .child(
             link("arr-dismiss-hint", "Hide hints", "Hide this quick tip bar")
-                .on_press(|st: &mut DeskState| st.show_key_hints = false),
+                .on_press(|st: &mut DeskState| st.shell.show_key_hints = false),
         )
 }
 
@@ -1795,7 +1795,7 @@ fn lane_timeline_body(
     }
 
     // Sketch bracket on the selected track when Sketch dock is open
-    if selected && s.dock == Some(Dock::Sketch) {
+    if selected && s.shell.dock == Some(Dock::Sketch) {
         let sx0 = geom.tick_to_x(s.sketch.span.start);
         let sx1 = geom.tick_to_x(s.sketch.span.end);
         if sx1 > 0.0 && sx0 < timeline_w {
@@ -1997,7 +1997,7 @@ fn lane_timeline_body(
     }
 
     // Draggable left & right edge handles on the blue Sketch bracket (stretch/shrink to any arbitrary bars!)
-    if selected && s.dock == Some(Dock::Sketch) {
+    if selected && s.shell.dock == Some(Dock::Sketch) {
         let sx0 = geom.tick_to_x(s.sketch.span.start);
         let sx1 = geom.tick_to_x(s.sketch.span.end);
         if sx1 > 0.0 && sx0 < timeline_w {

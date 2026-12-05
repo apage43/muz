@@ -324,12 +324,16 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
         .child(
             compact_toggle(
                 "sketch-max-btn",
-                if s.dock_maximized { "Split" } else { "Full" },
-                s.dock_maximized,
+                if s.shell.dock_maximized {
+                    "Split"
+                } else {
+                    "Full"
+                },
+                s.shell.dock_maximized,
                 "Toggle full-height Sketch view",
             )
             .on_press(|st: &mut DeskState| {
-                st.dock_maximized = !st.dock_maximized;
+                st.shell.dock_maximized = !st.shell.dock_maximized;
                 st.sync_live_bindings();
             }),
         )
@@ -475,8 +479,8 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
                     .h(24.0)
                     .on_press(|st: &mut DeskState| {
                         if st.stage_sketch_override().is_ok() {
-                            st.rail = Some(crate::state::Rail::Review);
-                            st.review_tab = crate::state::ReviewTab::PendingEdits;
+                            st.shell.rail = Some(crate::state::Rail::Review);
+                            st.shell.review_tab = crate::state::ReviewTab::PendingEdits;
                             st.sync_live_bindings();
                         }
                     }),
