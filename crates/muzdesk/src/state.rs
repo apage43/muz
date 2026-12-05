@@ -549,12 +549,23 @@ pub enum BgCompletion {
         result: Result<(Box<PreparedSource>, Option<PathBuf>, String), String>,
     },
     VocalsSynthesized {
-        result: Result<usize, String>,
+        /// The desk's `source_generation` when synthesis started.
+        source_generation: u64,
+        result: Result<SynthesizedVocals, String>,
     },
     AuditionEvaluated {
         key: AuditionKey,
         result: Result<Box<ChangeEvaluation>, String>,
     },
+}
+
+/// Result of a vocal synthesis run, with the refreshed vocal status and the engine's copy of
+/// the workspace prepared on the synthesis thread.
+#[derive(Debug)]
+pub struct SynthesizedVocals {
+    pub count: usize,
+    pub vocals: DeskVocals,
+    pub engine_copy: Box<CompiledWorkspace>,
 }
 
 /// Active background job tracker (progress + cancel handle).
@@ -2598,16 +2609,26 @@ impl DeskState {
                 BgCompletion::AuditionEvaluated { key, result } => {
                     self.install_audition(key, result);
                 }
-                BgCompletion::VocalsSynthesized { result } => {
+                BgCompletion::VocalsSynthesized {
+                    source_generation,
+                    result,
+                } => {
                     self.synthesizing_vocals = false;
                     match result {
-                        Ok(count) => {
-                            self.vocals = extract_vocals(&self.workspace, &self.topology);
-                            self.sync_live_bindings();
-                            if let Some(eng) = &self.engine {
-                                eng.send(EngineCmd::LoadWorkspace(Box::new(
-                                    self.workspace.clone(),
-                                )));
+                        Ok(done) => {
+                            let count = done.count;
+                            if source_generation == self.source_generation {
+                                self.vocals = done.vocals;
+                                self.sync_live_bindings();
+                                if let Some(eng) = &self.engine {
+                                    eng.send(EngineCmd::LoadWorkspace(done.engine_copy));
+                                }
+                            } else {
+                                // The source changed while synthesizing: what the thread
+                                // prepared is for the earlier source, so read the vocals of
+                                // the one shown now (its install already loaded the engine).
+                                self.vocals = extract_vocals(&self.workspace, &self.topology);
+                                self.sync_live_bindings();
                             }
                             if count > 0 {
                                 self.set_status(format!("Synthesized {count} vocal track(s)"));
@@ -2654,14 +2675,25 @@ impl DeskState {
             "Synthesizing vocals…"
         });
         let ws = self.workspace.clone();
+        let topology = self.topology.clone();
+        let source_generation = self.source_generation;
         let tx = self.bg_jobs.tx.clone();
         let waker = self.waker.clone();
         std::thread::Builder::new()
             .name("mz-desk-vocals".into())
             .spawn(move || {
                 let result = synthesize_workspace_vocals_offline(&ws, DEFAULT_SAMPLE_RATE, fresh)
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(BgCompletion::VocalsSynthesized { result });
+                    .map_err(|e| e.to_string())
+                    .map(|count| SynthesizedVocals {
+                        count,
+                        // The phrase cache changed: read its status here, not on the UI thread.
+                        vocals: extract_vocals(&ws, &topology),
+                        engine_copy: Box::new(ws),
+                    });
+                let _ = tx.send(BgCompletion::VocalsSynthesized {
+                    source_generation,
+                    result,
+                });
                 if let Some(w) = &waker.0 {
                     w();
                 }

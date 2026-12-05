@@ -291,3 +291,48 @@ fn W_desk_a_refused_answer_is_reported_and_keeps_the_comment() {
     assert!(st.answers.is_empty());
     assert_eq!(st.answer_comment.text, "the second one");
 }
+
+#[test]
+fn W_desk_synthesized_vocals_are_prepared_off_the_ui_thread_for_the_source_they_came_from() {
+    use crate::state::{BgCompletion, SynthesizedVocals};
+    use crate::vocals::DeskVocals;
+    let tmp = tempfile::tempdir().unwrap();
+    let piece = write_piece(tmp.path());
+    let mut st = DeskState::load_project_dir(&piece, true);
+    let shown = st.vocals.clone();
+    let prepared = |label: &str, ws: &muz_score::CompiledWorkspace| SynthesizedVocals {
+        count: 1,
+        vocals: DeskVocals {
+            backend_label: label.into(),
+            ..DeskVocals::default()
+        },
+        engine_copy: Box::new(ws.clone()),
+    };
+
+    // The source has not changed since synthesis started: the desk takes what the thread read.
+    st.synthesizing_vocals = true;
+    let generation = st.source_generation;
+    let done = prepared("read on the synthesis thread", &st.workspace);
+    let tx = st.bg_jobs.sender();
+    tx.send(BgCompletion::VocalsSynthesized {
+        source_generation: generation,
+        result: Ok(done),
+    })
+    .unwrap();
+    st.poll_background_jobs();
+    assert!(!st.synthesizing_vocals);
+    assert_eq!(st.vocals.backend_label, "read on the synthesis thread");
+    assert_eq!(st.last_status, "Synthesized 1 vocal track(s)");
+
+    // The source was reloaded meanwhile: the earlier source's result is not installed.
+    let done = prepared("for an earlier source", &st.workspace);
+    st.apply_workspace_hot(st.workspace.clone(), false, false, "reloaded".into());
+    assert_ne!(st.source_generation, generation);
+    tx.send(BgCompletion::VocalsSynthesized {
+        source_generation: generation,
+        result: Ok(done),
+    })
+    .unwrap();
+    st.poll_background_jobs();
+    assert_eq!(st.vocals, shown, "the vocals of the source shown now");
+}
