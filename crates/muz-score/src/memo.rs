@@ -218,8 +218,10 @@ impl CompileSession {
     }
 
     /// Compiles an in-memory source set (for example editor buffers that are not saved).
-    /// `loaded_files` lists the files in load order, imports before their importers;
-    /// `sources` holds the text of each. A `use` not among them is resolved on disk.
+    /// `loaded_files` lists every module in load order, imports before their importers,
+    /// library (`std/`, `packs/`) modules included; `sources` holds the text of each. A
+    /// `use` is matched to a loaded module by the path it resolves to on disk, so the
+    /// files must exist there even when their text here differs.
     pub fn compile_sources(
         &mut self,
         root_dir: PathBuf,

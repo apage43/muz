@@ -256,6 +256,53 @@ fn W_query_session_shipped_single_file_example_with_edits() {
     }
 }
 
+#[test]
+fn W_query_session_compiles_unsaved_source_sets() {
+    // Editor buffers: files exist on disk (imports resolve by path) but their text in
+    // the session differs from what is saved.
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("etude");
+    copy_dir(&repo_root().join("examples/polyrhythm_etude"), &proj);
+    std::fs::remove_file(proj.join("lead.mz")).unwrap();
+    // The full load set, std modules included, as a disk compile finds it.
+    let on_disk = compile_target(&proj).expect("the etude compiles");
+    let set = |bass_edit: &str| {
+        let sources = on_disk
+            .sources
+            .iter()
+            .map(|(p, text)| {
+                let text = if p.ends_with("bass.mz") {
+                    format!("{bass_edit}{text}")
+                } else {
+                    text.clone()
+                };
+                (p.clone(), text)
+            })
+            .collect();
+        (
+            on_disk.root_dir.clone(),
+            on_disk.target_path.clone(),
+            on_disk.loaded_files.clone(),
+            sources,
+        )
+    };
+    let mut s = CompileSession::new();
+    for edit in ["", "\n// unsaved\n", "let unsaved_gain = -2dB\n", ""] {
+        let (root, target, files, sources) = set(edit);
+        let warm = s.compile_sources(root.clone(), target.clone(), files.clone(), sources);
+        let (_, _, _, sources) = set(edit);
+        let cold = CompileSession::new().compile_sources(root, target, files, sources);
+        assert_eq!(shown(&warm), shown(&cold), "{edit:?}");
+        assert!(warm.is_ok(), "{edit:?}: {warm:?}");
+    }
+}
+
+#[test]
+fn W_query_session_can_move_to_another_thread() {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<CompileSession>();
+}
+
 /// A small deterministic generator (xorshift64*), so the property test needs no crate.
 struct Rng(u64);
 
