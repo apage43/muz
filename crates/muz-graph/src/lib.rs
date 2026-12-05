@@ -25,6 +25,8 @@ pub struct GraphNode {
 
 mod audition;
 pub use audition::AuditionCache;
+mod checkpoint_store;
+pub use checkpoint_store::*;
 mod executor;
 pub use executor::*;
 use muz_rt::{AudioKernel, SnapshotError};
@@ -83,6 +85,11 @@ pub enum GraphError {
     /// pipeline, leaving chains at different positions. Call
     /// [`GraphExecutor::reset_all`] before rendering again.
     ResetRequired,
+    /// A range render was asked for frames `start..end` with `start > end`.
+    InvalidRange {
+        start: u64,
+        end: u64,
+    },
 }
 impl From<SnapshotError> for GraphError {
     fn from(error: SnapshotError) -> Self {

@@ -44,7 +44,7 @@ enum StageError {
 /// Events of a scheduled render. On a new stream, a node's automation is
 /// chased at the moment its timeline reaches the stream origin; a continuing
 /// stream needs no chase.
-fn scheduled_events(
+pub(super) fn scheduled_events(
     schedule: &GestureSchedule,
     origin: u64,
     fresh: bool,

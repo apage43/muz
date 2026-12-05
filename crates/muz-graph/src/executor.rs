@@ -1,9 +1,11 @@
 mod denormal;
 mod offline;
+mod section;
 use super::*;
 use muz_perform::{TempoMap, TransportClock};
 use muz_rt::AudioBlock;
 use muz_types::{GestureEvent, TransportSlice};
+pub use section::*;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, mpsc},
@@ -106,6 +108,14 @@ impl Tap {
             [*out_l, *out_r] = self.delay.push([l, r]);
         }
     }
+}
+
+/// Why a checkpoint could not be restored.
+enum Restore {
+    Graph(GraphError),
+    /// It was taken from a differently shaped graph.
+    Mismatch,
+    Kernel(NodeId, SnapshotError),
 }
 
 #[derive(Clone)]
@@ -1077,19 +1087,33 @@ impl GraphExecutor {
             }
         }
     }
-    pub fn save_checkpoints(&self, sample_rate: u32) -> Result<GraphCheckpoint, GraphError> {
-        self.check_usable()?;
+    /// Every kernel's snapshot, or the first node that could not write one.
+    fn snapshot_states(
+        &self,
+        sample_rate: u32,
+    ) -> Result<BTreeMap<NodeId, Vec<u8>>, (NodeId, SnapshotError)> {
         let mut states = BTreeMap::new();
-        let mut frozen = BTreeMap::new();
         for node in self.nodes() {
             let k = &node.kernel;
+            let mut buf = vec![0; k.snapshot_byte_len()];
+            let n = k
+                .write_snapshot(sample_rate, &mut buf)
+                .map_err(|error| (node.id, error))?;
+            buf.truncate(n);
+            states.insert(node.id, buf);
+        }
+        Ok(states)
+    }
+    pub fn save_checkpoints(&self, sample_rate: u32) -> Result<GraphCheckpoint, GraphError> {
+        self.check_usable()?;
+        let states = self
+            .snapshot_states(sample_rate)
+            .map_err(|(_, error)| GraphError::KernelSnapshot(error))?;
+        let mut frozen = BTreeMap::new();
+        for node in self.nodes() {
             if node.frozen.is_some() || node.needs_reset {
                 frozen.insert(node.id, (node.frozen.clone(), node.needs_reset));
             }
-            let mut buf = vec![0; k.snapshot_byte_len()];
-            let n = k.write_snapshot(sample_rate, &mut buf)?;
-            buf.truncate(n);
-            states.insert(node.id, buf);
         }
         Ok(GraphCheckpoint {
             input_digests: self.graph.input_digests.clone(),
@@ -1113,18 +1137,38 @@ impl GraphExecutor {
         sample_rate: u32,
         checkpoint: &GraphCheckpoint,
     ) -> Result<(), GraphError> {
-        self.check_usable()?;
+        self.restore_checked(sample_rate, checkpoint)
+            .map_err(|error| match error {
+                Restore::Graph(error) => error,
+                Restore::Mismatch => SnapshotError::CorruptPayload.into(),
+                Restore::Kernel(_, error) => error.into(),
+            })
+    }
+    fn restore_checked(
+        &mut self,
+        sample_rate: u32,
+        checkpoint: &GraphCheckpoint,
+    ) -> Result<(), Restore> {
+        self.check_usable().map_err(Restore::Graph)?;
         if checkpoint.rate != sample_rate {
-            return Err(SnapshotError::SampleRateMismatch {
-                expected: sample_rate,
-                found: checkpoint.rate,
-            }
-            .into());
+            return Err(Restore::Graph(
+                SnapshotError::SampleRateMismatch {
+                    expected: sample_rate,
+                    found: checkpoint.rate,
+                }
+                .into(),
+            ));
         }
         if checkpoint.input_digests != self.graph.input_digests
             || checkpoint.edges != self.graph.edges
             || checkpoint.nodes != self.graph.nodes
             || checkpoint.states.keys().ne(self.indices.keys())
+            || checkpoint.delays.len() != self.delays.len()
+            || checkpoint
+                .delays
+                .iter()
+                .zip(&self.delays)
+                .any(|(saved, live)| saved.ring.len() != live.ring.len())
             || checkpoint.taps.len() != self.slots.len()
             || checkpoint
                 .taps
@@ -1135,9 +1179,11 @@ impl GraphExecutor {
                         != slot.align.as_ref().map(|tap| tap.delay.ring.len())
                 })
         {
-            return Err(SnapshotError::CorruptPayload.into());
+            return Err(Restore::Mismatch);
         }
-        let backup = self.save_checkpoints(sample_rate)?;
+        let backup = self
+            .snapshot_states(sample_rate)
+            .map_err(|(node, error)| Restore::Kernel(node, error))?;
         for i in 0..self.slots.len() {
             let Some(node) = self.slots[i].node.as_mut() else {
                 continue;
@@ -1146,11 +1192,13 @@ impl GraphExecutor {
                 .kernel
                 .read_snapshot(sample_rate, &checkpoint.states[&node.id])
             {
+                let failed = node.id;
                 for node in self.slots[..=i].iter_mut().filter_map(|s| s.node.as_mut()) {
                     node.kernel
-                        .read_snapshot(sample_rate, &backup.states[&node.id])?;
+                        .read_snapshot(sample_rate, &backup[&node.id])
+                        .map_err(|error| Restore::Kernel(node.id, error))?;
                 }
-                return Err(err.into());
+                return Err(Restore::Kernel(failed, err));
             }
         }
         for (slot, saved) in self.slots.iter_mut().zip(&checkpoint.taps) {
