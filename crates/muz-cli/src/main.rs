@@ -1,6 +1,7 @@
 mod cli_changes;
 mod cli_check;
 mod cli_daemon;
+mod cli_device_state;
 mod cli_diag;
 mod cli_eval;
 mod cli_kernels;
@@ -160,7 +161,7 @@ enum Command {
         #[arg(long)]
         fresh: bool,
     },
-    /// List built-in devices or inspect built-in and external CLAP/VST3 plugin parameters
+    /// List built-in devices, inspect device and plugin parameters, or write a plugin's state
     Devices {
         #[command(subcommand)]
         action: DevicesCommand,
@@ -267,6 +268,19 @@ enum DevicesCommand {
         json: bool,
         #[command(flatten)]
         daemon: cli_daemon::DaemonFlags,
+    },
+    /// Write the state an external CLAP/VST3 plugin saves (for a project `state = "..."` file)
+    State {
+        alias_or_path: String,
+        /// Plugin id (CLAP) or class id (VST3) inside the module; overrides the alias's
+        #[arg(long = "class")]
+        class: Option<String>,
+        /// Load this state file into the plugin first, so the plugin checks and re-saves it
+        #[arg(long)]
+        load: Option<PathBuf>,
+        /// Where to write the state
+        #[arg(short, long)]
+        out: PathBuf,
     },
 }
 
@@ -394,6 +408,16 @@ fn main() -> Result<()> {
             } => {
                 let out = cli_daemon::devices_inspect(&daemon.choice(), &alias_or_path, json)?;
                 println!("{out}");
+            }
+            DevicesCommand::State {
+                alias_or_path,
+                class,
+                load,
+                out,
+            } => {
+                let msg =
+                    cli_device_state::run(&alias_or_path, class.as_deref(), load.as_deref(), &out)?;
+                println!("{msg}");
             }
         },
         Command::Docs { topic } => {
