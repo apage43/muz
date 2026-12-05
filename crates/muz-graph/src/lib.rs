@@ -57,7 +57,9 @@ pub enum GraphError {
     KernelSnapshot(SnapshotError),
     /// `node`'s kernel panicked while processing a block. Its state is no
     /// longer trustworthy, so the executor refuses all further processing.
-    KernelPanicked { node: NodeId },
+    KernelPanicked {
+        node: NodeId,
+    },
     /// A DSP worker or offline stage thread stopped without handing its chain
     /// back. The executor refuses all further processing.
     WorkerLost,
@@ -77,6 +79,10 @@ pub enum GraphError {
     /// render. Compensation has already been recomputed; the audio rendered so
     /// far is misaligned with what would follow, so the render must restart.
     LatencyChanged(LatencyChange),
+    /// An earlier offline render stopped part-way through the parallel
+    /// pipeline, leaving chains at different positions. Call
+    /// [`GraphExecutor::reset_all`] before rendering again.
+    ResetRequired,
 }
 impl From<SnapshotError> for GraphError {
     fn from(error: SnapshotError) -> Self {

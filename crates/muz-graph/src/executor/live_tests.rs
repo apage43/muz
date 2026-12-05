@@ -1,8 +1,8 @@
 use super::*;
 use muz_rt::{AudioKernel, SnapshotBlob, SnapshotError};
 use muz_types::{
-    BusBinding, DeviceCategory, DeviceInstanceSpec, DeviceSpec, Meter, RenderHorizon,
-    ScoreTick, SectionSpine, TempoCurve, TickSpan, TrackBinding, VoiceMode,
+    BusBinding, DeviceCategory, DeviceInstanceSpec, DeviceSpec, Meter, RenderHorizon, ScoreTick,
+    SectionSpine, TempoCurve, TickSpan, TrackBinding, VoiceMode,
 };
 
 struct ConstKernel(NodeId, f32);
@@ -165,8 +165,7 @@ fn render_block_live_applies_mix_overrides_and_reports_peaks() {
     // A frozen strip uses absolute frames and keeps downstream meters and pan live.
     let pcm = Arc::new((vec![0.25; 300], vec![0.75; 300]));
     exec.set_frozen_stem(NodeId(1), pcm);
-    let frozen_mix =
-        BTreeMap::from([(NodeId(1), LiveMixOverride::from_db_delta(0., 1., true))]);
+    let frozen_mix = BTreeMap::from([(NodeId(1), LiveMixOverride::from_db_delta(0., 1., true))]);
     exec.render_block_live(
         &spine,
         48_000,

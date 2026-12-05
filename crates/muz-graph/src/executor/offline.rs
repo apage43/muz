@@ -270,13 +270,19 @@ impl GraphExecutor {
         }
         match error {
             None => {}
+            // The stages stopped at different batches, so kernels and edge
+            // delays no longer describe one position on the timeline.
             Some(GraphError::NonFiniteOutput {
                 output,
                 frame,
                 channel,
                 ..
-            }) => return Err(self.non_finite(output, frame, channel, BLOCK)),
+            }) => {
+                self.desynced = true;
+                return Err(self.non_finite(output, frame, channel, BLOCK));
+            }
             Some(GraphError::LatencyChanged(change)) => {
+                self.desynced = true;
                 self.refresh_latency();
                 return Err(GraphError::LatencyChanged(change));
             }
@@ -322,12 +328,7 @@ fn run_chain(
         let receive_start = Instant::now();
         incoming.clear();
         for inlet in &ports.inputs {
-            incoming.push(
-                inlet
-                    .receive
-                    .recv()
-                    .map_err(|_| StageError::Disconnected)?,
-            );
+            incoming.push(inlet.receive.recv().map_err(|_| StageError::Disconnected)?);
         }
         wait += receive_start.elapsed();
         let length = (frames - base).min(BLOCK * BATCH);
@@ -339,7 +340,8 @@ fn run_chain(
         for (b, offset) in (0..length).step_by(BLOCK).enumerate() {
             let n = (length - offset).min(BLOCK);
             let frame = start.saturating_add((base + offset) as u64);
-            let mut plan = BlockPlan::new(&schedule.tempo, rate, frame.saturating_add(lead), n, origin);
+            let mut plan =
+                BlockPlan::new(&schedule.tempo, rate, frame.saturating_add(lead), n, origin);
             for i in 0..slots.len() {
                 let (prior, rest) = slots.split_at_mut(i);
                 let slot = &mut rest[0];

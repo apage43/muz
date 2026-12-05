@@ -212,6 +212,13 @@ fn non_finite_output_fails_the_scheduled_pipeline_too() {
         ),
         "{result:?}"
     );
+    // Stages stopped at different batches, so the state needs a reset first.
+    assert_eq!(
+        exec.try_render_scheduled(&schedule, RATE, 0, 256),
+        Err(GraphError::ResetRequired)
+    );
+    exec.reset_all(RATE);
+    assert!(exec.try_render_scheduled(&schedule, RATE, 0, 600).is_ok());
 }
 
 #[test]
@@ -257,7 +264,10 @@ fn node_clocks_run_only_when_profiling_is_requested() {
     exec.try_render_with_events(&topo.spine, RATE, 0, 512, no_events, None)
         .unwrap();
     assert!(exec.node_micros().iter().all(|&(_, micros)| micros == 0));
-    assert!(exec.node_totals().all(|(_, total, peak)| total == 0 && peak == 0));
+    assert!(
+        exec.node_totals()
+            .all(|(_, total, peak)| total == 0 && peak == 0)
+    );
 
     exec.set_node_profiling(true);
     exec.try_render_with_events(&topo.spine, RATE, 512, 512, no_events, None)
@@ -291,9 +301,15 @@ fn dsp_threads_flush_subnormals_and_leave_the_caller_untouched() {
         .try_render_with_events(&topo.spine, RATE, 0, 1024, no_events, None)
         .unwrap();
     if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-        assert!(left.iter().all(|&x| x == 0.), "calling thread did not flush");
+        assert!(
+            left.iter().all(|&x| x == 0.),
+            "calling thread did not flush"
+        );
     }
-    assert!(subnormal_product() > 0., "caller's float mode was not restored");
+    assert!(
+        subnormal_product() > 0.,
+        "caller's float mode was not restored"
+    );
 
     // Parallel chains on workers, block by block and through the pipeline.
     let session = two_tracks(Tiny(NodeId(1)), Tiny(NodeId(2)), Pass(NodeId(3)));

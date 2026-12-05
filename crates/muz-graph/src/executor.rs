@@ -280,8 +280,7 @@ impl<'a, C: TransportClock> BlockPlan<'a, C> {
             Some(plan) if plan.0 == arrival => plan,
             _ => {
                 let start = i128::from(self.step) - i128::from(arrival);
-                let lead =
-                    (i128::from(self.origin) - start).clamp(0, self.frames as i128) as usize;
+                let lead = (i128::from(self.origin) - start).clamp(0, self.frames as i128) as usize;
                 let lead_slice = if lead > 0 {
                     self.clock
                         .block(self.rate, self.step.saturating_sub(arrival), lead as u32)
@@ -480,6 +479,9 @@ pub struct GraphExecutor {
     live_event_compensation: bool,
     /// Set once a kernel panicked or a worker vanished.
     failed: Option<GraphError>,
+    /// Set when a pipeline render stopped with chains at different positions;
+    /// cleared by [`Self::reset_all`].
+    desynced: bool,
 }
 impl GraphExecutor {
     pub fn graph(&self) -> &CompiledGraph {
@@ -660,6 +662,7 @@ impl GraphExecutor {
             live_next: None,
             live_event_compensation: false,
             failed: None,
+            desynced: false,
         };
         executor.apply_compensation();
         Ok(executor)
@@ -676,6 +679,7 @@ impl GraphExecutor {
     fn check_usable(&self) -> Result<(), GraphError> {
         match &self.failed {
             Some(error) => Err(error.clone()),
+            None if self.desynced => Err(GraphError::ResetRequired),
             None => Ok(()),
         }
     }
@@ -1154,11 +1158,8 @@ impl GraphExecutor {
                 tap.delay.clone_from(saved);
             }
             if let Some(node) = slot.node.as_mut() {
-                (node.frozen, node.needs_reset) = checkpoint
-                    .frozen
-                    .get(&node.id)
-                    .cloned()
-                    .unwrap_or_default();
+                (node.frozen, node.needs_reset) =
+                    checkpoint.frozen.get(&node.id).cloned().unwrap_or_default();
             }
         }
         self.update_frozen_routes();
@@ -1497,6 +1498,7 @@ impl GraphExecutor {
         }
         self.aligned_next = None;
         self.live_next = None;
+        self.desynced = false;
         self.refresh_latency();
     }
 

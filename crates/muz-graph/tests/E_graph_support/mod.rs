@@ -28,7 +28,19 @@ macro_rules! stateless {
         }
     )*};
 }
-stateless!(Clicks, Ramp, Lookahead, Gain, Pass, Bomb, Poison, Tiny, Slow, RateLatency);
+stateless!(
+    Clicks,
+    Ramp,
+    Lookahead,
+    Shifting,
+    Gain,
+    Pass,
+    Bomb,
+    Poison,
+    Tiny,
+    Slow,
+    RateLatency
+);
 
 fn horizon() -> RenderHorizon {
     RenderHorizon::ExactFiniteHistory { frames: 0 }
@@ -138,6 +150,35 @@ impl AudioKernel for Lookahead {
             }
             audio.outputs[0][i] = pair[0];
             audio.outputs[1][i] = pair[1];
+        }
+    }
+}
+
+/// A [`Lookahead`] that switches to `to` frames of latency after processing
+/// `after` blocks, the way a plugin changes latency on its own mid-render.
+pub struct Shifting {
+    pub inner: Lookahead,
+    pub after: usize,
+    pub to: u32,
+}
+impl AudioKernel for Shifting {
+    fn node_id(&self) -> NodeId {
+        self.inner.id
+    }
+    fn latency_frames(&self) -> u32 {
+        self.inner.latency_frames()
+    }
+    fn horizon(&self) -> RenderHorizon {
+        horizon()
+    }
+    fn reset(&mut self, rate: u32) {
+        self.inner.reset(rate);
+    }
+    fn process(&mut self, t: TransportSlice, events: &[GestureEvent], audio: &mut AudioBlock<'_>) {
+        self.inner.process(t, events, audio);
+        self.after = self.after.saturating_sub(1);
+        if self.after == 0 {
+            self.inner.latency.store(self.to, Ordering::Relaxed);
         }
     }
 }
