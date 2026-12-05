@@ -9,8 +9,8 @@ use crate::perf_meta::{
     ExpressCurve, ModifierError, PerformModifier, ScoreGesture, articulation_effect,
 };
 use crate::score_lower::{
-    ScoreFrame, ScoreIssueKind, drum_lane_midi, drum_steps_fit, is_articulation,
-    unknown_annotation, unknown_drum_lane,
+    BarGrid, DEFAULT_GATE, ScoreFrame, ScoreIssueKind, drum_lane_midi, drum_steps_fit,
+    is_articulation, unknown_annotation, unknown_drum_lane,
 };
 use muz_sema::{
     CompiledPatch, builtin_device_specs, expr_dotted_name, normalize_unit_value,
@@ -849,6 +849,50 @@ pub struct PatternVal {
     pub span_ticks: i64,
     pub gestures: Vec<ScoreGesture>,
     pub modifiers: Vec<PerformModifier>,
+    /// The `drums { }` blocks the value was read from, if any.
+    pub drum_source: DrumSource,
+}
+
+/// The `drums { }` blocks a pattern value was read from. A value alone lays its
+/// bars out in the piece's default meter; where it is placed, its bars take
+/// the meters of the place instead (`Evaluator::relayout_drums_at`). That
+/// applies only while the value's notes and span are still the ones the
+/// blocks gave (`* n`, `.repeat(n)` and `seq` of such values keep it; any
+/// other change of the notes keeps the default-meter layout). Not part of the
+/// value's identity: two patterns with equal notes are equal.
+#[derive(Clone, Debug, Default)]
+pub struct DrumSource(Option<Rc<DrumBlocks>>);
+
+#[derive(Debug)]
+pub struct DrumBlocks {
+    /// Each block with the module it is written in, in order.
+    blocks: Vec<(Rc<DrumsBlock>, String)>,
+    /// The notes and span the blocks gave in the default meter.
+    notes: Vec<PatternNote>,
+    span_ticks: i64,
+}
+
+impl PartialEq for DrumSource {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl DrumSource {
+    fn new(blocks: Vec<(Rc<DrumsBlock>, String)>, laid_out: &PatternVal) -> Self {
+        Self(Some(Rc::new(DrumBlocks {
+            blocks,
+            notes: laid_out.notes.clone(),
+            span_ticks: laid_out.span_ticks,
+        })))
+    }
+
+    /// The blocks, when `pat` still holds exactly what they gave.
+    fn intact(&self, pat: &PatternVal) -> Option<&DrumBlocks> {
+        self.0
+            .as_deref()
+            .filter(|b| b.span_ticks == pat.span_ticks && b.notes == pat.notes)
+    }
 }
 
 impl PatternVal {
@@ -1211,6 +1255,9 @@ pub struct Evaluator {
     pub default_meter: Meter,
     /// Bar lengths of every meter the piece declares anywhere, in ticks.
     pub declared_bar_ticks: BTreeSet<i64>,
+    /// Every meter the piece declares anywhere (form sections, meter changes,
+    /// part-local meters and the default).
+    pub declared_meters: Vec<Meter>,
     /// Non-fatal diagnostics collected while evaluating and lowering.
     pub warnings: Vec<Diagnostic>,
     pub next_group_id: u64,
@@ -1256,6 +1303,7 @@ impl Evaluator {
             spine: None,
             default_meter: Meter { beats: 4, unit: 4 },
             declared_bar_ticks: BTreeSet::new(),
+            declared_meters: Vec::new(),
             warnings: Vec::new(),
             next_group_id: 1,
             part_patterns_by_name: BTreeMap::new(),
@@ -3094,6 +3142,7 @@ impl Evaluator {
                         span_ticks: len,
                         gestures,
                         modifiers: p_rc.modifiers.clone(),
+                        drum_source: Default::default(),
                     }))
                 }
                 "shift" | "at" => {
@@ -4563,6 +4612,7 @@ impl Evaluator {
                     span_ticks: dur_ticks,
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
+                    drum_source: Default::default(),
                 }));
             }
             "rest" => {
@@ -4572,6 +4622,7 @@ impl Evaluator {
                     span_ticks: dur_ticks,
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
+                    drum_source: Default::default(),
                 }));
             }
             "chord" => {
@@ -4612,6 +4663,7 @@ impl Evaluator {
                     span_ticks: dur_ticks,
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
+                    drum_source: Default::default(),
                 }));
             }
             "seq" => {
@@ -4623,11 +4675,18 @@ impl Evaluator {
                 let mut notes = Vec::new();
                 let mut gestures = Vec::new();
                 let mut modifiers = Vec::new();
+                // A sequence of `drums { }` values is laid out again where it is
+                // placed, like each of them.
+                let mut drum_blocks = Some(Vec::new());
                 for item in items {
                     let Value::Pattern(p) = item else {
                         let kind = wrong_type(name, "item", "a pattern", item);
                         return self.fail(kind);
                     };
+                    match (p.drum_source.intact(p), drum_blocks.as_mut()) {
+                        (Some(src), Some(blocks)) => blocks.extend(src.blocks.iter().cloned()),
+                        _ => drum_blocks = None,
+                    }
                     let base_group = self.alloc_group();
                     for mut n in p.notes.iter().cloned() {
                         n.at_ticks += cursor;
@@ -4641,12 +4700,17 @@ impl Evaluator {
                     modifiers.extend(p.modifiers.iter().cloned());
                     cursor += p.span_ticks;
                 }
-                return Ok(Value::pattern(PatternVal {
+                let mut out = PatternVal {
                     notes,
                     span_ticks: cursor,
                     gestures,
                     modifiers,
-                }));
+                    drum_source: Default::default(),
+                };
+                if let Some(blocks) = drum_blocks.filter(|b| !b.is_empty()) {
+                    out.drum_source = DrumSource::new(blocks, &out);
+                }
+                return Ok(Value::pattern(out));
             }
             "stack" => {
                 let items: &[Value] = match pos.first() {
@@ -4673,6 +4737,7 @@ impl Evaluator {
                     span_ticks: max_span,
                     gestures,
                     modifiers,
+                    drum_source: Default::default(),
                 }));
             }
             "drums" => {
@@ -4760,6 +4825,7 @@ impl Evaluator {
                     span_ticks,
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
+                    drum_source: Default::default(),
                 }));
             }
             "cc_event" => {
@@ -4788,6 +4854,7 @@ impl Evaluator {
                         value,
                     }],
                     modifiers: Vec::new(),
+                    drum_source: Default::default(),
                 }));
             }
             "cc_pattern" => {
@@ -4832,6 +4899,7 @@ impl Evaluator {
                     span_ticks,
                     gestures,
                     modifiers: Vec::new(),
+                    drum_source: Default::default(),
                 }));
             }
             "bend_event" => {
@@ -4853,6 +4921,7 @@ impl Evaluator {
                         semitones,
                     }],
                     modifiers: Vec::new(),
+                    drum_source: Default::default(),
                 }));
             }
             "ks_event" => {
@@ -4876,6 +4945,7 @@ impl Evaluator {
                         key,
                     }],
                     modifiers: Vec::new(),
+                    drum_source: Default::default(),
                 }));
             }
             "section" => {
@@ -5186,6 +5256,7 @@ impl Evaluator {
                         .unwrap_or(0),
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
+                    drum_source: Default::default(),
                 };
                 p.recompute_span();
                 return Ok(Value::pattern(p));
@@ -6944,13 +7015,61 @@ impl Evaluator {
             span_ticks: cursor,
             gestures,
             modifiers: Vec::new(),
+            drum_source: Default::default(),
         })
     }
 
-    /// Evaluates a first-class `drums { ... }` expression into a pattern.
+    /// Evaluates a first-class `drums { ... }` expression into a pattern. Its
+    /// bars have the default meter until it is placed (see [`DrumSource`]).
     pub fn eval_drums_block(&mut self, drums: &DrumsBlock) -> Result<PatternVal, String> {
         let mut frame = ScoreFrame::value();
-        self.eval_drums_block_framed(drums, &mut frame)
+        let mut pat = self.eval_drums_block_framed(drums, &mut frame)?;
+        let blocks = vec![(Rc::new(drums.clone()), self.current_module.clone())];
+        pat.drum_source = DrumSource::new(blocks, &pat);
+        Ok(pat)
+    }
+
+    /// `pat` laid out again in the bars `part` has from `start` on, when it is
+    /// a `drums { }` value whose notes are still the ones its blocks gave in
+    /// the default meter; `None` otherwise. Keeps the value's modifiers.
+    pub fn relayout_drums_at(
+        &mut self,
+        pat: &PatternVal,
+        spine: &FormSpine,
+        part: &str,
+        start: ScoreTick,
+    ) -> Option<PatternVal> {
+        let source = pat.drum_source.intact(pat)?;
+        let blocks = source.blocks.clone();
+        let mut notes = Vec::new();
+        let mut offset = 0;
+        for (block, module) in &blocks {
+            let grid = BarGrid::Placed {
+                spine,
+                part,
+                start: ScoreTick(start.0 + offset),
+                fallback: self.default_meter,
+            };
+            let mut frame = ScoreFrame::placed(grid, DEFAULT_GATE, None);
+            let prev = std::mem::replace(&mut self.current_module, module.clone());
+            let read = self.eval_drums_block_framed(block, &mut frame);
+            self.current_module = prev;
+            // The value was read once already, so its lanes are known; a block
+            // that now fails keeps the default-meter layout.
+            let read = read.ok().filter(|_| frame.issues.is_empty())?;
+            notes.extend(read.notes.into_iter().map(|mut n| {
+                n.at_ticks += offset;
+                n
+            }));
+            offset += read.span_ticks;
+        }
+        Some(PatternVal {
+            notes,
+            span_ticks: offset,
+            gestures: pat.gestures.clone(),
+            modifiers: pat.modifiers.clone(),
+            drum_source: DrumSource::default(),
+        })
     }
 
     /// Reads `drums { ... }` notation into a pattern; the drum counterpart of
@@ -6990,7 +7109,14 @@ impl Evaluator {
                         continue;
                     };
                     let n_steps = lane.steps.len().max(1);
-                    if !drum_steps_fit(n_steps, meter) {
+                    // A value is laid out again in the meter where it is placed,
+                    // so it is checked there unless no meter of the piece fits.
+                    let fits_a_declared_meter = !frame.grid.is_placed()
+                        && self
+                            .declared_meters
+                            .iter()
+                            .any(|&m| drum_steps_fit(n_steps, m));
+                    if !drum_steps_fit(n_steps, meter) && !fits_a_declared_meter {
                         let issue = BindIssue::UnevenDrumSteps {
                             lane: name.clone(),
                             steps: n_steps as u32,
@@ -7053,6 +7179,7 @@ impl Evaluator {
             span_ticks: cursor,
             gestures: Vec::new(),
             modifiers: Vec::new(),
+            drum_source: Default::default(),
         })
     }
 
@@ -7555,12 +7682,18 @@ fn repeat_pattern(p: &PatternVal, n: usize) -> PatternVal {
             gestures.push(g);
         }
     }
-    PatternVal {
+    let mut out = PatternVal {
         notes,
         span_ticks: p.span_ticks * n as i64,
         gestures,
         modifiers: p.modifiers.clone(),
+        drum_source: Default::default(),
+    };
+    if let Some(src) = p.drum_source.intact(p) {
+        let blocks = (0..n).flat_map(|_| src.blocks.iter().cloned()).collect();
+        out.drum_source = DrumSource::new(blocks, &out);
     }
+    out
 }
 
 fn shift_gesture_mut(g: &mut ScoreGesture, delta: i64) {

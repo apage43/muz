@@ -2562,6 +2562,7 @@ automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
             span_ticks: 11 * CANONICAL_PPQ,
             gestures: Vec::new(),
             modifiers: Vec::new(),
+            drum_source: Default::default(),
         };
         assert_eq!(extract_part_lyrics(&pat), "don't every ~ ~ farther away");
     }

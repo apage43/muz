@@ -1062,6 +1062,9 @@ fn lower_part_decl(
                 let item_spans = vec![pat_expr.span; pat.modifiers.len()];
                 let mut first_place = true;
                 for (span, place, scope) in places {
+                    // A `drums { }` value takes the meters of the bars it is placed in.
+                    let relaid = eval.relayout_drums_at(&pat, spine, &p.name.name, span.start);
+                    let pat: &PatternVal = relaid.as_ref().unwrap_or(&*pat);
                     let placement = Placement {
                         part: &p.name.name,
                         scope: &scope,
@@ -1069,7 +1072,7 @@ fn lower_part_decl(
                         end: span.end,
                         spine,
                     };
-                    let placed = score_lower::place(&pat, &placement);
+                    let placed = score_lower::place(pat, &placement);
                     report_placement(
                         &placed,
                         pat.span_ticks,
@@ -1124,6 +1127,7 @@ fn lower_part_decl(
                         } else {
                             Vec::new()
                         },
+                        drum_source: Default::default(),
                     };
                     first_place = false;
                     merge_part_pattern(&mut state.part_patterns, &p.name.name, chunk);
@@ -1686,14 +1690,21 @@ fn compile_pass(
         &mut eval,
         None,
     ));
-    let declared_meters = eval
+    let mut declared_meters: Vec<Meter> = Vec::new();
+    for m in eval
         .spine
         .iter()
         .flat_map(|spine| &spine.sections)
         .flat_map(|s| std::iter::once(s.meter).chain(s.meter_changes.iter().map(|&(_, m)| m)))
         .chain(part_decls.iter().filter_map(|(_, p)| p.body.local_meter))
-        .chain([eval.default_meter]);
-    eval.declared_bar_ticks = declared_meters.map(|m| m.bar_ticks().0).collect();
+        .chain([eval.default_meter])
+    {
+        if !declared_meters.contains(&m) {
+            declared_meters.push(m);
+        }
+    }
+    eval.declared_bar_ticks = declared_meters.iter().map(|m| m.bar_ticks().0).collect();
+    eval.declared_meters = declared_meters;
     // `let` bindings that read a part wait until that part is lowered.
     let mut deferred_lets: Vec<(NodeKey, LetDecl, Needs)> = Vec::new();
     // `let` bindings without a value: their own error or that of one they read.
@@ -3515,6 +3526,7 @@ fn lower_part_body(
         },
         gestures: perf.gestures.clone(),
         modifiers: perf.modifiers.clone(),
+        drum_source: Default::default(),
     };
     pattern.recompute_span();
 
