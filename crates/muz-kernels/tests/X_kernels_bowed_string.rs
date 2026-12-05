@@ -186,3 +186,42 @@ fn X_kernels_note_variation_follows_the_onset_not_the_tone_id() {
         );
     }
 }
+
+fn rms(x: &[f32]) -> f64 {
+    (x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / x.len().max(1) as f64).sqrt()
+}
+
+/// At the default bow force every note of the violin's and viola's upper register speaks, in
+/// tune, whatever the seed. A rotation between the two polarizations used to split each mode,
+/// and undoing it at the nut left the bow unable to lock onto either half for some notes and
+/// seeds: A6, B6 and C#7 on the violin and G#5 to F#6 on the viola stayed about 25 times
+/// quieter than their neighbours and sounded no steady pitch.
+#[test]
+fn X_kernels_every_upper_note_speaks_in_tune_at_every_seed() {
+    let mut failures = Vec::new();
+    for (family, notes) in [(0., 88..=107), (1., 78..=92)] {
+        for seed in [1., 7., 100.] {
+            for midi in notes.clone() {
+                let midi = f64::from(midi);
+                let mut k = kernel(&[
+                    (bs::FAMILY, family),
+                    (bs::VIBRATO_DEPTH, 0.),
+                    (bs::SEED, seed),
+                ]);
+                let x = play(k.as_mut(), &[on(0, 0, 1, midi)], 24_000);
+                let level = rms(&x[12_000..]);
+                let error = cents(peak_hz(&x[12_000..], hz(midi), 60.), hz(midi));
+                if level < 0.05 || error.abs() > 10. {
+                    failures.push(format!(
+                        "family {family}, seed {seed}, midi {midi}: rms {level:.3}, {error:+.1} cents"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "notes that do not speak in tune:\n  {}",
+        failures.join("\n  ")
+    );
+}

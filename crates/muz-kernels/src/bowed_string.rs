@@ -1,12 +1,14 @@
 //! High-order physically-modeled bowed & plucked orchestral string kernel (`synth.bowed_string`).
 //!
 //! Architecture per physical string player (2× internal oversampling at 44.1/48 kHz):
-//! - Coupled dual-polarization transverse waveguides (bow-parallel H + orthogonal V) with
-//!   energy-preserving bridge polarization rotation and 4-point cubic fractional delays.
+//! - Dual-polarization transverse waveguides (bow-parallel H + orthogonal V, slightly
+//!   detuned and lightly driven by the bow) with 4-point cubic fractional delays. The planes
+//!   do not exchange energy in the loop: a rotation between them splits every mode in two, and
+//!   the bow then locks onto either one (out of tune) or onto neither (the note does not speak).
 //! - Coupled torsional waveguide absorbing spurious slip ripples and widening the Schelleng
 //!   playability window.
 //! - String-stiffness allpass dispersion + analytical round-trip phase-delay compensation
-//!   for sub-3-cent pitch accuracy across Contrabass E1 through Violin E7.
+//!   so each note sounds within a few cents of its pitch, from Contrabass E1 to Violin B7.
 //! - Thermal-rosin hysteretic stick-slip bow junction with finite-width force smoothing
 //!   and slip-gated horsehair friction noise.
 //! - Physical gesture state machine for Legato/Sustain (with continuous `NoteGlide`),
@@ -55,8 +57,6 @@ struct FamilySpec {
     dispersion_c: f64,
     /// Transverse bridge/nut reflection loss (magnitude at DC).
     base_reflect: f64,
-    /// Polarization rotation angle (radians) at the bridge.
-    pol_coupling: f64,
     /// Orthogonal polarization detune ratio (slight bridge/string anisotropy).
     pol_detune: f64,
     /// Base bow attack time (seconds) for legato.
@@ -97,7 +97,6 @@ const FAMILIES: [FamilySpec; 4] = [
         tors_loss: 0.45,
         dispersion_c: 0.12,
         base_reflect: 0.992,
-        pol_coupling: 0.055,
         pol_detune: 1.00045,
         attack_s: 0.082,
         release_s: 0.28,
@@ -120,7 +119,6 @@ const FAMILIES: [FamilySpec; 4] = [
         tors_loss: 0.44,
         dispersion_c: 0.14,
         base_reflect: 0.993,
-        pol_coupling: 0.06,
         pol_detune: 1.0005,
         attack_s: 0.090,
         release_s: 0.30,
@@ -143,7 +141,6 @@ const FAMILIES: [FamilySpec; 4] = [
         tors_loss: 0.43,
         dispersion_c: 0.16,
         base_reflect: 0.994,
-        pol_coupling: 0.065,
         pol_detune: 1.00055,
         attack_s: 0.098,
         release_s: 0.36,
@@ -166,7 +163,6 @@ const FAMILIES: [FamilySpec; 4] = [
         tors_loss: 0.42,
         dispersion_c: 0.20,
         base_reflect: 0.995,
-        pol_coupling: 0.07,
         pol_detune: 1.0006,
         attack_s: 0.112,
         release_s: 0.44,
@@ -396,7 +392,6 @@ state!(
         d_tors: f64,
         high_reg: f64,
         beta: f64,
-        force_scale: f64,
     }
 );
 
@@ -1153,7 +1148,7 @@ fn solve_thermal_bow(
 }
 
 impl Unit for BowedString {
-    const MAGIC: u32 = 0x424f5735; // "BOW5": the loop cache holds the bow-force scale
+    const MAGIC: u32 = 0x424f5735; // "BOW5": the loop no longer couples the polarizations
 
     fn reset(&mut self, _rate: u32) {
         for s in &mut self.slots {
@@ -1343,10 +1338,6 @@ impl Unit for BowedString {
 
         // Energy-conserving ensemble gain normalization (`1 / sqrt(N)` with slight fullness boost).
         let ens_norm = 1.0 / ens_size.powf(0.52);
-
-        // Precompute bridge polarization rotation matrix.
-        let cos_pol = fam.pol_coupling.cos();
-        let sin_pol = fam.pol_coupling.sin();
 
         // Effective driving-point impedance combining transverse + torsional compliance.
         let z0 = fam.z_trans;
@@ -1545,10 +1536,6 @@ impl Unit for BowedString {
                     .clamp(fam.min_hz, os_rate / 16.0);
 
                 let high_reg = ((freq_hz / fam.min_hz).log2() / 3.5).clamp(0.0, 1.0);
-                // Above the top of `high_reg` the string is so short that the playable bow
-                // force window keeps sinking: halve the force per octave there, so the top
-                // of the register stays in Helmholtz motion at the same bow-force settings.
-                let force_scale = 0.5_f64.powf(((freq_hz / fam.min_hz).log2() - 3.5).max(0.0));
                 let bright_beta = p_beta + (0.5 - dyn_bright) * 0.14 - high_reg * 0.025
                     + f64::from(slot.core.beta_offset)
                     + f64::from(slot.core.hit_beta_var);
@@ -1599,7 +1586,6 @@ impl Unit for BowedString {
                     d_tors,
                     high_reg,
                     beta,
-                    force_scale,
                 };
             }
             let lc = slot.loop_cache;
@@ -1618,12 +1604,8 @@ impl Unit for BowedString {
             let window_pos = (p_force * (0.76 + 0.48 * dyn_press) * hit_var)
                 .max(0.0)
                 .powf(0.25);
-            let schelleng_f = z0
-                * base_v_bow
-                * SCHELLENG_CENTRE
-                * (beta / 0.125).powf(-1.5)
-                * window_pos
-                * lc.force_scale;
+            let schelleng_f =
+                z0 * base_v_bow * SCHELLENG_CENTRE * (beta / 0.125).powf(-1.5) * window_pos;
 
             // Track transient bow-catch rosin scrape (Guettler bow-hair bite at onset & reversals!)
             let mut trem_damp_pulse = 0.0_f64;
@@ -1911,17 +1893,9 @@ impl Unit for BowedString {
                 let lp_t = (1.0 - a_tors) * tors_raw + a_tors * f64::from(slot.core.lp_tors);
                 slot.core.lp_tors = lp_t as f32;
 
-                // 3. Energy-preserving dual-polarization rotation: forward at the bridge and back
-                // at the nut. Energy still moves between the planes along the string (the bow
-                // drives only one of them), but a round trip does not rotate: a net rotation by
-                // `pol_coupling` would split the string's modes by +-pol_coupling / 2pi of a
-                // period (about 15 cents for the violin), and the bow locks onto either one.
-                let rb_h = -r_bridge * (cos_pol * lp_bh - sin_pol * lp_bv);
-                let rb_v = -r_bridge * (sin_pol * lp_bh + cos_pol * lp_bv);
-                let (lp_nh, lp_nv) = (
-                    cos_pol * lp_nh + sin_pol * lp_nv,
-                    -sin_pol * lp_nh + cos_pol * lp_nv,
-                );
+                // 3. Bridge reflection. The planes stay separate: see the module docs.
+                let rb_h = -r_bridge * lp_bh;
+                let rb_v = -r_bridge * lp_bv;
 
                 // 4. Stiffness allpass dispersion at the nut reflection
                 let nut_in_h = -r_nut * lp_nh;
