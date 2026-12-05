@@ -151,11 +151,7 @@ fn executor(piece: &Piece) -> GraphExecutor {
 
 fn first_difference(found: &StereoBuffer, expected: &StereoBuffer) -> Option<String> {
     if found.0.len() != expected.0.len() {
-        return Some(format!(
-            "length {} vs {}",
-            found.0.len(),
-            expected.0.len()
-        ));
+        return Some(format!("length {} vs {}", found.0.len(), expected.0.len()));
     }
     for (channel, (a, b)) in [(&found.0, &expected.0), (&found.1, &expected.1)]
         .into_iter()
@@ -188,18 +184,23 @@ fn every_builtin_kernel_restores_a_section_exactly() {
         let full = exec
             .try_render_scheduled(&piece.schedule, RATE, 0, END as usize)
             .unwrap();
-        let expected = (
-            full.0[B as usize..].to_vec(),
-            full.1[B as usize..].to_vec(),
-        );
+        let expected = (full.0[B as usize..].to_vec(), full.1[B as usize..].to_vec());
         let dir = tempfile::tempdir().unwrap();
         let store = CheckpointStore::open(dir.path(), 1 << 30).unwrap();
         for pass in ["cold", "warm"] {
             let render = executor(&piece)
-                .render_exact(&piece.schedule, RATE, RangeRequest::new(B..END), Some(&store))
+                .render_exact(
+                    &piece.schedule,
+                    RATE,
+                    RangeRequest::new(B..END),
+                    Some(&store),
+                )
                 .unwrap();
             if pass == "warm" && !matches!(render.start, RangeStart::Checkpoint { .. }) {
-                failures.push(format!("{type_id}: warm pass did not restore: {:?}", render.issues));
+                failures.push(format!(
+                    "{type_id}: warm pass did not restore: {:?}",
+                    render.issues
+                ));
                 continue;
             }
             if let Some(difference) = first_difference(&render.master, &expected) {
@@ -210,7 +211,12 @@ fn every_builtin_kernel_restores_a_section_exactly() {
         // full render processed whole blocks across both ends.
         let range = 1_000..B;
         let render = executor(&piece)
-            .render_exact(&piece.schedule, RATE, RangeRequest::new(range.clone()), None)
+            .render_exact(
+                &piece.schedule,
+                RATE,
+                RangeRequest::new(range.clone()),
+                None,
+            )
             .unwrap();
         let expected = (
             full.0[range.start as usize..range.end as usize].to_vec(),
