@@ -432,12 +432,21 @@ fn compile_impl(
 
     // Register typed patch parameters as `Param(ParamIdx(i))`
     let mut param_specs = Vec::with_capacity(patch.params.len());
+    let mut instance_overrides = Vec::new();
     for (idx, p) in patch.params.iter().enumerate() {
         let dim =
             p.ty.as_ref()
                 .map_or(DimType::Scalar, DimType::from_type_ref);
         let default_val = if let Some(def) = &p.default {
-            let (val, def_dim) = lowerer.const_value(def);
+            // A default may read earlier parameters' declared defaults; that does not make
+            // them compile-time parameters.
+            let (val, def_dim) = match lowerer.const_eval(def) {
+                Ok(c) => (c.value, c.dim),
+                Err(e) => {
+                    lowerer.report_err(e);
+                    (0.0, DimType::Any)
+                }
+            };
             if !def_dim.is_compatible_with(dim) {
                 lowerer.error(
                     "E0202",
@@ -478,12 +487,10 @@ fn compile_impl(
                 max: 100.0,
             },
         };
-        // The value compile-time slots read: the call-site value for an instance compile,
-        // otherwise the declared default.
-        let mut compile_value = default_val as f64;
+        // Compile-time slots in the body read the call-site value of an instance compile.
         if let Some(v) = instance.and_then(|i| i.values.get(&p.name.name)) {
             if v.dim.is_compatible_with(dim) {
-                compile_value = v.value;
+                instance_overrides.push((p.name.name.clone(), (v.value, dim)));
             } else {
                 let err = PatchError {
                     kind: PatchErrorKind::InstanceDimension {
@@ -500,7 +507,7 @@ fn compile_impl(
         lowerer.bind_name(&p.name, op_idx, dim);
         lowerer
             .param_values
-            .insert(p.name.name.clone(), (compile_value, dim));
+            .insert(p.name.name.clone(), (default_val as f64, dim));
         param_specs.push(ParamSpec {
             index: ParamIdx(idx as u16),
             id: p.name.name.clone(),
@@ -511,6 +518,10 @@ fn compile_impl(
             per_voice: patch.kind == PatchKind::Instrument,
         });
     }
+
+    // Defaults are evaluated against declared defaults; compile-time slots in the body read
+    // the call-site values.
+    lowerer.param_values.extend(instance_overrides);
 
     let table_let_indices = collect_table_only_let_indices(&patch.stmts, patch.out_expr.as_ref());
 
@@ -1466,17 +1477,14 @@ impl<'a> PatchLowerer<'a> {
             );
             return;
         }
-        self.oversample = match v {
-            x if x == 1.0 => 1,
-            x if x == 2.0 => 2,
-            x if x == 4.0 => 4,
-            other => {
-                self.report(
-                    PatchErrorKind::InvalidOversample { found: Some(other) },
-                    expr.span,
-                );
-                1
-            }
+        self.oversample = if let Some(n) = [1u8, 2, 4].into_iter().find(|&n| f64::from(n) == v) {
+            n
+        } else {
+            self.report(
+                PatchErrorKind::InvalidOversample { found: Some(v) },
+                expr.span,
+            );
+            1
         };
     }
 

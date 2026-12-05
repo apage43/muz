@@ -503,6 +503,26 @@ fn automating_a_compile_time_parameter_has_a_typed_error() {
     );
 }
 
+#[test]
+fn parameter_defaults_read_declared_defaults_and_do_not_freeze_parameters() {
+    let src = "patch q(a: Freq = 1kHz, b: Freq = a * 2) : Instrument {\n  out stereo(filter.svf_lp(osc.saw(note.freq), b))\n}\n";
+    let decl = patch_decl(src, "q");
+    let mut d = Vec::new();
+    let inst = compile_patch_instance(
+        "lib.mz",
+        &decl,
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        &PatchExternData::default(),
+        &instance(&[("a", 300.0, DimType::Hz)]),
+        &mut d,
+    );
+    assert!(d.is_empty(), "{d:#?}");
+    assert!(inst.compile_time_params.is_empty());
+    assert!(inst.device_spec.params.iter().all(|p| p.automatable));
+    assert_eq!(inst.device_spec.params[1].default_value, 2000.0);
+}
+
 // --- the stateful-operator placement rule ----------------------------------------------
 
 #[test]
