@@ -866,11 +866,7 @@ fn source_preview_card(s: &DeskState, inner_w: f32) -> El {
                     .h(24.0)
                     .on_press(|st: &mut DeskState| {
                         if st.changes.is_empty() {
-                            // Staged and applied in order on the desk worker.
-                            let summary = format!("{} sketch edit", st.sketch.part_id);
-                            if let Ok(ulid) = st.stage_sketch_override() {
-                                st.apply_change_by_ulid(&ulid, &summary);
-                            }
+                            let _ = st.stage_and_apply_sketch_override();
                         } else {
                             let _ = st.apply_change_card(0);
                         }

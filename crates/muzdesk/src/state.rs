@@ -4317,6 +4317,22 @@ impl DeskState {
     }
 
     pub fn stage_sketch_override(&mut self) -> Result<String, String> {
+        let record = self.stage_sketch_record()?;
+        Ok(record.ulid)
+    }
+
+    /// Stage the sketch as an edit and apply it at once: both run on the desk worker, in
+    /// that order.
+    pub fn stage_and_apply_sketch_override(&mut self) -> Result<String, String> {
+        let record = self.stage_sketch_record()?;
+        let ulid = record.ulid.clone();
+        self.request_apply(vec![record], false);
+        Ok(ulid)
+    }
+
+    /// Build the sketch's change record and send it to the desk worker to stage; the card
+    /// arrives with its result.
+    fn stage_sketch_record(&mut self) -> Result<ChangeRecord, String> {
         let ulid = generate_ulid();
         let summary = format!(
             "{} · bars {} ({} notes)",
@@ -4333,7 +4349,7 @@ impl DeskState {
             })?;
         self.send_desk_command(
             DeskCommand::StageRecord {
-                record: Box::new(record),
+                record: Box::new(record.clone()),
             },
             None,
         );
@@ -4345,7 +4361,7 @@ impl DeskState {
         self.sketch_drafts.remove(&key);
         self.sketch_baseline_notes = self.sketch.notes.clone();
         self.sketch_pinned_notice = None;
-        Ok(ulid)
+        Ok(record)
     }
 
     /// Apply one card on the desk worker. The result (new revision, recompiled source, or
@@ -4357,23 +4373,6 @@ impl DeskState {
         let record = card.record.clone();
         self.request_apply(vec![record], false);
         Ok(())
-    }
-
-    /// Apply the record `ulid` on the desk worker, after anything sent before it (a record
-    /// staged just now included).
-    pub fn apply_change_by_ulid(&mut self, ulid: &str, summary: &str) {
-        if self.project_root.is_some() {
-            self.send_desk_command(
-                DeskCommand::Apply {
-                    records: vec![(ulid.to_owned(), summary.to_owned())],
-                    rebase_first: false,
-                    batch: false,
-                },
-                Some("Applying edit…"),
-            );
-        } else if let Some(idx) = self.changes.iter().position(|c| c.record.ulid == ulid) {
-            let _ = self.apply_change_card(idx);
-        }
     }
 
     pub fn rebase_all_changes(&mut self) {

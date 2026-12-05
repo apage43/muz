@@ -182,7 +182,7 @@ impl DeskWorkerCore {
         source: Option<SourceStamp>,
     ) -> Self {
         Self {
-            project_root: project_root.filter(|r| r.is_dir()),
+            project_root,
             compile_target,
             scanner,
             source,
@@ -490,6 +490,12 @@ impl DeskWorkerCore {
             // The rebases replace pending records by new ones; apply the record the desk's
             // card stands for now.
             let current = current_record_id(&store, &ulid);
+            // The stored summary is authoritative; the desk may not hold the card yet.
+            let summary = current
+                .as_ref()
+                .ok()
+                .and_then(|id| store.load_change(id).ok())
+                .map_or(summary, |r| r.summary);
             match current.and_then(|id| store.apply_staged_change(&id, 1, None)) {
                 Ok(revision) => {
                     self.note_mutation();

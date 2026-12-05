@@ -378,3 +378,46 @@ fn W_desk_results_of_a_replaced_worker_are_ignored() {
     assert_eq!(st.revision, 0);
     assert_eq!(st.source_generation, generation);
 }
+
+#[test]
+fn W_desk_a_sketch_staged_and_applied_in_one_press_applies_after_it_is_staged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut st, piece) = open_threaded(tmp.path());
+    assert!(
+        !st.sketch.notes.is_empty(),
+        "the selected track has notes to sketch"
+    );
+    // Stage and apply are two worker commands; the apply must not overtake the stage.
+    let ulid = st.stage_and_apply_sketch_override().unwrap();
+    assert!(st.changes.is_empty(), "no card before the worker answers");
+    assert!(st.wait_for_desk_worker(WAIT));
+    assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
+    assert!(st.changes.is_empty());
+    assert_eq!(st.revision, 1);
+    assert!(st.last_status.starts_with("Applied "), "{}", st.last_status);
+    let status = CollaborationStore::open(tmp.path())
+        .unwrap()
+        .change_status(&ulid)
+        .unwrap();
+    assert_eq!(status, muz_workspace::store::ChangeStatus::Applied);
+    assert_ne!(std::fs::read_to_string(&piece).unwrap(), PIECE);
+}
+
+#[test]
+fn W_desk_without_a_project_folder_apply_compiles_on_the_worker_too() {
+    let mut st = DeskState::demo_session(true);
+    assert!(st.project_root.is_none());
+    st.rebuild_desk_worker(true);
+    let start_revision = st.revision;
+    let (si, pi) = (0..st.strips.len())
+        .find_map(|si| (!st.strips[si].params.is_empty()).then_some((si, 0)))
+        .expect("a knob");
+    st.set_strip_param_norm(si, pi, 0.9, true);
+    assert!(st.wait_for_desk_worker(WAIT));
+    assert_eq!(st.changes.len(), 1, "{:?}", st.error_banner);
+    st.apply_change_card(0).unwrap();
+    assert!(st.desk_worker_busy());
+    assert!(st.wait_for_desk_worker(WAIT));
+    assert!(st.changes.is_empty(), "{:?}", st.error_banner);
+    assert_eq!(st.revision, start_revision + 1);
+}
