@@ -294,7 +294,7 @@ fn playing_frame(n: u64) -> ShmTelemetrySnapshot {
 
 /// Leaves `frame` in the region the way a writer that crashed would: no lock held.
 fn write_without_lock(path: &Path, frame: ShmTelemetrySnapshot) -> Result<()> {
-    drop(TelemetryShmWriter::try_acquire(path)?.expect("region free"));
+    eventually(|| Ok(TelemetryShmWriter::try_acquire(path)?.is_some()))?;
     let mut frame = frame;
     frame.magic = SHM_TELEMETRY_MAGIC;
     frame.sequence = 1000;
@@ -303,6 +303,17 @@ fn write_without_lock(path: &Path, frame: ShmTelemetrySnapshot) -> Result<()> {
         .write(true)
         .open(path)?
         .write_all_at(&bytes, 0)?;
+    Ok(())
+}
+
+/// Polls `done` for up to a second. A dropped writer's lock can outlive it for an instant
+/// while a child process forked by a concurrently running test has not yet exec'd.
+fn eventually(mut done: impl FnMut() -> Result<bool>) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while !done()? {
+        anyhow::ensure!(std::time::Instant::now() < deadline, "condition never held");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     Ok(())
 }
 
@@ -323,20 +334,15 @@ fn telemetry_has_one_writer_and_readers_see_liveness() -> Result<()> {
     );
     drop(desk);
     // A writer that goes away publishes a final idle frame.
-    match reader.read()? {
-        TelemetryRead::Idle(s) => {
-            assert_eq!(
-                (s.current_frame, s.master_peak_l, s.strip_peak_l[0]),
-                (64, 0.0, 0.0)
-            )
-        }
-        other => panic!("{other:?}"),
-    }
+    eventually(|| {
+        Ok(matches!(reader.read()?, TelemetryRead::Idle(s)
+            if (s.current_frame, s.master_peak_l, s.strip_peak_l[0]) == (64, 0.0, 0.0)))
+    })?;
     // A writer that died mid-run leaves "playing" behind: reported as stale, not live.
     write_without_lock(&path, playing_frame(128))?;
-    assert!(matches!(reader.read()?, TelemetryRead::Stale(s) if s.current_frame == 128));
+    eventually(|| Ok(matches!(reader.read()?, TelemetryRead::Stale(s) if s.current_frame == 128)))?;
     assert!(publish_idle_if_unowned(&path)?);
-    assert!(matches!(reader.read()?, TelemetryRead::Idle(s) if s.current_frame == 128));
+    eventually(|| Ok(matches!(reader.read()?, TelemetryRead::Idle(s) if s.current_frame == 128)))?;
     Ok(())
 }
 
@@ -370,7 +376,12 @@ fn daemon_and_desk_share_telemetry_in_either_start_order() -> Result<()> {
 
     // Daemon first: the desk still becomes the writer.
     let daemon = DaemonServer::bind(&project, &socket, exit_pool())?;
-    let mut desk = TelemetryShmWriter::create(&shm)?;
+    let mut desk = None;
+    eventually(|| {
+        desk = TelemetryShmWriter::try_acquire(&shm)?;
+        Ok(desk.is_some())
+    })?;
+    let mut desk = desk.unwrap();
     desk.publish(&playing_frame(2));
     assert!(matches!(
         TelemetryShmReader::open(&shm)?.read()?,

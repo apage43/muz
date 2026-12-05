@@ -537,6 +537,9 @@ impl Service {
         request: DaemonRequest,
     ) -> Option<DaemonResponse> {
         if is_worker_job(&request) {
+            if closed.load(Ordering::SeqCst) {
+                return None;
+            }
             return Some(self.pool.execute(&self.root, &request));
         }
         let releases_transport = matches!(request, DaemonRequest::ReleaseTransportLease { .. });

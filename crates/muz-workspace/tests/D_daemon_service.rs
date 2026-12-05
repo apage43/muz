@@ -53,6 +53,10 @@ fn main() {
             disconnecting_or_crashed_client_releases_the_edit_lease,
         ),
         (
+            "D_daemon_disconnect_during_a_job_releases_the_lease_at_once",
+            disconnect_during_a_job_releases_the_lease_at_once,
+        ),
+        (
             "D_daemon_real_binary_replaces_a_stale_socket_and_reports_status",
             real_binary_replaces_a_stale_socket_and_reports_status,
         ),
@@ -109,6 +113,15 @@ fn fault_worker() {
             };
             unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
             std::process::abort()
+        }
+        DaemonRequest::ScanPlugins { search_dirs } if search_dirs == &["slow"] => {
+            thread::sleep(Duration::from_secs(3));
+            run_job(
+                Path::new("."),
+                DaemonRequest::ScanPlugins {
+                    search_dirs: vec![],
+                },
+            )
         }
         DaemonRequest::ScanPlugins { search_dirs } if search_dirs == &["panic"] => {
             panic!("simulated job panic")
@@ -484,7 +497,10 @@ fn aborting_and_panicking_jobs_are_reported() -> Result<()> {
 
 /// Leaves a "playing" frame in the region as an engine that crashed would (no lock held).
 fn dead_engine_frame(path: &Path) -> Result<()> {
-    drop(TelemetryShmWriter::try_acquire(path)?.context("region owned")?);
+    // The region can stay locked for an instant after a writer closed it (see `eventually`).
+    wait_until("telemetry region free", || {
+        matches!(TelemetryShmWriter::try_acquire(path), Ok(Some(_)))
+    })?;
     let frame = ShmTelemetrySnapshot {
         sequence: 10,
         playing: 1,
@@ -515,5 +531,36 @@ fn transport_holder_crash_publishes_idle_telemetry() -> Result<()> {
         || matches!(read_telemetry(Some(&f.runtime)), Ok(TelemetryRead::Idle(s)) if s.current_frame == 4800 && s.master_peak_l == 0.0),
     )?;
     observer.acquire_transport_lease()?;
+    Ok(())
+}
+
+fn disconnect_during_a_job_releases_the_lease_at_once() -> Result<()> {
+    let f = fixture()?;
+    let daemon = f.daemon()?;
+    let mut raw = UnixStream::connect(&f.socket)?;
+    let mut lines = BufReader::new(raw.try_clone()?);
+    let mut call = move |request: &DaemonRequest| -> Result<()> {
+        raw.write_all(&[serde_json::to_vec(request)?, b"\n".to_vec()].concat())?;
+        Ok(())
+    };
+    call(&DaemonRequest::AcquireEditLease { client_id: 77 })?;
+    let mut granted = String::new();
+    lines.read_line(&mut granted)?;
+    ensure!(granted.contains("LeaseGranted"), "{granted}");
+    // Start a 3 s job, then go away without waiting for it.
+    call(&DaemonRequest::ScanPlugins {
+        search_dirs: vec!["slow".into()],
+    })?;
+    thread::sleep(Duration::from_millis(100));
+    let started = Instant::now();
+    drop(lines);
+    drop(call);
+    wait_until("lease release", || daemon.lease_holders().0.is_none())?;
+    ensure!(
+        started.elapsed() < Duration::from_secs(2),
+        "lease held until the job finished ({:?})",
+        started.elapsed()
+    );
+    Session::connect(&f.root, f.config())?.acquire_edit_lease()?;
     Ok(())
 }

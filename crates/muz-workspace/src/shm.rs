@@ -15,7 +15,7 @@ use std::{
     io,
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
     ptr::NonNull,
@@ -36,7 +36,8 @@ pub fn telemetry_shm_path(runtime_dir: Option<&Path>) -> PathBuf {
         .join("telemetry.shm")
 }
 
-/// Creates the private runtime directory (mode 0700) that holds the socket and the region.
+/// Creates the private runtime directory (mode 0700) that holds the socket and the region,
+/// and refuses one that exists but belongs to another user.
 pub fn ensure_runtime_dir(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() {
         return Ok(());
@@ -44,7 +45,15 @@ pub fn ensure_runtime_dir(dir: &Path) -> io::Result<()> {
     fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
-        .create(dir)
+        .create(dir)?;
+    // SAFETY: plain syscall without arguments.
+    if fs::metadata(dir)?.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} belongs to another user", dir.display()),
+        ));
+    }
+    Ok(())
 }
 
 fn flock_record(kind: libc::c_int) -> libc::flock {
@@ -221,14 +230,20 @@ pub fn idle_frame(frame: ShmTelemetrySnapshot) -> ShmTelemetrySnapshot {
 }
 
 /// Publishes an idle frame if, and only if, no other process owns the region; returns whether
-/// it published. Used by `mz-daemon`, which must never displace or wait for an engine.
+/// it published. Used by `mz-daemon`, which must never displace an engine. A lock can linger
+/// for an instant after its owner closed the file (a child forked concurrently still holds
+/// the description until it execs), so a busy region is retried for a few milliseconds.
 pub fn publish_idle_if_unowned(path: &Path) -> io::Result<bool> {
-    match TelemetryShmWriter::try_acquire(path)? {
-        Some(mut writer) => {
+    let give_up = std::time::Instant::now() + std::time::Duration::from_millis(20);
+    loop {
+        if let Some(mut writer) = TelemetryShmWriter::try_acquire(path)? {
             writer.publish_idle();
-            Ok(true)
+            return Ok(true);
         }
-        None => Ok(false),
+        if std::time::Instant::now() >= give_up {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 

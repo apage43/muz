@@ -346,7 +346,8 @@ fn request_name(request: &DaemonRequest) -> &'static str {
     }
 }
 
-/// Requests whose repetition after an unknown outcome is harmless.
+/// Requests whose repetition after an unknown outcome is harmless. Renders are left to the
+/// caller: one may still be running in the daemon and writing its output.
 fn retry_safe(request: &DaemonRequest) -> bool {
     use DaemonRequest::*;
     matches!(
@@ -354,7 +355,6 @@ fn retry_safe(request: &DaemonRequest) -> bool {
         Ping | Hello { .. }
             | CheckTarget { .. }
             | RunGates { .. }
-            | RenderTarget { .. }
             | ScanPlugins { .. }
             | ListCollaborationRecords
             | RecordNote { .. }
