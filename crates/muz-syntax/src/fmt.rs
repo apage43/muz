@@ -901,24 +901,15 @@ mod S_fmt_verify_tests {
     }
 
     #[test]
-    fn gluing_a_section_occurrence_into_a_pitch_literal_is_refused() {
+    fn gluing_a_section_occurrence_into_a_pitch_literal_keeps_its_meaning() {
+        // `A#2` lexes as a pitch literal, but in section position the parser reads it as
+        // occurrence 2 of `A`, with the same tokens as `A #2`.
         let src = "form A:4 B:4 A:4\npart p in A #2 = score { | c4:w | }\n";
         let r = refusal(
             src,
             "form A:4 B:4 A:4\npart p in A#2 = score { | c4:w | }\n",
         );
-        // `A`, `#`, `2` re-lexes as the pitch literal `A#2`; reported at the
-        // original `A`, not at an offset into the formatted text.
-        let Some(FmtRefusal::TokensChanged {
-            at,
-            expected,
-            found,
-        }) = r
-        else {
-            panic!("{r:?}");
-        };
-        assert_eq!((expected.as_str(), found.as_deref()), ("A", Some("A#2")));
-        assert_eq!(at.start as usize, src.find("A #2").unwrap());
+        assert_eq!(r, None);
     }
 
     #[test]

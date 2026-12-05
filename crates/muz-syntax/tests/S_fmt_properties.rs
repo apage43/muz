@@ -649,13 +649,14 @@ let total = f(1,
 }
 
 #[test]
-fn s_fmt_a_line_starting_with_a_binary_operator_is_indented() {
-    let src = "let x = 1\nlet y = x\n- 2\nlet z = y\n* 3\nlet t = -4\n";
-    let formatted = assert_fmt_properties("leading operator", src);
-    assert_eq!(
-        formatted,
-        "let x = 1\nlet y = x\n  - 2\nlet z = y\n  * 3\nlet t = -4\n"
-    );
+fn s_fmt_a_line_starting_with_a_binary_operator_is_refused_not_formatted() {
+    // The parser rejects a line that starts with a binary operator (E0141), so the formatter
+    // reports that error instead of choosing an indentation for it.
+    let src = "let x = 1\nlet y = x\n- 2\nlet t = -4\n";
+    let err = format_source("probe.mz", src).unwrap_err();
+    assert!(err.iter().any(|d| d.code == "E0141"), "{err:?}");
+    let ok = "let x = 1\nlet y = x -\n  2\nlet t = -4\n";
+    assert_fmt_properties("trailing operator", ok);
 }
 
 #[test]
