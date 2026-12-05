@@ -35,12 +35,16 @@ const AUTO_HEAD: &str = "piece auto\nmeter 4/4\nform a:2\n\
 
 #[test]
 fn an_automation_curve_that_is_not_a_curve_is_an_error() {
-    let src = format!("{AUTO_HEAD}automate t.g.gain_db = no_such_function([[0, 0.0], [4, -12.0]])\n");
+    let src =
+        format!("{AUTO_HEAD}automate t.g.gain_db = no_such_function([[0, 0.0], [4, -12.0]])\n");
     let diags = errors(&src);
     // Whether the evaluator rejects the unknown function or returns something
     // that is not a curve, the automation reports it at the expression.
     let d = at(&diags, &src, "no_such_function([[0, 0.0], [4, -12.0]])");
-    assert!(d.code == "E0388" || d.code == "E0302" || d.code.starts_with("E032"), "{d:?}");
+    assert!(
+        d.code == "E0388" || d.code == "E0302" || d.code.starts_with("E032"),
+        "{d:?}"
+    );
 }
 
 #[test]
@@ -57,7 +61,9 @@ fn an_automation_curve_that_fails_is_reported() {
     let src = format!("{AUTO_HEAD}automate t.g.gain_db = boom(1)\n");
     let diags = errors(&src);
     assert!(
-        diags.iter().any(|d| d.code == "E0302" && d.message.contains("nosuch")),
+        diags
+            .iter()
+            .any(|d| d.code == "E0302" && d.message.contains("nosuch")),
         "{diags:#?}"
     );
 }
@@ -128,13 +134,21 @@ fn a_pattern_value_in_another_meter_matches_the_part_block() {
     assert_eq!(onsets(&ws, "val"), onsets(&ws, "blk"));
     assert_eq!(onsets(&ws, "val")[3].0, 7.5);
     // Bars of a declared meter are not mistaken for short 4/4 bars.
-    assert!(ws.warnings.iter().all(|w| w.code != "W0301"), "{:#?}", ws.warnings);
+    assert!(
+        ws.warnings.iter().all(|w| w.code != "W0301"),
+        "{:#?}",
+        ws.warnings
+    );
     // A short bar that fills no declared meter is still padded and reported.
     let src = "piece short\nmeter 4/4\nform a:1\n\
                let m = score { | c4:q. d4:q e4:q | }\npart val : Poly = m\n\
                track t = val -> synth.studio -> master\n";
     let ws = compile(src).unwrap_or_else(|d| panic!("{d:#?}"));
-    assert!(ws.warnings.iter().any(|w| w.code == "W0301"), "{:#?}", ws.warnings);
+    assert!(
+        ws.warnings.iter().any(|w| w.code == "W0301"),
+        "{:#?}",
+        ws.warnings
+    );
 }
 
 #[test]
