@@ -320,7 +320,10 @@ fn lane_effect(
 /// `consumed_expression_lanes` must match behaviour: a listed lane changes the output, an
 /// unlisted one leaves it bit-identical.
 fn assert_lane_data_matches(type_id: &str, make: &dyn Fn() -> Box<dyn AudioKernel>) {
-    let consumed = consumed_expression_lanes(type_id).unwrap();
+    assert_lanes_match(type_id, consumed_expression_lanes(type_id).unwrap(), make);
+}
+
+fn assert_lanes_match(type_id: &str, consumed: &[u16], make: &dyn Fn() -> Box<dyn AudioKernel>) {
     for which in 0..EXPRESSION_LANES.len() as u16 {
         let (a, b) = lane_effect(make, which);
         assert!(a[0].iter().any(|v| v.abs() > 1e-3), "{type_id} is silent");
@@ -366,7 +369,17 @@ fn E_kernels_dsp_sampler_volume_level_and_pan_lanes_scale_voices() {
         (energy(b) / energy(a)).sqrt()
     };
     for (type_id, make) in &makers {
-        assert_lane_data_matches(type_id, make.as_ref());
+        if *type_id == "sampler.sfz" {
+            // This program routes controller 74, so brightness counts.
+            let lanes = SfzKernel::from_text(NodeId(1), RATE, &text, dir.path())
+                .unwrap()
+                .consumed_expression_lanes()
+                .to_vec();
+            assert_eq!(lanes, [0, 1, 2, 3, 4, 6]);
+            assert_lanes_match(type_id, &lanes, make.as_ref());
+        } else {
+            assert_lane_data_matches(type_id, make.as_ref());
+        }
         // Volume and level are linear gains, applied together.
         let (a, b) = lane_effect(make.as_ref(), 0);
         assert!((ratio(&a[0], &b[0]) - 0.3).abs() < 1e-3, "{type_id} volume");
@@ -387,7 +400,14 @@ fn E_kernels_dsp_sampler_volume_level_and_pan_lanes_scale_voices() {
 
 #[test]
 fn E_kernels_dsp_expression_lane_data_matches_synth_behaviour() {
-    for type_id in ["synth.studio", "synth.waveguide", "synth.drums"] {
+    for type_id in [
+        "synth.studio",
+        "synth.waveguide",
+        "synth.drums",
+        "synth.bowed_string",
+        "vocal.synth",
+        "sampler.clean_strat",
+    ] {
         assert_lane_data_matches(type_id, &|| instantiate_kernel(&device(type_id, &[]), RATE));
     }
     for spec in builtin_device_specs() {
@@ -403,6 +423,74 @@ fn E_kernels_dsp_expression_lane_data_matches_synth_behaviour() {
         ..PatchProgram::default()
     };
     assert_eq!(patch_expression_lanes(&program), [0, 1, 4, 6]);
+}
+
+#[test]
+fn E_kernels_dsp_waveguide_lanes_scale_the_note_velocity() {
+    // Volume and level multiply the note's velocity; they do not replace it or each other.
+    let soft = |events: &[GestureEvent]| {
+        let mut on = note_on(0, 0, 57.);
+        if let GestureKind::NoteOn { velocity, .. } = &mut on.kind {
+            *velocity = 0.5;
+        }
+        let mut all = vec![on];
+        all.extend_from_slice(events);
+        let mut k = instantiate_kernel(&device("synth.waveguide", &[]), RATE);
+        play(&mut *k, 4_800, &all)
+    };
+    let peak = |y: &[f32]| y.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let base = soft(&[]);
+    assert!(peak(&base) > 1e-3);
+    assert_eq!(soft(&[lane(0, 0, 0, 1.)]), base, "volume 1 is neutral");
+    assert_eq!(soft(&[lane(0, 0, 4, 1.)]), base, "level 1 is neutral");
+    let both = soft(&[lane(0, 0, 0, 0.5), lane(0, 0, 4, 0.5)]);
+    assert!((peak(&both) / peak(&base) - 0.25).abs() < 1e-3, "{}", peak(&both) / peak(&base));
+    // A later note on the same slot starts with neutral lanes again.
+    let mut k = instantiate_kernel(&device("synth.waveguide", &[]), RATE);
+    let mut second = note_on(4_800, 0, 57.);
+    if let GestureKind::NoteOn { velocity, .. } = &mut second.kind {
+        *velocity = 0.5;
+    }
+    let y = play(&mut *k, 9_600, &[note_on(0, 0, 57.), lane(0, 0, 0, 0.1), second]);
+    assert_eq!(&y[4_800..], &base[..]);
+}
+
+#[test]
+fn E_kernels_dsp_sfz_brightness_and_pressure_lanes_follow_the_program() {
+    // Brightness and pressure are consumed only where the program routes controllers 74 and
+    // 129; the published lanes must say so, program by program, and match the sound.
+    let dir = tempfile::tempdir().unwrap();
+    write_sine(dir.path(), "tone.wav", 440., 1.);
+    let base = "<region> sample=tone.wav pitch_keycenter=69";
+    let programs = [
+        ("", &[0, 1, 2, 3, 4][..]),
+        (" fil_type=lpf_2p cutoff=300 cutoff_oncc74=4800", &[0, 1, 2, 3, 4, 6]),
+        (" volume_oncc129=-12", &[0, 1, 2, 3, 4, 7]),
+        (" xfout_locc74=0 xfout_hicc74=127", &[0, 1, 2, 3, 4, 6]),
+        // A channel-controller gate does not read the note's brightness.
+        (" locc74=0 hicc74=127", &[0, 1, 2, 3, 4]),
+    ];
+    for (extra, expected) in programs {
+        let text = format!("{base}{extra}");
+        let make = || -> Box<dyn AudioKernel> {
+            Box::new(SfzKernel::from_text(NodeId(1), RATE, &text, dir.path()).unwrap())
+        };
+        let path = dir.path().join("p.sfz");
+        std::fs::write(&path, &text).unwrap();
+        let lanes = SfzKernel::program_expression_lanes(&path, None).unwrap();
+        assert_eq!(lanes, expected, "{extra}");
+        assert_eq!(
+            SfzKernel::from_path(NodeId(1), RATE, &path)
+                .unwrap()
+                .consumed_expression_lanes(),
+            expected
+        );
+        assert_lanes_match(&format!("sfz{extra}"), &lanes, &make);
+    }
+    assert_eq!(
+        consumed_expression_lanes("sampler.sfz"),
+        Some(&[0, 1, 2, 3, 4][..])
+    );
 }
 
 fn voiced_on(offset: u32, slot: u16, voicing: u64, pitch: f64) -> GestureEvent {

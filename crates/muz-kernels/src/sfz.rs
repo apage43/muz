@@ -235,6 +235,7 @@ pub struct Sfz {
     legacy: bool,
     labels: BTreeMap<u8, String>,
     switch_labels: BTreeMap<u8, String>,
+    lanes: Vec<u16>,
 }
 payload!(
     Sfz,
@@ -350,6 +351,35 @@ impl SfzKernel {
     pub fn default_keyswitch(&self) -> Option<u8> {
         self.unit.default_switch
     }
+    /// Per-note expression lanes (`EXPRESSION_LANES` indices) this program responds to,
+    /// ascending: volume, pan, expression, tuning and level always; brightness only when a
+    /// region routes controller 74, pressure only when one routes controller 129.
+    pub fn consumed_expression_lanes(&self) -> &[u16] {
+        &self.unit.lanes
+    }
+    /// `consumed_expression_lanes` for the program at `path` (a file or a sample directory),
+    /// from its source text alone: no sample is decoded.
+    pub fn program_expression_lanes(
+        path: &Path,
+        opts: Option<&SfzProgramOptions>,
+    ) -> io::Result<Vec<u16>> {
+        let defaults = Default::default();
+        let program = if path.is_dir() {
+            sfz_parse::directory(path)?
+        } else {
+            let root = path.parent().unwrap_or(Path::new("."));
+            sfz_parse::parse(Some(path), "", root, opts.unwrap_or(&defaults))?
+        };
+        Ok(Self::program_lanes(&program))
+    }
+    fn program_lanes(program: &Program) -> Vec<u16> {
+        crate::expression_lanes::sfz_program_lanes(
+            program
+                .regions
+                .iter()
+                .flat_map(|r| r.ops.keys().map(String::as_str)),
+        )
+    }
     fn prepare(
         id: NodeId,
         rate: u32,
@@ -368,6 +398,7 @@ impl SfzKernel {
             };
             return Err(source.error(SfzParseErrorKind::NoRegions, ""));
         }
+        let lanes = Self::program_lanes(&program);
         // Preserve first-use sample indices regardless of decoder completion order.
         let mut paths = HashMap::new();
         let mut unique = Vec::new();
@@ -643,6 +674,7 @@ impl SfzKernel {
                 legacy,
                 labels: program.labels,
                 switch_labels,
+                lanes,
             },
             vec![0.],
         ))
@@ -1399,7 +1431,8 @@ mod dsp {
                 let Some(cc) = cc.and_then(|x| x.parse::<usize>().ok()) else {
                     continue;
                 };
-                if cc >= 128 && ![131, 133, 135, 140].contains(&cc) {
+                // 129 is channel aftertouch, fed per note by the pressure expression lane.
+                if cc >= 128 && ![129, 131, 133, 135, 140].contains(&cc) {
                     return Err(format!(
                         "{k}: extended controller semantics are not yet verified"
                     ));

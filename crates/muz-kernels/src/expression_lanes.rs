@@ -16,15 +16,19 @@ pub const EXPRESSION_LANES: [&str; 8] = [
 
 const NONE: &[u16] = &[];
 const VELOCITY_ONLY: &[u16] = &[0];
-// Brightness reaches SFZ programs as a per-note override of controller 74. Pressure is routed
-// to controller 129, which no loadable program can reference yet, so it is not listed.
-const SFZ: &[u16] = &[0, 1, 2, 3, 4, 6];
+// Every SFZ program applies these. Brightness (a per-note override of controller 74) and
+// pressure (controller 129, channel aftertouch) act only where the program routes those
+// controllers: see `sfz_program_lanes` and `SfzKernel::consumed_expression_lanes`.
+const SFZ: &[u16] = &[0, 1, 2, 3, 4];
 const ZONES: &[u16] = &[0, 1, 2, 3, 4];
 const WAVEGUIDE: &[u16] = &[0, 4];
 const ALL: &[u16] = &[0, 1, 2, 3, 4, 5, 6, 7];
 
-/// Lanes the built-in device `type_id` responds to, ascending; `None` for ids that are not
-/// built-in devices (hosted plugins receive every lane as CLAP note expressions).
+/// Lanes the built-in device `type_id` responds to whatever its program, ascending; `None` for
+/// ids that are not built-in devices (hosted plugins receive every lane as CLAP note
+/// expressions). For `sampler.sfz` and `sampler.dir` this is the set every program consumes;
+/// `SfzKernel::program_expression_lanes` adds brightness and pressure for programs that route
+/// controllers 74 and 129.
 /// `sampler.clean_strat` lists what both its SFZ and its synth fallback consume. A device
 /// instantiated from a patch program consumes `patch_expression_lanes` instead.
 pub fn consumed_expression_lanes(type_id: &str) -> Option<&'static [u16]> {
@@ -52,6 +56,28 @@ pub fn patch_expression_lanes(program: &PatchProgram) -> Vec<u16> {
     lanes.retain(|&lane| (lane as usize) < EXPRESSION_LANES.len());
     lanes.sort_unstable();
     lanes.dedup();
+    lanes
+}
+
+/// Lanes an SFZ program with these region opcode names consumes: `SFZ`, plus brightness when
+/// an opcode routes controller 74 and pressure when one routes controller 129. Trigger and
+/// gate ranges (`locc`/`hicc`, `on_locc`/`on_hicc`) read the channel controller, not the note.
+pub(crate) fn sfz_program_lanes<'a>(opcodes: impl IntoIterator<Item = &'a str>) -> Vec<u16> {
+    let routes = |k: &str, cc: &str| {
+        k.strip_suffix(cc).is_some_and(|rest| {
+            rest.ends_with("cc")
+                && !matches!(rest, "locc" | "hicc" | "on_locc" | "on_hicc")
+        })
+    };
+    let mut lanes = SFZ.to_vec();
+    for k in opcodes {
+        for (cc, lane) in [("74", 6), ("129", 7)] {
+            if routes(k, cc) && !lanes.contains(&lane) {
+                lanes.push(lane);
+            }
+        }
+    }
+    lanes.sort_unstable();
     lanes
 }
 

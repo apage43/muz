@@ -12,6 +12,8 @@ state!(
         tone: u64,
         frequency: Ramp,
         velocity: f32,
+        volume: f32,
+        level: f32,
         burst: u32,
         rng: u32,
         release: u32,
@@ -36,8 +38,15 @@ impl WaveguideKernel {
         )
     }
 }
+impl StringVoice {
+    /// Excitation amplitude: note velocity scaled by the volume and level lanes.
+    fn drive(&self) -> f32 {
+        self.velocity * self.volume * self.level
+    }
+}
 impl Unit for Waveguide {
-    const MAGIC: u32 = 0x57415632;
+    // 0x57415633: volume and level lanes kept apart from the note velocity.
+    const MAGIC: u32 = 0x57415633;
     fn reset(&mut self, _: u32) {
         self.lines.fill(0.);
         self.voices = Default::default();
@@ -71,6 +80,11 @@ impl Unit for Waveguide {
                     v.burst = (rate as f32 / freq).clamp(2., 4095.) as u32;
                     v.rng = (tone_id.0 as u32) | 1;
                 }
+                if matches!(e, GestureKind::NoteOn { .. }) || v.tone != tone_id.0 {
+                    // A new note starts with neutral lanes; its own lane events follow.
+                    v.volume = 1.;
+                    v.level = 1.;
+                }
                 v.active = 1;
                 v.velocity = velocity;
                 v.release = 0;
@@ -89,9 +103,17 @@ impl Unit for Waveguide {
             // Volume and level lanes scale the excitation; see `consumed_expression_lanes`.
             GestureKind::VoiceExpression {
                 voice_slot,
-                param: ParamIdx(0 | 4),
+                param: ParamIdx(lane @ (0 | 4)),
                 value,
-            } if value.is_finite() => self.voices[voice_slot as usize % 16].velocity = value,
+            } => {
+                let v = &mut self.voices[voice_slot as usize % 16];
+                let value = if value.is_finite() { value.max(0.) } else { 1. };
+                if lane == 0 {
+                    v.volume = value;
+                } else {
+                    v.level = value;
+                }
+            }
             _ => {}
         }
     }
@@ -107,14 +129,14 @@ impl Unit for Waveguide {
             let noise = (v.rng as i32) as f32 / 2147483648.;
             let excitation = if v.burst > 0 {
                 v.burst -= 1;
-                noise * v.velocity
+                noise * v.drive()
             } else if v.release == 0 {
                 match p[3].round() as u32 {
                     1 => {
-                        let speed = 0.12 * v.velocity - line[2];
+                        let speed = 0.12 * v.drive() - line[2];
                         speed * (-3. * speed.abs()).exp() * 0.18
                     }
-                    2 => 0.04 * (v.velocity - line[2]).tanh() + 0.012 * noise * v.velocity,
+                    2 => 0.04 * (v.drive() - line[2]).tanh() + 0.012 * noise * v.drive(),
                     _ => 0.,
                 }
             } else {
