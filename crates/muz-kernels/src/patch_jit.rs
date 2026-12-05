@@ -6,12 +6,12 @@
 //! order exactly; transcendental functions reach the same maths-library entry
 //! points. Only the instructions that read wavetables, shaper tables or sample
 //! data call back into the interpreter, and they are counted in [`JitReport`].
-//! Delay lines are written by the interpreter's `finish` after every
-//! instruction has run, for both backends.
+//! Delay lines are written natively after every instruction has run, in the
+//! same order as the interpreter's `finish`.
 
 use crate::patch_interp::{
-    Backend, DELAY_HEADER, DelayLayout, LINE, NodeState, PatchError, STRING_STRIDE, StepContext,
-    exponential_curve_scale, footprint, segment_seconds, validate,
+    Backend, DELAY_HEADER, DelayLayout, DelayWritePlan, LINE, NodeState, PatchError, STRING_STRIDE,
+    StepContext, exponential_curve_scale, footprint, segment_seconds, validate,
 };
 use cranelift_codegen::{
     ir::{
@@ -184,11 +184,12 @@ fn stage<T, E>(stage: JitStage, result: Result<T, E>) -> Result<T, PatchError> {
 
 impl Native {
     // `slots` and `nodes` are the per-instruction node indices and node count
-    // of the plan the program runs under.
+    // of the plan the program runs under, and `writes` its delay-line writes.
     pub(crate) fn compile(
         p: &PatchProgram,
         slots: &[usize],
         nodes: usize,
+        writes: &[DelayWritePlan],
     ) -> Result<Self, PatchError> {
         validate(p)?;
         if slots.len() != p.ops.len()
@@ -196,6 +197,13 @@ impl Native {
                 .iter()
                 .zip(slots)
                 .any(|(op, &slot)| footprint(op, p).node && slot >= nodes)
+            || writes.iter().any(|w| {
+                w.slot >= usize::from(p.delay_line_slots)
+                    || [w.input, w.feedback, w.damping]
+                        .into_iter()
+                        .chain(w.tap)
+                        .any(|r| r >= p.ops.len())
+            })
         {
             return Err(PatchError::InvalidProgram);
         }
@@ -328,6 +336,9 @@ impl Native {
             };
             g.b.ins().store(mem, value, g.regs, (i * 4) as i32);
             regs.push(value);
+        }
+        for write in writes {
+            g.delay_write(write, &regs);
         }
         g.b.ins().return_(&[]);
         g.b.seal_all_blocks();
@@ -900,22 +911,26 @@ impl Gen<'_> {
         self.b.ins().iadd(base, bytes)
     }
 
+    // The state offset and length of a delay line, read from the plan on every
+    // sample because they change with the sample rate.
+    fn delay_layout(&mut self, slot: u16) -> (Value, Value) {
+        let entry = (usize::from(slot) * size_of::<DelayLayout>()) as i32;
+        let [offset, len] = [
+            offset_of!(DelayLayout, offset),
+            offset_of!(DelayLayout, len),
+        ]
+        .map(|field| {
+            self.b
+                .ins()
+                .load(self.ptr, self.mem, self.delay, entry + field as i32)
+        });
+        (offset, len)
+    }
+
     // `DelayRead` in the interpreter. The line's offset and length are read
     // from the plan on every sample, because they change with the sample rate.
     fn delay_read(&mut self, i: usize, slot: u16, delay_s: Value, max_s: f32, interp: u8) -> Value {
-        let entry = (usize::from(slot) * size_of::<DelayLayout>()) as i32;
-        let offset = self.b.ins().load(
-            self.ptr,
-            self.mem,
-            self.delay,
-            entry + offset_of!(DelayLayout, offset) as i32,
-        );
-        let len = self.b.ins().load(
-            self.ptr,
-            self.mem,
-            self.delay,
-            entry + offset_of!(DelayLayout, len) as i32,
-        );
+        let (offset, len) = self.delay_layout(slot);
         let line = self.b.ins().iadd_imm_u(offset, DELAY_HEADER as i64);
         let line = self.element(self.state, line);
         let x = self.k(max_s);
@@ -969,6 +984,42 @@ impl Gen<'_> {
         let y = self.sel(long, fractional, linear);
         self.store_node(i, 0, y);
         y
+    }
+
+    // `StepContext::finish` in the interpreter for one write.
+    fn delay_write(&mut self, w: &DelayWritePlan, r: &[Value]) {
+        let slot = w.slot as u16;
+        let (offset, len) = self.delay_layout(slot);
+        let memory = self.element(self.state, offset);
+        let line = self.b.ins().iadd_imm_u(memory, (DELAY_HEADER * 4) as i64);
+        let cursor = self.load_cursor(slot);
+        let cursor = self.b.ins().uextend(self.ptr, cursor);
+        let cursor = self.b.ins().urem(cursor, len);
+        let returned = match w.tap {
+            Some(tap) => r[tap],
+            None => self.k(0.),
+        };
+        let retain = self.finite(r[w.damping]);
+        let retain = self.clamp_k(retain, 0., 0.9999);
+        let kept = self.b.ins().load(F32, self.mem, memory, 0);
+        let one = self.k(1.);
+        let x = self.sub(one, retain);
+        let y = self.sub(returned, kept);
+        let x = self.mul(x, y);
+        let kept = self.add(kept, x);
+        self.b.ins().store(self.mem, kept, memory, 0);
+        let input = self.finite(r[w.input]);
+        let feedback = self.finite(r[w.feedback]);
+        let feedback = self.clamp_k(feedback, -0.99999, 0.99999);
+        let x = self.mul(feedback, kept);
+        let x = self.add(input, x);
+        let x = self.finite(x);
+        let at = self.element(line, cursor);
+        self.b.ins().store(self.mem, x, at, 0);
+        let next = self.b.ins().iadd_imm_u(cursor, 1);
+        let next = self.b.ins().urem(next, len);
+        let next = self.b.ins().ireduce(I32, next);
+        self.store_cursor(slot, next);
     }
 
     // `string_step` in the interpreter, on the fixed line after the state slots.

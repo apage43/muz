@@ -213,7 +213,8 @@ pub(crate) fn validate(p: &PatchProgram) -> Result<(), PatchError> {
     Ok(())
 }
 
-// Evaluates every instruction of one voice for one sample into `r`.
+// Evaluates every instruction of one voice for one sample into `r`, then
+// writes the delay lines.
 pub(crate) trait Backend: Send {
     fn step(&self, r: &mut [f32], frame: &mut StepContext<'_>);
 }
@@ -223,6 +224,7 @@ impl Backend for Interpreter {
         for i in 0..r.len() {
             r[i] = frame.eval(i, r);
         }
+        frame.finish(r);
     }
 }
 
@@ -267,11 +269,15 @@ struct Assets {
     shapes: Vec<Shape>,
     zones: Vec<Zone>,
 }
-struct DelayWritePlan {
+// One delay-line write, performed after every instruction of a sample has run.
+#[derive(Clone, Copy)]
+pub(crate) struct DelayWritePlan {
+    pub(crate) slot: usize,
+    pub(crate) input: usize,
+    pub(crate) feedback: usize,
+    pub(crate) damping: usize,
+    pub(crate) tap: Option<usize>,
     op: usize,
-    slot: usize,
-    input: usize,
-    tap: Option<usize>,
 }
 
 struct Plan {
@@ -306,11 +312,16 @@ impl Plan {
                         lengths[delay_slot as usize].max(length.saturating_add(4));
                 }
                 DelayWrite {
-                    delay_slot, input, ..
+                    delay_slot,
+                    input,
+                    feedback,
+                    damping,
                 } => writes.push(DelayWritePlan {
                     op: i,
                     slot: delay_slot as usize,
                     input: input as usize,
+                    feedback: feedback as usize,
+                    damping: damping as usize,
                     tap: None,
                 }),
                 Wavetable { .. } => {
@@ -1270,27 +1281,20 @@ impl StepContext<'_> {
         }
     }
 
-    fn finish(self, r: &[f32]) {
+    // Writes every delay line once all instructions of the sample have run.
+    fn finish(&mut self, r: &[f32]) {
         let Self {
-            p,
-            plan,
-            s,
-            cursors,
-            ..
+            plan, s, cursors, ..
         } = self;
         for &DelayWritePlan {
-            op,
             slot,
             input,
+            feedback,
+            damping,
             tap,
+            ..
         } in &plan.writes
         {
-            let PatchOp::DelayWrite {
-                feedback, damping, ..
-            } = p.ops[op]
-            else {
-                unreachable!()
-            };
             let d = plan.delay[slot];
             let (memory, line) = s[d.offset..d.offset + DELAY_HEADER + d.len].split_at_mut(1);
             let memory = &mut memory[0];
@@ -1298,11 +1302,10 @@ impl StepContext<'_> {
             let returned = tap.map_or(0., |i| r[i]);
             // The fraction of the damping memory kept each sample, as for a
             // waveguide string: zero passes the returned signal unfiltered.
-            let retain = finite(r[damping as usize]).clamp(0., 0.9999);
+            let retain = finite(r[damping]).clamp(0., 0.9999);
             *memory += (1. - retain) * (returned - *memory);
-            line[cursor] = finite(
-                finite(r[input]) + finite(r[feedback as usize]).clamp(-0.99999, 0.99999) * *memory,
-            );
+            line[cursor] =
+                finite(finite(r[input]) + finite(r[feedback]).clamp(-0.99999, 0.99999) * *memory);
             cursors[slot] = ((cursor + 1) % d.len) as u32;
         }
     }
@@ -1553,7 +1556,7 @@ impl PatchJitKernel {
     ) -> Result<Self, PatchError> {
         validate(&p)?;
         build(id, rate, p, mode, |p, plan| {
-            Native::compile(p, &plan.slots, plan.nodes)
+            Native::compile(p, &plan.slots, plan.nodes, &plan.writes)
         })
     }
 
@@ -1904,7 +1907,6 @@ impl<B: Backend> Patch<B> {
                 },
             };
             self.backend.step(&mut self.regs, &mut frame);
-            frame.finish(&self.regs);
             let mut gains = if self.program.is_fx { [1.; 2] } else { n.gains };
             if n.choke_total != 0 {
                 let choke = n.choke as f32 / n.choke_total as f32;
