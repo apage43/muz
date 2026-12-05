@@ -85,6 +85,12 @@ pub enum IsolationError {
     Protocol {
         detail: String,
     },
+    /// The plugin asked to restart (for example because its latency
+    /// changed) and could not be activated again. `detail` is the child's
+    /// typed [`PluginError`] in `Debug` form.
+    Restart {
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for IsolationError {
@@ -263,9 +269,18 @@ enum Reply {
         detail: String,
     },
     Done,
-    /// Audio: `channels` channels of the block's frames.
+    /// Audio: `channels` channels of the block's frames. `latency_frames` is
+    /// the plugin's new latency when it restarted after the block.
     Output {
         channels: u16,
+        #[serde(default)]
+        latency_frames: Option<u32>,
+    },
+    /// The plugin asked to restart after the block and could not be
+    /// activated again; the block's audio is still attached.
+    RestartFailed {
+        channels: u16,
+        detail: String,
     },
 }
 
@@ -632,6 +647,20 @@ fn silence(audio: &mut AudioBlock<'_>) {
     }
 }
 
+/// Copies `channels` rendered channels of `audio.frames` samples each into
+/// the block, silencing any further outputs.
+fn copy_output(audio: &mut AudioBlock<'_>, channels: u16, samples: &[f32]) {
+    let frames = audio.frames;
+    for (channel, rendered) in audio.outputs.iter_mut().zip(samples.chunks(frames.max(1))) {
+        let n = frames.min(channel.len());
+        channel[..n].copy_from_slice(&rendered[..n]);
+    }
+    for channel in audio.outputs.iter_mut().skip(usize::from(channels)) {
+        let n = frames.min(channel.len());
+        channel[..n].fill(0.0);
+    }
+}
+
 impl SnapshotBlob for IsolatedPluginKernel {
     fn snapshot_byte_len(&self) -> usize {
         0
@@ -695,17 +724,24 @@ impl AudioKernel for IsolatedPluginKernel {
         let reply = self.round_trip(&request, &payload, self.block_timeout);
         self.scratch = payload;
         match reply {
-            Ok((Reply::Output { channels }, samples))
+            Ok((
+                Reply::Output {
+                    channels,
+                    latency_frames,
+                },
+                samples,
+            )) if samples.len() == usize::from(channels) * frames => {
+                copy_output(audio, channels, &samples);
+                // The graph notices the new value before its next block.
+                if let Some(latency_frames) = latency_frames {
+                    self.latency_frames = latency_frames;
+                }
+            }
+            Ok((Reply::RestartFailed { channels, detail }, samples))
                 if samples.len() == usize::from(channels) * frames =>
             {
-                for (channel, rendered) in audio.outputs.iter_mut().zip(samples.chunks(frames)) {
-                    let n = frames.min(channel.len());
-                    channel[..n].copy_from_slice(&rendered[..n]);
-                }
-                for channel in audio.outputs.iter_mut().skip(usize::from(channels)) {
-                    let n = frames.min(channel.len());
-                    channel[..n].fill(0.0);
-                }
+                copy_output(audio, channels, &samples);
+                self.fail(IsolationError::Restart { detail });
             }
             Ok(_) => {
                 let error = self.protocol_failure("unexpected reply to a block");
@@ -815,7 +851,19 @@ pub fn serve_plugin_host(
                     },
                 );
                 let channels = u16::try_from(outputs).unwrap_or(u16::MAX);
-                reply(&mut output, &Reply::Output { channels }, &rendered)?;
+                // A restart the plugin asked for is served between blocks,
+                // and its new latency travels with the block's audio.
+                let message = match host.restart_pending_in_place() {
+                    Ok(restarts) => Reply::Output {
+                        channels,
+                        latency_frames: restarts.last().map(|r| r.to_frames),
+                    },
+                    Err(error) => Reply::RestartFailed {
+                        channels,
+                        detail: format!("{:?}", PluginError::Host(error)),
+                    },
+                };
+                reply(&mut output, &message, &rendered)?;
             }
             Request::InitialParams { values } => {
                 kernel.set_initial_params(&values);
@@ -862,3 +910,7 @@ pub fn serve_plugin_host_stdio(
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod P_plugins_isolation;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod W_clap_restart;
