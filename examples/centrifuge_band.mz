@@ -80,7 +80,7 @@ override chorus#2 / gtr_rhythm [bars 7..9] {
   }
 }
 
-track kit = drums_main -> synth.drums ()
+track kit = drums_main -> synth.drums()
   -> [hp(28Hz), comp(thresh = -12dB, ratio = 3.0)] -> band_bus @ -2.0dB
 track gtr = gtr_rhythm -> sampler.clean_strat(voice_mode = PolyLegato)
   -> [hp(85Hz), amp.crunch(gain = 42%)] -> band_bus @ -4.5dB

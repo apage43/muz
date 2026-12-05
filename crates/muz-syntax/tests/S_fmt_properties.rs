@@ -191,35 +191,13 @@ fn s_fmt_every_shipped_file_keeps_its_meaning_and_is_a_fixed_point_after_one_pas
             would_change.push(label);
         }
     }
-    // Every other shipped file must already be exactly what `mz fmt` writes, so a
-    // layout regression in the formatter (or an unformatted edit) fails here.
-    let unexpected: Vec<&String> = would_change
-        .iter()
-        .filter(|l| !PENDING_REFORMAT.contains(&l.as_str()))
-        .collect();
+    // Every shipped file must already be exactly what `mz fmt` writes, so a layout
+    // regression in the formatter (or an unformatted edit) fails here.
     assert!(
-        unexpected.is_empty(),
-        "shipped files not in canonical `mz fmt` layout: {unexpected:?}"
+        would_change.is_empty(),
+        "shipped files not in canonical `mz fmt` layout: {would_change:?}"
     );
-    for done in PENDING_REFORMAT
-        .iter()
-        .filter(|p| !would_change.iter().any(|l| l == *p))
-    {
-        eprintln!("fmt: {done} is now canonical; remove it from PENDING_REFORMAT");
-    }
 }
-
-/// Shipped files known not to be in canonical layout yet, awaiting one
-/// `mz fmt std packs examples` pass (the formatter itself is verified on them
-/// above). Empty this list when that pass lands.
-const PENDING_REFORMAT: &[&str] = &[
-    // `synth.drums ()` is written `synth.drums()`.
-    "examples/centrifuge_band.mz",
-    "examples/midnight_arpeggio.mz",
-    "examples/polyrhythm_etude/drums.mz",
-    // A record table whose hand-aligned column padding collapses to single spaces.
-    "std/strings.mz",
-];
 
 #[test]
 fn s_fmt_whitespace_perturbed_shipped_files_keep_their_meaning() {

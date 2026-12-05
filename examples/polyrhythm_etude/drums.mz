@@ -54,5 +54,5 @@ override chorus#2 / kit [bars 7..9] {
   }
 }
 
-track drums = kit -> synth.drums ()
+track drums = kit -> synth.drums()
   -> [hp(30Hz), comp(thresh = -12dB, ratio = 3.2)] -> band_bus @ -2.0dB

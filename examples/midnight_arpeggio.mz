@@ -93,7 +93,7 @@ part arp in chorus : Poly {
   with gate(58%), humanize(time = 3ms, vel = 6%)
 }
 
-track drums_trk = beat -> synth.drums ()
+track drums_trk = beat -> synth.drums()
   -> [hp(28Hz), comp(thresh = -11dB, ratio = 3.2)] -> master @ -1.5dB
 track bass_trk = bassline -> pulse_bass(cutoff = 620Hz, drive = 28%)
   -> [hp(32Hz), comp(thresh = -14dB, ratio = 4.0)] -> synth_bus @ -3.0dB
