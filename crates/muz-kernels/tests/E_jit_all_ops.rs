@@ -77,12 +77,6 @@ fn variant(op: &PatchOp) -> &'static str {
 }
 const VARIANTS: usize = 53;
 
-/// The variant that streams sample data. Compiled code calls the interpreter
-/// for it and for nothing else.
-fn interpreted(op: &PatchOp) -> bool {
-    matches!(op, PatchOp::ZoneReader { .. })
-}
-
 struct Build {
     p: PatchProgram,
 }
@@ -1312,30 +1306,18 @@ fn every_variant_matches_the_interpreter() {
 }
 
 #[test]
-fn only_the_sample_reader_calls_the_interpreter() {
+fn no_instruction_calls_the_interpreter() {
     let dir = tempfile::tempdir().unwrap();
     let mut native = BTreeSet::new();
     for case in cases(dir.path()) {
-        let expected = case.program.ops.iter().filter(|op| interpreted(op)).count();
         let report = PatchJitKernel::new(ID, RATE, case.program.clone())
             .unwrap_or_else(|e| panic!("{}: {e:?}", case.name))
             .jit_report();
-        assert_eq!(report.interpreted_ops, expected, "{}", case.name);
-        assert_eq!(
-            report.native_ops,
-            case.program.ops.len() - expected,
-            "{}",
-            case.name
-        );
-        native.extend(
-            case.program
-                .ops
-                .iter()
-                .filter(|op| !interpreted(op))
-                .map(variant),
-        );
+        assert_eq!(report.interpreted_ops, 0, "{}", case.name);
+        assert_eq!(report.native_ops, case.program.ops.len(), "{}", case.name);
+        native.extend(case.program.ops.iter().map(variant));
     }
-    assert_eq!(native.len(), VARIANTS - 1, "native variants: {native:?}");
+    assert_eq!(native.len(), VARIANTS, "native variants: {native:?}");
 }
 
 // Friction constants are resolved with `clamp`, which a NaN bound would turn
