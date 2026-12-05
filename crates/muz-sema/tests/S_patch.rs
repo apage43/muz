@@ -335,7 +335,7 @@ fn duplicate_names_and_second_out_are_errors() {
     let src = wrap("  let amt = 0.2\n  out stereo(osc.saw(note.freq) * amt)");
     expect_one(&src, "E0241", "`amt`");
     let src = wrap("  node o = osc.saw(note.freq)\n  out stereo(o)\n  out stereo(osc.sine(2Hz))");
-    expect_one(&src, "E0242", "second");
+    expect_one(&src, "E0242", "only have one `out`");
 }
 
 #[test]

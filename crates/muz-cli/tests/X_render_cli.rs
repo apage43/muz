@@ -129,7 +129,10 @@ fn X_render_a_crashing_plugin_fails_the_render_and_mz_exits_normally() {
     assert_eq!(out.status.code(), Some(4), "{stdout}\n{stderr}");
     assert_eq!(count(&stderr, "error[E0532]"), 1, "{stderr}");
     assert!(stderr.contains("isolated plugin host"), "{stderr}");
-    assert!(stderr.contains("Crashed"), "{stderr}");
+    assert!(
+        stderr.contains("plugin host process exited unexpectedly"),
+        "{stderr}"
+    );
     assert!(!p.path("crash.wav").exists());
 }
 
@@ -275,7 +278,7 @@ fn X_render_a_reference_of_another_length_is_named_as_such() {
     assert!(!run.ok, "{}", run.all());
     assert!(
         run.all()
-            .contains("the reference is 100800 frames long and the render 120000"),
+            .contains("the reference is 100800 frames long, but the render is 120000 frames"),
         "{}",
         run.all()
     );

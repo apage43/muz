@@ -734,11 +734,15 @@ impl PatternNote {
                     "pitch",
                     v,
                     &[DimHint::Pitch],
-                    "a pitch or a MIDI note number",
+                    "a pitch or a plain MIDI note number",
                 )?),
             };
             let Some(midi) = midi else {
-                return Err(wrong_kind("pitch", "a pitch or a MIDI note number", v));
+                return Err(wrong_kind(
+                    "pitch",
+                    "a pitch or a plain MIDI note number",
+                    v,
+                ));
             };
             let unchanged_degree = fallback.is_some_and(|f| {
                 matches!(f.pitch, PitchSpec::Degree { .. }) && f.midi_in_key(key) == midi
@@ -821,7 +825,7 @@ impl PatternNote {
             };
         }
         if let Some(v) = rec.get("seed") {
-            const SEED: &str = "a whole number from 0";
+            const SEED: &str = "a non-negative whole number";
             out.vocal.seed = match v {
                 Value::Null => None,
                 v => {
@@ -881,12 +885,12 @@ impl PatternNote {
                 _ => None,
             };
             let Value::List(ccs) = v else {
-                return Err(wrong_kind("cc", "a list of [controller, value] pairs", v));
+                return Err(wrong_kind("cc", "a list of `[controller, value]` pairs", v));
             };
             out.cc = ccs
                 .iter()
                 .map(|item| {
-                    pair(item).ok_or_else(|| wrong_kind("cc", "a [controller, value] pair", item))
+                    pair(item).ok_or_else(|| wrong_kind("cc", "a `[controller, value]` pair", item))
                 })
                 .collect::<Result<_, _>>()?;
         }
@@ -895,7 +899,7 @@ impl PatternNote {
                 "bend",
                 v,
                 &[DimHint::Semitones],
-                "an interval (`st`) or a plain number of semitones",
+                "an interval (`st`, `c`) or a plain number of semitones",
             )?;
             out.bend = if f.abs() > 1e-6 { Some(f as f32) } else { None };
         }
@@ -904,7 +908,7 @@ impl PatternNote {
                 Value::Null => None,
                 v => match v.as_pitch_midi() {
                     Some(k) => Some(k.round().clamp(0.0, 127.0) as u8),
-                    None => return Err(wrong_kind("ks", "a pitch or a MIDI note number", v)),
+                    None => return Err(wrong_kind("ks", "a pitch or a plain MIDI note number", v)),
                 },
             };
         }
@@ -2152,7 +2156,7 @@ impl Evaluator {
         match base_val {
             Value::Module(m) => match m.get(field) {
                 Some(v) => Ok(v.clone()),
-                None => Err(format!("symbol `{field}` not found in imported module")),
+                None => Err(format!("symbol `{field}` not found in module")),
             },
             Value::Record(r) => match r.get(field) {
                 Some(v) => Ok(v.clone()),
@@ -3115,7 +3119,7 @@ impl Evaluator {
                             let r = self.fail(EvalErrorKind::ArgumentType {
                                 callee: name,
                                 name: k.clone(),
-                                expected: "Poly, Mono, MonoLegato or PolyLegato",
+                                expected: "`Poly`, `Mono`, `MonoLegato` or `PolyLegato`",
                                 found: v.type_name(),
                             });
                             return self.at_arg(r, value_at);
@@ -3479,7 +3483,7 @@ impl Evaluator {
                                 return self.fail(EvalErrorKind::ArgumentType {
                                     callee: "pattern.map_notes".to_owned(),
                                     name: "function result".to_owned(),
-                                    expected: "a note record or null",
+                                    expected: "a note record or `null`",
                                     found: other.type_name(),
                                 });
                             }
@@ -3550,7 +3554,7 @@ impl Evaluator {
                                 return self.fail(EvalErrorKind::ArgumentType {
                                     callee: "pattern.flat_map_notes".to_owned(),
                                     name: "function result".to_owned(),
-                                    expected: "note records, a pattern or null",
+                                    expected: "note records, a pattern or `null`",
                                     found: other.type_name(),
                                 });
                             }
@@ -4250,13 +4254,16 @@ impl Evaluator {
                 "a plain number, a ratio (`%`) or a pitch",
             )),
             "midi_to_hz" => Some((&[DimHint::Pitch], "a pitch or a plain MIDI note number")),
-            "hz_to_midi" => Some((&[DimHint::Hz], "a frequency (`Hz`) or a plain number of Hz")),
+            "hz_to_midi" => Some((
+                &[DimHint::Hz],
+                "a frequency (`Hz`, `kHz`) or a plain number of Hz",
+            )),
             "db_to_lin" | "gain_of" => {
                 Some((&[DimHint::Db], "a level in `dB` or a plain number of dB"))
             }
             "detune" => Some((
                 &[DimHint::Semitones],
-                "an interval (`st`, `c`) or a plain number of cents",
+                "an interval (`c`, `st`) or a plain number of cents",
             )),
             _ => None,
         };
@@ -4499,7 +4506,7 @@ impl Evaluator {
                     }
                     None => {
                         return Err(
-                            "`curve` expects a list of `[position, value]` points".to_owned()
+                            "`curve` expects a list of `[position, value]` pairs".to_owned()
                         );
                     }
                 }
@@ -4578,8 +4585,8 @@ impl Evaluator {
                         return self.fail(EvalErrorKind::ArgumentType {
                             callee: name.to_owned(),
                             name: "interp".to_owned(),
-                            expected: "linear, smooth or step",
-                            found: "another string",
+                            expected: "`linear`, `smooth` or `step`",
+                            found: "an unrecognized string",
                         });
                     }
                 };
@@ -6193,7 +6200,9 @@ impl Evaluator {
                 Value::Null => *voice_mode = None,
                 _ => match parse_voice_mode(v) {
                     Some(mode) => *voice_mode = Some(mode),
-                    None => return self.fail(mismatch("Poly, Mono, MonoLegato or PolyLegato")),
+                    None => {
+                        return self.fail(mismatch("`Poly`, `Mono`, `MonoLegato` or `PolyLegato`"));
+                    }
                 },
             },
             "sidechain" => {
@@ -6749,7 +6758,7 @@ impl Evaluator {
                     return self.fail(EvalErrorKind::ArgumentType {
                         callee: "sampler.sfz".to_owned(),
                         name: format!("argument {}", i + 1),
-                        expected: "one `.sfz` path and an options record",
+                        expected: "a single `.sfz` path string or an options record",
                         found: other.type_name(),
                     });
                 }
@@ -7109,7 +7118,7 @@ impl Evaluator {
                 None => {
                     return self.fail(wrong(
                         "voice_mode",
-                        "Poly, Mono, MonoLegato or PolyLegato",
+                        "`Poly`, `Mono`, `MonoLegato` or `PolyLegato`",
                         v,
                     ));
                 }
@@ -7952,7 +7961,7 @@ impl Evaluator {
                                         };
                                         frame.bind(
                                             a.value.span,
-                                            wrong("fermata", "one number of at least 1", found),
+                                            wrong("fermata", "one number >= 1", found),
                                         )?;
                                         None
                                     }
@@ -8300,7 +8309,7 @@ fn format_template(template: &str, args: &[Value]) -> Result<String, EvalErrorKi
                 let Some(arg) = args.get(used) else {
                     return Err(EvalErrorKind::MissingArgument {
                         callee: "format".to_owned(),
-                        name: format!("argument {}", used + 1),
+                        name: format!("placeholder {}", used + 1),
                     });
                 };
                 used += 1;
@@ -8310,11 +8319,11 @@ fn format_template(template: &str, args: &[Value]) -> Result<String, EvalErrorKi
                     let digits = spec
                         .strip_prefix(":.")
                         .and_then(|d| d.parse::<usize>().ok())
-                        .ok_or_else(|| malformed("another placeholder"))?;
+                        .ok_or_else(|| malformed("an unsupported placeholder"))?;
                     let Value::Num { value, dim } = *arg else {
                         return Err(EvalErrorKind::ArgumentType {
                             callee: "format".to_owned(),
-                            name: format!("argument {used}"),
+                            name: format!("placeholder {used}"),
                             expected: "a number",
                             found: arg.type_name(),
                         });

@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 /// `mz render` arguments.
 #[derive(Debug, clap::Args)]
 pub(crate) struct RenderCmd {
+    /// Path to a `.mz` piece or part file, or piece directory
     path: PathBuf,
+    /// Output WAV file path (default: `<piece>.wav`)
     #[arg(short, long)]
     out: Option<PathBuf>,
     /// Render one section (e.g. `chorus#2`, or a name that occurs once),
@@ -29,15 +31,14 @@ pub(crate) struct RenderCmd {
     /// Re-synthesize vocals and re-render external plugins instead of reading their caches
     #[arg(long)]
     fresh: bool,
-    /// Audition the section from a cold start one second before it instead of rendering
+    /// Audition `--section` from a cold start one second before it instead of rendering
     /// it exactly: earlier notes are re-attacked and earlier tails are missing
     #[arg(long, requires = "section")]
     preview: bool,
     /// Override export tail duration in seconds (defaults to piece `tail` declaration, or automatic silence detection)
     #[arg(long)]
     tail: Option<f64>,
-    /// When the external vocal backend is unavailable, sing vocal parts with the
-    /// built-in voice instead of failing; the output says the render used it
+    /// Fall back to the built-in voice when the external vocal backend is unavailable (noted in the output)
     #[arg(long)]
     allow_vocal_fallback: bool,
     #[command(flatten)]
@@ -282,7 +283,7 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
     if let Some(tail) = args.tail {
         if !(tail.is_finite() && tail >= 0.0) {
             return Err(usage(format!(
-                "`--tail` must be a non-negative number of seconds, got {tail}"
+                "`--tail` must be a non-negative number of seconds, found {tail}"
             )));
         }
         topo.spine.tail_s = Some(tail);

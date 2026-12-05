@@ -19,12 +19,12 @@ pub(crate) enum ImportCommand {
 
 #[derive(Debug, Args)]
 pub(crate) struct MidiImportArgs {
-    /// The `.mid` file to read
+    /// Path to the `.mid` file to read
     file: PathBuf,
     /// Name of the part to write
     #[arg(long)]
     part: String,
-    /// The piece the part is for (a `.mz` file or a piece directory)
+    /// Path to the target `.mz` piece file or piece directory
     #[arg(long, default_value = ".")]
     piece: PathBuf,
     /// Track chunk to read, counted from 0 (default: the only track with notes)
@@ -123,7 +123,7 @@ fn issue_line(issue: &PartImportIssue) -> String {
 
 fn error_text(error: &PartImportError) -> String {
     match error {
-        PartImportError::InvalidPartName { name } => format!("`{name}` is not a part name"),
+        PartImportError::InvalidPartName { name } => format!("`{name}` is not a valid part name"),
         PartImportError::PartExists { name } => {
             format!("the piece already declares part `{name}`")
         }
@@ -169,7 +169,7 @@ fn error_text(error: &PartImportError) -> String {
 
 fn run_import_midi(args: &MidiImportArgs) -> Result<String> {
     let smf = read_smf_file(&args.file)
-        .with_context(|| format!("cannot read {}", args.file.display()))?;
+        .with_context(|| format!("cannot read `{}`", args.file.display()))?;
     let ws = crate::compile_or_report(&args.piece)?;
     let imported = import_part(
         &smf,
@@ -197,12 +197,12 @@ fn run_import_midi(args: &MidiImportArgs) -> Result<String> {
     {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            bail!("{} already exists", out.display())
+            bail!("output file `{}` already exists", out.display())
         }
-        Err(e) => return Err(e).with_context(|| format!("cannot write {}", out.display())),
+        Err(e) => return Err(e).with_context(|| format!("cannot write `{}`", out.display())),
     };
     file.write_all(imported.source.as_bytes())
-        .with_context(|| format!("cannot write {}", out.display()))?;
+        .with_context(|| format!("cannot write `{}`", out.display()))?;
     Ok(format!(
         "wrote part `{}` ({} notes from track {}) to {}",
         args.part,

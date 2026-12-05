@@ -31,7 +31,7 @@ pub(crate) fn run(
         .map_err(|e| anyhow!("unknown external plugin `{alias_or_path}`: {e}"))?;
     if !resolved.path.exists() {
         bail!(
-            "external plugin `{alias_or_path}`: {} does not exist",
+            "external plugin `{alias_or_path}` path does not exist: {}",
             resolved.path.display()
         );
     }
@@ -52,7 +52,7 @@ pub(crate) fn run(
         PluginFormat::Vst3 => "VST3",
     };
     Ok(format!(
-        "wrote the {}-byte {format} state of `{alias_or_path}` ({}) to {}",
+        "wrote {}-byte {format} state of `{alias_or_path}` ({}) to {}",
         state.len(),
         resolved.path.display(),
         out.display()
@@ -67,10 +67,10 @@ pub(crate) fn capture(
 ) -> Result<Vec<u8>> {
     if let Some(path) = load {
         host.load_state_file(handle, path)
-            .map_err(|e| anyhow!("the plugin refused the state in {}: {e}", path.display()))?;
+            .map_err(|e| anyhow!("the plugin refused the state in `{}`: {e}", path.display()))?;
     }
     host.save_state(handle)
-        .map_err(|e| anyhow!("the plugin did not save its state: {e}"))
+        .map_err(|e| anyhow!("the plugin failed to save its state: {e}"))
 }
 
 /// Writes `bytes` beside `out` and renames them over it, so `out` is never half written (and
@@ -83,12 +83,12 @@ fn write_atomically(out: &Path, bytes: &[u8]) -> Result<()> {
     let name = out
         .file_name()
         .and_then(|n| n.to_str())
-        .with_context(|| format!("`{}` is not a file name", out.display()))?;
+        .with_context(|| format!("`{}` has no file name", out.display()))?;
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes).with_context(|| format!("cannot write {}", tmp.display()))?;
+    std::fs::write(&tmp, bytes).with_context(|| format!("failed writing `{}`", tmp.display()))?;
     std::fs::rename(&tmp, out).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        anyhow!("cannot write {}: {e}", out.display())
+        anyhow!("failed writing `{}`: {e}", out.display())
     })
 }
 

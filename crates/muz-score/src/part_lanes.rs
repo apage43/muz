@@ -73,7 +73,7 @@ pub(crate) fn lower_part_lanes(
                     file: at.0.clone(),
                     span: at.1,
                     message: format!(
-                        "part `{part_id}` has two lanes `{}` that both start on beat {}; a lane takes over from another only where it starts later",
+                        "part `{part_id}` has two `{}` lanes starting on beat {}; a lane can only take over from another at a later beat",
                         next.name,
                         start.0 as f64 / CANONICAL_PPQ as f64
                     ),
@@ -227,7 +227,7 @@ fn no_target(
     let hint = if params.is_empty() {
         String::new()
     } else {
-        format!("; their parameters: {}", params.join(", "))
+        format!("; available parameters: {}", params.join(", "))
     };
     Diagnostic {
         code: LANE_WITHOUT_TARGET.to_owned(),
@@ -235,7 +235,7 @@ fn no_target(
         file: file.clone(),
         span: *span,
         message: format!(
-            "track `{track}` plays part `{part}`, whose lane `{}` drives nothing: no device of the track ({}) has a parameter `{}`{hint}",
+            "track `{track}` plays part `{part}`, whose lane `{}` has no target: no device on the track ({}) has parameter `{}`{hint}",
             lane.name,
             devices.join(", "),
             lane.name

@@ -280,19 +280,24 @@ impl fmt::Display for StoreError {
         let code = self.code();
         match self {
             Self::InvalidId { id } => {
-                write!(f, "{code}: `{id}` is not a record id (a 26-character ULID)")
+                write!(
+                    f,
+                    "{code}: `{id}` is not a valid record id (expected a 26-character ULID)"
+                )
             }
-            Self::NotStaged { id } => write!(f, "{code}: change {id} is not staged"),
-            Self::Superseded { id, by } => write!(f, "{code}: change {id} was replaced by {by}"),
-            Self::Discarded { id } => write!(f, "{code}: change {id} was discarded"),
+            Self::NotStaged { id } => write!(f, "{code}: change `{id}` is not staged"),
+            Self::Superseded { id, by } => {
+                write!(f, "{code}: change `{id}` was replaced by `{by}`")
+            }
+            Self::Discarded { id } => write!(f, "{code}: change `{id}` was discarded"),
             Self::RecordExists { id } => {
                 write!(
                     f,
                     "{code}: record {id} already exists with different contents"
                 )
             }
-            Self::SameId { id } => write!(f, "{code}: replacement for {id} needs a new id"),
-            Self::UnknownRequest { request } => write!(f, "{code}: no request {request}"),
+            Self::SameId { id } => write!(f, "{code}: replacement for `{id}` needs a new id"),
+            Self::UnknownRequest { request } => write!(f, "{code}: unknown request `{request}`"),
             Self::UnknownCandidate {
                 request,
                 candidate,
@@ -313,10 +318,14 @@ impl fmt::Display for StoreError {
             }
             Self::AmbiguousAnchor { anchor, files } => {
                 let files: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
-                write!(f, "{code}: `{anchor}` is declared in {}", files.join(", "))
+                write!(
+                    f,
+                    "{code}: `{anchor}` is declared in multiple files: {}",
+                    files.join(", ")
+                )
             }
             Self::InvalidAnchor { file, diagnostics } if diagnostics.is_empty() => {
-                write!(f, "{code}: {} is not UTF-8", file.display())
+                write!(f, "{code}: `{}` is not valid UTF-8", file.display())
             }
             Self::InvalidAnchor { file, diagnostics } => write!(
                 f,

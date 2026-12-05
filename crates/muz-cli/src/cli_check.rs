@@ -28,11 +28,12 @@ use std::path::{Path, PathBuf};
 /// `mz check` arguments.
 #[derive(Debug, clap::Args)]
 pub(crate) struct CheckCmd {
+    /// Path to a `.mz` piece or part file, or piece directory
     path: PathBuf,
-    /// Render audio through the exact RenderHorizon graph and run acoustic checks
+    /// Render audio and run acoustic check rules
     #[arg(long)]
     audio: bool,
-    /// Limit acoustic check rendering to a specific section (e.g. `chorus#1`); implies `--audio`
+    /// Render and check one section (e.g. `chorus#1`); implies `--audio`
     #[arg(long)]
     section: Option<String>,
     /// Compare metrics against a saved JSON baseline; implies `--audio`
@@ -41,15 +42,13 @@ pub(crate) struct CheckCmd {
     /// Save computed metrics as a JSON baseline; implies `--audio`
     #[arg(long)]
     save_baseline: Option<PathBuf>,
-    /// Emit structured JSON metrics instead of a human-readable summary/table
+    /// Print check metrics as JSON
     #[arg(long)]
     json: bool,
-    /// Reference recording that `stem_null` rules on TARGET compare against
-    /// (repeatable); implies `--audio`
+    /// Compare `stem_null` rules on TARGET against a reference WAV file (repeatable); implies `--audio`
     #[arg(long = "reference", value_name = "TARGET=WAV")]
     references: Vec<String>,
-    /// When the external vocal backend is unavailable, sing vocal parts with the
-    /// built-in voice instead of failing; the report says the render used it
+    /// Fall back to the built-in voice when the external vocal backend is unavailable (noted in the report)
     #[arg(long)]
     allow_vocal_fallback: bool,
     #[command(flatten)]
@@ -76,7 +75,7 @@ pub(crate) fn run(cmd: CheckCmd) -> Result<()> {
     let (report, failed) = run_check_with_options(&cmd.path, &opts)?;
     println!("{report}");
     if failed {
-        return Err(check_failed("one or more verification checks failed"));
+        return Err(check_failed("one or more checks failed"));
     }
     Ok(())
 }

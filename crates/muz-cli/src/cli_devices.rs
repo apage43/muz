@@ -12,12 +12,15 @@ use std::path::PathBuf;
 pub(crate) enum DevicesCommand {
     /// List all built-in devices with categories and parameter names
     List {
+        /// Print the built-in device list as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Inspect a built-in device ID or an external CLAP/VST3 plugin alias or path
+    /// Inspect a built-in device id or an external CLAP/VST3 plugin alias or path
     Inspect {
+        /// Built-in device id (e.g. `eq.param`) or external plugin alias or path
         alias_or_path: String,
+        /// Print device or plugin parameters as JSON
         #[arg(long)]
         json: bool,
         #[command(flatten)]
@@ -25,14 +28,15 @@ pub(crate) enum DevicesCommand {
     },
     /// Write the state an external CLAP/VST3 plugin saves (for a project `state = "..."` file)
     State {
+        /// External CLAP/VST3 plugin alias or path
         alias_or_path: String,
-        /// Plugin id (CLAP) or class id (VST3) inside the module; overrides the alias's
+        /// Override the plugin id (CLAP) or class id (VST3) inside the module
         #[arg(long = "class")]
         class: Option<String>,
         /// Load this state file into the plugin first, so the plugin checks and re-saves it
         #[arg(long)]
         load: Option<PathBuf>,
-        /// Where to write the state
+        /// Write the plugin state to this file
         #[arg(short, long)]
         out: PathBuf,
     },

@@ -158,7 +158,7 @@ fn kernel_diagnostic(err: &KernelError, file: String, span: ByteSpan) -> Diagnos
         (
             MISSING_ASSET_CODE,
             DiagnosticSeverity::Warning,
-            format!("{err}; it is not on this machine, so `mz render` fails until it is"),
+            format!("{err}; not present on this machine, so `mz render` will fail until it is"),
         )
     } else {
         (
@@ -196,7 +196,7 @@ fn plugin_diagnostic(
             MISSING_ASSET_CODE,
             DiagnosticSeverity::Warning,
             format!(
-                "external plugin `{reference}` on `{}` is not installed on this machine ({err}), so `mz render` fails until it is",
+                "external plugin `{reference}` on `{}` is not installed on this machine ({err}); `mz render` will fail until it is installed",
                 dev.path
             ),
         )

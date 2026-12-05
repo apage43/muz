@@ -214,7 +214,34 @@ pub enum Muz2Error {
 
 impl fmt::Display for Muz2Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self, f)
+        match self {
+            Self::State(e) => write!(f, "{e}"),
+            Self::WrongPluginKind { type_id } => {
+                write!(f, "device `{type_id}` does not match this plugin kind")
+            }
+            Self::InvalidSampleRate => f.write_str("invalid sample rate"),
+            Self::Snapshot(e) => match e {
+                SnapshotError::UnsupportedByKernel => {
+                    f.write_str("snapshot is not supported by this device")
+                }
+                SnapshotError::BufferTooSmall { required_bytes } => {
+                    write!(
+                        f,
+                        "snapshot buffer is too small (needs {required_bytes} bytes)"
+                    )
+                }
+                SnapshotError::InvalidMagicOrVersion => {
+                    f.write_str("invalid snapshot header or unsupported version")
+                }
+                SnapshotError::SampleRateMismatch { expected, found } => write!(
+                    f,
+                    "snapshot sample rate mismatch: expected {expected} Hz, found {found} Hz"
+                ),
+                SnapshotError::CorruptPayload => f.write_str("snapshot payload is corrupt"),
+            },
+            Self::CorruptSnapshot => f.write_str("corrupt plugin snapshot"),
+            Self::Kernel(e) => write!(f, "{e}"),
+        }
     }
 }
 

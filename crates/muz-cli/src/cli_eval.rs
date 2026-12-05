@@ -19,9 +19,11 @@ use std::path::{Path, PathBuf};
 /// `mz eval` arguments.
 #[derive(Debug, clap::Args)]
 pub(crate) struct EvalCmd {
+    /// Path to a `.mz` piece or part file, or piece directory
     path: PathBuf,
-    /// Print the value of this expression, evaluated in the piece's file
+    /// Evaluate and print this `.mz` expression in the target file
     expr: Option<String>,
+    /// Print the evaluated piece or expression value as JSON
     #[arg(long)]
     json: bool,
 }

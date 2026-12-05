@@ -147,5 +147,8 @@ fn X_cli_an_unusable_cache_is_a_reason_not_a_silent_miss() {
         },
     )
     .unwrap_err();
-    assert!(why.contains("cannot write the built-in copy"), "{why}");
+    assert!(
+        why.contains("cannot write embedded library module"),
+        "{why}"
+    );
 }

@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 /// `mz stems` arguments.
 #[derive(Debug, clap::Args)]
 pub(crate) struct StemsCmd {
+    /// Path to a `.mz` piece or part file, or piece directory
     path: PathBuf,
+    /// Output directory for exported stems (default: `<piece_root>/stems`)
     #[arg(short, long)]
     out_dir: Option<PathBuf>,
     /// Also export bus output stems (`bus_<id>.wav` and `bus_<id>.wv`) alongside track stems
@@ -33,8 +35,7 @@ pub(crate) struct StemsCmd {
     /// File format of each stem
     #[arg(long, value_enum, default_value_t = StemFormat::Both)]
     format: StemFormat,
-    /// When the external vocal backend is unavailable, sing vocal parts with the
-    /// built-in voice instead of failing; the output says the render used it
+    /// Fall back to the built-in voice when the external vocal backend is unavailable (noted in the output)
     #[arg(long)]
     allow_vocal_fallback: bool,
     #[command(flatten)]
@@ -63,11 +64,11 @@ pub(crate) fn run(cmd: StemsCmd) -> Result<()> {
 /// Audio formats `mz stems` writes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum StemFormat {
-    /// WAV (32-bit float unless `--bit-depth` says otherwise).
+    /// WAV (32-bit float unless `--bit-depth` says otherwise)
     Wav,
-    /// Lossless 32-bit float WavPack.
+    /// Lossless 32-bit float WavPack
     Wavpack,
-    /// Both, side by side.
+    /// Both WAV and WavPack, side by side
     #[default]
     Both,
 }

@@ -99,7 +99,7 @@ fn X_cli_changes_list_rebase_and_discard_stale_records() {
     assert_eq!(list(root, false, false).unwrap(), "staged changes: (none)");
     assert_eq!(
         rebase(root, &no_daemon(root)).unwrap(),
-        "no staged change needed rebasing"
+        "no staged changes needed rebasing"
     );
     let history = list(root, true, false).unwrap();
     assert!(history.starts_with("changes (4)"), "{history}");

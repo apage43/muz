@@ -200,7 +200,7 @@ fn render_job(root: &Path, job: &RenderJob) -> Result<DaemonResponse> {
         return Ok(DaemonResponse::Error {
             code: ErrorCode::SourcesChanged.as_str().into(),
             message: format!(
-                "the worker read sources with digest {digest}, the client compiled {}",
+                "worker read source digest `{digest}`, but client compiled `{}`",
                 job.source_digest
             ),
         });

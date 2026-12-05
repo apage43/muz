@@ -28,7 +28,7 @@ impl Evaluator {
                 return self.fail(EvalErrorKind::ArgumentType {
                     callee: callee.to_owned(),
                     name: "name".to_owned(),
-                    expected: "a parameter name such as \"air\"",
+                    expected: "a parameter name such as `\"air\"`",
                     found: super::value_kind(other),
                 });
             }

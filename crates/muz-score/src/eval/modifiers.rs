@@ -55,9 +55,9 @@ impl Arg {
         match self {
             Self::Seconds => "a time (`ms`, `s`) or a plain number of seconds",
             Self::Beats => "a duration in `beats` or a plain number of beats",
-            Self::Hz => "a frequency (`Hz`) or a plain number of Hz",
+            Self::Hz => "a frequency (`Hz`, `kHz`) or a plain number of Hz",
             Self::Cents => "an interval (`c`, `st`) or a plain number of cents",
-            Self::Semitones => "an interval (`st`) or a plain number of semitones",
+            Self::Semitones => "an interval (`st`, `c`) or a plain number of semitones",
             Self::Ratio(..) => "a ratio (`%`) or a plain number",
             Self::Count(..) => "a whole number",
         }

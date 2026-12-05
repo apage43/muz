@@ -226,13 +226,16 @@ impl std::fmt::Display for ModifierError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotAModifier { found } => {
-                write!(f, "`with` item is {found}, not a modifier")
+                write!(f, "`with` expects a modifier, found {found}")
             }
             Self::UnknownSynthOption { name } => {
-                write!(f, "`with` record has no vocal synthesis option `{name}`")
+                write!(
+                    f,
+                    "unknown vocal synthesis option `{name}` in `with` record"
+                )
             }
             Self::InvalidFunction { reason } => {
-                write!(f, "performance function is malformed: {reason}")
+                write!(f, "invalid performance function: {reason}")
             }
             Self::OutOfRange {
                 modifier,

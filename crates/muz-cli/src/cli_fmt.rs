@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 /// `mz fmt` arguments.
 #[derive(Debug, clap::Args)]
 pub(crate) struct FmtCmd {
+    /// Check formatting without modifying files (exits non-zero if any file differs)
     #[arg(long)]
     check: bool,
+    /// Paths to `.mz` files or directories to format (default: `.`)
     paths: Vec<PathBuf>,
 }
 

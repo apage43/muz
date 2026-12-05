@@ -793,7 +793,7 @@ pub(crate) fn build_session_topology(
                 file: sc_file,
                 span: sc_span,
                 message: format!(
-                    "unresolved sidechain target `{src_name}` (no declared track or bus with that name); available tracks: [{}]; available buses: [{}]",
+                    "unknown sidechain target `{src_name}` (no track or bus with that name); available tracks: [{}]; available buses: [{}]",
                     available_tracks.join(", "),
                     available_buses.join(", ")
                 ),
@@ -812,7 +812,7 @@ pub(crate) fn build_session_topology(
                 file: mk.clone(),
                 span: auto.span,
                 message: format!(
-                    "automation target `{}` must include a device/track and parameter name",
+                    "automation target `{}` must include a device or track and a parameter name",
                     full_path.join(".")
                 ),
             });
@@ -936,7 +936,7 @@ pub(crate) fn build_session_topology(
                     file: mk.clone(),
                     span: auto.span,
                     message: format!(
-                        "ambiguous automation target `{}`: rack devices named `{}` at {}; give each an `id`",
+                        "ambiguous automation target `{}`: multiple rack devices named `{}` at {}; give each a unique `.id(...)`",
                         full_path.join("."),
                         full_path[full_path.len() - 2],
                         rack_ambiguous.join(", ")
@@ -979,7 +979,7 @@ pub(crate) fn build_session_topology(
                 file: mk.clone(),
                 span: auto.span,
                 message: format!(
-                    "unmatched automation target `{}` (no device `{}` found){hint}",
+                    "unknown automation target `{}` (no device `{}`){hint}",
                     full_path.join("."),
                     node_prefix
                 ),
@@ -1057,7 +1057,7 @@ pub(crate) fn build_session_topology(
                         file: mk.clone(),
                         span: auto.span,
                         message: format!(
-                            "automation target `{}` lies past the parameters a rack can address",
+                            "automation target `{}` exceeds the maximum number of parameters a rack can address",
                             full_path.join(".")
                         ),
                     });
@@ -1309,7 +1309,7 @@ pub(crate) fn build_session_topology(
                         severity: DiagnosticSeverity::Error,
                         file: mk.clone(),
                         span: md.window.span,
-                        message: format!("error evaluating `mute` window: {msg}"),
+                        message: format!("cannot evaluate `mute` window: {msg}"),
                     });
                     continue;
                 }
@@ -1346,7 +1346,7 @@ pub(crate) fn build_session_topology(
                         file: mk.clone(),
                         span: md.span,
                         message: format!(
-                            "unresolved `mute` target `{target_name}` (no declared track or bus with that name); available tracks: [{}]; available buses: [{}]",
+                            "unknown `mute` target `{target_name}` (no track or bus with that name); available tracks: [{}]; available buses: [{}]",
                             available_tracks.join(", "),
                             available_buses.join(", ")
                         ),
@@ -1586,7 +1586,7 @@ fn fixed_param_automation(
         file: file.to_owned(),
         span,
         message: format!(
-            "`{param}` of `{device}` is fixed when the device is built and cannot be automated; set it where the device is declared"
+            "`{param}` on `{device}` is fixed when the device is built and cannot be automated; set it where the device is declared"
         ),
     }
 }
@@ -1639,10 +1639,10 @@ fn parse_one_mute_window(val: &Value) -> Result<MuteWindow, String> {
         Value::List(xs) if xs.len() == 2 => {
             let start = xs[0]
                 .as_ticks()
-                .ok_or_else(|| "`mute` window tuple start must be a beat position".to_owned())?;
+                .ok_or_else(|| "`mute` window start must be a beat position".to_owned())?;
             let end = xs[1]
                 .as_ticks()
-                .ok_or_else(|| "`mute` window tuple end must be a beat position".to_owned())?;
+                .ok_or_else(|| "`mute` window end must be a beat position".to_owned())?;
             Ok(MuteWindow {
                 start_ticks: start.max(0),
                 end_ticks: end.max(start.max(0)),
@@ -1651,7 +1651,7 @@ fn parse_one_mute_window(val: &Value) -> Result<MuteWindow, String> {
             })
         }
         other => Err(format!(
-            "`mute ... during ...` expects `(start, end)`, `window(start, end, ...)`, or a list of windows (got `{other:?}`)"
+            "`mute ... during ...` expects `(start, end)`, `window(start, end, ...)`, or a list of windows, found `{other:?}`"
         )),
     }
 }
@@ -1677,7 +1677,7 @@ fn parse_mute_windows(val: &Value) -> Result<Vec<MuteWindow>, String> {
             Ok(out)
         }
         other => Err(format!(
-            "`mute ... during ...` expects `(start, end)`, `window(start, end, ...)`, or a list of windows (got `{other:?}`)"
+            "`mute ... during ...` expects `(start, end)`, `window(start, end, ...)`, or a list of windows, found `{other:?}`"
         )),
     }
 }
@@ -1969,7 +1969,7 @@ fn eval_fader_db(
         }) if (value as f32).is_finite() => return value as f32,
         Ok(_) => (
             DiagCode::E0309,
-            "fader after `@` must evaluate to a finite level in dB".to_owned(),
+            "fader after `@` must be a finite level in dB".to_owned(),
         ),
         Err(msg) => {
             diagnostics.push(eval.error_diagnostic(DiagCode::E0302, mod_key, expr.span, msg));

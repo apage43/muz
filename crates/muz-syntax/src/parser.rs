@@ -58,10 +58,10 @@ pub fn check_extension_and_legacy_guard(path: &str, src: &str) -> Vec<Diagnostic
     for (i, &(kind, text, start, _)) in toks.iter().enumerate() {
         let msg = match text {
             "phrase" => {
-                "legacy string `phrase(\"...\")` is replaced by typed `score { | ... | }` blocks in `.mz`"
+                "`phrase(\"...\")` is not supported in `.mz`; use a `score { | ... | }` block instead"
             }
             "drum_grid" => {
-                "legacy string `drum_grid(\"...\")` is replaced by typed `drums { | ... | }` blocks in `.mz`"
+                "`drum_grid(\"...\")` is not supported in `.mz`; use a `drums { | ... | }` block instead"
             }
             _ => continue,
         };
@@ -438,7 +438,7 @@ impl<'a> Parser<'a> {
                     start: s as u32,
                     end: (s + 2) as u32,
                 },
-                "unterminated block comment `/*`",
+                "unterminated block comment `/*`; close it with `*/`",
             );
         }
         self.push_token(SyntaxKind::BlockComment, s, self.pos);
@@ -822,7 +822,7 @@ impl<'a> Parser<'a> {
                             end: end as u32,
                         },
                         format!(
-                            "expected `{closer}` to close the `{}` from line {opener_line}, found `{text}`",
+                            "expected `{closer}` to close `{}` from line {opener_line}, found `{text}`",
                             open.text
                         ),
                     );
@@ -869,7 +869,7 @@ impl<'a> Parser<'a> {
                 end: end as u32,
             },
             format!(
-                "this line starts with `{text}`, but a line break ends the expression on the line above; end that line with `{text}` or wrap the whole expression in parentheses"
+                "line break ends the previous expression before `{text}`; move `{text}` to the end of the previous line or wrap the expression in parentheses"
             ),
         );
         true
@@ -954,7 +954,7 @@ impl<'a> Parser<'a> {
                 self.error(
                     DiagCode::E0101,
                     ByteSpan { start: p, end: p },
-                    format!("expected {what}, found EOF"),
+                    format!("expected {what}, found end of file"),
                 );
                 return None;
             }
@@ -1103,7 +1103,7 @@ impl<'a> Parser<'a> {
                                 end: end as u32,
                             },
                             format!(
-                                "unexpected token `{text}` after the end of the declaration on this line{hint}"
+                                "unexpected token `{text}` after declaration on this line{hint}"
                             ),
                         );
                     } else {
@@ -1500,7 +1500,7 @@ impl<'a> Parser<'a> {
                                     DiagCode::E0141,
                                     expr.span,
                                     format!(
-                                        "this line is a separate statement starting with `{sign}`, and its value is discarded; to continue the previous line, end that line with the operator or wrap the expression in parentheses"
+                                        "line starting with `{sign}` is parsed as a separate statement and discarded; move `{sign}` to the end of the previous line or wrap the expression in parentheses"
                                     ),
                                 );
                             }
@@ -1707,7 +1707,7 @@ impl<'a> Parser<'a> {
                             start: dots.span.start,
                             end,
                         },
-                        "a meter override starts at one bar and lasts to the end of the section; a bar range is not supported here, write `[bar N]`",
+                        "bar ranges are not supported in meter overrides; write `[bar N]` for the starting bar",
                     );
                 }
                 self.expect_normal(SyntaxKind::RBracket, "`]`");
@@ -1845,7 +1845,7 @@ impl<'a> Parser<'a> {
                     p.error(
                         DiagCode::E0105,
                         mode_ident.span,
-                        format!("unknown key mode `{}`; expected major, minor, dorian, phrygian, lydian, mixolydian, or locrian", mode_ident.name),
+                        format!("unknown key mode `{}`; expected `major`, `minor`, `dorian`, `phrygian`, `lydian`, `mixolydian`, or `locrian`", mode_ident.name),
                     );
                     muz_types::KeyMode::Major
                 }
@@ -2108,7 +2108,7 @@ impl<'a> Parser<'a> {
         self.consume_trivia();
         self.start_node(SyntaxKind::NodeStmt);
         self.bump_normal(); // node
-        let name = self.expect_binding_name("node identifier")?;
+        let name = self.expect_binding_name("node name")?;
         self.expect_normal(SyntaxKind::Eq, "`=`")?;
         let value = self.parse_expr()?;
         self.eat_normal(SyntaxKind::Semi);
@@ -2197,7 +2197,7 @@ impl<'a> Parser<'a> {
                                     self.error(
                                         DiagCode::E0137,
                                         arg.span,
-                                        "`Vocal(...)` takes one positional argument, the voice name",
+                                        "`Vocal(...)` takes at most one positional argument (the voice name)",
                                     );
                                     continue;
                                 }
@@ -2222,7 +2222,7 @@ impl<'a> Parser<'a> {
                             self.error(
                                 DiagCode::E0137,
                                 arg.span,
-                                format!("`Vocal(...)` argument `{slot}` is given twice"),
+                                format!("`Vocal(...)` argument `{slot}` is given more than once"),
                             );
                             continue;
                         }
@@ -2242,14 +2242,14 @@ impl<'a> Parser<'a> {
                                     DiagCode::E0137,
                                     arg.value.span,
                                     format!(
-                                        "unknown vocal mode `{other}`; expected Melody, Rap, Spoken, or Choir"
+                                        "unknown vocal mode `{other}`; expected `Melody`, `Rap`, `Spoken`, or `Choir`"
                                     ),
                                 ),
                             },
                             (_, _) => self.error(
                                 DiagCode::E0137,
                                 arg.value.span,
-                                "vocal mode must be one of Melody, Rap, Spoken, or Choir",
+                                "vocal mode must be one of `Melody`, `Rap`, `Spoken`, or `Choir`",
                             ),
                         }
                     }
@@ -2786,7 +2786,7 @@ impl<'a> Parser<'a> {
                 self.modal_error(
                     DiagCode::E0147,
                     span,
-                    "a hairpin starts on a note or chord, not on a grace note",
+                    "hairpin must start on a note or chord, not a grace note",
                 );
             }
             for ann in annotations(item).unwrap_or(&[]) {
@@ -2837,7 +2837,7 @@ impl<'a> Parser<'a> {
         self.modal_error(
             DiagCode::E0145,
             span,
-            "grace note has no note or chord after it to lead into",
+            "grace note must be followed by a note or chord",
         );
     }
 
@@ -2998,7 +2998,7 @@ impl<'a> Parser<'a> {
                     DiagCode::E0138,
                     tok.span,
                     format!(
-                        "repeat ending pass must be a whole number from 1, found `{}`",
+                        "repeat ending pass must be a positive whole number, found `{}`",
                         &self.src[a..b]
                     ),
                 ),
@@ -3127,7 +3127,7 @@ impl<'a> Parser<'a> {
             self.modal_error(
                 DiagCode::E0110,
                 tok.span,
-                "`:x` is not a duration; a muted note is its own item (`x:q`), separated from the note before it by a space",
+                "`:x` is not a duration; separate muted notes with a space (e.g. `x:q`)",
             );
         }
         glued
@@ -3576,7 +3576,7 @@ impl<'a> Parser<'a> {
                         DiagCode::E0148,
                         lane.span,
                         format!(
-                            "drum lane `{}` has {own} bar{} but its group has {bars}; give every lane of a group the same barlines",
+                            "drum lane `{}` has {own} bar{} but its group has {bars}; give every lane in the group the same number of bars",
                             lane.name.name,
                             if own == 1 { "" } else { "s" }
                         ),
@@ -3678,7 +3678,7 @@ impl<'a> Parser<'a> {
                     DiagCode::E0112,
                     tok.span,
                     format!(
-                        "invalid drum step `{}`; expected x, X, o, g, or .",
+                        "invalid drum step `{}`; expected `x`, `X`, `o`, `g`, or `.`",
                         tok.text
                     ),
                 );
@@ -3793,11 +3793,7 @@ impl<'a> Parser<'a> {
                 span: bus_expr.span,
             },
             _ => {
-                self.error(
-                    DiagCode::E0113,
-                    bus_expr.span,
-                    "expected target bus identifier",
-                );
+                self.error(DiagCode::E0113, bus_expr.span, "expected target bus name");
                 Ident {
                     name: "master".to_owned(),
                     span: bus_expr.span,
@@ -4174,7 +4170,7 @@ impl<'a> Parser<'a> {
                         start: p as u32,
                         end: end as u32,
                     },
-                    format!("expression nesting is deeper than {MAX_EXPR_DEPTH} levels"),
+                    format!("expression nesting exceeds {MAX_EXPR_DEPTH} levels"),
                 );
                 self.too_deep = true;
             }
@@ -4210,7 +4206,7 @@ impl<'a> Parser<'a> {
                 DiagCode::E0150,
                 at,
                 format!(
-                    "this expression chains more than {MAX_TREE_DEPTH} operators or calls; split it into several `let`s"
+                    "expression chains more than {MAX_TREE_DEPTH} operators or calls; split it into multiple `let` bindings"
                 ),
             );
             self.too_deep = true;
@@ -4304,7 +4300,7 @@ impl<'a> Parser<'a> {
                 DiagCode::E0135,
                 span,
                 format!(
-                    "a comparator such as `{} ...` is only valid as a check-rule argument, for example `check master: true_peak(< -1dBTP)`",
+                    "comparator `{} ...` is only valid as a check-rule argument, for example `check master: true_peak(< -1dBTP)`",
                     tok.text
                 ),
             );
@@ -4793,7 +4789,7 @@ impl<'a> Parser<'a> {
                     while self.peek_normal_kind() != Some(SyntaxKind::Pipe)
                         && self.peek_normal().is_some()
                     {
-                        let Some(name) = self.expect_binding_name("lambda parameter") else {
+                        let Some(name) = self.expect_binding_name("lambda parameter name") else {
                             break;
                         };
                         let ty = if self.eat_normal(SyntaxKind::Colon).is_some() {
@@ -5116,7 +5112,7 @@ impl<'a> Parser<'a> {
                         DiagCode::E0134,
                         tok.span,
                         format!(
-                            "record keys are names or strings; write `\"{}\"` for a numeric key",
+                            "record keys must be names or strings; write `\"{}\"` for a numeric key",
                             tok.text
                         ),
                     );

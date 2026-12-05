@@ -250,7 +250,7 @@ pub fn parse_chord_spec(symbol: &str) -> Result<ChordSpec, String> {
         }
         rest = take_extension(rest, &mut intervals, is_minor, is_dim).ok_or_else(|| {
             format!(
-                "unrecognized chord suffix `{rest}` in `{symbol}`; expected extensions such as 7, maj7, 9, 11, 13, 6/9, add9, sus4, b5, #5, b9, #9, #11, b13, optionally grouped in parentheses like `Cm(add9)`"
+                "unrecognized chord suffix `{rest}` in `{symbol}`; expected extensions such as `7`, `maj7`, `9`, `11`, `13`, `6/9`, `add9`, `sus4`, `b5`, `#5`, `b9`, `#9`, `#11`, `b13`, optionally in parentheses like `Cm(add9)`"
             )
         })?;
     }

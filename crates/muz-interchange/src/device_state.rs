@@ -85,7 +85,49 @@ pub enum DeviceStateError {
 
 impl fmt::Display for DeviceStateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self, f)
+        match self {
+            Self::BadMagic { found } => {
+                write!(f, "invalid device state header (found 0x{found:08x})")
+            }
+            Self::UnsupportedVersion { found } => {
+                write!(f, "unsupported device state version {found}")
+            }
+            Self::Truncated => f.write_str("device state is truncated"),
+            Self::TrailingBytes => f.write_str("device state has unexpected trailing bytes"),
+            Self::InvalidUtf8 => f.write_str("device state contains invalid UTF-8"),
+            Self::InvalidBase64 => f.write_str("device state contains invalid base64"),
+            Self::Json { line, column } => {
+                write!(
+                    f,
+                    "invalid JSON in device state at line {line}, column {column}"
+                )
+            }
+            Self::NonFiniteParam { index } => {
+                write!(f, "device state parameter {index} has a non-finite value")
+            }
+            Self::DuplicateParam { index } => {
+                write!(f, "device state lists parameter {index} more than once")
+            }
+            Self::TooLarge => f.write_str("device state exceeds maximum size"),
+            Self::TypeMismatch { expected, found } => {
+                write!(
+                    f,
+                    "device state type mismatch: expected `{expected}`, found `{found}`"
+                )
+            }
+            Self::MissingParamSpec { index } => {
+                write!(
+                    f,
+                    "device state is missing parameter schema for index {index}"
+                )
+            }
+            Self::BuiltinParamSpecs { type_id } => {
+                write!(
+                    f,
+                    "built-in device `{type_id}` must not include custom parameter schemas"
+                )
+            }
+        }
     }
 }
 

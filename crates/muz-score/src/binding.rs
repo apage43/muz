@@ -284,7 +284,7 @@ impl BindIssue {
                 occurrence,
                 count,
             } => format!(
-                "section `{name}` has no occurrence #{occurrence}; the form has it {count} time(s)"
+                "section `{name}` has no occurrence #{occurrence}; it appears {count} time(s) in the form"
             ),
             Self::UnknownPart {
                 name,
@@ -309,7 +309,7 @@ impl BindIssue {
                 section,
                 section_bars,
             } => format!(
-                "`[bars {start_bar}..{end_bar}]` is not a range of bars inside section `{section}`, which has {section_bars} bars; the end bar is not included, so the widest range is `[bars 1..{}]`",
+                "`[bars {start_bar}..{end_bar}]` is not a valid bar range in section `{section}`, which has {section_bars} bars; the end bar is exclusive, so the full range is `[bars 1..{}]`",
                 section_bars + 1
             ),
             Self::OverlappingOverrides { part, section } => format!(
@@ -333,7 +333,7 @@ impl BindIssue {
                     )
                 } else {
                     format!(
-                        "part `{part}` writes {written_bars} bars into {place}, which holds {place_bars}, but some are longer than their meter and run past its end; {effect}"
+                        "part `{part}` writes {written_bars} bars into {place}, which holds {place_bars}, but some bars exceed their meter and run past the end; {effect}"
                     )
                 }
             }
@@ -343,13 +343,13 @@ impl BindIssue {
                 bar,
                 written_in,
             } => format!(
-                "part `{part}`: the pattern was written in {}/{} bars and its bar {bar} no longer starts on a bar of {place}, whose meter differs; place the pattern before changing its timing, or write it for that meter",
+                "part `{part}`: pattern written in {}/{} no longer aligns at bar {bar} with {place}, which has a different meter; place the pattern before changing its timing, or write it for that meter",
                 written_in.beats, written_in.unit
             ),
             Self::PatternBarOverfull { part, place, bar } => {
                 let beats = |ticks: i64| beats_text(ticks as f64 / CANONICAL_PPQ as f64);
                 format!(
-                    "part `{part}`: bar {} of the pattern lasts {} quarter-note beats but the {}/{} bar of {place} it lands on holds {}; everything after it starts late",
+                    "part `{part}`: bar {} of the pattern lasts {} quarter-note beats, but the {}/{} bar of {place} holds {}; everything after it starts late",
                     bar.bar,
                     beats(bar.length),
                     bar.meter.beats,
@@ -465,14 +465,14 @@ impl BindIssue {
                 bar,
                 section_bars,
             } => format!(
-                "meter change at bar {bar} of section `{section}`, which has {section_bars} bars"
+                "meter change at bar {bar} is outside section `{section}`, which has {section_bars} bars"
             ),
             Self::MeterChangeInsideBar {
                 section,
                 offset_beats,
                 bar,
             } => format!(
-                "meter change {} beats into section `{section}` falls inside bar {bar}; a meter changes at a barline",
+                "meter change {} beats into section `{section}` falls inside bar {bar}; meter changes must fall on a barline",
                 beats_text(*offset_beats)
             ),
             Self::BadPickup {
@@ -484,7 +484,7 @@ impl BindIssue {
                 beats_text(*bar_beats)
             ),
             Self::PickupSectionClash => format!(
-                "the form has a section named `{}`, the name of the pickup bar's section; rename it",
+                "section name `{}` is reserved for the pickup bar; rename it in `form`",
                 muz_types::PICKUP_SECTION
             ),
             Self::LyricNotEnglish { word, kept } => {

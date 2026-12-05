@@ -198,7 +198,9 @@ impl fmt::Display for LensEditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let list = |xs: &[String]| xs.join(", ");
         match self {
-            Self::NodeNotFound { node } => write!(f, "no track, bus, patch or let named `{node}`"),
+            Self::NodeNotFound { node } => {
+                write!(f, "no track, bus, patch, or `let` named `{node}`")
+            }
             Self::DuplicateNode { node } => write!(f, "`{node}` is declared more than once"),
             Self::NotADeviceHost { node } => write!(f, "`{node}` has no devices"),
             Self::DeviceNotFound { node, candidates } => {
@@ -209,7 +211,7 @@ impl fmt::Display for LensEditError {
             }
             Self::DeviceChainMismatch { node } => write!(
                 f,
-                "the devices written on `{node}` do not pair one-to-one with its compiled devices"
+                "devices written on `{node}` do not match its compiled device chain one-to-one"
             ),
             Self::ParamNotFound {
                 node,
@@ -229,11 +231,11 @@ impl fmt::Display for LensEditError {
             ),
             Self::ParamNotInvertible { node, param, .. } => write!(
                 f,
-                "`{param}` on `{node}` is converted when evaluated and cannot be written back"
+                "`{param}` on `{node}` is converted during evaluation and cannot be written back; edit it by hand"
             ),
             Self::ParamNotInsertable { node, param, .. } => write!(
                 f,
-                "`{param}` is not written on `{node}` and the device is not a call to add it to"
+                "`{param}` is not written on `{node}` and the device expression cannot accept new arguments; edit it by hand"
             ),
             Self::StaleFromValue {
                 node,
@@ -269,7 +271,7 @@ impl fmt::Display for LensEditError {
                 "{count} note(s) sustain into the edited bars and the change forbids crossing sustains"
             ),
             Self::Guard(other) => write!(f, "{other:?}"),
-            Self::SectionUnspecified => write!(f, "the override names no section"),
+            Self::SectionUnspecified => write!(f, "override does not name a section"),
             Self::SectionNotFound { section } => write!(f, "no section `{section}` in the form"),
             Self::SpanOutsideSection {
                 section,
@@ -306,20 +308,28 @@ impl fmt::Display for LensEditError {
                 write!(f, "pitch {midi} is given twice at tick {}", at.0)
             }
             Self::ChordVelocityMismatch { at } => {
-                write!(f, "chord at tick {} mixes velocities", at.0)
+                write!(
+                    f,
+                    "chord at tick {} has notes with different velocities",
+                    at.0
+                )
             }
             Self::PitchOutOfRange { at, midi } => {
-                write!(f, "pitch {midi} at tick {} is outside MIDI 0..=127", at.0)
+                write!(
+                    f,
+                    "pitch {midi} at tick {} is outside MIDI range 0..127",
+                    at.0
+                )
             }
-            Self::NoKeySignature => write!(f, "scale degrees need a `key`"),
+            Self::NoKeySignature => write!(f, "scale degrees require a `key` declaration"),
             Self::NoActiveChord { at } => write!(f, "no chord is active at tick {}", at.0),
             Self::AssetTakeUnsupported { part } => write!(
                 f,
-                "cannot bind a recorded take to `{part}`: the language has no take override"
+                "cannot bind a recorded take to `{part}`: take overrides are not supported"
             ),
             Self::OpaquePreconditionFailed { part, expected } => write!(
                 f,
-                "`{part}` no longer contains the event 0x{:016x} this edit was made from",
+                "`{part}` no longer contains event `0x{:016x}` referenced by this edit",
                 expected.0
             ),
             Self::PartNotFound { part } => write!(f, "no part `{part}` in this file"),

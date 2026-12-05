@@ -100,7 +100,7 @@ impl FmtRefusal {
             } => (
                 at,
                 format!(
-                    "formatter output would re-lex `{}` as `{}`; file left unchanged",
+                    "formatter output would change token `{}` to `{}`; file left unchanged",
                     excerpt(&expected),
                     found
                         .as_deref()

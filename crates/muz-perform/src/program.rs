@@ -602,11 +602,11 @@ impl std::fmt::Display for PerformError {
                 radius,
             } => write!(
                 f,
-                "performance op reads neighbour {neighbor_offset}, outside radius {radius}"
+                "performance op reads neighbor {neighbor_offset}, outside radius {radius}"
             ),
             Self::RadiusTooLarge { radius } => write!(
                 f,
-                "performance program radius {radius} is above the limit of {MAX_RADIUS}"
+                "performance program radius {radius} exceeds the limit of {MAX_RADIUS}"
             ),
             Self::InvalidOperand { op } => {
                 write!(f, "performance op `{op}` has an invalid operand")

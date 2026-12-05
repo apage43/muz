@@ -349,7 +349,7 @@ impl PatchErrorKind {
             }
             Self::UndefinedIdent { name } => format!("undefined identifier `{name}` in `patch`"),
             Self::UnknownCall { name } => {
-                format!("unknown or unsupported call `{name}(...)` inside real-time `patch`")
+                format!("unknown or unsupported call `{name}(...)` in `patch`")
             }
             Self::Unsupported { what } => format!("{what} is not supported inside `patch`"),
             Self::UnknownField { base, field } => {
@@ -396,15 +396,17 @@ impl PatchErrorKind {
             Self::DuplicateBinding { name } => {
                 format!("`{name}` is already bound in this `patch`")
             }
-            Self::MultipleOut => "a `patch` has exactly one `out`; this is a second one".to_owned(),
+            Self::MultipleOut => {
+                "a `patch` can only have one `out`; remove the extra output".to_owned()
+            }
             Self::InvalidOversample { found: Some(v) } => {
-                format!("`oversample` factor must be 1, 2 or 4, found {v}")
+                format!("`oversample` factor must be 1, 2, or 4, found {v}")
             }
             Self::InvalidOversample { found: None } => {
                 "`oversample` is declared more than once in this `patch`".to_owned()
             }
             Self::AutomatedCompileTimeParam { patch, param } => format!(
-                "parameter `{param}` of patch `{patch}` is read in a compile-time operator slot and cannot be automated"
+                "parameter `{param}` of patch `{patch}` is fixed when the patch is compiled and cannot be automated"
             ),
             Self::UnknownInstanceParam {
                 patch,
@@ -1025,8 +1027,8 @@ impl fmt::Display for ArgDim {
             Self::Hz => "`Hz`",
             Self::Seconds => "a time (`s`/`ms`)",
             Self::Bool => "`Bool`",
-            Self::DbOrDimless => "`Db` or a dimensionless number",
-            Self::CentsOrScalar => "cents (`c`/`st`) or a bare number of cents",
+            Self::DbOrDimless => "`Db` or a dimensionless value",
+            Self::CentsOrScalar => "an interval (`c`/`st`) or a bare number of cents",
             Self::PitchOrDimless => "a pitch or MIDI note number",
             Self::HzSecondsOrDimless => "`Hz`, a time, or a dimensionless value",
             Self::AnyNumeric => "a number",
@@ -1082,7 +1084,7 @@ impl ChoiceSet {
             .iter()
             .map(|(n, _)| format!("\"{n}\""))
             .collect();
-        v.push(format!("an integer 0..={}", self.max_code()));
+        v.push(format!("an integer from 0 to {}", self.max_code()));
         v
     }
 }
@@ -2764,7 +2766,7 @@ impl<'a> PatchLowerer<'a> {
                 self.error(
                     DiagCode::E0210,
                     span,
-                    "stateful operator `delay.read` inside `patch` must be bound directly via `node <id> = delay.read(...)`",
+                    "stateful operator `delay.read` must be bound directly to a `node`; write `node <id> = delay.read(...)`",
                 );
             }
         } else if is_stateful_op(path) && !ctx.allows_stateful() {
@@ -2772,7 +2774,7 @@ impl<'a> PatchLowerer<'a> {
                 DiagCode::E0210,
                 span,
                 format!(
-                    "stateful operator `{path}` cannot appear in a `let` binding or a bare statement; use `node <id> = {path}(...)` or place it in a `node`/`out` expression"
+                    "stateful operator `{path}` cannot appear in a `let` binding or bare statement; write `node <id> = {path}(...)` or use it inside a `node` or `out` expression"
                 ),
             );
         }
@@ -2792,7 +2794,7 @@ impl<'a> PatchLowerer<'a> {
             self.error(
                 DiagCode::E0212,
                 span,
-                "`stereo(...)` is only valid as the top-level expression of `out stereo(left, right)` (using `stereo(...)` inside a subexpression or `node`/`let` binding would silently drop the right channel; apply scaling or processing to each channel separately inside `out stereo(l_expr, r_expr)`)",
+                "`stereo(...)` is only valid as the top-level expression of `out stereo(left, right)`; process each channel separately inside `out stereo(left, right)`",
             );
             let src = args
                 .first()
@@ -2805,8 +2807,7 @@ impl<'a> PatchLowerer<'a> {
             Some(_) => {
                 self.report(
                     PatchErrorKind::Unsupported {
-                        what: "`oversample(...)` inside an expression (it is a statement)"
-                            .to_owned(),
+                        what: "using `oversample(...)` as an expression".to_owned(),
                     },
                     span,
                 );
@@ -3250,7 +3251,7 @@ impl<'a> PatchLowerer<'a> {
                         PatchErrorKind::ConstDomain {
                             op: path.to_owned(),
                             detail: format!(
-                                "`max_s` is at most {MAX_DELAY_READ_S} s, found {max_s} s"
+                                "`max_s` must be at most {MAX_DELAY_READ_S} s, found {max_s} s"
                             ),
                         },
                         max_span,
@@ -3540,9 +3541,9 @@ impl<'a> PatchLowerer<'a> {
     ) -> Option<Vec<Expr>> {
         let complete = self.extern_data.complete;
         let expected = if module_tables {
-            "a table (a list literal, a table `let` or a module table)"
+            "a table (a list literal, a table `let`, or a module table)"
         } else {
-            "a list literal or a patch-local `let` of one"
+            "a list literal or a local table `let`"
         };
         let found = match &resolved.kind {
             ExprKind::List(items) => return Some(items.clone()),
@@ -3629,7 +3630,7 @@ impl<'a> PatchLowerer<'a> {
             return Some(v.clone());
         }
         if self.extern_data.complete {
-            self.table_entry_error(op, arg, "this computed table was not evaluated", call.span);
+            self.table_entry_error(op, arg, "computed table could not be evaluated", call.span);
         }
         None
     }

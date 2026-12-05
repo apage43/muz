@@ -188,19 +188,19 @@ impl std::fmt::Display for FnFault {
             Self::DivisionByZero => f.write_str("division by zero"),
             Self::ModuloByZero => f.write_str("modulo by zero"),
             Self::SqrtOfNegative => f.write_str("`sqrt` of a negative number"),
-            Self::LogOfNonPositive => f.write_str("`log` of a number that is not positive"),
+            Self::LogOfNonPositive => f.write_str("`log` of a non-positive number"),
             Self::PowDomain => f.write_str("`pow` of a negative base with a fractional exponent"),
-            Self::Overflow => f.write_str("a result too large to represent"),
-            Self::ClampBounds => f.write_str("`clamp` with its lower bound above the upper"),
+            Self::Overflow => f.write_str("result is too large to represent"),
+            Self::ClampBounds => f.write_str("`clamp` lower bound is above its upper bound"),
             Self::MissingNote(offset) if *offset < 0 => write!(
                 f,
                 "`notes[i - {}]` is before the first note",
                 offset.unsigned_abs()
             ),
             Self::MissingNote(offset) => write!(f, "`notes[i + {offset}]` is past the last note"),
-            Self::NotFinite(field) => write!(f, "`{}` that is not finite", field.name()),
-            Self::VelocityRange => f.write_str("a velocity outside 0 to 1"),
-            Self::ReleaseBeforeOnset => f.write_str("a note-off before its onset"),
+            Self::NotFinite(field) => write!(f, "`{}` is not finite", field.name()),
+            Self::VelocityRange => f.write_str("velocity is outside 0..1"),
+            Self::ReleaseBeforeOnset => f.write_str("note-off is before its onset"),
         }
     }
 }
@@ -261,7 +261,7 @@ impl PerformFn {
             written.push(*field);
         }
         if self.reach() > MAX_PERFORM_RADIUS {
-            return Err("a neighbour is further than the radius allows");
+            return Err("neighbor offset exceeds the maximum radius");
         }
         if self.registers().is_none() {
             return Err("too many values are live at once");
@@ -397,7 +397,10 @@ impl std::fmt::Display for PerformFnError {
             ),
             FnReason::Impure { call } => write!(f, "it calls `{call}`, which is not pure"),
             FnReason::PerNoteCall { call } => {
-                write!(f, "it calls `{call}` with a value that changes from note to note")
+                write!(
+                    f,
+                    "it calls `{call}` with a value that changes from note to note"
+                )
             }
             FnReason::Unsupported { what } => write!(f, "it uses {what}"),
             FnReason::Recursive { call } => {
@@ -405,17 +408,17 @@ impl std::fmt::Display for PerformFnError {
             }
             FnReason::TooLarge => f.write_str("it is too large for one performance kernel"),
             FnReason::UnboundedNeighbour => f.write_str(
-                "it reads `notes` other than at `i` plus a constant, so how far it reads is not bounded",
+                "it indexes `notes` with a non-constant offset from `i`, so its reach is unbounded",
             ),
             FnReason::TooFar { offset } => write!(
                 f,
-                "it reads `notes[i {offset:+}]`, further than {MAX_PERFORM_RADIUS} notes away"
+                "it reads `notes[i {offset:+}]`, which is more than {MAX_PERFORM_RADIUS} notes away"
             ),
             FnReason::NotARecord { found } => {
                 write!(f, "it returns {found}, not a note record")
             }
             FnReason::UnknownField { field, candidates } => {
-                write!(f, "it returns field `{field}`, which notes do not have")?;
+                write!(f, "it returns unknown note field `{field}`")?;
                 if !candidates.is_empty() {
                     write!(f, "; did you mean `{}`?", candidates.join("`, `"))?;
                 }
@@ -423,13 +426,13 @@ impl std::fmt::Display for PerformFnError {
             }
             FnReason::ReadOnlyField { field } => write!(
                 f,
-                "it changes `{field}`; only `onset`, `release`, `pitch` and `velocity` can change"
+                "it modifies `{field}`; only `onset`, `release`, `pitch`, and `velocity` can be modified"
             ),
             FnReason::FieldUnit {
                 field,
                 expected,
                 found,
-            } => write!(f, "it gives `{field}` {found}; expected {expected}"),
+            } => write!(f, "it sets `{field}` to {found}; expected {expected}"),
         }
     }
 }

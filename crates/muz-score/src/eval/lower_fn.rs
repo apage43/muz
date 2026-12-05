@@ -504,7 +504,7 @@ impl Lowering {
                                     return self.fail(
                                         ev,
                                         FnReason::Unsupported {
-                                            what: "a spread of something that is not a record",
+                                            what: "a spread of a non-record value",
                                         },
                                         *span,
                                     );
@@ -528,7 +528,7 @@ impl Lowering {
                                 return self.fail(
                                     ev,
                                     FnReason::Unsupported {
-                                        what: "a spread of something that is not a list",
+                                        what: "a spread of a non-list value",
                                     },
                                     item.span,
                                 );
@@ -564,7 +564,7 @@ impl Lowering {
             ExprKind::Score(_) | ExprKind::Drums(_) => self.fail(
                 ev,
                 FnReason::Unsupported {
-                    what: "a score block",
+                    what: "a `score` or `drums` block",
                 },
                 span,
             ),
@@ -707,7 +707,7 @@ impl Lowering {
             _ => self.fail(
                 ev,
                 FnReason::Unsupported {
-                    what: "an index that changes from note to note into a list",
+                    what: "a list index that varies per note",
                 },
                 span,
             ),
@@ -761,7 +761,7 @@ impl Lowering {
                         return self.fail(
                             ev,
                             FnReason::Unsupported {
-                                what: "branches that give values of different units",
+                                what: "`if` branches with different units",
                             },
                             span,
                         );
@@ -785,7 +785,7 @@ impl Lowering {
                     return self.fail(
                         ev,
                         FnReason::Unsupported {
-                            what: "branches that give different kinds of value",
+                            what: "`if` branches with different value types",
                         },
                         span,
                     );
@@ -806,7 +806,7 @@ impl Lowering {
                     return self.fail(
                         ev,
                         FnReason::Unsupported {
-                            what: "branches that give records with different fields",
+                            what: "`if` branches returning records with different fields",
                         },
                         span,
                     );
@@ -1332,7 +1332,7 @@ impl Lowering {
                         callee: name.to_owned(),
                         name: "arguments".to_owned(),
                         expected: if n == 1 { "one number" } else { "numbers" },
-                        found: "a different number of arguments",
+                        found: "the wrong number of arguments",
                     },
                     span,
                 )

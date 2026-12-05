@@ -46,12 +46,16 @@ pub(crate) fn materialize(cache_root: Option<&Path>, rel: &str) -> Result<Option
     };
     let Some(cache_root) = cache_root else {
         return Err(
-            "the built-in copy needs a cache directory (set XDG_CACHE_HOME or HOME)".to_owned(),
+            "embedded library needs a cache directory; set `XDG_CACHE_HOME` or `HOME`".to_owned(),
         );
     };
     let path = cache_root.join(EMBEDDED_DIGEST).join(rel);
-    write_if_different(&path, text)
-        .map_err(|e| format!("cannot write the built-in copy to {}: {e}", path.display()))?;
+    write_if_different(&path, text).map_err(|e| {
+        format!(
+            "cannot write embedded library module to {}: {e}",
+            path.display()
+        )
+    })?;
     Ok(Some(path))
 }
 

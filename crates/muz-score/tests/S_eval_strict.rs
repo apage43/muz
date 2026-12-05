@@ -728,7 +728,7 @@ fn patch_constructors_reject_unknown_and_surplus_arguments() {
     );
     let text = messages(&compile_errors(&piece("tone(600Hz, 30%, 4)")));
     assert!(
-        text.contains("`tone` takes at most 2 positional arguments but 3 were given"),
+        text.contains("`tone` takes at most 2 positional arguments, found 3"),
         "{text}"
     );
     let text = messages(&compile_errors(&piece("tone(600Hz, cutoff = 700Hz)")));

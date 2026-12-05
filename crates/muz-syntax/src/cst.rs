@@ -325,7 +325,7 @@ pub fn splice_token_span(
     span: ByteSpan,
     replacement: &str,
 ) -> Result<String, &'static str> {
-    check_byte_span(src, span).map_err(|_| "invalid byte span for CST token splice")?;
+    check_byte_span(src, span).map_err(|_| "invalid byte span for token splice")?;
     Ok(splice_unchecked(src, span, replacement))
 }
 

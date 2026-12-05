@@ -202,7 +202,113 @@ impl VocalFallbackPolicy {
 
 impl std::fmt::Display for VocalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self, f)
+        match self {
+            Self::InvalidRequest => f.write_str("invalid vocal synthesis request"),
+            Self::NoCacheDir => f.write_str(
+                "no vocal cache directory available; set `$MZ_VOCAL_CACHE_DIR` or `$HOME`",
+            ),
+            Self::Io(e) => write!(f, "vocal I/O error: {e}"),
+            Self::Spawn { program, source } => {
+                write!(
+                    f,
+                    "could not start vocal backend `{}`: {source}",
+                    program.display()
+                )
+            }
+            Self::Timeout => f.write_str("vocal backend timed out"),
+            Self::NoResponse { status, stderr } => {
+                f.write_str("vocal backend exited without responding")?;
+                if let Some(status) = status {
+                    write!(f, " ({status})")?;
+                }
+                let stderr = stderr.trim();
+                if !stderr.is_empty() {
+                    write!(f, ": {stderr}")?;
+                }
+                Ok(())
+            }
+            Self::Backend { error: Some(msg) } if !msg.is_empty() => {
+                write!(f, "vocal backend failed: {msg}")
+            }
+            Self::Backend { .. } => f.write_str("vocal backend failed without an error message"),
+            Self::MissingAudioPath => f.write_str("vocal backend returned no audio file"),
+            Self::Wav(e) => write!(f, "invalid WAV audio from vocal backend: {e}"),
+            Self::UnsupportedWav {
+                channels,
+                bits_per_sample,
+            } => write!(
+                f,
+                "unsupported WAV format from vocal backend ({channels} {}, {bits_per_sample}-bit)",
+                if *channels == 1 {
+                    "channel"
+                } else {
+                    "channels"
+                }
+            ),
+            Self::SampleRateMismatch { expected, found } => write!(
+                f,
+                "vocal backend returned audio at {found} Hz, expected {expected} Hz"
+            ),
+            Self::ChannelLengthMismatch { left, right } => write!(
+                f,
+                "vocal audio channels differ in length (left {left}, right {right})"
+            ),
+            Self::ProtocolMismatch {
+                expected,
+                found,
+                backend_error,
+            } => {
+                match found {
+                    Some(version) => write!(
+                        f,
+                        "vocal backend speaks protocol {version}, expected {expected}"
+                    )?,
+                    None => write!(
+                        f,
+                        "vocal backend did not report a protocol version (expected {expected})"
+                    )?,
+                }
+                if let Some(msg) = backend_error
+                    && !msg.is_empty()
+                {
+                    write!(f, ": {msg}")?;
+                }
+                Ok(())
+            }
+            Self::Fingerprint { path, source } => {
+                write!(f, "cannot read `{}`: {source}", path.display())
+            }
+            Self::Config { path, problem } => {
+                write!(f, "vocal config `{}`: ", path.display())?;
+                match problem {
+                    VocalConfigProblem::Unreadable { kind } => {
+                        write!(f, "cannot read file ({kind})")
+                    }
+                    VocalConfigProblem::Parse { detail } => {
+                        write!(f, "invalid JSON: {detail}")
+                    }
+                    VocalConfigProblem::UnknownDefaultBackend { name, available } => {
+                        if available.is_empty() {
+                            write!(f, "unknown default backend `{name}`")
+                        } else {
+                            write!(
+                                f,
+                                "unknown default backend `{name}`; available: {}",
+                                available.join(", ")
+                            )
+                        }
+                    }
+                    VocalConfigProblem::AmbiguousBackend { available } => write!(
+                        f,
+                        "multiple vocal backends configured ({}); set `default_backend` or `$MZ_VOCAL_BACKEND`",
+                        available.join(", ")
+                    ),
+                    VocalConfigProblem::EmptyCommand { name } => {
+                        write!(f, "backend `{name}` has an empty `command`")
+                    }
+                }
+            }
+        }
     }
 }
 

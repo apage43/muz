@@ -110,7 +110,52 @@ pub enum PartImportError {
 
 impl fmt::Display for PartImportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self, f)
+        match self {
+            Self::InvalidPartName { name } => write!(f, "`{name}` is not a valid part name"),
+            Self::PartExists { name } => write!(f, "piece already declares part `{name}`"),
+            Self::TrackNotFound { track, tracks } => {
+                write!(f, "MIDI file has no track {track} (it has {tracks})")
+            }
+            Self::EmptyTrack { track } => write!(f, "track {track} holds no notes"),
+            Self::NoNotes => f.write_str("MIDI file holds no notes"),
+            Self::SeveralTracks { tracks } => {
+                let list = tracks
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(f, "several tracks hold notes ({list}); specify one")
+            }
+            Self::SeveralChannels { track, channels } => {
+                let list = channels
+                    .iter()
+                    .map(|c| (u16::from(*c) + 1).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(
+                    f,
+                    "track {track} holds notes on several channels ({list}); specify one"
+                )
+            }
+            Self::EmptyChannel { track, channel } => write!(
+                f,
+                "track {track} holds no notes on channel {}",
+                u16::from(*channel) + 1
+            ),
+            Self::OutsideForm { at, key, form_end } => write!(
+                f,
+                "note MIDI {key} starts at {} beats, outside the piece's form (ends at {} beats)",
+                at.0 as f64 / muz_types::CANONICAL_PPQ as f64,
+                form_end.0 as f64 / muz_types::CANONICAL_PPQ as f64
+            ),
+            Self::Write { section, error } => {
+                write!(f, "cannot write notes for section `{section}`: {error}")
+            }
+            Self::Compile { diagnostics } => match diagnostics.first() {
+                Some(first) => write!(f, "written part does not compile: {first}"),
+                None => f.write_str("written part does not compile"),
+            },
+        }
     }
 }
 

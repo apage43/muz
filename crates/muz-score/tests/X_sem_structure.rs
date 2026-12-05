@@ -314,7 +314,7 @@ fn e0365_counts_the_bars_that_were_written() {
                track v = vox -> synth.studio() -> master\n";
     let d = expect_code(src, "E0365");
     assert!(
-        d.message.contains("writes 4 bars") && d.message.contains("longer than their meter"),
+        d.message.contains("writes 4 bars") && d.message.contains("exceed their meter"),
         "{}",
         d.message
     );

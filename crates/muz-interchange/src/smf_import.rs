@@ -129,7 +129,14 @@ pub enum SmfReadError {
 
 impl fmt::Display for SmfReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self, f)
+        match self {
+            Self::Io(e) => write!(f, "{e}"),
+            Self::Malformed(e) => write!(f, "malformed MIDI file: {e}"),
+            Self::TimecodeTiming => {
+                f.write_str("MIDI file uses SMPTE timecode timing, which has no beat grid")
+            }
+            Self::ZeroResolution => f.write_str("MIDI file header specifies zero ticks per beat"),
+        }
     }
 }
 

@@ -82,7 +82,35 @@ pub enum IsolationError {
 
 impl std::fmt::Display for IsolationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self, f)
+        match self {
+            Self::Spawn { program, source } => write!(
+                f,
+                "could not start plugin host `{}`: {source}",
+                program.display()
+            ),
+            Self::Load { detail } => write!(f, "could not load plugin: {detail}"),
+            Self::Crashed { status, stderr } => {
+                f.write_str("plugin host process exited unexpectedly")?;
+                if let Some(status) = status {
+                    write!(f, " ({status})")?;
+                }
+                let stderr = stderr.trim();
+                if !stderr.is_empty() {
+                    write!(f, ": {stderr}")?;
+                }
+                Ok(())
+            }
+            Self::Timeout { waited, stderr } => {
+                write!(f, "plugin host timed out after {waited:?}")?;
+                let stderr = stderr.trim();
+                if !stderr.is_empty() {
+                    write!(f, ": {stderr}")?;
+                }
+                Ok(())
+            }
+            Self::Protocol { detail } => write!(f, "plugin host protocol error: {detail}"),
+            Self::Restart { detail } => write!(f, "plugin restart failed: {detail}"),
+        }
     }
 }
 
@@ -348,7 +376,7 @@ impl IsolatedPluginKernel {
             let _ = child.kill();
             let _ = child.wait();
             return Err(IsolationError::Protocol {
-                detail: "child pipes unavailable".into(),
+                detail: "plugin host pipes unavailable".into(),
             });
         };
         let stderr = Arc::new(Mutex::new(String::new()));
@@ -418,7 +446,7 @@ impl IsolatedPluginKernel {
                 Ok(kernel)
             }
             Ok((Reply::Failed { detail }, _)) => Err(IsolationError::Load { detail }),
-            Ok(_) => Err(kernel.protocol_failure("unexpected reply to load")),
+            Ok(_) => Err(kernel.protocol_failure("unexpected reply to load request")),
             Err(error) => Err(error),
         }
     }
@@ -471,7 +499,7 @@ impl IsolatedPluginKernel {
             Ok((Reply::Done, _)) => {}
             Ok((Reply::Failed { detail }, _)) => self.fail(IsolationError::Load { detail }),
             Ok(_) => {
-                let error = self.protocol_failure("unexpected reply to a control message");
+                let error = self.protocol_failure("unexpected reply to control message");
                 self.fail(error);
             }
             Err(error) => self.fail(error),
@@ -696,7 +724,7 @@ impl IsolatedPluginKernel {
                 self.fail(IsolationError::Restart { detail });
             }
             Ok(_) => {
-                let error = self.protocol_failure("unexpected reply to a block");
+                let error = self.protocol_failure("unexpected reply to audio block");
                 self.fail(error);
                 silence(audio);
             }
@@ -736,7 +764,10 @@ pub fn serve_plugin_host(
         input_digest,
     } = serde_json::from_slice(&json).map_err(io::Error::other)?
     else {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected load"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected load request",
+        ));
     };
     let config = ActivationConfig {
         sample_rate: config.sample_rate,

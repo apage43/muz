@@ -17,12 +17,15 @@ use std::path::{Path, PathBuf};
 /// `mz dawproject` arguments.
 #[derive(Debug, clap::Args)]
 pub(crate) struct DawprojectCmd {
+    /// Path to a `.mz` piece file or piece directory
     path: PathBuf,
+    /// Output `.dawproject` or `.mid` file path
     #[arg(short, long)]
     out: PathBuf,
+    /// Fail if any part of the piece would be approximated or dropped
     #[arg(long)]
     strict: bool,
-    /// Render every track and embed the stems as muted audio tracks
+    /// Render every track and embed the stems as muted audio tracks (`.dawproject` only)
     #[arg(long)]
     stems: bool,
 }
@@ -47,7 +50,7 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
     let is_smf = out.extension().is_some_and(|e| e == "mid" || e == "midi");
     if with_stems && is_smf {
         return Err(usage(
-            "`--stems` embeds audio and needs a `.dawproject` output",
+            "`--stems` requires a `.dawproject` output path; `.mid` files cannot embed audio",
         ));
     }
     let res = if is_smf {
@@ -113,10 +116,10 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
                 print_issue(issue);
             }
             Err(check_failed(format!(
-                "`--strict` interchange rejected {} non-exact fidelity issue(s)",
+                "`--strict` export rejected due to {} non-exact fidelity issue(s)",
                 non_exact.len()
             )))
         }
-        Err(other) => bail!("interchange export failed: {other}"),
+        Err(other) => bail!("export failed: {other}"),
     }
 }

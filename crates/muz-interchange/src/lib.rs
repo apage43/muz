@@ -131,7 +131,26 @@ pub enum InterchangeError {
 
 impl fmt::Display for InterchangeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self, f)
+        match self {
+            Self::StrictFidelityRejected(report) => {
+                let approximated = report.count(FidelitySeverity::Approximated);
+                let dropped = report.count(FidelitySeverity::Dropped);
+                write!(
+                    f,
+                    "strict export rejected ({approximated} approximated, {dropped} dropped); omit `--strict` to export anyway"
+                )
+            }
+            Self::Perform { part_id, reason } => {
+                write!(f, "performing part `{part_id}` failed: {reason}")
+            }
+            Self::InvalidStem { track_id } => {
+                write!(f, "invalid stem for track `{track_id}`")
+            }
+            Self::DeviceState(e) => write!(f, "device state error: {e}"),
+            Self::Io(e) => write!(f, "{e}"),
+            Self::Zip(e) => write!(f, "zip error: {e}"),
+            Self::Wav(e) => write!(f, "WAV error: {e}"),
+        }
     }
 }
 

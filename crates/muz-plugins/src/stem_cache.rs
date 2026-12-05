@@ -55,7 +55,19 @@ pub enum StemCacheError<E = std::convert::Infallible> {
 
 impl<E: std::fmt::Debug> std::fmt::Display for StemCacheError<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self, f)
+        match self {
+            Self::NoCacheDir => f.write_str("no stem cache directory available"),
+            Self::Io(e) => write!(f, "stem cache I/O error: {e}"),
+            Self::FrameMismatch {
+                expected,
+                left,
+                right,
+            } => write!(
+                f,
+                "stem frame count mismatch: expected {expected}, found left {left} and right {right}"
+            ),
+            Self::Render(e) => write!(f, "stem render failed: {e:?}"),
+        }
     }
 }
 

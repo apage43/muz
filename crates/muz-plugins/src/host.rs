@@ -179,7 +179,58 @@ pub enum HostError {
 
 impl std::fmt::Display for HostError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self, f)
+        match self {
+            Self::WrongThread => f.write_str("plugin operation called from the wrong thread"),
+            Self::UnsupportedFormat => f.write_str("unsupported plugin format"),
+            Self::UnknownHandle => f.write_str("unknown plugin handle"),
+            Self::LibraryLoad { path, detail } => {
+                write!(
+                    f,
+                    "could not load plugin library `{}`: {detail}",
+                    path.display()
+                )
+            }
+            Self::MissingEntryPoint { path } => {
+                write!(f, "plugin library `{}` has no entry point", path.display())
+            }
+            Self::EntryInitFailed { path } => {
+                write!(
+                    f,
+                    "plugin library `{}` failed to initialize",
+                    path.display()
+                )
+            }
+            Self::MissingFactory { path } => {
+                write!(
+                    f,
+                    "plugin library `{}` has no plugin factory",
+                    path.display()
+                )
+            }
+            Self::PluginNotFound { bundle_id } => {
+                write!(f, "plugin `{bundle_id}` not found in bundle")
+            }
+            Self::CreateFailed => f.write_str("could not create plugin instance"),
+            Self::InitFailed => f.write_str("could not initialize plugin instance"),
+            Self::InvalidConfig => f.write_str("invalid plugin activation configuration"),
+            Self::UnsupportedPortLayout => f.write_str("unsupported plugin audio port layout"),
+            Self::ActivateFailed => f.write_str("could not activate plugin"),
+            Self::AlreadyActive => f.write_str("plugin is already active"),
+            Self::NotActive => f.write_str("plugin is not active"),
+            Self::KernelAttached => f.write_str("plugin audio kernel is still attached"),
+            Self::UnknownParam(idx) => write!(f, "unknown parameter index {}", idx.0),
+            Self::ReadOnlyParam(idx) => write!(f, "parameter {} is read-only", idx.0),
+            Self::ParamQueueFull => f.write_str("plugin parameter queue is full"),
+            Self::InvalidValue(idx) => write!(f, "non-finite value for parameter {}", idx.0),
+            Self::StateUnsupported => f.write_str("plugin does not support state persistence"),
+            Self::StateFailed => f.write_str("could not save or load plugin state"),
+            Self::LegacyPresetState => {
+                f.write_str("legacy VST2 `.fxp`/`.fxb` presets are not supported")
+            }
+            Self::Editor(e) => write!(f, "plugin editor error: {e}"),
+            Self::EditorAlreadyOpen => f.write_str("plugin editor is already open"),
+            Self::NoEditorOpen => f.write_str("no plugin editor is open"),
+        }
     }
 }
 

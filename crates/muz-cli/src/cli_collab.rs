@@ -15,13 +15,18 @@ use std::path::{Path, PathBuf};
 /// `mz note` arguments.
 #[derive(Debug, clap::Args)]
 pub(crate) struct NoteCmd {
+    /// Path to the piece directory or a `.mz` file (default: `.`)
     path: Option<PathBuf>,
+    /// Record a new note with this text (omit to list notes)
     #[arg(long)]
     add: Option<String>,
+    /// Anchor the new note to this section (e.g. `chorus#1`)
     #[arg(long)]
     section: Option<String>,
+    /// Anchor the new note to this part
     #[arg(long)]
     part: Option<String>,
+    /// Print notes as JSON
     #[arg(long)]
     json: bool,
 }
@@ -29,20 +34,24 @@ pub(crate) struct NoteCmd {
 /// `mz request` arguments.
 #[derive(Debug, clap::Args)]
 pub(crate) struct RequestCmd {
+    /// Path to the piece directory or a `.mz` file (default: `.`)
     path: Option<PathBuf>,
+    /// Create a new listening request with this prompt (omit to list requests)
     #[arg(long)]
     prompt: Option<String>,
-    /// Candidate spec `id:label[:audio_path][:recommended]`
+    /// Add a candidate as `id:label[:audio_path][:recommended]` (repeatable)
     #[arg(long = "candidate")]
     candidates: Vec<String>,
+    /// Record an answer for this request ULID
     #[arg(long)]
     answer: Option<String>,
-    /// The candidate the answer picks (with `--answer`)
+    /// Choose this candidate id when recording an answer (requires `--answer`)
     #[arg(long, requires = "answer")]
     pick: Option<String>,
-    /// A comment on the answer (with `--answer`)
+    /// Attach a comment when recording an answer (requires `--answer`)
     #[arg(long, requires = "answer")]
     comment: Option<String>,
+    /// Print requests and answers as JSON
     #[arg(long)]
     json: bool,
 }
@@ -50,17 +59,24 @@ pub(crate) struct RequestCmd {
 /// `mz stage` arguments.
 #[derive(Debug, clap::Args)]
 pub(crate) struct StageCmd {
+    /// Path to the `.mz` file or piece directory to edit
     path: PathBuf,
+    /// Short human-readable summary of the change
     #[arg(long)]
     summary: String,
+    /// Target device or node path (e.g. `lead.comp`)
     #[arg(long)]
     node: String,
+    /// Parameter id to change (e.g. `gain_db`)
     #[arg(long)]
     param: String,
+    /// Expected current value of the parameter
     #[arg(long, allow_hyphen_values = true)]
     from: f32,
+    /// New value to write for the parameter
     #[arg(long, allow_hyphen_values = true)]
     to: f32,
+    /// Numeric parameter index on the target device
     #[arg(long, default_value_t = 0)]
     param_idx: u16,
     /// Edit this bus even though more than one track feeds it (repeatable)
@@ -71,7 +87,9 @@ pub(crate) struct StageCmd {
 /// `mz apply` arguments.
 #[derive(Debug, clap::Args)]
 pub(crate) struct ApplyCmd {
+    /// ULID of the staged change to apply
     change_ulid: String,
+    /// Path to the piece directory or a `.mz` file (default: `.`)
     #[arg(long)]
     path: Option<PathBuf>,
     #[command(flatten)]

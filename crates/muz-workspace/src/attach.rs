@@ -146,7 +146,7 @@ impl fmt::Display for AttachError {
         match self {
             Self::NotRunning { socket } => write!(
                 f,
-                "`--daemon` needs a running daemon; none listens on {}",
+                "`--daemon` requires a running daemon; none is listening on `{}`",
                 socket.display()
             ),
             Self::OtherProject {
@@ -155,14 +155,14 @@ impl fmt::Display for AttachError {
                 wanted,
             } => write!(
                 f,
-                "the daemon on {} serves {}, not {}",
+                "daemon on `{}` serves `{}`, not `{}`",
                 socket.display(),
                 daemon_root.display(),
                 wanted.display()
             ),
             Self::LeaseBypass { root, socket } => write!(
                 f,
-                "the daemon on {} serves {}; applying with `--no-daemon` would bypass its edit lease",
+                "daemon on `{}` serves `{}`; applying with `--no-daemon` would bypass its edit lease",
                 socket.display(),
                 root.display()
             ),
@@ -177,16 +177,13 @@ impl fmt::Display for AttachError {
             }
             Self::Client(error) => write!(f, "daemon: {error}"),
             Self::Capture { path, error } => {
-                write!(f, "daemon render capture {}: {error}", path.display())
+                write!(f, "daemon render capture `{}`: {error}", path.display())
             }
             Self::WorkingDirectory(error) => {
-                write!(
-                    f,
-                    "the working directory cannot be sent to the daemon: {error}"
-                )
+                write!(f, "cannot send working directory to daemon: {error}")
             }
             Self::Spawn { program, error } => {
-                write!(f, "could not start {}: {error}", program.display())
+                write!(f, "could not start `{}`: {error}", program.display())
             }
             Self::SpawnedNotReady {
                 program,
@@ -828,7 +825,7 @@ impl fmt::Display for DaemonRenderError {
         match self {
             Self::Failed(failure) => f.write_str(&failure.message),
             Self::Attach(error) => error.fmt(f),
-            Self::Cancelled => f.write_str("the render was cancelled"),
+            Self::Cancelled => f.write_str("render cancelled"),
         }
     }
 }

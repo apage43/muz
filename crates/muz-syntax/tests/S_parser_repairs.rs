@@ -73,7 +73,7 @@ fn percent_followed_by_a_space_at_top_level_explains_itself() {
     assert_eq!(codes(&out), vec!["E0102"], "{:?}", out.diagnostics);
     let msg = &out.diagnostics[0].message;
     assert!(
-        msg.contains("after the end of the declaration") && msg.contains("percentage"),
+        msg.contains("after declaration on this line") && msg.contains("percentage"),
         "{msg}"
     );
     assert!(matches!(out.file.items.last(), Some(Item::Let(l)) if l.name.name == "y"));
@@ -101,7 +101,7 @@ fn a_line_starting_with_an_operator_says_why_it_does_not_continue() {
         assert!(
             out.diagnostics[0]
                 .message
-                .contains("line break ends the expression")
+                .contains("line break ends the previous expression")
         );
         assert!(matches!(out.file.items.last(), Some(Item::Let(l)) if l.name.name == "next"));
     }

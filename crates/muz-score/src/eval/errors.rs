@@ -323,7 +323,7 @@ impl EvalErrorKind {
                 format!("argument `{name}` of `{callee}` is given more than once")
             }
             Self::TooManyArguments { callee, max, found } => format!(
-                "`{callee}` takes at most {max} positional argument{} but {found} were given",
+                "`{callee}` takes at most {max} positional argument{}, found {found}",
                 if *max == 1 { "" } else { "s" }
             ),
             Self::MissingArgument { callee, name } => {
@@ -374,12 +374,10 @@ impl EvalErrorKind {
             Self::AutomationNotCurve { found } => {
                 format!("`automate` expects a curve, found {found}")
             }
-            Self::AutomationEmptyCurve => "`automate` curve has no points".to_owned(),
-            Self::AutomationOutOfOrder => {
-                "`automate` curve points must be in time order".to_owned()
-            }
+            Self::AutomationEmptyCurve => "curve has no points".to_owned(),
+            Self::AutomationOutOfOrder => "curve points must be in time order".to_owned(),
             Self::AutomationEndpoint { found } => {
-                format!("`automate` ramp endpoint must be a number, found {found}")
+                format!("automation value must be a finite number, found {found}")
             }
             Self::PositionOutsideSection {
                 section,
@@ -395,7 +393,7 @@ impl EvalErrorKind {
                 beat,
                 beats_per_bar,
             } => format!(
-                "beat {beat} is past the end of its bar, which has {beats_per_bar} beats (use the next bar instead)"
+                "beat {beat} is past the end of its bar, which has {beats_per_bar} beats; use the next bar instead"
             ),
             Self::AutomationUnknownSection {
                 section,
@@ -480,9 +478,9 @@ impl EvalErrorKind {
                 expected,
                 found,
             } => format!("`{device}` is {found} and cannot be used as {expected}"),
-            Self::ZoneWithoutPath { index } => format!(
-                "`sampler.zones` entry {index} has no sample `path`, so it could never sound"
-            ),
+            Self::ZoneWithoutPath { index } => {
+                format!("`sampler.zones` zone {index} is missing a sample `path`")
+            }
             Self::NotAModifier { found } => {
                 format!("`with` expects a modifier, found a {found} value")
             }
@@ -491,7 +489,7 @@ impl EvalErrorKind {
                 format!("expression nested more than {limit} levels deep")
             }
             Self::RecursionLimit { function, limit } => format!(
-                "calling `{function}` would nest more than {limit} function calls; a recursion that never reaches its base case?"
+                "calling `{function}` exceeded the {limit}-call recursion limit; check for unbounded recursion"
             ),
             Self::Patch { patch, message, .. } => format!("patch `{patch}`: {message}"),
             Self::Other => String::new(),

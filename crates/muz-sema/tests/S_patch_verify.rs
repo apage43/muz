@@ -165,7 +165,7 @@ fn S_patch_delay_and_structure_variations() {
     has(
         &wrap("  out stereo(osc.saw(note.freq))\n  return stereo(osc.sine(2Hz))"),
         "E0242",
-        "second",
+        "only have one `out`",
     );
     has(
         &wrap("  oversample(2Hz)\n  out stereo(osc.saw(note.freq))"),

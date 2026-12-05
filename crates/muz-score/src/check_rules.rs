@@ -271,7 +271,7 @@ impl CheckError {
             if candidates.is_empty() {
                 String::new()
             } else {
-                format!(" (did you mean {}?)", list(candidates))
+                format!("; did you mean {}?", list(candidates))
             }
         }
         match &self.kind {
@@ -344,10 +344,10 @@ impl CheckError {
                     format!("check rule `{rule}`: `{arg}` is not a finite number")
                 }
                 InvalidBound::OutOfRange { min, max } => {
-                    format!("check rule `{rule}`: `{arg}` must lie within {min} to {max}")
+                    format!("check rule `{rule}`: `{arg}` must be between {min} and {max}")
                 }
                 InvalidBound::NotPositive => {
-                    format!("check rule `{rule}`: `{arg}` must be above zero")
+                    format!("check rule `{rule}`: `{arg}` must be greater than 0")
                 }
                 InvalidBound::Negative => {
                     format!("check rule `{rule}`: `{arg}` must not be negative")
@@ -358,7 +358,7 @@ impl CheckError {
                 hint(candidates)
             ),
             CheckErrorKind::TargetHasNoPart { target, rule } => format!(
-                "check rule `{rule}` reads notes, and `{target}` plays no part; declare it on a part or track"
+                "check rule `{rule}` requires notes, but `{target}` plays no part; apply it to a part or track"
             ),
             CheckErrorKind::InvalidScope { rule } => format!(
                 "check rule `{rule}`: `scope` must be `full`, `section`, `any` or a quoted section name"
@@ -372,13 +372,13 @@ impl CheckError {
                 list(available)
             ),
             CheckErrorKind::AssertionNotBool { found } => {
-                format!("`check <expr>` needs a boolean, found {found}")
+                format!("`check <expr>` must be a boolean, found {found}")
             }
             CheckErrorKind::AssertionMessageNotString { found } => {
                 format!("the message of `check <expr>, <message>` must be a string, found {found}")
             }
             CheckErrorKind::AssertionEval { message, .. } => {
-                format!("error evaluating check assertion: {message}")
+                format!("cannot evaluate check assertion: {message}")
             }
         }
     }

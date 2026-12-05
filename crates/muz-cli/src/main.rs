@@ -44,31 +44,31 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Typecheck, unit-check, and run static (or `--audio` acoustic) checks on a `.mz` piece or part
+    /// Run static checks (or acoustic checks with `--audio`) on a `.mz` piece or part
     Check(cli_check::CheckCmd),
-    /// Evaluate `.mz` expressions or inspect resolved score/performance structures
+    /// Inspect a compiled `.mz` piece or evaluate an expression in it
     Eval(cli_eval::EvalCmd),
-    /// Format `.mz` source files canonically via the lossless CST
+    /// Format `.mz` source files canonically
     Fmt(cli_fmt::FmtCmd),
-    /// Render `.mz` piece, part, or section to audio
+    /// Render a `.mz` piece, part, or section to audio
     Render(cli_render::RenderCmd),
-    /// Export or warm bounded WavPack stems
+    /// Export track and bus stems to WAV and/or WavPack
     Stems(cli_stems::StemsCmd),
-    /// Export full-fidelity DAWProject bundle (or `.mid` SMF adapter)
+    /// Export a DAWProject bundle or `.mid` file, reporting any loss (`--strict` refuses inexact ones)
     Dawproject(cli_dawproject::DawprojectCmd),
     /// Import a file into a piece
     Import {
         #[command(subcommand)]
         what: cli_import::ImportCommand,
     },
-    /// Synthesize or warm cached vocal renders via configured JSON-stdio backend
+    /// Synthesize vocal parts through the configured vocal backend
     Vocals(cli_vocals::VocalsCmd),
     /// List built-in devices, inspect device and plugin parameters, or write a plugin's state
     Devices {
         #[command(subcommand)]
         action: cli_devices::DevicesCommand,
     },
-    /// Launch `mz desk` companion UI (or run headless `--check-render` / `--check-engine` verification)
+    /// Launch the `mz desk` companion UI (or run headless `--check-render` / `--check-engine` checks)
     Desk(cli_desk::DeskCmd),
     /// Inspect or record `.muzdesk/notes/` entries
     Note(cli_collab::NoteCmd),
@@ -76,15 +76,18 @@ enum Command {
     Request(cli_collab::RequestCmd),
     /// Stage a `.muzdesk/changes/<ulid>.toml` parameter override against the current `.mz` tree
     Stage(cli_collab::StageCmd),
-    /// Apply a staged `.muzdesk/changes/<ulid>.toml` override cleanly via CAS guard
+    /// Apply a staged `.muzdesk/changes/<ulid>.toml` override to the `.mz` source
     Apply(cli_collab::ApplyCmd),
-    /// List, rebase or discard staged `.muzdesk/changes/` records
+    /// List, rebase, or discard staged `.muzdesk/changes/` records
     Changes {
         #[command(subcommand)]
         action: cli_changes::ChangesCommand,
     },
     /// Read bundled `mz` language and stdlib documentation topics
-    Docs { topic: Option<String> },
+    Docs {
+        /// Documentation topic to print (omit for the index and topic list)
+        topic: Option<String>,
+    },
     /// Host one external plugin for an offline render over stdin/stdout (`mz` starts this
     /// itself, so a crashing plugin cannot take the render down)
     #[command(hide = true)]

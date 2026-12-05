@@ -227,16 +227,16 @@ pub(crate) fn format_bound(unit: GateUnit, bound: GateBound) -> String {
 
 fn unevaluated_reason(reason: GateUnevaluated) -> std::borrow::Cow<'static, str> {
     let text = match reason {
-        GateUnevaluated::UnknownTarget => "the target is not a part, track, bus or `master`",
+        GateUnevaluated::UnknownTarget => "the target is not a part, track, bus, or `master`",
         GateUnevaluated::NoBoundPart => "the target has no part bound to it",
         GateUnevaluated::PartNotOnOneTrack => "the part does not play on exactly one track",
         GateUnevaluated::NotRendered => "no audio was rendered for the target",
         GateUnevaluated::InvalidAudio => {
-            "the render is empty, holds non-finite samples or has channels of different lengths"
+            "the render is empty, holds non-finite samples, or has channels of different lengths"
         }
         GateUnevaluated::NotFinite => "the measurement is not a finite number",
         GateUnevaluated::NoReference => {
-            "no reference signal was given (pass `--reference <target>=<file.wav>`)"
+            "no reference WAV was given; pass `--reference <target>=<file.wav>`"
         }
         GateUnevaluated::NotZoneSampler => "the target has no `sampler.zones` instrument",
         GateUnevaluated::SampleUnreadable => "the length of a zone's sample could not be read",
@@ -246,7 +246,7 @@ fn unevaluated_reason(reason: GateUnevaluated) -> std::borrow::Cow<'static, str>
             reference_frames,
         } => {
             return format!(
-                "the reference is {reference_frames} frames long and the render {rendered_frames}; render the reference the same way, with the same tail"
+                "the reference is {reference_frames} frames long, but the render is {rendered_frames} frames; render both the same way with the same tail"
             )
             .into();
         }
@@ -570,8 +570,9 @@ pub(crate) fn load_references(
                 "`--reference {target}=...` is given more than once"
             )));
         }
-        let signal = read_wav_stereo(path, sample_rate)
-            .with_context(|| format!("reading `stem_null` reference `{}`", path.display()))?;
+        let signal = read_wav_stereo(path, sample_rate).with_context(|| {
+            format!("failed reading `stem_null` reference `{}`", path.display())
+        })?;
         out.insert(target.clone(), signal);
     }
     Ok(out)
@@ -583,7 +584,7 @@ fn read_wav_stereo(path: &Path, sample_rate: u32) -> Result<StereoSignal> {
     let spec = reader.spec();
     if spec.sample_rate != sample_rate {
         bail!(
-            "the file is at {} Hz and the render at {sample_rate} Hz",
+            "reference sample rate is {} Hz, expected {sample_rate} Hz",
             spec.sample_rate
         );
     }
@@ -605,7 +606,7 @@ fn read_wav_stereo(path: &Path, sample_rate: u32) -> Result<StereoSignal> {
             .iter()
             .map(|f| (f[0], f[1]))
             .unzip()),
-        n => bail!("the file has {n} channels; a reference is mono or stereo"),
+        n => bail!("reference has {n} channels; expected mono (1) or stereo (2)"),
     }
 }
 

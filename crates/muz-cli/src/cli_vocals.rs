@@ -16,9 +16,12 @@ use std::path::{Path, PathBuf};
 /// `mz vocals` arguments.
 #[derive(Debug, clap::Args)]
 pub(crate) struct VocalsCmd {
+    /// Path to a `.mz` piece file or piece directory
     path: PathBuf,
+    /// Output directory for synthesized vocal WAVs (default: `<piece_root>/vocals`)
     #[arg(short, long)]
     out_dir: Option<PathBuf>,
+    /// Re-synthesize all vocal phrases instead of reading the vocal cache
     #[arg(long)]
     fresh: bool,
 }
@@ -79,7 +82,7 @@ pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<St
         let performed =
             lower_part_performed(part, ws.part_performance.get(part_id), &ws.topology.spine)
                 .map_err(|e| {
-                    compile_failed(format!("lowering vocal part `{part_id}` failed: {e}"))
+                    compile_failed(format!("failed to perform vocal part `{part_id}`: {e}"))
                 })?;
         let has_lyrics = performed.tones.iter().any(|t| !t.lyric.trim().is_empty())
             || !part.syllables.is_empty();
@@ -113,7 +116,7 @@ pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<St
     }
 
     Ok(format!(
-        "synthesized {rendered_count} vocal part(s) into {}",
+        "synthesized {rendered_count} vocal part(s) to {}",
         vocals_dir.display()
     ))
 }

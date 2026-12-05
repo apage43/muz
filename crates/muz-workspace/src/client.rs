@@ -38,21 +38,21 @@ const IN_PROCESS_CONNECTION: ConnectionId = 0;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    #[error("no daemon is listening on {}", socket.display())]
+    #[error("no daemon is listening on `{}`", socket.display())]
     NotRunning { socket: PathBuf },
     /// `daemon` is `None` when the daemon could not even parse `Hello` (an older daemon).
-    #[error("daemon at {} speaks protocol {daemon:?}; client speaks {client}", socket.display())]
+    #[error("daemon on `{}` speaks protocol {daemon:?}; client speaks {client}", socket.display())]
     ProtocolMismatch {
         socket: PathBuf,
         daemon: Option<u32>,
         client: u32,
     },
-    #[error("daemon serves {}, not {}", daemon_root.display(), requested_root.display())]
+    #[error("daemon serves `{}`, not `{}`", daemon_root.display(), requested_root.display())]
     WrongRoot {
         daemon_root: PathBuf,
         requested_root: PathBuf,
     },
-    #[error("daemon did not answer within {0:?}")]
+    #[error("daemon did not respond within {0:?}")]
     Timeout(Duration),
     #[error("daemon closed the connection")]
     Disconnected,
@@ -61,7 +61,7 @@ pub enum ClientError {
     #[error("unexpected daemon response {0:?}")]
     UnexpectedResponse(Box<DaemonResponse>),
     /// Renders, checks and plugin scans run only in the daemon's supervised workers.
-    #[error("{request} needs a running daemon")]
+    #[error("{request} requires a running daemon")]
     RequiresDaemon { request: &'static str },
     #[error(transparent)]
     Frame(FrameError),

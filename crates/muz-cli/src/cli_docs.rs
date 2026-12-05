@@ -27,7 +27,7 @@ pub fn run_docs(topic: Option<&str>) -> Result<String> {
         "arch" | "architecture" => Ok(ARCH.to_owned()),
         "friction" | "composer-friction" => Ok(FRICTION.to_owned()),
         other => Err(usage(format!(
-            "unknown docs topic `{other}` (expected one of: {TOPICS})"
+            "unknown docs topic `{other}`; expected one of: {TOPICS}"
         ))),
     }
 }

@@ -25,7 +25,7 @@ fn X_cli_devices_state_takes_the_capture_scripts_arguments() {
     assert!(!run.ok);
     assert!(
         run.stderr
-            .contains("external plugin `absent.vst3`: absent.vst3 does not exist"),
+            .contains("external plugin `absent.vst3` path does not exist: absent.vst3"),
         "{}",
         run.all()
     );

@@ -44,7 +44,16 @@ pub enum EditorError {
 
 impl std::fmt::Display for EditorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self, f)
+        f.write_str(match self {
+            Self::NullParent => "parent window handle is null",
+            Self::NoGui => "plugin has no GUI editor",
+            Self::UnsupportedWindowApi => "plugin does not support this window system",
+            Self::CreateFailed => "could not create plugin editor",
+            Self::AttachFailed => "could not attach plugin editor to parent window",
+            Self::ShowFailed => "could not show plugin editor",
+            Self::NotResizable => "plugin editor is not resizable",
+            Self::ResizeRejected => "plugin editor rejected the requested size",
+        })
     }
 }
 

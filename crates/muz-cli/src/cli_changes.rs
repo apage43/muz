@@ -20,22 +20,27 @@ use std::path::{Path, PathBuf};
 pub(crate) enum ChangesCommand {
     /// List staged change records and whether each still matches the current `.mz` tree
     List {
+        /// Path to the piece directory or a `.mz` file (default: `.`)
         path: Option<PathBuf>,
-        /// Also list applied, superseded and discarded records
+        /// Also list applied, superseded, and discarded records
         #[arg(long)]
         all: bool,
+        /// Print change records as JSON
         #[arg(long)]
         json: bool,
     },
     /// Re-stage every stale staged record against the current `.mz` tree
     Rebase {
+        /// Path to the piece directory or a `.mz` file (default: `.`)
         path: Option<PathBuf>,
         #[command(flatten)]
         daemon: DaemonFlags,
     },
     /// Withdraw a staged record without applying it (kept under `changes/discarded/`)
     Discard {
+        /// ULID of the staged change to discard
         change_ulid: String,
+        /// Path to the piece directory or a `.mz` file (default: `.`)
         #[arg(long)]
         path: Option<PathBuf>,
     },
@@ -221,7 +226,7 @@ pub(crate) fn rebase(root: &Path, choice: &DaemonChoice) -> Result<String> {
 
 fn rebase_report(rebased: &Rebased) -> String {
     if rebased.restaged.is_empty() && rebased.conflicts.is_empty() {
-        return "no staged change needed rebasing".to_owned();
+        return "no staged changes needed rebasing".to_owned();
     }
     let mut out = String::new();
     if !rebased.restaged.is_empty() {

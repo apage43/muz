@@ -79,7 +79,7 @@ impl std::fmt::Display for CoverageIssue {
         match &self.kind {
             CoverageKind::UnconsumedLanes { lanes } => write!(
                 f,
-                "`{device}` ({type_id}) does not use the per-note {} expression lane{} part `{part}` sends it, so {} nothing",
+                "`{device}` (`{type_id}`) does not use the per-note {} expression lane{} from part `{part}`, so {} nothing",
                 join(lanes.iter().map(|&lane| format!("`{}`", lane_name(lane)))),
                 plural(lanes.len()),
                 if lanes.len() == 1 {
@@ -95,7 +95,7 @@ impl std::fmt::Display for CoverageIssue {
                 notes,
             } => {
                 let sent = format!(
-                    "keyswitch{} {} that part `{part}` sends `{device}` ({type_id})",
+                    "keyswitch{} {} sent by part `{part}` to `{device}` (`{type_id}`)",
                     plural(switches.len()),
                     join(switches)
                 );
@@ -142,7 +142,7 @@ impl std::fmt::Display for CoverageIssue {
             }
             CoverageKind::UnansweredKeys { keys, notes } => write!(
                 f,
-                "no zone, region or pad of `{device}` ({type_id}) answers {notes} note{} part `{part}` plays, so {} silent (MIDI {})",
+                "`{device}` (`{type_id}`) has no zone, region, or pad for {notes} note{} in part `{part}`, so {} silent (MIDI {})",
                 plural(*notes),
                 if *notes == 1 { "it is" } else { "they are" },
                 join(keys)

@@ -38,7 +38,7 @@ fn X_cli_changes_commands_run_from_the_command_line() {
     );
     let rebased = p.mz(&["changes", "rebase", "--no-daemon"]);
     assert!(rebased.ok, "{}", rebased.all());
-    assert_eq!(rebased.stdout.trim(), "no staged change needed rebasing");
+    assert_eq!(rebased.stdout.trim(), "no staged changes needed rebasing");
     let discarded = p.mz(&["changes", "discard", &id]);
     assert!(discarded.ok, "{}", discarded.all());
     assert_eq!(discarded.stdout.trim(), format!("discarded change {id}"));
@@ -47,7 +47,7 @@ fn X_cli_changes_commands_run_from_the_command_line() {
     assert!(
         applied
             .stderr
-            .contains(&format!("change {id} was discarded")),
+            .contains(&format!("change `{id}` was discarded")),
         "{}",
         applied.all()
     );
@@ -64,8 +64,9 @@ fn X_cli_a_malformed_change_id_is_named() {
         let run = p.mz(args);
         assert!(!run.ok);
         assert!(
-            run.stderr
-                .contains("store.ulid: `bogus` is not a record id (a 26-character ULID)"),
+            run.stderr.contains(
+                "store.ulid: `bogus` is not a valid record id (expected a 26-character ULID)"
+            ),
             "{}",
             run.all()
         );

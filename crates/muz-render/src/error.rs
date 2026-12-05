@@ -166,10 +166,10 @@ impl std::fmt::Display for RenderError {
             Self::Perform { part, error } => write!(f, "performing part `{part}` failed: {error}"),
             Self::Device(error) => write!(f, "{error}"),
             Self::VocalRequest { part, message } => {
-                write!(f, "vocal requests for `{part}` failed: {message}")
+                write!(f, "vocal request for part `{part}` failed: {message}")
             }
             Self::Vocal { part, error } => {
-                write!(f, "vocal synthesis failed for `{part}`: {error}")
+                write!(f, "vocal synthesis failed for part `{part}`: {error}")
             }
             Self::Graph(error) => write!(f, "graph compilation failed: {error:?}"),
             Self::NonFinite {
@@ -205,12 +205,12 @@ impl std::fmt::Display for RenderError {
             } => write!(f, "unknown {kind} `{name}`; available: {}", list(available)),
             Self::LatencyUnsettled { node, attempts } => write!(
                 f,
-                "latency of `{node}` was still changing after {attempts} restarts of the render"
+                "latency of `{node}` did not settle after {attempts} render restarts"
             ),
             Self::PluginRestart { node, message } => {
                 write!(f, "restarting plugin `{node}` failed: {message}")
             }
-            Self::Cancelled => write!(f, "the render was cancelled"),
+            Self::Cancelled => write!(f, "render cancelled"),
             Self::Capture {
                 capture: Some(capture),
                 error,
@@ -218,7 +218,7 @@ impl std::fmt::Display for RenderError {
             Self::Capture {
                 capture: None,
                 error,
-            } => write!(f, "starting the captures over failed: {error}"),
+            } => write!(f, "restarting captures failed: {error}"),
             Self::Plugin {
                 node,
                 reference,
@@ -233,7 +233,7 @@ impl std::fmt::Display for RenderError {
                     PluginFailure::Activate(e) => write!(f, "failed to activate ({e})"),
                     PluginFailure::HostCommand(e) => write!(
                         f,
-                        "could not be hosted: the plugin host program could not be found ({e})"
+                        "could not be hosted: plugin host executable not found ({e})"
                     ),
                     PluginFailure::Isolated(e) => match &**e {
                         IsolationError::Spawn { program, source } => write!(
@@ -360,21 +360,21 @@ impl std::fmt::Display for RenderWarning {
                         .unwrap_or_else(|| "~/.config/mz/vocals.json".to_owned());
                     write!(
                         f,
-                        "part `{part}` was sung by the built-in formant synth because no external vocal backend is configured (checked `{checked}`); lyrics will not be intelligible. Set $MZ_VOCAL_BACKEND or configure ~/.config/mz/vocals.json (MZ_VOCAL_BACKEND=builtin selects the built-in voice explicitly)"
+                        "part `{part}` uses the built-in voice because no vocal backend is configured (checked `{checked}`), so lyrics will not be intelligible; set `$MZ_VOCAL_BACKEND` or configure `~/.config/mz/vocals.json` (`MZ_VOCAL_BACKEND=builtin` selects the built-in voice explicitly)"
                     )
                 }
                 VocalFallbackReason::ExplicitBuiltin => write!(
                     f,
-                    "part `{part}` was sung by the built-in formant synth (explicit builtin backend)"
+                    "part `{part}` uses the built-in voice (`builtin` vocal backend selected explicitly)"
                 ),
             },
             Self::VocalBackendFailed { part, message } => write!(
                 f,
-                "external vocal backend failed for `{part}` ({message}); the built-in formant synth sang it instead"
+                "vocal backend failed for part `{part}` ({message}); using the built-in voice instead"
             ),
             Self::AutoInstrumented { parts } => write!(
                 f,
-                "the piece declares no tracks; {} play on `synth.studio`",
+                "piece declares no tracks; rendering {} on `synth.studio`",
                 parts
                     .iter()
                     .map(|p| format!("`{p}`"))
@@ -383,7 +383,7 @@ impl std::fmt::Display for RenderWarning {
             ),
             Self::CheckpointStoreUnavailable { dir, kind } => write!(
                 f,
-                "checkpoint store `{}` is unavailable ({kind}); the section was rendered from the start",
+                "checkpoint store `{}` is unavailable ({kind}); rendering section from the start",
                 dir.display()
             ),
             Self::Checkpoint(issue) => {
@@ -393,11 +393,11 @@ impl std::fmt::Display for RenderWarning {
                         write!(f, "checkpoint `{path}` could not be used ({kind})")
                     }
                     CheckpointIssueKind::Corrupt => {
-                        write!(f, "checkpoint `{path}` was damaged and has been removed")
+                        write!(f, "checkpoint `{path}` is corrupt and was removed")
                     }
                     CheckpointIssueKind::Mismatch => write!(
                         f,
-                        "checkpoint `{path}` did not fit this graph and has been removed"
+                        "checkpoint `{path}` does not match this graph and was removed"
                     ),
                     CheckpointIssueKind::Snapshot { node, error } => write!(
                         f,
@@ -406,7 +406,7 @@ impl std::fmt::Display for RenderWarning {
                     ),
                     CheckpointIssueKind::NotCheckpointable { node } => write!(
                         f,
-                        "node {} cannot be checkpointed exactly (an external plugin); rendered from the start",
+                        "node {} is an external plugin and cannot be checkpointed; rendered from the start",
                         node.0
                     ),
                 }
@@ -417,7 +417,7 @@ impl std::fmt::Display for RenderWarning {
             ),
             Self::VocalPreviewUnavailable { part, message } => write!(
                 f,
-                "vocal preview unavailable for `{part}` ({message}); the built-in vocal synth plays it"
+                "vocal preview unavailable for part `{part}` ({message}); using the built-in voice instead"
             ),
             Self::UnansweredNotes {
                 device,
@@ -433,7 +433,7 @@ impl std::fmt::Display for RenderWarning {
                 };
                 write!(
                     f,
-                    "`{device}` has no sample for {count} note{} it was sent, so {} silent (MIDI {})",
+                    "`{device}` has no sample for {count} note{}, so {} silent (MIDI {})",
                     if *count == 1 { "" } else { "s" },
                     if *count == 1 { "it is" } else { "they are" },
                     join(keys)

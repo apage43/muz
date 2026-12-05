@@ -56,7 +56,7 @@ pub fn ensure_runtime_dir(dir: &Path) -> io::Result<()> {
     if owner != unsafe { libc::geteuid() } && owner != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("{} belongs to another user", dir.display()),
+            format!("`{}` belongs to another user", dir.display()),
         ));
     }
     Ok(())

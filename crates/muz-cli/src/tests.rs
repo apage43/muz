@@ -1303,7 +1303,7 @@ fn vocal_fallback_warning_reports_unconfigured_and_explicit_builtin_backends() {
     let explicit_msg = warning(&explicit_builtin, &builtin_out, true)
         .expect("explicit builtin lyric vocal should emit notice");
     assert!(
-        explicit_msg.contains("explicit builtin backend"),
+        explicit_msg.contains("`builtin` vocal backend selected explicitly"),
         "got: {explicit_msg}"
     );
 

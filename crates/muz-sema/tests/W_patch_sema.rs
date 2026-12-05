@@ -138,7 +138,7 @@ fn W_patch_complete_compiles_read_or_reject_computed_tables() {
     assert_eq!(ds.len(), 2, "{ds:#?}");
     assert!(
         ds.iter()
-            .all(|d| d.code == "E0247" && d.message.contains("not evaluated")),
+            .all(|d| d.code == "E0247" && d.message.contains("could not be evaluated")),
         "{ds:#?}"
     );
     // A supplied value that is not a shape table.

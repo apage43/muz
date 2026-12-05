@@ -72,7 +72,7 @@ pub enum DaemonError {
         lease: LeaseKind,
         holder_client_id: u64,
     },
-    #[error("protocol {received} unsupported; daemon speaks {supported}")]
+    #[error("unsupported protocol {received}; daemon speaks {supported}")]
     Protocol { supported: u32, received: u32 },
     #[error("request is not a collaboration request")]
     NotCollaboration,
@@ -229,9 +229,9 @@ pub(crate) fn error_response(err: anyhow::Error) -> DaemonResponse {
 #[derive(Debug, thiserror::Error)]
 pub enum BindError {
     /// Another daemon holds `<socket>.lock`, so it owns the socket path.
-    #[error("a daemon already serves {}", socket.display())]
+    #[error("daemon already listening on `{}`", socket.display())]
     AlreadyRunning { socket: PathBuf },
-    #[error("{} exists and is not a socket", path.display())]
+    #[error("`{}` exists and is not a socket", path.display())]
     NotASocket { path: PathBuf },
 }
 
@@ -817,7 +817,7 @@ impl CompileSessions {
             return refuse(
                 ErrorCode::CompileEnvironment,
                 format!(
-                    "the daemon resolves library modules with another {} than this client",
+                    "daemon uses a different {} than this client to resolve library modules",
                     differing.join(", ")
                 ),
             );

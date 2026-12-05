@@ -10,22 +10,28 @@ use std::path::{Path, PathBuf};
 /// `mz desk` arguments.
 #[derive(Debug, clap::Args)]
 pub(crate) struct DeskCmd {
+    /// Path to a `.mz` piece file or piece directory (omit to open the current or default piece)
     path: Option<PathBuf>,
+    /// Render a headless UI screenshot to this PNG file and exit (implies `--silent`)
     #[arg(long)]
     check_render: Option<PathBuf>,
+    /// Select a named UI layout scene (for `--check-render` or initial view)
     #[arg(long)]
     scene: Option<String>,
+    /// Run headless audio-engine self-checks and exit (implies `--silent`)
     #[arg(long)]
     check_engine: bool,
+    /// Viewport size as `WxH` in pixels
     #[arg(long, default_value = "1680x980")]
     size: String,
+    /// Start without opening a hardware audio output device
     #[arg(long)]
     silent: bool,
     /// Play the desk keyboard from hardware MIDI: every hardware port, or the ports
     /// whose name contains SOURCE
     #[arg(long, value_name = "SOURCE", num_args = 0..=1, default_missing_value = "")]
     midi_in: Option<String>,
-    /// Keep plugin renders in the desk process instead of the project's `mz-daemon`
+    /// Run plugin renders in the desk process instead of the project's `mz-daemon`
     #[arg(long)]
     no_daemon: bool,
 }
@@ -90,7 +96,7 @@ pub(crate) fn run(cmd: DeskCmd) -> Result<()> {
 fn parse_viewport_size(spec: &str) -> Result<(u32, u32)> {
     let invalid = || {
         usage(format!(
-            "invalid `--size {spec}` (expected WxH, e.g. 1680x980)"
+            "invalid `--size {spec}`; expected `WxH`, e.g. `1680x980`"
         ))
     };
     let (w_str, h_str) = spec
@@ -101,7 +107,7 @@ fn parse_viewport_size(spec: &str) -> Result<(u32, u32)> {
     let h: u32 = h_str.parse().map_err(|_| invalid())?;
     if w < 320 || h < 240 {
         return Err(usage(format!(
-            "viewport `--size {spec}` too small (minimum 320x240)"
+            "viewport `--size {spec}` is too small; minimum is 320x240"
         )));
     }
     Ok((w, h))

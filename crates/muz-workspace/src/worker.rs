@@ -36,7 +36,7 @@ pub const DEFAULT_RENDER_JOB_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60
 pub enum WorkerFailure {
     #[error("worker could not start: {0}")]
     Spawn(io::Error),
-    #[error("worker exceeded {timeout:?}{}", tail_suffix(stderr_tail))]
+    #[error("worker timed out after {timeout:?}{}", tail_suffix(stderr_tail))]
     Timeout {
         timeout: Duration,
         stderr_tail: String,
@@ -45,7 +45,7 @@ pub enum WorkerFailure {
     Signal { signal: i32, stderr_tail: String },
     #[error("worker exited with status {code}{}", tail_suffix(stderr_tail))]
     Exit { code: i32, stderr_tail: String },
-    #[error("worker response is not a frame: {detail}{}", tail_suffix(stderr_tail))]
+    #[error("invalid worker response frame: {detail}{}", tail_suffix(stderr_tail))]
     Protocol { detail: String, stderr_tail: String },
     #[error("worker pipe failed: {source}{}", tail_suffix(stderr_tail))]
     Io {
@@ -53,7 +53,7 @@ pub enum WorkerFailure {
         stderr_tail: String,
     },
     /// The client that asked for the job went away; the worker was killed.
-    #[error("job cancelled: its client disconnected")]
+    #[error("job cancelled: client disconnected")]
     Cancelled,
 }
 impl WorkerFailure {

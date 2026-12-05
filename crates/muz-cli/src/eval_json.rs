@@ -212,7 +212,7 @@ pub(crate) fn perform_parts(ws: &CompiledWorkspace) -> Result<BTreeMap<String, P
             let performed =
                 lower_part_performed(part, ws.part_performance.get(part_id), &ws.topology.spine)
                     .map_err(|e| {
-                        compile_failed(format!("lowering part `{part_id}` failed: {e}"))
+                        compile_failed(format!("failed to perform part `{part_id}`: {e}"))
                     })?;
             Ok((part_id.clone(), performed))
         })
