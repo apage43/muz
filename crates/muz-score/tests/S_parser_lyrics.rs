@@ -31,6 +31,24 @@ fn lyrics_accepts_a_shared_let_and_string_concatenation() {
 }
 
 #[test]
+fn a_lyrics_literal_laid_out_over_several_lines_aligns_like_one_line() {
+    let one_line = syllable_texts(&part("\"one two red blue\""));
+    let split = syllable_texts(&part("\"one two\n    red blue\""));
+    assert_eq!(split, one_line);
+}
+
+#[test]
+fn lyrics_naming_an_undefined_binding_are_an_error_not_sung_as_text() {
+    // A misspelled shared-text name used to be sung as the word `chrous`.
+    let src = format!("{HEAD}let chorus = \"one two red blue\"\n{}", part("chrous"));
+    let errs = compile_source_str("lyric_expr.mz", &src).err().expect("undefined name fails");
+    assert!(
+        errs.iter().any(|d| d.code == "E0303" && d.message.contains("undefined name `chrous`")),
+        "{errs:?}"
+    );
+}
+
+#[test]
 fn lyrics_that_are_not_a_string_are_an_error() {
     let src = format!("{HEAD}{}", part("42"));
     let errs = compile_source_str("lyric_expr.mz", &src).err().expect("non-string lyrics fail");

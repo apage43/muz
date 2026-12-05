@@ -1868,6 +1868,13 @@ fn resolve_part_lyrics(
         span: expr.span,
         message,
     };
+    // The evaluator reads an unbound bare name as its own text; for lyrics that would sing
+    // the misspelled name of the shared text instead of reporting it.
+    if let ExprKind::Ident(name) = &expr.kind
+        && eval.get_binding(mod_key, name).is_none()
+    {
+        return Err(error(format!("undefined name `{name}` in `lyrics`")));
+    }
     match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
         Ok(Value::Str(s)) => Ok(Some((s, expr.span))),
         Ok(other) => {

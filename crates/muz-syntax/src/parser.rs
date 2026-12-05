@@ -40,6 +40,11 @@ pub fn check_extension_and_legacy_guard(path: &str, src: &str) -> Vec<Diagnostic
         pos = tok.3;
         toks.push(tok);
     }
+    // A file that defines its own `phrase` or `drum_grid` is calling that, not the v1 idiom.
+    let defined_here = |name: &str| {
+        toks.windows(2)
+            .any(|w| matches!(w[0].0, SyntaxKind::KwFn | SyntaxKind::KwLet) && w[1].1 == name)
+    };
     for (i, &(kind, text, start, _)) in toks.iter().enumerate() {
         let msg = match text {
             "phrase" => {
@@ -54,7 +59,8 @@ pub fn check_extension_and_legacy_guard(path: &str, src: &str) -> Vec<Diagnostic
         let is_legacy_call = kind == SyntaxKind::Ident
             && !after_dot
             && toks.get(i + 1).is_some_and(|t| t.0 == SyntaxKind::LParen)
-            && toks.get(i + 2).is_some_and(|t| t.0 == SyntaxKind::StringLit);
+            && toks.get(i + 2).is_some_and(|t| t.0 == SyntaxKind::StringLit)
+            && !defined_here(text);
         if is_legacy_call {
             let string_start = toks[i + 2].2;
             out.push(Diagnostic {
@@ -2234,7 +2240,11 @@ impl<'a> Parser<'a> {
                     self.bump_normal();
                     // `lyrics` takes any string expression; a plain literal is also kept as
                     // text so it can be aligned without evaluation.
-                    if let Some(expr) = self.parse_expr()
+                    let expr = match self.parse_multiline_lyrics_literal() {
+                        Some(lit) => Some(lit),
+                        None => self.parse_expr(),
+                    };
+                    if let Some(expr) = expr
                         && first_of_kind
                     {
                         match &expr.kind {
@@ -2284,6 +2294,33 @@ impl<'a> Parser<'a> {
             lyrics_expr,
             modifiers,
             span,
+        })
+    }
+
+    /// A string literal written directly after `lyrics` may span lines, so a song's text can
+    /// be laid out a line per phrase. Elsewhere a string ends at its line (E0130). Returns
+    /// `None`, consuming nothing, when the next token is not such a literal or the literal
+    /// is never closed; the caller then parses (and reports) it as an ordinary expression.
+    fn parse_multiline_lyrics_literal(&mut self) -> Option<Expr> {
+        let (kind, text, start, _) = self.peek_normal()?;
+        if kind != SyntaxKind::StringLit || string_lit_terminated(text) {
+            return None;
+        }
+        let bytes = self.src.as_bytes();
+        let mut i = start + 1;
+        let end = loop {
+            match bytes.get(i)? {
+                b'\\' => i += 2,
+                b'"' => break i + 1,
+                _ => i += 1,
+            }
+        };
+        self.consume_trivia();
+        self.pos = end;
+        let tok = self.push_token(SyntaxKind::StringLit, start, end);
+        Some(Expr {
+            kind: ExprKind::StringLit(unquote_string(&tok.text)),
+            span: tok.span,
         })
     }
 
@@ -2728,8 +2765,10 @@ impl<'a> Parser<'a> {
             if i == deg_start {
                 return None;
             }
-            let degree = rem[deg_start..i].parse::<i8>().unwrap_or(1);
-            let mut octave: i8 = 4;
+            let degree_text = &rem[deg_start..i];
+            let degree = degree_text.parse::<i8>().ok();
+            let mut octave: Option<i8> = Some(4);
+            let mut octave_text = None;
             if rem.as_bytes().get(i) == Some(&b'_') {
                 let oct_start = i + 1;
                 let mut j = oct_start;
@@ -2740,12 +2779,32 @@ impl<'a> Parser<'a> {
                     j += 1;
                 }
                 if j > oct_start {
-                    octave = rem[oct_start..j].parse::<i8>().unwrap_or(4);
+                    octave_text = Some(&rem[oct_start..j]);
+                    octave = rem[oct_start..j]
+                        .parse::<i8>()
+                        .ok()
+                        .filter(|o| (-2..=10).contains(o));
                     i = j;
                 }
             }
             self.pos += i;
             let tok = self.push_token(SyntaxKind::DegreeLit, s, self.pos);
+            // An unreadable degree or octave is reported rather than replaced by a default.
+            if degree.is_none() {
+                self.modal_error(
+                    "E0138",
+                    tok.span,
+                    format!("chord degree `{degree_text}` is out of range"),
+                );
+            }
+            if let (None, Some(text)) = (octave, octave_text) {
+                self.modal_error(
+                    "E0138",
+                    tok.span,
+                    format!("octave `{text}` is out of range; expected -2 to 10"),
+                );
+            }
+            let (degree, octave) = (degree.unwrap_or(1), octave.unwrap_or(4));
             return Some(PitchAtom::ChordDegree {
                 degree,
                 accidental,
@@ -2781,6 +2840,9 @@ impl<'a> Parser<'a> {
         if bytes.is_empty() {
             return None;
         }
+        // Digit runs (byte ranges within `rem`) still to be read as positive counts; reported
+        // with E0138 when zero, missing or too large instead of silently becoming 1.
+        let mut numbers: Vec<(&str, (usize, usize))> = Vec::new();
         let (mut numer, mut denom): (i64, i64) = match bytes[0] {
             b'w' => {
                 i = 1;
@@ -2810,18 +2872,17 @@ impl<'a> Parser<'a> {
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                let n = rem[..i].parse::<i64>().unwrap_or(1);
+                let n = (0, i);
                 if bytes.get(i) == Some(&b'/') {
                     i += 1;
                     let d_start = i;
                     while i < bytes.len() && bytes[i].is_ascii_digit() {
                         i += 1;
                     }
-                    let d = rem[d_start..i].parse::<i64>().unwrap_or(1).max(1);
-                    (n, d)
-                } else {
-                    (n, 1)
+                    numbers.push(("duration denominator", (d_start, i)));
                 }
+                numbers.push(("duration", n));
+                (1, 1)
             }
             _ => return None,
         };
@@ -2842,13 +2903,32 @@ impl<'a> Parser<'a> {
                 j += 1;
             }
             if j > i + 1 {
-                let div = rem[i + 1..j].parse::<i64>().unwrap_or(1).max(1);
-                denom *= div;
+                numbers.push(("tuplet divisor", (i + 1, j)));
                 i = j;
             }
         }
         self.pos = s + 1 + i;
         let tok = self.push_token(SyntaxKind::DurationLit, s, self.pos);
+        for (what, (a, b)) in numbers {
+            let text = &rem[a..b];
+            let value = match text.parse::<u16>() {
+                Ok(0) => None,
+                Ok(v) => Some(i64::from(v)),
+                Err(_) => None,
+            };
+            match (what, value) {
+                ("duration", Some(v)) => numer *= v,
+                ("duration denominator" | "tuplet divisor", Some(v)) => denom *= v,
+                _ => {
+                    let found = if text.is_empty() { "nothing" } else { text };
+                    self.modal_error(
+                        "E0138",
+                        tok.span,
+                        format!("{what} must be a whole number from 1 to 65535, found `{found}`"),
+                    );
+                }
+            }
+        }
         Some(DurationSpec {
             beats_numer: numer,
             beats_denom: denom,

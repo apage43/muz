@@ -90,3 +90,91 @@ fn pitch_shaped_named_arguments_are_labels() {
     let names: Vec<_> = args.iter().map(|a| a.name.as_ref().unwrap().name.as_str()).collect();
     assert_eq!(names, ["C1", "D1"]);
 }
+
+fn score_items(out: &ParseOutput) -> Vec<muz_syntax::ScoreItem> {
+    let Item::Let(l) = &out.file.items[0] else { panic!() };
+    let ExprKind::Score(blk) = &l.value.kind else { panic!() };
+    blk.segments.iter().flat_map(|s| s.bars.iter().flat_map(|b| b.items.clone())).collect()
+}
+
+fn note_durations(src: &str) -> Vec<(i64, i64)> {
+    let out = p(src);
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    score_items(&out)
+        .into_iter()
+        .filter_map(|i| match i {
+            muz_syntax::ScoreItem::Note { duration: Some(d), .. } => {
+                Some((d.beats_numer, d.beats_denom))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn score_numbers_that_do_not_fit_are_reported_not_defaulted() {
+    // Valid durations keep their values.
+    assert_eq!(
+        note_durations("let s = score { | c4:1/16 d4:15/16 e4:q/3 f4:3 g4:h. | }\n"),
+        [(1, 16), (15, 16), (1, 3), (3, 1), (6, 2)]
+    );
+    // Zero, missing and overflowing numbers used to become 1 silently.
+    for bad in ["c4:0", "c4:1/0", "c4:q/0", "c4:99999999999999999999", "c4:1/", "c4:3/99999999"] {
+        let out = p(&format!("let s = score {{ | {bad} d4:q | }}\n"));
+        assert_eq!(codes(&out), vec!["E0138"], "{bad}: {:?}", out.diagnostics);
+        let span = out.diagnostics[0].span;
+        assert!(span.end > span.start, "{bad}: the duration is underlined");
+    }
+    // Chord degrees and octaves that do not fit.
+    for bad in ["^300", "^1_99", "^-", "#^3_-9"] {
+        let out = p(&format!("let s = score {{ | {bad}:q | }}\n"));
+        assert_eq!(codes(&out), vec!["E0138"], "{bad}: {:?}", out.diagnostics);
+    }
+    let out = p("let s = score { | ^3_5:q b^7_-1:q ^-2:q | }\n");
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+}
+
+#[test]
+fn chord_symbols_c69_and_parenthesized_major_seventh() {
+    use muz_syntax::parse_chord_spec;
+    // `C69` is C6/9, not C6 plus a dominant ninth (which added a minor seventh).
+    assert_eq!(
+        parse_chord_spec("C69").unwrap().intervals_semitones,
+        parse_chord_spec("C6/9").unwrap().intervals_semitones
+    );
+    assert!(!parse_chord_spec("C69").unwrap().intervals_semitones.contains(&10));
+    assert_eq!(
+        parse_chord_spec("Cm(maj7)").unwrap().intervals_semitones,
+        parse_chord_spec("CmMaj7").unwrap().intervals_semitones
+    );
+}
+
+#[test]
+fn legacy_guard_skips_a_locally_defined_phrase_function() {
+    let out = p("fn phrase(text) = text\nlet a = phrase(\"la la\")\n");
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    let out = p("let drum_grid = fn(s) => s\nlet a = drum_grid(\"x...\")\n");
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    // Without a local definition the v1 idiom is still rejected.
+    let out = p("let a = phrase(\"e4 q\")\n");
+    assert_eq!(codes(&out), vec!["E0002"]);
+}
+
+#[test]
+fn a_lyrics_literal_may_span_lines_but_other_strings_may_not() {
+    let src = "form a:2\npart v in a : Vocal(voice = \"alto\") {\n  score { | c4:h d4:h | e4:w | }\n  lyrics \"one two |\n          three\"\n  with gate(90%)\n}\nlet z = 1\n";
+    let out = p(src);
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    let Item::Part(part) = &out.file.items[1] else { panic!() };
+    let (text, span) = part.body.lyrics.as_ref().expect("literal lyrics");
+    assert_eq!(text, "one two |\n          three");
+    assert_eq!(&src[span.start as usize..span.end as usize], "\"one two |\n          three\"");
+    assert_eq!(part.body.modifiers.len(), 1, "the clause after the lyrics still parses");
+    // An unclosed lyrics literal is still one E0130 at its own line.
+    let src = "form a:1\npart v in a : Vocal { score { | c4:w | }\n  lyrics \"la\n}\nlet z = 1\n";
+    let out = p(src);
+    assert_eq!(codes(&out), vec!["E0130"], "{:?}", out.diagnostics);
+    // Any other string still ends at its line.
+    let out = p("let s = \"one\ntwo\"\n");
+    assert!(codes(&out).contains(&"E0130"), "{:?}", out.diagnostics);
+}

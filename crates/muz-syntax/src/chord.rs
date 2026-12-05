@@ -247,6 +247,8 @@ fn take_extension<'a>(
 ) -> Option<&'a str> {
     const ADDS: &[(&str, &[u8])] = &[
         ("6/9", &[9, 14]),
+        // `C69` is the common unslashed spelling of `C6/9`, not a sixth followed by a ninth.
+        ("69", &[9, 14]),
         ("13", &[10, 14, 17, 21]),
         ("11", &[10, 14, 17]),
         ("9", &[10, 14]),
@@ -300,9 +302,18 @@ fn take_extension<'a>(
     None
 }
 
-/// Inside a parenthesized group a bare `9`, `11` or `13` adds only that tension.
+/// Inside a parenthesized group a bare `9`, `11` or `13` adds only that tension, and
+/// `maj7` adds the major seventh (`Cm(maj7)`).
 fn take_added_tension<'a>(t: &'a str, intervals: &mut Vec<u8>) -> Option<&'a str> {
-    for (name, interval) in [("13", 21), ("11", 17), ("9", 14)] {
+    const ADDED: &[(&str, u8)] = &[
+        ("13", 21),
+        ("11", 17),
+        ("9", 14),
+        ("maj7", 11),
+        ("Maj7", 11),
+        ("M7", 11),
+    ];
+    for &(name, interval) in ADDED {
         if let Some(after) = t.strip_prefix(name) {
             push_unique(intervals, interval);
             return Some(after);
