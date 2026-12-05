@@ -1499,14 +1499,9 @@ impl Evaluator {
     /// modifier, a list of modifiers or a record of vocal options; anything
     /// else is an error (E0353) instead of being dropped.
     pub fn eval_with_item(&mut self, module_key: &str, expr: &Expr) -> Result<Value, String> {
-        if let ExprKind::Call { callee, .. } = &expr.kind
-            && let ExprKind::Ident(name) = &callee.kind
-            && MODIFIER_NAMES.contains(&name.as_str())
-        {
-            self.builtin_modifier_first = true;
-        }
-        let result = self.eval_in_module(module_key, expr, &BTreeMap::new());
-        self.builtin_modifier_first = false;
+        let prev = std::mem::replace(&mut self.current_module, module_key.to_owned());
+        let result = self.eval_with_position(expr, &BTreeMap::new());
+        self.current_module = prev;
         let value = result?;
         fn is_modifier_item(v: &Value) -> bool {
             match v {
@@ -2427,7 +2422,13 @@ impl Evaluator {
                             return self.invoke_named(&dotted, target, pos, named);
                         }
                         _ => {
-                            let (pos, named) = self.eval_args(callee_name, args, locals)?;
+                            let (pos, named) = self.eval_method_args(
+                                &base_val,
+                                &field.name,
+                                callee_name,
+                                args,
+                                locals,
+                            )?;
                             return self.eval_method(base_val, &field.name, pos, named);
                         }
                     }
@@ -2475,7 +2476,13 @@ impl Evaluator {
         // General expression callee (e.g. `(fn(x) => x + 1)(5)` or `arr[0](x)` or `pat.gate(0.8).transpose(2)`)
         if let ExprKind::Field { base, field } = &callee.kind {
             let base_val = self.eval_expr(base, locals)?;
-            let (pos, named) = self.eval_args(Some(field.name.as_str()), args, locals)?;
+            let (pos, named) = self.eval_method_args(
+                &base_val,
+                &field.name,
+                Some(field.name.as_str()),
+                args,
+                locals,
+            )?;
             match &base_val {
                 Value::Module(m) => {
                     let target = m

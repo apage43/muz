@@ -63,7 +63,63 @@ impl Arg {
     }
 }
 
+/// Whether `expr` is a call written with the name of a built-in modifier (`flam(30ms)`).
+pub(super) fn is_builtin_modifier_call(expr: &muz_syntax::ast::Expr) -> bool {
+    use muz_syntax::ast::ExprKind;
+    matches!(&expr.kind, ExprKind::Call { callee, .. }
+        if matches!(&callee.kind, ExprKind::Ident(name) if MODIFIER_NAMES.contains(&name.as_str())))
+}
+
 impl Evaluator {
+    /// Evaluates one item written in `with` position: a pattern's `.with(...)` argument or
+    /// an item of a `with` clause. A call written with a built-in modifier's name resolves
+    /// to that constructor even when an imported module binds the same name. Anything
+    /// nested deeper (a list literal's items, a helper's body) is ordinary evaluation.
+    pub(super) fn eval_with_position(
+        &mut self,
+        expr: &muz_syntax::ast::Expr,
+        locals: &BTreeMap<String, Value>,
+    ) -> Result<Value, String> {
+        if is_builtin_modifier_call(expr) {
+            self.builtin_modifier_first = true;
+        }
+        let result = self.eval_expr(expr, locals);
+        self.builtin_modifier_first = false;
+        result
+    }
+
+    /// Evaluates the arguments of method `method` called on `receiver`. A pattern's
+    /// `.with(...)` arguments are in `with` position (see [`Self::eval_with_position`]).
+    pub(super) fn eval_method_args(
+        &mut self,
+        receiver: &Value,
+        method: &str,
+        callee: Option<&str>,
+        args: &[muz_syntax::ast::CallArg],
+        locals: &BTreeMap<String, Value>,
+    ) -> Result<(Vec<Value>, BTreeMap<String, Value>), String> {
+        if !(matches!(receiver, Value::Pattern(_)) && method == "with") {
+            return self.eval_args(callee, args, locals);
+        }
+        let mut pos = Vec::new();
+        let mut named = BTreeMap::new();
+        for a in args {
+            let v = self.eval_with_position(&a.value, locals)?;
+            match &a.name {
+                Some(n) => {
+                    if named.insert(n.name.clone(), v).is_some() {
+                        return self.fail(EvalErrorKind::DuplicateArgument {
+                            callee: "pattern.with".to_owned(),
+                            name: n.name.clone(),
+                        });
+                    }
+                }
+                None => pos.push(v),
+            }
+        }
+        Ok((pos, named))
+    }
+
     /// The argument written by one of `names` or at position `index`, with
     /// the name it is reported under. `null` counts as not given.
     fn modifier_arg<'a>(
