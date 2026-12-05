@@ -169,7 +169,8 @@ impl QueryDb {
             // Update rolling environment for downstream items.
             match item {
                 Item::Let(ld) => {
-                    let val = eval_scalar_hint(&ld.value, &bindings).unwrap_or(0.0);
+                    // NaN: value not known in this pass (see `compile_patch`).
+                    let val = eval_scalar_hint(&ld.value, &bindings).unwrap_or(f64::NAN);
                     let dim = decl_analysis.dim_type.unwrap_or(DimType::Any);
                     bindings.insert(ld.name.name.clone(), (val, dim, decl_analysis.effects));
                     env_hashes.push(sh);

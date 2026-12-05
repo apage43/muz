@@ -1,5 +1,34 @@
 //! Lexical `node` enforcement and SSA/DAG lowering of `.mz` `patch` declarations
 //! into `muz_types::PatchProgram` + `muz_types::DeviceSpec`.
+//!
+//! # Where stateful operators may appear
+//!
+//! This is the single statement of the rule; [`StateContext`] and
+//! `PatchLowerer::check_state_context` implement it.
+//!
+//! - A *stateful operator* is one that keeps state between samples: `osc`, `osc.*`,
+//!   `noise.*`, `filter.*`, `waveguide.*`, `env.*`, `wavetable`, `shape`, `bow_junction`,
+//!   `resonator`, `slew`, `hold`, `zone_reader`, `delay.read` and `delay.write`.
+//! - It may appear anywhere inside the right-hand side of a `node` or inside the `out`
+//!   expression, including inline and nested (`out stereo(filter.svf_lp(osc.saw(f), c))`).
+//!   Every call site is its own lexical state: two textually distinct calls never share
+//!   state, and state slots are allocated in left-to-right post-order.
+//! - It may not appear in a `let` binding or a bare statement (`E0210`). The one bare
+//!   statement allowed is `delay.write(...)`.
+//! - `delay.read` must be the whole right-hand side of a `node`, so that `delay.write`
+//!   can name it; each such delay must be written exactly once.
+//! - `sin`, `cos` and `lfo.sync` are phase functions, not stateful operators, and are
+//!   allowed everywhere.
+//!
+//! # Compile-time argument slots
+//!
+//! Some operator arguments are compile-time constants (`env.adsr` times, `detune` cents,
+//! `clip` bounds, `delay.read` `max_s`, `keys_held` gap, `note.expr` slot, `bow_junction`
+//! friction constants, `zone_reader` channel, `oversample`). A patch parameter used in such
+//! a slot is read at compile time: [`compile_patch`] uses its declared default, and
+//! [`compile_patch_instance`] uses the value written at the instance's call site. Such a
+//! parameter is listed in [`CompiledPatch::compile_time_params`]; automating it is an error
+//! ([`automated_compile_time_param_error`]).
 
 use crate::types::{DimType, check_add_sub, check_div, check_mul, normalize_unit_value};
 use muz_syntax::*;
@@ -8,11 +37,22 @@ use muz_types::{
     ParamSpec, PatchOp, PatchProgram, SampleZoneSpec, WarpMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 #[derive(Clone, Debug)]
 pub struct CompiledPatch {
     pub program: PatchProgram,
     pub device_spec: DeviceSpec,
+    /// Ids of parameters read in compile-time operator slots (see the module docs). Their
+    /// runtime value cannot reach those slots, so automating them is an error.
+    pub compile_time_params: BTreeSet<String>,
+}
+
+impl CompiledPatch {
+    /// True if parameter `id` is read in a compile-time operator slot.
+    pub fn is_compile_time_param(&self, id: &str) -> bool {
+        self.compile_time_params.contains(id)
+    }
 }
 
 /// Optional pre-evaluated tables/zones/constants supplied by `muz-score` when compiling
@@ -24,7 +64,271 @@ pub struct PatchExternData {
     pub sample_zones: BTreeMap<String, Vec<SampleZoneSpec>>,
 }
 
+/// Constructor values written at one instance's call site (`p(rel = 2s)`).
+#[derive(Clone, Debug, Default)]
+pub struct PatchInstance {
+    /// Keyed by parameter name. Values are in canonical units, as produced by
+    /// [`normalize_unit_value`] (Hz, seconds, ratio `0..1`, dB, semitones).
+    pub values: BTreeMap<String, PatchInstanceValue>,
+}
+
+/// One call-site constructor value; `file`/`span` locate the argument for diagnostics.
+#[derive(Clone, Debug)]
+pub struct PatchInstanceValue {
+    pub value: f64,
+    pub dim: DimType,
+    pub file: String,
+    pub span: ByteSpan,
+}
+
+/// Typed patch diagnostic. Message text is built in one place, [`PatchErrorKind::message`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatchError {
+    pub kind: PatchErrorKind,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PatchErrorKind {
+    /// E0201: dimension mismatch in arithmetic.
+    Dimension { message: String },
+    /// E0201: an operator argument has the wrong dimension.
+    ArgDimension {
+        op: String,
+        arg: String,
+        expected: ArgDim,
+        found: DimType,
+    },
+    /// E0202: a call-site constructor value has the wrong dimension.
+    InstanceDimension {
+        param: String,
+        expected: DimType,
+        found: DimType,
+    },
+    /// E0203: undefined identifier.
+    UndefinedIdent { name: String },
+    /// E0213: unknown call.
+    UnknownCall { name: String },
+    /// E0230: an expression form the patch language does not support.
+    Unsupported { what: String },
+    /// E0231: a field access that names nothing.
+    UnknownField { base: String, field: String },
+    /// E0232: an unknown named argument.
+    UnknownArgument {
+        op: String,
+        name: String,
+        candidates: Vec<String>,
+    },
+    /// E0233: the same argument given twice.
+    DuplicateArgument { op: String, name: String },
+    /// E0234: more positional arguments than the operator takes.
+    TooManyArguments {
+        op: String,
+        max: usize,
+        found: usize,
+    },
+    /// E0235: a required argument is missing.
+    MissingArgument { op: String, name: String },
+    /// E0236: a compile-time slot received a runtime value.
+    NotConstant { what: String },
+    /// E0237: an enumerated argument has a value outside its set.
+    InvalidChoice {
+        op: String,
+        arg: String,
+        found: String,
+        expected: Vec<String>,
+    },
+    /// E0238: `delay.write` target is not a `node` bound to `delay.read`.
+    DelayTarget { found: String },
+    /// E0239: a `delay.read` that is never written.
+    DelayNotWritten { name: String },
+    /// E0240: a `delay.read` written more than once.
+    DelayWrittenTwice { name: String },
+    /// E0241: a name bound twice in one patch.
+    DuplicateBinding { name: String },
+    /// E0242: more than one `out`.
+    MultipleOut,
+    /// E0243: an `oversample` factor outside {1, 2, 4}, or declared twice.
+    InvalidOversample { found: Option<f64> },
+    /// E0244: automation of a parameter read in a compile-time slot.
+    AutomatedCompileTimeParam { patch: String, param: String },
+    /// E0245: a call-site constructor value for a parameter the patch does not declare.
+    UnknownInstanceParam {
+        patch: String,
+        name: String,
+        candidates: Vec<String>,
+    },
+    /// E0246: a compile-time value outside an operation's domain.
+    ConstDomain { op: String, detail: String },
+    /// E0247: a table argument that is not a table, or a malformed table entry.
+    InvalidTable {
+        op: String,
+        arg: String,
+        detail: String,
+    },
+}
+
+impl PatchErrorKind {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Dimension { .. } | Self::ArgDimension { .. } => "E0201",
+            Self::InstanceDimension { .. } => "E0202",
+            Self::UndefinedIdent { .. } => "E0203",
+            Self::UnknownCall { .. } => "E0213",
+            Self::Unsupported { .. } => "E0230",
+            Self::UnknownField { .. } => "E0231",
+            Self::UnknownArgument { .. } => "E0232",
+            Self::DuplicateArgument { .. } => "E0233",
+            Self::TooManyArguments { .. } => "E0234",
+            Self::MissingArgument { .. } => "E0235",
+            Self::NotConstant { .. } => "E0236",
+            Self::InvalidChoice { .. } => "E0237",
+            Self::DelayTarget { .. } => "E0238",
+            Self::DelayNotWritten { .. } => "E0239",
+            Self::DelayWrittenTwice { .. } => "E0240",
+            Self::DuplicateBinding { .. } => "E0241",
+            Self::MultipleOut => "E0242",
+            Self::InvalidOversample { .. } => "E0243",
+            Self::AutomatedCompileTimeParam { .. } => "E0244",
+            Self::UnknownInstanceParam { .. } => "E0245",
+            Self::ConstDomain { .. } => "E0246",
+            Self::InvalidTable { .. } => "E0247",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        fn did_you_mean(c: &[String]) -> String {
+            if c.is_empty() {
+                String::new()
+            } else {
+                let list: Vec<String> = c.iter().map(|s| format!("`{s}`")).collect();
+                format!("; did you mean {}?", list.join(", "))
+            }
+        }
+        match self {
+            Self::Dimension { message } => message.clone(),
+            Self::ArgDimension {
+                op,
+                arg,
+                expected,
+                found,
+            } => format!("`{op}` argument `{arg}` expects {expected}, found `{found}`"),
+            Self::InstanceDimension {
+                param,
+                expected,
+                found,
+            } => {
+                format!("patch parameter `{param}` expects dimension `{expected}`, found `{found}`")
+            }
+            Self::UndefinedIdent { name } => format!("undefined identifier `{name}` in `patch`"),
+            Self::UnknownCall { name } => {
+                format!("unknown or unsupported call `{name}(...)` inside real-time `patch`")
+            }
+            Self::Unsupported { what } => format!("{what} is not supported inside `patch`"),
+            Self::UnknownField { base, field } => {
+                format!("`{base}` has no field `{field}` inside `patch`")
+            }
+            Self::UnknownArgument {
+                op,
+                name,
+                candidates,
+            } => format!(
+                "unknown argument `{name}` for `{op}`{}",
+                did_you_mean(candidates)
+            ),
+            Self::DuplicateArgument { op, name } => {
+                format!("argument `{name}` of `{op}` is given more than once")
+            }
+            Self::TooManyArguments { op, max, found } => {
+                format!("`{op}` takes at most {max} arguments, found {found}")
+            }
+            Self::MissingArgument { op, name } => {
+                format!("`{op}` is missing required argument `{name}`")
+            }
+            Self::NotConstant { what } => format!(
+                "{what} is not a compile-time constant; this argument is fixed when the patch is compiled"
+            ),
+            Self::InvalidChoice {
+                op,
+                arg,
+                found,
+                expected,
+            } => format!(
+                "`{op}` argument `{arg}` does not accept {found}; expected one of {}",
+                expected.join(", ")
+            ),
+            Self::DelayTarget { found } => {
+                format!("`delay.write` target {found} is not a `node` bound to `delay.read(...)`")
+            }
+            Self::DelayNotWritten { name } => {
+                format!("delay `{name}` is read but never written by `delay.write({name}, ...)`")
+            }
+            Self::DelayWrittenTwice { name } => {
+                format!("delay `{name}` is written by more than one `delay.write`")
+            }
+            Self::DuplicateBinding { name } => {
+                format!("`{name}` is already bound in this `patch`")
+            }
+            Self::MultipleOut => "a `patch` has exactly one `out`; this is a second one".to_owned(),
+            Self::InvalidOversample { found: Some(v) } => {
+                format!("`oversample` factor must be 1, 2 or 4, found {v}")
+            }
+            Self::InvalidOversample { found: None } => {
+                "`oversample` is declared more than once in this `patch`".to_owned()
+            }
+            Self::AutomatedCompileTimeParam { patch, param } => format!(
+                "parameter `{param}` of patch `{patch}` is read in a compile-time operator slot and cannot be automated"
+            ),
+            Self::UnknownInstanceParam {
+                patch,
+                name,
+                candidates,
+            } => format!(
+                "patch `{patch}` has no parameter `{name}`{}",
+                did_you_mean(candidates)
+            ),
+            Self::ConstDomain { op, detail } => format!("`{op}`: {detail}"),
+            Self::InvalidTable { op, arg, detail } => format!("`{op}` argument `{arg}`: {detail}"),
+        }
+    }
+}
+
+impl PatchError {
+    pub fn to_diagnostic(&self, file: &str) -> Diagnostic {
+        Diagnostic {
+            code: self.kind.code().to_owned(),
+            severity: DiagnosticSeverity::Error,
+            file: file.to_owned(),
+            span: self.span,
+            message: self.kind.message(),
+        }
+    }
+}
+
+/// Diagnostic for automating a parameter that a patch reads in a compile-time operator slot
+/// (see [`CompiledPatch::compile_time_params`]). `file`/`span` locate the automation.
+pub fn automated_compile_time_param_error(
+    file: &str,
+    span: ByteSpan,
+    patch: &str,
+    param: &str,
+) -> Diagnostic {
+    PatchError {
+        kind: PatchErrorKind::AutomatedCompileTimeParam {
+            patch: patch.to_owned(),
+            param: param.to_owned(),
+        },
+        span,
+    }
+    .to_diagnostic(file)
+}
+
 /// Checks lexical `node` state identity, dimensional units, and lowers `PatchDecl` to `PatchProgram`.
+///
+/// `global_consts` maps module constant names (bare or `alias.name`) to their value and
+/// dimension. A NaN value marks a constant whose value is not known in this compile (the
+/// first, hint-only pass); it is accepted wherever a constant is, and range and domain
+/// checks that depend on it are skipped.
 pub fn compile_patch(
     file: &str,
     patch: &PatchDecl,
@@ -43,12 +347,59 @@ pub fn compile_patch(
 }
 
 /// Same as [`compile_patch`], with additional pre-evaluated shape tables, wavetables, and sample zones.
+///
+/// Parameters read in compile-time slots take their declared default.
 pub fn compile_patch_with_extern(
     file: &str,
     patch: &PatchDecl,
     asset_names: &BTreeSet<String>,
     global_consts: &BTreeMap<String, (f64, DimType)>,
     extern_data: &PatchExternData,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> CompiledPatch {
+    compile_impl(
+        file,
+        patch,
+        asset_names,
+        global_consts,
+        extern_data,
+        None,
+        diagnostics,
+    )
+}
+
+/// Compiles `patch` for one instance: parameters read in compile-time operator slots take
+/// the value written at that instance's call site (`instance`), or their declared default
+/// when the call site omits them. Unknown names and wrong dimensions in `instance` are
+/// errors located at the call-site argument. In the returned `device_spec`, parameters in
+/// [`CompiledPatch::compile_time_params`] have `automatable = false`.
+pub fn compile_patch_instance(
+    file: &str,
+    patch: &PatchDecl,
+    asset_names: &BTreeSet<String>,
+    global_consts: &BTreeMap<String, (f64, DimType)>,
+    extern_data: &PatchExternData,
+    instance: &PatchInstance,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> CompiledPatch {
+    compile_impl(
+        file,
+        patch,
+        asset_names,
+        global_consts,
+        extern_data,
+        Some(instance),
+        diagnostics,
+    )
+}
+
+fn compile_impl(
+    file: &str,
+    patch: &PatchDecl,
+    asset_names: &BTreeSet<String>,
+    global_consts: &BTreeMap<String, (f64, DimType)>,
+    extern_data: &PatchExternData,
+    instance: Option<&PatchInstance>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> CompiledPatch {
     let mut lowerer = PatchLowerer {
@@ -61,22 +412,54 @@ pub fn compile_patch_with_extern(
         state_f32_slots: 0,
         delay_line_slots: 0,
         oversample: 1,
+        oversample_span: None,
         feedback_edges: Vec::new(),
         shape_tables: Vec::new(),
         wavetables: Vec::new(),
         sample_zones: Vec::new(),
         env: BTreeMap::new(),
-        param_defaults: BTreeMap::new(),
+        param_values: BTreeMap::new(),
+        compile_time_params: BTreeSet::new(),
+        local_consts: BTreeMap::new(),
         node_delay_refs: BTreeMap::new(),
+        delay_writes: BTreeMap::new(),
         local_table_exprs: BTreeMap::new(),
     };
 
+    if let Some(inst) = instance {
+        for (name, v) in &inst.values {
+            if !patch.params.iter().any(|p| &p.name.name == name) {
+                let names: Vec<&str> = patch.params.iter().map(|p| p.name.name.as_str()).collect();
+                let err = PatchError {
+                    kind: PatchErrorKind::UnknownInstanceParam {
+                        patch: patch.name.name.clone(),
+                        name: name.clone(),
+                        candidates: nearest_names(name, names.iter().copied()),
+                    },
+                    span: v.span,
+                };
+                lowerer.diagnostics.push(err.to_diagnostic(&v.file));
+            }
+        }
+    }
+
     // Register typed patch parameters as `Param(ParamIdx(i))`
     let mut param_specs = Vec::with_capacity(patch.params.len());
+    let mut instance_overrides = Vec::new();
     for (idx, p) in patch.params.iter().enumerate() {
-        let dim = p.ty.as_ref().map_or(DimType::Scalar, DimType::from_type_ref);
+        let dim =
+            p.ty.as_ref()
+                .map_or(DimType::Scalar, DimType::from_type_ref);
         let default_val = if let Some(def) = &p.default {
-            let (val, def_dim) = lowerer.eval_const_param(def);
+            // A default may read earlier parameters' declared defaults; that does not make
+            // them compile-time parameters.
+            let (val, def_dim) = match lowerer.const_eval(def) {
+                Ok(c) => (c.value, c.dim),
+                Err(e) => {
+                    lowerer.report_err(e);
+                    (0.0, DimType::Any)
+                }
+            };
             if !def_dim.is_compatible_with(dim) {
                 lowerer.error(
                     "E0202",
@@ -117,10 +500,26 @@ pub fn compile_patch_with_extern(
                 max: 100.0,
             },
         };
+        // Compile-time slots in the body read the call-site value of an instance compile.
+        if let Some(v) = instance.and_then(|i| i.values.get(&p.name.name)) {
+            if v.dim.is_compatible_with(dim) {
+                instance_overrides.push((p.name.name.clone(), (v.value, dim)));
+            } else {
+                let err = PatchError {
+                    kind: PatchErrorKind::InstanceDimension {
+                        param: p.name.name.clone(),
+                        expected: dim,
+                        found: v.dim,
+                    },
+                    span: v.span,
+                };
+                lowerer.diagnostics.push(err.to_diagnostic(&v.file));
+            }
+        }
         let op_idx = lowerer.push_op(PatchOp::Param(ParamIdx(idx as u16)));
-        lowerer.env.insert(p.name.name.clone(), (op_idx, dim));
+        lowerer.bind_name(&p.name, op_idx, dim);
         lowerer
-            .param_defaults
+            .param_values
             .insert(p.name.name.clone(), (default_val as f64, dim));
         param_specs.push(ParamSpec {
             index: ParamIdx(idx as u16),
@@ -133,8 +532,11 @@ pub fn compile_patch_with_extern(
         });
     }
 
-    let table_let_indices =
-        collect_table_only_let_indices(&patch.stmts, patch.out_expr.as_ref());
+    // Defaults are evaluated against declared defaults; compile-time slots in the body read
+    // the call-site values.
+    lowerer.param_values.extend(instance_overrides);
+
+    let table_let_indices = collect_table_only_let_indices(&patch.stmts, patch.out_expr.as_ref());
 
     let mut out_pair: Option<(u16, u16)> = None;
     for (stmt_idx, stmt) in patch.stmts.iter().enumerate() {
@@ -142,21 +544,21 @@ pub fn compile_patch_with_extern(
             Stmt::Node(ns) => {
                 let before_delays = lowerer.delay_line_slots;
                 let (idx, dim) = lowerer.lower_expr(&ns.value, StateContext::NodeTop);
-                lowerer.env.insert(ns.name.name.clone(), (idx, dim));
+                lowerer.bind_name(&ns.name, idx, dim);
+                lowerer.record_local_const(&ns.name.name, &ns.value);
                 if lowerer.delay_line_slots > before_delays {
                     if let Some(PatchOp::DelayRead { delay_slot, .. }) =
                         lowerer.ops.get(idx as usize).cloned()
                     {
                         lowerer
                             .node_delay_refs
-                            .insert(ns.name.name.clone(), (delay_slot, idx));
+                            .insert(ns.name.name.clone(), (delay_slot, idx, ns.name.span));
                     }
                 }
             }
             Stmt::Let(ld) => {
                 if ld.name.name == "oversample" {
-                    let (v, _) = lowerer.eval_const_param(&ld.value);
-                    lowerer.oversample = normalize_oversample(v);
+                    lowerer.set_oversample(&ld.value, ld.span);
                 }
                 if table_let_indices.contains(&stmt_idx) {
                     if let Some(ty) = &ld.ty {
@@ -171,6 +573,14 @@ pub fn compile_patch_with_extern(
                                 ),
                             );
                         }
+                    }
+                    if lowerer.is_bound(&ld.name.name) {
+                        lowerer.report(
+                            PatchErrorKind::DuplicateBinding {
+                                name: ld.name.name.clone(),
+                            },
+                            ld.name.span,
+                        );
                     }
                     lowerer
                         .local_table_exprs
@@ -191,19 +601,25 @@ pub fn compile_patch_with_extern(
                         );
                     }
                 }
-                lowerer.env.insert(ld.name.name.clone(), (idx, dim));
+                lowerer.bind_name(&ld.name, idx, dim);
+                lowerer.record_local_const(&ld.name.name, &ld.value);
             }
-            Stmt::Out(expr, _) => {
-                out_pair = Some(lowerer.lower_out_expr(expr));
+            Stmt::Out(expr, span) | Stmt::Return(Some(expr), span) => {
+                let pair = lowerer.lower_out_expr(expr);
+                if out_pair.is_some() {
+                    lowerer.report(PatchErrorKind::MultipleOut, *span);
+                } else {
+                    out_pair = Some(pair);
+                }
             }
             Stmt::Expr(e) => {
                 // Allow bare `oversample(2)` and `delay.write(...)` statements inside `patch`.
                 if let ExprKind::Call { callee, args } = &e.kind {
                     if let Some(path) = expr_dotted_name(callee) {
                         if path == "oversample" {
-                            if let Some(a) = args.first() {
-                                let (v, _) = lowerer.eval_const_param(&a.value);
-                                lowerer.oversample = normalize_oversample(v);
+                            let b = lowerer.bind(&path, &OVERSAMPLE, args, e.span);
+                            if let Some(a) = b.slots[0] {
+                                lowerer.set_oversample(&a.value, e.span);
                             }
                             continue;
                         }
@@ -214,9 +630,6 @@ pub fn compile_patch_with_extern(
                     }
                 }
                 lowerer.lower_expr(e, StateContext::PureOnly);
-            }
-            Stmt::Return(Some(e), _) => {
-                out_pair = Some(lowerer.lower_out_expr(e));
             }
             Stmt::Return(None, _) => {}
         }
@@ -238,6 +651,17 @@ pub fn compile_patch_with_extern(
             }
         }
     };
+
+    lowerer.check_delay_pairing();
+
+    let compile_time_params = std::mem::take(&mut lowerer.compile_time_params);
+    if instance.is_some() {
+        for ps in &mut param_specs {
+            if compile_time_params.contains(&ps.id) {
+                ps.automatable = false;
+            }
+        }
+    }
 
     let program = PatchProgram {
         name: patch.name.name.clone(),
@@ -272,17 +696,12 @@ pub fn compile_patch_with_extern(
     CompiledPatch {
         program,
         device_spec,
+        compile_time_params,
     }
 }
 
-fn normalize_oversample(v: f64) -> u8 {
-    match v.round() as i32 {
-        4 => 4,
-        2 => 2,
-        _ => 1,
-    }
-}
-
+/// Lexical context of an expression, which decides whether stateful operators may appear
+/// there (see the module docs for the rule).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StateContext {
     /// Direct top-level RHS of `node <id> = ...`: all stateful ops permitted, including `delay.read`.
@@ -308,6 +727,668 @@ impl StateContext {
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Operator signatures
+// ---------------------------------------------------------------------------------------
+
+/// Dimension accepted by an operator argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgDim {
+    /// `Scalar`, `Ratio`, `Signal` or `Bool`.
+    Dimless,
+    Hz,
+    Seconds,
+    Bool,
+    /// `Db`, or a dimensionless number read as dB.
+    DbOrDimless,
+    /// `Semitones`/cents, or a bare number read as cents.
+    CentsOrScalar,
+    /// `Pitch`, or a dimensionless MIDI note number.
+    PitchOrDimless,
+    /// `Hz`, `Seconds`, or dimensionless.
+    HzSecondsOrDimless,
+    /// Any numeric dimension.
+    AnyNumeric,
+}
+
+impl ArgDim {
+    fn accepts(self, d: DimType) -> bool {
+        use DimType as D;
+        let dimless = matches!(d, D::Scalar | D::Ratio | D::Signal | D::Bool);
+        if d == D::Any {
+            return true;
+        }
+        match self {
+            Self::Dimless => dimless,
+            Self::Hz => d == D::Hz,
+            Self::Seconds => d == D::Seconds,
+            Self::Bool => d == D::Bool,
+            Self::DbOrDimless => dimless || d == D::Db,
+            Self::CentsOrScalar => matches!(d, D::Semitones | D::Scalar),
+            Self::PitchOrDimless => dimless || d == D::Pitch,
+            Self::HzSecondsOrDimless => dimless || matches!(d, D::Hz | D::Seconds),
+            Self::AnyNumeric => !matches!(
+                d,
+                D::String
+                    | D::Device
+                    | D::List
+                    | D::Record
+                    | D::Pattern
+                    | D::Curve
+                    | D::Fn
+                    | D::Stereo
+            ),
+        }
+    }
+
+    fn default_dim(self) -> DimType {
+        match self {
+            Self::Hz => DimType::Hz,
+            Self::Seconds => DimType::Seconds,
+            Self::Bool => DimType::Bool,
+            Self::DbOrDimless => DimType::Db,
+            Self::CentsOrScalar => DimType::Scalar,
+            _ => DimType::Scalar,
+        }
+    }
+}
+
+impl fmt::Display for ArgDim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Dimless => "a dimensionless value",
+            Self::Hz => "`Hz`",
+            Self::Seconds => "a time (`s`/`ms`)",
+            Self::Bool => "`Bool`",
+            Self::DbOrDimless => "`Db` or a dimensionless number",
+            Self::CentsOrScalar => "cents (`c`/`st`) or a bare number of cents",
+            Self::PitchOrDimless => "a pitch or MIDI note number",
+            Self::HzSecondsOrDimless => "`Hz`, a time, or a dimensionless value",
+            Self::AnyNumeric => "a number",
+        };
+        f.write_str(s)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ChoiceSet {
+    Waveform,
+    WarpMode,
+    DelayInterp,
+    ShapeQuality,
+}
+
+impl ChoiceSet {
+    fn names(self) -> &'static [(&'static str, u8)] {
+        match self {
+            Self::Waveform => &[
+                ("sine", 0),
+                ("sin", 0),
+                ("saw", 1),
+                ("sawtooth", 1),
+                ("square", 2),
+                ("sq", 2),
+                ("pulse", 2),
+                ("triangle", 3),
+                ("tri", 3),
+                ("noise", 4),
+                ("white", 4),
+            ],
+            Self::WarpMode => &[
+                ("none", 0),
+                ("bend", 1),
+                ("asym", 2),
+                ("asymmetric", 2),
+                ("sync", 3),
+                ("mirror", 4),
+            ],
+            Self::DelayInterp => &[("linear", 0), ("cubic", 1), ("allpass", 2), ("thiran", 2)],
+            Self::ShapeQuality => &[("raw", 0), ("adaa", 1)],
+        }
+    }
+
+    fn max_code(self) -> u8 {
+        self.names().iter().map(|(_, c)| *c).max().unwrap_or(0)
+    }
+
+    fn expected(self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .names()
+            .iter()
+            .map(|(n, _)| format!("\"{n}\""))
+            .collect();
+        v.push(format!("an integer 0..={}", self.max_code()));
+        v
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ArgKind {
+    /// Lowered to a signal op.
+    Signal(ArgDim),
+    /// Evaluated at compile time.
+    Const(ArgDim),
+    /// An enumerated name (string or bare word) or its integer code.
+    Choice(ChoiceSet),
+    /// A compile-time table (list literal or named table).
+    Table,
+    /// A `node` bound to `delay.read(...)`.
+    DelayHandle,
+}
+
+#[derive(Clone, Copy)]
+enum ArgDefault {
+    Required,
+    Value(f64),
+    /// Signal slot defaulting to `note.freq`.
+    NoteFreq,
+}
+
+#[derive(Clone, Copy)]
+struct ArgSig {
+    name: &'static str,
+    alias: Option<&'static str>,
+    kind: ArgKind,
+    default: ArgDefault,
+}
+
+impl ArgSig {
+    fn matches(&self, name: &str) -> bool {
+        self.name == name || self.alias == Some(name)
+    }
+}
+
+const fn req(name: &'static str, kind: ArgKind) -> ArgSig {
+    ArgSig {
+        name,
+        alias: None,
+        kind,
+        default: ArgDefault::Required,
+    }
+}
+
+const fn opt(name: &'static str, kind: ArgKind, v: f64) -> ArgSig {
+    ArgSig {
+        name,
+        alias: None,
+        kind,
+        default: ArgDefault::Value(v),
+    }
+}
+
+const fn aliased(mut s: ArgSig, alias: &'static str) -> ArgSig {
+    s.alias = Some(alias);
+    s
+}
+
+struct OpSig {
+    args: &'static [ArgSig],
+    /// Extra positional arguments after the declared ones (`min`/`max`).
+    variadic: Option<ArgKind>,
+}
+
+const SIG_DIMLESS: ArgKind = ArgKind::Signal(ArgDim::Dimless);
+const SIG_HZ: ArgKind = ArgKind::Signal(ArgDim::Hz);
+const SIG_SECONDS: ArgKind = ArgKind::Signal(ArgDim::Seconds);
+const SIG_ANY: ArgKind = ArgKind::Signal(ArgDim::AnyNumeric);
+const K_DIMLESS: ArgKind = ArgKind::Const(ArgDim::Dimless);
+const K_SECONDS: ArgKind = ArgKind::Const(ArgDim::Seconds);
+const K_BOOL: ArgKind = ArgKind::Const(ArgDim::Bool);
+
+macro_rules! op_sig {
+    ($name:ident, [$($a:expr),* $(,)?]) => {
+        static $name: OpSig = OpSig { args: &[$($a),*], variadic: None };
+    };
+}
+
+op_sig!(
+    OSC,
+    [
+        req("waveform", ArgKind::Choice(ChoiceSet::Waveform)),
+        req("freq", SIG_HZ),
+        opt("duty", SIG_DIMLESS, 0.5),
+        opt("fm", SIG_DIMLESS, 0.0),
+        opt("phase", SIG_DIMLESS, 0.0),
+    ]
+);
+op_sig!(OSC_FREQ, [req("freq", SIG_HZ)]);
+op_sig!(
+    OSC_SQUARE,
+    [req("freq", SIG_HZ), opt("duty", SIG_DIMLESS, 0.5)]
+);
+op_sig!(NO_ARGS, []);
+static WAVETABLE: OpSig = OpSig {
+    args: &[
+        req("frames", ArgKind::Table),
+        ArgSig {
+            name: "freq",
+            alias: None,
+            kind: SIG_HZ,
+            default: ArgDefault::NoteFreq,
+        },
+        opt("position", SIG_DIMLESS, 0.0),
+        opt("warp_mode", ArgKind::Choice(ChoiceSet::WarpMode), 0.0),
+        opt("warp", SIG_DIMLESS, 0.0),
+    ],
+    variadic: None,
+};
+op_sig!(
+    SHAPE,
+    [
+        req("src", SIG_DIMLESS),
+        req("points", ArgKind::Table),
+        opt("adaa", K_BOOL, 1.0),
+        opt("quality", ArgKind::Choice(ChoiceSet::ShapeQuality), 1.0),
+    ]
+);
+op_sig!(
+    BOW_JUNCTION,
+    [
+        req("v_h", SIG_DIMLESS),
+        opt("v_bow", SIG_DIMLESS, 0.2),
+        opt("force", SIG_DIMLESS, 0.5),
+        opt("v_hr", SIG_DIMLESS, 0.0),
+        opt("z_eff", SIG_DIMLESS, 1.0),
+        opt("mu_s", K_DIMLESS, 0.8),
+        opt("mu_d", K_DIMLESS, 0.35),
+        opt("v0", K_DIMLESS, 0.02),
+        opt("noise", K_DIMLESS, 0.02),
+    ]
+);
+op_sig!(
+    RESONATOR,
+    [
+        req("input", SIG_DIMLESS),
+        req("freq", SIG_HZ),
+        opt("decay", SIG_SECONDS, 0.5),
+    ]
+);
+op_sig!(
+    DELAY_READ,
+    [
+        req("delay_s", SIG_SECONDS),
+        opt("max_s", K_SECONDS, 0.1),
+        opt("interp", ArgKind::Choice(ChoiceSet::DelayInterp), 0.0),
+    ]
+);
+op_sig!(
+    DELAY_WRITE,
+    [
+        req("delay", ArgKind::DelayHandle),
+        req("input", SIG_DIMLESS),
+        opt("feedback", SIG_DIMLESS, 1.0),
+        opt("damping", SIG_DIMLESS, 0.0),
+    ]
+);
+op_sig!(
+    SVF,
+    [
+        req("input", SIG_DIMLESS),
+        opt("cutoff", SIG_HZ, 1000.0),
+        opt("q", SIG_DIMLESS, 0.707),
+    ]
+);
+op_sig!(
+    ONE_POLE_LP,
+    [req("input", SIG_DIMLESS), opt("cutoff", SIG_HZ, 1000.0)]
+);
+op_sig!(
+    ONE_POLE_HP,
+    [req("input", SIG_DIMLESS), opt("cutoff", SIG_HZ, 30.0)]
+);
+op_sig!(
+    ALLPASS1,
+    [req("input", SIG_DIMLESS), opt("freq", SIG_HZ, 1000.0)]
+);
+op_sig!(
+    ENV_ADSR,
+    [
+        opt("attack", K_SECONDS, 0.01),
+        opt("decay", K_SECONDS, 0.15),
+        opt("sustain", K_DIMLESS, 0.7),
+        opt("release", K_SECONDS, 0.2),
+        opt("one_shot", K_BOOL, 0.0),
+    ]
+);
+op_sig!(
+    ENV_MSEG,
+    [
+        req("attack", ArgKind::Table),
+        opt("release", ArgKind::Table, 0.0),
+        opt("sustain", K_DIMLESS, 0.7),
+        opt("one_shot", K_BOOL, 0.0),
+    ]
+);
+op_sig!(
+    SLEW,
+    [
+        req("input", SIG_DIMLESS),
+        opt("rise", SIG_SECONDS, 0.01),
+        opt("fall", SIG_SECONDS, 0.01),
+    ]
+);
+op_sig!(
+    HOLD,
+    [req("input", SIG_DIMLESS), opt("rate_hz", SIG_HZ, 10.0)]
+);
+op_sig!(
+    ZONE_READER,
+    [
+        req("zones", ArgKind::Table),
+        opt("channel", K_DIMLESS, 0.0),
+        opt("speed", SIG_DIMLESS, 1.0),
+    ]
+);
+op_sig!(
+    WAVEGUIDE_STRING,
+    [
+        req("excite", SIG_DIMLESS),
+        req("freq", SIG_HZ),
+        opt("feedback", SIG_DIMLESS, 0.992),
+        opt("damping", SIG_DIMLESS, 0.3),
+    ]
+);
+op_sig!(
+    LFO_SYNC,
+    [
+        aliased(opt("rate_beats", SIG_DIMLESS, 1.0), "rate"),
+        aliased(
+            opt("wave", ArgKind::Choice(ChoiceSet::Waveform), 0.0),
+            "waveform"
+        ),
+        opt("phase", SIG_DIMLESS, 0.0),
+    ]
+);
+op_sig!(
+    DETUNE,
+    [req("cents", ArgKind::Const(ArgDim::CentsOrScalar))]
+);
+op_sig!(KEYS_HELD, [opt("gap", K_SECONDS, 0.05)]);
+op_sig!(NOTE_EXPR, [req("slot", K_DIMLESS)]);
+op_sig!(X_DIMLESS, [req("x", SIG_DIMLESS)]);
+op_sig!(X_ANY, [req("x", SIG_ANY)]);
+op_sig!(
+    RECIP,
+    [req("x", ArgKind::Signal(ArgDim::HzSecondsOrDimless))]
+);
+op_sig!(
+    CLIP,
+    [
+        req("src", SIG_DIMLESS),
+        opt("min", K_DIMLESS, -1.0),
+        opt("max", K_DIMLESS, 1.0),
+    ]
+);
+op_sig!(
+    CLAMP,
+    [
+        req("src", SIG_ANY),
+        req("min", SIG_ANY),
+        req("max", SIG_ANY)
+    ]
+);
+static MIN_MAX: OpSig = OpSig {
+    args: &[req("a", SIG_ANY), req("b", SIG_ANY)],
+    variadic: Some(SIG_ANY),
+};
+op_sig!(POW, [req("base", SIG_DIMLESS), req("exp", SIG_DIMLESS)]);
+op_sig!(DB_TO_LIN, [req("db", ArgKind::Signal(ArgDim::DbOrDimless))]);
+op_sig!(
+    MIDI_TO_HZ,
+    [req("midi", ArgKind::Signal(ArgDim::PitchOrDimless))]
+);
+op_sig!(HZ_TO_MIDI, [req("hz", SIG_HZ)]);
+op_sig!(OVERSAMPLE, [req("factor", K_DIMLESS)]);
+
+fn op_signature(path: &str) -> Option<&'static OpSig> {
+    Some(match path {
+        "osc" => &OSC,
+        "osc.sine" | "osc.saw" | "osc.triangle" | "osc.tri" => &OSC_FREQ,
+        "osc.square" => &OSC_SQUARE,
+        "noise.white" => &NO_ARGS,
+        "wavetable" => &WAVETABLE,
+        "shape" => &SHAPE,
+        "bow_junction" => &BOW_JUNCTION,
+        "resonator" => &RESONATOR,
+        "delay.read" => &DELAY_READ,
+        "delay.write" => &DELAY_WRITE,
+        "filter.svf_lp" | "filter.svf_hp" | "filter.svf_bp" | "filter.notch" => &SVF,
+        "filter.one_pole_lp" => &ONE_POLE_LP,
+        "filter.one_pole_hp" => &ONE_POLE_HP,
+        "filter.allpass1" => &ALLPASS1,
+        "env.adsr" => &ENV_ADSR,
+        "env.mseg" => &ENV_MSEG,
+        "slew" => &SLEW,
+        "hold" => &HOLD,
+        "zone_reader" => &ZONE_READER,
+        "waveguide.string" => &WAVEGUIDE_STRING,
+        "lfo.sync" => &LFO_SYNC,
+        "detune" => &DETUNE,
+        "keys_held" => &KEYS_HELD,
+        "note.expr" => &NOTE_EXPR,
+        "tanh" | "exp2" | "sqrt" | "exp" | "sin" | "cos" | "lin_to_db" | "db_of" => &X_DIMLESS,
+        // A logarithm of a dimensioned quantity reads its value in canonical units.
+        "abs" | "log2" | "ln" | "log" => &X_ANY,
+        "recip" => &RECIP,
+        "clip" => &CLIP,
+        "clamp" => &CLAMP,
+        "min" | "max" => &MIN_MAX,
+        "pow" => &POW,
+        "db_to_lin" | "gain_of" => &DB_TO_LIN,
+        "midi_to_hz" => &MIDI_TO_HZ,
+        "hz_to_midi" => &HZ_TO_MIDI,
+        "oversample" => &OVERSAMPLE,
+        _ => return None,
+    })
+}
+
+/// Pure math builtins that may also be evaluated at compile time.
+fn is_const_math(path: &str) -> bool {
+    matches!(
+        path,
+        "min"
+            | "max"
+            | "clamp"
+            | "abs"
+            | "sqrt"
+            | "exp"
+            | "exp2"
+            | "ln"
+            | "log"
+            | "log2"
+            | "pow"
+            | "recip"
+            | "db_to_lin"
+            | "gain_of"
+            | "lin_to_db"
+            | "db_of"
+            | "midi_to_hz"
+            | "hz_to_midi"
+            | "sin"
+            | "cos"
+            | "tanh"
+    )
+}
+
+/// Arguments of one call bound to an [`OpSig`].
+struct Bound<'e> {
+    slots: Vec<Option<&'e CallArg>>,
+    extra: Vec<&'e CallArg>,
+}
+
+/// Binds call arguments to a signature. Named arguments bind first; positional arguments
+/// then fill, in order, the parameters not already bound by name.
+fn bind_args<'e>(
+    op: &str,
+    sig: &OpSig,
+    args: &'e [CallArg],
+    call_span: ByteSpan,
+    errors: &mut Vec<PatchError>,
+) -> Bound<'e> {
+    let mut slots: Vec<Option<&'e CallArg>> = vec![None; sig.args.len()];
+    let mut extra = Vec::new();
+    for a in args {
+        let Some(n) = &a.name else { continue };
+        match sig.args.iter().position(|s| s.matches(&n.name)) {
+            Some(i) if slots[i].is_some() => errors.push(PatchError {
+                kind: PatchErrorKind::DuplicateArgument {
+                    op: op.to_owned(),
+                    name: sig.args[i].name.to_owned(),
+                },
+                span: n.span,
+            }),
+            Some(i) => slots[i] = Some(a),
+            None => {
+                let names = sig
+                    .args
+                    .iter()
+                    .flat_map(|s| std::iter::once(s.name).chain(s.alias));
+                errors.push(PatchError {
+                    kind: PatchErrorKind::UnknownArgument {
+                        op: op.to_owned(),
+                        name: n.name.clone(),
+                        candidates: nearest_names(&n.name, names),
+                    },
+                    span: n.span,
+                });
+            }
+        }
+    }
+    let mut next = 0usize;
+    let mut too_many_reported = false;
+    for a in args.iter().filter(|a| a.name.is_none()) {
+        while next < slots.len() && slots[next].is_some() {
+            next += 1;
+        }
+        if next < slots.len() {
+            slots[next] = Some(a);
+            next += 1;
+        } else if sig.variadic.is_some() {
+            extra.push(a);
+        } else if !too_many_reported {
+            too_many_reported = true;
+            errors.push(PatchError {
+                kind: PatchErrorKind::TooManyArguments {
+                    op: op.to_owned(),
+                    max: sig.args.len(),
+                    found: args.len(),
+                },
+                span: a.span,
+            });
+        }
+    }
+    for (s, slot) in sig.args.iter().zip(&slots) {
+        if slot.is_none() && matches!(s.default, ArgDefault::Required) {
+            errors.push(PatchError {
+                kind: PatchErrorKind::MissingArgument {
+                    op: op.to_owned(),
+                    name: s.name.to_owned(),
+                },
+                span: call_span,
+            });
+        }
+    }
+    Bound { slots, extra }
+}
+
+/// Up to three names closest to `target` by edit distance.
+fn nearest_names<'a>(target: &str, names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    fn lev(a: &str, b: &str) -> usize {
+        let b: Vec<char> = b.chars().collect();
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.chars().enumerate() {
+            let mut cur = vec![i + 1; b.len() + 1];
+            for (j, cb) in b.iter().enumerate() {
+                let cost = usize::from(ca != *cb);
+                cur[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1);
+            }
+            prev = cur;
+        }
+        prev[b.len()]
+    }
+    let limit = (target.chars().count() / 3).max(2);
+    let mut scored: Vec<(usize, &str)> = names
+        .map(|n| (lev(target, n), n))
+        .filter(|(d, _)| *d <= limit)
+        .collect();
+    scored.sort();
+    scored.dedup_by(|a, b| a.1 == b.1);
+    scored
+        .into_iter()
+        .take(3)
+        .map(|(_, n)| n.to_owned())
+        .collect()
+}
+
+fn binary_op_label(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Mod => "modulo `%`",
+        BinaryOp::Eq => "comparison `==`",
+        BinaryOp::NotEq => "comparison `!=`",
+        BinaryOp::Lt => "comparison `<`",
+        BinaryOp::LtEq => "comparison `<=`",
+        BinaryOp::Gt => "comparison `>`",
+        BinaryOp::GtEq => "comparison `>=`",
+        BinaryOp::And => "`&&`",
+        BinaryOp::Or => "`||`",
+        BinaryOp::Range => "range `..`",
+        BinaryOp::Arrow => "`->`",
+        BinaryOp::SendAt => "`@`",
+        BinaryOp::Add => "`+`",
+        BinaryOp::Sub => "`-`",
+        BinaryOp::Mul => "`*`",
+        BinaryOp::Div => "`/`",
+    }
+}
+
+fn expr_kind_label(kind: &ExprKind) -> &'static str {
+    match kind {
+        ExprKind::StringLit(_) => "a string literal",
+        ExprKind::Index { .. } => "indexing",
+        ExprKind::List(_) => "a list literal",
+        ExprKind::Spread(_) => "a spread `...`",
+        ExprKind::Record(_) => "a record literal",
+        ExprKind::Lambda { .. } => "a lambda",
+        ExprKind::Score(_) => "a `score` block",
+        ExprKind::Drums(_) => "a `drums` block",
+        ExprKind::PrefixCmp { .. } => "a prefix comparison",
+        ExprKind::Block { .. } => "a block expression",
+        ExprKind::If { .. } => "an `if` expression",
+        _ => "this expression",
+    }
+}
+
+/// A compile-time value and the patch parameters it was computed from.
+///
+/// `unknown` marks a value computed from a module constant whose value is not known in
+/// this compile (see [`compile_patch`]); its `value` is NaN and its domain is not checked.
+#[derive(Clone, Debug)]
+struct ConstVal {
+    value: f64,
+    dim: DimType,
+    params: BTreeSet<String>,
+    unknown: bool,
+}
+
+impl ConstVal {
+    fn leaf(value: f64, dim: DimType) -> Self {
+        Self {
+            value,
+            dim,
+            params: BTreeSet::new(),
+            unknown: false,
+        }
+    }
+
+    /// A module constant; a NaN value means "not known in this compile".
+    fn module_const(value: f64, dim: DimType) -> Self {
+        Self {
+            unknown: value.is_nan(),
+            ..Self::leaf(value, dim)
+        }
+    }
+}
+
 struct PatchLowerer<'a> {
     file: &'a str,
     asset_names: &'a BTreeSet<String>,
@@ -318,13 +1399,21 @@ struct PatchLowerer<'a> {
     state_f32_slots: u16,
     delay_line_slots: u16,
     oversample: u8,
+    oversample_span: Option<ByteSpan>,
     feedback_edges: Vec<(u16, u16)>,
     shape_tables: Vec<Vec<[f32; 2]>>,
     wavetables: Vec<Vec<Vec<f32>>>,
     sample_zones: Vec<SampleZoneSpec>,
     env: BTreeMap<String, (u16, DimType)>,
-    param_defaults: BTreeMap<String, (f64, DimType)>,
-    node_delay_refs: BTreeMap<String, (u16, u16)>,
+    /// Value each parameter has in compile-time slots (default or call-site value).
+    param_values: BTreeMap<String, (f64, DimType)>,
+    compile_time_params: BTreeSet<String>,
+    /// Patch-local `let`/`node` bindings whose value is a compile-time constant.
+    local_consts: BTreeMap<String, ConstVal>,
+    /// `node <name> = delay.read(...)`: (delay slot, read op, name span).
+    node_delay_refs: BTreeMap<String, (u16, u16, ByteSpan)>,
+    /// Spans of the `delay.write` calls per delay slot.
+    delay_writes: BTreeMap<u16, Vec<ByteSpan>>,
     local_table_exprs: BTreeMap<String, Expr>,
 }
 
@@ -337,6 +1426,16 @@ impl<'a> PatchLowerer<'a> {
             span,
             message: msg.into(),
         });
+    }
+
+    fn report(&mut self, kind: PatchErrorKind, span: ByteSpan) {
+        let d = PatchError { kind, span }.to_diagnostic(self.file);
+        self.diagnostics.push(d);
+    }
+
+    fn report_err(&mut self, err: PatchError) {
+        let d = err.to_diagnostic(self.file);
+        self.diagnostics.push(d);
     }
 
     fn push_op(&mut self, op: PatchOp) -> u16 {
@@ -357,159 +1456,658 @@ impl<'a> PatchLowerer<'a> {
         slot
     }
 
-    fn eval_const_param(&mut self, expr: &Expr) -> (f64, DimType) {
-        match &expr.kind {
-            ExprKind::Number { value, unit, .. } => {
-                (normalize_unit_value(*value, *unit), DimType::from_unit(*unit))
-            }
-            ExprKind::Bool(b) => (if *b { 1.0 } else { 0.0 }, DimType::Bool),
-            ExprKind::PitchLit { midi, .. } => (*midi, DimType::Pitch),
-            ExprKind::Unary {
-                op: UnaryOp::Neg,
-                expr,
-            } => {
-                let (v, d) = self.eval_const_param(expr);
-                (-v, d)
-            }
-            ExprKind::Unary {
-                op: UnaryOp::Pos,
-                expr,
-            } => self.eval_const_param(expr),
-            ExprKind::Binary { op, lhs, rhs } => {
-                let (lv, ld) = self.eval_const_param(lhs);
-                let (rv, rd) = self.eval_const_param(rhs);
-                match op {
-                    BinaryOp::Add => (lv + rv, check_add_sub(ld, rd).unwrap_or(DimType::Any)),
-                    BinaryOp::Sub => (lv - rv, check_add_sub(ld, rd).unwrap_or(DimType::Any)),
-                    BinaryOp::Mul => (lv * rv, check_mul(ld, rd).unwrap_or(DimType::Any)),
-                    BinaryOp::Div => (
-                        if rv.abs() > 1e-12 { lv / rv } else { 0.0 },
-                        check_div(ld, rd).unwrap_or(DimType::Any),
-                    ),
-                    _ => (0.0, DimType::Any),
-                }
-            }
-            ExprKind::Ident(id) => self
-                .param_defaults
-                .get(id)
-                .or_else(|| self.global_consts.get(id))
-                .copied()
-                .unwrap_or((0.0, DimType::Any)),
-            ExprKind::Call { callee, args } => {
-                let path = expr_dotted_name(callee).unwrap_or_default();
-                let eval_arg = |this: &mut Self, idx: usize, default: f64| -> (f64, DimType) {
-                    args.get(idx)
-                        .map(|a| this.eval_const_param(&a.value))
-                        .unwrap_or((default, DimType::Scalar))
-                };
-                match path.as_str() {
-                    "min" => {
-                        let (lv, ld) = eval_arg(self, 0, 0.0);
-                        let (rv, rd) = eval_arg(self, 1, lv);
-                        (lv.min(rv), check_add_sub(ld, rd).unwrap_or(DimType::Any))
-                    }
-                    "max" => {
-                        let (lv, ld) = eval_arg(self, 0, 0.0);
-                        let (rv, rd) = eval_arg(self, 1, lv);
-                        (lv.max(rv), check_add_sub(ld, rd).unwrap_or(DimType::Any))
-                    }
-                    "clamp" => {
-                        let (v, vd) = eval_arg(self, 0, 0.0);
-                        let (lo, _) = eval_arg(self, 1, -1.0);
-                        let (hi, _) = eval_arg(self, 2, 1.0);
-                        (v.clamp(lo.min(hi), lo.max(hi)), vd)
-                    }
-                    "abs" => {
-                        let (v, vd) = eval_arg(self, 0, 0.0);
-                        (v.abs(), vd)
-                    }
-                    "sqrt" => {
-                        let (v, _) = eval_arg(self, 0, 0.0);
-                        (v.max(0.0).sqrt(), DimType::Scalar)
-                    }
-                    "exp" => {
-                        let (v, _) = eval_arg(self, 0, 0.0);
-                        (v.exp(), DimType::Scalar)
-                    }
-                    "exp2" => {
-                        let (v, _) = eval_arg(self, 0, 0.0);
-                        (v.exp2(), DimType::Scalar)
-                    }
-                    "ln" | "log" => {
-                        let (v, _) = eval_arg(self, 0, 1.0);
-                        (v.max(1e-30).ln(), DimType::Scalar)
-                    }
-                    "log2" => {
-                        let (v, _) = eval_arg(self, 0, 1.0);
-                        (v.max(1e-30).log2(), DimType::Scalar)
-                    }
-                    "pow" => {
-                        let (a, _) = eval_arg(self, 0, 0.0);
-                        let (b, _) = eval_arg(self, 1, 1.0);
-                        (a.powf(b), DimType::Scalar)
-                    }
-                    "recip" => {
-                        let (v, vd) = eval_arg(self, 0, 1.0);
-                        let out_dim = match vd {
-                            DimType::Hz => DimType::Seconds,
-                            DimType::Seconds => DimType::Hz,
-                            other => other,
-                        };
-                        (if v.abs() > 1e-20 { v.recip() } else { 0.0 }, out_dim)
-                    }
-                    "db_to_lin" | "gain_of" => {
-                        let (db, _) = eval_arg(self, 0, 0.0);
-                        (10.0_f64.powf(db / 20.0), DimType::Scalar)
-                    }
-                    "lin_to_db" | "db_of" => {
-                        let (x, _) = eval_arg(self, 0, 1.0);
-                        (20.0 * x.max(1e-12).log10(), DimType::Db)
-                    }
-                    "midi_to_hz" => {
-                        let (m, _) = eval_arg(self, 0, 69.0);
-                        (440.0 * 2.0_f64.powf((m - 69.0) / 12.0), DimType::Hz)
-                    }
-                    "hz_to_midi" => {
-                        let (hz, _) = eval_arg(self, 0, 440.0);
-                        (69.0 + 12.0 * (hz.max(1e-6) / 440.0).log2(), DimType::Scalar)
-                    }
-                    "sin" => {
-                        let (v, _) = eval_arg(self, 0, 0.0);
-                        (v.sin(), DimType::Scalar)
-                    }
-                    "cos" => {
-                        let (v, _) = eval_arg(self, 0, 0.0);
-                        (v.cos(), DimType::Scalar)
-                    }
-                    "tanh" => {
-                        let (v, _) = eval_arg(self, 0, 0.0);
-                        (v.tanh(), DimType::Scalar)
-                    }
-                    _ => (0.0, DimType::Any),
-                }
-            }
-            _ => (0.0, DimType::Any),
+    fn is_bound(&self, name: &str) -> bool {
+        self.env.contains_key(name) || self.local_table_exprs.contains_key(name)
+    }
+
+    /// Binds a parameter, `node` or `let` name; a name may be bound once per patch.
+    fn bind_name(&mut self, ident: &Ident, idx: u16, dim: DimType) {
+        if self.is_bound(&ident.name) {
+            self.report(
+                PatchErrorKind::DuplicateBinding {
+                    name: ident.name.clone(),
+                },
+                ident.span,
+            );
+        }
+        self.env.insert(ident.name.clone(), (idx, dim));
+    }
+
+    fn record_local_const(&mut self, name: &str, value: &Expr) {
+        if let Ok(c) = self.const_eval(value) {
+            self.local_consts.insert(name.to_owned(), c);
+        } else {
+            self.local_consts.remove(name);
         }
     }
 
-    fn eval_string_arg(&self, expr: &Expr) -> Option<String> {
-        match &expr.kind {
-            ExprKind::StringLit(s) => Some(s.clone()),
-            ExprKind::Ident(s) => Some(s.clone()),
-            _ => None,
+    fn set_oversample(&mut self, expr: &Expr, span: ByteSpan) {
+        if self.oversample_span.is_some() {
+            self.report(PatchErrorKind::InvalidOversample { found: None }, span);
+            return;
         }
+        self.oversample_span = Some(span);
+        let (v, dim) = self.const_value(expr);
+        if dim == DimType::Any || v.is_nan() {
+            return; // already reported, or not known in this compile
+        }
+        if !ArgDim::Dimless.accepts(dim) {
+            self.report(
+                PatchErrorKind::ArgDimension {
+                    op: "oversample".to_owned(),
+                    arg: "factor".to_owned(),
+                    expected: ArgDim::Dimless,
+                    found: dim,
+                },
+                expr.span,
+            );
+            return;
+        }
+        self.oversample = if let Some(n) = [1u8, 2, 4].into_iter().find(|&n| f64::from(n) == v) {
+            n
+        } else {
+            self.report(
+                PatchErrorKind::InvalidOversample { found: Some(v) },
+                expr.span,
+            );
+            1
+        };
+    }
+
+    /// Every `node <name> = delay.read(...)` must be written by exactly one `delay.write`.
+    fn check_delay_pairing(&mut self) {
+        let refs: Vec<(String, u16, ByteSpan)> = self
+            .node_delay_refs
+            .iter()
+            .map(|(n, &(slot, _, span))| (n.clone(), slot, span))
+            .collect();
+        for (name, slot, span) in refs {
+            let writes = self.delay_writes.get(&slot).cloned().unwrap_or_default();
+            if writes.is_empty() {
+                self.report(PatchErrorKind::DelayNotWritten { name }, span);
+            } else if writes.len() > 1 {
+                self.report(PatchErrorKind::DelayWrittenTwice { name }, writes[1]);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Compile-time evaluation
+    // -----------------------------------------------------------------------------------
+
+    /// Evaluates a compile-time expression, reporting any error. On error returns
+    /// `(0.0, DimType::Any)`; compilation has then already failed.
+    fn const_value(&mut self, expr: &Expr) -> (f64, DimType) {
+        match self.const_eval(expr) {
+            Ok(c) => {
+                self.compile_time_params.extend(c.params);
+                (c.value, c.dim)
+            }
+            Err(e) => {
+                self.report_err(e);
+                (0.0, DimType::Any)
+            }
+        }
+    }
+
+    fn const_eval(&self, expr: &Expr) -> Result<ConstVal, PatchError> {
+        let err = |kind: PatchErrorKind| PatchError {
+            kind,
+            span: expr.span,
+        };
+        match &expr.kind {
+            ExprKind::Number { value, unit, .. } => Ok(ConstVal::leaf(
+                normalize_unit_value(*value, *unit),
+                DimType::from_unit(*unit),
+            )),
+            ExprKind::Bool(b) => Ok(ConstVal::leaf(if *b { 1.0 } else { 0.0 }, DimType::Bool)),
+            ExprKind::PitchLit { midi, .. } => Ok(ConstVal::leaf(*midi, DimType::Pitch)),
+            ExprKind::Ident(name) => self.const_ident(name, expr.span),
+            ExprKind::Field { base, field } => {
+                if let ExprKind::Ident(root) = &base.kind
+                    && matches!(root.as_str(), "note" | "audio" | "song")
+                {
+                    return Err(err(PatchErrorKind::NotConstant {
+                        what: format!("runtime signal `{root}.{}`", field.name),
+                    }));
+                }
+                if let Some(full) = expr_dotted_name(expr)
+                    && let Some(&(v, d)) = self.global_consts.get(&full)
+                {
+                    return Ok(ConstVal::module_const(v, d));
+                }
+                if let ExprKind::Ident(root) = &base.kind
+                    && (self.env.contains_key(root) || self.param_values.contains_key(root))
+                {
+                    return Err(err(PatchErrorKind::UnknownField {
+                        base: root.clone(),
+                        field: field.name.clone(),
+                    }));
+                }
+                Err(err(self.unknown_field_kind(base, field)))
+            }
+            ExprKind::Unary { op, expr: inner } => {
+                let mut v = self.const_eval(inner)?;
+                match op {
+                    UnaryOp::Pos => {}
+                    UnaryOp::Neg => v.value = -v.value,
+                    UnaryOp::Not => {
+                        if !ArgDim::Dimless.accepts(v.dim) {
+                            return Err(err(PatchErrorKind::Dimension {
+                                message: format!("`!` expects `Bool`, found `{}`", v.dim),
+                            }));
+                        }
+                        if !v.unknown {
+                            v.value = if v.value != 0.0 { 0.0 } else { 1.0 };
+                        }
+                        v.dim = DimType::Bool;
+                    }
+                }
+                Ok(v)
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                if !matches!(
+                    op,
+                    BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Div
+                        | BinaryOp::And
+                        | BinaryOp::Or
+                ) {
+                    return Err(err(PatchErrorKind::Unsupported {
+                        what: binary_op_label(*op).to_owned(),
+                    }));
+                }
+                let l = self.const_eval(lhs)?;
+                let r = self.const_eval(rhs)?;
+                let dim_err = |m: String| err(PatchErrorKind::Dimension { message: m });
+                let (value, dim) = match op {
+                    BinaryOp::Add => (
+                        l.value + r.value,
+                        check_add_sub(l.dim, r.dim).map_err(dim_err)?,
+                    ),
+                    BinaryOp::Sub => (
+                        l.value - r.value,
+                        check_add_sub(l.dim, r.dim).map_err(dim_err)?,
+                    ),
+                    BinaryOp::Mul => (l.value * r.value, check_mul(l.dim, r.dim).map_err(dim_err)?),
+                    BinaryOp::Div => {
+                        let dim = check_div(l.dim, r.dim).map_err(dim_err)?;
+                        if r.value == 0.0 {
+                            return Err(err(PatchErrorKind::ConstDomain {
+                                op: "/".to_owned(),
+                                detail: "division by zero".to_owned(),
+                            }));
+                        }
+                        (l.value / r.value, dim)
+                    }
+                    _ => {
+                        let dim = bool_op_dim(*op, l.dim, r.dim).map_err(dim_err)?;
+                        let (a, b) = (l.value != 0.0, r.value != 0.0);
+                        // (Unknown operands are replaced by NaN below.)
+                        let v = if *op == BinaryOp::And { a && b } else { a || b };
+                        (if v { 1.0 } else { 0.0 }, dim)
+                    }
+                };
+                let unknown = l.unknown || r.unknown;
+                let mut params = l.params;
+                params.extend(r.params);
+                Ok(ConstVal {
+                    value: if unknown { f64::NAN } else { value },
+                    dim,
+                    params,
+                    unknown,
+                })
+            }
+            ExprKind::Call { callee, args } => {
+                let path = expr_dotted_name(callee).unwrap_or_default();
+                self.const_call(&path, args, expr.span)
+            }
+            other => Err(err(PatchErrorKind::Unsupported {
+                what: expr_kind_label(other).to_owned(),
+            })),
+        }
+    }
+
+    fn const_ident(&self, name: &str, span: ByteSpan) -> Result<ConstVal, PatchError> {
+        let err = |kind: PatchErrorKind| PatchError { kind, span };
+        if let Some(&(v, d)) = self.param_values.get(name) {
+            let mut c = ConstVal::leaf(v, d);
+            c.params.insert(name.to_owned());
+            return Ok(c);
+        }
+        if let Some(c) = self.local_consts.get(name) {
+            return Ok(c.clone());
+        }
+        if self.env.contains_key(name) {
+            return Err(err(PatchErrorKind::NotConstant {
+                what: format!("signal `{name}`"),
+            }));
+        }
+        if self.local_table_exprs.contains_key(name) {
+            return Err(err(PatchErrorKind::NotConstant {
+                what: format!("table `{name}`"),
+            }));
+        }
+        if self.asset_names.contains(name) {
+            return Err(err(PatchErrorKind::NotConstant {
+                what: format!("asset `{name}`"),
+            }));
+        }
+        if let Some(&(v, d)) = self.global_consts.get(name) {
+            return Ok(ConstVal::module_const(v, d));
+        }
+        match name {
+            "pi" | "PI" => Ok(ConstVal::leaf(std::f64::consts::PI, DimType::Scalar)),
+            "tau" | "TAU" => Ok(ConstVal::leaf(std::f64::consts::TAU, DimType::Scalar)),
+            "tempo" | "sample_rate" => Err(err(PatchErrorKind::NotConstant {
+                what: format!("runtime signal `{name}`"),
+            })),
+            _ => Err(err(PatchErrorKind::UndefinedIdent {
+                name: name.to_owned(),
+            })),
+        }
+    }
+
+    fn const_call(
+        &self,
+        path: &str,
+        args: &[CallArg],
+        span: ByteSpan,
+    ) -> Result<ConstVal, PatchError> {
+        let err = |kind: PatchErrorKind| PatchError { kind, span };
+        let Some(sig) = op_signature(path) else {
+            return Err(err(PatchErrorKind::UnknownCall {
+                name: if path.is_empty() {
+                    "<expr>".to_owned()
+                } else {
+                    path.to_owned()
+                },
+            }));
+        };
+        if !is_const_math(path) {
+            return Err(err(PatchErrorKind::NotConstant {
+                what: format!("`{path}(...)`"),
+            }));
+        }
+        let mut errors = Vec::new();
+        let bound = bind_args(path, sig, args, span, &mut errors);
+        if let Some(e) = errors.into_iter().next() {
+            return Err(e);
+        }
+        let mut vals = Vec::new();
+        let mut params = BTreeSet::new();
+        let mut unknown = false;
+        let arg_list = bound
+            .slots
+            .iter()
+            .flatten()
+            .copied()
+            .zip(sig.args.iter().map(|s| s.kind));
+        let extra_kind = sig.variadic.unwrap_or(SIG_ANY);
+        for (a, kind) in arg_list.chain(bound.extra.iter().map(|a| (*a, extra_kind))) {
+            let c = self.const_eval(&a.value)?;
+            let want = match kind {
+                ArgKind::Signal(d) | ArgKind::Const(d) => d,
+                _ => ArgDim::AnyNumeric,
+            };
+            if !want.accepts(c.dim) {
+                let name = a.name.as_ref().map_or_else(
+                    || sig.args.get(vals.len()).map_or("x", |s| s.name).to_owned(),
+                    |n| n.name.clone(),
+                );
+                return Err(PatchError {
+                    kind: PatchErrorKind::ArgDimension {
+                        op: path.to_owned(),
+                        arg: name,
+                        expected: want,
+                        found: c.dim,
+                    },
+                    span: a.value.span,
+                });
+            }
+            params.extend(c.params.iter().cloned());
+            unknown |= c.unknown;
+            vals.push((c.value, c.dim));
+        }
+        let domain = |detail: &str| {
+            Err(err(PatchErrorKind::ConstDomain {
+                op: path.to_owned(),
+                detail: detail.to_owned(),
+            }))
+        };
+        let dim_err = |m: String| {
+            err(PatchErrorKind::Dimension {
+                message: format!("`{path}`: {m}"),
+            })
+        };
+        let (v0, d0) = vals[0];
+        let (value, dim) = match path {
+            "min" | "max" => {
+                let mut acc = (v0, d0);
+                for &(v, d) in &vals[1..] {
+                    let dim = check_add_sub(acc.1, d).map_err(dim_err)?;
+                    let value = if path == "max" {
+                        acc.0.max(v)
+                    } else {
+                        acc.0.min(v)
+                    };
+                    acc = (value, dim);
+                }
+                acc
+            }
+            "clamp" => {
+                let (lo, lo_d) = vals[1];
+                let (hi, hi_d) = vals[2];
+                check_add_sub(d0, lo_d).map_err(dim_err)?;
+                check_add_sub(d0, hi_d).map_err(dim_err)?;
+                if lo > hi {
+                    return domain("lower bound exceeds upper bound");
+                }
+                (v0.clamp(lo, hi), d0)
+            }
+            "abs" => (v0.abs(), d0),
+            "sqrt" => {
+                if v0 < 0.0 {
+                    return domain("square root of a negative number");
+                }
+                (v0.sqrt(), DimType::Scalar)
+            }
+            "exp" => (v0.exp(), DimType::Scalar),
+            "exp2" => (v0.exp2(), DimType::Scalar),
+            "ln" | "log" | "log2" => {
+                if v0 <= 0.0 {
+                    return domain("logarithm of a non-positive number");
+                }
+                (
+                    if path == "log2" { v0.log2() } else { v0.ln() },
+                    DimType::Scalar,
+                )
+            }
+            "pow" => (v0.powf(vals[1].0), DimType::Scalar),
+            "recip" => {
+                if v0 == 0.0 {
+                    return domain("reciprocal of zero");
+                }
+                let dim = match d0 {
+                    DimType::Hz => DimType::Seconds,
+                    DimType::Seconds => DimType::Hz,
+                    other => other,
+                };
+                (v0.recip(), dim)
+            }
+            "db_to_lin" | "gain_of" => (10.0_f64.powf(v0 / 20.0), DimType::Scalar),
+            "lin_to_db" | "db_of" => {
+                if v0 <= 0.0 {
+                    return domain("level of a non-positive amplitude");
+                }
+                (20.0 * v0.log10(), DimType::Db)
+            }
+            "midi_to_hz" => (440.0 * 2.0_f64.powf((v0 - 69.0) / 12.0), DimType::Hz),
+            "hz_to_midi" => {
+                if v0 <= 0.0 {
+                    return domain("non-positive frequency");
+                }
+                (69.0 + 12.0 * (v0 / 440.0).log2(), DimType::Scalar)
+            }
+            "sin" => (v0.sin(), DimType::Scalar),
+            "cos" => (v0.cos(), DimType::Scalar),
+            "tanh" => (v0.tanh(), DimType::Scalar),
+            _ => unreachable!("is_const_math covers every arm"),
+        };
+        // An unknown operand is NaN, and NaN fails every domain comparison above, so only
+        // known operands were checked.
+        if unknown {
+            return Ok(ConstVal {
+                value: f64::NAN,
+                dim,
+                params,
+                unknown,
+            });
+        }
+        if !value.is_finite() {
+            return domain("result is not a finite number");
+        }
+        Ok(ConstVal {
+            value,
+            dim,
+            params,
+            unknown,
+        })
+    }
+
+    fn unknown_field_kind(&self, base: &Expr, field: &Ident) -> PatchErrorKind {
+        match expr_dotted_name(base) {
+            Some(b) => {
+                let root = b.split('.').next().unwrap_or_default().to_owned();
+                if b == root
+                    && !self.is_bound(&root)
+                    && !self
+                        .global_consts
+                        .keys()
+                        .any(|k| k.starts_with(&format!("{root}.")))
+                {
+                    PatchErrorKind::UndefinedIdent { name: root }
+                } else {
+                    PatchErrorKind::UnknownField {
+                        base: b,
+                        field: field.name.clone(),
+                    }
+                }
+            }
+            None => PatchErrorKind::UnknownField {
+                base: "<expr>".to_owned(),
+                field: field.name.clone(),
+            },
+        }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Argument lowering
+    // -----------------------------------------------------------------------------------
+
+    fn bind<'e>(
+        &mut self,
+        path: &str,
+        sig: &OpSig,
+        args: &'e [CallArg],
+        span: ByteSpan,
+    ) -> Bound<'e> {
+        let mut errors = Vec::new();
+        let b = bind_args(path, sig, args, span, &mut errors);
+        for e in errors {
+            self.report_err(e);
+        }
+        b
+    }
+
+    /// Lowers signal argument `i`, checking its dimension; absent → its default.
+    fn sig_arg(
+        &mut self,
+        path: &str,
+        sig: &OpSig,
+        b: &Bound<'_>,
+        i: usize,
+        ctx: StateContext,
+    ) -> (u16, DimType) {
+        let spec = sig.args[i];
+        let ArgKind::Signal(want) = spec.kind else {
+            unreachable!("sig_arg on a non-signal slot");
+        };
+        match b.slots[i] {
+            Some(a) => {
+                let (idx, dim) = self.lower_expr(&a.value, ctx);
+                if !want.accepts(dim) {
+                    self.report(
+                        PatchErrorKind::ArgDimension {
+                            op: path.to_owned(),
+                            arg: spec.name.to_owned(),
+                            expected: want,
+                            found: dim,
+                        },
+                        a.value.span,
+                    );
+                }
+                (idx, dim)
+            }
+            None => match spec.default {
+                ArgDefault::Value(v) => {
+                    (self.push_op(PatchOp::Const(v as f32)), want.default_dim())
+                }
+                ArgDefault::NoteFreq => (self.push_op(PatchOp::NoteFreq), DimType::Hz),
+                // Missing required argument: already reported by the binder.
+                ArgDefault::Required => (self.push_op(PatchOp::Const(0.0)), DimType::Any),
+            },
+        }
+    }
+
+    /// Evaluates compile-time argument `i`, checking its dimension; absent → its default.
+    fn const_arg(&mut self, path: &str, sig: &OpSig, b: &Bound<'_>, i: usize) -> (f64, DimType) {
+        let spec = sig.args[i];
+        let ArgKind::Const(want) = spec.kind else {
+            unreachable!("const_arg on a non-constant slot");
+        };
+        match b.slots[i] {
+            Some(a) => {
+                let (v, dim) = self.const_value(&a.value);
+                if !want.accepts(dim) {
+                    self.report(
+                        PatchErrorKind::ArgDimension {
+                            op: path.to_owned(),
+                            arg: spec.name.to_owned(),
+                            expected: want,
+                            found: dim,
+                        },
+                        a.value.span,
+                    );
+                }
+                (v, dim)
+            }
+            None => match spec.default {
+                ArgDefault::Value(v) => (v, want.default_dim()),
+                _ => (0.0, DimType::Any),
+            },
+        }
+    }
+
+    /// Compile-time argument `i` that must be a whole number in `lo..=hi`.
+    fn const_int_arg(
+        &mut self,
+        path: &str,
+        sig: &OpSig,
+        b: &Bound<'_>,
+        i: usize,
+        lo: f64,
+        hi: f64,
+    ) -> f64 {
+        let (v, dim) = self.const_arg(path, sig, b, i);
+        if v.is_nan() {
+            return lo; // not known in this compile
+        }
+        if dim != DimType::Any && (v.fract() != 0.0 || v < lo || v > hi) {
+            let span = b.slots[i].map_or(ByteSpan::default(), |a| a.value.span);
+            self.report(
+                PatchErrorKind::ConstDomain {
+                    op: path.to_owned(),
+                    detail: format!(
+                        "argument `{}` must be a whole number from {lo} to {hi}, found {v}",
+                        sig.args[i].name
+                    ),
+                },
+                span,
+            );
+            return lo;
+        }
+        v
+    }
+
+    /// Enumerated argument `i`: a name from its set (string or bare word) or an integer code.
+    fn choice_arg(&mut self, path: &str, sig: &OpSig, b: &Bound<'_>, i: usize) -> u8 {
+        let spec = sig.args[i];
+        let ArgKind::Choice(set) = spec.kind else {
+            unreachable!("choice_arg on a non-choice slot");
+        };
+        let default = match spec.default {
+            ArgDefault::Value(v) => v as u8,
+            _ => 0,
+        };
+        let Some(a) = b.slots[i] else {
+            return default;
+        };
+        let invalid = |this: &mut Self, found: String| {
+            this.report(
+                PatchErrorKind::InvalidChoice {
+                    op: path.to_owned(),
+                    arg: spec.name.to_owned(),
+                    found,
+                    expected: set.expected(),
+                },
+                a.value.span,
+            );
+            default
+        };
+        let word = match &a.value.kind {
+            ExprKind::StringLit(s) => Some(s.clone()),
+            ExprKind::Ident(s)
+                if set.names().iter().any(|(n, _)| n.eq_ignore_ascii_case(s))
+                    || !(self.is_bound(s) || self.global_consts.contains_key(s)) =>
+            {
+                Some(s.clone())
+            }
+            _ => None,
+        };
+        if let Some(w) = word {
+            return match set.names().iter().find(|(n, _)| n.eq_ignore_ascii_case(&w)) {
+                Some((_, code)) => *code,
+                None => invalid(self, format!("\"{w}\"")),
+            };
+        }
+        let (v, dim) = self.const_value(&a.value);
+        if dim == DimType::Any || v.is_nan() {
+            return default;
+        }
+        if !ArgDim::Dimless.accepts(dim)
+            || v.fract() != 0.0
+            || v < 0.0
+            || v > f64::from(set.max_code())
+        {
+            return invalid(self, format!("{v}"));
+        }
+        v as u8
+    }
+
+    fn table_expr<'e>(b: &Bound<'e>, i: usize) -> Option<&'e Expr> {
+        b.slots[i].map(|a| &a.value)
     }
 
     fn lower_out_expr(&mut self, expr: &Expr) -> (u16, u16) {
         if let ExprKind::Call { callee, args } = &expr.kind {
             if let Some(path) = expr_dotted_name(callee) {
                 if path == "stereo" {
-                    if args.len() == 1 {
-                        let (m, _) = self.lower_expr(&args[0].value, StateContext::StatefulExpr);
+                    for a in args {
+                        if let Some(n) = &a.name {
+                            self.report(
+                                PatchErrorKind::UnknownArgument {
+                                    op: "stereo".to_owned(),
+                                    name: n.name.clone(),
+                                    candidates: Vec::new(),
+                                },
+                                n.span,
+                            );
+                        }
+                    }
+                    let positional: Vec<&CallArg> =
+                        args.iter().filter(|a| a.name.is_none()).collect();
+                    if positional.len() == 1 {
+                        let (m, _) =
+                            self.lower_expr(&positional[0].value, StateContext::StatefulExpr);
                         return (m, m);
-                    } else if args.len() == 2 {
-                        let (l, _) = self.lower_expr(&args[0].value, StateContext::StatefulExpr);
-                        let (r, _) = self.lower_expr(&args[1].value, StateContext::StatefulExpr);
+                    } else if positional.len() == 2 {
+                        let (l, _) =
+                            self.lower_expr(&positional[0].value, StateContext::StatefulExpr);
+                        let (r, _) =
+                            self.lower_expr(&positional[1].value, StateContext::StatefulExpr);
                         return (l, r);
                     } else {
                         self.error(
@@ -517,7 +2115,7 @@ impl<'a> PatchLowerer<'a> {
                             expr.span,
                             format!(
                                 "`stereo(...)` expects 1 (mono-to-stereo) or 2 (left, right) arguments, found {}",
-                                args.len()
+                                positional.len()
                             ),
                         );
                         let z = self.push_op(PatchOp::Const(0.0));
@@ -559,6 +2157,15 @@ impl<'a> PatchLowerer<'a> {
                 if let Some(&(idx, dim)) = self.env.get(name) {
                     return (idx, dim);
                 }
+                if self.local_table_exprs.contains_key(name) {
+                    self.report(
+                        PatchErrorKind::Unsupported {
+                            what: format!("using table `{name}` as a signal"),
+                        },
+                        expr.span,
+                    );
+                    return (self.push_op(PatchOp::Const(0.0)), DimType::Any);
+                }
                 if let Some(&(val, dim)) = self.global_consts.get(name) {
                     let idx = self.push_op(PatchOp::Const(val as f32));
                     return (idx, dim);
@@ -580,10 +2187,9 @@ impl<'a> PatchLowerer<'a> {
                     }
                     _ => {}
                 }
-                self.error(
-                    "E0203",
+                self.report(
+                    PatchErrorKind::UndefinedIdent { name: name.clone() },
                     expr.span,
-                    format!("undefined identifier `{name}` in `patch`"),
                 );
                 let idx = self.push_op(PatchOp::Const(0.0));
                 (idx, DimType::Any)
@@ -624,13 +2230,13 @@ impl<'a> PatchLowerer<'a> {
                         }
                         "audio" => {
                             return match field.name.as_str() {
-                                "in_l" | "left" => (self.push_op(PatchOp::AudioInL), DimType::Signal),
+                                "in_l" | "left" => {
+                                    (self.push_op(PatchOp::AudioInL), DimType::Signal)
+                                }
                                 "in_r" | "right" => {
                                     (self.push_op(PatchOp::AudioInR), DimType::Signal)
                                 }
-                                "sample_rate" => {
-                                    (self.push_op(PatchOp::SampleRate), DimType::Hz)
-                                }
+                                "sample_rate" => (self.push_op(PatchOp::SampleRate), DimType::Hz),
                                 other => {
                                     self.error(
                                         "E0203",
@@ -665,7 +2271,14 @@ impl<'a> PatchLowerer<'a> {
                         return (self.push_op(PatchOp::Const(val as f32)), dim);
                     }
                 }
-                self.lower_expr(base, StateContext::PureOnly)
+                let kind = self.unknown_field_kind(base, field);
+                let span = if matches!(kind, PatchErrorKind::UndefinedIdent { .. }) {
+                    base.span
+                } else {
+                    field.span
+                };
+                self.report(kind, span);
+                (self.push_op(PatchOp::Const(0.0)), DimType::Any)
             }
             ExprKind::Unary { op, expr: inner } => match op {
                 UnaryOp::Pos => self.lower_expr(inner, ctx.nested()),
@@ -676,65 +2289,118 @@ impl<'a> PatchLowerer<'a> {
                     (sub, dim)
                 }
                 UnaryOp::Not => {
-                    let (v, _) = self.lower_expr(inner, ctx.nested());
+                    let (v, dim) = self.lower_expr(inner, ctx.nested());
+                    if !ArgDim::Dimless.accepts(dim) {
+                        self.report(
+                            PatchErrorKind::Dimension {
+                                message: format!("`!` expects `Bool`, found `{dim}`"),
+                            },
+                            expr.span,
+                        );
+                    }
                     let one = self.push_op(PatchOp::Const(1.0));
                     let sub = self.push_op(PatchOp::Sub(one, v));
                     (sub, DimType::Bool)
                 }
             },
             ExprKind::Binary { op, lhs, rhs } => {
+                if !matches!(
+                    op,
+                    BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Div
+                        | BinaryOp::And
+                        | BinaryOp::Or
+                ) {
+                    self.report(
+                        PatchErrorKind::Unsupported {
+                            what: binary_op_label(*op).to_owned(),
+                        },
+                        expr.span,
+                    );
+                    return (self.push_op(PatchOp::Const(0.0)), DimType::Any);
+                }
                 let sub_ctx = ctx.nested();
                 let (l_idx, l_dim) = self.lower_expr(lhs, sub_ctx);
                 let (r_idx, r_dim) = self.lower_expr(rhs, sub_ctx);
-                match op {
-                    BinaryOp::Add => {
-                        let dim = match check_add_sub(l_dim, r_dim) {
-                            Ok(d) => d,
-                            Err(msg) => {
-                                self.error("E0201", expr.span, msg);
-                                DimType::Any
-                            }
-                        };
-                        (self.push_op(PatchOp::Add(l_idx, r_idx)), dim)
-                    }
-                    BinaryOp::Sub => {
-                        let dim = match check_add_sub(l_dim, r_dim) {
-                            Ok(d) => d,
-                            Err(msg) => {
-                                self.error("E0201", expr.span, msg);
-                                DimType::Any
-                            }
-                        };
-                        (self.push_op(PatchOp::Sub(l_idx, r_idx)), dim)
-                    }
-                    BinaryOp::Mul => {
-                        let dim = match check_mul(l_dim, r_dim) {
-                            Ok(d) => d,
-                            Err(msg) => {
-                                self.error("E0201", expr.span, msg);
-                                DimType::Any
-                            }
-                        };
-                        (self.push_op(PatchOp::Mul(l_idx, r_idx)), dim)
-                    }
-                    BinaryOp::Div => {
-                        let dim = match check_div(l_dim, r_dim) {
-                            Ok(d) => d,
-                            Err(msg) => {
-                                self.error("E0201", expr.span, msg);
-                                DimType::Any
-                            }
-                        };
-                        (self.push_op(PatchOp::Div(l_idx, r_idx)), dim)
-                    }
-                    _ => (self.push_op(PatchOp::Const(0.0)), DimType::Any),
+                // A divisor that is zero whatever the parameters are is an error here too.
+                if *op == BinaryOp::Div
+                    && let Ok(c) = self.const_eval(rhs)
+                    && c.params.is_empty()
+                    && !c.unknown
+                    && c.value == 0.0
+                {
+                    self.report(
+                        PatchErrorKind::ConstDomain {
+                            op: "/".to_owned(),
+                            detail: "division by zero".to_owned(),
+                        },
+                        rhs.span,
+                    );
                 }
+                let checked = match op {
+                    BinaryOp::Add | BinaryOp::Sub => check_add_sub(l_dim, r_dim),
+                    BinaryOp::Mul => check_mul(l_dim, r_dim),
+                    BinaryOp::Div => check_div(l_dim, r_dim),
+                    _ => bool_op_dim(*op, l_dim, r_dim),
+                };
+                let dim = match checked {
+                    Ok(d) => d,
+                    Err(message) => {
+                        self.report(PatchErrorKind::Dimension { message }, expr.span);
+                        DimType::Any
+                    }
+                };
+                let idx = match op {
+                    BinaryOp::Add => self.push_op(PatchOp::Add(l_idx, r_idx)),
+                    BinaryOp::Sub => self.push_op(PatchOp::Sub(l_idx, r_idx)),
+                    BinaryOp::Mul => self.push_op(PatchOp::Mul(l_idx, r_idx)),
+                    BinaryOp::Div => self.push_op(PatchOp::Div(l_idx, r_idx)),
+                    // On `Bool` (0/1) operands: `a && b` = a·b, `a || b` = a + b − a·b.
+                    BinaryOp::And => self.push_op(PatchOp::Mul(l_idx, r_idx)),
+                    _ => {
+                        let sum = self.push_op(PatchOp::Add(l_idx, r_idx));
+                        let prod = self.push_op(PatchOp::Mul(l_idx, r_idx));
+                        self.push_op(PatchOp::Sub(sum, prod))
+                    }
+                };
+                (idx, dim)
             }
             ExprKind::Call { callee, args } => {
                 let path = expr_dotted_name(callee).unwrap_or_default();
                 self.lower_patch_call(&path, args, expr.span, ctx)
             }
-            _ => (self.push_op(PatchOp::Const(0.0)), DimType::Any),
+            other => {
+                self.report(
+                    PatchErrorKind::Unsupported {
+                        what: expr_kind_label(other).to_owned(),
+                    },
+                    expr.span,
+                );
+                (self.push_op(PatchOp::Const(0.0)), DimType::Any)
+            }
+        }
+    }
+
+    /// Implements the stateful-operator placement rule from the module docs.
+    fn check_state_context(&mut self, path: &str, span: ByteSpan, ctx: StateContext) {
+        if path == "delay.read" {
+            if ctx != StateContext::NodeTop {
+                self.error(
+                    "E0210",
+                    span,
+                    "stateful operator `delay.read` inside `patch` must be bound directly via `node <id> = delay.read(...)`",
+                );
+            }
+        } else if is_stateful_op(path) && !ctx.allows_stateful() {
+            self.error(
+                "E0210",
+                span,
+                format!(
+                    "stateful operator `{path}` cannot appear in a `let` binding or a bare statement; use `node <id> = {path}(...)` or place it in a `node`/`out` expression"
+                ),
+            );
         }
     }
 
@@ -745,121 +2411,127 @@ impl<'a> PatchLowerer<'a> {
         span: ByteSpan,
         ctx: StateContext,
     ) -> (u16, DimType) {
-        // Enforce lexical `node` state identity:
-        // - `delay.read` must be the direct top-level RHS of `node <id> = delay.read(...)`
-        //   so `delay.write` can target it by name.
-        // - Other stateful operators and envelopes are permitted inside `node` RHS and `out`
-        //   (lowering in deterministic left-to-right post-order with monotonic `state_slot`s),
-        //   while remaining forbidden inside `let` bindings (`StateContext::PureOnly`).
-        if path == "delay.read" && ctx != StateContext::NodeTop {
-            self.error(
-                "E0210",
-                span,
-                "stateful operator `delay.read` inside `patch` must be bound directly via `node <id> = delay.read(...)`",
-            );
-        } else if (is_strict_stateful_op(path) || path == "delay.write") && !ctx.allows_stateful() {
-            self.error(
-                "E0210",
-                span,
-                format!(
-                    "stateful operator `{path}` inside `patch` cannot be bound via `let`; use lexical `node <id> = {path}(...)` or place it in a `node`/`out` expression"
-                ),
-            );
-        }
-        if is_env_op(path) && !ctx.allows_stateful() {
-            self.error(
-                "E0210",
-                span,
-                format!(
-                    "stateful envelope `{path}` cannot be bound via `let`; use `node <id> = {path}(...)` or place it in a `node`/`out` expression"
-                ),
-            );
-        }
+        self.check_state_context(path, span, ctx);
+        let c = ctx.nested();
 
-        let arg_ctx = ctx.nested();
+        if path == "stereo" {
+            self.error(
+                "E0212",
+                span,
+                "`stereo(...)` is only valid as the top-level expression of `out stereo(left, right)` (using `stereo(...)` inside a subexpression or `node`/`let` binding would silently drop the right channel; apply scaling or processing to each channel separately inside `out stereo(l_expr, r_expr)`)",
+            );
+            let src = args
+                .first()
+                .map(|a| self.lower_expr(&a.value, c).0)
+                .unwrap_or_else(|| self.push_op(PatchOp::Const(0.0)));
+            return (src, DimType::Stereo);
+        }
+        let sig = match op_signature(path) {
+            Some(sig) if path != "oversample" => sig,
+            Some(_) => {
+                self.report(
+                    PatchErrorKind::Unsupported {
+                        what: "`oversample(...)` inside an expression (it is a statement)"
+                            .to_owned(),
+                    },
+                    span,
+                );
+                return (self.push_op(PatchOp::Const(0.0)), DimType::Any);
+            }
+            None => {
+                let label = if path.is_empty() { "<expr>" } else { path };
+                self.report(
+                    PatchErrorKind::UnknownCall {
+                        name: label.to_owned(),
+                    },
+                    span,
+                );
+                for a in args {
+                    self.lower_expr(&a.value, c);
+                }
+                return (self.push_op(PatchOp::Const(0.0)), DimType::Any);
+            }
+        };
+        let b = self.bind(path, sig, args, span);
 
         match path {
             "detune" => {
-                let cents = args
-                    .first()
-                    .map(|a| {
-                        let (val, dim) = self.eval_const_param(&a.value);
-                        if dim == DimType::Semitones {
-                            (val * 100.0) as f32
-                        } else if dim.is_compatible_with(DimType::Scalar) {
-                            val as f32
-                        } else {
-                            self.error(
-                                "E0201",
-                                a.value.span,
-                                format!("`detune(...)` expects Semitones/cents (`c` or `st`) or scalar cents, found `{dim}`"),
-                            );
-                            0.0
-                        }
-                    })
-                    .unwrap_or(0.0);
-                (self.push_op(PatchOp::DetuneRatio { cents }), DimType::Scalar)
+                let (val, dim) = self.const_arg(path, sig, &b, 0);
+                let cents = if dim == DimType::Semitones {
+                    val * 100.0
+                } else {
+                    val
+                };
+                (
+                    self.push_op(PatchOp::DetuneRatio {
+                        cents: cents as f32,
+                    }),
+                    DimType::Scalar,
+                )
             }
             "keys_held" => {
-                let (gap_s, _) = self.const_arg_by_pos_or_name(args, 0, "gap", 0.05, DimType::Seconds);
+                let (gap_s, _) = self.const_arg(path, sig, &b, 0);
                 (
-                    self.push_op(PatchOp::KeysHeld { gap_s: gap_s as f32 }),
+                    self.push_op(PatchOp::KeysHeld {
+                        gap_s: gap_s as f32,
+                    }),
                     DimType::Scalar,
                 )
             }
             "note.expr" => {
-                let (slot, _) = self.const_arg_by_pos_or_name(args, 0, "slot", 0.0, DimType::Scalar);
+                let slot = self.const_int_arg(path, sig, &b, 0, 0.0, 255.0);
                 (
-                    self.push_op(PatchOp::NoteExpr {
-                        slot: (slot.round().clamp(0.0, 255.0)) as u8,
-                    }),
+                    self.push_op(PatchOp::NoteExpr { slot: slot as u8 }),
                     DimType::Signal,
                 )
             }
             "tanh" => {
-                let src = args
-                    .first()
-                    .map(|a| self.lower_expr(&a.value, arg_ctx).0)
-                    .unwrap_or_else(|| self.push_op(PatchOp::Const(0.0)));
+                let (src, _) = self.sig_arg(path, sig, &b, 0, c);
                 (self.push_op(PatchOp::Tanh(src)), DimType::Signal)
             }
             "clip" => {
-                let src = args
-                    .first()
-                    .map(|a| self.lower_expr(&a.value, arg_ctx).0)
-                    .unwrap_or_else(|| self.push_op(PatchOp::Const(0.0)));
-                let min = args
-                    .get(1)
-                    .map(|a| self.eval_const_param(&a.value).0 as f32)
-                    .unwrap_or(-1.0);
-                let max = args
-                    .get(2)
-                    .map(|a| self.eval_const_param(&a.value).0 as f32)
-                    .unwrap_or(1.0);
+                let (src, _) = self.sig_arg(path, sig, &b, 0, c);
+                let (min, _) = self.const_arg(path, sig, &b, 1);
+                let (max, _) = self.const_arg(path, sig, &b, 2);
+                if min > max {
+                    self.report(
+                        PatchErrorKind::ConstDomain {
+                            op: path.to_owned(),
+                            detail: "lower bound exceeds upper bound".to_owned(),
+                        },
+                        span,
+                    );
+                }
                 (
-                    self.push_op(PatchOp::Clip { src, min, max }),
+                    self.push_op(PatchOp::Clip {
+                        src,
+                        min: min as f32,
+                        max: max as f32,
+                    }),
                     DimType::Signal,
                 )
             }
             "clamp" => {
-                let (src, sdim) =
-                    self.lower_arg_by_pos_or_name(args, 0, "src", 0.0, DimType::Signal, arg_ctx);
-                let (min, _) =
-                    self.lower_arg_by_pos_or_name(args, 1, "min", -1.0, sdim, arg_ctx);
-                let (max, _) =
-                    self.lower_arg_by_pos_or_name(args, 2, "max", 1.0, sdim, arg_ctx);
+                let (src, sdim) = self.sig_arg(path, sig, &b, 0, c);
+                let (min, min_dim) = self.sig_arg(path, sig, &b, 1, c);
+                let (max, max_dim) = self.sig_arg(path, sig, &b, 2, c);
+                for d in [min_dim, max_dim] {
+                    if let Err(msg) = check_add_sub(sdim, d) {
+                        self.report(
+                            PatchErrorKind::Dimension {
+                                message: format!("`clamp`: {msg}"),
+                            },
+                            span,
+                        );
+                    }
+                }
                 (self.push_op(PatchOp::Clamp { src, min, max }), sdim)
             }
             "max" | "min" => {
-                let (mut acc, mut acc_dim) =
-                    self.lower_arg_by_pos_or_name(args, 0, "a", 0.0, DimType::Scalar, arg_ctx);
-                let (b, b_dim) =
-                    self.lower_arg_by_pos_or_name(args, 1, "b", 0.0, acc_dim, arg_ctx);
-                let mut rhs_list = vec![(b, b_dim)];
-                if args.iter().all(|a| a.name.is_none()) && args.len() > 2 {
-                    for extra in &args[2..] {
-                        rhs_list.push(self.lower_expr(&extra.value, arg_ctx));
-                    }
+                let (mut acc, mut acc_dim) = self.sig_arg(path, sig, &b, 0, c);
+                let mut rhs_list = vec![self.sig_arg(path, sig, &b, 1, c)];
+                for extra in &b.extra {
+                    rhs_list.push(self.lower_expr(&extra.value, c));
                 }
                 for (rhs, rhs_dim) in rhs_list {
                     acc_dim = match check_add_sub(acc_dim, rhs_dim) {
@@ -888,13 +2560,11 @@ impl<'a> PatchLowerer<'a> {
                 (acc, acc_dim)
             }
             "abs" => {
-                let (src, dim) =
-                    self.lower_arg_by_pos_or_name(args, 0, "x", 0.0, DimType::Signal, arg_ctx);
+                let (src, dim) = self.sig_arg(path, sig, &b, 0, c);
                 (self.push_op(PatchOp::Abs(src)), dim)
             }
             "recip" => {
-                let (src, dim) =
-                    self.lower_arg_by_pos_or_name(args, 0, "x", 1.0, DimType::Scalar, arg_ctx);
+                let (src, dim) = self.sig_arg(path, sig, &b, 0, c);
                 let out_dim = match dim {
                     DimType::Hz => DimType::Seconds,
                     DimType::Seconds => DimType::Hz,
@@ -903,60 +2573,50 @@ impl<'a> PatchLowerer<'a> {
                 (self.push_op(PatchOp::Recip(src)), out_dim)
             }
             "exp2" => {
-                let (src, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "x", 0.0, DimType::Scalar, arg_ctx);
+                let (src, _) = self.sig_arg(path, sig, &b, 0, c);
                 (self.push_op(PatchOp::Exp2(src)), DimType::Signal)
             }
             "log2" => {
-                let (src, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "x", 1.0, DimType::Scalar, arg_ctx);
+                let (src, _) = self.sig_arg(path, sig, &b, 0, c);
                 (self.push_op(PatchOp::Log2(src)), DimType::Signal)
             }
             "sqrt" => {
-                let (src, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "x", 1.0, DimType::Scalar, arg_ctx);
+                let (src, _) = self.sig_arg(path, sig, &b, 0, c);
                 (self.push_op(PatchOp::Sqrt(src)), DimType::Signal)
             }
             "exp" => {
-                let (x, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "x", 0.0, DimType::Scalar, arg_ctx);
+                let (x, _) = self.sig_arg(path, sig, &b, 0, c);
                 let log2_e = self.push_op(PatchOp::Const(std::f32::consts::LOG2_E));
                 let scaled = self.push_op(PatchOp::Mul(x, log2_e));
                 (self.push_op(PatchOp::Exp2(scaled)), DimType::Signal)
             }
             "ln" | "log" => {
-                let (x, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "x", 1.0, DimType::Scalar, arg_ctx);
+                let (x, _) = self.sig_arg(path, sig, &b, 0, c);
                 let l2 = self.push_op(PatchOp::Log2(x));
                 let ln_2 = self.push_op(PatchOp::Const(std::f32::consts::LN_2));
                 (self.push_op(PatchOp::Mul(l2, ln_2)), DimType::Signal)
             }
             "pow" => {
-                let (base, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "base", 1.0, DimType::Scalar, arg_ctx);
-                let (exp, _) =
-                    self.lower_arg_by_pos_or_name(args, 1, "exp", 1.0, DimType::Scalar, arg_ctx);
+                let (base, _) = self.sig_arg(path, sig, &b, 0, c);
+                let (exp, _) = self.sig_arg(path, sig, &b, 1, c);
                 let l2 = self.push_op(PatchOp::Log2(base));
                 let prod = self.push_op(PatchOp::Mul(l2, exp));
                 (self.push_op(PatchOp::Exp2(prod)), DimType::Signal)
             }
             "db_to_lin" | "gain_of" => {
-                let (db, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "db", 0.0, DimType::Db, arg_ctx);
+                let (db, _) = self.sig_arg(path, sig, &b, 0, c);
                 let scale = self.push_op(PatchOp::Const(std::f32::consts::LOG2_10 / 20.0));
                 let prod = self.push_op(PatchOp::Mul(db, scale));
                 (self.push_op(PatchOp::Exp2(prod)), DimType::Scalar)
             }
             "lin_to_db" | "db_of" => {
-                let (x, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "x", 1.0, DimType::Scalar, arg_ctx);
+                let (x, _) = self.sig_arg(path, sig, &b, 0, c);
                 let l2 = self.push_op(PatchOp::Log2(x));
                 let scale = self.push_op(PatchOp::Const(20.0 / std::f32::consts::LOG2_10));
                 (self.push_op(PatchOp::Mul(l2, scale)), DimType::Db)
             }
             "midi_to_hz" => {
-                let (m, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "midi", 69.0, DimType::Scalar, arg_ctx);
+                let (m, _) = self.sig_arg(path, sig, &b, 0, c);
                 let c69 = self.push_op(PatchOp::Const(69.0));
                 let diff = self.push_op(PatchOp::Sub(m, c69));
                 let inv12 = self.push_op(PatchOp::Const(1.0 / 12.0));
@@ -966,8 +2626,7 @@ impl<'a> PatchLowerer<'a> {
                 (self.push_op(PatchOp::Mul(c440, ratio)), DimType::Hz)
             }
             "hz_to_midi" => {
-                let (hz, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "hz", 440.0, DimType::Hz, arg_ctx);
+                let (hz, _) = self.sig_arg(path, sig, &b, 0, c);
                 let inv440 = self.push_op(PatchOp::Const(1.0 / 440.0));
                 let ratio = self.push_op(PatchOp::Mul(hz, inv440));
                 let oct = self.push_op(PatchOp::Log2(ratio));
@@ -976,33 +2635,16 @@ impl<'a> PatchLowerer<'a> {
                 let c69 = self.push_op(PatchOp::Const(69.0));
                 (self.push_op(PatchOp::Add(c69, semi)), DimType::Scalar)
             }
-            "sin" => {
-                let (x, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "x", 0.0, DimType::Signal, arg_ctx);
-                let inv_tau = self.push_op(PatchOp::Const(1.0 / std::f32::consts::TAU));
-                let phase = self.push_op(PatchOp::Mul(x, inv_tau));
-                let zero = self.push_op(PatchOp::Const(0.0));
-                let duty = self.push_op(PatchOp::Const(0.5));
-                let state_slot = self.alloc_state(1);
-                (
-                    self.push_op(PatchOp::Osc {
-                        state_slot,
-                        waveform: 0,
-                        freq: zero,
-                        duty,
-                        fm: zero,
-                        phase,
-                    }),
-                    DimType::Signal,
-                )
-            }
-            "cos" => {
-                let (x, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "x", 0.0, DimType::Signal, arg_ctx);
+            "sin" | "cos" => {
+                let (x, _) = self.sig_arg(path, sig, &b, 0, c);
                 let inv_tau = self.push_op(PatchOp::Const(1.0 / std::f32::consts::TAU));
                 let scaled = self.push_op(PatchOp::Mul(x, inv_tau));
-                let quarter = self.push_op(PatchOp::Const(0.25));
-                let phase = self.push_op(PatchOp::Add(scaled, quarter));
+                let phase = if path == "cos" {
+                    let quarter = self.push_op(PatchOp::Const(0.25));
+                    self.push_op(PatchOp::Add(scaled, quarter))
+                } else {
+                    scaled
+                };
                 let zero = self.push_op(PatchOp::Const(0.0));
                 let duty = self.push_op(PatchOp::Const(0.5));
                 let state_slot = self.alloc_state(1);
@@ -1019,27 +2661,9 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "lfo.sync" => {
-                let (rate_beats, _) = if self.find_arg_by_pos_or_name(args, 0, "rate_beats").is_some()
-                {
-                    self.lower_arg_by_pos_or_name(
-                        args,
-                        0,
-                        "rate_beats",
-                        1.0,
-                        DimType::Scalar,
-                        arg_ctx,
-                    )
-                } else {
-                    self.lower_arg_by_pos_or_name(args, 0, "rate", 1.0, DimType::Scalar, arg_ctx)
-                };
-                let wf_expr = self
-                    .find_arg_by_pos_or_name(args, 1, "wave")
-                    .or_else(|| self.find_arg_by_pos_or_name(args, 1, "waveform"));
-                let waveform = wf_expr
-                    .map(|e| self.parse_waveform_code(e))
-                    .unwrap_or(0);
-                let (phase_off, _) =
-                    self.lower_arg_by_pos_or_name(args, 2, "phase", 0.0, DimType::Scalar, arg_ctx);
+                let (rate_beats, _) = self.sig_arg(path, sig, &b, 0, c);
+                let waveform = self.choice_arg(path, sig, &b, 1);
+                let (phase_off, _) = self.sig_arg(path, sig, &b, 2, c);
                 let beats = self.push_op(PatchOp::SongBeats);
                 let prod = self.push_op(PatchOp::Mul(beats, rate_beats));
                 let total_phase = self.push_op(PatchOp::Add(prod, phase_off));
@@ -1079,38 +2703,12 @@ impl<'a> PatchLowerer<'a> {
                     )
                 }
             }
-            "stereo" => {
-                self.error(
-                    "E0212",
-                    span,
-                    "`stereo(...)` is only valid as the top-level expression of `out stereo(left, right)` (using `stereo(...)` inside a subexpression or `node`/`let` binding would silently drop the right channel; apply scaling or processing to each channel separately inside `out stereo(l_expr, r_expr)`)",
-                );
-                let src = args
-                    .first()
-                    .map(|a| self.lower_expr(&a.value, arg_ctx).0)
-                    .unwrap_or_else(|| self.push_op(PatchOp::Const(0.0)));
-                (src, DimType::Stereo)
-            }
             "osc" => {
-                let wf_expr = self.find_arg_by_pos_or_name(args, 0, "waveform");
-                let waveform = wf_expr
-                    .map(|e| self.parse_waveform_code(e))
-                    .unwrap_or(0);
-                let (freq, fdim) =
-                    self.lower_arg_by_pos_or_name(args, 1, "freq", 440.0, DimType::Hz, arg_ctx);
-                if !fdim.is_compatible_with(DimType::Hz) && fdim != DimType::Bpm {
-                    self.error(
-                        "E0201",
-                        span,
-                        format!("`osc` frequency expects `Hz`, found `{fdim}`"),
-                    );
-                }
-                let (duty, _) =
-                    self.lower_arg_by_pos_or_name(args, 2, "duty", 0.5, DimType::Ratio, arg_ctx);
-                let (fm, _) =
-                    self.lower_arg_by_pos_or_name(args, 3, "fm", 0.0, DimType::Signal, arg_ctx);
-                let (phase, _) =
-                    self.lower_arg_by_pos_or_name(args, 4, "phase", 0.0, DimType::Signal, arg_ctx);
+                let waveform = self.choice_arg(path, sig, &b, 0);
+                let (freq, _) = self.sig_arg(path, sig, &b, 1, c);
+                let (duty, _) = self.sig_arg(path, sig, &b, 2, c);
+                let (fm, _) = self.sig_arg(path, sig, &b, 3, c);
+                let (phase, _) = self.sig_arg(path, sig, &b, 4, c);
                 let state_slot = self.alloc_state(1);
                 (
                     self.push_op(PatchOp::Osc {
@@ -1125,15 +2723,7 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "osc.sine" | "osc.saw" => {
-                let (freq, fdim) =
-                    self.lower_arg_by_pos_or_name(args, 0, "freq", 440.0, DimType::Hz, arg_ctx);
-                if !fdim.is_compatible_with(DimType::Hz) && fdim != DimType::Bpm {
-                    self.error(
-                        "E0201",
-                        span,
-                        format!("`{path}` frequency expects `Hz`, found `{fdim}`"),
-                    );
-                }
+                let (freq, _) = self.sig_arg(path, sig, &b, 0, c);
                 let state_slot = self.alloc_state(1);
                 let op = match path {
                     "osc.sine" => PatchOp::OscSine { state_slot, freq },
@@ -1142,15 +2732,7 @@ impl<'a> PatchLowerer<'a> {
                 (self.push_op(op), DimType::Signal)
             }
             "osc.triangle" | "osc.tri" => {
-                let (freq, fdim) =
-                    self.lower_arg_by_pos_or_name(args, 0, "freq", 440.0, DimType::Hz, arg_ctx);
-                if !fdim.is_compatible_with(DimType::Hz) && fdim != DimType::Bpm {
-                    self.error(
-                        "E0201",
-                        span,
-                        format!("`{path}` frequency expects `Hz`, found `{fdim}`"),
-                    );
-                }
+                let (freq, _) = self.sig_arg(path, sig, &b, 0, c);
                 let duty = self.push_op(PatchOp::Const(0.5));
                 let fm = self.push_op(PatchOp::Const(0.0));
                 let phase = self.push_op(PatchOp::Const(0.0));
@@ -1168,17 +2750,8 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "osc.square" => {
-                let (freq, fdim) =
-                    self.lower_arg_by_pos_or_name(args, 0, "freq", 440.0, DimType::Hz, arg_ctx);
-                if !fdim.is_compatible_with(DimType::Hz) && fdim != DimType::Bpm {
-                    self.error(
-                        "E0201",
-                        span,
-                        format!("`osc.square` frequency expects `Hz`, found `{fdim}`"),
-                    );
-                }
-                let (duty, _) =
-                    self.lower_arg_by_pos_or_name(args, 1, "duty", 0.5, DimType::Ratio, arg_ctx);
+                let (freq, _) = self.sig_arg(path, sig, &b, 0, c);
+                let (duty, _) = self.sig_arg(path, sig, &b, 1, c);
                 let state_slot = self.alloc_state(1);
                 (
                     self.push_op(PatchOp::OscSquare {
@@ -1190,25 +2763,15 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "wavetable" => {
-                let frames = self
-                    .find_arg_by_pos_or_name(args, 0, "frames")
+                let frames = Self::table_expr(&b, 0)
                     .map(|e| self.extract_wavetable_frames(e))
                     .unwrap_or_else(|| vec![vec![0.0, 1.0, 0.0, -1.0]]);
                 let table_idx = self.wavetables.len() as u16;
                 self.wavetables.push(frames);
-                let (freq, _) = if let Some(fe) = self.find_arg_by_pos_or_name(args, 1, "freq") {
-                    self.lower_expr(fe, arg_ctx)
-                } else {
-                    (self.push_op(PatchOp::NoteFreq), DimType::Hz)
-                };
-                let (position, _) =
-                    self.lower_arg_by_pos_or_name(args, 2, "position", 0.0, DimType::Ratio, arg_ctx);
-                let warp_mode = self
-                    .find_arg_by_pos_or_name(args, 3, "warp_mode")
-                    .map(|e| self.parse_warp_mode_code(e))
-                    .unwrap_or(0);
-                let (warp, _) =
-                    self.lower_arg_by_pos_or_name(args, 4, "warp", 0.0, DimType::Ratio, arg_ctx);
+                let (freq, _) = self.sig_arg(path, sig, &b, 1, c);
+                let (position, _) = self.sig_arg(path, sig, &b, 2, c);
+                let warp_mode = self.choice_arg(path, sig, &b, 3);
+                let (warp, _) = self.sig_arg(path, sig, &b, 4, c);
                 let state_slot = self.alloc_state(1);
                 (
                     self.push_op(PatchOp::Wavetable {
@@ -1223,22 +2786,25 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "shape" => {
-                let (src, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "src", 0.0, DimType::Signal, arg_ctx);
-                let points = self
-                    .find_arg_by_pos_or_name(args, 1, "points")
+                let (src, _) = self.sig_arg(path, sig, &b, 0, c);
+                let points = Self::table_expr(&b, 1)
                     .map(|e| self.extract_shape_points(e))
                     .unwrap_or_else(|| vec![[-1.0, -1.0], [1.0, 1.0]]);
                 let table_idx = self.shape_tables.len() as u16;
                 self.shape_tables.push(points);
-                let adaa = if let Some(q) = self.find_named_arg(args, "quality") {
-                    !self
-                        .eval_string_arg(q)
-                        .is_some_and(|s| s.eq_ignore_ascii_case("raw"))
-                } else if let Some(a) = self.find_arg_by_pos_or_name(args, 2, "adaa") {
-                    self.eval_const_param(a).0 != 0.0
-                } else {
-                    true
+                let adaa = match (b.slots[2], b.slots[3]) {
+                    (Some(_), Some(q)) => {
+                        self.report(
+                            PatchErrorKind::DuplicateArgument {
+                                op: path.to_owned(),
+                                name: "adaa` / `quality".to_owned(),
+                            },
+                            q.span,
+                        );
+                        true
+                    }
+                    (_, Some(_)) => self.choice_arg(path, sig, &b, 3) != 0,
+                    _ => self.const_arg(path, sig, &b, 2).0 != 0.0,
                 };
                 let state_slot = self.alloc_state(2);
                 (
@@ -1252,20 +2818,15 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "bow_junction" => {
-                let (v_h, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "v_h", 0.0, DimType::Signal, arg_ctx);
-                let (v_bow, _) =
-                    self.lower_arg_by_pos_or_name(args, 1, "v_bow", 0.2, DimType::Signal, arg_ctx);
-                let (force, _) =
-                    self.lower_arg_by_pos_or_name(args, 2, "force", 0.5, DimType::Signal, arg_ctx);
-                let (v_hr, _) =
-                    self.lower_arg_by_pos_or_name(args, 3, "v_hr", 0.0, DimType::Signal, arg_ctx);
-                let (z_eff, _) =
-                    self.lower_arg_by_pos_or_name(args, 4, "z_eff", 1.0, DimType::Scalar, arg_ctx);
-                let (mu_s, _) = self.const_arg_by_pos_or_name(args, 5, "mu_s", 0.8, DimType::Scalar);
-                let (mu_d, _) = self.const_arg_by_pos_or_name(args, 6, "mu_d", 0.35, DimType::Scalar);
-                let (v0, _) = self.const_arg_by_pos_or_name(args, 7, "v0", 0.02, DimType::Scalar);
-                let (noise, _) = self.const_arg_by_pos_or_name(args, 8, "noise", 0.02, DimType::Scalar);
+                let (v_h, _) = self.sig_arg(path, sig, &b, 0, c);
+                let (v_bow, _) = self.sig_arg(path, sig, &b, 1, c);
+                let (force, _) = self.sig_arg(path, sig, &b, 2, c);
+                let (v_hr, _) = self.sig_arg(path, sig, &b, 3, c);
+                let (z_eff, _) = self.sig_arg(path, sig, &b, 4, c);
+                let (mu_s, _) = self.const_arg(path, sig, &b, 5);
+                let (mu_d, _) = self.const_arg(path, sig, &b, 6);
+                let (v0, _) = self.const_arg(path, sig, &b, 7);
+                let (noise, _) = self.const_arg(path, sig, &b, 8);
                 let state_slot = self.alloc_state(4);
                 (
                     self.push_op(PatchOp::BowJunction {
@@ -1284,12 +2845,9 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "resonator" => {
-                let (input, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal, arg_ctx);
-                let (freq_hz, _) =
-                    self.lower_arg_by_pos_or_name(args, 1, "freq", 440.0, DimType::Hz, arg_ctx);
-                let (decay_s, _) =
-                    self.lower_arg_by_pos_or_name(args, 2, "decay", 0.5, DimType::Seconds, arg_ctx);
+                let (input, _) = self.sig_arg(path, sig, &b, 0, c);
+                let (freq_hz, _) = self.sig_arg(path, sig, &b, 1, c);
+                let (decay_s, _) = self.sig_arg(path, sig, &b, 2, c);
                 let state_slot = self.alloc_state(2);
                 (
                     self.push_op(PatchOp::Resonator {
@@ -1302,20 +2860,18 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "delay.read" => {
-                let (delay_s, _) = self.lower_arg_by_pos_or_name(
-                    args,
-                    0,
-                    "delay_s",
-                    0.01,
-                    DimType::Seconds,
-                    arg_ctx,
-                );
-                let (max_s, _) =
-                    self.const_arg_by_pos_or_name(args, 1, "max_s", 0.1, DimType::Seconds);
-                let interp = self
-                    .find_arg_by_pos_or_name(args, 2, "interp")
-                    .map(|e| self.parse_delay_interp_code(e))
-                    .unwrap_or(0);
+                let (delay_s, _) = self.sig_arg(path, sig, &b, 0, c);
+                let (max_s, max_dim) = self.const_arg(path, sig, &b, 1);
+                if max_dim != DimType::Any && max_s <= 0.0 {
+                    self.report(
+                        PatchErrorKind::ConstDomain {
+                            op: path.to_owned(),
+                            detail: format!("`max_s` must be positive, found {max_s}"),
+                        },
+                        b.slots[1].map_or(span, |a| a.value.span),
+                    );
+                }
+                let interp = self.choice_arg(path, sig, &b, 2);
                 let delay_slot = self.alloc_delay();
                 (
                     self.push_op(PatchOp::DelayRead {
@@ -1328,34 +2884,21 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "delay.write" => {
-                let (delay_slot, read_op_idx) = self
-                    .find_arg_by_pos_or_name(args, 0, "delay")
-                    .and_then(|e| {
-                        if let ExprKind::Ident(name) = &e.kind {
-                            self.node_delay_refs.get(name).copied()
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or((0, 0));
-                let (input, _) =
-                    self.lower_arg_by_pos_or_name(args, 1, "input", 0.0, DimType::Signal, arg_ctx);
-                let (feedback, _) = self.lower_arg_by_pos_or_name(
-                    args,
-                    2,
-                    "feedback",
-                    1.0,
-                    DimType::Ratio,
-                    arg_ctx,
-                );
-                let (damping, _) =
-                    self.lower_arg_by_pos_or_name(args, 3, "damping", 0.0, DimType::Ratio, arg_ctx);
+                let target = b.slots[0].and_then(|a| self.resolve_delay_target(&a.value));
+                let (input, _) = self.sig_arg(path, sig, &b, 1, c);
+                let (feedback, _) = self.sig_arg(path, sig, &b, 2, c);
+                let (damping, _) = self.sig_arg(path, sig, &b, 3, c);
+                let Some((delay_slot, read_op_idx)) = target else {
+                    // Unresolved target: already reported; emit no write and no feedback edge.
+                    return (self.push_op(PatchOp::Const(0.0)), DimType::Any);
+                };
                 let write_idx = self.push_op(PatchOp::DelayWrite {
                     delay_slot,
                     input,
                     feedback,
                     damping,
                 });
+                self.delay_writes.entry(delay_slot).or_default().push(span);
                 self.feedback_edges.push((write_idx, read_op_idx));
                 (write_idx, DimType::Signal)
             }
@@ -1367,19 +2910,9 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "filter.svf_lp" | "filter.svf_hp" | "filter.svf_bp" | "filter.notch" => {
-                let (input, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal, arg_ctx);
-                let (cutoff_hz, cdim) =
-                    self.lower_arg_by_pos_or_name(args, 1, "cutoff", 1000.0, DimType::Hz, arg_ctx);
-                if !cdim.is_compatible_with(DimType::Hz) {
-                    self.error(
-                        "E0201",
-                        span,
-                        format!("`{path}` cutoff expects `Hz`, found `{cdim}`"),
-                    );
-                }
-                let (q, _) =
-                    self.lower_arg_by_pos_or_name(args, 2, "q", 0.707, DimType::Scalar, arg_ctx);
+                let (input, _) = self.sig_arg(path, sig, &b, 0, c);
+                let (cutoff_hz, _) = self.sig_arg(path, sig, &b, 1, c);
+                let (q, _) = self.sig_arg(path, sig, &b, 2, c);
                 let state_slot = self.alloc_state(2);
                 let op = match path {
                     "filter.svf_lp" => PatchOp::FilterSvfLp {
@@ -1410,17 +2943,8 @@ impl<'a> PatchLowerer<'a> {
                 (self.push_op(op), DimType::Signal)
             }
             "filter.one_pole_lp" => {
-                let (input, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal, arg_ctx);
-                let (cutoff_hz, cdim) =
-                    self.lower_arg_by_pos_or_name(args, 1, "cutoff", 1000.0, DimType::Hz, arg_ctx);
-                if !cdim.is_compatible_with(DimType::Hz) {
-                    self.error(
-                        "E0201",
-                        span,
-                        format!("`filter.one_pole_lp` cutoff expects `Hz`, found `{cdim}`"),
-                    );
-                }
+                let (input, _) = self.sig_arg(path, sig, &b, 0, c);
+                let (cutoff_hz, _) = self.sig_arg(path, sig, &b, 1, c);
                 let state_slot = self.alloc_state(1);
                 (
                     self.push_op(PatchOp::OnePoleLp {
@@ -1432,17 +2956,8 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "filter.one_pole_hp" => {
-                let (input, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal, arg_ctx);
-                let (cutoff_hz, cdim) =
-                    self.lower_arg_by_pos_or_name(args, 1, "cutoff", 30.0, DimType::Hz, arg_ctx);
-                if !cdim.is_compatible_with(DimType::Hz) {
-                    self.error(
-                        "E0201",
-                        span,
-                        format!("`filter.one_pole_hp` cutoff expects `Hz`, found `{cdim}`"),
-                    );
-                }
+                let (input, _) = self.sig_arg(path, sig, &b, 0, c);
+                let (cutoff_hz, _) = self.sig_arg(path, sig, &b, 1, c);
                 let state_slot = self.alloc_state(2);
                 (
                     self.push_op(PatchOp::OnePoleHp {
@@ -1454,17 +2969,8 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "filter.allpass1" => {
-                let (input, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal, arg_ctx);
-                let (freq_hz, cdim) =
-                    self.lower_arg_by_pos_or_name(args, 1, "freq", 1000.0, DimType::Hz, arg_ctx);
-                if !cdim.is_compatible_with(DimType::Hz) {
-                    self.error(
-                        "E0201",
-                        span,
-                        format!("`filter.allpass1` freq expects `Hz`, found `{cdim}`"),
-                    );
-                }
+                let (input, _) = self.sig_arg(path, sig, &b, 0, c);
+                let (freq_hz, _) = self.sig_arg(path, sig, &b, 1, c);
                 let state_slot = self.alloc_state(2);
                 (
                     self.push_op(PatchOp::Allpass1 {
@@ -1476,31 +2982,11 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "env.adsr" => {
-                let (attack_s, adim) =
-                    self.const_arg_by_pos_or_name(args, 0, "attack", 0.01, DimType::Seconds);
-                let (decay_s, ddim) =
-                    self.const_arg_by_pos_or_name(args, 1, "decay", 0.15, DimType::Seconds);
-                let (sustain, sdim) =
-                    self.const_arg_by_pos_or_name(args, 2, "sustain", 0.7, DimType::Ratio);
-                let (release_s, rdim) =
-                    self.const_arg_by_pos_or_name(args, 3, "release", 0.2, DimType::Seconds);
-                let (one_shot, shot_dim) =
-                    self.const_arg_by_pos_or_name(args, 4, "one_shot", 0.0, DimType::Bool);
-                for (lbl, actual, expected) in [
-                    ("one_shot", shot_dim, DimType::Bool),
-                    ("attack", adim, DimType::Seconds),
-                    ("decay", ddim, DimType::Seconds),
-                    ("sustain", sdim, DimType::Ratio),
-                    ("release", rdim, DimType::Seconds),
-                ] {
-                    if !actual.is_compatible_with(expected) {
-                        self.error(
-                            "E0201",
-                            span,
-                            format!("`env.adsr` {lbl} expects `{expected}`, found `{actual}`"),
-                        );
-                    }
-                }
+                let (attack_s, _) = self.const_arg(path, sig, &b, 0);
+                let (decay_s, _) = self.const_arg(path, sig, &b, 1);
+                let (sustain, _) = self.const_arg(path, sig, &b, 2);
+                let (release_s, _) = self.const_arg(path, sig, &b, 3);
+                let (one_shot, _) = self.const_arg(path, sig, &b, 4);
                 let state_slot = self.alloc_state(4);
                 (
                     self.push_op(PatchOp::EnvAdsr {
@@ -1515,18 +3001,14 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "env.mseg" => {
-                let attack = self
-                    .find_arg_by_pos_or_name(args, 0, "attack")
-                    .map(|e| self.extract_mseg_segments(e))
+                let attack = Self::table_expr(&b, 0)
+                    .map(|e| self.extract_mseg_segments("attack", e))
                     .unwrap_or_default();
-                let release = self
-                    .find_arg_by_pos_or_name(args, 1, "release")
-                    .map(|e| self.extract_mseg_segments(e))
+                let release = Self::table_expr(&b, 1)
+                    .map(|e| self.extract_mseg_segments("release", e))
                     .unwrap_or_default();
-                let (sustain, _) =
-                    self.const_arg_by_pos_or_name(args, 2, "sustain", 0.7, DimType::Ratio);
-                let (one_shot, _) =
-                    self.const_arg_by_pos_or_name(args, 3, "one_shot", 0.0, DimType::Bool);
+                let (sustain, _) = self.const_arg(path, sig, &b, 2);
+                let (one_shot, _) = self.const_arg(path, sig, &b, 3);
                 let state_slot = self.alloc_state(4);
                 (
                     self.push_op(PatchOp::Mseg {
@@ -1540,12 +3022,9 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "slew" => {
-                let (input, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal, arg_ctx);
-                let (rise_s, _) =
-                    self.lower_arg_by_pos_or_name(args, 1, "rise", 0.01, DimType::Seconds, arg_ctx);
-                let (fall_s, _) =
-                    self.lower_arg_by_pos_or_name(args, 2, "fall", 0.01, DimType::Seconds, arg_ctx);
+                let (input, _) = self.sig_arg(path, sig, &b, 0, c);
+                let (rise_s, _) = self.sig_arg(path, sig, &b, 1, c);
+                let (fall_s, _) = self.sig_arg(path, sig, &b, 2, c);
                 let state_slot = self.alloc_state(1);
                 (
                     self.push_op(PatchOp::Slew {
@@ -1558,10 +3037,8 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "hold" => {
-                let (input, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "input", 0.0, DimType::Signal, arg_ctx);
-                let (rate_hz, _) =
-                    self.lower_arg_by_pos_or_name(args, 1, "rate_hz", 10.0, DimType::Hz, arg_ctx);
+                let (input, _) = self.sig_arg(path, sig, &b, 0, c);
+                let (rate_hz, _) = self.sig_arg(path, sig, &b, 1, c);
                 let state_slot = self.alloc_state(2);
                 (
                     self.push_op(PatchOp::Hold {
@@ -1573,46 +3050,27 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "zone_reader" => {
-                if let Some(ze) = self.find_arg_by_pos_or_name(args, 0, "zones") {
+                if let Some(ze) = Self::table_expr(&b, 0) {
                     let zones = self.extract_sample_zones(ze);
                     self.sample_zones.extend(zones);
                 }
-                let (ch, _) =
-                    self.const_arg_by_pos_or_name(args, 1, "channel", 0.0, DimType::Scalar);
-                let (speed, _) =
-                    self.lower_arg_by_pos_or_name(args, 2, "speed", 1.0, DimType::Scalar, arg_ctx);
+                let ch = self.const_int_arg(path, sig, &b, 1, 0.0, 255.0);
+                let (speed, _) = self.sig_arg(path, sig, &b, 2, c);
                 let state_slot = self.alloc_state(4);
                 (
                     self.push_op(PatchOp::ZoneReader {
                         state_slot,
-                        channel: ch.round().clamp(0.0, 255.0) as u8,
+                        channel: ch as u8,
                         speed,
                     }),
                     DimType::Signal,
                 )
             }
             "waveguide.string" => {
-                let (excite, _) =
-                    self.lower_arg_by_pos_or_name(args, 0, "excite", 0.0, DimType::Signal, arg_ctx);
-                let (freq_hz, fdim) =
-                    self.lower_arg_by_pos_or_name(args, 1, "freq", 220.0, DimType::Hz, arg_ctx);
-                if !fdim.is_compatible_with(DimType::Hz) {
-                    self.error(
-                        "E0201",
-                        span,
-                        format!("`waveguide.string` frequency expects `Hz`, found `{fdim}`"),
-                    );
-                }
-                let (feedback, _) = self.lower_arg_by_pos_or_name(
-                    args,
-                    2,
-                    "feedback",
-                    0.992,
-                    DimType::Ratio,
-                    arg_ctx,
-                );
-                let (damping, _) =
-                    self.lower_arg_by_pos_or_name(args, 3, "damping", 0.3, DimType::Ratio, arg_ctx);
+                let (excite, _) = self.sig_arg(path, sig, &b, 0, c);
+                let (freq_hz, _) = self.sig_arg(path, sig, &b, 1, c);
+                let (feedback, _) = self.sig_arg(path, sig, &b, 2, c);
+                let (damping, _) = self.sig_arg(path, sig, &b, 3, c);
                 let delay_slot = self.alloc_delay();
                 (
                     self.push_op(PatchOp::WaveguideString {
@@ -1625,123 +3083,45 @@ impl<'a> PatchLowerer<'a> {
                     DimType::Signal,
                 )
             }
-            _ => {
-                let label = if path.is_empty() { "<expr>" } else { path };
-                self.error(
-                    "E0213",
-                    span,
-                    format!("unknown or unsupported call `{label}(...)` inside real-time `patch`"),
+            other => unreachable!("op_signature lists `{other}` without a lowering"),
+        }
+    }
+
+    /// Resolves a `delay.write` target to (delay slot, read op), reporting failures.
+    fn resolve_delay_target(&mut self, expr: &Expr) -> Option<(u16, u16)> {
+        if let ExprKind::Ident(name) = &expr.kind {
+            if let Some(&(slot, read, _)) = self.node_delay_refs.get(name) {
+                return Some((slot, read));
+            }
+            if !self.is_bound(name) && !self.global_consts.contains_key(name) {
+                self.report(
+                    PatchErrorKind::UndefinedIdent { name: name.clone() },
+                    expr.span,
                 );
-                for a in args {
-                    self.lower_expr(&a.value, arg_ctx);
-                }
-                (self.push_op(PatchOp::Const(0.0)), DimType::Any)
+                return None;
             }
+            self.report(
+                PatchErrorKind::DelayTarget {
+                    found: format!("`{name}`"),
+                },
+                expr.span,
+            );
+            return None;
         }
+        self.report(
+            PatchErrorKind::DelayTarget {
+                found: "expression".to_owned(),
+            },
+            expr.span,
+        );
+        None
     }
 
-    fn find_named_arg<'b>(&self, args: &'b [CallArg], name: &str) -> Option<&'b Expr> {
-        args.iter()
-            .find(|a| a.name.as_ref().is_some_and(|n| n.name == name))
-            .map(|a| &a.value)
-    }
-
-    fn find_arg_by_pos_or_name<'b>(
-        &self,
-        args: &'b [CallArg],
-        pos: usize,
-        name: &str,
-    ) -> Option<&'b Expr> {
-        if let Some(e) = self.find_named_arg(args, name) {
-            return Some(e);
-        }
-        let positional: Vec<&CallArg> = args.iter().filter(|a| a.name.is_none()).collect();
-        positional.get(pos).map(|a| &a.value)
-    }
-
-    fn lower_arg_by_pos_or_name(
-        &mut self,
-        args: &[CallArg],
-        pos: usize,
-        name: &str,
-        default_val: f32,
-        default_dim: DimType,
-        ctx: StateContext,
-    ) -> (u16, DimType) {
-        if let Some(named) = args
-            .iter()
-            .find(|a| a.name.as_ref().is_some_and(|n| n.name == name))
-        {
-            return self.lower_expr(&named.value, ctx);
-        }
-        let positional: Vec<&CallArg> = args.iter().filter(|a| a.name.is_none()).collect();
-        if let Some(a) = positional.get(pos) {
-            return self.lower_expr(&a.value, ctx);
-        }
-        (self.push_op(PatchOp::Const(default_val)), default_dim)
-    }
-
-    fn const_arg_by_pos_or_name(
-        &mut self,
-        args: &[CallArg],
-        pos: usize,
-        name: &str,
-        default_val: f64,
-        default_dim: DimType,
-    ) -> (f64, DimType) {
-        if let Some(named) = args
-            .iter()
-            .find(|a| a.name.as_ref().is_some_and(|n| n.name == name))
-        {
-            return self.eval_const_param(&named.value);
-        }
-        let positional: Vec<&CallArg> = args.iter().filter(|a| a.name.is_none()).collect();
-        if let Some(a) = positional.get(pos) {
-            return self.eval_const_param(&a.value);
-        }
-        (default_val, default_dim)
-    }
-
-    fn parse_waveform_code(&mut self, expr: &Expr) -> u8 {
-        if let Some(s) = self.eval_string_arg(expr) {
-            match s.to_ascii_lowercase().as_str() {
-                "sine" | "sin" => 0,
-                "saw" | "sawtooth" => 1,
-                "square" | "sq" | "pulse" => 2,
-                "triangle" | "tri" => 3,
-                "noise" | "white" => 4,
-                _ => 0,
-            }
-        } else {
-            self.eval_const_param(expr).0.round().clamp(0.0, 4.0) as u8
-        }
-    }
-
-    fn parse_warp_mode_code(&mut self, expr: &Expr) -> u8 {
-        if let Some(s) = self.eval_string_arg(expr) {
-            match s.to_ascii_lowercase().as_str() {
-                "none" => 0,
-                "bend" => 1,
-                "asym" | "asymmetric" => 2,
-                "sync" => 3,
-                "mirror" => 4,
-                _ => 0,
-            }
-        } else {
-            self.eval_const_param(expr).0.round().clamp(0.0, 4.0) as u8
-        }
-    }
-
-    fn parse_delay_interp_code(&mut self, expr: &Expr) -> u8 {
-        if let Some(s) = self.eval_string_arg(expr) {
-            match s.to_ascii_lowercase().as_str() {
-                "linear" => 0,
-                "cubic" => 1,
-                "allpass" | "thiran" => 2,
-                _ => 0,
-            }
-        } else {
-            self.eval_const_param(expr).0.round().clamp(0.0, 2.0) as u8
+    fn eval_string_arg(&self, expr: &Expr) -> Option<String> {
+        match &expr.kind {
+            ExprKind::StringLit(s) => Some(s.clone()),
+            ExprKind::Ident(s) => Some(s.clone()),
+            _ => None,
         }
     }
 
@@ -1759,172 +3139,393 @@ impl<'a> PatchLowerer<'a> {
         cur
     }
 
-    fn extract_shape_points(&mut self, expr: &Expr) -> Vec<[f32; 2]> {
-        let resolved = self.resolve_local_table_expr(expr);
-        if let Some(name) = expr_dotted_name(&resolved) {
-            if let Some(tbl) = self.extern_data.shape_tables.get(&name) {
-                return tbl.clone();
-            }
-        }
-        if let ExprKind::List(items) = &resolved.kind {
-            let mut pts = Vec::with_capacity(items.len());
-            for it in items {
-                if let ExprKind::List(pair) = &it.kind {
-                    if pair.len() >= 2 {
-                        let x = self.eval_const_param(&pair[0]).0 as f32;
-                        let y = self.eval_const_param(&pair[1]).0 as f32;
-                        pts.push([x, y]);
+    /// Resolves a table argument of `op` (already following patch-local table `let`s) to
+    /// the list literal to read. Returns `None` when there is nothing to read here: an
+    /// error was reported, or the table is a module table, an imported name or a computed
+    /// table that this compile cannot see (`module_tables` false makes those an error).
+    fn table_list(
+        &mut self,
+        op: &str,
+        arg: &str,
+        resolved: &Expr,
+        module_tables: bool,
+    ) -> Option<Vec<Expr>> {
+        let expected = if module_tables {
+            "a table (a list literal, a table `let` or a module table)"
+        } else {
+            "a list literal or a patch-local `let` of one"
+        };
+        let found = match &resolved.kind {
+            ExprKind::List(items) => return Some(items.clone()),
+            ExprKind::Ident(name) => {
+                if self.env.contains_key(name) {
+                    format!("signal `{name}`")
+                } else if self.asset_names.contains(name) {
+                    format!("asset `{name}`")
+                } else {
+                    match self.global_consts.get(name) {
+                        Some(_) if !module_tables => format!("module binding `{name}`"),
+                        // A module list, or a binding whose type this compile does not know.
+                        Some(&(_, DimType::List | DimType::Any)) => return None,
+                        Some(&(_, d)) => format!("`{name}` of type `{d}`"),
+                        None => {
+                            self.report(
+                                PatchErrorKind::UndefinedIdent { name: name.clone() },
+                                resolved.span,
+                            );
+                            return None;
+                        }
                     }
                 }
             }
-            if !pts.is_empty() {
-                return pts;
+            // `alias.table` or a computed table: the caller's extern data supplies it when it
+            // can (see the `not known in this compile` note on `compile_patch`).
+            ExprKind::Field { .. } | ExprKind::Call { .. } if module_tables => return None,
+            ExprKind::Field { .. } => "a module table".to_owned(),
+            ExprKind::Call { .. } => "a computed table".to_owned(),
+            other => expr_kind_label(other).to_owned(),
+        };
+        self.report(
+            PatchErrorKind::InvalidTable {
+                op: op.to_owned(),
+                arg: arg.to_owned(),
+                detail: format!("expected {expected}, found {found}"),
+            },
+            resolved.span,
+        );
+        None
+    }
+
+    fn table_entry_error(&mut self, op: &str, arg: &str, detail: &str, span: ByteSpan) {
+        self.report(
+            PatchErrorKind::InvalidTable {
+                op: op.to_owned(),
+                arg: arg.to_owned(),
+                detail: detail.to_owned(),
+            },
+            span,
+        );
+    }
+
+    fn extract_shape_points(&mut self, expr: &Expr) -> Vec<[f32; 2]> {
+        let default = vec![[-1.0, -1.0], [1.0, 1.0]];
+        let resolved = self.resolve_local_table_expr(expr);
+        if let Some(name) = expr_dotted_name(&resolved)
+            && let Some(tbl) = self.extern_data.shape_tables.get(&name)
+        {
+            return tbl.clone();
+        }
+        let Some(items) = self.table_list("shape", "points", &resolved, true) else {
+            return default;
+        };
+        let mut pts = Vec::with_capacity(items.len());
+        for it in &items {
+            match &it.kind {
+                ExprKind::List(pair) if pair.len() == 2 => {
+                    let x = self.const_value(&pair[0]).0 as f32;
+                    let y = self.const_value(&pair[1]).0 as f32;
+                    pts.push([x, y]);
+                }
+                _ => self.table_entry_error(
+                    "shape",
+                    "points",
+                    "each point must be an `[x, y]` pair",
+                    it.span,
+                ),
             }
         }
-        vec![[-1.0, -1.0], [1.0, 1.0]]
+        if items.len() < 2 {
+            let detail = format!("a shape needs at least 2 points, found {}", items.len());
+            self.table_entry_error("shape", "points", &detail, resolved.span);
+        }
+        if pts.len() == items.len() && pts.len() >= 2 {
+            pts
+        } else {
+            default
+        }
     }
 
     fn extract_wavetable_frames(&mut self, expr: &Expr) -> Vec<Vec<f32>> {
+        let default = vec![vec![0.0, 1.0, 0.0, -1.0]];
         let resolved = self.resolve_local_table_expr(expr);
-        if let Some(name) = expr_dotted_name(&resolved) {
-            if let Some(tbl) = self.extern_data.wavetables.get(&name) {
-                return tbl.clone();
-            }
+        if let Some(name) = expr_dotted_name(&resolved)
+            && let Some(tbl) = self.extern_data.wavetables.get(&name)
+        {
+            return tbl.clone();
         }
-        if let ExprKind::List(frames) = &resolved.kind {
-            let mut out = Vec::with_capacity(frames.len());
-            for fr in frames {
-                if let ExprKind::List(samples) = &fr.kind {
+        let Some(frames) = self.table_list("wavetable", "frames", &resolved, true) else {
+            return default;
+        };
+        let mut out = Vec::with_capacity(frames.len());
+        for fr in &frames {
+            match &fr.kind {
+                ExprKind::List(samples) if !samples.is_empty() => {
                     let s: Vec<f32> = samples
                         .iter()
-                        .map(|v| self.eval_const_param(v).0 as f32)
+                        .map(|v| self.const_value(v).0 as f32)
                         .collect();
-                    if !s.is_empty() {
-                        out.push(s);
-                    }
+                    out.push(s);
                 }
-            }
-            if !out.is_empty() {
-                return out;
+                _ => self.table_entry_error(
+                    "wavetable",
+                    "frames",
+                    "each frame must be a non-empty list of samples",
+                    fr.span,
+                ),
             }
         }
-        vec![vec![0.0, 1.0, 0.0, -1.0]]
+        if frames.is_empty() {
+            self.table_entry_error(
+                "wavetable",
+                "frames",
+                "the frame list is empty",
+                resolved.span,
+            );
+        }
+        if !out.is_empty() && out.len() == frames.len() {
+            out
+        } else {
+            default
+        }
     }
 
-    fn extract_mseg_segments(&mut self, expr: &Expr) -> Vec<(f32, f32, f32)> {
+    fn extract_mseg_segments(&mut self, arg: &str, expr: &Expr) -> Vec<(f32, f32, f32)> {
+        const SEGMENT: &str = "each segment must be `[time, level]` or `[time, level, curve]`";
         let resolved = self.resolve_local_table_expr(expr);
+        // Segments are never supplied as extern data, so they must be visible here.
+        let Some(items) = self.table_list("env.mseg", arg, &resolved, false) else {
+            return Vec::new();
+        };
         let mut segs = Vec::new();
-        if let ExprKind::List(items) = &resolved.kind {
-            for it in items {
-                if let ExprKind::List(tup) = &it.kind {
-                    if tup.len() >= 2 {
-                        let time_s = self.eval_const_param(&tup[0]).0 as f32;
-                        let level = self.eval_const_param(&tup[1]).0 as f32;
-                        let curve = tup
-                            .get(2)
-                            .map(|c| {
-                                if let Some(s) = self.eval_string_arg(c) {
-                                    match s.to_ascii_lowercase().as_str() {
-                                        "smooth" => 1.0,
-                                        "exp" | "exponential" => 2.0,
-                                        _ => 0.0,
-                                    }
-                                } else {
-                                    self.eval_const_param(c).0 as f32
-                                }
-                            })
-                            .unwrap_or(0.0);
-                        segs.push((time_s, level, curve));
-                    }
+        for it in &items {
+            let tup = match &it.kind {
+                ExprKind::List(tup) if (2..=3).contains(&tup.len()) => tup,
+                _ => {
+                    self.table_entry_error("env.mseg", arg, SEGMENT, it.span);
+                    continue;
                 }
-            }
+            };
+            let time_s = self.const_value(&tup[0]).0 as f32;
+            let level = self.const_value(&tup[1]).0 as f32;
+            let curve = tup
+                .get(2)
+                .map(|c| {
+                    if let Some(s) = self.eval_string_arg(c) {
+                        match s.to_ascii_lowercase().as_str() {
+                            "linear" | "lin" => 0.0,
+                            "smooth" => 1.0,
+                            "exp" | "exponential" => 2.0,
+                            _ => {
+                                self.report(
+                                    PatchErrorKind::InvalidChoice {
+                                        op: "env.mseg".to_owned(),
+                                        arg: "curve".to_owned(),
+                                        found: format!("\"{s}\""),
+                                        expected: ["\"linear\"", "\"smooth\"", "\"exp\""]
+                                            .iter()
+                                            .map(|s| (*s).to_owned())
+                                            .collect(),
+                                    },
+                                    c.span,
+                                );
+                                0.0
+                            }
+                        }
+                    } else {
+                        self.const_value(c).0 as f32
+                    }
+                })
+                .unwrap_or(0.0);
+            segs.push((time_s, level, curve));
         }
         segs
     }
 
     fn extract_sample_zones(&mut self, expr: &Expr) -> Vec<SampleZoneSpec> {
+        const ZONE: &str = "zone_reader zone";
+        const KEYS: &[&str] = &[
+            "path",
+            "gain_db",
+            "gain",
+            "root_midi",
+            "root",
+            "lokey",
+            "hikey",
+            "lovel",
+            "hivel",
+            "offset_s",
+            "offset_seconds",
+            "offset",
+            "end_s",
+            "end_seconds",
+            "end",
+            "one_shot",
+            "reverse",
+            "choke_group",
+            "stretch",
+            "warp",
+            "song_seconds",
+        ];
         let resolved = self.resolve_local_table_expr(expr);
-        if let Some(name) = expr_dotted_name(&resolved) {
-            if let Some(zones) = self.extern_data.sample_zones.get(&name) {
-                return zones.clone();
-            }
+        if let Some(name) = expr_dotted_name(&resolved)
+            && let Some(zones) = self.extern_data.sample_zones.get(&name)
+        {
+            return zones.clone();
+        }
+        let Some(items) = self.table_list("zone_reader", "zones", &resolved, true) else {
+            return Vec::new();
+        };
+        if items.is_empty() {
+            self.table_entry_error(
+                "zone_reader",
+                "zones",
+                "the zone list is empty",
+                resolved.span,
+            );
         }
         let mut out = Vec::new();
-        if let ExprKind::List(items) = &resolved.kind {
-            for it in items {
-                if let ExprKind::Record(entries) = &it.kind {
-                    let mut z = SampleZoneSpec::default();
-                    for entry in entries {
-                        if let RecordEntry::Field { key, value, .. } = entry {
-                            match key.as_str() {
-                                "path" => {
-                                    if let Some(s) = self.eval_string_arg(value) {
-                                        z.path = s;
-                                    }
-                                }
-                                "gain_db" | "gain" => {
-                                    z.gain_db = self.eval_const_param(value).0 as f32;
-                                }
-                                "root_midi" | "root" => {
-                                    z.root_midi = self.eval_const_param(value).0;
-                                }
-                                "lokey" => {
-                                    z.lokey = self.eval_const_param(value).0.clamp(0.0, 127.0) as u8;
-                                }
-                                "hikey" => {
-                                    z.hikey = self.eval_const_param(value).0.clamp(0.0, 127.0) as u8;
-                                }
-                                "lovel" => {
-                                    z.lovel = self.eval_const_param(value).0.clamp(0.0, 127.0) as u8;
-                                }
-                                "hivel" => {
-                                    z.hivel = self.eval_const_param(value).0.clamp(0.0, 127.0) as u8;
-                                }
-                                "offset_s" | "offset_seconds" | "offset" => {
-                                    z.offset_s = self.eval_const_param(value).0;
-                                }
-                                "end_s" | "end_seconds" | "end" => {
-                                    z.end_s = Some(self.eval_const_param(value).0);
-                                }
-                                "one_shot" => {
-                                    z.one_shot = self.eval_const_param(value).0 != 0.0;
-                                }
-                                "reverse" => {
-                                    z.reverse = self.eval_const_param(value).0 != 0.0;
-                                }
-                                "choke_group" => {
-                                    z.choke_group =
-                                        Some(self.eval_const_param(value).0.clamp(0.0, 16.0) as u8);
-                                }
-                                "stretch" => {
-                                    z.stretch = self.eval_const_param(value).0.max(0.01);
-                                }
-                                "warp" => {
-                                    if let Some(s) = self.eval_string_arg(value) {
-                                        z.warp = match s.to_ascii_lowercase().as_str() {
-                                            "beats" | "wsola" | "beats_wsola" => {
-                                                WarpMode::BeatsWsola
-                                            }
-                                            "spectral" => WarpMode::Spectral,
-                                            _ => WarpMode::None,
-                                        };
-                                    }
-                                }
-                                "song_seconds" => {
-                                    z.song_seconds = Some(self.eval_const_param(value).0);
-                                }
-                                _ => {}
-                            }
+        for it in &items {
+            let ExprKind::Record(entries) = &it.kind else {
+                self.table_entry_error(
+                    "zone_reader",
+                    "zones",
+                    "each zone must be a record `{ path: \"...\", ... }`",
+                    it.span,
+                );
+                continue;
+            };
+            let mut z = SampleZoneSpec::default();
+            let mut has_path = false;
+            for entry in entries {
+                let (key, value, entry_span) = match entry {
+                    RecordEntry::Field { key, value, span } => (key, value, *span),
+                    RecordEntry::Spread { span, .. } => {
+                        self.report(
+                            PatchErrorKind::Unsupported {
+                                what: "a spread `...` in a zone record".to_owned(),
+                            },
+                            *span,
+                        );
+                        continue;
+                    }
+                };
+                match key.as_str() {
+                    "path" => {
+                        has_path = true;
+                        match &value.kind {
+                            ExprKind::StringLit(s) if !s.is_empty() => z.path = s.clone(),
+                            _ => self.table_entry_error(
+                                "zone_reader",
+                                "zones",
+                                "zone `path` must be a non-empty string",
+                                value.span,
+                            ),
                         }
                     }
-                    if !z.path.is_empty() {
-                        out.push(z);
+                    "gain_db" | "gain" => {
+                        z.gain_db = self.const_value(value).0 as f32;
                     }
+                    "root_midi" | "root" => {
+                        z.root_midi = self.const_value(value).0;
+                    }
+                    "lokey" => {
+                        z.lokey = self.const_value(value).0.clamp(0.0, 127.0) as u8;
+                    }
+                    "hikey" => {
+                        z.hikey = self.const_value(value).0.clamp(0.0, 127.0) as u8;
+                    }
+                    "lovel" => {
+                        z.lovel = self.const_value(value).0.clamp(0.0, 127.0) as u8;
+                    }
+                    "hivel" => {
+                        z.hivel = self.const_value(value).0.clamp(0.0, 127.0) as u8;
+                    }
+                    "offset_s" | "offset_seconds" | "offset" => {
+                        z.offset_s = self.const_value(value).0;
+                    }
+                    "end_s" | "end_seconds" | "end" => {
+                        z.end_s = Some(self.const_value(value).0);
+                    }
+                    "one_shot" => {
+                        z.one_shot = self.const_value(value).0 != 0.0;
+                    }
+                    "reverse" => {
+                        z.reverse = self.const_value(value).0 != 0.0;
+                    }
+                    "choke_group" => {
+                        z.choke_group = Some(self.const_value(value).0.clamp(0.0, 16.0) as u8);
+                    }
+                    "stretch" => {
+                        z.stretch = self.const_value(value).0.max(0.01);
+                    }
+                    "warp" => {
+                        let word = self.eval_string_arg(value).unwrap_or_default();
+                        z.warp = match word.to_ascii_lowercase().as_str() {
+                            "none" => WarpMode::None,
+                            "beats" | "wsola" | "beats_wsola" => WarpMode::BeatsWsola,
+                            "spectral" => WarpMode::Spectral,
+                            _ => {
+                                self.report(
+                                    PatchErrorKind::InvalidChoice {
+                                        op: ZONE.to_owned(),
+                                        arg: "warp".to_owned(),
+                                        found: format!("\"{word}\""),
+                                        expected: ["\"none\"", "\"beats\"", "\"spectral\""]
+                                            .iter()
+                                            .map(|s| (*s).to_owned())
+                                            .collect(),
+                                    },
+                                    value.span,
+                                );
+                                WarpMode::None
+                            }
+                        };
+                    }
+                    "song_seconds" => {
+                        z.song_seconds = Some(self.const_value(value).0);
+                    }
+                    other => self.report(
+                        PatchErrorKind::UnknownArgument {
+                            op: ZONE.to_owned(),
+                            name: other.to_owned(),
+                            candidates: nearest_names(other, KEYS.iter().copied()),
+                        },
+                        entry_span,
+                    ),
                 }
+            }
+            if !has_path {
+                self.report(
+                    PatchErrorKind::MissingArgument {
+                        op: ZONE.to_owned(),
+                        name: "path".to_owned(),
+                    },
+                    it.span,
+                );
+            }
+            if !z.path.is_empty() {
+                out.push(z);
             }
         }
         out
     }
+}
+
+/// Dimension of `&&`/`||`: both operands must be `Bool`.
+fn bool_op_dim(op: BinaryOp, l: DimType, r: DimType) -> Result<DimType, String> {
+    let ok = |d: DimType| matches!(d, DimType::Bool | DimType::Any);
+    if ok(l) && ok(r) {
+        Ok(DimType::Bool)
+    } else {
+        Err(format!(
+            "{} expects `Bool` operands, found `{l}` and `{r}`",
+            binary_op_label(op)
+        ))
+    }
+}
+
+fn is_stateful_op(path: &str) -> bool {
+    is_strict_stateful_op(path) || is_env_op(path) || path == "delay.write"
 }
 
 pub fn expr_dotted_name(expr: &Expr) -> Option<String> {
@@ -2110,7 +3711,9 @@ fn expr_contains_stateful_op(expr: &Expr) -> bool {
         } => {
             expr_contains_stateful_op(cond)
                 || expr_contains_stateful_op(then_branch)
-                || else_branch.as_deref().is_some_and(expr_contains_stateful_op)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(expr_contains_stateful_op)
         }
         ExprKind::Block { stmts, tail } => {
             stmts.iter().any(|s| match s {
