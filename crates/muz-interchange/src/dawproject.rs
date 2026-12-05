@@ -1225,11 +1225,12 @@ impl<'a> Builder<'a> {
 }
 
 /// DAWProject per-note expression for an engine lane, matching the CLAP note
-/// expression each lane lowers to for plugins; `None` where DAWProject has no
-/// equivalent (`expression`, `vibrato`, `level`).
+/// expression each lane lowers to for plugins (`level` drives CLAP volume, as
+/// `volume` does); `None` where DAWProject has no equivalent (`expression`,
+/// `vibrato`).
 fn dawproject_expression(lane: &str) -> Option<(&'static str, &'static str)> {
     match lane {
-        "volume" => Some(("gain", "linear")),
+        "volume" | "level" => Some(("gain", "linear")),
         "pan" => Some(("pan", "normalized")),
         "tuning" | "pitch" => Some(("transpose", "semitones")),
         "brightness" | "timbre" => Some(("timbre", "normalized")),

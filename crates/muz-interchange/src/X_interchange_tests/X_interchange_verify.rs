@@ -366,3 +366,52 @@ bus band = [fx.reverb()] -> master @ -2dB, pan = 0.5
         && a["name"] == "pan"
         && a["value"].parse::<f32>().unwrap() == 0.5));
 }
+
+/// The `level` lane reaches a plugin as CLAP volume, so it exports as the
+/// per-note gain timeline; lanes DAWProject cannot name are reported.
+#[test]
+fn level_lane_exports_as_gain_for_plugins() {
+    let ws = compile(
+        r#"piece level_lane
+meter 4/4
+tempo 120bpm
+key C major
+form a:1
+
+part keys in a : Poly = score { | c4:h e4:h | }.express({ level: [[0, 0.3], [1, 0.8]] })
+part lead in a : Poly = score { | c5:h e5:h | }.express({ vibrato: 0.4 })
+
+track keys_trk = keys -> clap("/opt/plugins/Example.clap", {}) -> master @ 0dB
+track lead_trk = lead -> clap("/opt/plugins/Example.clap", {}) -> master @ 0dB
+"#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("level.dawproject");
+    let report = export_dawproject_performed(
+        &ws.topology,
+        &ws.parts,
+        &ws.part_performance,
+        &DawProjectOptions::default(),
+        &out,
+    )
+    .unwrap();
+    let expression_issues: Vec<_> = report
+        .non_exact()
+        .iter()
+        .filter(|i| i.code.starts_with("note.expression"))
+        .map(|i| (i.code.as_str(), i.node_path.as_str()))
+        .collect();
+    assert_eq!(expression_issues, [("note.expression_unmapped", "lead")]);
+    let elements = project(&out);
+    let keys = track_lane_elements(&elements, "keys_trk");
+    let gain = keys
+        .iter()
+        .position(|(n, a)| n == "Target" && a.get("expression").map(String::as_str) == Some("gain"))
+        .expect("gain timeline");
+    let values: Vec<&str> = keys[gain + 1..]
+        .iter()
+        .take_while(|(n, _)| n == "RealPoint")
+        .map(|(_, a)| a["value"].as_str())
+        .collect();
+    assert_eq!(values, ["0.30000001192092896", "0.800000011920929"]);
+}
