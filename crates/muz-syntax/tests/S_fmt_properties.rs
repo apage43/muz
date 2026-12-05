@@ -447,11 +447,11 @@ fn s_fmt_keyword_named_identifiers_are_spaced_as_identifiers() {
 
 #[test]
 fn s_fmt_unary_minus_after_any_operator_stays_attached() {
-    let src = "let a = fn(p) => - p\nlet b = if x == - 1 { - 2 } else { - 3 }\nlet c = x % - 2\nlet d = x - 1\nlet e = [x - - 1, -x]\n";
+    let src = "let a = fn(p) => - p\nlet b = if x == - 1 { - 2 } else { - 3 }\nlet c = x % - 2\nlet d = x - 1\nlet e = [x - - 1, -x]\nlet g = fn(out) => out - 1\nlet h = 2 * (- x) - (- x)\n";
     let formatted = assert_fmt_properties("unary", src);
     assert_eq!(
         formatted,
-        "let a = fn(p) => -p\nlet b = if x == -1 { -2 } else { -3 }\nlet c = x % -2\nlet d = x - 1\nlet e = [x - -1, -x]\n"
+        "let a = fn(p) => -p\nlet b = if x == -1 { -2 } else { -3 }\nlet c = x % -2\nlet d = x - 1\nlet e = [x - -1, -x]\nlet g = fn(out) => out - 1\nlet h = 2 * (-x) - (-x)\n"
     );
 }
 

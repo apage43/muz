@@ -12,8 +12,6 @@
 //! prefix slurs, `A #2` versus the pitch literal `A#2`), so this check is what
 //! guarantees that formatting never changes meaning.
 
-use std::collections::HashSet;
-
 use crate::ast::SourceFile;
 use crate::cst::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use crate::parser::{ParseOutput, parse};
@@ -198,8 +196,10 @@ fn erase_spans(v: &mut Value) {
 struct AstFacts {
     /// `base.span.end` of every index expression; the next `[` opens the index.
     index_after: Vec<u32>,
-    /// Start offsets of unary `-` / `+` operators.
-    unary_at: HashSet<u32>,
+    /// `expr.span.start` of the operand of every unary `-` / `+`; the code token
+    /// just before it is the operator. (A parenthesised unary expression takes the
+    /// span of its parentheses, so the expression's own start is not the operator.)
+    unary_operand_at: Vec<u32>,
     /// `lhs.span.end` of every binary `+` / `-`; the next `+`/`-` is the operator.
     binary_after: Vec<u32>,
 }
@@ -218,11 +218,12 @@ impl AstFacts {
     fn walk(&mut self, v: &Value) {
         match v {
             Value::Object(m) => {
+                // An `Expr` serializes as `{ kind, span }`.
                 if m.len() == 2
-                    && let (Some(kind), Some(span)) =
-                        (m.get("kind"), m.get("span").and_then(as_span))
+                    && m.get("span").and_then(as_span).is_some()
+                    && let Some(kind) = m.get("kind")
                 {
-                    self.inspect_expr(kind, span);
+                    self.inspect_expr(kind);
                 }
                 m.values().for_each(|x| self.walk(x));
             }
@@ -231,12 +232,14 @@ impl AstFacts {
         }
     }
 
-    fn inspect_expr(&mut self, kind: &Value, span: (u32, u32)) {
+    fn inspect_expr(&mut self, kind: &Value) {
         let end_of =
             |e: Option<&Value>| e.and_then(|e| e.get("span")).and_then(as_span).map(|s| s.1);
         if let Some(u) = kind.get("Unary") {
-            if matches!(u.get("op").and_then(Value::as_str), Some("Neg" | "Pos")) {
-                self.unary_at.insert(span.0);
+            if matches!(u.get("op").and_then(Value::as_str), Some("Neg" | "Pos"))
+                && let Some(start) = u.get("expr").and_then(|e| e.get("span")).and_then(as_span)
+            {
+                self.unary_operand_at.push(start.0);
             }
         } else if let Some(ix) = kind.get("Index") {
             if let Some(end) = end_of(ix.get("base")) {
@@ -334,9 +337,10 @@ fn assign_roles(flat: &mut [FlatTok<'_>], facts: &AstFacts) {
             marks.push((i, Role::BinaryOp));
         }
     }
-    for &i in &code {
-        if matches!(flat[i].tok.kind, SyntaxKind::Plus | SyntaxKind::Minus)
-            && facts.unary_at.contains(&flat[i].tok.span.start)
+    for &start in &facts.unary_operand_at {
+        let k = code.partition_point(|&i| flat[i].tok.span.start < start);
+        if let Some(&i) = k.checked_sub(1).and_then(|k| code.get(k))
+            && matches!(flat[i].tok.kind, SyntaxKind::Plus | SyntaxKind::Minus)
         {
             marks.push((i, Role::UnaryOp));
         }
