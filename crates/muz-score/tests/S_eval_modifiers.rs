@@ -33,18 +33,27 @@ fn time_arguments_reject_beats_and_other_dimensions() {
     ] {
         assert_eq!(code(src), "E0346", "{src}");
     }
-    let EvalErrorKind::ArgumentUnit { callee, name, found, .. } = kind("let m = humanize(time = 0.02beats)")
+    let EvalErrorKind::ArgumentUnit {
+        callee,
+        name,
+        found,
+        ..
+    } = kind("let m = humanize(time = 0.02beats)")
     else {
         panic!("expected a unit error");
     };
-    assert_eq!((callee.as_str(), name.as_str(), found), ("humanize", "timing", "score time"));
+    assert_eq!(
+        (callee.as_str(), name.as_str(), found),
+        ("humanize", "timing", "score time")
+    );
 }
 
 #[test]
 fn grid_arguments_take_beats_not_seconds() {
     assert_eq!(code("let m = swing(60%, 0.2s)"), "E0346");
     assert_eq!(code("let m = rubato(20ms, period = 2s)"), "E0346");
-    let PerformModifier::Swing { grid_beats, .. } = modifier("let m = swing(60%, 0.25beats)") else {
+    let PerformModifier::Swing { grid_beats, .. } = modifier("let m = swing(60%, 0.25beats)")
+    else {
         panic!("swing");
     };
     assert_eq!(grid_beats, 0.25);
@@ -72,7 +81,10 @@ fn ratio_and_count_arguments_are_range_checked() {
         assert_eq!(code(src), "E0347", "{src}");
     }
     assert_eq!(code("let m = gate(72Hz)"), "E0346");
-    let EvalErrorKind::ArgumentRange { value, min, max, .. } = kind("let m = gate(72)") else {
+    let EvalErrorKind::ArgumentRange {
+        value, min, max, ..
+    } = kind("let m = gate(72)")
+    else {
         panic!("expected a range error");
     };
     assert_eq!((value, min, max), (72.0, 0.01, 2.0));
@@ -80,8 +92,11 @@ fn ratio_and_count_arguments_are_range_checked() {
 
 #[test]
 fn well_formed_modifier_arguments_keep_their_meaning() {
-    let PerformModifier::Humanize { timing_s, velocity, seed } =
-        modifier("let m = humanize(time = 20ms, vel = 5%, seed = 3)")
+    let PerformModifier::Humanize {
+        timing_s,
+        velocity,
+        seed,
+    } = modifier("let m = humanize(time = 20ms, vel = 5%, seed = 3)")
     else {
         panic!("humanize");
     };
@@ -92,27 +107,43 @@ fn well_formed_modifier_arguments_keep_their_meaning() {
         panic!("gate");
     };
     assert!((ratio - 0.72).abs() < 1e-12);
-    let PerformModifier::Vibrato { rate_hz, depth_cents, delay_s } = modifier("let m = vibrato(5Hz, 0.3st, 120ms)")
+    let PerformModifier::Vibrato {
+        rate_hz,
+        depth_cents,
+        delay_s,
+    } = modifier("let m = vibrato(5Hz, 0.3st, 120ms)")
     else {
         panic!("vibrato");
     };
     assert_eq!(rate_hz, 5.0);
     assert!((depth_cents - 30.0).abs() < 1e-9);
     assert!((delay_s - 0.12).abs() < 1e-12);
-    let PerformModifier::Vibrato { depth_cents, .. } = modifier("let m = vibrato(depth = 20c)") else {
+    let PerformModifier::Vibrato { depth_cents, .. } = modifier("let m = vibrato(depth = 20c)")
+    else {
         panic!("vibrato");
     };
     assert!((depth_cents - 20.0).abs() < 1e-9);
-    let PerformModifier::Dynamics { start_scale, end_scale } = modifier("let m = dynamics(30% .. 100%)") else {
+    let PerformModifier::Dynamics {
+        start_scale,
+        end_scale,
+    } = modifier("let m = dynamics(30% .. 100%)")
+    else {
         panic!("dynamics");
     };
     assert!((start_scale - 0.3).abs() < 1e-6 && (end_scale - 1.0).abs() < 1e-6);
-    let PerformModifier::Releases { release_pitch_offset, .. } = modifier("let m = releases(offset = -2st)") else {
+    let PerformModifier::Releases {
+        release_pitch_offset,
+        ..
+    } = modifier("let m = releases(offset = -2st)")
+    else {
         panic!("releases");
     };
     assert_eq!(release_pitch_offset, -2.0);
-    let PerformModifier::Groove { timing_offsets_s, velocity_scales, .. } =
-        modifier("let m = groove([0ms, 12ms], [1.0, 85%])")
+    let PerformModifier::Groove {
+        timing_offsets_s,
+        velocity_scales,
+        ..
+    } = modifier("let m = groove([0ms, 12ms], [1.0, 85%])")
     else {
         panic!("groove");
     };
@@ -125,5 +156,9 @@ fn pattern_with_reports_modifier_argument_errors() {
     let errors = compile_errors(&format!(
         "let m = note(c4, 1beats).with(humanize(time = 0.02beats))\n{PART}track t = p -> synth.studio() -> master\n"
     ));
-    assert!(messages(&errors).contains("`humanize` expects a time"), "{}", messages(&errors));
+    assert!(
+        messages(&errors).contains("`humanize` expects a time"),
+        "{}",
+        messages(&errors)
+    );
 }

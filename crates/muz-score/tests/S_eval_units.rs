@@ -35,7 +35,10 @@ fn device_parameters_reject_values_of_another_dimension() {
     else {
         panic!("expected a unit error");
     };
-    assert_eq!((callee.as_str(), name.as_str(), found), ("fx.gain", "gain_db", "score time"));
+    assert_eq!(
+        (callee.as_str(), name.as_str(), found),
+        ("fx.gain", "gain_db", "score time")
+    );
 }
 
 #[test]
@@ -49,11 +52,20 @@ fn device_parameters_read_units_and_plain_numbers_in_their_native_unit() {
     assert_eq!(param("let d = gain(-6dB)", "gain_db"), -6.0);
     assert_eq!(param("let d = reverb(mix = 50%)", "mix"), 0.5);
     assert_eq!(param("let d = fx.pitch_shift(cents = 25c)", "cents"), 25.0);
-    assert_eq!(param("let d = fx.pitch_shift(cents = 0.5st)", "cents"), 50.0);
-    assert_eq!(param("let d = fx.pitch_shift(semitones = 3st)", "semitones"), 3.0);
+    assert_eq!(
+        param("let d = fx.pitch_shift(cents = 0.5st)", "cents"),
+        50.0
+    );
+    assert_eq!(
+        param("let d = fx.pitch_shift(semitones = 3st)", "semitones"),
+        3.0
+    );
     assert_eq!(param("let d = fx.stage(rt60_s = 1500ms)", "rt60_s"), 1.5);
     // The morph filter's drive is a gain in dB, also under its `drive_db` alias.
-    assert_eq!(param("let d = fx.morph_filter(drive_db = 8dB)", "drive"), 8.0);
+    assert_eq!(
+        param("let d = fx.morph_filter(drive_db = 8dB)", "drive"),
+        8.0
+    );
     assert_eq!(code("let d = fx.morph_filter(drive = 50%)"), "E0346");
     // A tempo-synced delay time may be written in beats (120 bpm: 0.25 s).
     assert_eq!(param("let d = fx.delay(time = 0.5beats)", "time_s"), 0.25);
@@ -65,11 +77,26 @@ fn device_options_outside_the_catalogue_are_unit_checked() {
     assert_eq!(code("let d = fx.reverb(decay = 2beats)"), "E0346");
     assert_eq!(code("let d = fx.reverb(damping_hz = 3s)"), "E0346");
     assert_eq!(code("let d = fx.drive(drive_db = 50%)"), "E0346");
-    assert_eq!(code("let d = sampler.zones([], { release_ms: 1beats })"), "E0346");
+    assert_eq!(
+        code("let d = sampler.zones([], { release_ms: 1beats })"),
+        "E0346"
+    );
     let drive = param("let d = fx.drive(drive_db = 20dB)", "drive");
     assert!((drive - 10.0).abs() < 1e-4, "{drive}");
-    assert_eq!(param("let d = sampler.zones([], { release_ms: 120 })", "release_s"), 0.12);
-    assert_eq!(param("let d = sampler.zones([], { release_ms: 0.2s })", "release_s"), 0.2);
+    assert_eq!(
+        param(
+            "let d = sampler.zones([], { release_ms: 120 })",
+            "release_s"
+        ),
+        0.12
+    );
+    assert_eq!(
+        param(
+            "let d = sampler.zones([], { release_ms: 0.2s })",
+            "release_s"
+        ),
+        0.2
+    );
 }
 
 #[test]
@@ -92,9 +119,21 @@ fn enumerated_parameters_take_their_own_names_and_indices() {
     // 2 the hard clip (the old shared table had them swapped).
     assert_eq!(param("let d = fx.drive(mode = \"tube\")", "mode"), 1.0);
     assert_eq!(param("let d = fx.drive(mode = \"hard\")", "mode"), 2.0);
-    assert_eq!(param("let d = fx.envelope_filter(mode = \"bandpass\")", "mode"), 2.0);
-    assert_eq!(param("let d = fx.morph_filter(preset = \"band_sculpt\")", "preset"), 5.0);
-    assert_eq!(param("let d = synth.studio(waveform = \"sine\")", "waveform"), 2.0);
+    assert_eq!(
+        param("let d = fx.envelope_filter(mode = \"bandpass\")", "mode"),
+        2.0
+    );
+    assert_eq!(
+        param(
+            "let d = fx.morph_filter(preset = \"band_sculpt\")",
+            "preset"
+        ),
+        5.0
+    );
+    assert_eq!(
+        param("let d = synth.studio(waveform = \"sine\")", "waveform"),
+        2.0
+    );
     assert_eq!(param("let d = fx.gain(invert = true)", "invert"), 1.0);
 
     // A name of another parameter or device, a name nothing has, and an index
@@ -111,11 +150,16 @@ fn enumerated_parameters_take_their_own_names_and_indices() {
     ] {
         assert_eq!(code(src), "E0348", "{src}");
     }
-    let EvalErrorKind::ParameterValue { found, valid, .. } = kind("let d = fx.eq(mode = \"shelf\")") else {
+    let EvalErrorKind::ParameterValue { found, valid, .. } =
+        kind("let d = fx.eq(mode = \"shelf\")")
+    else {
         panic!("expected a parameter value error");
     };
     assert_eq!(found, "\"shelf\"");
-    assert!(valid.iter().any(|v| v.starts_with("low_shelf")), "{valid:?}");
+    assert!(
+        valid.iter().any(|v| v.starts_with("low_shelf")),
+        "{valid:?}"
+    );
 
     // A string where a number is expected is a type error, not 3.
     let EvalErrorKind::ArgumentType { name, .. } =
@@ -156,7 +200,13 @@ fn patch_constructor_arguments_are_checked_against_the_declared_types() {
         .find(|d| d.spec.type_id == "patch.pad")
         .expect("patch device");
     let value_of = |id: &str| {
-        let idx = dev.spec.params.iter().find(|p| p.id == id).expect("param").index;
+        let idx = dev
+            .spec
+            .params
+            .iter()
+            .find(|p| p.id == id)
+            .expect("param")
+            .index;
         param_value(&dev.param_values, idx)
     };
     assert_eq!(value_of("cutoff"), 600.0);
@@ -177,17 +227,37 @@ fn comparing_different_dimensions_is_an_error() {
         assert_eq!(code(src), "E0342", "{src}");
     }
     // Same dimensions and plain numbers compare as before.
-    assert!(matches!(value("let x = 1beats == 1beats"), muz_score::eval::Value::Bool(true)));
-    assert!(matches!(value("let x = c4 < 64"), muz_score::eval::Value::Bool(true)));
-    assert!(matches!(value("let x = 500ms < 1s"), muz_score::eval::Value::Bool(true)));
-    assert!(matches!(value("let x = 3dB > 2"), muz_score::eval::Value::Bool(true)));
+    assert!(matches!(
+        value("let x = 1beats == 1beats"),
+        muz_score::eval::Value::Bool(true)
+    ));
+    assert!(matches!(
+        value("let x = c4 < 64"),
+        muz_score::eval::Value::Bool(true)
+    ));
+    assert!(matches!(
+        value("let x = 500ms < 1s"),
+        muz_score::eval::Value::Bool(true)
+    ));
+    assert!(matches!(
+        value("let x = 3dB > 2"),
+        muz_score::eval::Value::Bool(true)
+    ));
 }
 
 #[test]
 fn faders_take_levels_in_db_only() {
     for fader in ["2beats", "200Hz", "3s", "50%"] {
-        let errors = compile_errors(&format!("{PART}track t = p -> synth.studio() -> master @ {fader}\n"));
-        assert!(errors.iter().any(|d| d.code == "E0309"), "{fader}: {}", messages(&errors));
+        let errors = compile_errors(&format!(
+            "{PART}track t = p -> synth.studio() -> master @ {fader}\n"
+        ));
+        assert!(
+            errors.iter().any(|d| d.code == "E0309"),
+            "{fader}: {}",
+            messages(&errors)
+        );
     }
-    compile_ok(&format!("{PART}track t = p -> synth.studio() -> master @ -6dB\n"));
+    compile_ok(&format!(
+        "{PART}track t = p -> synth.studio() -> master @ -6dB\n"
+    ));
 }

@@ -26,7 +26,10 @@ fn an_unknown_note_field_is_an_error_with_candidates() {
     else {
         panic!("expected an unknown note field");
     };
-    assert_eq!((callee.as_str(), field.as_str()), ("pattern.map_notes", "velocty"));
+    assert_eq!(
+        (callee.as_str(), field.as_str()),
+        ("pattern.map_notes", "velocty")
+    );
     assert_eq!(candidates, vec!["velocity".to_owned()]);
     for src in [
         "let p = note(c4, 1beats).map_notes(fn(n) => { keyswitch: 24 })",
@@ -42,14 +45,38 @@ fn an_unknown_note_field_is_an_error_with_candidates() {
 #[test]
 fn note_field_values_of_the_wrong_kind_or_dimension_are_errors() {
     for (src, wanted) in [
-        ("let p = note(c4, 1beats).map_notes(fn(n) => { dur: \"long\" })", "E0327"),
-        ("let p = note(c4, 1beats).map_notes(fn(n) => { at: 2s })", "E0346"),
-        ("let p = note(c4, 1beats).map_notes(fn(n) => { velocity: 3dB })", "E0346"),
-        ("let p = note(c4, 1beats).map_notes(fn(n) => { glide_s: 1beats })", "E0346"),
-        ("let p = note(c4, 1beats).map_notes(fn(n) => { slur: 1 })", "E0327"),
-        ("let p = note(c4, 1beats).map_notes(fn(n) => { tags: [1] })", "E0327"),
-        ("let p = note(c4, 1beats).map_notes(fn(n) => { pitch: \"zz\" })", "E0327"),
-        ("let p = note(c4, 1beats).map_notes(fn(n) => { cc: [[1, 2, 3]] })", "E0327"),
+        (
+            "let p = note(c4, 1beats).map_notes(fn(n) => { dur: \"long\" })",
+            "E0327",
+        ),
+        (
+            "let p = note(c4, 1beats).map_notes(fn(n) => { at: 2s })",
+            "E0346",
+        ),
+        (
+            "let p = note(c4, 1beats).map_notes(fn(n) => { velocity: 3dB })",
+            "E0346",
+        ),
+        (
+            "let p = note(c4, 1beats).map_notes(fn(n) => { glide_s: 1beats })",
+            "E0346",
+        ),
+        (
+            "let p = note(c4, 1beats).map_notes(fn(n) => { slur: 1 })",
+            "E0327",
+        ),
+        (
+            "let p = note(c4, 1beats).map_notes(fn(n) => { tags: [1] })",
+            "E0327",
+        ),
+        (
+            "let p = note(c4, 1beats).map_notes(fn(n) => { pitch: \"zz\" })",
+            "E0327",
+        ),
+        (
+            "let p = note(c4, 1beats).map_notes(fn(n) => { cc: [[1, 2, 3]] })",
+            "E0327",
+        ),
     ] {
         assert_eq!(code(src), wanted, "{src}");
     }
@@ -67,7 +94,8 @@ fn every_field_notes_produce_is_accepted_back() {
         assert!((n.glide_s - 0.02).abs() < 1e-9);
         assert_eq!(n.at_ticks, 960_000);
     }
-    let rebuilt = pattern_notes("let p = from_notes(notes(seq([note(c4, 1beats), note(d4, 1beats)])))");
+    let rebuilt =
+        pattern_notes("let p = from_notes(notes(seq([note(c4, 1beats), note(d4, 1beats)])))");
     assert_eq!(rebuilt.len(), 2);
 }
 
@@ -87,7 +115,10 @@ fn from_notes_keeps_chords_grouped() {
     let first = group_of(0);
     let second = group_of(2 * 960_000);
     assert!(first.iter().all(|g| *g == first[0] && *g != 0), "{first:?}");
-    assert!(second.iter().all(|g| *g == second[0] && *g != 0), "{second:?}");
+    assert!(
+        second.iter().all(|g| *g == second[0] && *g != 0),
+        "{second:?}"
+    );
     assert_ne!(first[0], second[0]);
     // Separate notes still get separate groups.
     let singles = pattern_notes("let p = from_notes([{ at: 0, pitch: 60 }, { at: 0, pitch: 64 }])");

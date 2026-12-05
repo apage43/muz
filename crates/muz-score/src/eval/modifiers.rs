@@ -195,7 +195,15 @@ impl Evaluator {
         let n = name;
         Ok(match name {
             "gate" => PerformModifier::Gate {
-                ratio: self.modifier_value(n, pos, named, Some(0), &["ratio"], Arg::Ratio(0.01, 2.0), 0.92)?,
+                ratio: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["ratio"],
+                    Arg::Ratio(0.01, 2.0),
+                    0.92,
+                )?,
             },
             "strum" => {
                 let mut direction = StrumDirection::Down;
@@ -222,7 +230,8 @@ impl Evaluator {
                         }
                     }
                 }
-                if let Some((arg, v)) = Self::modifier_arg(&[], named, None, &["direction", "dir"]) {
+                if let Some((arg, v)) = Self::modifier_arg(&[], named, None, &["direction", "dir"])
+                {
                     match as_direction(v) {
                         Some(d) => direction = d,
                         None => {
@@ -241,18 +250,57 @@ impl Evaluator {
                 PerformModifier::Strum { direction, step_s }
             }
             "humanize" => PerformModifier::Humanize {
-                timing_s: self.modifier_value(n, pos, named, Some(0), &["timing", "time"], Arg::Seconds, 0.008)?,
-                velocity: self.modifier_value(n, pos, named, Some(1), &["velocity", "vel"], LEVEL, 0.06)? as f32,
-                seed: self.modifier_value(n, pos, named, Some(2), &["seed"], Arg::Count(0.0, u32::MAX.into()), 1.0)? as u64,
+                timing_s: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["timing", "time"],
+                    Arg::Seconds,
+                    0.008,
+                )?,
+                velocity: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(1),
+                    &["velocity", "vel"],
+                    LEVEL,
+                    0.06,
+                )? as f32,
+                seed: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(2),
+                    &["seed"],
+                    Arg::Count(0.0, u32::MAX.into()),
+                    1.0,
+                )? as u64,
             },
             "swing" => PerformModifier::Swing {
-                ratio: self.modifier_value(n, pos, named, Some(0), &["ratio", "amount"], LEVEL, 0.6)?,
+                ratio: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["ratio", "amount"],
+                    LEVEL,
+                    0.6,
+                )?,
                 grid_beats: self
                     .modifier_value(n, pos, named, Some(1), &["grid"], Arg::Beats, 0.5)?
                     .max(0.0625),
             },
             "groove" => PerformModifier::Groove {
-                timing_offsets_s: self.modifier_list(n, pos, named, 0, &["timing", "offsets"], Arg::Seconds)?,
+                timing_offsets_s: self.modifier_list(
+                    n,
+                    pos,
+                    named,
+                    0,
+                    &["timing", "offsets"],
+                    Arg::Seconds,
+                )?,
                 velocity_scales: self
                     .modifier_list(n, pos, named, 1, &["velocities", "vel"], SCALE)?
                     .into_iter()
@@ -263,17 +311,49 @@ impl Evaluator {
                     .max(0.0625),
             },
             "displace" | "pocket" => PerformModifier::Displace {
-                offset_s: self.modifier_value(n, pos, named, Some(0), &["offset"], Arg::Seconds, 0.0)?,
+                offset_s: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["offset"],
+                    Arg::Seconds,
+                    0.0,
+                )?,
             },
             "rubato" => PerformModifier::Rubato {
-                amount_s: self.modifier_value(n, pos, named, Some(0), &["amount"], Arg::Seconds, 0.025)?,
+                amount_s: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["amount"],
+                    Arg::Seconds,
+                    0.025,
+                )?,
                 period_beats: self
                     .modifier_value(n, pos, named, Some(1), &["period"], Arg::Beats, 8.0)?
                     .max(0.25),
             },
             "flam" => PerformModifier::Flam {
-                grace_offset_s: self.modifier_value(n, pos, named, Some(0), &["offset"], Arg::Seconds, 0.025)?,
-                velocity_scale: self.modifier_value(n, pos, named, Some(1), &["velocity", "vel"], SCALE, 0.55)? as f32,
+                grace_offset_s: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["offset"],
+                    Arg::Seconds,
+                    0.025,
+                )?,
+                velocity_scale: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(1),
+                    &["velocity", "vel"],
+                    SCALE,
+                    0.55,
+                )? as f32,
             },
             "roll" => PerformModifier::Roll {
                 subdivisions: self.modifier_value(
@@ -285,44 +365,143 @@ impl Evaluator {
                     Arg::Count(2.0, 64.0),
                     4.0,
                 )? as u32,
-                start_vel_scale: self.modifier_value(n, pos, named, Some(1), &["start"], SCALE, 0.5)? as f32,
-                end_vel_scale: self.modifier_value(n, pos, named, Some(2), &["end"], SCALE, 1.0)? as f32,
+                start_vel_scale: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(1),
+                    &["start"],
+                    SCALE,
+                    0.5,
+                )? as f32,
+                end_vel_scale: self.modifier_value(n, pos, named, Some(2), &["end"], SCALE, 1.0)?
+                    as f32,
             },
             "dynamics" => {
                 if let Some(Value::Range { start, end, dim }) =
                     Self::modifier_arg(pos, named, Some(0), &["start", "from"]).map(|(_, v)| v)
                 {
                     let (start, end, dim) = (*start, *end, *dim);
-                    let lo = self.modifier_number(n, "start", &Value::Num { value: start, dim }, SCALE)?;
-                    let hi = self.modifier_number(n, "end", &Value::Num { value: end, dim }, SCALE)?;
+                    let lo =
+                        self.modifier_number(n, "start", &Value::Num { value: start, dim }, SCALE)?;
+                    let hi =
+                        self.modifier_number(n, "end", &Value::Num { value: end, dim }, SCALE)?;
                     PerformModifier::Dynamics {
                         start_scale: lo as f32,
                         end_scale: hi as f32,
                     }
                 } else {
                     PerformModifier::Dynamics {
-                        start_scale: self.modifier_value(n, pos, named, Some(0), &["start", "from"], SCALE, 0.7)? as f32,
-                        end_scale: self.modifier_value(n, pos, named, Some(1), &["end", "to"], SCALE, 1.0)? as f32,
+                        start_scale: self.modifier_value(
+                            n,
+                            pos,
+                            named,
+                            Some(0),
+                            &["start", "from"],
+                            SCALE,
+                            0.7,
+                        )? as f32,
+                        end_scale: self.modifier_value(
+                            n,
+                            pos,
+                            named,
+                            Some(1),
+                            &["end", "to"],
+                            SCALE,
+                            1.0,
+                        )? as f32,
                     }
                 }
             }
             "pedal" => PerformModifier::Pedal {
-                cc: self.modifier_value(n, pos, named, None, &["cc"], Arg::Count(0.0, 127.0), 64.0)? as u8,
-                re_pedal_gap_s: self.modifier_value(n, pos, named, Some(0), &["gap"], Arg::Seconds, 0.04)?,
-                half_pedal: self.modifier_value(n, pos, named, Some(1), &["level", "depth"], LEVEL, 1.0)? as f32,
+                cc: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    None,
+                    &["cc"],
+                    Arg::Count(0.0, 127.0),
+                    64.0,
+                )? as u8,
+                re_pedal_gap_s: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["gap"],
+                    Arg::Seconds,
+                    0.04,
+                )?,
+                half_pedal: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(1),
+                    &["level", "depth"],
+                    LEVEL,
+                    1.0,
+                )? as f32,
             },
             "releases" => PerformModifier::Releases {
-                release_pitch_offset: self.modifier_value(n, pos, named, Some(0), &["offset"], Arg::Semitones, 0.0)?,
-                velocity_scale: self.modifier_value(n, pos, named, Some(1), &["velocity", "vel"], SCALE, 0.45)? as f32,
-                duration_s: self.modifier_value(n, pos, named, Some(2), &["dur", "duration"], Arg::Seconds, 0.08)?,
+                release_pitch_offset: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["offset"],
+                    Arg::Semitones,
+                    0.0,
+                )?,
+                velocity_scale: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(1),
+                    &["velocity", "vel"],
+                    SCALE,
+                    0.45,
+                )? as f32,
+                duration_s: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(2),
+                    &["dur", "duration"],
+                    Arg::Seconds,
+                    0.08,
+                )?,
             },
             "vibrato" => PerformModifier::Vibrato {
                 rate_hz: self.modifier_value(n, pos, named, Some(0), &["rate"], Arg::Hz, 5.5)?,
-                depth_cents: self.modifier_value(n, pos, named, Some(1), &["depth"], Arg::Cents, 25.0)?,
-                delay_s: self.modifier_value(n, pos, named, Some(2), &["delay"], Arg::Seconds, 0.18)?,
+                depth_cents: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(1),
+                    &["depth"],
+                    Arg::Cents,
+                    25.0,
+                )?,
+                delay_s: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(2),
+                    &["delay"],
+                    Arg::Seconds,
+                    0.18,
+                )?,
             },
             "slur" => PerformModifier::Slur {
-                glide_s: self.modifier_value(n, pos, named, Some(0), &["glide"], Arg::Seconds, 0.035)?,
+                glide_s: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["glide"],
+                    Arg::Seconds,
+                    0.035,
+                )?,
             },
             "accent_bar_start" => PerformModifier::AccentBarStart {
                 boost: self.modifier_value(n, pos, named, Some(0), &["boost"], LEVEL, 0.12)? as f32,

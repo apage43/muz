@@ -16,8 +16,14 @@ fn a_zone_without_a_path_is_an_error_naming_its_index() {
     assert_eq!(error.kind, EvalErrorKind::ZoneWithoutPath { index: 1 });
     assert_eq!(error.code(), Some("E0352"));
     // A derived table whose lookup came back empty or null.
-    assert_eq!(code("let z = sampler.zones([{ path: \"\", root_midi: 60 }])"), "E0352");
-    assert_eq!(code("let z = sampler.zones([{ path: null, root_midi: 60 }])"), "E0352");
+    assert_eq!(
+        code("let z = sampler.zones([{ path: \"\", root_midi: 60 }])"),
+        "E0352"
+    );
+    assert_eq!(
+        code("let z = sampler.zones([{ path: null, root_midi: 60 }])"),
+        "E0352"
+    );
     // A misspelled zone field, an entry that is not a zone and a path that is
     // not text are errors too.
     let EvalErrorKind::UnknownArgument { name, .. } =
@@ -26,14 +32,18 @@ fn a_zone_without_a_path_is_an_error_naming_its_index() {
         panic!("expected an unknown zone field");
     };
     assert_eq!(name, "roots");
-    assert_eq!(code("let z = sampler.zones([{ path: \"a.wav\" }, 3])"), "E0327");
+    assert_eq!(
+        code("let z = sampler.zones([{ path: \"a.wav\" }, 3])"),
+        "E0327"
+    );
     assert_eq!(code("let z = sampler.zones([{ path: 3 }])"), "E0327");
     // The compiler reports it for a track too.
     let errors = compile_errors(&format!(
         "{PART}track t = p -> sampler.zones([{{ path: \"a.wav\" }}, {{ root_midi: 62 }}]) -> master\n"
     ));
     assert!(messages(&errors).contains("E0352"), "{}", messages(&errors));
-    match value("let z = sampler.zones([{ path: \"a.wav\", root_midi: 60, lokey: 60, hikey: 64 }])") {
+    match value("let z = sampler.zones([{ path: \"a.wav\", root_midi: 60, lokey: 60, hikey: 64 }])")
+    {
         Value::Device(d) => assert_eq!(d.extra.as_ref().map(|e| e.zones.len()), Some(1)),
         other => panic!("{other:?}"),
     }
@@ -73,18 +83,31 @@ fn an_empty_generated_curve_is_an_error() {
 
 #[test]
 fn drive_can_be_automated_in_db_as_it_is_declared() {
-    let ws = compile_ok(&drive_piece("automate t.dr.drive_db in a: 0dB -> 20dB linear"));
+    let ws = compile_ok(&drive_piece(
+        "automate t.dr.drive_db in a: 0dB -> 20dB linear",
+    ));
     let seg = &ws.topology.automations[0];
     assert!((seg.from_value - 1.0).abs() < 1e-5, "{seg:?}");
     assert!((seg.to_value - 10.0).abs() < 1e-4, "{seg:?}");
-    let ws = compile_ok(&drive_piece("automate t.dr.drive_db = curve([[0, 0], [4, 20]])"));
-    let ys: Vec<f32> = ws.topology.automations[0].waypoints.iter().map(|w| w.1).collect();
-    assert!((ys[0] - 1.0).abs() < 1e-5 && (ys[1] - 10.0).abs() < 1e-4, "{ys:?}");
+    let ws = compile_ok(&drive_piece(
+        "automate t.dr.drive_db = curve([[0, 0], [4, 20]])",
+    ));
+    let ys: Vec<f32> = ws.topology.automations[0]
+        .waypoints
+        .iter()
+        .map(|w| w.1)
+        .collect();
+    assert!(
+        (ys[0] - 1.0).abs() < 1e-5 && (ys[1] - 10.0).abs() < 1e-4,
+        "{ys:?}"
+    );
     // The linear parameter keeps its own scale.
     let ws = compile_ok(&drive_piece("automate t.dr.drive in a: 2 -> 4 linear"));
     assert_eq!(ws.topology.automations[0].to_value, 4.0);
     // A dB alias rejects a value that is not a level.
-    let errors = compile_errors(&drive_piece("automate t.dr.drive_db in a: 10% -> 50% linear"));
+    let errors = compile_errors(&drive_piece(
+        "automate t.dr.drive_db in a: 10% -> 50% linear",
+    ));
     assert!(messages(&errors).contains("E0346"), "{}", messages(&errors));
 }
 
@@ -110,5 +133,8 @@ fn a_device_inside_a_rack_is_reported_as_unreachable_not_misspelled() {
          automate t.hi_drive.drive in a: 2 -> 4 linear\n"
     ));
     let text = messages(&errors);
-    assert!(text.contains("E0305") && text.contains("cannot be automated"), "{text}");
+    assert!(
+        text.contains("E0305") && text.contains("cannot be automated"),
+        "{text}"
+    );
 }

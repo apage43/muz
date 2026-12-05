@@ -39,16 +39,42 @@ fn a_misspelled_type_name_suggests_the_nearest_types() {
     assert!(errors[0].contains("`Instrument`"), "{errors:?}");
     // The span covers the type name.
     let start = src.find("Instrumnt").unwrap();
-    assert!(errors[0].ends_with(&format!("@{start}..{}", start + "Instrumnt".len())), "{errors:?}");
+    assert!(
+        errors[0].ends_with(&format!("@{start}..{}", start + "Instrumnt".len())),
+        "{errors:?}"
+    );
 }
 
 #[test]
 fn every_documented_type_name_is_accepted() {
     for ty in [
-        "Freq", "Time", "Db", "Ratio", "Int", "Float", "Semitones", "Bpm", "Pitch", "Bool",
-        "String", "Pattern", "Curve", "Instrument", "Fx", "Device", "Modifier", "List", "Record",
-        "Fn", "Beats", "Seconds", "Any",
+        "Freq",
+        "Time",
+        "Db",
+        "Ratio",
+        "Int",
+        "Float",
+        "Semitones",
+        "Bpm",
+        "Pitch",
+        "Bool",
+        "String",
+        "Pattern",
+        "Curve",
+        "Instrument",
+        "Fx",
+        "Device",
+        "Modifier",
+        "List",
+        "Record",
+        "Fn",
+        "Beats",
+        "Seconds",
+        "Any",
     ] {
-        assert!(type_errors(&format!("fn f(x: {ty}) = x\n")).is_empty(), "{ty}");
+        assert!(
+            type_errors(&format!("fn f(x: {ty}) = x\n")).is_empty(),
+            "{ty}"
+        );
     }
 }

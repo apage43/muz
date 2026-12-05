@@ -25,7 +25,12 @@ pub fn eval_src(src: &str) -> (Result<Value, String>, Option<EvalError>) {
                 stmts: fd.body.clone(),
                 tail: fd.tail.clone(),
             };
-            let closure = Value::closure(fd.params.clone(), body, BTreeMap::new(), "probe.mz".to_owned());
+            let closure = Value::closure(
+                fd.params.clone(),
+                body,
+                BTreeMap::new(),
+                "probe.mz".to_owned(),
+            );
             eval.module_env_mut("probe.mz")
                 .insert(fd.name.name.clone(), closure);
         }
@@ -43,7 +48,11 @@ pub fn eval_src(src: &str) -> (Result<Value, String>, Option<EvalError>) {
             }
         }
     }
-    let error = if last.is_err() { eval.take_error() } else { None };
+    let error = if last.is_err() {
+        eval.take_error()
+    } else {
+        None
+    };
     (last, error)
 }
 
@@ -104,7 +113,11 @@ pub fn compile_errors(body: &str) -> Vec<Diagnostic> {
     match compile(body) {
         Ok(_) => panic!("should not compile:\n{body}"),
         Err(errors) => {
-            assert!(errors.iter().any(|d| d.severity == DiagnosticSeverity::Error));
+            assert!(
+                errors
+                    .iter()
+                    .any(|d| d.severity == DiagnosticSeverity::Error)
+            );
             errors
         }
     }

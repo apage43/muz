@@ -45,7 +45,11 @@ fn accompaniment_and_arrange_play_the_chord_tones() {
          track t = p -> synth.studio() -> master\n",
     );
     assert_eq!(ws.check_assertions.len(), 5);
-    assert!(ws.check_assertions.iter().all(|c| c.passed), "{:?}", ws.check_assertions);
+    assert!(
+        ws.check_assertions.iter().all(|c| c.passed),
+        "{:?}",
+        ws.check_assertions
+    );
 }
 
 #[test]
@@ -61,5 +65,9 @@ fn the_reference_arpeggiate_example_plays_real_pitches_on_the_beat_grid() {
          part lead_arp in a : Poly = arp_line\n\
          track t = lead_arp -> synth.studio() -> master\n",
     );
-    assert!(ws.check_assertions.iter().all(|c| c.passed), "{:?}", ws.check_assertions);
+    assert!(
+        ws.check_assertions.iter().all(|c| c.passed),
+        "{:?}",
+        ws.check_assertions
+    );
 }

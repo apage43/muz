@@ -20,7 +20,10 @@ fn role_annotations_are_enforced() {
         panic!("expected an annotation mismatch");
     };
     assert_eq!((name.as_str(), expected.as_str()), ("x", "Instrument"));
-    assert!(found.contains("fx.reverb") && found.contains("effect"), "{found}");
+    assert!(
+        found.contains("fx.reverb") && found.contains("effect"),
+        "{found}"
+    );
     assert_eq!(code("let x: Fx = synth.studio()"), "E0350");
     assert_eq!(code("let x: Instrument = 5"), "E0350");
     assert_eq!(code("let x: Device = [1, 2]"), "E0350");
@@ -53,7 +56,10 @@ fn function_parameter_annotations_are_enforced_at_the_call() {
     };
     assert_eq!((name.as_str(), expected.as_str()), ("cutoff", "Freq"));
     assert_eq!(code("fn f(p: Pattern) = p\nlet x = f(3)"), "E0350");
-    assert_eq!(code("fn f(fx: Fx) = fx\nlet x = f(synth.studio())"), "E0350");
+    assert_eq!(
+        code("fn f(fx: Fx) = fx\nlet x = f(synth.studio())"),
+        "E0350"
+    );
     assert_eq!(code("fn f(t: Time) = t\nlet x = f(1beats)"), "E0350");
     value("fn f(cutoff: Freq) = cutoff\nlet x = f(440Hz)");
     value("fn f(cutoff: Freq) = cutoff\nlet x = f(440)");
@@ -72,7 +78,9 @@ fn block_let_annotations_are_enforced() {
 
 #[test]
 fn top_level_let_annotations_are_enforced_by_the_compiler() {
-    let errors = compile_errors(&format!("fn f() = fx.reverb()\nlet inst: Instrument = f()\n{PART}"));
+    let errors = compile_errors(&format!(
+        "fn f() = fx.reverb()\nlet inst: Instrument = f()\n{PART}"
+    ));
     assert!(
         messages(&errors).contains("`inst` is declared `Instrument`"),
         "{}",
@@ -83,25 +91,38 @@ fn top_level_let_annotations_are_enforced_by_the_compiler() {
 #[test]
 fn unknown_type_names_fail_compilation() {
     let errors = compile_errors(&format!("let x: Bogus = 5\n{PART}"));
-    assert!(errors.iter().any(|d| d.code == "E0250"), "{}", messages(&errors));
+    assert!(
+        errors.iter().any(|d| d.code == "E0250"),
+        "{}",
+        messages(&errors)
+    );
 }
 
 #[test]
 fn a_track_instrument_must_be_an_instrument_and_inserts_effects() {
     let errors = compile_errors(&format!("{PART}track t = p -> fx.reverb() -> master\n"));
     let text = messages(&errors);
-    assert!(text.contains("E0351") && text.contains("fx.reverb"), "{text}");
+    assert!(
+        text.contains("E0351") && text.contains("fx.reverb"),
+        "{text}"
+    );
 
     let errors = compile_errors(&format!(
         "{PART}track t = p -> synth.studio() -> [hp(40Hz), synth.studio()] -> master\n"
     ));
     let text = messages(&errors);
-    assert!(text.contains("E0351") && text.contains("synth.studio"), "{text}");
+    assert!(
+        text.contains("E0351") && text.contains("synth.studio"),
+        "{text}"
+    );
 
-    let fx_patch =
-        "patch warm(drive: Ratio = 20%) : Fx {\n  out stereo(audio.in_l * drive, audio.in_r * drive)\n}\n";
-    let errors = compile_errors(&format!("{fx_patch}{PART}track t = p -> warm() -> master\n"));
+    let fx_patch = "patch warm(drive: Ratio = 20%) : Fx {\n  out stereo(audio.in_l * drive, audio.in_r * drive)\n}\n";
+    let errors = compile_errors(&format!(
+        "{fx_patch}{PART}track t = p -> warm() -> master\n"
+    ));
     assert!(messages(&errors).contains("E0351"), "{}", messages(&errors));
 
-    compile_ok(&format!("{fx_patch}{PART}track t = p -> synth.studio() -> [warm(), hp(40Hz)] -> master\n"));
+    compile_ok(&format!(
+        "{fx_patch}{PART}track t = p -> synth.studio() -> [warm(), hp(40Hz)] -> master\n"
+    ));
 }
