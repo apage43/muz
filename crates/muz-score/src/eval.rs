@@ -5226,6 +5226,8 @@ impl Evaluator {
                 let base_oct = (octave + 1) * 12;
                 let mut out = Vec::with_capacity(sec.harmony.len());
                 for (idx, (tick, chord)) in sec.harmony.iter().enumerate() {
+                    // An `NC` span has no chord; it ends the chord before it.
+                    let Some(chord) = chord else { continue };
                     let next_tick = sec
                         .harmony
                         .get(idx + 1)

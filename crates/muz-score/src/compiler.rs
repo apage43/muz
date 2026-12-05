@@ -3490,7 +3490,9 @@ fn estimate_part_bars(p: &PartDecl) -> u32 {
 
 /// Lays `harmony` bars over a bar table: each written bar takes the next bar
 /// of the table, and the chords in it share that bar evenly. The written bars
-/// repeat `repeat` times or until the table runs out.
+/// repeat `repeat` times or until the table runs out. An `NC` / `-` atom is a
+/// `None` change: no chord is active from there until the next chord, and `%`
+/// after it repeats the silence.
 fn lower_harmony_for_bars(
     bars: &[HarmonyBar],
     repeat: u32,
@@ -3498,11 +3500,11 @@ fn lower_harmony_for_bars(
     mod_key: &str,
     eval: &mut Evaluator,
     mut issues: Option<&mut Vec<Diagnostic>>,
-) -> Vec<(ScoreTick, ChordSpec)> {
+) -> Vec<(ScoreTick, Option<ChordSpec>)> {
     if bars.is_empty() {
         return Vec::new();
     }
-    let mut out: Vec<(ScoreTick, ChordSpec)> = Vec::new();
+    let mut out: Vec<(ScoreTick, Option<ChordSpec>)> = Vec::new();
     let mut slots = table.iter();
     let mut last_chord: Option<ChordSpec> = None;
 
@@ -3523,6 +3525,7 @@ fn lower_harmony_for_bars(
                         expanded.push(last_chord.clone());
                     }
                     HarmonyAtom::NoChord(_) => {
+                        last_chord = None;
                         expanded.push(None);
                     }
                     HarmonyAtom::Interpolation(expr) => {
@@ -3569,9 +3572,11 @@ fn lower_harmony_for_bars(
             let count = expanded.len().max(1) as i64;
             let step = slot.ticks() / count;
             for (i, ch) in expanded.into_iter().enumerate() {
-                if let Some(spec) = ch {
-                    out.push((ScoreTick(slot.start.0 + i as i64 * step), spec));
+                // `NC` where no chord is active already changes nothing.
+                if ch.is_none() && out.last().is_none_or(|(_, prev)| prev.is_none()) {
+                    continue;
                 }
+                out.push((ScoreTick(slot.start.0 + i as i64 * step), ch));
             }
         }
     }

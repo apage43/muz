@@ -356,12 +356,12 @@ mod tests {
                 local_meter: Some(Meter { beats: 5, unit: 8 }),
                 local_harmony: vec![(
                     ScoreTick(0),
-                    ChordSpec {
+                    Some(ChordSpec {
                         symbol: "Bm7".into(),
                         root: PitchClass::B,
                         intervals_semitones: vec![0, 3, 7, 10],
                         bass: PitchClass::B,
-                    },
+                    }),
                 )],
             },
         );
@@ -377,12 +377,12 @@ mod tests {
                 tempo: TempoCurve::ConstantBpm(120.0),
                 harmony: vec![(
                     ScoreTick(0),
-                    ChordSpec {
+                    Some(ChordSpec {
                         symbol: "Em7".into(),
                         root: PitchClass::E,
                         intervals_semitones: vec![0, 3, 7, 10],
                         bass: PitchClass::E,
-                    },
+                    }),
                 )],
                 meter_changes: Vec::new(),
             }],
@@ -852,7 +852,7 @@ check disjoint(base_motif, base_motif.shift(4beats))
         assert_eq!(verse.meter_changes.len(), 1);
         assert_eq!(verse.meter_changes[0].1, Meter { beats: 7, unit: 8 });
         // Check harmony interpolation produced Em7
-        assert_eq!(verse.harmony[0].1.symbol, "Em7");
+        assert_eq!(verse.harmony[0].1.as_ref().unwrap().symbol, "Em7");
         // Check track pan, sends, flattened chain + rack
         let bass_trk = ws
             .topology

@@ -6167,6 +6167,7 @@ impl DeskState {
                 continue;
             }
             for (tick, ch) in &sec.harmony {
+                let Some(ch) = ch else { continue };
                 if *tick > cur_tick && ch.symbol != cur_sym {
                     return Some((ch.symbol.clone(), self.tick_to_bar_number(*tick)));
                 }

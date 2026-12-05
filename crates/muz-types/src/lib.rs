@@ -378,7 +378,9 @@ mod schema {
         /// Meter of the first bar.
         pub meter: Meter,
         pub tempo: TempoCurve,
-        pub harmony: Vec<(ScoreTick, ChordSpec)>,
+        /// Chord changes in time order. `None` is a written `NC` / `-`: no
+        /// chord is active from that tick until the next change.
+        pub harmony: Vec<(ScoreTick, Option<ChordSpec>)>,
         /// Meter changes inside the section, each at the start of a bar.
         #[serde(default)]
         pub meter_changes: Vec<(ScoreTick, Meter)>,
@@ -426,7 +428,8 @@ mod schema {
     #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
     pub struct LocalTonalScope {
         pub local_meter: Option<Meter>,
-        pub local_harmony: Vec<(ScoreTick, ChordSpec)>,
+        /// Chord changes as in [`SectionSpine::harmony`]; `None` is `NC`.
+        pub local_harmony: Vec<(ScoreTick, Option<ChordSpec>)>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -684,11 +687,11 @@ mod schema {
             {
                 let idx = ov.local_harmony.partition_point(|(t, _)| *t <= tick);
                 if let Some(i) = idx.checked_sub(1) {
-                    return Some(&ov.local_harmony[i].1);
+                    return ov.local_harmony[i].1.as_ref();
                 }
             }
             let idx = sec.harmony.partition_point(|(t, _)| *t <= tick);
-            idx.checked_sub(1).map(|i| &sec.harmony[i].1)
+            idx.checked_sub(1).and_then(|i| sec.harmony[i].1.as_ref())
         }
 
         pub fn ticks_to_seconds(&self, target: ScoreTick) -> Seconds {

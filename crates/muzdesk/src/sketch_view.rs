@@ -551,6 +551,7 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 continue;
             }
             for (tick, ch) in &sec.harmony {
+                let Some(ch) = ch else { continue };
                 if *tick > span_start
                     && *tick < span_end
                     && window_chords.last().map(|(_, sym)| sym.as_str()) != Some(ch.symbol.as_str())

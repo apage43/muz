@@ -344,7 +344,7 @@ fn harmony_follows_the_bar_table() {
     let chords: Vec<(f64, String)> = spine(&ws).sections[1]
         .harmony
         .iter()
-        .map(|(t, c)| (beats(*t), c.symbol.clone()))
+        .map(|(t, c)| (beats(*t), c.as_ref().expect("a chord").symbol.clone()))
         .collect();
     let expected = [
         (8.0, "C"),
