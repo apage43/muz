@@ -139,14 +139,7 @@ track ext_trk = ext -> clap("/opt/plugins/Example.clap", {}) -> master @ 0dB
     );
     let (report, elements) = export(&ws);
     // `level` arrives on the `volume` lane.
-    assert_eq!(
-        losses(&report),
-        [
-            ("note.expression_mapped", "lvl"),
-            // The bowed string varies notes by tone identity.
-            ("note.tone_identity", "bow"),
-        ]
-    );
+    assert_eq!(losses(&report), [("note.expression_mapped", "lvl")]);
     let timelines = |track| note_timelines(&elements, track);
     let one = |e: &str, v: &str| (e.to_owned(), vec![v.to_owned()]);
     assert_eq!(
@@ -206,7 +199,6 @@ track bowed_trk = bowed -> synth.bowed_string () -> master @ 0dB
         losses(&report),
         [
             ("note.glide_mapped", "timed"),
-            ("note.tone_identity", "bowed"),
             ("note.glide_mapped", "bowed"),
         ]
     );

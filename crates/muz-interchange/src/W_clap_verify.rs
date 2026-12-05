@@ -166,11 +166,12 @@ fn render_tones(spec: &muz_types::DeviceSpec, first_tone: u64) -> Option<Vec<f32
     Some(left)
 }
 
-/// The exporter's list of instruments that vary notes by tone identity is
-/// exactly the set whose output changes when only the tone ids change.
+/// No instrument's sound follows the renderer's tone ids, which a host cannot
+/// carry (it numbers the notes it sends itself): per-note variation is seeded
+/// from the pitch and onset frame a host sees.
 #[test]
-fn the_tone_seeded_instruments_are_those_whose_sound_follows_the_tone_id() {
-    let mut seeded: Vec<String> = muz_types::builtin_device_specs()
+fn no_instrument_sound_follows_the_tone_id() {
+    let seeded: Vec<String> = muz_types::builtin_device_specs()
         .into_iter()
         .filter(|spec| spec.category == muz_types::DeviceCategory::Instrument)
         .filter(
@@ -181,39 +182,7 @@ fn the_tone_seeded_instruments_are_those_whose_sound_follows_the_tone_id() {
         )
         .map(|spec| spec.type_id)
         .collect();
-    seeded.sort();
-    assert_eq!(seeded, crate::dawproject::TONE_SEEDED_DEVICES);
-}
-
-/// A host cannot carry the renderer's tone ids, so parts on those
-/// instruments are reported; other native instruments are not.
-#[test]
-fn parts_on_tone_seeded_instruments_are_reported() {
-    let ws = compile(
-        r#"piece seeds
-meter 4/4
-tempo 120bpm
-key C major
-form a:1
-
-part bowed in a : Poly = score { | c4:h e4:h | }
-part beat in a : Poly = score { | c2:q d2:q c2:q d2:q | }
-part keys in a : Poly = score { | c4:h e4:h | }
-part ext in a : Poly = score { | c4:h e4:h | }
-
-track bowed_trk = bowed -> synth.bowed_string () -> master @ 0dB
-track beat_trk = beat -> synth.drums () -> master @ 0dB
-track keys_trk = keys -> synth.studio () -> master @ 0dB
-track ext_trk = ext -> clap("/opt/plugins/Example.clap", {}) -> master @ 0dB
-"#,
-    );
-    let report = report(&ws);
-    let seeded: Vec<_> = losses(&report)
-        .into_iter()
-        .filter(|(code, _)| *code == "note.tone_identity")
-        .map(|(_, part)| part)
-        .collect();
-    assert_eq!(seeded, ["bowed", "beat"]);
+    assert!(seeded.is_empty(), "{seeded:?}");
 }
 
 /// A controller value is exact only when the 7-bit step a host sends reads

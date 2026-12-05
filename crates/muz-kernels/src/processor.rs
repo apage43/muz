@@ -38,7 +38,8 @@ pub(crate) trait Dsp: State + Copy + Default + Send {
     const SIDECHAIN_CHANNELS: usize = 1;
     /// Fixed processing delay reported to the graph for latency compensation.
     const LATENCY_FRAMES: u32 = 0;
-    fn event(&mut self, _event: GestureKind) {}
+    /// `event` at timeline frame `frame`.
+    fn event(&mut self, _event: GestureKind, _frame: u64) {}
     fn settled(&self) -> bool {
         false
     }
@@ -136,7 +137,7 @@ impl<D: Dsp> AudioKernel for Processor<D> {
     }
     fn process(
         &mut self,
-        _transport: TransportSlice,
+        t: TransportSlice,
         events: &[GestureEvent],
         audio: &mut AudioBlock<'_>,
     ) -> ProcessStatus {
@@ -169,7 +170,7 @@ impl<D: Dsp> AudioKernel for Processor<D> {
                         duration_frames,
                     } => (param, target, duration_frames),
                     kind => {
-                        self.dsp.event(kind);
+                        self.dsp.event(kind, t.start_frame + i as u64);
                         continue;
                     }
                 };

@@ -1538,7 +1538,8 @@ impl<B: Backend> PatchKernel<B> {
 }
 impl PatchKernel<Interpreter> {
     pub(crate) fn voice_event(&mut self, kind: GestureKind, rate: u32) {
-        self.0.unit.event(kind, rate);
+        // Patch programs take no per-note variation from the onset frame.
+        self.0.unit.event(kind, 0, rate);
     }
 }
 impl<B: Backend> AudioKernel for PatchKernel<B> {
@@ -1579,7 +1580,8 @@ impl<B: Backend> AudioKernel for PatchKernel<B> {
             let (left, right) = audio.outputs.split_at_mut(1);
             while position < audio.frames {
                 while let Some(event) = pending.next_if(|e| e.sample_offset as usize <= position) {
-                    self.0.apply_event(event.kind);
+                    self.0
+                        .apply_event(event.kind, transport.start_frame + position as u64);
                 }
                 let end = pending
                     .peek()
@@ -1922,7 +1924,7 @@ impl<B: Backend> Unit for Patch<B> {
         self.up = Default::default();
         self.down = Default::default();
     }
-    fn event(&mut self, event: GestureKind, rate: u32) {
+    fn event(&mut self, event: GestureKind, _frame: u64, rate: u32) {
         use GestureKind::*;
         let incoming = event;
         let event = if !self.program.is_fx && is_mono(&self.mode) {

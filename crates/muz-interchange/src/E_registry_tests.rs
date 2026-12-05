@@ -126,15 +126,10 @@ track t = p -> synth.bowed_string() -> [fx.stage(), fx.reverb()] -> master
     let out = dir.path().join("catalogue.dawproject");
     let report = export_dawproject(&ws.topology, &ws.parts, &BTreeMap::new(), &out, false)
         .expect("export succeeds");
-    // Every device is hosted; the only loss is the bowed string's per-note
-    // variation, which follows tone ids a host cannot carry.
+    // Every device is hosted, with nothing lost.
     assert!(
-        report
-            .issues
-            .iter()
-            .all(|i| i.code == "device.muz2_state" || i.code == "note.tone_identity"),
+        report.issues.iter().all(|i| i.code == "device.muz2_state"),
         "{report:?}"
     );
-    let losses: Vec<_> = report.non_exact().iter().map(|i| i.code.as_str()).collect();
-    assert_eq!(losses, ["note.tone_identity"]);
+    assert!(report.non_exact().is_empty(), "{report:?}");
 }

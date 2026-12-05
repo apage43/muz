@@ -798,9 +798,6 @@ impl<'a> Builder<'a> {
     fn note_elements(&mut self, timeline: &PartTimeline, part_id: &str, target: ClipTarget) -> El {
         let spine = &self.topology.spine;
         let mut list = El::new("Notes").attr("id", self.ids.next());
-        if target.tone_seeded && !timeline.notes.is_empty() {
-            self.report.approximated("note.tone_identity", part_id);
-        }
         for note in &timeline.notes {
             let start = note.start();
             let first = note.segments[0];
@@ -1313,16 +1310,7 @@ struct ClipTarget {
     tuning_lane: bool,
     /// Bit `n` set: the native device responds to expression lane `n`.
     lanes: u8,
-    /// The native device varies each note from its tone identity.
-    tone_seeded: bool,
 }
-
-/// Built-in instruments whose kernels seed per-note variation (noise,
-/// ensemble jitter and detune) from the renderer's tone id. A host numbers
-/// the notes it sends itself, so `Muz2.clap` plays each note with another
-/// variation than the render.
-pub(crate) const TONE_SEEDED_DEVICES: [&str; 3] =
-    ["synth.bowed_string", "synth.drums", "synth.waveguide"];
 
 impl ClipTarget {
     fn of(instrument: Option<&DeviceInstanceSpec>) -> Self {
@@ -1344,9 +1332,6 @@ impl ClipTarget {
                     None => muz_kernels::consumed_expression_lanes(&d.spec.type_id)
                         .map_or(u8::MAX, mask),
                 }
-            }),
-            tone_seeded: native.is_some_and(|d| {
-                d.patch.is_none() && TONE_SEEDED_DEVICES.contains(&d.spec.type_id.as_str())
             }),
         }
     }

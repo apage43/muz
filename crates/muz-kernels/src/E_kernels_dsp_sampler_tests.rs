@@ -473,7 +473,10 @@ fn E_kernels_dsp_waveguide_lanes_scale_the_note_velocity() {
         9_600,
         &[note_on(0, 0, 57.), lane(0, 0, 0, 0.1), second],
     );
-    assert_eq!(&y[4_800..], &base[..]);
+    // The same soft note alone at the same onset (its excitation is seeded from the onset).
+    let mut k = instantiate_kernel(&device("synth.waveguide", &[]), RATE).unwrap();
+    let alone = play(&mut *k, 9_600, &[second]);
+    assert_eq!(&y[4_800..], &alone[4_800..]);
 }
 
 #[test]

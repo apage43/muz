@@ -52,7 +52,7 @@ impl Unit for Waveguide {
         self.lines.fill(0.);
         self.voices = Default::default();
     }
-    fn event(&mut self, e: GestureKind, rate: u32) {
+    fn event(&mut self, e: GestureKind, frame: u64, rate: u32) {
         match e {
             GestureKind::NoteOn {
                 voice_slot,
@@ -79,7 +79,8 @@ impl Unit for Waveguide {
                     self.lines[i * STRIDE..(i + 1) * STRIDE].fill(0.);
                     v.frequency.set(freq, 0);
                     v.burst = (rate as f32 / freq).clamp(2., 4095.) as u32;
-                    v.rng = (tone_id.0 as u32) | 1;
+                    let seed = crate::engine::onset_seed(pitch_midi, frame);
+                    v.rng = (seed as u32 ^ (seed >> 32) as u32) | 1;
                 }
                 if matches!(e, GestureKind::NoteOn { .. }) || v.tone != tone_id.0 {
                     // A new note starts with neutral lanes; its own lane events follow.

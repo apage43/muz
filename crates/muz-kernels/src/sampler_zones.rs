@@ -555,7 +555,7 @@ impl Unit for Zones {
         self.sustain = false;
         self.frame = 0
     }
-    fn event(&mut self, e: GestureKind, rate: u32) {
+    fn event(&mut self, e: GestureKind, _frame: u64, rate: u32) {
         let incoming = e;
         let mono = is_mono(&self.mode);
         let e = if mono {
