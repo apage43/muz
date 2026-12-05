@@ -219,3 +219,114 @@ fn coincident_drum_hits_keep_their_own_lane_step() {
     assert_eq!(v.len(), 2, "{v:?}");
     assert_eq!(v[0].2.len(), 2);
 }
+
+// ------------------------------------------------- pattern values and meters
+
+const THREE_FOUR: &str = "piece m\nmeter 4/4, a: 3/4\ntempo 120bpm\nform a:3\n";
+
+#[test]
+fn a_pattern_value_takes_the_meter_of_its_place() {
+    let src = format!(
+        "{THREE_FOUR}let m = score {{ | c4:h | f4:q g4 a4 | c4:h. | }}\n\
+         part val in a : Poly = m\n\
+         part up in a : Poly = m.transpose(12st).with(humanize(timing = 5ms))\n\
+         part blk in a : Poly {{ score {{ | c4:h | f4:q g4 a4 | c4:h. | }} }}\n\
+         track t = val -> synth.studio() -> master\n\
+         track u = blk -> synth.studio() -> master\n\
+         track w = up -> synth.studio() -> master\n"
+    );
+    let ws = ok(&src);
+    let blk = voicings(&ws, "blk");
+    assert_eq!(voicings(&ws, "val"), blk);
+    // The last note ends with the section, at beat 9.
+    let last = blk.last().unwrap();
+    assert_eq!(last.0 + last.1, 9.0);
+    // A transposed value keeps its bars too.
+    let up: Vec<(f64, f64)> = voicings(&ws, "up").iter().map(|v| (v.0, v.1)).collect();
+    let at: Vec<(f64, f64)> = blk.iter().map(|v| (v.0, v.1)).collect();
+    assert_eq!(up, at);
+}
+
+#[test]
+fn a_pattern_value_over_a_mid_section_meter_change_follows_the_bar_table() {
+    let src = "piece m\nmeter 4/4, a [bar 2]: 3/4\ntempo 120bpm\nform a:3\n\
+               let m = score { | c4:w | d4:h. | e4:h. | }\n\
+               part val : Poly = m\n\
+               part blk : Poly { score { | c4:w | d4:h. | e4:h. | } }\n\
+               track t = val -> synth.studio() -> master\n\
+               track u = blk -> synth.studio() -> master\n";
+    let ws = ok(src);
+    assert_eq!(voicings(&ws, "val"), voicings(&ws, "blk"));
+    let onsets: Vec<f64> = voicings(&ws, "val").iter().map(|v| v.0).collect();
+    assert_eq!(onsets, [0.0, 4.0, 7.0]);
+}
+
+#[test]
+fn a_pattern_value_whose_rhythm_changed_reports_misaligned_bars() {
+    // `shift` moves every onset off the bars it was written in, so the value
+    // cannot be laid out again in 3/4: W0317 names the first bar that moves.
+    let src = format!(
+        "{THREE_FOUR}let m = score {{ | c4:h | f4:q g4 a4 | c4:h. | }}\n\
+         part val in a : Poly = m.shift(0.5beats)\n\
+         track t = val -> synth.studio() -> master\n"
+    );
+    let ws = ok(&src);
+    let w = ws
+        .warnings
+        .iter()
+        .find(|w| w.code == "W0317")
+        .unwrap_or_else(|| panic!("{:#?}", ws.warnings));
+    assert!(
+        w.message.contains("4/4") && w.message.contains("bar 2"),
+        "{}",
+        w.message
+    );
+    // In the meter it was written in, nothing is reported.
+    let src = "piece m\nmeter 4/4\ntempo 120bpm\nform a:3\n\
+               let m = score { | c4:h | f4:q g4 a4 | c4:h. | }\n\
+               part val in a : Poly = m.shift(0.5beats)\n\
+               track t = val -> synth.studio() -> master\n";
+    assert!(!ok(src).warnings.iter().any(|w| w.code == "W0317"));
+}
+
+#[test]
+fn a_value_note_past_its_section_is_reported_like_a_block() {
+    // The same overfull text as a value and as a block, in a section that is
+    // not the last: both lose the note past the end with E0365.
+    for body in [
+        "part x in a : Poly = score { | c4:h. | d4:h. | e4:w f4:q | }",
+        "part x in a : Poly { score { | c4:h. | d4:h. | e4:w f4:q | } }",
+    ] {
+        let src = format!(
+            "piece m\nmeter 4/4, a: 3/4\ntempo 120bpm\nform a:3 b:1\n{body}\n\
+             track t = x -> synth.studio() -> master\n"
+        );
+        let d = expect_code(&src, "E0365");
+        assert!(d.message.contains("writes 3 bars"), "{body}: {}", d.message);
+    }
+}
+
+#[test]
+fn e0365_counts_the_bars_that_were_written() {
+    // Four written bars whose last two are too long for 3/4.
+    let src = "piece m\nmeter 4/4, a [bar 2]: 3/4\ntempo 120bpm\nform a:4\n\
+               part vox : Poly {\n  score { | r:q e5:q g5:q f#5:e e5:e | d5:h. | c5:q c5 c5 c5 | c5:q c5 c5 c5 | }\n}\n\
+               track v = vox -> synth.studio() -> master\n";
+    let d = expect_code(src, "E0365");
+    assert!(
+        d.message.contains("writes 4 bars") && d.message.contains("longer than their meter"),
+        "{}",
+        d.message
+    );
+    // Too many bars still reads as a count.
+    let src = "piece m\nmeter 4/4\ntempo 120bpm\nform a:1\n\
+               part p : Poly { score { | c4:w | d4:w | * 3 } }\n\
+               track t = p -> synth.studio() -> master\n";
+    let d = expect_code(src, "E0365");
+    assert!(d.message.contains("writes 6 bars"), "{}", d.message);
+    let src = "piece m\nmeter 4/4\ntempo 120bpm\nform a:1\n\
+               let m = score { | c4:w | d4:w | }\npart p : Poly = m\n\
+               track t = p -> synth.studio() -> master\n";
+    let d = expect_code(src, "E0365");
+    assert!(d.message.contains("writes 2 bars"), "{}", d.message);
+}

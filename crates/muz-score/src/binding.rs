@@ -51,9 +51,20 @@ pub enum BindIssue {
         part: String,
         /// Where the block was lowered, as a phrase: "section `a#1`", "the form".
         place: String,
+        /// The bars written: the bars of the notation when they are known.
         written_bars: u32,
         place_bars: u32,
         notes_lost: bool,
+    },
+    /// A pattern value written in bars of one meter, placed where the bars
+    /// have another, after its notes changed too much to lay it out again.
+    PatternBarsMisaligned {
+        part: String,
+        place: String,
+        /// The first bar (from 1) that no longer starts on a bar of the place.
+        bar: u32,
+        /// The meter the value's bars were laid out in.
+        written_in: Meter,
     },
     /// One part is declared with two different voice modes.
     ConflictingVoiceModes {
@@ -227,6 +238,7 @@ impl BindIssue {
             Self::LyricNotEnglish { .. } => "W0315",
             Self::AutomationValue { .. } => "E0388",
             Self::DuplicatePartPlacement { .. } => "W0316",
+            Self::PatternBarsMisaligned { .. } => "W0317",
         }
     }
 
@@ -304,10 +316,25 @@ impl BindIssue {
                 } else {
                     "the extra bars hold no notes"
                 };
-                format!(
-                    "part `{part}` writes {written_bars} bars into {place}, which holds {place_bars}; {effect}"
-                )
+                if written_bars > place_bars {
+                    format!(
+                        "part `{part}` writes {written_bars} bars into {place}, which holds {place_bars}; {effect}"
+                    )
+                } else {
+                    format!(
+                        "part `{part}` writes {written_bars} bars into {place}, which holds {place_bars}, but some are longer than their meter and run past its end; {effect}"
+                    )
+                }
             }
+            Self::PatternBarsMisaligned {
+                part,
+                place,
+                bar,
+                written_in,
+            } => format!(
+                "part `{part}`: the pattern was written in {}/{} bars and its bar {bar} no longer starts on a bar of {place}, whose meter differs; place the pattern before changing its timing, or write it for that meter",
+                written_in.beats, written_in.unit
+            ),
             Self::ConflictingVoiceModes {
                 part,
                 first,

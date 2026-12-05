@@ -8,8 +8,8 @@ use crate::binding::{
 use crate::check_rules::{CheckError, CheckTargets, evaluate_assertion, lower_check_rules_decl};
 use crate::eval::{
     ClosureBody, CurveInterp, DEEP_EVAL_STACK_BYTES, DeviceVal, DimHint, Evaluator,
-    KitPadSourceVal, KitPadVal, ModifierSource, PatchSource, PatternNote, PatternVal, Value,
-    record_to_sample_zone, resolve_param_idx,
+    KitPadSourceVal, KitPadVal, ModifierSource, PatchSource, PatternNote, PatternVal, Relayout,
+    Value, record_to_sample_zone, resolve_param_idx,
 };
 use crate::lyrics::{LyricMismatch, align_lyrics, foreign_lyric_words};
 use crate::memo::{BodyMemo, BodySite, CompileMemo, PatchMemo};
@@ -1018,6 +1018,7 @@ fn written_within_form(
 fn report_placement(
     placed: &Placed,
     written: i64,
+    written_bars: Option<usize>,
     span: TickSpan,
     part: &str,
     place: &str,
@@ -1038,7 +1039,10 @@ fn report_placement(
         let issue = BindIssue::MusicPastSection {
             part: part.to_owned(),
             place: place.to_owned(),
-            written_bars: bars.count_before(ScoreTick(span.start.0 + written)),
+            written_bars: written_bars.map_or_else(
+                || bars.count_before(ScoreTick(span.start.0 + written)),
+                |n| n as u32,
+            ),
             place_bars: bars.count_before(span.end),
             notes_lost: placed.dropped_notes,
         };
@@ -1173,8 +1177,22 @@ fn lower_part_decl(
                     item_spans: vec![pat_expr.span; pat.modifiers.len()],
                 };
                 for (span, place, scope) in places {
-                    // A `drums { }` value takes the meters of the bars it is placed in.
-                    let relaid = eval.relayout_drums_at(&pat, spine, &p.name.name, span.start);
+                    // A notation value takes the meters of the bars it is placed in.
+                    let written_bars = pat.notation.bars().map(<[_]>::len);
+                    let relaid = match eval.relayout_at(&pat, spine, &p.name.name, span.start) {
+                        Relayout::Relaid(relaid) => Some(relaid),
+                        Relayout::Same => None,
+                        Relayout::Misaligned { bar } => {
+                            let issue = BindIssue::PatternBarsMisaligned {
+                                part: p.name.name.clone(),
+                                place: place.clone(),
+                                bar,
+                                written_in: eval.default_meter,
+                            };
+                            report(issue, mod_key, pat_expr.span, diagnostics, eval);
+                            None
+                        }
+                    };
                     let pat: &PatternVal = relaid.as_ref().unwrap_or(&*pat);
                     let placement = Placement {
                         part: &p.name.name,
@@ -1188,6 +1206,7 @@ fn lower_part_decl(
                     report_placement(
                         &placed,
                         written,
+                        written_bars,
                         span,
                         &p.name.name,
                         &place,
@@ -1238,7 +1257,7 @@ fn lower_part_decl(
                         gestures,
                         modifiers: pat.modifiers.clone(),
                         scopes: pat.scopes.clone(),
-                        drum_source: Default::default(),
+                        notation: Default::default(),
                     };
                     merge_part_pattern(
                         &mut state.part_patterns,
@@ -3728,7 +3747,7 @@ impl PlacedPattern {
             gestures: self.gestures,
             modifiers: self.modifiers,
             scopes: self.scopes,
-            drum_source: Default::default(),
+            notation: Default::default(),
         }
     }
 }
@@ -3799,6 +3818,7 @@ fn lower_part_body(
             ),
         };
         let issues = std::mem::take(&mut frame.issues);
+        let written_bars = Some(frame.bars.len());
         report_score_issues(issues, mod_key, diagnostics, eval);
         let pat = match read {
             Ok(pat) => pat,
@@ -3821,6 +3841,7 @@ fn lower_part_body(
         report_placement(
             &placed,
             written,
+            written_bars,
             span,
             part_id,
             place,
@@ -3941,7 +3962,7 @@ fn lower_part_body(
         gestures: perf.gestures.clone(),
         modifiers: perf.modifiers.clone(),
         scopes,
-        drum_source: Default::default(),
+        notation: Default::default(),
     };
     pattern.recompute_span_within(form_end(spine));
     let pattern = PlacedPattern {
