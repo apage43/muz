@@ -55,10 +55,17 @@ pub(crate) fn tree(root: &Path) -> io::Result<Vec<(PathBuf, Vec<u8>)>> {
                 }
             } else if path.extension().is_some_and(|ext| ext == "mz") {
                 // A symlinked source counts as the file it names (the store writes through it).
-                let regular =
-                    kind.is_file() || (kind.is_symlink() && fs::metadata(&path)?.is_file());
+                // Errors name the file: a dangling link must not fail the store anonymously.
+                let named = |kind: io::ErrorKind, what: &dyn std::fmt::Display| {
+                    io::Error::new(kind, format!("{}: {what}", path.display()))
+                };
+                let regular = kind.is_file()
+                    || (kind.is_symlink()
+                        && fs::metadata(&path)
+                            .map_err(|e| named(e.kind(), &e))?
+                            .is_file());
                 if !regular {
-                    return Err(io::ErrorKind::InvalidInput.into());
+                    return Err(named(io::ErrorKind::InvalidInput, &"not a regular file"));
                 }
                 files.push(path);
             }

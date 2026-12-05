@@ -167,3 +167,19 @@ fn W_desk_a_track_edit_whose_chain_uses_a_spine_let_still_applies() -> Result<()
     assert!(fs::read_to_string(root.join("lead.mz"))?.contains("-> band_bus @ -4dB\n"));
     Ok(())
 }
+
+#[test]
+fn W_desk_a_dangling_source_symlink_is_reported_by_name() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    fs::write(root.join("piece.mz"), PIECE)?;
+    symlink(root.join("gone.mz"), root.join("stale.mz"))?;
+    let err = compute_mz_tree_digest(root).unwrap_err();
+    assert!(err.to_string().contains("stale.mz"), "{err}");
+    fs::remove_file(root.join("stale.mz"))?;
+    fs::create_dir(root.join("dir.mz"))?;
+    symlink(root.join("dir.mz"), root.join("linked.mz"))?;
+    let err = compute_mz_tree_digest(root).unwrap_err();
+    assert!(err.to_string().contains("linked.mz"), "{err}");
+    Ok(())
+}
