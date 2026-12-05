@@ -40,6 +40,7 @@ const CASES: &[(&str, &str, &str)] = &[
     ("E0141", "t.mz", "fn f(a) {\n  let b = a\n  -1\n  b\n}\n"),
     ("E0141", "t.mz", "let a = 1\n  * 2\n"),
     ("E0142", "t.mz", "fn f(a, b) { a b }\n"),
+    ("E0143", "t.mz", "let s = score { | b#9:q | }\n"),
 ];
 
 #[test]

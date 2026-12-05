@@ -135,6 +135,26 @@ fn score_numbers_that_do_not_fit_are_reported_not_defaulted() {
 }
 
 #[test]
+fn spellings_that_cross_out_of_the_midi_range_are_reported() {
+    use muz_syntax::parse_scientific_pitch;
+    // Applying the accidental after the octave can leave 0..=127 at the edges.
+    assert_eq!(parse_scientific_pitch("cb-1"), None);
+    assert_eq!(parse_scientific_pitch("b#9"), None);
+    assert_eq!(parse_scientific_pitch("c-1"), Some(0.0));
+    assert_eq!(parse_scientific_pitch("g9"), Some(127.0));
+    for bad in ["cb-1", "b#9", "a9", "c-2"] {
+        let out = p(&format!("let s = score {{ | {bad}:q c4:q | }}\n"));
+        assert_eq!(codes(&out), vec!["E0143"], "{bad}: {:?}", out.diagnostics);
+        assert!(out.diagnostics[0].message.contains(bad));
+    }
+    // Uppercase literals in expressions used to fall back to middle C.
+    let out = p("let hi = G#9\nlet ok = G9\n");
+    assert_eq!(codes(&out), vec!["E0143"], "{:?}", out.diagnostics);
+    let Item::Let(l) = &out.file.items[1] else { panic!() };
+    assert!(matches!(l.value.kind, ExprKind::PitchLit { midi, .. } if midi == 127.0));
+}
+
+#[test]
 fn chord_symbols_c69_and_parenthesized_major_seventh() {
     use muz_syntax::parse_chord_spec;
     // `C69` is C6/9, not C6 plus a dominant ninth (which added a minor seventh).

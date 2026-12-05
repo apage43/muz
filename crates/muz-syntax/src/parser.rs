@@ -3,7 +3,7 @@
 //! Guarantees exact CST losslessness: `parse(path, src).cst.text() == src` for every input.
 
 use crate::ast::*;
-use crate::chord::{parse_chord_spec, parse_key_mode, parse_pitch_class, parse_scientific_pitch};
+use crate::chord::{parse_chord_spec, parse_key_mode, parse_pitch_class, spelled_pitch_number};
 use crate::cst::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity, Meter, VocalMode};
 
@@ -780,6 +780,19 @@ impl<'a> Parser<'a> {
         } else {
             ""
         }
+    }
+
+    /// A pitch's MIDI number, reporting E0143 (and clamping) when the spelling lies outside
+    /// MIDI 0..=127, for example `b#9` or `cb-1`.
+    fn checked_midi(&mut self, number: i32, text: &str, span: ByteSpan) -> f64 {
+        if !(0..=127).contains(&number) {
+            let msg = format!(
+                "pitch `{text}` is MIDI note {number}, outside the playable range `c-1` (0) to `g9` (127)"
+            );
+            // Outside `score` / `drums` blocks the budget is unlimited.
+            self.modal_error("E0143", span, msg);
+        }
+        f64::from(number.clamp(0, 127))
     }
 
     /// True when the token at `start` is the first on its line and is a keyword that begins
@@ -2816,9 +2829,10 @@ impl<'a> Parser<'a> {
         // Scientific pitch: `[a-gA-G][#b]?-?[0-9]`
         if let Some(len) = scan_any_pitch_lit(rem) {
             let text = rem[..len].to_owned();
-            if let Some(midi) = parse_scientific_pitch(&text) {
+            if let Some(number) = spelled_pitch_number(&text) {
                 self.pos += len;
                 let tok = self.push_token(SyntaxKind::PitchLit, s, self.pos);
+                let midi = self.checked_midi(number, &text, tok.span);
                 return Some(PitchAtom::Scientific {
                     text,
                     midi,
@@ -4050,7 +4064,9 @@ impl<'a> Parser<'a> {
             }
             SyntaxKind::PitchLit => {
                 let tok = self.bump_normal()?;
-                let midi = parse_scientific_pitch(&tok.text).unwrap_or(60.0);
+                // The lexer only produces well-formed spellings, so the number always exists.
+                let number = spelled_pitch_number(&tok.text).unwrap_or(60);
+                let midi = self.checked_midi(number, &tok.text, tok.span);
                 Some(Expr {
                     kind: ExprKind::PitchLit {
                         text: tok.text,

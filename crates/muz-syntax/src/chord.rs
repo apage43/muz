@@ -64,8 +64,17 @@ pub const fn pitch_class_from_semitone(st: u8) -> PitchClass {
 /// Parses a scientific pitch literal such as `e4`, `f#5`, `bb3`, `G3`, `c-1` into MIDI note number.
 ///
 /// The accidental is applied after the octave, so `b#4` is 72 (the C above `b4`) and `cb4`
-/// is 59 (the B below `c4`), matching written notation.
+/// is 59 (the B below `c4`), matching written notation. Pitches outside MIDI 0..=127
+/// (`c-1` to `g9`) are `None`.
 pub fn parse_scientific_pitch(s: &str) -> Option<f64> {
+    spelled_pitch_number(s)
+        .filter(|m| (0..=127).contains(m))
+        .map(f64::from)
+}
+
+/// The note number of a well-formed scientific pitch spelling, which may fall outside the
+/// MIDI range (`cb-1` is -1, `b#9` is 132).
+pub(crate) fn spelled_pitch_number(s: &str) -> Option<i32> {
     let (semitone, consumed) = parse_spelled_semitone(s)?;
     let rest = &s[consumed..];
     if rest.is_empty() {
@@ -75,7 +84,7 @@ pub fn parse_scientific_pitch(s: &str) -> Option<f64> {
     if !(-2..=10).contains(&octave) {
         return None;
     }
-    Some(((octave + 1) * 12 + semitone as i32) as f64)
+    Some((octave + 1) * 12 + i32::from(semitone))
 }
 
 /// Parses a key mode name (case-insensitive) into `muz_types::KeyMode`.
