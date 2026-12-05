@@ -12,13 +12,14 @@ use crate::eval::{
     record_to_sample_zone, resolve_param_idx,
 };
 use crate::lyrics::{LyricMismatch, align_lyrics, foreign_lyric_words};
+use crate::memo::{BodyMemo, BodySite, CompileMemo, PatchMemo};
 use crate::perf_meta::{CheckAssertionResult, ModifierError, PartPerformanceData, PerformModifier};
 use crate::score_lower::{
     self, BarGrid, BarLines, Placed, Placement, ScoreFrame, ScoreIssue, ScoreIssueKind,
 };
 use crate::{PartScore, PitchSpec, ScoreEvent, ToneAtom};
 use muz_sema::{
-    CompiledPatch, DimType, ModuleAnalysis, PatchExternData, PatchTableValue, QueryDb,
+    CompiledPatch, DimType, ModuleAnalysis, PatchExternData, PatchTableValue,
     builtin_device_specs,
 };
 use muz_syntax::*;
@@ -144,7 +145,6 @@ pub struct CompiledWorkspace {
     pub patches: BTreeMap<String, CompiledPatch>,
     pub assets: BTreeMap<String, String>,
     pub sources: BTreeMap<PathBuf, String>,
-    pub query_db: QueryDb,
 }
 
 impl CompiledWorkspace {
@@ -188,6 +188,14 @@ impl CompiledWorkspace {
 
 /// Compiles a `.mz` file or multi-file piece directory using spine-first isolation.
 pub fn compile_target(path: &Path) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
+    compile_target_with(path, &mut CompileMemo::default())
+}
+
+/// [`compile_target`] reading and filling `memo` (see [`crate::CompileSession`]).
+pub(crate) fn compile_target_with(
+    path: &Path,
+    memo: &mut CompileMemo,
+) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
     let canonical_target = path.to_path_buf();
 
@@ -270,11 +278,21 @@ pub fn compile_target(path: &Path) -> Result<CompiledWorkspace, Vec<Diagnostic>>
         loaded_files,
         sources,
         import_map,
+        memo,
     )
 }
 
 /// Compiles an in-memory `.mz` source string directly into a `CompiledWorkspace`.
 pub fn compile_source_str(file: &str, src: &str) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
+    compile_source_str_with(file, src, &mut CompileMemo::default())
+}
+
+/// [`compile_source_str`] reading and filling `memo`.
+pub(crate) fn compile_source_str_with(
+    file: &str,
+    src: &str,
+    memo: &mut CompileMemo,
+) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
     let pb = PathBuf::from(file);
     let root_dir = pb
         .parent()
@@ -283,7 +301,7 @@ pub fn compile_source_str(file: &str, src: &str) -> Result<CompiledWorkspace, Ve
         .to_path_buf();
     let mut sources = BTreeMap::new();
     sources.insert(pb.clone(), src.to_owned());
-    compile_loaded_sources(root_dir, pb.clone(), vec![pb], sources)
+    compile_loaded_sources_with(root_dir, pb.clone(), vec![pb], sources, memo)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -578,12 +596,30 @@ pub(crate) fn compile_loaded_sources(
     loaded_files: Vec<PathBuf>,
     sources: BTreeMap<PathBuf, String>,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
+    compile_loaded_sources_with(
+        root_dir,
+        target_path,
+        loaded_files,
+        sources,
+        &mut CompileMemo::default(),
+    )
+}
+
+/// [`compile_loaded_sources`] reading and filling `memo`.
+pub(crate) fn compile_loaded_sources_with(
+    root_dir: PathBuf,
+    target_path: PathBuf,
+    loaded_files: Vec<PathBuf>,
+    sources: BTreeMap<PathBuf, String>,
+    memo: &mut CompileMemo,
+) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
     compile_loaded_sources_with_imports(
         root_dir,
         target_path,
         loaded_files,
         sources,
         BTreeMap::new(),
+        memo,
     )
 }
 
@@ -606,18 +642,34 @@ fn compile_loaded_sources_with_imports(
     loaded_files: Vec<PathBuf>,
     sources: BTreeMap<PathBuf, String>,
     import_map: BTreeMap<(PathBuf, String), PathBuf>,
+    memo: &mut CompileMemo,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
-    let spawned = std::thread::Builder::new()
-        .name("mz-eval".to_owned())
-        .stack_size(DEEP_EVAL_STACK_BYTES)
-        .spawn({
-            let target_path = target_path.clone();
-            move || compile_on_this_thread(root_dir, target_path, loaded_files, sources, import_map)
-        });
-    match spawned {
-        Ok(handle) => handle
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+    // A scoped thread, so the compile can borrow `memo`; the caller waits for it.
+    let result = std::thread::scope(|scope| {
+        let spawned = std::thread::Builder::new()
+            .name("mz-eval".to_owned())
+            .stack_size(DEEP_EVAL_STACK_BYTES)
+            .spawn_scoped(scope, {
+                let target_path = target_path.clone();
+                move || {
+                    compile_on_this_thread(
+                        root_dir,
+                        target_path,
+                        loaded_files,
+                        sources,
+                        import_map,
+                        memo,
+                    )
+                }
+            });
+        spawned.map(|handle| {
+            handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    });
+    match result {
+        Ok(compiled) => compiled,
         Err(e) => Err(vec![io_diag(
             &target_path,
             format!("could not start the evaluation thread: {e}"),
@@ -631,8 +683,9 @@ fn compile_on_this_thread(
     loaded_files: Vec<PathBuf>,
     sources: BTreeMap<PathBuf, String>,
     import_map: BTreeMap<(PathBuf, String), PathBuf>,
+    memo: &mut CompileMemo,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
-    let pass = |main_bars: Option<u32>| {
+    let mut pass = |main_bars: Option<u32>| {
         compile_pass(
             &root_dir,
             &target_path,
@@ -640,6 +693,7 @@ fn compile_on_this_thread(
             &sources,
             &import_map,
             main_bars,
+            memo,
         )
     };
     match pass(None)? {
@@ -1019,6 +1073,7 @@ fn lower_part_decl(
     spine: &FormSpine,
     eval: &mut Evaluator,
     diagnostics: &mut Vec<Diagnostic>,
+    bodies: &mut BodyMemo,
 ) {
     let vm = part_kind_to_voice_mode(&p.kind);
     let level = section_level(p.section.as_ref());
@@ -1247,21 +1302,35 @@ fn lower_part_decl(
             .or(covered.first().map(|s| s.meter))
             .unwrap_or(Meter { beats: 4, unit: 4 });
         let mut written = span.start;
-        let lowered = lower_part_body(
-            &p.name.name,
-            &p.body,
-            lyrics.as_ref(),
-            span.start,
-            if open_end { OPEN_END } else { span.end },
-            local_meter,
-            spine,
-            mod_key,
-            eval,
-            &scope,
-            &place,
-            diagnostics,
-            &mut written,
-        );
+        let end = if open_end { OPEN_END } else { span.end };
+        let site = BodySite {
+            file: mod_key,
+            part: &p.name.name,
+            body: &p.body,
+            lyrics: lyrics.as_ref().map(|(text, _)| text.as_str()),
+            start: span.start,
+            end,
+            meter: local_meter,
+            scope: &scope,
+            place: &place,
+        };
+        let lowered = bodies.lower(site, eval, diagnostics, &mut written, |eval, diags, w| {
+            lower_part_body(
+                &p.name.name,
+                &p.body,
+                lyrics.as_ref(),
+                span.start,
+                end,
+                local_meter,
+                spine,
+                mod_key,
+                eval,
+                &scope,
+                &place,
+                diags,
+                w,
+            )
+        });
         state.written_end = state.written_end.max(written);
         for sec in covered {
             record_section_voice_mode(
@@ -1307,7 +1376,7 @@ fn lower_part_decl(
         perf_entry.tone_meta.extend(lowered.perf.tone_meta);
         perf_entry.gestures.extend(lowered.perf.gestures);
         ringing.extend(lowered.ringing);
-        let mut pat_chunk = lowered.pattern;
+        let mut pat_chunk = lowered.pattern.into_pattern();
         pat_chunk
             .notes
             .retain(|n| !outranked(ScoreTick(n.at_ticks)));
@@ -1334,6 +1403,7 @@ fn apply_override(
     spine: &FormSpine,
     eval: &mut Evaluator,
     diagnostics: &mut Vec<Diagnostic>,
+    bodies: &mut BodyMemo,
 ) {
     let sec = &step.section;
     let (win_start, win_end) = (step.window.start, step.window.end);
@@ -1378,21 +1448,34 @@ fn apply_override(
     for d in clause_errors {
         push_unique(diagnostics, d);
     }
-    let lowered = lower_part_body(
-        &ov.part.name,
-        &ov.body,
-        lyrics.as_ref(),
-        win_start,
-        win_end,
-        local_meter,
-        spine,
-        mod_key,
-        eval,
-        &scope,
-        &step.place,
-        diagnostics,
-        &mut written,
-    );
+    let site = BodySite {
+        file: mod_key,
+        part: &ov.part.name,
+        body: &ov.body,
+        lyrics: lyrics.as_ref().map(|(text, _)| text.as_str()),
+        start: win_start,
+        end: win_end,
+        meter: local_meter,
+        scope: &scope,
+        place: &step.place,
+    };
+    let lowered = bodies.lower(site, eval, diagnostics, &mut written, |eval, diags, w| {
+        lower_part_body(
+            &ov.part.name,
+            &ov.body,
+            lyrics.as_ref(),
+            win_start,
+            win_end,
+            local_meter,
+            spine,
+            mod_key,
+            eval,
+            &scope,
+            &step.place,
+            diags,
+            w,
+        )
+    });
     let ov_opts = lowered.vocal_opts;
     if !ov_opts.is_empty() {
         let enclosing = state
@@ -1472,12 +1555,11 @@ fn apply_override(
     pv_entry
         .notes
         .retain(|n| n.at_ticks < win_start.0 || n.at_ticks >= win_end.0);
-    let notes = lowered
-        .pattern
-        .notes_scoped_into(&mut pv_entry.scopes, Some(clause_source));
+    let pattern = lowered.pattern.into_pattern();
+    let notes = pattern.notes_scoped_into(&mut pv_entry.scopes, Some(clause_source));
     pv_entry.notes.extend(notes);
     pv_entry.notes.sort_by_key(|n| n.at_ticks);
-    pv_entry.gestures.extend(lowered.pattern.gestures);
+    pv_entry.gestures.extend(pattern.gestures);
     pv_entry.recompute_span_within(form_end(spine));
 }
 
@@ -1488,18 +1570,26 @@ fn compile_pass(
     sources: &BTreeMap<PathBuf, String>,
     import_map: &BTreeMap<(PathBuf, String), PathBuf>,
     main_bars: Option<u32>,
+    memo: &mut CompileMemo,
 ) -> Result<PassOutcome, Vec<Diagnostic>> {
-    let mut query_db = QueryDb::new();
+    let CompileMemo {
+        query_db,
+        patches: patch_memo,
+        bodies: body_memo,
+    } = memo;
     let mut diagnostics = Vec::new();
-    let mut analyses: Vec<(PathBuf, ModuleAnalysis)> = Vec::with_capacity(loaded_files.len());
+    let mut analyses: Vec<(PathBuf, &ModuleAnalysis)> = Vec::with_capacity(loaded_files.len());
     let mut patches: BTreeMap<String, CompiledPatch> = BTreeMap::new();
     let mut assets: BTreeMap<String, String> = BTreeMap::new();
 
     for path in loaded_files {
         let src = sources.get(path).map(String::as_str).unwrap_or("");
-        let key = path.to_string_lossy().to_string();
-        let analysis = query_db.set_source(&key, src).clone();
-        diagnostics.extend(analysis.diagnostics.clone());
+        query_db.set_source(path.to_string_lossy(), src);
+    }
+    for path in loaded_files {
+        let key = path.to_string_lossy();
+        let analysis = query_db.get_analysis(&key).expect("analysed above");
+        diagnostics.extend(analysis.diagnostics.iter().cloned());
         for (k, v) in &analysis.patches {
             patches.insert(k.clone(), v.clone());
         }
@@ -1512,6 +1602,7 @@ fn compile_pass(
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
+    body_memo.start_pass(&analyses);
 
     // Pre-scan top-level piece declarations (pure AST scan, no evaluation yet) so
     // `FormSpine` (`section()`, `sections()`, `at()`, `harmony()`) and piece tempo
@@ -1913,6 +2004,7 @@ fn compile_pass(
                     // later binding) is compiled again once that `let` has its value.
                     if !compile_patch_template(
                         &mut eval,
+                        patch_memo,
                         patch_source(pd),
                         analysis.patches.get(&pd.name.name),
                         false,
@@ -1973,6 +2065,7 @@ fn compile_pass(
         for pd in deferred_patches {
             compile_patch_template(
                 &mut eval,
+                patch_memo,
                 patch_source(pd),
                 analysis.patches.get(&pd.name.name),
                 true,
@@ -2225,6 +2318,7 @@ fn compile_pass(
         written_end: ScoreTick::ZERO,
         clips: BTreeMap::new(),
     };
+    body_memo.set_env(&spine, &eval);
     let mut pending_parts: Vec<String> = part_order.clone();
     let mut lowered_parts: BTreeSet<String> = BTreeSet::new();
     let mut done_lets: BTreeSet<NodeKey> = BTreeSet::new();
@@ -2287,6 +2381,7 @@ fn compile_pass(
                     &spine,
                     &mut eval,
                     &mut diagnostics,
+                    body_memo,
                 );
                 publish_part(&name, mod_key, &state, &scopes, &mut eval);
                 ordinal += 1;
@@ -2307,6 +2402,7 @@ fn compile_pass(
                     &spine,
                     &mut eval,
                     &mut diagnostics,
+                    body_memo,
                 );
                 publish_part(&name, mod_key, &state, &scopes, &mut eval);
             }
@@ -2572,7 +2668,6 @@ fn compile_pass(
         patches,
         assets,
         sources: sources.clone(),
-        query_db,
     })))
 }
 
@@ -2581,8 +2676,10 @@ fn compile_pass(
 /// diagnostics are reported only when `report` is set (the last attempt). A failed patch
 /// stays bound to its first-pass compile `first_pass`, without a source, so later uses do
 /// not cascade into further errors; the compile has failed in any case.
+#[allow(clippy::too_many_arguments)]
 fn compile_patch_template(
     eval: &mut Evaluator,
+    patch_memo: &mut PatchMemo,
     source: Rc<PatchSource>,
     first_pass: Option<&CompiledPatch>,
     report: bool,
@@ -2591,7 +2688,21 @@ fn compile_patch_template(
 ) -> bool {
     let name = source.decl.name.clone();
     let module = source.module.clone();
-    let compiled = match eval.compile_patch_source(&source, &[]) {
+    // The tables are evaluated afresh; the lowering against them is memoised.
+    let lowered = eval.patch_compile_inputs(&source, &[]).map(|inputs| {
+        let mut patch_diags = Vec::new();
+        let compiled = patch_memo.compile(
+            &source.module,
+            &source.decl,
+            &source.asset_names,
+            &inputs.consts,
+            &inputs.extern_data,
+            &inputs.instance,
+            &mut patch_diags,
+        );
+        (compiled, patch_diags)
+    });
+    let compiled = match lowered {
         Ok((compiled, patch_diags)) if patch_diags.is_empty() => Some(compiled),
         Ok((_, patch_diags)) => {
             if report {
@@ -3551,18 +3662,44 @@ fn resolve_part_lyrics(
 }
 
 /// What lowering one part body into one place produced.
-struct BodyLowering {
+#[derive(Clone, Debug)]
+pub(crate) struct BodyLowering {
     events: Vec<ScoreEvent>,
     syllables: Vec<crate::SyllableSpan>,
     perf: PartPerformanceData,
     /// The placed notes, published as the part's pattern value.
-    pattern: PatternVal,
+    pub(crate) pattern: PlacedPattern,
     /// The innermost scope of `pattern` that reaches each tone, for tones a spliced
     /// pattern with modifiers of its own brought.
     tone_scopes: BTreeMap<DefId, u32>,
     vocal_opts: VocalSynthOptions,
     /// Voicings that ring on past their written length.
     ringing: Vec<DefId>,
+}
+
+/// The pattern value of one lowered part body: a [`PatternVal`] read from no
+/// `drums { }` value, so a [`crate::CompileSession`] can keep it (and move it to the
+/// compile thread) with the rest of the lowering.
+#[derive(Clone, Debug)]
+pub(crate) struct PlacedPattern {
+    pub(crate) notes: Vec<PatternNote>,
+    span_ticks: i64,
+    gestures: Vec<crate::perf_meta::ScoreGesture>,
+    modifiers: Vec<PerformModifier>,
+    scopes: Vec<crate::eval::PatternScope>,
+}
+
+impl PlacedPattern {
+    fn into_pattern(self) -> PatternVal {
+        PatternVal {
+            notes: self.notes,
+            span_ticks: self.span_ticks,
+            gestures: self.gestures,
+            modifiers: self.modifiers,
+            scopes: self.scopes,
+            drum_source: Default::default(),
+        }
+    }
 }
 
 /// Lowers a part body (its `score`, `drums`, `lyrics` and `with`) into the
@@ -3773,6 +3910,13 @@ fn lower_part_body(
         drum_source: Default::default(),
     };
     pattern.recompute_span_within(form_end(spine));
+    let pattern = PlacedPattern {
+        notes: pattern.notes,
+        span_ticks: pattern.span_ticks,
+        gestures: pattern.gestures,
+        modifiers: pattern.modifiers,
+        scopes: pattern.scopes,
+    };
 
     BodyLowering {
         events,

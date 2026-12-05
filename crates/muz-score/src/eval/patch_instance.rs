@@ -6,7 +6,7 @@
 use super::{EvalErrorKind, Evaluator, Value};
 use crate::compiler::{extract_patch_extern_data, table_value_of};
 use muz_sema::{
-    CompiledPatch, ComputedTable, DimType, PatchInstance, PatchInstanceValue,
+    CompiledPatch, ComputedTable, DimType, PatchExternData, PatchInstance, PatchInstanceValue,
     compile_patch_instance, computed_tables, patch_diagnostic_code, referenced_roots, table_lets,
 };
 use muz_syntax::{ExprKind, PatchDecl, Stmt};
@@ -21,6 +21,13 @@ pub struct PatchSource {
     pub decl: PatchDecl,
     /// Asset names declared in that module.
     pub asset_names: BTreeSet<String>,
+}
+
+/// What one patch instance compile reads (see [`Evaluator::patch_compile_inputs`]).
+pub(crate) struct PatchCompileInputs {
+    pub consts: BTreeMap<String, (f64, DimType)>,
+    pub extern_data: PatchExternData,
+    pub instance: PatchInstance,
 }
 
 /// Spans of the arguments of one call.
@@ -110,6 +117,29 @@ impl Evaluator {
         source: &PatchSource,
         given: &[GivenArg],
     ) -> Result<(CompiledPatch, Vec<Diagnostic>), String> {
+        let inputs = self.patch_compile_inputs(source, given)?;
+        let mut diags = Vec::new();
+        let compiled = compile_patch_instance(
+            &source.module,
+            &source.decl,
+            &source.asset_names,
+            &inputs.consts,
+            &inputs.extern_data,
+            &inputs.instance,
+            &mut diags,
+        );
+        Ok((compiled, diags))
+    }
+
+    /// What compiling the instance of `source` with constructor values `given` reads:
+    /// the module constants and tables, the computed tables evaluated for this
+    /// instance, and the call-site values. An `Err` is an evaluation failure while
+    /// computing one of its tables.
+    pub(crate) fn patch_compile_inputs(
+        &mut self,
+        source: &PatchSource,
+        given: &[GivenArg],
+    ) -> Result<PatchCompileInputs, String> {
         let decl = &source.decl;
         let mut instance = PatchInstance::default();
         let mut locals: BTreeMap<String, Value> = BTreeMap::new();
@@ -206,17 +236,11 @@ impl Evaluator {
             }
         }
 
-        let mut diags = Vec::new();
-        let compiled = compile_patch_instance(
-            &source.module,
-            decl,
-            &source.asset_names,
-            &consts,
-            &extern_data,
-            &instance,
-            &mut diags,
-        );
-        Ok((compiled, diags))
+        Ok(PatchCompileInputs {
+            consts,
+            extern_data,
+            instance,
+        })
     }
 
     /// Evaluates into `locals` the patch-local constant `let`s that the computed table

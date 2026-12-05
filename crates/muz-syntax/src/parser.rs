@@ -27,6 +27,11 @@ pub fn check_extension_and_legacy_guard(path: &str, src: &str) -> Vec<Diagnostic
                 .to_owned(),
         });
     }
+    // Lexing the whole file again is a large share of a parse; skip it when neither name
+    // occurs in the text at all.
+    if !src.contains("phrase") && !src.contains("drum_grid") {
+        return out;
+    }
     // Work on the token stream so comments, string contents and user functions whose names
     // merely end in `phrase` are never flagged.
     let lexer = Parser::new(path, src);

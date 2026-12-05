@@ -1,12 +1,15 @@
 //! Line-shift-invariant semantic query database (`QueryDb`), dimensional expression
 //! checker, and static effect (`pure`, `asset`, `seed`) analyzer.
 
-use crate::hash::{combine_hashes, hash_item, item_identity, module_def_id, structural_def_id};
+use crate::hash::{
+    Fingerprint, combine_hashes, item_fingerprint, item_identity, module_def_id, structural_def_id,
+};
 use crate::patch::{CompiledPatch, compile_patch, expr_dotted_name};
 use crate::types::{DimType, EffectSet, check_add_sub, check_div, check_mul, normalize_unit_value};
 use muz_syntax::*;
 use muz_types::{ByteSpan, DefId, Diagnostic, DiagnosticSeverity, SemanticHash, SourceSpanTable};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Clone, Debug, Default)]
 pub struct ModuleSummary {
@@ -41,17 +44,224 @@ pub struct ModuleAnalysis {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Incremental, line-shift-invariant query database.
+/// A declaration whose analysis was computed rather than taken from the memo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecomputedDecl {
+    pub file: String,
+    pub def_id: DefId,
+    pub kind: String,
+    pub name: String,
+}
+
+/// What a [`QueryDb`] did since the log was last taken.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryLog {
+    /// Files whose text changed and were parsed again, in the order they were set.
+    pub reparsed: Vec<String>,
+    /// Declarations analysed afresh, in the order they were analysed.
+    pub recomputed: Vec<RecomputedDecl>,
+}
+
+/// Long-lived, incremental, line-shift-invariant query database.
 ///
-/// Byte spans live strictly inside `SourceSpanTable`; editing comments, blank lines,
-/// or indentation above any declaration preserves `SemanticHash` and performs **0**
-/// semantic re-evaluations.
+/// Keep one per project and feed it every file on each compile with
+/// [`QueryDb::set_source`]. A file whose text is unchanged is not parsed again. In a
+/// changed file each declaration's analysis is memoised under
+/// `(DefId, SemanticHash, reads)`: its structural identity, its span-free semantic hash,
+/// and the environment entries (module `let`s, `fn` effects, asset names) of the names it
+/// reads. Byte spans are kept apart in the [`SourceSpanTable`]; a memoised analysis stores
+/// its diagnostics relative to the declaration's start and is rebased onto the new
+/// position, so editing comments, blank lines or indentation above a declaration, or
+/// moving it, recomputes nothing and still reports exact spans. A declaration whose text
+/// is unchanged in a file that parses cleanly also keeps its fingerprint without walking
+/// its syntax tree again.
+///
+/// The result of every `set_source` equals what a fresh database computes for the same
+/// text. The memo keeps the entries the current text of each file uses, so it stays
+/// bounded by the size of the project.
 #[derive(Clone, Debug, Default)]
 pub struct QueryDb {
-    sources: BTreeMap<String, String>,
-    analyses: BTreeMap<String, ModuleAnalysis>,
-    decl_cache: BTreeMap<(DefId, SemanticHash, SemanticHash), DeclAnalysis>,
+    files: BTreeMap<String, FileEntry>,
     re_evals: u64,
+    log: QueryLog,
+    /// Bumped by [`QueryDb::start_generation`]; each file remembers the last one it was set in.
+    generation: u64,
+}
+
+#[derive(Clone, Debug)]
+struct FileEntry {
+    generation: u64,
+    source: String,
+    analysis: ModuleAnalysis,
+    memo: FileMemo,
+}
+
+/// What one file's analysis keeps for the next version of its text.
+#[derive(Clone, Debug, Default)]
+struct FileMemo {
+    decls: HashMap<DeclKey, MemoDecl>,
+    /// Fingerprint of each declaration by a hash of its exact text. Kept only from a parse
+    /// without diagnostics, where a declaration's syntax tree (spans relative to its
+    /// start) is a function of its text.
+    fingerprints: HashMap<u64, Fingerprint>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DeclKey {
+    def_id: DefId,
+    semantic_hash: SemanticHash,
+    /// Hash of the environment entries of every name the declaration reads.
+    reads: u64,
+}
+
+/// A memoised declaration analysis, independent of where the declaration sits.
+#[derive(Clone, Debug)]
+struct MemoDecl {
+    /// The analysis with an empty `diagnostics` list.
+    analysis: DeclAnalysis,
+    diagnostics: RelocatableDiagnostics,
+}
+
+impl MemoDecl {
+    fn new(fresh: &DeclAnalysis, item_span: ByteSpan, layout: u64) -> Option<Self> {
+        let diagnostics = RelocatableDiagnostics::capture(&fresh.diagnostics, item_span, layout)?;
+        let mut analysis = fresh.clone();
+        analysis.diagnostics.clear();
+        Some(Self {
+            analysis,
+            diagnostics,
+        })
+    }
+
+    fn replay(&self, item_span: ByteSpan, layout: u64) -> Option<DeclAnalysis> {
+        let diagnostics = self.diagnostics.replay(item_span, layout)?;
+        let mut out = self.analysis.clone();
+        if let Some(patch) = out.patch.as_mut() {
+            // A compiled patch maps each instruction to its source span, so it is reused
+            // only where those spans land exactly.
+            if !self.diagnostics.same_layout(layout) {
+                return None;
+            }
+            patch.relocate_to(item_span.start);
+        }
+        out.diagnostics = diagnostics;
+        Some(out)
+    }
+}
+
+/// The diagnostics of one declaration, stored relative to the declaration's start so a
+/// memoised result can report them at the declaration's new position.
+///
+/// They are replayed only where they land exactly: on a declaration with the same layout
+/// fingerprint (see [`crate::hash::Fingerprint::layout`]), so the same spans relative to
+/// its start. A declaration without diagnostics replays anywhere.
+#[derive(Clone, Debug, Default)]
+pub struct RelocatableDiagnostics {
+    items: Vec<RelocatableDiagnostic>,
+    layout: u64,
+    /// Set when a diagnostic has no span (`0..0`): replayed only at the very same place.
+    pinned: Option<ByteSpan>,
+}
+
+#[derive(Clone, Debug)]
+struct RelocatableDiagnostic {
+    diagnostic: Diagnostic,
+    /// Span relative to the declaration's start; `None` keeps the span as written.
+    relative: Option<(u32, u32)>,
+}
+
+impl RelocatableDiagnostics {
+    /// Captures `diagnostics` of the declaration at `decl_span` with layout `layout`.
+    /// `None` when one points outside the declaration: such a result depends on other
+    /// text and must not be replayed.
+    pub fn capture(diagnostics: &[Diagnostic], decl_span: ByteSpan, layout: u64) -> Option<Self> {
+        let mut pinned = None;
+        let mut items = Vec::with_capacity(diagnostics.len());
+        for d in diagnostics {
+            let relative = if d.span == ByteSpan::default() {
+                pinned = Some(decl_span);
+                None
+            } else if d.span.start >= decl_span.start && d.span.end <= decl_span.end {
+                Some((d.span.start - decl_span.start, d.span.end - decl_span.start))
+            } else {
+                return None;
+            };
+            items.push(RelocatableDiagnostic {
+                diagnostic: d.clone(),
+                relative,
+            });
+        }
+        Some(Self {
+            items,
+            layout,
+            pinned,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// True when the declaration had layout `layout` when these were captured.
+    pub fn same_layout(&self, layout: u64) -> bool {
+        self.layout == layout
+    }
+
+    /// The diagnostics for the declaration now at `decl_span` with layout `layout`, or
+    /// `None` when they cannot be placed exactly there.
+    pub fn replay(&self, decl_span: ByteSpan, layout: u64) -> Option<Vec<Diagnostic>> {
+        if !self.items.is_empty() && layout != self.layout {
+            return None;
+        }
+        if self.pinned.is_some_and(|at| at != decl_span) {
+            return None;
+        }
+        Some(
+            self.items
+                .iter()
+                .map(|m| {
+                    let mut d = m.diagnostic.clone();
+                    if let Some((s, e)) = m.relative {
+                        d.span = ByteSpan {
+                            start: decl_span.start + s,
+                            end: decl_span.start + e,
+                        };
+                    }
+                    d
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Hash of what the analysis of a declaration reading `reads` can look up: membership
+/// in the module's asset names, the `let` binding (and any `name.`-prefixed one), and the
+/// `fn` effect of each name.
+fn reads_hash(
+    reads: &BTreeSet<String>,
+    asset_names: &BTreeSet<String>,
+    bindings: &BTreeMap<String, (f64, DimType, EffectSet)>,
+    fn_effects: &BTreeMap<String, EffectSet>,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    for name in reads {
+        name.hash(&mut h);
+        asset_names.contains(name).hash(&mut h);
+        let prefixed = (format!("{name}."), format!("{name}/"));
+        let found = bindings
+            .get_key_value(name.as_str())
+            .into_iter()
+            .chain(bindings.range(prefixed.0..prefixed.1));
+        for (k, (v, d, e)) in found {
+            k.hash(&mut h);
+            v.to_bits().hash(&mut h);
+            d.hash(&mut h);
+            e.hash(&mut h);
+        }
+        0xFFu8.hash(&mut h);
+        fn_effects.get(name).hash(&mut h);
+    }
+    h.finish()
 }
 
 impl QueryDb {
@@ -65,6 +275,7 @@ impl QueryDb {
     }
 
     /// Sets or updates the source text for `file` and incrementally updates its analysis.
+    /// Unchanged text returns the stored analysis without parsing.
     pub fn set_source(
         &mut self,
         file: impl Into<String>,
@@ -72,60 +283,130 @@ impl QueryDb {
     ) -> &ModuleAnalysis {
         let file = file.into();
         let src = src.into();
-        self.sources.insert(file.clone(), src.clone());
-        self.analyze_file(&file, &src);
-        self.analyses.get(&file).expect("analysis inserted")
+        let generation = self.generation;
+        if let Some(entry) = self.files.get_mut(&file)
+            && entry.source == src
+        {
+            entry.generation = generation;
+        } else {
+            self.log.reparsed.push(file.clone());
+            let memo = self.files.remove(&file).map(|e| e.memo).unwrap_or_default();
+            let (analysis, memo) = self.analyze_file(&file, &src, memo);
+            self.files.insert(
+                file.clone(),
+                FileEntry {
+                    generation,
+                    source: src,
+                    analysis,
+                    memo,
+                },
+            );
+        }
+        &self.files[&file].analysis
     }
 
     pub fn get_analysis(&self, file: &str) -> Option<&ModuleAnalysis> {
-        self.analyses.get(file)
+        self.files.get(file).map(|e| &e.analysis)
+    }
+
+    /// The text last set for `file`.
+    pub fn source(&self, file: &str) -> Option<&str> {
+        self.files.get(file).map(|e| e.source.as_str())
+    }
+
+    /// Every file the database holds.
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        self.files.keys().map(String::as_str)
+    }
+
+    /// Forgets `file`, its analysis and its memo.
+    pub fn remove_source(&mut self, file: &str) -> bool {
+        self.files.remove(file).is_some()
+    }
+
+    /// Keeps only the files for which `keep` returns true.
+    pub fn retain_files(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.files.retain(|f, _| keep(f));
+    }
+
+    /// Starts a new generation: files not set again before [`QueryDb::drop_stale_files`]
+    /// are dropped then. A compile session calls this before each compile, so files that
+    /// left the project do not stay in memory.
+    pub fn start_generation(&mut self) {
+        self.generation += 1;
+    }
+
+    /// Drops every file not set since the last [`QueryDb::start_generation`] and returns
+    /// their names. Does nothing when no file was set in this generation (a compile that
+    /// stopped before analysis), so the memo survives a failed load.
+    pub fn drop_stale_files(&mut self) -> Vec<String> {
+        let generation = self.generation;
+        if !self.files.values().any(|e| e.generation == generation) {
+            return Vec::new();
+        }
+        let stale: Vec<String> = self
+            .files
+            .iter()
+            .filter(|(_, e)| e.generation != generation)
+            .map(|(f, _)| f.clone())
+            .collect();
+        for f in &stale {
+            self.files.remove(f);
+        }
+        stale
+    }
+
+    /// Returns and clears what was reparsed and recomputed since the last call.
+    pub fn take_log(&mut self) -> QueryLog {
+        std::mem::take(&mut self.log)
     }
 
     pub fn check_source_once(file: &str, src: &str) -> ModuleAnalysis {
         let mut db = Self::new();
-        db.set_source(file, src).clone()
+        db.set_source(file, src);
+        db.files.remove(file).expect("analysis inserted").analysis
     }
 
-    fn analyze_file(&mut self, file: &str, src: &str) {
+    fn analyze_file(&mut self, file: &str, src: &str, old: FileMemo) -> (ModuleAnalysis, FileMemo) {
         let parsed = parse(file, src);
         let module_id = module_def_id(file);
+        let FileMemo {
+            decls: mut old_memo,
+            fingerprints: old_fingerprints,
+        } = old;
+        // Walking a declaration's syntax tree costs more than hashing its text, and most
+        // declarations of an edited file are unchanged.
+        let clean = parsed.diagnostics.is_empty();
+        let mut fingerprints = HashMap::new();
 
-        // Compute stable structural `DefId`s, span table, and span-stripped item hashes.
+        // Stable structural `DefId`s, the span table, and span-free fingerprints.
         let mut spans = SourceSpanTable::default();
-        let mut seen_counts: BTreeMap<(String, String), u32> = BTreeMap::new();
-        let mut item_meta: Vec<(DefId, SemanticHash, &'static str, String)> =
-            Vec::with_capacity(parsed.file.items.len());
+        let mut seen_counts: BTreeMap<(&'static str, String), u32> = BTreeMap::new();
+        let mut item_meta = Vec::with_capacity(parsed.file.items.len());
         let mut item_hashes = Vec::with_capacity(parsed.file.items.len());
 
         for item in &parsed.file.items {
             let (kind, name) = item_identity(item);
             let occ = seen_counts
-                .entry((kind.to_owned(), name.clone()))
+                .entry((kind, name.clone()))
                 .and_modify(|c| *c += 1)
                 .or_insert(0);
             let def_id = structural_def_id(file, kind, &name, *occ);
-            let sh = hash_item(item);
+            let text = item_text_hash(src, item.span()).filter(|_| clean);
+            let fp = match text.and_then(|t| old_fingerprints.get(&t)) {
+                Some(fp) => fp.clone(),
+                None => item_fingerprint(item),
+            };
+            if let Some(t) = text {
+                fingerprints.insert(t, fp.clone());
+            }
             spans.spans.insert(def_id, item.span());
-            item_meta.push((def_id, sh, kind, name));
-            item_hashes.push(sh);
+            item_hashes.push(fp.semantic_hash);
+            item_meta.push((def_id, fp, kind, name));
         }
 
         let module_hash = combine_hashes(&item_hashes);
 
-        // Fast path: if module `SemanticHash` and parse-error status are unchanged,
-        // update only CST/AST/SourceSpanTable with **0 semantic re-evaluations**!
-        if parsed.diagnostics.is_empty() {
-            if let Some(existing) = self.analyses.get_mut(file) {
-                if existing.summary.semantic_hash == module_hash {
-                    existing.summary.spans = spans;
-                    existing.cst = parsed.cst;
-                    existing.ast = parsed.file;
-                    return;
-                }
-            }
-        }
-
-        // Collect module-header assets & global declarations environment.
         let mut assets = BTreeMap::new();
         let mut asset_names = BTreeSet::new();
         let mut bindings: BTreeMap<String, (f64, DimType, EffectSet)> = BTreeMap::new();
@@ -133,6 +414,7 @@ impl QueryDb {
         let mut patches: BTreeMap<String, CompiledPatch> = BTreeMap::new();
         let mut decls = Vec::with_capacity(parsed.file.items.len());
         let mut all_diagnostics = parsed.diagnostics;
+        let mut memo = HashMap::with_capacity(parsed.file.items.len());
 
         // Pass 1: collect all module-header assets so forward refs work cleanly.
         for item in &parsed.file.items {
@@ -142,58 +424,67 @@ impl QueryDb {
             }
         }
 
-        // Track an incremental environment hash for declaration-level memoization.
-        let mut env_hashes: Vec<SemanticHash> = Vec::new();
-
-        for (item, (def_id, sh, kind, name)) in parsed.file.items.iter().zip(item_meta) {
-            let env_hash = combine_hashes(&env_hashes);
-            let cache_key = (def_id, sh, env_hash);
-
-            let decl_analysis = if let Some(cached) = self.decl_cache.get(&cache_key) {
-                cached.clone()
-            } else {
-                self.re_evals += 1;
-                let fresh = evaluate_item(
-                    file,
-                    item,
-                    def_id,
-                    sh,
-                    kind,
-                    &name,
-                    &asset_names,
-                    &bindings,
-                    &fn_effects,
-                );
-                self.decl_cache.insert(cache_key, fresh.clone());
-                fresh
+        for (item, (def_id, fp, kind, name)) in parsed.file.items.iter().zip(item_meta) {
+            let key = DeclKey {
+                def_id,
+                semantic_hash: fp.semantic_hash,
+                reads: reads_hash(&fp.reads, &asset_names, &bindings, &fn_effects),
+            };
+            let item_span = item.span();
+            let replayed = old_memo
+                .remove(&key)
+                .and_then(|m| m.replay(item_span, fp.layout).map(|d| (d, m)));
+            let decl_analysis = match replayed {
+                Some((analysis, entry)) => {
+                    memo.insert(key, entry);
+                    analysis
+                }
+                None => {
+                    self.re_evals += 1;
+                    self.log.recomputed.push(RecomputedDecl {
+                        file: file.to_owned(),
+                        def_id,
+                        kind: kind.to_owned(),
+                        name: name.clone(),
+                    });
+                    let fresh = evaluate_item(
+                        file,
+                        item,
+                        def_id,
+                        fp.semantic_hash,
+                        kind,
+                        &name,
+                        &asset_names,
+                        &bindings,
+                        &fn_effects,
+                    );
+                    if let Some(entry) = MemoDecl::new(&fresh, item_span, fp.layout) {
+                        memo.insert(key, entry);
+                    }
+                    fresh
+                }
             };
 
-            // Update rolling environment for downstream items.
+            // Update the rolling environment for downstream items.
             match item {
                 Item::Let(ld) => {
                     // NaN: value not known in this pass (see `compile_patch`).
                     let val = eval_scalar_hint(&ld.value, &bindings).unwrap_or(f64::NAN);
                     let dim = decl_analysis.dim_type.unwrap_or(DimType::Any);
                     bindings.insert(ld.name.name.clone(), (val, dim, decl_analysis.effects));
-                    env_hashes.push(sh);
                 }
                 Item::Fn(fd) => {
                     fn_effects.insert(fd.name.name.clone(), decl_analysis.effects);
-                    env_hashes.push(sh);
-                }
-                Item::Asset(_) => {
-                    env_hashes.push(sh);
                 }
                 Item::Patch(pd) => {
                     if let Some(cp) = &decl_analysis.patch {
                         patches.insert(pd.name.name.clone(), cp.clone());
                     }
-                    env_hashes.push(sh);
                 }
                 _ => {}
             }
 
-            all_diagnostics.extend(decl_analysis.diagnostics.clone());
+            all_diagnostics.extend(decl_analysis.diagnostics.iter().cloned());
             decls.push(decl_analysis);
         }
 
@@ -214,8 +505,22 @@ impl QueryDb {
             fn_effects,
             diagnostics: all_diagnostics,
         };
-        self.analyses.insert(file.to_owned(), analysis);
+        (
+            analysis,
+            FileMemo {
+                decls: memo,
+                fingerprints,
+            },
+        )
     }
+}
+
+/// Hash of the text a declaration spans, or `None` when the span is not in `src`.
+fn item_text_hash(src: &str, span: ByteSpan) -> Option<u64> {
+    let text = src.get(span.start as usize..span.end as usize)?;
+    let mut h = DefaultHasher::new();
+    h.write(text.as_bytes());
+    Some(h.finish())
 }
 
 #[allow(clippy::too_many_arguments)]

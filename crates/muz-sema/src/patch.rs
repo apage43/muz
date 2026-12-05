@@ -74,6 +74,20 @@ pub struct CompiledPatch {
 pub const MAX_DELAY_READ_S: f64 = 10.0;
 
 impl CompiledPatch {
+    /// Moves the source spans to the same declaration text now starting at `decl_start`.
+    pub fn relocate_to(&mut self, decl_start: u32) {
+        let delta = i64::from(decl_start) - i64::from(self.span.start);
+        if delta == 0 {
+            return;
+        }
+        let shift = |s: &mut ByteSpan| {
+            s.start = (i64::from(s.start) + delta) as u32;
+            s.end = (i64::from(s.end) + delta) as u32;
+        };
+        shift(&mut self.span);
+        self.op_spans.iter_mut().for_each(shift);
+    }
+
     /// True if parameter `id` is read in a compile-time operator slot.
     pub fn is_compile_time_param(&self, id: &str) -> bool {
         self.compile_time_params.contains(id)

@@ -6,7 +6,10 @@ pub mod patch;
 pub mod query;
 pub mod types;
 
-pub use hash::{combine_hashes, hash_item, item_identity, module_def_id, structural_def_id};
+pub use hash::{
+    Fingerprint, combine_hashes, fingerprint_of, hash_item, item_fingerprint, item_identity,
+    module_def_id, semantic_hash_of, structural_def_id,
+};
 pub use patch::{
     ArgDim, CompiledPatch, ComputedTable, MAX_DELAY_READ_S, PATCH_DIAGNOSTIC_CODES, PatchError,
     PatchErrorKind, PatchExternData, PatchInstance, PatchInstanceValue, PatchTableValue,
@@ -14,7 +17,10 @@ pub use patch::{
     compile_patch_with_extern, computed_tables, expr_dotted_name, patch_diagnostic_code,
     referenced_roots, table_lets,
 };
-pub use query::{DeclAnalysis, ModuleAnalysis, ModuleSummary, QueryDb};
+pub use query::{
+    DeclAnalysis, ModuleAnalysis, ModuleSummary, QueryDb, QueryLog, RecomputedDecl,
+    RelocatableDiagnostics,
+};
 pub use types::{
     DimType, EffectSet, builtin_device_specs, check_add_sub, check_div, check_mul,
     normalize_unit_value, resolve_builtin_type_id,
