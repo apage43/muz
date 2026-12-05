@@ -759,19 +759,43 @@ impl CollaborationStore {
             ChangeStatus::Applied | ChangeStatus::Staged => StoreError::NotStaged { id },
         }
     }
+    /// The record's compile entry relative to the root: a `.mz` file, or a directory compiled as
+    /// one project (`.` is the root itself, returned as an empty path).
     fn check_target_file(&self, record: &ChangeRecord) -> Result<Option<PathBuf>> {
         let Some(file) = &record.target_file else {
             return Ok(None);
         };
-        let rel = PathBuf::from(file);
-        let ok = rel.components().all(|c| matches!(c, Component::Normal(_)))
-            && rel.extension().is_some_and(|e| e == "mz")
-            && !rel.starts_with(".muzdesk")
-            && self.root.join(&rel).is_file();
+        let rel: PathBuf = if file == "." || file == "./" {
+            PathBuf::new()
+        } else {
+            PathBuf::from(file)
+        };
+        let normal = rel.components().all(|c| match c {
+            Component::Normal(name) => !name.as_encoded_bytes().starts_with(b"."),
+            _ => false,
+        });
+        let abs = self.root.join(&rel);
+        let ok = normal
+            && if rel.extension().is_some_and(|e| e == "mz") {
+                abs.is_file()
+            } else {
+                abs.is_dir()
+            };
         if !ok {
             return Err(StoreError::TargetFile { file: file.clone() }.into());
         }
-        Ok(Some(rel))
+        Ok(Some(rel.components().collect()))
+    }
+
+    /// The compile entry for `change`: its target, or for older records without one the root
+    /// directory when it is a spine-first project (`spine.mz` at the root), so buses declared
+    /// in the spine see the tracks that feed them from other files.
+    fn entry_for(&self, change: &ChangeRecord) -> Result<Option<PathBuf>> {
+        match self.check_target_file(change)? {
+            Some(rel) => Ok(Some(rel)),
+            None if self.root.join("spine.mz").is_file() => Ok(Some(PathBuf::new())),
+            None => Ok(None),
+        }
     }
     /// Read a staged record, refusing ids that are superseded, discarded or unknown.
     fn staged(&self, state: &State, id: &str) -> Result<(ChangeRecord, String)> {
@@ -904,8 +928,10 @@ impl CollaborationStore {
     }
 
     fn resolve(&self, files: &[(PathBuf, Vec<u8>)], change: &ChangeRecord) -> Result<Vec<Update>> {
-        let target = self.check_target_file(change)?;
-        if let Some(rel) = &target {
+        let target = self.entry_for(change)?;
+        if let Some(rel) = &target
+            && rel.extension().is_some_and(|e| e == "mz")
+        {
             ensure!(
                 files.iter().any(|(p, _)| p == rel),
                 StoreError::TargetFile {
@@ -913,8 +939,8 @@ impl CollaborationStore {
                 }
             );
         }
-        // Compile contexts by entry file: the record's target, or (older records) each anchor
-        // file compiled as its own entry.
+        // Compile contexts by entry: the record's target (or the root of a spine-first project),
+        // or (older records elsewhere) each anchor file compiled as its own entry.
         let mut contexts: BTreeMap<PathBuf, CompiledWorkspace> = BTreeMap::new();
         let candidates: Vec<&PathBuf> = match &target {
             Some(rel) => {
@@ -1085,3 +1111,8 @@ impl CollaborationStore {
 #[allow(non_snake_case)]
 #[path = "D_store_lens_store.rs"]
 mod D_store_lens_store;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+#[path = "D_store_lens_verify.rs"]
+mod D_store_lens_verify;

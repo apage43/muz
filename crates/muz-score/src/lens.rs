@@ -453,11 +453,11 @@ pub fn put_param_checked(
             let binding = topology.and_then(|t| t.buses.iter().find(|b| b.bus_id == root));
             match sub {
                 None => {
-                    let anchor = bus
-                        .output_bus
-                        .as_ref()
-                        .map(|b| b.span.end)
-                        .or_else(|| bus.inserts.last().map(|e| e.span.end));
+                    let anchor = bus.output_bus.as_ref().map(|b| b.span.end).or_else(|| {
+                        bus.inserts
+                            .last()
+                            .map(|e| after_insert_list(src, e.span.end))
+                    });
                     let current = binding.map(|b| (b.gain_db, b.pan));
                     ctx.fader(bus.gain_db.as_ref(), bus.pan.as_ref(), anchor, current)?
                 }
@@ -567,6 +567,27 @@ pub fn bus_owner(topology: &SessionTopology, bus_id: &str) -> ControlOwner {
 struct Splice {
     span: ByteSpan,
     text: String,
+}
+
+/// The parser unwraps a bracketed insert list (`[a, b]`) into its elements, so the last insert
+/// can end inside the brackets. Returns the position after the closing `]` when one follows
+/// (past whitespace, commas and line comments), else `end`.
+fn after_insert_list(src: &str, end: u32) -> u32 {
+    let bytes = src.as_bytes();
+    let mut i = end as usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' | b',' => i += 1,
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b']' => return (i + 1) as u32,
+            _ => break,
+        }
+    }
+    end
 }
 
 fn insert_at(pos: u32, text: String) -> Splice {
@@ -1826,3 +1847,8 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 #[allow(non_snake_case)]
 #[path = "D_store_lens_lens.rs"]
 mod D_store_lens_lens;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+#[path = "D_store_lens_verify.rs"]
+mod D_store_lens_verify;

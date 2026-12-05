@@ -600,8 +600,9 @@ impl SketchRoll {
         self.to_change_record_for(ulid, base_revision, base_tree_digest, summary, None)
     }
 
-    /// [`Self::to_change_record`] anchored to `target_file`, the entry `.mz` file (relative to
-    /// the collaboration root) whose compile this roll was hydrated from.
+    /// [`Self::to_change_record`] anchored to `target_file`, the entry `.mz` file or project
+    /// directory (relative to the collaboration root, `.` for the root) whose compile this roll
+    /// was hydrated from.
     pub fn to_change_record_for(
         &self,
         ulid: impl Into<String>,
