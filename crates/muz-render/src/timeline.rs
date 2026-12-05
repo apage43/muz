@@ -14,12 +14,7 @@ pub const TAIL_SILENCE_PEAK: f32 = 0.000_031_622_777; // -90 dBFS
 
 /// First frame after the form (the end of its last section, rounded up).
 pub fn song_end_frame(topo: &SessionTopology, sample_rate: u32) -> u64 {
-    let end_tick = topo
-        .spine
-        .sections
-        .last()
-        .map_or(muz_types::ScoreTick::ZERO, |s| s.span.end);
-    (topo.spine.ticks_to_seconds(end_tick).0 * f64::from(sample_rate)).ceil() as u64
+    muz_graph::form_end_frame(&topo.spine, sample_rate)
 }
 
 /// The piece's `tail` declaration, when finite and non-negative.

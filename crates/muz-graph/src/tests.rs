@@ -162,12 +162,11 @@ fn section_checkpoint_restores_delay_and_kernel_state() {
     let t = session();
     let full = executor(&t).render(&t.spine, 1024, 0, 1024, |_, _| vec![], None);
     let mut running = executor(&t);
-    let plan = running
-        .graph()
-        .plan_section_render(&t.spine, "1", 1024, false)
-        .unwrap();
-    let (boundary, digest) = plan.checkpoints[&NodeId(2)];
-    assert_eq!((boundary, digest), (512, 13));
+    // Section "1" starts on beat 1: frame 512 at 120 bpm and 1024 frames/s.
+    let boundary = crate::plan_section_render(&t.spine, "1", 1024)
+        .unwrap()
+        .start_frame;
+    assert_eq!(boundary, 512);
     running.render(&t.spine, 1024, 0, boundary as usize, |_, _| vec![], None);
     let saved = running.save_checkpoints(1024).unwrap();
     let mut resumed = executor(&t);
@@ -177,36 +176,18 @@ fn section_checkpoint_restores_delay_and_kernel_state() {
     assert_eq!(section.1, full.1[512..]);
 }
 #[test]
-fn horizons_propagate_through_merge() {
-    let t = session();
-    let mut g = CompiledGraph::from_topology(&t).unwrap();
-    g.nodes.get_mut(&NodeId(0)).unwrap().horizon =
-        RenderHorizon::OpaqueCachedStem { input_digest: 31 };
-    g.nodes.get_mut(&NodeId(1)).unwrap().horizon = RenderHorizon::ApproximateAudition {
-        pre_roll_frames: 70,
-        noise_floor_db: -90.,
-    };
-    g.nodes.get_mut(&NodeId(2)).unwrap().horizon = RenderHorizon::ExactFiniteHistory { frames: 40 };
-    assert!(matches!(
-        g.plan_section_render(&t.spine, "1", 1024, false),
-        Err(GraphError::PreviewDisallowedForMaster)
-    ));
-    let p = g.plan_section_render(&t.spine, "1", 1024, true).unwrap();
-    assert_eq!(p.render_from_frame, 512 - 40 - 70);
-    assert_eq!(p.upstream_stems[&NodeId(2)], [(NodeId(0), 31)]);
-}
-
-#[test]
 fn opaque_digest_follows_inputs() {
     let mut t = session();
     t.devices[2].spec.category = DeviceCategory::ExternalPlugin;
     t.devices[2].spec.supports_exact_checkpoint = false;
     let digest = |t: &SessionTopology, seed| {
-        CompiledGraph::from_topology_with_sources(t, &BTreeMap::from([(NodeId(0), seed)]))
-            .unwrap()
-            .plan_section_render(&t.spine, "1", 48000, false)
-            .unwrap()
-            .cached_stems[&NodeId(2)]
+        let graph =
+            CompiledGraph::from_topology_with_sources(t, &BTreeMap::from([(NodeId(0), seed)]))
+                .unwrap();
+        let stems = graph.opaque_stem_nodes();
+        assert_eq!(stems.len(), 1);
+        assert_eq!(stems[0].0, NodeId(2));
+        stems[0].1
     };
     let original = digest(&t, 1);
     assert_ne!(original, digest(&t, 2));

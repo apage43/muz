@@ -12,7 +12,7 @@ use muz_proto::{VocalNoteSegment, VocalSynthRequest};
 use muz_score::{
     CompiledWorkspace, ExpressCurve, PerformModifier, TonePerformanceMeta, resolve_relative_asset,
 };
-use muz_types::{DeviceInstanceSpec, ScoreTick, SessionTopology, VoiceMode};
+use muz_types::{DeviceInstanceSpec, SessionTopology, VoiceMode};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,12 +33,7 @@ pub fn explicit_tail_seconds(topo: &SessionTopology) -> Option<f64> {
 
 /// Song end frame (excluding tail) at `sample_rate`.
 pub fn vocal_song_end_frame(topo: &SessionTopology, sample_rate: u32) -> u64 {
-    let end_tick = topo
-        .spine
-        .sections
-        .last()
-        .map_or(ScoreTick::ZERO, |s| s.span.end);
-    (topo.spine.ticks_to_seconds(end_tick).0 * f64::from(sample_rate)).ceil() as u64
+    muz_graph::form_end_frame(&topo.spine, sample_rate)
 }
 
 /// Canonical total frame length for a vocal track across `mz` CLI and `mz desk`.

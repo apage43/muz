@@ -341,3 +341,47 @@ fn X_kernels_exact_ranges_hold_at_another_block_size() {
         .unwrap();
     assert_eq!(render.start, RangeStart::Beginning);
 }
+
+/// Sections of `bars` 4/4 bars each, back to back at `bpm`.
+fn spine(bars: &[i64], bpm: f64) -> FormSpine {
+    let mut spine = FormSpine::default();
+    let mut start = 0;
+    for (i, &length) in bars.iter().enumerate() {
+        let end = start + length * 4 * CANONICAL_PPQ;
+        spine.sections.push(SectionSpine {
+            id: format!("s{i}"),
+            span: TickSpan {
+                start: ScoreTick(start),
+                end: ScoreTick(end),
+            },
+            meter: Meter { beats: 4, unit: 4 },
+            tempo: TempoCurve::ConstantBpm(bpm),
+            harmony: vec![],
+            meter_changes: vec![],
+        });
+        start = end;
+    }
+    spine
+}
+
+#[test]
+fn X_kernels_the_last_section_ends_on_the_form_end_frame() {
+    // 60 + 2 bars at 100 bpm end at 148.8 s, frame 7,142,400 exactly; the
+    // sum of the section lengths in seconds lands a hair above it.
+    let two = spine(&[60, 2], 100.);
+    let end = two.ticks_to_seconds(two.sections[1].span.end).0;
+    assert!(end * f64::from(RATE) > 7_142_400.);
+    assert_eq!(muz_graph::form_end_frame(&two, RATE), 7_142_400);
+    let last = muz_graph::plan_section_render(&two, "s1", RATE).unwrap();
+    assert_eq!((last.start_frame, last.end_frame), (6_912_000, 7_142_400));
+    assert!(last.ends_form);
+    // The same section followed by another ends where the next one starts.
+    let three = spine(&[60, 2, 2], 100.);
+    let middle = muz_graph::plan_section_render(&three, "s1", RATE).unwrap();
+    let after = muz_graph::plan_section_render(&three, "s2", RATE).unwrap();
+    assert_eq!((middle.end_frame, middle.ends_form), (7_142_400, false));
+    assert_eq!((after.start_frame, after.end_frame), (7_142_400, 7_372_800));
+    // A form end between frames still rounds up.
+    assert_eq!(muz_graph::ceil_frame(1.5 / f64::from(RATE), RATE), 2);
+    assert_eq!(muz_graph::ceil_frame(2. / f64::from(RATE), RATE), 2);
+}

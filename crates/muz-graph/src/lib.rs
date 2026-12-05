@@ -56,7 +56,6 @@ pub enum GraphError {
     UnknownNode(NodeId),
     DuplicateNode(NodeId),
     UnknownSection,
-    PreviewDisallowedForMaster,
     KernelSnapshot(SnapshotError),
     /// `node`'s kernel panicked while processing a block. Its state is no
     /// longer trustworthy, so the executor refuses all further processing.
@@ -120,26 +119,45 @@ pub struct CompiledGraph {
     // Nodes whose horizon digest is derived from the propagated input digest.
     derived_horizons: std::collections::BTreeSet<NodeId>,
 }
-/// Frames and per-node horizons of one section. To render it, pass
-/// `start_frame..end_frame` to [`GraphExecutor::render_exact`] (with the full
-/// render's tail policy when `ends_form`), or to
-/// [`GraphExecutor::render_preview`] for an approximate audition. The
-/// per-node fields describe each horizon's requirement; the exact render
-/// does not start at `render_from_frame`, which only bounds how far back a
-/// cold start would have to begin for nodes with finite history.
-#[derive(Debug, Default)]
+/// The frames of one section. To render it, pass `start_frame..end_frame` to
+/// [`GraphExecutor::render_exact`] (with the full render's tail policy when
+/// `ends_form`), or to [`GraphExecutor::render_preview`] for an approximate
+/// audition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SectionRenderPlan {
+    /// The section's start, rounded to the nearest frame.
     pub start_frame: u64,
     /// Rounded like `start_frame`, except that the section ending the form
-    /// ends on the full render's last frame (`ceil` of the form's length).
+    /// ends on the full render's last frame ([`form_end_frame`]).
     pub end_frame: u64,
     /// Whether this section ends the form, so its render takes the tail.
     pub ends_form: bool,
-    pub render_from_frame: u64,
-    pub node_start_frames: BTreeMap<NodeId, u64>,
-    pub checkpoints: BTreeMap<NodeId, (u64, u64)>,
-    pub cached_stems: BTreeMap<NodeId, u64>,
-    pub upstream_stems: BTreeMap<NodeId, Vec<(NodeId, u64)>>,
+}
+
+/// The first frame at or after `seconds`. A product that lands within a
+/// millionth of a frame of a whole frame is that frame: summing section
+/// lengths in floating point must not push an exact end one frame late.
+pub fn ceil_frame(seconds: f64, sample_rate: u32) -> u64 {
+    let frames = seconds * f64::from(sample_rate);
+    let nearest = frames.round();
+    if (frames - nearest).abs() < 1e-6 {
+        nearest as u64
+    } else {
+        frames.ceil() as u64
+    }
+}
+
+/// First frame after the form: the end of its last section, rounded up with
+/// [`ceil_frame`]. A full render's form ends here, and so does the render of
+/// the section that ends the form.
+pub fn form_end_frame(spine: &FormSpine, sample_rate: u32) -> u64 {
+    let end = spine
+        .sections
+        .iter()
+        .map(|s| s.span.end)
+        .max()
+        .unwrap_or(muz_types::ScoreTick::ZERO);
+    ceil_frame(spine.ticks_to_seconds(end).0, sample_rate)
 }
 
 impl CompiledGraph {
@@ -420,84 +438,31 @@ impl CompiledGraph {
             })
             .collect()
     }
+}
 
-    pub fn plan_section_render(
-        &self,
-        spine: &FormSpine,
-        section_id: &str,
-        sample_rate: u32,
-        allow_preview: bool,
-    ) -> Result<SectionRenderPlan, GraphError> {
-        let section = spine
-            .sections
-            .iter()
-            .find(|s| s.id == section_id)
-            .ok_or(GraphError::UnknownSection)?;
-        let seconds = |tick| spine.ticks_to_seconds(tick).0 * sample_rate as f64;
-        let frame = |tick| seconds(tick).round() as u64;
-        let start_frame = frame(section.span.start);
-        let form_end = spine.sections.iter().map(|s| s.span.end).max();
-        let ends_form = form_end.is_none_or(|end| section.span.end >= end);
-        let mut plan = SectionRenderPlan {
-            start_frame,
-            end_frame: if ends_form {
-                seconds(section.span.end).ceil() as u64
-            } else {
-                frame(section.span.end)
-            },
-            ends_form,
-            render_from_frame: start_frame,
-            ..Default::default()
-        };
-        let mut needed = BTreeMap::new();
-        for wave in self.waves.iter().rev() {
-            for &id in wave {
-                let until = *needed.get(&id).unwrap_or(&start_frame);
-                let from = match self.nodes[&id].horizon {
-                    RenderHorizon::ExactFiniteHistory { frames } => until.saturating_sub(frames),
-                    RenderHorizon::ExactCheckpoint {
-                        prefix_digest,
-                        max_interval_frames,
-                    } => {
-                        let boundary = until - until % max_interval_frames.max(1);
-                        plan.checkpoints.insert(id, (boundary, prefix_digest));
-                        boundary
-                    }
-                    RenderHorizon::OpaqueCachedStem { input_digest } => {
-                        plan.cached_stems.insert(id, input_digest);
-                        until
-                    }
-                    RenderHorizon::ApproximateAudition {
-                        pre_roll_frames, ..
-                    } if allow_preview => until.saturating_sub(pre_roll_frames),
-                    RenderHorizon::ApproximateAudition { .. } => {
-                        return Err(GraphError::PreviewDisallowedForMaster);
-                    }
-                };
-                plan.node_start_frames.insert(id, from);
-                plan.render_from_frame = plan.render_from_frame.min(from);
-                for &i in &self.incoming[&id] {
-                    let input = from.saturating_sub(self.edge_compensation_frames[i]);
-                    needed
-                        .entry(self.edges[i].from)
-                        .and_modify(|x: &mut u64| *x = (*x).min(input))
-                        .or_insert(input);
-                }
-            }
-        }
-        for &id in self.waves.iter().flatten() {
-            let mut dependencies = BTreeMap::new();
-            for &i in &self.incoming[&id] {
-                dependencies.extend(plan.upstream_stems[&self.edges[i].from].iter().copied());
-            }
-            if let Some(&digest) = plan.cached_stems.get(&id) {
-                dependencies.insert(id, digest);
-            }
-            plan.upstream_stems
-                .insert(id, dependencies.into_iter().collect());
-        }
-        Ok(plan)
-    }
+/// The frames of section `section_id` of `spine`.
+pub fn plan_section_render(
+    spine: &FormSpine,
+    section_id: &str,
+    sample_rate: u32,
+) -> Result<SectionRenderPlan, GraphError> {
+    let section = spine
+        .sections
+        .iter()
+        .find(|s| s.id == section_id)
+        .ok_or(GraphError::UnknownSection)?;
+    let frame = |tick| (spine.ticks_to_seconds(tick).0 * f64::from(sample_rate)).round() as u64;
+    let form_end = spine.sections.iter().map(|s| s.span.end).max();
+    let ends_form = form_end.is_none_or(|end| section.span.end >= end);
+    Ok(SectionRenderPlan {
+        start_frame: frame(section.span.start),
+        end_frame: if ends_form {
+            form_end_frame(spine, sample_rate)
+        } else {
+            frame(section.span.end)
+        },
+        ends_form,
+    })
 }
 
 #[cfg(test)]

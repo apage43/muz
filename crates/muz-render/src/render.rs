@@ -273,10 +273,7 @@ impl PreparedRender {
             ),
             RenderScope::Section { id, mode } => {
                 let id = resolve_section(&self.topology.spine, id)?.to_owned();
-                let plan = self
-                    .executor
-                    .graph()
-                    .plan_section_render(&self.topology.spine, &id, rate, true)
+                let plan = muz_graph::plan_section_render(&self.topology.spine, &id, rate)
                     .map_err(RenderError::Render)?;
                 let tail = if plan.ends_form {
                     self.full_tail()
