@@ -3,7 +3,7 @@
 // do not yet sound convincing. Do not use them in compositions; use sampled orchestral
 // instruments instead (`packs/sonatina.mz`, `packs/vsco2.mz`).
 // Flute, oboe, clarinet, bass clarinet, and bassoon waveguide instruments calibrated
-// against `std/woodwind_calibration.mz`, plus breath/slur/niente player helpers.
+// against `std/woodwind_calibration.mz`, plus breath and articulation player helpers.
 
 use "std/physical.mz" as ph
 use "std/woodwind_calibration.mz" as cal
@@ -169,20 +169,7 @@ fn clarinet(cutoff: Freq = 2.1kHz, reed_bite: Ratio = 22%) = warm_clarinet(cutof
 fn oboe(formant: Freq = 1.45kHz, cutoff: Freq = 3.4kHz) = expressive_oboe(formant, cutoff)
 fn bassoon(cutoff: Freq = 1.35kHz, warmth: Ratio = 35%) = bassoon_reed(cutoff, warmth)
 
-// --- Woodwind Breath, Slur & Niente Player Helpers ------------------------------------
-
-// Slur consecutive notes in a wind line with brief overlap and smooth legato transition.
-fn slur(pattern, glide_s = 0.028) {
-  let ordered = sort_by(notes(pattern), fn(n) => n.at)
-  let total = span(pattern)
-  let count = len(ordered)
-  let out = map(range(count), fn(i) => {
-    let cur = ordered[i]
-    let next_dur = if i + 1 < count { max(cur.dur, (ordered[i + 1].at - cur.at) + 0.015beats) } else { cur.dur }
-    merge(cur, { dur: next_dur, gate: 1.0, slur: i > 0, glide_s: if i > 0 { glide_s } else { cur.glide_s } })
-  })
-  from_notes(out, total)
-}
+// --- Woodwind Breath & Articulation Player Helpers ------------------------------------
 
 // Taper a phrase smoothly into silence (`al niente`) on the `pressure` expression lane.
 fn niente(pattern, start_level = 0.72, end_level = 0.04) = pattern.express({

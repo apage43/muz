@@ -119,13 +119,11 @@ fn X_cli_acoustic_chamber_miniature() {
 }
 
 #[test]
-#[ignore = "examples/midnight_arpeggio.mz fails its own master checks (lra, true_peak, sub_mono_corr) until its mix is fixed"]
 fn X_cli_acoustic_midnight_arpeggio() {
     acoustic("midnight_arpeggio.mz", &[]);
 }
 
 #[test]
-#[ignore = "examples/polyrhythm_etude fails its own master lufs window until its mix is fixed"]
 fn X_cli_acoustic_polyrhythm_etude() {
     acoustic("polyrhythm_etude", &[]);
 }
@@ -134,7 +132,6 @@ fn X_cli_acoustic_polyrhythm_etude() {
 /// the built-in voice sing the vocal part (W0363 on stderr and the
 /// `render.vocal_fallback` row are expected, the other report rows must pass).
 #[test]
-#[ignore = "examples/centrifuge_band.mz with the built-in voice fails its own master lufs and true_peak checks until its mix is fixed"]
 fn X_cli_acoustic_centrifuge_band() {
     acoustic_with(
         "centrifuge_band.mz",

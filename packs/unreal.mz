@@ -771,7 +771,7 @@ fn gtx_left(options = {}) = sustain_down_0(options)
 fn gtx_right(options = {}) = sustain_down_1(options)
 fn gtx_palm_left(options = {}) = palm_down_0(options)
 fn gtx_palm_right(options = {}) = palm_down_1(options)
-fn gtx_release_pattern(pattern, dur = 0.15beats, vel_scale = 0.72) = perf.releases(pattern, dur, vel_scale)
+fn gtx_release_pattern(pattern, dur = 0.15beats, vel_scale = 0.72) = perf.release_notes(pattern, dur, vel_scale)
 
 // --- Standard Guitar Chromatic E2-E4 8-RR Zone Sets --------------------------------
 let standard_sustain_zones = [

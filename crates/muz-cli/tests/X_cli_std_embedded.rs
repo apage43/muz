@@ -24,7 +24,7 @@ fn detached_mz(scratch: &Path) -> PathBuf {
 
 const PIECE: &str = r#"piece detached
 use "std/mix.mz" as mix
-use "std/perform.mz" as perf
+use "std/piano.mz" as piano
 meter 4/4
 tempo 120bpm
 form a:1
@@ -78,7 +78,13 @@ fn X_cli_a_detached_binary_compiles_std_imports_from_its_built_in_library() {
         .map(|p| p.as_str().unwrap().to_owned())
         .collect();
     let library = cache.join("mz").join("library");
-    for module in ["std/mix.mz", "std/perform.mz", "std/piano.mz"] {
+    // std/piano.mz imports std/voicings.mz, which imports std/gestures.mz.
+    for module in [
+        "std/mix.mz",
+        "std/piano.mz",
+        "std/voicings.mz",
+        "std/gestures.mz",
+    ] {
         let path = loaded
             .iter()
             .find(|p| p.ends_with(module))

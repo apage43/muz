@@ -1042,7 +1042,7 @@ meter 4/4
 form main:2
 
 let base = seq([note(C4, 1beats), note(E4, 1beats), note(G4, 1beats), rest(1beats)])
-let humanized = perf.humanize_pattern(base, 0.015beats, 0.05, 7)
+let humanized = base.with(humanize(time = 7ms, vel = 5%, seed = 7))
 let clamped = base.map_notes(fn(n) => {
   at: max(0beats, n.at + 0.01beats),
   dur: min(1beats, clamp(n.dur, 0.25beats, 1beats))
@@ -1050,7 +1050,7 @@ let clamped = base.map_notes(fn(n) => {
 let filtered = base.filter_notes(fn(n) => n.pitch < 64)
 
 check span(base) == 4beats, "base span is 4 beats"
-check span(humanized) == 4beats, "humanize_pattern preserves trailing rest span"
+check span(humanized) == 4beats, "a humanize modifier preserves trailing rest span"
 check span(clamped) == 4beats, "map_notes preserves trailing rest span"
 check span(filtered) == 4beats, "filter_notes preserves trailing rest span"
 check abs(-0.5beats) == 0.5beats, "abs preserves ticks dimension"
@@ -1062,7 +1062,7 @@ part p_clamped = clamped
         .unwrap();
 
         let ws = compile_target(&piece_path)
-            .expect("std/perform.mz humanize_pattern and DimHint math must compile cleanly");
+            .expect("a humanize modifier and DimHint math must compile cleanly");
         assert!(ws.check_assertions.iter().all(|c| c.passed));
 
         // Ensure no onset tick was double-multiplied by CANONICAL_PPQ (960_000)!

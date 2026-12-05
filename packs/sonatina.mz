@@ -5,8 +5,8 @@
 
 // --- KS / CC Articulation Helpers --------------------------------------------------
 // CC1 controls dynamics in Performance patches and marcato attack in Notation patches.
-fn dynamics(value, at = 0beats) = { at: at, cc: 1, value: clamp(value / 127.0, 0.0, 1.0) }
-fn vibrato(value, at = 0beats) = { at: at, cc: 21, value: clamp(value / 127.0, 0.0, 1.0) }
+fn cc_dynamics(value, at = 0beats) = { at: at, cc: 1, value: clamp(value / 127.0, 0.0, 1.0) }
+fn cc_vibrato(value, at = 0beats) = { at: at, cc: 21, value: clamp(value / 127.0, 0.0, 1.0) }
 fn keyswitch(midi_key, at = 0beats) = note(midi_key, 0.0625beats, velocity = 1.0).shift(at)
 
 // Generic program loader

@@ -16,5 +16,10 @@ harmony bridge = | Gm7 | Am7 | Bbmaj7 | Csus4 |
 harmony outro = | Dm9 | Cmaj7 | Dm9 | Dm9 |
 
 bus band_bus = [hp(28Hz), comp(thresh = -14dB, ratio = 2.2)] -> master @ -1.0dB
+bus master = [
+  fx("fx.hp", { cutoff_hz: 25Hz, q: 0.707 }),
+  fx("fx.comp", { threshold_db: -16dB, ratio: 2.6, attack_ms: 12ms, release_ms: 130ms, makeup_db: 4.0dB, knee_db: 4dB }),
+  fx("fx.limiter", { ceiling_db: -3.0dB, release_ms: 80ms, lookahead_ms: 6ms, gain_db: 3.0dB })
+]
 
 check master: lufs(-12.5LUFS .. -9.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(< 150Hz, > 0.95)

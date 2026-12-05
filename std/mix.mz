@@ -1,35 +1,10 @@
 // Standard Library: Mixing Strips, Creative FX & Mastering Suite (`std/mix.mz`)
-// Full mixing & sound-design toolkit built on the 40 canonical `#50` devices,
+// Full mixing & sound-design toolkit built on the 42 built-in devices,
 // `rack(...)` parallel/multiband routing with LFO & envelope-follower modulation,
 // `patch : Fx` custom stereo processors, and `curve(...)` automation helpers.
 
-// Standard gain-staging reference levels
+// Standard gain-staging reference level
 let track_headroom_db: Db = -6.0dB
-let vocal_lead_trim_db: Db = -2.0dB
-let drum_bus_trim_db: Db = -1.5dB
-let bass_track_trim_db: Db = -3.5dB
-let guitar_rhythm_trim_db: Db = -4.5dB
-let parallel_crush_send_db: Db = -10.0dB
-let band_bus_trim_db: Db = -1.0dB
-
-// High-pass / low-pass cleanup corner frequencies
-let vocal_hp_hz: Freq = 105Hz
-let guitar_hp_hz: Freq = 85Hz
-let bass_hp_hz: Freq = 32Hz
-let drum_oh_hp_hz: Freq = 140Hz
-let sub_mono_cutoff_hz: Freq = 150Hz
-
-// Mastering check reference bounds (modern full-band dynamic master)
-let master_lufs_min: Db = -10.5LUFS
-let master_lufs_max: Db = -8.5LUFS
-let master_lra_max: Db = 9.0LU
-let master_true_peak_max: Db = -1.0dBTP
-let master_crest_min: Db = 7.5dB
-let sub_mono_corr_min: Float = 0.95
-
-// Streaming-friendly dynamic master bounds
-let dynamic_lufs_min: Db = -14.5LUFS
-let dynamic_lufs_max: Db = -12.5LUFS
 
 // --- Level conversions ----------------------------------------------------------------
 

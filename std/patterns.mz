@@ -41,13 +41,13 @@ fn ostinato(motif, total_span) {
 }
 
 // Bjorklund / Bresenham Euclidean rhythm generator: distributes `pulses` hits as
-// evenly as possible across `steps` grid slots, rotated by `rotation`.
+// evenly as possible across `steps` grid slots (first hit on step 0 before rotation),
+// rotated by `rotation`.
 fn euclidean(pulses, steps, pitch = 60, step = 0.25beats, rotation = 0, vel = 0.85, accent = 1.0) {
-  let items = map(range(steps), fn(i) => {
-    let idx = (i + rotation) % steps
-    let prev = floor((idx * pulses) / steps)
-    let curr = floor(((idx + 1) * pulses) / steps)
-    if curr > prev {
+  let n = max(1, steps)
+  let items = map(range(n), fn(i) => {
+    let idx = ((i + rotation) % n + n) % n
+    if ((idx * pulses) % n) < pulses {
       let v = if i == 0 { accent } else { vel }
       note(pitch, step, velocity = v)
     } else {
@@ -89,34 +89,22 @@ fn invert(pattern, axis_pitch = -1) {
   }
 }
 
-// Apply metric accent scaling across a repeating bar cycle (`bar_beats`), boosting
-// strong beats and softening offbeats/subdivisions with subtle deterministic variation.
+// Apply metric accent scaling across a repeating bar cycle (`bar_beats`):
+// downbeat on beat 1, backbeat on beats 2 and 4 (odd 0-based whole beats),
+// and `offbeat` on all other positions.
 fn humanize_accent(pattern, bar_beats = 4beats, downbeat = 1.12, backbeat = 1.04, offbeat = 0.88) {
   pattern.map_notes(fn(n) => {
     let pos = n.at % bar_beats
-    let scale = if pos < 0.05beats {
+    let beat_idx = round(pos / 1beats)
+    let scale = if pos < 0.05beats || abs(pos - bar_beats) < 0.05beats {
       downbeat
     } else {
-      if abs(pos - bar_beats * 0.5) < 0.05beats {
+      if abs(pos - beat_idx * 1beats) < 0.05beats && beat_idx % 2 == 1 {
         backbeat
       } else {
         offbeat
       }
     }
     { velocity: clamp(n.velocity * scale, 0.05, 1.0) }
-  })
-}
-
-// Apply swing displacement to offbeat subdivisions on `grid` (0.50 = straight, 0.66 = triplet).
-fn swing(pattern, ratio = 0.57, grid = 0.5beats) {
-  let pair = grid * 2.0
-  let shift = (ratio - 0.5) * pair
-  pattern.map_notes(fn(n) => {
-    let phase = n.at % pair
-    if abs(phase - grid) < grid * 0.15 {
-      { at: n.at + shift }
-    } else {
-      {}
-    }
   })
 }

@@ -1,152 +1,16 @@
-// Standard Library: Bounded-Radius Performance Policies (`std/perform.mz`)
-// Expressive micro-timing, humanize, swing, groove, displace, rubato, flam, roll,
-// dynamics hairpins, pedal, release lanes, slurs, strum spread, and voice-top emphasis.
-
-use "std/piano.mz" as piano_std
-
-// Bounded locality radii for performance passes
-let radius_pointwise: Int = 0
-let radius_adjacent: Int = 1
-let radius_phrase_local: Int = 2
-
-// Micro-timing humanization jitter bounds (Time)
-let jitter_tight: Time = 3ms
-let jitter_studio: Time = 6ms
-let jitter_loose: Time = 11ms
-let jitter_acoustic: Time = 9ms
-
-// Velocity humanization variance bounds (Ratio)
-let vel_tight: Ratio = 4%
-let vel_studio: Ratio = 8%
-let vel_expressive: Ratio = 14%
-
-// Groove pocket timing offsets (negative = ahead/push, positive = laid back)
-let pocket_center: Time = 0ms
-let pocket_push_subtle: Time = -4ms
-let pocket_laid_back: Time = 7ms
-let pocket_deep_backbeat: Time = 12ms
-
-// Strum attack stagger intervals
-let strum_tight_electric: Time = 4ms
-let strum_acoustic_medium: Time = 11ms
-let strum_lush_harp: Time = 18ms
-let strum_brush_up: Time = 7ms
-
-// Swing ratios (50% = straight eighths, 66% = triplet swing)
-let swing_straight: Ratio = 50%
-let swing_subtle: Ratio = 54%
-let swing_bounce: Ratio = 58%
-let swing_triplet: Ratio = 66%
-
-// Articulation gate lengths and legato glide durations
-let gate_staccato: Ratio = 42%
-let gate_percussive: Ratio = 62%
-let gate_natural: Ratio = 82%
-let gate_legato: Ratio = 98%
-let glide_fast_hammer: Time = 24ms
-let glide_smooth_slide: Time = 42ms
-let glide_vocal_scoop: Time = 65ms
-
-// Accent multipliers for metric hierarchy
-let accent_downbeat_boost: Ratio = 112%
-let accent_backbeat_boost: Ratio = 108%
-let ghost_note_scale: Ratio = 38%
-
-// Deterministic pseudo-random scalar in [-1, 1] keyed by note onset, pitch, and seed.
-fn _hash_noise(at_val, pitch_val, seed_val) {
-  let x = sin(float(at_val) * 12.9898 + float(pitch_val) * 78.233 + float(seed_val) * 37.719) * 43758.5453
-  (x - floor(x)) * 2.0 - 1.0
-}
+// Standard Library: Performance Pattern Helpers & Modifier Presets (`std/perform.mz`)
+// Pattern helpers (`scale_gate`, `shift_by`, `spread`, `voice_top`, `release_notes`)
+// and declarative `with` modifier preset builders for the built-in performance modifiers.
 
 // Scale note gate ratios by `factor` (> 0).
 fn scale_gate(pattern, factor = 0.85) = pattern.map_notes(fn(n) => {
   gate: clamp(n.gate * factor, 0.05, 1.5)
 })
 
-// Linear dynamic hairpin across a pattern's span from `from` to `to` (0..1 velocity).
-fn dynamics(pattern, from = 0.45, to = 0.85) {
-  let total = max(0.001beats, span(pattern))
-  pattern.map_notes(fn(n) => {
-    let frac = clamp(n.at / total, 0.0, 1.0)
-    { velocity: clamp(from + (to - from) * frac, 0.02, 1.0) }
-  })
-}
-
-// Deterministic timing & velocity humanization over a first-class `Pattern`.
-fn humanize_pattern(pattern, timing_beats = 0.012beats, velocity = 0.04, seed = 0) {
-  pattern.map_notes(fn(n) => {
-    let dt = _hash_noise(n.at, n.pitch, seed) * timing_beats
-    let dv = _hash_noise(n.at, n.pitch, seed + 17) * velocity
-    {
-      at: max(0beats, n.at + dt),
-      velocity: clamp(n.velocity + dv, 0.02, 1.0)
-    }
-  })
-}
-
 // Displace note onsets using a user-supplied beat-offset function `offset_fn(at)`.
-fn displace(pattern, offset_fn) {
+fn shift_by(pattern, offset_fn) {
   pattern.map_notes(fn(n) => {
     { at: max(0beats, n.at + offset_fn(n.at)) }
-  })
-}
-
-// Musical phrase rubato: gentle sinusoidal push-and-pull across the phrase span.
-fn rubato(pattern, amount = 0.06beats) {
-  let total = max(0.001beats, span(pattern))
-  displace(pattern, fn(pos) => -sin(clamp(pos / total, 0.0, 1.0) * 6.283185307179586) * amount)
-}
-
-// Apply repeating grid micro-timing offsets and velocity accent templates (`groove`).
-fn groove(pattern, offsets = [0beats, 0.02beats], accents = [1.06, 0.94], grid = 0.5beats) {
-  let n_off = max(1, len(offsets))
-  let n_acc = max(1, len(accents))
-  pattern.map_notes(fn(n) => {
-    let step = floor(n.at / grid)
-    let dt = offsets[step % n_off]
-    let acc = accents[step % n_acc]
-    {
-      at: max(0beats, n.at + dt),
-      velocity: clamp(n.velocity * acc, 0.02, 1.0)
-    }
-  })
-}
-
-// Swing offbeat subdivisions on `grid` (0.50 = straight, 0.58 = bounce, 0.66 = triplet).
-fn swing_pattern(pattern, ratio = 0.57, grid = 0.5beats) {
-  let pair = grid * 2.0
-  let shift = (ratio - 0.5) * pair
-  pattern.map_notes(fn(n) => {
-    let phase = n.at % pair
-    if abs(phase - grid) < grid * 0.15 { { at: n.at + shift } } else { {} }
-  })
-}
-
-// Add a preceding grace note (`spread` beats earlier at `grace * velocity`) to matching notes.
-fn flam(pattern, spread = 0.04beats, grace = 0.5) {
-  pattern.flat_map_notes(fn(n) => {
-    let main_at = if n.at < spread { n.at + spread } else { n.at }
-    let grace_at = max(0beats, main_at - spread)
-    [
-      merge(n, { at: grace_at, dur: min(n.dur, spread), velocity: clamp(n.velocity * grace, 0.02, 1.0), tag: "grace" }),
-      merge(n, { at: main_at })
-    ]
-  })
-}
-
-// Subdivide sustained notes into crescendo or steady drum/timpani rolls at `step` intervals.
-fn roll(pattern, step = 0.25beats, to_vel = 0.9) {
-  pattern.flat_map_notes(fn(n) => {
-    let count = max(1, min(256, ceil(n.dur / step)))
-    map(range(count), fn(j) => {
-      let frac = if count <= 1 { 1.0 } else { j / (count - 1) }
-      let pos = n.at + step * j
-      merge(n, {
-        at: pos,
-        dur: min(step, max(0.01beats, n.dur - step * j)),
-        velocity: clamp(n.velocity + (to_vel - n.velocity) * frac, 0.02, 1.0)
-      })
-    })
   })
 }
 
@@ -172,8 +36,9 @@ fn voice_top(pattern, amount = 0.1) {
   })
 }
 
-// Generate an aligned release-noise pattern triggered at every note's sounding end.
-fn releases(pattern, dur = 0.15beats, vel_scale = 0.75) {
+// Generate an aligned release-noise pattern triggered at every note's sounding end
+// (for driving companion release-sample tracks).
+fn release_notes(pattern, dur = 0.15beats, vel_scale = 0.75) {
   let rel_notes = map(notes(pattern), fn(n) => {
     let end_at = n.at + n.dur * n.gate
     merge(n, {
@@ -186,32 +51,6 @@ fn releases(pattern, dur = 0.15beats, vel_scale = 0.75) {
   })
   from_notes(rel_notes, span(pattern) + dur)
 }
-
-// Mark consecutive notes in `pattern` as slurred legato (overlapping slightly for mono/legato voices).
-fn slur(pattern, glide_s = 0.035, overlap_beats = 0.02beats) {
-  let ordered = sort_by(notes(pattern), fn(n) => n.at)
-  let total = span(pattern)
-  let n_len = len(ordered)
-  let out = map(range(n_len), fn(i) => {
-    let cur = ordered[i]
-    let next_dur = if i + 1 < n_len {
-      max(cur.dur, (ordered[i + 1].at - cur.at) + overlap_beats)
-    } else {
-      cur.dur
-    }
-    merge(cur, {
-      dur: next_dur,
-      gate: 1.0,
-      slur: i > 0,
-      glide_s: if i > 0 { glide_s } else { cur.glide_s }
-    })
-  })
-  from_notes(out, total)
-}
-
-// Sustain pedal helper delegated from `std/piano.mz`.
-fn pedal(harmony, depth = 0.65, cc_num = 64, catch_beats = 0.06beats, aware = true) =
-  piano_std.pedal(harmony, depth, cc_num, catch_beats, aware)
 
 // Declarative `with ...` modifier preset helpers (compatible with part `with` clauses).
 fn humanize_tight() = humanize(time = 3ms, vel = 4%)

@@ -530,7 +530,7 @@ fn select_zones(zones, low = 0, high = 127) {
 }
 
 // Build an aligned release-noise pattern to drive `electric_release()` on a companion track.
-fn release_pattern(pattern, dur = 0.15beats, vel_scale = 0.72) = perf.releases(pattern, dur, vel_scale)
+fn release_pattern(pattern, dur = 0.15beats, vel_scale = 0.72) = perf.release_notes(pattern, dur, vel_scale)
 
 // --- Original SFZ Programs (12 programs, `max_voices: 256`) -------------------------
 fn program(path, options = {}) = sampler.sfz(path, merge({ max_voices: 256 }, options))

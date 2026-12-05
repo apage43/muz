@@ -8,33 +8,6 @@ let prosody_max_phrase_pop: Time = 5.5s
 let prosody_max_phrase_rock: Time = 5.0s
 let prosody_max_phrase_rap: Time = 4.2s
 
-// Vibrato rate, depth, and onset-delay presets
-let vibrato_intimate_rate: Freq = 4.8Hz
-let vibrato_intimate_depth: Semitones = 18c
-let vibrato_intimate_delay: Time = 280ms
-
-let vibrato_alto_rate: Freq = 5.4Hz
-let vibrato_alto_depth: Semitones = 30c
-let vibrato_alto_delay: Time = 220ms
-
-let vibrato_soaring_rate: Freq = 5.8Hz
-let vibrato_soaring_depth: Semitones = 42c
-let vibrato_soaring_delay: Time = 160ms
-
-// Double-track and choir thickening offsets
-let double_detune_left: Semitones = -7c
-let double_detune_right: Semitones = 7c
-let double_timing_spread: Time = 14ms
-let choir_trim_db: Db = -5.5dB
-
-// Default SoulX-Singer melody-control vibrato profile (sized for 20-cent F0 bins)
-let vibrato_defaults = {
-  rate_hz: 5.4,
-  depth_cents: 32.0,
-  delay_ms: 240.0,
-  ramp_ms: 250.0
-}
-
 // Build a `vocal.synth` option record configuring prompt WAV, control mode, and sampler params.
 fn synth_opts(
   prompt_wav = "",
@@ -55,12 +28,14 @@ fn synth_opts(
 }
 
 // Attach a list of syllable strings (`"~"` or `"+"` marks melismatic slur continuation)
-// to the notes of `pattern` in onset order. A syllable count that differs from the
-// note count is reported as a warning, like `lyrics` (`W0302`).
+// to the non-grace notes of `pattern` in onset order; grace notes (tagged `"grace"`)
+// take no syllable. A syllable count that differs from the main-note count emits a
+// warning (`W0303`).
 fn sing(pattern, syllables, opts = {}) {
   let ordered = sort_by(notes(pattern), fn(n) => n.at)
   let total = span(pattern)
-  let count = len(ordered)
+  let is_grace = fn(n) => len(filter(n.tags, fn(t) => t == "grace")) > 0
+  let count = len(filter(ordered, fn(n) => !is_grace(n)))
   let given = len(syllables)
   let counted = if given > count {
     warn(format("`sing`: {} notes but {} syllables (`~` counts as one), so the last {} are dropped", count, given, given - count))
@@ -71,16 +46,20 @@ fn sing(pattern, syllables, opts = {}) {
       null
     }
   }
-  let out = map(range(count), fn(i) => {
-    let n = ordered[i]
-    let tok = if i < len(syllables) { syllables[i] } else { "~" }
-    let is_slur = tok == "~" || tok == "+"
-    merge(n, merge(opts, {
-      lyric: if is_slur { null } else { tok },
-      slur: is_slur || n.slur
-    }))
+  let res = fold(ordered, { idx: 0, items: [] }, fn(s, n) => {
+    if is_grace(n) {
+      { idx: s.idx, items: concat(s.items, [merge(n, opts)]) }
+    } else {
+      let tok = if s.idx < given { syllables[s.idx] } else { "~" }
+      let is_slur = tok == "~" || tok == "+"
+      let updated = merge(n, merge(opts, {
+        lyric: if is_slur { null } else { tok },
+        slur: is_slur || n.slur
+      }))
+      { idx: s.idx + 1, items: concat(s.items, [updated]) }
+    }
   })
-  from_notes(out, total)
+  from_notes(res.items, total)
 }
 
 // Tag a vocal pattern's notes with a prompt style label, explicit prompt path, seed, or control mode.
@@ -125,21 +104,6 @@ fn fall(pattern, cents = -55.0, ms = 120.0) {
       }
     })
   }
-}
-
-// Apply legato glide duration (`glide_s`) to consecutive notes in `pattern`.
-fn glide(pattern, ms = 65.0) {
-  let gs = clamp(ms / 1000.0, 0.0, 0.35)
-  pattern.map_notes(fn(n) => { glide_s: gs, slur: true })
-}
-
-// Apply smooth dynamic contour emphasis across a vocal phrase (`depth_db` 0..6 dB).
-fn dynamics(pattern, from_vel = 0.65, to_vel = 0.92) {
-  let total = max(0.001beats, span(pattern))
-  pattern.map_notes(fn(n) => {
-    let frac = clamp(n.at / total, 0.0, 1.0)
-    { velocity: clamp(from_vel + (to_vel - from_vel) * frac, 0.1, 1.0) }
-  })
 }
 
 // Trim phrase tail slightly to leave an explicit breath gap before the next phrase.

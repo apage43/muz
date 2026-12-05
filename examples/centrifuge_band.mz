@@ -90,6 +90,12 @@ track vocal = lead_vox -> vocal.synth()
   -> [hp(110Hz), comp(thresh = -18dB, ratio = 3.5)] -> master @ -2.0dB
 
 bus band_bus = [comp(thresh = -14dB, ratio = 2.0, sidechain = vocal @ -6dB)] -> master @ -1.0dB
+bus master = [
+  fx("fx.hp", { cutoff_hz: 25Hz, q: 0.707 }),
+  fx("fx.comp", { threshold_db: -22dB, ratio: 4.0, attack_ms: 4ms, release_ms: 85ms, makeup_db: 7.5dB, knee_db: 4dB }),
+  fx("fx.drive", { drive: 3.0, mode: 0, tone_hz: 14kHz, mix: 1.0, output_db: -2.5dB, oversample: 2 }),
+  fx("fx.limiter", { ceiling_db: -2.8dB, release_ms: 65ms, lookahead_ms: 6ms, gain_db: 1.1dB })
+]
 
 automate gtr.amp.gain in chorus#2 [bars 1..9]: 42% -> 68% smooth
 

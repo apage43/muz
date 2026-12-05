@@ -1,0 +1,61 @@
+// Standard Library Self-Test (`std/selftest.mz`)
+// Static assertions exercising core `std/` functions so `mz check std/selftest.mz`
+// and the shipped-module test suite catch regressions directly.
+
+use "std/checks.mz" as chk
+use "std/patterns.mz" as pat
+use "std/perform.mz" as perf
+use "std/vocals.mz" as vox
+
+// --- std/checks.mz: pitch_name --------------------------------------------------------
+check chk.pitch_name(60) == "C4", "MIDI 60 must format as C4"
+check chk.pitch_name(61) == "C#4", "MIDI 61 must format as C#4"
+check chk.pitch_name(21) == "A0", "MIDI 21 must format as A0"
+check chk.pitch_name(69) == "A4", "MIDI 69 must format as A4"
+
+// --- std/patterns.mz: euclidean -------------------------------------------------------
+let _euc38 = notes(pat.euclidean(3, 8, 60, 0.25beats, 0, 0.8, 1.0))
+check len(_euc38) == 3, "euclidean(3, 8) must emit 3 hits"
+check map(_euc38, fn(n) => n.at) == [0beats, 0.75beats, 1.5beats], "euclidean(3, 8) must follow x..x..x."
+check _euc38[0].velocity == 1.0, "euclidean(3, 8) step 0 must carry the accent velocity"
+check _euc38[1].velocity == 0.8, "euclidean(3, 8) non-zero hits must carry the base velocity"
+
+let _euc58 = notes(pat.euclidean(5, 8, 60, 0.25beats, 0, 0.8, 1.0))
+check len(_euc58) == 5, "euclidean(5, 8) must emit 5 hits"
+check _euc58[0].at == 0beats, "euclidean(5, 8) must start on step 0 before rotation"
+check _euc58[0].velocity == 1.0, "euclidean(5, 8) step 0 must carry the accent velocity"
+
+// --- std/patterns.mz: humanize_accent -------------------------------------------------
+let _bar = seq([
+  note(60, 1beats, velocity = 0.8),
+  note(60, 1beats, velocity = 0.8),
+  note(60, 1beats, velocity = 0.8),
+  note(60, 1beats, velocity = 0.8)
+])
+let _acc = notes(pat.humanize_accent(_bar))
+check abs(_acc[0].velocity - 0.896) < 0.001, "beat 1 must get the downbeat accent"
+check abs(_acc[1].velocity - 0.832) < 0.001, "beat 2 must get the backbeat accent"
+check abs(_acc[2].velocity - 0.704) < 0.001, "beat 3 must get the offbeat velocity"
+check abs(_acc[3].velocity - 0.832) < 0.001, "beat 4 must get the backbeat accent"
+
+let _sub = notes(pat.humanize_accent(seq([note(60, 0.5beats, velocity = 0.8), note(60, 0.5beats, velocity = 0.8)])))
+check abs(_sub[1].velocity - 0.704) < 0.001, "eighth-note offbeat must get the offbeat velocity"
+
+// --- std/vocals.mz: sing with grace note ----------------------------------------------
+let _grace_note = note(59, 0.125beats).map_notes(fn(n) => { tag: "grace" })
+let _vocal_line = seq([_grace_note, note(60, 1beats), note(62, 1beats), note(64, 1beats)])
+let _sung = notes(vox.sing(_vocal_line, ["la", "~", "di"]))
+check len(_sung) == 4, "sing must preserve grace notes alongside main notes"
+check _sung[0].lyric == null, "grace note must take no syllable"
+check len(filter(_sung[0].tags, fn(t) => t == "grace")) == 1, "grace tag must be preserved"
+check _sung[1].lyric == "la", "first main note must receive first syllable"
+check _sung[2].lyric == null && _sung[2].slur, "melisma token must set slur without lyric"
+check _sung[3].lyric == "di", "third main note must receive third syllable"
+
+// --- std/perform.mz: shift_by & release_notes -----------------------------------------
+let _shifted = notes(perf.shift_by(note(60, 1beats), fn(at) => 0.25beats))
+check _shifted[0].at == 0.25beats, "shift_by must offset note onset via callback"
+
+let _rels = notes(perf.release_notes(note(60, 1beats, velocity = 0.8).gate(1.0), 0.15beats, 0.5))
+check len(_rels) == 1 && _rels[0].at == 1beats, "release_notes must trigger at note sounding end"
+check abs(_rels[0].velocity - 0.4) < 0.001, "release_notes must scale velocity"
