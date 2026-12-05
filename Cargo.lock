@@ -2264,6 +2264,7 @@ dependencies = [
  "muz-perform",
  "muz-plugins",
  "muz-proto",
+ "muz-render",
  "muz-rt",
  "muz-score",
  "muz-sema",

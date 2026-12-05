@@ -1,16 +1,22 @@
-use super::{DEFAULT_SAMPLE_RATE, GestureSchedule, GraphExecutor, SessionTopology, song_end_frame};
+use anyhow::Result;
+use muz_graph::{GraphError, GraphExecutor};
+use muz_render::{PreparedRender, song_end_frame};
+use muz_types::SessionTopology;
 use std::{collections::BTreeMap, time::Instant};
 
-pub(super) fn measure(
-    executor: &mut GraphExecutor,
-    topology: &SessionTopology,
-    schedule: &GestureSchedule,
-    full: bool,
-    audition: bool,
-    cache: Option<&muz_graph::AuditionCache>,
-) {
+fn profile_error(error: GraphError) -> anyhow::Error {
+    anyhow::anyhow!("profiling render failed: {error:?}")
+}
+
+/// Renders the piece block by block as the live engine does and prints
+/// per-block, per-wave and per-node timings.
+pub(super) fn measure(prepared: &mut PreparedRender, full: bool, audition: bool) -> Result<()> {
     const BLOCK: usize = 256;
-    let rate = DEFAULT_SAMPLE_RATE;
+    let rate = prepared.sample_rate;
+    let topology = &prepared.topology;
+    let schedule = &prepared.schedule;
+    let cache = prepared.audition.as_ref();
+    let executor = &mut prepared.executor;
     let end = song_end_frame(topology, rate);
     let frames = if full {
         end
@@ -18,7 +24,7 @@ pub(super) fn measure(
         end.min(u64::from(rate) * 30)
     };
     if frames == 0 {
-        return;
+        return Ok(());
     }
     let blocks = frames.div_ceil(BLOCK as u64) as usize;
     let mut times = Vec::with_capacity(blocks);
@@ -44,11 +50,14 @@ pub(super) fn measure(
     let mut emit = schedule.render_events();
     let reference = audition.then(|| {
         let start = Instant::now();
-        let pcm = executor.render_scheduled(schedule, rate, 0, frames as usize);
+        let pcm = executor
+            .try_render_scheduled(schedule, rate, 0, frames as usize)
+            .map_err(profile_error)?;
         eprintln!("warm_s={:.6}", start.elapsed().as_secs_f64());
         executor.reset_all(rate);
-        pcm
+        Ok::<_, anyhow::Error>(pcm)
     });
+    let reference = reference.transpose()?;
     let (mut peak_diff, mut error, mut power) = (0.0_f64, 0.0, 0.0);
     executor.start_wave_profile();
     let start = Instant::now();
@@ -61,19 +70,21 @@ pub(super) fn measure(
             }
         }
         let t = Instant::now();
-        executor.render_block_live(
-            &schedule.tempo,
-            rate,
-            (b * BLOCK) as u64,
-            ((frames as usize) - b * BLOCK).min(BLOCK),
-            &mut emit,
-            &mixes,
-            &strips,
-            &mut left,
-            &mut right,
-            &mut pl,
-            &mut pr,
-        );
+        executor
+            .try_render_block_live(
+                &schedule.tempo,
+                rate,
+                (b * BLOCK) as u64,
+                ((frames as usize) - b * BLOCK).min(BLOCK),
+                &mut emit,
+                &mixes,
+                &strips,
+                &mut left,
+                &mut right,
+                &mut pl,
+                &mut pr,
+            )
+            .map_err(profile_error)?;
         times.push(t.elapsed().as_secs_f64() * 1000.);
         if let Some((ref_l, ref_r)) = &reference {
             let pos = b * BLOCK;
@@ -150,6 +161,7 @@ pub(super) fn measure(
     for (ty, micros) in types.into_iter().take(20) {
         eprintln!("type={ty} compute_us={micros}");
     }
+    Ok(())
 }
 
 pub(super) fn report_desk(mut stats: muzdesk::engine::DeskBlockProfile) {
