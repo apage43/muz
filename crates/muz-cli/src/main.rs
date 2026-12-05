@@ -201,12 +201,15 @@ enum Command {
         node: String,
         #[arg(long)]
         param: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         from: f32,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         to: f32,
         #[arg(long, default_value_t = 0)]
         param_idx: u16,
+        /// Edit this bus even though more than one track feeds it (repeatable)
+        #[arg(long = "acknowledge-bus")]
+        acknowledge_bus: Vec<String>,
     },
     /// Apply a staged `.muzdesk/changes/<ulid>.toml` override cleanly via CAS guard
     Apply {
@@ -421,9 +424,18 @@ fn main() -> Result<()> {
             from,
             to,
             param_idx,
+            acknowledge_bus,
         } => {
             let root = resolve_collab_root(Some(&path))?;
-            let out = run_stage_param(&root, summary, node, param, param_idx, from, to)?;
+            let target_file = collab_target_file(&path);
+            let op = ParamOverrideOp {
+                node_path: node,
+                param: ParamIdx(param_idx),
+                param_id: param,
+                from_value: from,
+                to_value: to,
+            };
+            let out = run_stage_param(&root, summary, op, target_file, acknowledge_bus)?;
             println!("{out}");
         }
         Command::Apply { change_ulid, path } => {
@@ -2390,14 +2402,26 @@ pub fn run_request(
     Ok(out.trim_end().to_owned())
 }
 
+/// The `target_file` of a change staged from `path` (the argument `resolve_collab_root` takes):
+/// the file's name when it is a file, `.` when it is the root directory itself.
+fn collab_target_file(path: &Path) -> Option<String> {
+    if path.is_dir() {
+        return Some(".".into());
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned)
+}
+
+/// Stage one parameter edit. It is resolved against the current tree first, exactly as
+/// `mz apply` would resolve it, so an unknown node or parameter, a stale `from` value or an
+/// unacknowledged shared bus is refused now instead of at apply time.
 pub fn run_stage_param(
     root: &Path,
     summary: String,
-    node_path: String,
-    param_id: String,
-    param_idx: u16,
-    from_value: f32,
-    to_value: f32,
+    op: ParamOverrideOp,
+    target_file: Option<String>,
+    acknowledged_shared_buses: Vec<String>,
 ) -> Result<String> {
     let store = CollaborationStore::open(root)?;
     let rev = store.revision()?;
@@ -2407,16 +2431,18 @@ pub fn run_stage_param(
         base_revision: rev,
         base_tree_digest: digest,
         summary,
-        target_file: None,
-        acknowledged_shared_buses: Vec::new(),
-        mutations: vec![ChangeMutation::Param(ParamOverrideOp {
-            node_path,
-            param: ParamIdx(param_idx),
-            param_id,
-            from_value,
-            to_value,
-        })],
+        target_file,
+        acknowledged_shared_buses,
+        mutations: vec![ChangeMutation::Param(op)],
     };
+    if let Some((_, why)) = store
+        .preview_changes(std::slice::from_ref(&change))?
+        .failures
+        .into_iter()
+        .next()
+    {
+        bail!("{why}");
+    }
     store.stage_change(&change)?;
     Ok(format!("staged change {}", change.ulid))
 }
@@ -4233,6 +4259,61 @@ track seeded = seeded_vox -> vocal.synth(seed = 42) -> master
         assert!(
             format_vocal_fallback_warning("lead_vox", &external, &ext_out, true).is_none(),
             "external vocal render must not emit fallback warning"
+        );
+    }
+
+    #[test]
+    fn staging_a_parameter_resolves_it_first_and_records_the_target_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let piece = tmp.path().join("piece.mz");
+        std::fs::write(
+            &piece,
+            "piece stage_probe\nmeter 4/4\ntempo 120bpm\nform a:1\n\
+part lead in a : Poly { score { | c4:w | } }\n\
+part pad in a : Poly { score { | e4:w | } }\n\
+track lead_trk = lead -> synth.studio() -> band @ -3dB\n\
+track pad_trk = pad -> synth.studio() -> band @ -3dB\n\
+bus band = [fx.comp(ratio = 2)] -> master @ -1dB\n",
+        )
+        .unwrap();
+        // Hyphen-leading values parse as numbers, not flags.
+        assert!(
+            Cli::try_parse_from([
+                "mz", "stage", "piece.mz", "--summary", "s", "--node", "lead_trk", "--param",
+                "gain_db", "--from", "-3", "--to", "-6",
+            ])
+            .is_ok()
+        );
+        let op = |node: &str, param: &str, from: f32, to: f32| ParamOverrideOp {
+            node_path: node.into(),
+            param: ParamIdx(0),
+            param_id: param.into(),
+            from_value: from,
+            to_value: to,
+        };
+        let target = collab_target_file(&piece);
+        assert_eq!(target.as_deref(), Some("piece.mz"));
+        let stage = |op, ack: Vec<String>| {
+            run_stage_param(tmp.path(), "s".into(), op, target.clone(), ack)
+        };
+        // Unknown device, stale source value and an unacknowledged shared bus are refused now.
+        let err = stage(op("lead_trk.nowhere", "ratio", 2.0, 3.0), vec![]).unwrap_err();
+        assert!(err.to_string().starts_with("store.param_anchor"), "{err:#}");
+        let err = stage(op("lead_trk", "gain_db", -1.0, -6.0), vec![]).unwrap_err();
+        assert!(err.to_string().contains("staged from"), "{err:#}");
+        let err = stage(op("band", "gain_db", -1.0, -2.0), vec![]).unwrap_err();
+        assert!(err.to_string().contains("shared"), "{err:#}");
+        let store = CollaborationStore::open(tmp.path()).unwrap();
+        assert!(store.list_changes().unwrap().is_empty());
+
+        stage(op("band", "gain_db", -1.0, -2.0), vec!["band".into()]).unwrap();
+        stage(op("lead_trk", "gain_db", -3.0, -6.0), vec![]).unwrap();
+        let staged = store.list_changes().unwrap();
+        assert_eq!(staged.len(), 2);
+        assert!(
+            staged
+                .iter()
+                .all(|c| c.target_file.as_deref() == Some("piece.mz"))
         );
     }
 }
