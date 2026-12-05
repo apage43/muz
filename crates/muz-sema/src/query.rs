@@ -82,10 +82,13 @@ pub struct QueryDb {
     files: BTreeMap<String, FileEntry>,
     re_evals: u64,
     log: QueryLog,
+    /// Bumped by [`QueryDb::start_generation`]; each file remembers the last one it was set in.
+    generation: u64,
 }
 
 #[derive(Clone, Debug)]
 struct FileEntry {
+    generation: u64,
     source: String,
     analysis: ModuleAnalysis,
     memo: HashMap<DeclKey, MemoDecl>,
@@ -104,75 +107,105 @@ struct DeclKey {
 struct MemoDecl {
     /// The analysis with an empty `diagnostics` list.
     analysis: DeclAnalysis,
-    diagnostics: Vec<MemoDiag>,
-    /// Layout fingerprint of the declaration it was computed from.
+    diagnostics: RelocatableDiagnostics,
+}
+
+impl MemoDecl {
+    fn new(fresh: &DeclAnalysis, item_span: ByteSpan, layout: u64) -> Option<Self> {
+        let diagnostics = RelocatableDiagnostics::capture(&fresh.diagnostics, item_span, layout)?;
+        let mut analysis = fresh.clone();
+        analysis.diagnostics.clear();
+        Some(Self {
+            analysis,
+            diagnostics,
+        })
+    }
+
+    fn replay(&self, item_span: ByteSpan, layout: u64) -> Option<DeclAnalysis> {
+        let diagnostics = self.diagnostics.replay(item_span, layout)?;
+        let mut out = self.analysis.clone();
+        out.diagnostics = diagnostics;
+        Some(out)
+    }
+}
+
+/// The diagnostics of one declaration, stored relative to the declaration's start so a
+/// memoised result can report them at the declaration's new position.
+///
+/// They are replayed only where they land exactly: on a declaration with the same layout
+/// fingerprint (see [`crate::hash::Fingerprint::layout`]), so the same spans relative to
+/// its start. A declaration without diagnostics replays anywhere.
+#[derive(Clone, Debug, Default)]
+pub struct RelocatableDiagnostics {
+    items: Vec<RelocatableDiagnostic>,
     layout: u64,
     /// Set when a diagnostic has no span (`0..0`): replayed only at the very same place.
     pinned: Option<ByteSpan>,
 }
 
 #[derive(Clone, Debug)]
-struct MemoDiag {
+struct RelocatableDiagnostic {
     diagnostic: Diagnostic,
     /// Span relative to the declaration's start; `None` keeps the span as written.
     relative: Option<(u32, u32)>,
 }
 
-impl MemoDecl {
-    /// `None` when a diagnostic points outside the declaration: such a result depends on
-    /// other text and is never replayed.
-    fn new(fresh: &DeclAnalysis, item_span: ByteSpan, layout: u64) -> Option<Self> {
+impl RelocatableDiagnostics {
+    /// Captures `diagnostics` of the declaration at `decl_span` with layout `layout`.
+    /// `None` when one points outside the declaration: such a result depends on other
+    /// text and must not be replayed.
+    pub fn capture(diagnostics: &[Diagnostic], decl_span: ByteSpan, layout: u64) -> Option<Self> {
         let mut pinned = None;
-        let mut diagnostics = Vec::with_capacity(fresh.diagnostics.len());
-        for d in &fresh.diagnostics {
+        let mut items = Vec::with_capacity(diagnostics.len());
+        for d in diagnostics {
             let relative = if d.span == ByteSpan::default() {
-                pinned = Some(item_span);
+                pinned = Some(decl_span);
                 None
-            } else if d.span.start >= item_span.start && d.span.end <= item_span.end {
-                Some((d.span.start - item_span.start, d.span.end - item_span.start))
+            } else if d.span.start >= decl_span.start && d.span.end <= decl_span.end {
+                Some((d.span.start - decl_span.start, d.span.end - decl_span.start))
             } else {
                 return None;
             };
-            diagnostics.push(MemoDiag {
+            items.push(RelocatableDiagnostic {
                 diagnostic: d.clone(),
                 relative,
             });
         }
-        let mut analysis = fresh.clone();
-        analysis.diagnostics.clear();
         Some(Self {
-            analysis,
-            diagnostics,
+            items,
             layout,
             pinned,
         })
     }
 
-    /// The analysis for the declaration now at `item_span` with layout `layout`, or `None`
-    /// when the memoised diagnostics cannot be placed exactly.
-    fn replay(&self, item_span: ByteSpan, layout: u64) -> Option<DeclAnalysis> {
-        if !self.diagnostics.is_empty() && layout != self.layout {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// The diagnostics for the declaration now at `decl_span` with layout `layout`, or
+    /// `None` when they cannot be placed exactly there.
+    pub fn replay(&self, decl_span: ByteSpan, layout: u64) -> Option<Vec<Diagnostic>> {
+        if !self.items.is_empty() && layout != self.layout {
             return None;
         }
-        if self.pinned.is_some_and(|at| at != item_span) {
+        if self.pinned.is_some_and(|at| at != decl_span) {
             return None;
         }
-        let mut out = self.analysis.clone();
-        out.diagnostics = self
-            .diagnostics
-            .iter()
-            .map(|m| {
-                let mut d = m.diagnostic.clone();
-                if let Some((s, e)) = m.relative {
-                    d.span = ByteSpan {
-                        start: item_span.start + s,
-                        end: item_span.start + e,
-                    };
-                }
-                d
-            })
-            .collect();
-        Some(out)
+        Some(
+            self.items
+                .iter()
+                .map(|m| {
+                    let mut d = m.diagnostic.clone();
+                    if let Some((s, e)) = m.relative {
+                        d.span = ByteSpan {
+                            start: decl_span.start + s,
+                            end: decl_span.start + e,
+                        };
+                    }
+                    d
+                })
+                .collect(),
+        )
     }
 }
 
@@ -225,14 +258,19 @@ impl QueryDb {
     ) -> &ModuleAnalysis {
         let file = file.into();
         let src = src.into();
-        let unchanged = self.files.get(&file).is_some_and(|e| e.source == src);
-        if !unchanged {
+        let generation = self.generation;
+        if let Some(entry) = self.files.get_mut(&file)
+            && entry.source == src
+        {
+            entry.generation = generation;
+        } else {
             self.log.reparsed.push(file.clone());
             let memo = self.files.remove(&file).map(|e| e.memo).unwrap_or_default();
             let (analysis, memo) = self.analyze_file(&file, &src, memo);
             self.files.insert(
                 file.clone(),
                 FileEntry {
+                    generation,
                     source: src,
                     analysis,
                     memo,
@@ -264,6 +302,33 @@ impl QueryDb {
     /// Keeps only the files for which `keep` returns true.
     pub fn retain_files(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.files.retain(|f, _| keep(f));
+    }
+
+    /// Starts a new generation: files not set again before [`QueryDb::drop_stale_files`]
+    /// are dropped then. A compile session calls this before each compile, so files that
+    /// left the project do not stay in memory.
+    pub fn start_generation(&mut self) {
+        self.generation += 1;
+    }
+
+    /// Drops every file not set since the last [`QueryDb::start_generation`] and returns
+    /// their names. Does nothing when no file was set in this generation (a compile that
+    /// stopped before analysis), so the memo survives a failed load.
+    pub fn drop_stale_files(&mut self) -> Vec<String> {
+        let generation = self.generation;
+        if !self.files.values().any(|e| e.generation == generation) {
+            return Vec::new();
+        }
+        let stale: Vec<String> = self
+            .files
+            .iter()
+            .filter(|(_, e)| e.generation != generation)
+            .map(|(f, _)| f.clone())
+            .collect();
+        for f in &stale {
+            self.files.remove(f);
+        }
+        stale
     }
 
     /// Returns and clears what was reparsed and recomputed since the last call.

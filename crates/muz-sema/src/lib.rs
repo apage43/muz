@@ -15,7 +15,10 @@ pub use patch::{
     PatchInstanceValue, automated_compile_time_param_error, compile_patch, compile_patch_instance,
     compile_patch_with_extern, expr_dotted_name,
 };
-pub use query::{DeclAnalysis, ModuleAnalysis, ModuleSummary, QueryDb, QueryLog, RecomputedDecl};
+pub use query::{
+    DeclAnalysis, ModuleAnalysis, ModuleSummary, QueryDb, QueryLog, RecomputedDecl,
+    RelocatableDiagnostics,
+};
 pub use types::{
     DimType, EffectSet, builtin_device_specs, check_add_sub, check_div, check_mul,
     normalize_unit_value, resolve_builtin_type_id,

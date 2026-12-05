@@ -11,14 +11,15 @@ use crate::eval::{
     PatternNote, PatternVal, Value, record_to_sample_zone, resolve_param_idx,
 };
 use crate::lyrics::{LyricMismatch, align_lyrics, foreign_lyric_words};
+use crate::memo::CompileMemo;
 use crate::perf_meta::{CheckAssertionResult, ModifierError, PartPerformanceData, PerformModifier};
 use crate::score_lower::{
     self, BarGrid, BarLines, Placed, Placement, ScoreFrame, ScoreIssue, ScoreIssueKind,
 };
 use crate::{PartScore, PitchSpec, ScoreEvent, ToneAtom};
 use muz_sema::{
-    CompiledPatch, DimType, ModuleAnalysis, PatchExternData, QueryDb, builtin_device_specs,
-    compile_patch_with_extern, normalize_unit_value,
+    CompiledPatch, DimType, ModuleAnalysis, PatchExternData, builtin_device_specs,
+    normalize_unit_value,
 };
 use muz_syntax::*;
 use muz_types::{
@@ -143,7 +144,6 @@ pub struct CompiledWorkspace {
     pub patches: BTreeMap<String, CompiledPatch>,
     pub assets: BTreeMap<String, String>,
     pub sources: BTreeMap<PathBuf, String>,
-    pub query_db: QueryDb,
 }
 
 impl CompiledWorkspace {
@@ -187,6 +187,14 @@ impl CompiledWorkspace {
 
 /// Compiles a `.mz` file or multi-file piece directory using spine-first isolation.
 pub fn compile_target(path: &Path) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
+    compile_target_with(path, &mut CompileMemo::default())
+}
+
+/// [`compile_target`] reading and filling `memo` (see [`crate::CompileSession`]).
+pub(crate) fn compile_target_with(
+    path: &Path,
+    memo: &mut CompileMemo,
+) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
     let canonical_target = path.to_path_buf();
 
@@ -269,11 +277,21 @@ pub fn compile_target(path: &Path) -> Result<CompiledWorkspace, Vec<Diagnostic>>
         loaded_files,
         sources,
         import_map,
+        memo,
     )
 }
 
 /// Compiles an in-memory `.mz` source string directly into a `CompiledWorkspace`.
 pub fn compile_source_str(file: &str, src: &str) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
+    compile_source_str_with(file, src, &mut CompileMemo::default())
+}
+
+/// [`compile_source_str`] reading and filling `memo`.
+pub(crate) fn compile_source_str_with(
+    file: &str,
+    src: &str,
+    memo: &mut CompileMemo,
+) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
     let pb = PathBuf::from(file);
     let root_dir = pb
         .parent()
@@ -282,7 +300,7 @@ pub fn compile_source_str(file: &str, src: &str) -> Result<CompiledWorkspace, Ve
         .to_path_buf();
     let mut sources = BTreeMap::new();
     sources.insert(pb.clone(), src.to_owned());
-    compile_loaded_sources(root_dir, pb.clone(), vec![pb], sources)
+    compile_loaded_sources_with(root_dir, pb.clone(), vec![pb], sources, memo)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -577,12 +595,30 @@ pub(crate) fn compile_loaded_sources(
     loaded_files: Vec<PathBuf>,
     sources: BTreeMap<PathBuf, String>,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
+    compile_loaded_sources_with(
+        root_dir,
+        target_path,
+        loaded_files,
+        sources,
+        &mut CompileMemo::default(),
+    )
+}
+
+/// [`compile_loaded_sources`] reading and filling `memo`.
+pub(crate) fn compile_loaded_sources_with(
+    root_dir: PathBuf,
+    target_path: PathBuf,
+    loaded_files: Vec<PathBuf>,
+    sources: BTreeMap<PathBuf, String>,
+    memo: &mut CompileMemo,
+) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
     compile_loaded_sources_with_imports(
         root_dir,
         target_path,
         loaded_files,
         sources,
         BTreeMap::new(),
+        memo,
     )
 }
 
@@ -602,8 +638,9 @@ fn compile_loaded_sources_with_imports(
     loaded_files: Vec<PathBuf>,
     sources: BTreeMap<PathBuf, String>,
     import_map: BTreeMap<(PathBuf, String), PathBuf>,
+    memo: &mut CompileMemo,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
-    let pass = |main_bars: Option<u32>| {
+    let mut pass = |main_bars: Option<u32>| {
         compile_pass(
             &root_dir,
             &target_path,
@@ -611,6 +648,7 @@ fn compile_loaded_sources_with_imports(
             &sources,
             &import_map,
             main_bars,
+            memo,
         )
     };
     match pass(None)? {
@@ -1379,18 +1417,25 @@ fn compile_pass(
     sources: &BTreeMap<PathBuf, String>,
     import_map: &BTreeMap<(PathBuf, String), PathBuf>,
     main_bars: Option<u32>,
+    memo: &mut CompileMemo,
 ) -> Result<PassOutcome, Vec<Diagnostic>> {
-    let mut query_db = QueryDb::new();
+    let CompileMemo {
+        query_db,
+        patches: patch_memo,
+    } = memo;
     let mut diagnostics = Vec::new();
-    let mut analyses: Vec<(PathBuf, ModuleAnalysis)> = Vec::with_capacity(loaded_files.len());
+    let mut analyses: Vec<(PathBuf, &ModuleAnalysis)> = Vec::with_capacity(loaded_files.len());
     let mut patches: BTreeMap<String, CompiledPatch> = BTreeMap::new();
     let mut assets: BTreeMap<String, String> = BTreeMap::new();
 
     for path in loaded_files {
         let src = sources.get(path).map(String::as_str).unwrap_or("");
-        let key = path.to_string_lossy().to_string();
-        let analysis = query_db.set_source(&key, src).clone();
-        diagnostics.extend(analysis.diagnostics.clone());
+        query_db.set_source(path.to_string_lossy(), src);
+    }
+    for path in loaded_files {
+        let key = path.to_string_lossy();
+        let analysis = query_db.get_analysis(&key).expect("analysed above");
+        diagnostics.extend(analysis.diagnostics.iter().cloned());
         for (k, v) in &analysis.patches {
             patches.insert(k.clone(), v.clone());
         }
@@ -1781,7 +1826,7 @@ fn compile_pass(
                     let (mod_consts, mod_extern) =
                         extract_patch_extern_data(eval.modules.get(&mod_key), &BTreeMap::new());
                     let mut patch_diags = Vec::new();
-                    let compiled = compile_patch_with_extern(
+                    let compiled = patch_memo.compile(
                         &mod_key,
                         pd,
                         &mod_asset_names,
@@ -1864,7 +1909,7 @@ fn compile_pass(
                 extract_patch_extern_data(eval.modules.get(&mod_key), &BTreeMap::new());
             for pd in deferred_patches {
                 let mut patch_diags = Vec::new();
-                let compiled = compile_patch_with_extern(
+                let compiled = patch_memo.compile(
                     &mod_key,
                     pd,
                     &mod_asset_names,
@@ -2453,7 +2498,6 @@ fn compile_pass(
         patches,
         assets,
         sources: sources.clone(),
-        query_db,
     })))
 }
 

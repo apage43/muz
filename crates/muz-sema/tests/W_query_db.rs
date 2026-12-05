@@ -202,6 +202,22 @@ fn W_query_files_are_independent_and_can_be_dropped() {
 }
 
 #[test]
+fn W_query_generations_drop_files_that_left_the_project() {
+    let mut db = QueryDb::new();
+    db.start_generation();
+    db.set_source("a.mz", "let a = 1\n");
+    db.set_source("b.mz", "let b = 1\n");
+    assert!(db.drop_stale_files().is_empty());
+    db.start_generation();
+    db.set_source("a.mz", "let a = 1\n");
+    assert_eq!(db.drop_stale_files(), vec!["b.mz".to_owned()]);
+    // A generation in which nothing was set (a failed load) keeps the memo.
+    db.start_generation();
+    assert!(db.drop_stale_files().is_empty());
+    assert_eq!(db.files().collect::<Vec<_>>(), vec!["a.mz"]);
+}
+
+#[test]
 fn W_query_semantic_hash_ignores_spans_and_sees_every_field() {
     let a = parse("a.mz", "pickup 1beats\n").file.items[0].clone();
     let b = parse("a.mz", "\n\n   pickup    1beats\n").file.items[0].clone();
