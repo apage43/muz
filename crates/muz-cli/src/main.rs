@@ -3465,7 +3465,7 @@ meter 4/4
 form main_drop:1
 
 let slicer = sampler.zones([
-  { path: "assets/tone_slice.wav", root: C4, lo: C3, hi: C5, gain_db: 0dB }
+  { path: "assets/tone_slice.wav", root: C4, lokey: C3, hikey: C5, gain_db: 0dB }
 ])
 
 part brk = score { | C4:h C4:h | }

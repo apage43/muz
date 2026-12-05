@@ -13,11 +13,11 @@ fn window(start, end, ramp = 0.08beats, floor_db = -76dB) = {
 
 // Normalize either a `window(...)` record or a `[start, end]` / `(start, end)` pair.
 fn _norm_window(w, default_floor, default_ramp) {
-  let is_rec = w.start != null
+  let is_rec = has(w, "start")
   let s = if is_rec { w.start } else { w[0] }
   let e = if is_rec { w.end } else { w[1] }
-  let r_raw = if is_rec && w.ramp != null { w.ramp } else { default_ramp }
-  let fl = if is_rec && w.floor_db != null { w.floor_db } else { default_floor }
+  let r_raw = if get(w, "ramp", null) != null { w.ramp } else { default_ramp }
+  let fl = if get(w, "floor_db", null) != null { w.floor_db } else { default_floor }
   let half = max(0beats, (e - s) * 0.5)
   let r = max(0beats, min(r_raw, half))
   { start: s, end: e, ramp: r, floor_db: fl }
@@ -85,7 +85,7 @@ fn _dedup_times(ts) = fold(ts, [], fn(acc, t) => {
 // Compose one or more blackout notches onto `base_curve` (a `Curve` or constant dB),
 // taking `min(base_db, mute_db)` at every breakpoint with smooth click-free ramps.
 fn blackout(base_curve, windows, floor_db = -76dB, ramp = 0.08beats) {
-  let base_pts = if base_curve.points != null {
+  let base_pts = if has(base_curve, "points") {
     base_curve.points
   } else {
     [[0beats, base_curve]]

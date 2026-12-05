@@ -566,6 +566,11 @@ fn compile_loaded_sources_with_imports(
 
     // Phase 1: Evaluate all loaded modules in dependency order with qualified import namespaces!
     let mut eval = Evaluator::new(root_dir.clone());
+    // Track, bus and part ids of every loaded file are routing names from the
+    // start, so forward and cross-file references resolve.
+    for (_, analysis) in &analyses {
+        eval.declare_routing_symbols(&analysis.ast);
+    }
     if let Some((_, ref md)) = meter_decl {
         eval.default_meter = md.default;
     }
@@ -648,14 +653,14 @@ fn compile_loaded_sources_with_imports(
         // Bind all `fn` declarations upfront so mutual recursion and forward calls work within a module!
         for item in &analysis.ast.items {
             if let Item::Fn(fd) = item {
-                let closure = Value::closure(
+                let closure = Value::function(
                     fd.params.clone(),
                     ClosureBody::Block {
                         stmts: fd.body.clone(),
                         tail: fd.tail.clone(),
                     },
-                    BTreeMap::new(),
                     mod_key.clone(),
+                    fd.return_ty.clone(),
                 );
                 eval.module_env_mut(&mod_key)
                     .insert(fd.name.name.clone(), closure);
@@ -684,7 +689,7 @@ fn compile_loaded_sources_with_imports(
                     if defer_remaining_lets {
                         deferred_lets.push((mod_key.clone(), ld.clone()));
                     } else {
-                        match eval.eval_expr(&ld.value, &BTreeMap::new()) {
+                        match eval.eval_let(ld) {
                             Ok(v) => {
                                 eval.module_env_mut(&mod_key)
                                     .insert(ld.name.name.clone(), v);
@@ -1136,7 +1141,7 @@ fn compile_loaded_sources_with_imports(
 
     // Re-evaluate `let` bindings that depended on `part` values (e.g. `part_lyrics(lead)`).
     for (mk, ld) in &deferred_lets {
-        match eval.eval_in_module(mk, &ld.value, &BTreeMap::new()) {
+        match eval.eval_let_in_module(mk, ld) {
             Ok(v) => {
                 eval.module_env_mut(mk).insert(ld.name.name.clone(), v);
             }
@@ -3736,11 +3741,22 @@ fn build_session_topology(
                 .filter(|d| d.path == full_path[0] || d.path.starts_with(&scope_prefix))
                 .map(|d| d.path.as_str())
                 .collect();
-            let hint = if available.is_empty() {
+            let mut hint = if available.is_empty() {
                 String::new()
             } else {
                 format!("; available targets under `{}`: {}", full_path[0], available.join(", "))
             };
+            // Devices inside a rack are not graph nodes, so their ids are not
+            // targets; say so rather than leave the id looking misspelled.
+            if let Some(rack) = devices.iter().find(|d| {
+                d.spec.type_id == "fx.rack"
+                    && (d.path == full_path[0] || d.path.starts_with(&scope_prefix))
+            }) {
+                hint.push_str(&format!(
+                    "; devices inside `{}` (an `fx.rack`) cannot be automated: automate the rack's own `mix` or `gain_db`, or build the branch as a bus fed by `sends`",
+                    rack.path
+                ));
+            }
             diagnostics.push(Diagnostic {
                 code: "E0305".to_owned(),
                 severity: DiagnosticSeverity::Error,
@@ -3754,7 +3770,10 @@ fn build_session_topology(
             });
             continue;
         };
-        let pidx = if let Some(idx) = resolve_param_idx(&dev.spec, param_name) {
+        let alias = crate::eval::automation_alias(&dev.spec, param_name);
+        let pidx = if let Some((idx, _)) = alias {
+            idx
+        } else if let Some(idx) = resolve_param_idx(&dev.spec, param_name) {
             idx
         } else if dev.spec.category == DeviceCategory::ExternalPlugin && dev.spec.params.is_empty()
         {
@@ -3784,6 +3803,21 @@ fn build_session_topology(
             continue;
         };
         let (target_node, param) = (dev.node_id, pidx);
+        let alias = alias.map(|(_, a)| a);
+
+        // The section and bars must exist: an unknown section used to fall back
+        // to the first one, and reversed or overlong bars to a wrong span.
+        if let Some(kind) = automation_scope_error(&spine, auto) {
+            let span = auto
+                .bars
+                .as_ref()
+                .filter(|_| matches!(kind, crate::eval::EvalErrorKind::AutomationBars { .. }))
+                .map(|b| b.span)
+                .or(auto.section.as_ref().map(|s| s.span))
+                .unwrap_or(auto.span);
+            diagnostics.push(automation_diagnostic(kind, mk, span));
+            continue;
+        }
 
         let is_beat_synced_time_param = (dev.spec.type_id == "fx.delay" && pidx == ParamIdx(0))
             || (dev.spec.type_id == "fx.stutter" && pidx == ParamIdx(1));
@@ -3791,20 +3825,47 @@ fn build_session_topology(
 
         match &auto.body {
             AutomateBody::Ramp { from, to, smooth } => {
-                let eval_endpoint = |expr: &Expr, default_val: f32, eval: &mut Evaluator| -> f32 {
-                    match eval.eval_in_module(mk, expr, &BTreeMap::new()) {
+                // An endpoint that fails to evaluate, or is not a number, is an
+                // error: a ramp never falls back to a default level.
+                let mut eval_endpoint = |expr: &Expr, eval: &mut Evaluator| -> Option<f32> {
+                    let kind = match eval.eval_in_module(mk, expr, &BTreeMap::new()) {
                         Ok(Value::Num {
                             value,
                             dim: DimHint::Ticks,
                         }) if is_beat_synced_time_param => {
-                            ((value / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32
+                            return Some(
+                                ((value / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32,
+                            );
                         }
-                        Ok(v) => v.as_f64().unwrap_or(default_val as f64) as f32,
-                        Err(_) => default_val,
-                    }
+                        // Read in the parameter's unit, like a device argument.
+                        Ok(v @ (Value::Num { .. } | Value::Str(_) | Value::Bool(_))) => {
+                            match eval.automation_value(&dev.spec, param, param_name, alias, &v) {
+                                Ok(x) if x.is_finite() => return Some(x),
+                                Ok(_) => crate::eval::EvalErrorKind::AutomationEndpoint {
+                                    found: "a non-finite number",
+                                },
+                                Err(msg) => {
+                                    diagnostics.push(eval.error_diagnostic("E0302", mk, expr.span, msg));
+                                    return None;
+                                }
+                            }
+                        }
+                        Ok(other) => crate::eval::EvalErrorKind::AutomationEndpoint {
+                            found: other.type_name(),
+                        },
+                        Err(msg) => {
+                            diagnostics.push(eval.error_diagnostic("E0302", mk, expr.span, msg));
+                            return None;
+                        }
+                    };
+                    diagnostics.push(automation_diagnostic(kind, mk, expr.span));
+                    None
                 };
-                let from_value = eval_endpoint(from, 0.0, eval);
-                let to_value = eval_endpoint(to, 1.0, eval);
+                let from_value = eval_endpoint(from, eval);
+                let to_value = eval_endpoint(to, eval);
+                let (Some(from_value), Some(to_value)) = (from_value, to_value) else {
+                    continue;
+                };
                 for sec in matching_sections(&spine, auto.section.as_ref()) {
                     let bt = sec.meter.bar_ticks();
                     let span = match &auto.bars {
@@ -3831,7 +3892,35 @@ fn build_session_topology(
                 }
             }
             AutomateBody::Curve(curve_expr) => {
-                if let Ok(Value::Curve(c)) = eval.eval_in_module(mk, curve_expr, &BTreeMap::new()) {
+                // A misspelled curve function, a value that is not a curve and a
+                // curve without points are errors: none of them may leave the
+                // parameter silently unautomated or at zero.
+                let c = match eval.eval_in_module(mk, curve_expr, &BTreeMap::new()) {
+                    Ok(Value::Curve(c)) if !c.points.is_empty() => c,
+                    Ok(Value::Curve(_)) => {
+                        diagnostics.push(automation_diagnostic(
+                            crate::eval::EvalErrorKind::AutomationEmptyCurve,
+                            mk,
+                            curve_expr.span,
+                        ));
+                        continue;
+                    }
+                    Ok(other) => {
+                        diagnostics.push(automation_diagnostic(
+                            crate::eval::EvalErrorKind::AutomationNotCurve {
+                                found: other.type_name(),
+                            },
+                            mk,
+                            curve_expr.span,
+                        ));
+                        continue;
+                    }
+                    Err(msg) => {
+                        diagnostics.push(eval.error_diagnostic("E0302", mk, curve_expr.span, msg));
+                        continue;
+                    }
+                };
+                {
                     let base_tick = auto
                         .section
                         .as_ref()
@@ -3839,18 +3928,58 @@ fn build_session_topology(
                         .unwrap_or(ScoreTick::ZERO);
                     let ramp = c.interp != CurveInterp::Step;
                     let is_smooth = c.interp == CurveInterp::Smooth;
-                    let waypoints: Vec<(ScoreTick, f32, bool)> = c
-                        .points
-                        .iter()
-                        .map(|&(x, y)| {
-                            let t = if c.x_dim == DimHint::Ticks {
-                                x.round() as i64
-                            } else {
-                                (x * CANONICAL_PPQ as f64).round() as i64
-                            };
-                            (ScoreTick(base_tick.0 + t), y as f32, ramp)
-                        })
-                        .collect();
+                    // Positions are score time: beats, or plain numbers of beats.
+                    if !matches!(c.x_dim, DimHint::Ticks | DimHint::None) {
+                        diagnostics.push(automation_diagnostic(
+                            crate::eval::EvalErrorKind::ArgumentUnit {
+                                callee: "automate".to_owned(),
+                                name: "curve position".to_owned(),
+                                expected: "score time (`beats`) or a plain number of beats",
+                                found: c.x_dim.label(),
+                            },
+                            mk,
+                            curve_expr.span,
+                        ));
+                        continue;
+                    }
+                    // Values are read in the parameter's unit, like ramp endpoints.
+                    let mut waypoints: Vec<(ScoreTick, f32, bool)> = Vec::with_capacity(c.points.len());
+                    let mut failed = false;
+                    for &(x, y) in &c.points {
+                        let t = if c.x_dim == DimHint::Ticks {
+                            x.round() as i64
+                        } else {
+                            (x * CANONICAL_PPQ as f64).round() as i64
+                        };
+                        let value = if is_beat_synced_time_param && c.y_dim == DimHint::Ticks {
+                            Ok(((y / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32)
+                        } else {
+                            let v = Value::Num { value: y, dim: c.y_dim };
+                            eval.automation_value(&dev.spec, param, param_name, alias, &v)
+                        };
+                        match value {
+                            Ok(y) if y.is_finite() => waypoints.push((ScoreTick(base_tick.0 + t), y, ramp)),
+                            Ok(_) => {
+                                diagnostics.push(automation_diagnostic(
+                                    crate::eval::EvalErrorKind::AutomationEndpoint {
+                                        found: "a non-finite number",
+                                    },
+                                    mk,
+                                    curve_expr.span,
+                                ));
+                                failed = true;
+                                break;
+                            }
+                            Err(msg) => {
+                                diagnostics.push(eval.error_diagnostic("E0302", mk, curve_expr.span, msg));
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if failed {
+                        continue;
+                    }
                     let span = TickSpan {
                         start: waypoints.first().map_or(base_tick, |w| w.0),
                         end: waypoints.last().map_or(base_tick, |w| w.0),
@@ -4011,6 +4140,62 @@ struct MuteWindow {
     end_ticks: i64,
     ramp_ticks: i64,
     floor_db: f32,
+}
+
+/// Checks the `in <section>` and `[bars a..b]` scope of an `automate`.
+fn automation_scope_error(spine: &FormSpine, auto: &AutomateDecl) -> Option<crate::eval::EvalErrorKind> {
+    let sections = match &auto.section {
+        Some(sr) => {
+            let base_matches = |id: &str| id == sr.name || id.split('#').next() == Some(sr.name.as_str());
+            let found: Vec<&SectionSpine> = spine
+                .sections
+                .iter()
+                .filter(|s| match sr.occurrence {
+                    Some(k) => s.id == format!("{}#{k}", sr.name),
+                    None => base_matches(&s.id),
+                })
+                .collect();
+            if found.is_empty() {
+                let mut names: Vec<String> = spine.sections.iter().map(|s| s.id.clone()).collect();
+                names.extend(spine.sections.iter().filter_map(|s| s.id.split('#').next().map(str::to_owned)));
+                names.sort();
+                names.dedup();
+                let candidates =
+                    crate::eval::nearest_names(&sr.display_key(), names.iter().map(String::as_str));
+                return Some(crate::eval::EvalErrorKind::AutomationUnknownSection {
+                    section: sr.display_key(),
+                    candidates,
+                });
+            }
+            found
+        }
+        None => spine.sections.first().into_iter().collect(),
+    };
+    let bars = auto.bars.as_ref()?;
+    for sec in sections {
+        let bar_ticks = sec.meter.bar_ticks().0.max(1);
+        let count = ((sec.span.end.0 - sec.span.start.0).max(0) / bar_ticks) as u32;
+        if bars.start_bar == 0 || bars.end_bar <= bars.start_bar || bars.end_bar - 1 > count {
+            return Some(crate::eval::EvalErrorKind::AutomationBars {
+                start: bars.start_bar,
+                end: bars.end_bar,
+                section: sec.id.clone(),
+                bars: count,
+            });
+        }
+    }
+    None
+}
+
+/// Diagnostic for an `automate` right-hand side that evaluated to the wrong thing.
+fn automation_diagnostic(kind: crate::eval::EvalErrorKind, file: &str, span: ByteSpan) -> Diagnostic {
+    Diagnostic {
+        code: kind.code().unwrap_or("E0302").to_owned(),
+        severity: DiagnosticSeverity::Error,
+        file: file.to_owned(),
+        span,
+        message: kind.message(),
+    }
 }
 
 fn parse_one_mute_window(val: &Value) -> Result<MuteWindow, String> {
@@ -4281,6 +4466,9 @@ fn eval_track_device(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> (DeviceVal, Option<VocalSynthOptions>) {
     let mut dev = eval_device_value(mod_key, expr, eval, diagnostics);
+    if let Err(msg) = eval.check_device_role(&dev, crate::eval::DeviceRole::Instrument) {
+        diagnostics.push(eval.error_diagnostic("E0351", mod_key, expr.span, msg));
+    }
     let vocal_opt = dev.vocal_opts.take();
     (dev, vocal_opt)
 }
@@ -4297,13 +4485,7 @@ fn eval_device_value(
             DeviceVal::from_compiled_patch(name, Rc::unwrap_or_clone(compiled))
         }
         Err(msg) => {
-            diagnostics.push(Diagnostic {
-                code: "E0302".to_owned(),
-                severity: DiagnosticSeverity::Error,
-                file: mod_key.to_owned(),
-                span: expr.span,
-                message: msg,
-            });
+            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
             let spec = eval.builtins["synth.studio"].clone();
             let param_values = spec
                 .params
@@ -4387,15 +4569,16 @@ fn eval_fx_chain_values(
 ) -> Vec<DeviceVal> {
     let mut out = Vec::new();
     match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
-        Ok(v) => collect_fx_values(v, &mut out),
+        Ok(v) => {
+            collect_fx_values(v, &mut out);
+            for dev in &out {
+                if let Err(msg) = eval.check_device_role(dev, crate::eval::DeviceRole::Effect) {
+                    diagnostics.push(eval.error_diagnostic("E0351", mod_key, expr.span, msg));
+                }
+            }
+        }
         Err(msg) => {
-            diagnostics.push(Diagnostic {
-                code: "E0302".to_owned(),
-                severity: DiagnosticSeverity::Error,
-                file: mod_key.to_owned(),
-                span: expr.span,
-                message: msg,
-            });
+            diagnostics.push(eval.error_diagnostic("E0302", mod_key, expr.span, msg));
         }
     }
     out

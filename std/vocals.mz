@@ -55,11 +55,22 @@ fn synth_opts(
 }
 
 // Attach a list of syllable strings (`"~"` or `"+"` marks melismatic slur continuation)
-// to the notes of `pattern` in onset order.
+// to the notes of `pattern` in onset order. A syllable count that differs from the
+// note count is reported as a warning, like `lyrics` (`W0302`).
 fn sing(pattern, syllables, opts = {}) {
   let ordered = sort_by(notes(pattern), fn(n) => n.at)
   let total = span(pattern)
   let count = len(ordered)
+  let given = len(syllables)
+  let counted = if given > count {
+    warn(format("`sing`: {} notes but {} syllables (`~` counts as one), so the last {} are dropped", count, given, given - count))
+  } else {
+    if given < count {
+      warn(format("`sing`: {} notes but {} syllables (`~` counts as one), so the last {} notes are sung as melismas", count, given, count - given))
+    } else {
+      null
+    }
+  }
   let out = map(range(count), fn(i) => {
     let n = ordered[i]
     let tok = if i < len(syllables) { syllables[i] } else { "~" }

@@ -54,7 +54,7 @@ let ghost_note_scale: Ratio = 38%
 
 // Deterministic pseudo-random scalar in [-1, 1] keyed by note onset, pitch, and seed.
 fn _hash_noise(at_val, pitch_val, seed_val) {
-  let x = sin(at_val * 12.9898 + pitch_val * 78.233 + seed_val * 37.719) * 43758.5453
+  let x = sin(float(at_val) * 12.9898 + float(pitch_val) * 78.233 + float(seed_val) * 37.719) * 43758.5453
   (x - floor(x)) * 2.0 - 1.0
 }
 
@@ -221,4 +221,4 @@ fn groove_swing(amount: Ratio = 54%) = swing(amount)
 fn strum_down(spread_t: Time = 6ms) = strum(down spread_t)
 fn strum_up(spread_t: Time = 7ms) = strum(up spread_t)
 fn legato_feel(length: Ratio = 96%) = gate(length)
-fn accent_meter(boost: Ratio = 112%) = accent(downbeat = boost)
+fn accent_meter(boost: Ratio = 112%) = accent_bar_start(boost - 100%)

@@ -250,6 +250,7 @@ fn evaluate_item(
             let (ty, eff) = ctx.check_expr(&ld.value);
             effects = eff;
             if let Some(ann) = &ld.ty {
+                ctx.check_type_name(ann);
                 let expected = DimType::from_type_ref(ann);
                 if !ty.is_compatible_with(expected) {
                     ctx.error(
@@ -267,6 +268,9 @@ fn evaluate_item(
             }
         }
         Item::Fn(fd) => {
+            for ty in fd.params.iter().filter_map(|p| p.ty.as_ref()).chain(&fd.return_ty) {
+                ctx.check_type_name(ty);
+            }
             for p in &fd.params {
                 let p_dim = p.ty.as_ref().map_or(DimType::Any, DimType::from_type_ref);
                 if let Some(def) = &p.default {
@@ -314,6 +318,9 @@ fn evaluate_item(
             }
         }
         Item::Patch(pd) => {
+            for ty in pd.params.iter().filter_map(|p| p.ty.as_ref()) {
+                ctx.check_type_name(ty);
+            }
             let global_consts: BTreeMap<String, (f64, DimType)> = bindings
                 .iter()
                 .map(|(k, &(v, d, _))| (k.clone(), (v, d)))
@@ -440,7 +447,56 @@ struct ExprChecker<'a> {
     diagnostics: &'a mut Vec<Diagnostic>,
 }
 
+/// Every type name an annotation may use.
+const TYPE_NAMES: &[&str] = &[
+    "Any", "ScoreTick", "Ticks", "Beats", "Seconds", "Time", "Duration", "Freq", "Hz", "Db",
+    "Gain", "Level", "Ratio", "Percent", "Bpm", "Tempo", "Semitones", "Cents", "Interval",
+    "Float", "Int", "Number", "Scalar", "Signal", "Audio", "Stereo", "Bool", "String", "Pitch",
+    "Instrument", "Fx", "Device", "Modifier", "FxChain", "List", "Array", "Record", "Map",
+    "Pattern", "Curve", "Fn",
+];
+
+/// Up to three type names within a small edit distance of `name`.
+fn type_name_candidates(name: &str) -> Vec<&'static str> {
+    fn distance(a: &str, b: &str) -> usize {
+        let b: Vec<char> = b.chars().collect();
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.chars().enumerate() {
+            let mut row = vec![i + 1];
+            for (j, cb) in b.iter().enumerate() {
+                let cost = usize::from(!ca.eq_ignore_ascii_case(cb));
+                row.push((prev[j] + cost).min(prev[j + 1] + 1).min(row[j] + 1));
+            }
+            prev = row;
+        }
+        prev[b.len()]
+    }
+    let limit = (name.chars().count() / 3).max(1);
+    let mut scored: Vec<(usize, &str)> = TYPE_NAMES
+        .iter()
+        .map(|t| (distance(name, t), *t))
+        .filter(|(d, _)| *d <= limit)
+        .collect();
+    scored.sort();
+    scored.into_iter().take(3).map(|(_, t)| t).collect()
+}
+
 impl<'a> ExprChecker<'a> {
+    /// Reports an annotation naming no type (E0250); `let x: Bogus` used to be
+    /// read as "any type".
+    fn check_type_name(&mut self, ty: &TypeRef) {
+        if TYPE_NAMES.contains(&ty.name.as_str()) {
+            return;
+        }
+        let candidates = type_name_candidates(&ty.name);
+        let hint = if candidates.is_empty() {
+            String::new()
+        } else {
+            format!("; did you mean `{}`?", candidates.join("`, `"))
+        };
+        self.error("E0250", ty.span, format!("unknown type `{}`{hint}", ty.name));
+    }
+
     fn error(&mut self, code: &str, span: ByteSpan, msg: impl Into<String>) {
         self.diagnostics.push(Diagnostic {
             code: code.to_owned(),
@@ -510,6 +566,7 @@ impl<'a> ExprChecker<'a> {
             Stmt::Let(ld) => {
                 let (ty, eff) = self.check_expr(&ld.value);
                 if let Some(ann) = &ld.ty {
+                    self.check_type_name(ann);
                     let expected = DimType::from_type_ref(ann);
                     if !ty.is_compatible_with(expected) {
                         self.error(
@@ -587,6 +644,9 @@ impl<'a> ExprChecker<'a> {
                 let saved = self.locals.clone();
                 let mut eff = EffectSet::PURE;
                 for p in params {
+                    if let Some(ty) = &p.ty {
+                        self.check_type_name(ty);
+                    }
                     let p_dim = p.ty.as_ref().map_or(DimType::Any, DimType::from_type_ref);
                     if let Some(def) = &p.default {
                         eff = eff.union(self.check_expr(def).1);
@@ -628,6 +688,9 @@ impl<'a> ExprChecker<'a> {
                             DimType::Any
                         }
                     },
+                    // A factor of unknown dimension leaves the product unknown;
+                    // it must not be read as the other factor's dimension.
+                    BinaryOp::Mul if l_ty == DimType::Any || r_ty == DimType::Any => DimType::Any,
                     BinaryOp::Mul => match check_mul(l_ty, r_ty) {
                         Ok(d) => d,
                         Err(msg) => {
@@ -692,11 +755,26 @@ impl<'a> ExprChecker<'a> {
                 ) {
                     eff.uses_asset = true;
                 }
+                let mut arg_types = Vec::with_capacity(args.len());
                 for a in args {
-                    let (_, ae) = self.check_expr(&a.value);
+                    let (at, ae) = self.check_expr(&a.value);
                     eff = eff.union(ae);
+                    if a.name.is_none() {
+                        arg_types.push(at);
+                    }
                 }
                 let ty = match name.as_str() {
+                    // These keep the dimension of their arguments: `min(1beats, 2beats)`
+                    // is a duration. A bare number beside a dimensioned value adopts it.
+                    "min" | "max" | "clamp" | "abs" => {
+                        let mut dims = arg_types.iter().copied().filter(|t| *t != DimType::Scalar);
+                        match dims.next() {
+                            None if arg_types.is_empty() => DimType::Any,
+                            None => DimType::Scalar,
+                            Some(first) if dims.all(|t| t == first) => first,
+                            Some(_) => DimType::Any,
+                        }
+                    }
                     "detune" => DimType::Scalar,
                     "curve" => DimType::Curve,
                     "note" | "rest" | "chord" | "seq" | "stack" => DimType::Pattern,

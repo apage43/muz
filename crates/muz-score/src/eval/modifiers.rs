@@ -1,0 +1,512 @@
+//! Performance modifier constructors (`with humanize(...)`, `.with(swing(...))`).
+//!
+//! Argument names and kinds are checked by the signature table; this module
+//! checks units and ranges, so `humanize(timing = 0.02beats)` and `gate(72)`
+//! are errors instead of a 19,200-second jitter and a 72x gate.
+
+use super::errors::EvalErrorKind;
+use super::{DimHint, Evaluator, Value};
+use crate::perf_meta::PerformModifier;
+use muz_types::{CANONICAL_PPQ, StrumDirection};
+use std::collections::BTreeMap;
+
+/// Builtin names that construct a modifier.
+pub const MODIFIER_NAMES: &[&str] = &[
+    "gate",
+    "strum",
+    "humanize",
+    "swing",
+    "groove",
+    "displace",
+    "pocket",
+    "rubato",
+    "flam",
+    "roll",
+    "dynamics",
+    "pedal",
+    "releases",
+    "vibrato",
+    "slur",
+    "accent_bar_start",
+];
+
+/// What a modifier or pattern-builder argument means.
+#[derive(Clone, Copy)]
+pub(super) enum Arg {
+    /// A time in seconds (`ms`, `s`) or a plain number of seconds.
+    Seconds,
+    /// A score duration (`beats`) or a plain number of beats.
+    Beats,
+    /// A frequency or a plain number of Hz.
+    Hz,
+    /// An interval: semitones (`st`), cents (`c`) or a plain number of cents.
+    Cents,
+    /// An interval in semitones, or a plain number of semitones.
+    Semitones,
+    /// A ratio (`%`) or plain number within the range.
+    Ratio(f64, f64),
+    /// A whole number within the range.
+    Count(f64, f64),
+}
+
+impl Arg {
+    fn expected(self) -> &'static str {
+        match self {
+            Self::Seconds => "a time (`ms`, `s`) or a plain number of seconds",
+            Self::Beats => "a duration in `beats` or a plain number of beats",
+            Self::Hz => "a frequency (`Hz`) or a plain number of Hz",
+            Self::Cents => "an interval (`c`, `st`) or a plain number of cents",
+            Self::Semitones => "an interval (`st`) or a plain number of semitones",
+            Self::Ratio(..) => "a ratio (`%`) or a plain number",
+            Self::Count(..) => "a whole number",
+        }
+    }
+}
+
+impl Evaluator {
+    /// The argument written by one of `names` or at position `index`, with
+    /// the name it is reported under. `null` counts as not given.
+    fn modifier_arg<'a>(
+        pos: &'a [Value],
+        named: &'a BTreeMap<String, Value>,
+        index: Option<usize>,
+        names: &[&'static str],
+    ) -> Option<(&'static str, &'a Value)> {
+        names
+            .iter()
+            .find_map(|n| named.get(*n))
+            .or_else(|| index.and_then(|i| pos.get(i)))
+            .filter(|v| !matches!(v, Value::Null))
+            .map(|v| (names[0], v))
+    }
+
+    /// The value of argument `name` of modifier `callee` read as `arg`.
+    pub(super) fn modifier_number(
+        &mut self,
+        callee: &str,
+        name: &str,
+        value: &Value,
+        arg: Arg,
+    ) -> Result<f64, String> {
+        let Value::Num { value, dim } = value else {
+            return self.fail(EvalErrorKind::ArgumentType {
+                callee: callee.to_owned(),
+                name: name.to_owned(),
+                expected: arg.expected(),
+                found: value.type_name(),
+            });
+        };
+        let (value, dim) = (*value, *dim);
+        let read = match (arg, dim) {
+            (Arg::Seconds, DimHint::None | DimHint::Seconds)
+            | (Arg::Hz, DimHint::None | DimHint::Hz)
+            | (Arg::Semitones, DimHint::None | DimHint::Semitones)
+            | (Arg::Cents, DimHint::None)
+            | (Arg::Beats, DimHint::None)
+            | (Arg::Ratio(..), DimHint::None | DimHint::Ratio)
+            | (Arg::Count(..), DimHint::None) => Some(value),
+            (Arg::Cents, DimHint::Semitones) => Some(value * 100.0),
+            (Arg::Beats, DimHint::Ticks) => Some(value / CANONICAL_PPQ as f64),
+            _ => None,
+        };
+        let Some(read) = read else {
+            return self.fail(EvalErrorKind::ArgumentUnit {
+                callee: callee.to_owned(),
+                name: name.to_owned(),
+                expected: arg.expected(),
+                found: dim.label(),
+            });
+        };
+        let in_range = match arg {
+            Arg::Ratio(min, max) => (min..=max).contains(&read),
+            Arg::Count(min, max) => read.fract() == 0.0 && (min..=max).contains(&read),
+            _ => read.is_finite(),
+        };
+        if !in_range {
+            let (min, max) = match arg {
+                Arg::Ratio(min, max) | Arg::Count(min, max) => (min, max),
+                _ => (f64::MIN, f64::MAX),
+            };
+            return self.fail(EvalErrorKind::ArgumentRange {
+                callee: callee.to_owned(),
+                name: name.to_owned(),
+                value: read,
+                min,
+                max,
+            });
+        }
+        Ok(read)
+    }
+
+    /// The argument read as `arg`, or `default` when it is not given.
+    pub(super) fn modifier_value(
+        &mut self,
+        callee: &str,
+        pos: &[Value],
+        named: &BTreeMap<String, Value>,
+        index: Option<usize>,
+        names: &[&'static str],
+        arg: Arg,
+        default: f64,
+    ) -> Result<f64, String> {
+        match Self::modifier_arg(pos, named, index, names) {
+            Some((name, value)) => self.modifier_number(callee, name, value, arg),
+            None => Ok(default),
+        }
+    }
+
+    /// A list argument whose items are each read as `arg`.
+    fn modifier_list(
+        &mut self,
+        callee: &str,
+        pos: &[Value],
+        named: &BTreeMap<String, Value>,
+        index: usize,
+        names: &[&'static str],
+        arg: Arg,
+    ) -> Result<Vec<f64>, String> {
+        let Some((name, value)) = Self::modifier_arg(pos, named, Some(index), names) else {
+            return Ok(Vec::new());
+        };
+        let Value::List(items) = value else {
+            return self.fail(EvalErrorKind::ArgumentType {
+                callee: callee.to_owned(),
+                name: name.to_owned(),
+                expected: "a list of numbers",
+                found: value.type_name(),
+            });
+        };
+        let items = items.clone();
+        items
+            .iter()
+            .map(|item| self.modifier_number(callee, name, item, arg))
+            .collect()
+    }
+
+    pub(super) fn build_modifier(
+        &mut self,
+        name: &str,
+        pos: &[Value],
+        named: &BTreeMap<String, Value>,
+    ) -> Result<PerformModifier, String> {
+        // Velocity scales may lift as well as soften; absolute levels stay in 0..1.
+        const SCALE: Arg = Arg::Ratio(0.0, 2.0);
+        const LEVEL: Arg = Arg::Ratio(0.0, 1.0);
+        let n = name;
+        Ok(match name {
+            "gate" => PerformModifier::Gate {
+                ratio: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["ratio"],
+                    Arg::Ratio(0.01, 2.0),
+                    0.92,
+                )?,
+            },
+            "strum" => {
+                let mut direction = StrumDirection::Down;
+                let mut step_s = 0.004;
+                let as_direction = |v: &Value| match v.as_str() {
+                    Some("up") => Some(StrumDirection::Up),
+                    Some("down") => Some(StrumDirection::Down),
+                    _ => None,
+                };
+                for v in pos {
+                    match (as_direction(v), v) {
+                        (Some(d), _) => direction = d,
+                        (None, Value::Num { .. }) => {
+                            step_s = self.modifier_number(n, "step", v, Arg::Seconds)?;
+                        }
+                        (None, Value::Null) => {}
+                        (None, other) => {
+                            return self.fail(EvalErrorKind::ArgumentType {
+                                callee: n.to_owned(),
+                                name: "argument".to_owned(),
+                                expected: "`up`, `down` or a step time",
+                                found: other.type_name(),
+                            });
+                        }
+                    }
+                }
+                if let Some((arg, v)) = Self::modifier_arg(&[], named, None, &["direction", "dir"])
+                {
+                    match as_direction(v) {
+                        Some(d) => direction = d,
+                        None => {
+                            return self.fail(EvalErrorKind::ArgumentType {
+                                callee: n.to_owned(),
+                                name: arg.to_owned(),
+                                expected: "`up` or `down`",
+                                found: v.type_name(),
+                            });
+                        }
+                    }
+                }
+                if let Some((arg, v)) = Self::modifier_arg(&[], named, None, &["step", "time"]) {
+                    step_s = self.modifier_number(n, arg, v, Arg::Seconds)?;
+                }
+                PerformModifier::Strum { direction, step_s }
+            }
+            "humanize" => PerformModifier::Humanize {
+                timing_s: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["timing", "time"],
+                    Arg::Seconds,
+                    0.008,
+                )?,
+                velocity: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(1),
+                    &["velocity", "vel"],
+                    LEVEL,
+                    0.06,
+                )? as f32,
+                seed: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(2),
+                    &["seed"],
+                    Arg::Count(0.0, u32::MAX.into()),
+                    1.0,
+                )? as u64,
+            },
+            "swing" => PerformModifier::Swing {
+                ratio: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["ratio", "amount"],
+                    LEVEL,
+                    0.6,
+                )?,
+                grid_beats: self
+                    .modifier_value(n, pos, named, Some(1), &["grid"], Arg::Beats, 0.5)?
+                    .max(0.0625),
+            },
+            "groove" => PerformModifier::Groove {
+                timing_offsets_s: self.modifier_list(
+                    n,
+                    pos,
+                    named,
+                    0,
+                    &["timing", "offsets"],
+                    Arg::Seconds,
+                )?,
+                velocity_scales: self
+                    .modifier_list(n, pos, named, 1, &["velocities", "vel"], SCALE)?
+                    .into_iter()
+                    .map(|v| v as f32)
+                    .collect(),
+                grid_beats: self
+                    .modifier_value(n, pos, named, Some(2), &["grid"], Arg::Beats, 0.25)?
+                    .max(0.0625),
+            },
+            "displace" | "pocket" => PerformModifier::Displace {
+                offset_s: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["offset"],
+                    Arg::Seconds,
+                    0.0,
+                )?,
+            },
+            "rubato" => PerformModifier::Rubato {
+                amount_s: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["amount"],
+                    Arg::Seconds,
+                    0.025,
+                )?,
+                period_beats: self
+                    .modifier_value(n, pos, named, Some(1), &["period"], Arg::Beats, 8.0)?
+                    .max(0.25),
+            },
+            "flam" => PerformModifier::Flam {
+                grace_offset_s: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["offset"],
+                    Arg::Seconds,
+                    0.025,
+                )?,
+                velocity_scale: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(1),
+                    &["velocity", "vel"],
+                    SCALE,
+                    0.55,
+                )? as f32,
+            },
+            "roll" => PerformModifier::Roll {
+                subdivisions: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["subdivisions", "count"],
+                    Arg::Count(2.0, 64.0),
+                    4.0,
+                )? as u32,
+                start_vel_scale: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(1),
+                    &["start"],
+                    SCALE,
+                    0.5,
+                )? as f32,
+                end_vel_scale: self.modifier_value(n, pos, named, Some(2), &["end"], SCALE, 1.0)?
+                    as f32,
+            },
+            "dynamics" => {
+                if let Some(Value::Range { start, end, dim }) =
+                    Self::modifier_arg(pos, named, Some(0), &["start", "from"]).map(|(_, v)| v)
+                {
+                    let (start, end, dim) = (*start, *end, *dim);
+                    let lo =
+                        self.modifier_number(n, "start", &Value::Num { value: start, dim }, SCALE)?;
+                    let hi =
+                        self.modifier_number(n, "end", &Value::Num { value: end, dim }, SCALE)?;
+                    PerformModifier::Dynamics {
+                        start_scale: lo as f32,
+                        end_scale: hi as f32,
+                    }
+                } else {
+                    PerformModifier::Dynamics {
+                        start_scale: self.modifier_value(
+                            n,
+                            pos,
+                            named,
+                            Some(0),
+                            &["start", "from"],
+                            SCALE,
+                            0.7,
+                        )? as f32,
+                        end_scale: self.modifier_value(
+                            n,
+                            pos,
+                            named,
+                            Some(1),
+                            &["end", "to"],
+                            SCALE,
+                            1.0,
+                        )? as f32,
+                    }
+                }
+            }
+            "pedal" => PerformModifier::Pedal {
+                cc: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    None,
+                    &["cc"],
+                    Arg::Count(0.0, 127.0),
+                    64.0,
+                )? as u8,
+                re_pedal_gap_s: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["gap"],
+                    Arg::Seconds,
+                    0.04,
+                )?,
+                half_pedal: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(1),
+                    &["level", "depth"],
+                    LEVEL,
+                    1.0,
+                )? as f32,
+            },
+            "releases" => PerformModifier::Releases {
+                release_pitch_offset: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["offset"],
+                    Arg::Semitones,
+                    0.0,
+                )?,
+                velocity_scale: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(1),
+                    &["velocity", "vel"],
+                    SCALE,
+                    0.45,
+                )? as f32,
+                duration_s: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(2),
+                    &["dur", "duration"],
+                    Arg::Seconds,
+                    0.08,
+                )?,
+            },
+            "vibrato" => PerformModifier::Vibrato {
+                rate_hz: self.modifier_value(n, pos, named, Some(0), &["rate"], Arg::Hz, 5.5)?,
+                depth_cents: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(1),
+                    &["depth"],
+                    Arg::Cents,
+                    25.0,
+                )?,
+                delay_s: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(2),
+                    &["delay"],
+                    Arg::Seconds,
+                    0.18,
+                )?,
+            },
+            "slur" => PerformModifier::Slur {
+                glide_s: self.modifier_value(
+                    n,
+                    pos,
+                    named,
+                    Some(0),
+                    &["glide"],
+                    Arg::Seconds,
+                    0.035,
+                )?,
+            },
+            "accent_bar_start" => PerformModifier::AccentBarStart {
+                boost: self.modifier_value(n, pos, named, Some(0), &["boost"], LEVEL, 0.12)? as f32,
+            },
+            other => unreachable!("`{other}` is listed in MODIFIER_NAMES"),
+        })
+    }
+}
