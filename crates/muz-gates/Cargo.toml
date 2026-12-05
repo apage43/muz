@@ -12,8 +12,6 @@ muz-perform = { workspace = true }
 muz-score = { workspace = true }
 muz-types = { workspace = true }
 realfft = { workspace = true }
-rustfft = { workspace = true }
-serde = { workspace = true, features = ["std"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]

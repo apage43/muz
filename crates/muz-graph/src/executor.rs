@@ -627,7 +627,7 @@ impl GraphExecutor {
         kernels: BTreeMap<NodeId, Box<dyn AudioKernel>>,
         sources: &BTreeMap<NodeId, u64>,
     ) -> Result<Self, GraphError> {
-        let graph = CompiledGraph::from_kernels_with_sources(topology, &kernels, sources)?;
+        let graph = CompiledGraph::from_kernels(topology, &kernels, sources)?;
         let delays = graph.edges.iter().map(|_| Delay::new(0)).collect();
         let mut tracks = BTreeMap::new();
         let check = |id| {

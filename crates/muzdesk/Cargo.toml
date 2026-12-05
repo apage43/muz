@@ -7,7 +7,6 @@ publish.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-bytemuck = { workspace = true }
 cpal = { workspace = true }
 hound = { workspace = true }
 libc = { workspace = true }
@@ -21,9 +20,7 @@ muz-proto = { workspace = true }
 muz-render = { workspace = true }
 muz-rt = { workspace = true }
 muz-score = { workspace = true }
-muz-sema = { workspace = true }
 muz-sketch = { workspace = true }
-muz-syntax = { workspace = true }
 muz-types = { workspace = true }
 muz-workspace = { workspace = true }
 notify = { workspace = true }
@@ -31,7 +28,6 @@ png = { workspace = true }
 rtrb = { workspace = true }
 rune = { workspace = true }
 serde = { workspace = true, features = ["std"] }
-serde_json = { workspace = true }
 sha2 = { workspace = true }
 toml = { workspace = true }
 wgpu = { workspace = true }

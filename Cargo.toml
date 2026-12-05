@@ -43,17 +43,13 @@ muz-plugins = { path = "crates/muz-plugins" }
 muz-gates = { path = "crates/muz-gates" }
 muz-interchange = { path = "crates/muz-interchange" }
 muz-workspace = { path = "crates/muz-workspace" }
-muz-clap = { path = "crates/muz-clap" }
 muz-sketch = { path = "crates/muz-sketch" }
 muz-kb = { path = "crates/muz-kb" }
 muzdesk = { path = "crates/muzdesk" }
 
 anyhow = "1.0"
-ab_glyph = "0.2.32"
 alsa = "0.11.0"
-arrayvec = { version = "0.7.6", default-features = false }
 base64 = "0.22.1"
-bytemuck = { version = "1.25", features = ["derive"] }
 clap = { version = "4.5.47", features = ["derive"] }
 clap-sys = "0.5.0"
 claxon = "0.4.3"
@@ -63,16 +59,12 @@ cranelift-frontend = "0.137.1"
 cranelift-jit = "0.137.1"
 cranelift-module = "0.137.1"
 cranelift-native = "0.137.1"
-ctrlc = { version = "3.5.2", features = ["termination"] }
 ebur128 = "0.1.10"
-flate2 = "1.1"
 hound = "3.5"
 libc = "0.2"
 libloading = "0.8.9"
 midly = { version = "0.5.3", default-features = false, features = ["std", "strict"] }
 notify = "8.2.0"
-num-rational = { version = "0.4", features = ["serde"] }
-num-traits = "0.2"
 png = "0.18.1"
 realfft = "3.5.0"
 rtrb = "0.4.0"

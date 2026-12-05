@@ -3,7 +3,7 @@
 
 use crate::eval::{DimHint, Value};
 use muz_types::DiagCode;
-use muz_types::{ByteSpan, DefId, ScoreTick, Seconds, StrumDirection, TickSpan};
+use muz_types::{ByteSpan, DefId, ScoreTick, StrumDirection, TickSpan};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -890,31 +890,6 @@ impl PartPerformanceData {
         self.sources.iter().rev().find(|s| s.tones.contains(&tone))
     }
 
-    /// Binds one `with` clause to the tones of `events`, the notes its declaration produced
-    /// across `span`. `file` and `item_spans` locate each modifier's source (see
-    /// [`ModifierScope::item_spans`]). A clause with no modifiers records nothing.
-    pub fn push_scope(
-        &mut self,
-        span: TickSpan,
-        events: &[crate::ScoreEvent],
-        modifiers: Vec<PerformModifier>,
-        file: &str,
-        item_spans: Vec<ByteSpan>,
-    ) {
-        if modifiers.is_empty() {
-            return;
-        }
-        let tones = event_tones(events);
-        self.scopes.push(ModifierScope {
-            span,
-            tones,
-            modifiers,
-            file: file.to_owned(),
-            item_spans,
-            parent: None,
-        });
-    }
-
     /// Every modifier on the part, part-wide ones first, then each scope's in order.
     pub fn all_modifiers(&self) -> impl DoubleEndedIterator<Item = &PerformModifier> {
         self.modifiers
@@ -976,9 +951,4 @@ pub fn expression_lane_slot(name: &str) -> Option<u16> {
         "pressure" | "aftertouch" => Some(7),
         _ => None,
     }
-}
-
-/// Seconds helper for building `Seconds` cleanly.
-pub fn seconds_opt(s: f64) -> Seconds {
-    Seconds(s)
 }

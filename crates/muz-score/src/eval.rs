@@ -2760,19 +2760,6 @@ impl Evaluator {
         }
     }
 
-    /// Evaluates a call's arguments in `module_key` without resolving its callee, for
-    /// positions where the callee is fixed by the syntax (a built-in `with` modifier).
-    pub fn eval_call_args_in_module(
-        &mut self,
-        module_key: &str,
-        args: &[CallArg],
-    ) -> Result<(Vec<Value>, BTreeMap<String, Value>), String> {
-        let prev = std::mem::replace(&mut self.current_module, module_key.to_owned());
-        let res = self.eval_args(None, args, &BTreeMap::new());
-        self.current_module = prev;
-        res
-    }
-
     /// Evaluates call arguments. `callee` is the written function name, which
     /// decides where bare symbol words (`up`, `PolyLegato`, `smooth`) are read.
     fn eval_args(
@@ -3011,18 +2998,6 @@ impl Evaluator {
             || signatures::DEVICE_CONSTRUCTORS.contains(&name)
             || resolve_builtin_type_id(name).is_some()
             || signatures::PATTERN_FUNCTION_FORMS.contains(&name)
-    }
-
-    /// Calls a function or patch value. Unknown or duplicated named arguments
-    /// and surplus positional arguments are errors.
-    pub fn invoke_value(
-        &mut self,
-        callee: Value,
-        pos: Vec<Value>,
-        named: BTreeMap<String, Value>,
-    ) -> Result<Value, String> {
-        self.last_call_args = None;
-        self.invoke_named("function", callee, pos, named)
     }
 
     /// Calls `func` the way builtins call their callbacks: `map` passes

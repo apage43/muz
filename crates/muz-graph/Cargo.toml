@@ -11,7 +11,6 @@ muz-rt = { workspace = true }
 muz-types = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 sha2 = { workspace = true }
-thiserror = { workspace = true }
 
 [dev-dependencies]
 muz-kernels = { workspace = true }

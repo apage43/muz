@@ -197,13 +197,7 @@ impl CompiledGraph {
         let graph = Self::compile(nodes, &topology.edges)?;
         Ok(graph.bind_inputs(topology, source_digests))
     }
-    pub fn from_kernels(
-        topology: &SessionTopology,
-        kernels: &BTreeMap<NodeId, Box<dyn AudioKernel>>,
-    ) -> Result<Self, GraphError> {
-        Self::from_kernels_with_sources(topology, kernels, &BTreeMap::new())
-    }
-    fn from_kernels_with_sources(
+    fn from_kernels(
         topology: &SessionTopology,
         kernels: &BTreeMap<NodeId, Box<dyn AudioKernel>>,
         sources: &BTreeMap<NodeId, u64>,
