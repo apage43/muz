@@ -126,6 +126,12 @@ pub use fx::{AmpCrunchKernel, CompressorKernel, FilterMode, StereoBusKernel, Svf
 pub use registry::{KernelError, builtin_device_specs, instantiate_kernel, write_wav_stereo};
 pub use synth::{DrumSynthKernel, StudioSynthKernel};
 
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod E_kernels_dsp_sampler_tests;
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod E_kernels_dsp_tests;
 mod engine;
 mod patch_interp;
 mod patch_jit;
@@ -136,6 +142,7 @@ pub use patch_jit::{JitReport, JitStage};
 mod bowed_string;
 mod convolution;
 mod creative_fx;
+mod expression_lanes;
 mod ir_gen;
 mod kit;
 mod mono;
@@ -155,9 +162,11 @@ mod sfz;
 mod sfz_parse;
 mod wavpack;
 pub use convolution::ConvolutionKernel;
+pub use expression_lanes::{EXPRESSION_LANES, consumed_expression_lanes, patch_expression_lanes};
 pub use ir_gen::generate_procedural_ir;
 pub use kit::KitKernel;
-pub use physical::{DelayKernel, ParametricEqKernel, ReverbKernel, WaveguideKernel};
+pub use physical::{DelayKernel, ReverbKernel, WaveguideKernel};
 pub use rack::{RackBranch, RackKernel};
 pub use sfz::SfzKernel;
+pub use sfz_parse::{SfzParseError, SfzParseErrorKind};
 pub use wavpack::{read_wavpack_stereo, write_wavpack_stereo};

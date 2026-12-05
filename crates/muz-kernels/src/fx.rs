@@ -1,5 +1,6 @@
 use super::processor::*;
 use crate::registry::catalogue_defaults;
+use crate::{creative_fx::halfband_taps, patch_interp::Fir};
 use muz_types::NodeId;
 #[derive(Clone, Copy, Debug)]
 pub enum FilterMode {
@@ -125,7 +126,8 @@ impl Dsp for Compressor {
 }
 state!(
     pub struct Crunch {
-        last: [f32; 2],
+        up: [Fir; 2],
+        down: [Fir; 2],
         tone: [f32; 2],
     }
 );
@@ -135,19 +137,40 @@ impl Processor<Crunch> {
         Self::build(id, rate, &catalogue_defaults("fx.amp_crunch"))
     }
 }
-impl Dsp for Crunch {
-    const MAGIC: u32 = 0x43524e43;
-    fn sample(&mut self, p: &Params, rate: f32, x: [f32; 2], _key: [f32; 2]) -> [f32; 2] {
-        let blend = -(-std::f32::consts::TAU * (p[1] / (rate * 4.)).clamp(0.00001, 0.11)).exp_m1();
-        let trim = db_gain(p[2]);
-        std::array::from_fn(|i| {
-            for step in 1..=4 {
-                let input = self.last[i] + (x[i] - self.last[i]) * step as f32 * 0.25;
-                self.tone[i] += blend * ((p[0] * input).tanh() - self.tone[i]);
-            }
-            self.last[i] = x[i];
-            self.tone[i] * trim
+impl Crunch {
+    /// One 4x-rate step: waveshaper into the one-pole tone filter.
+    fn shape(&mut self, x: [f32; 2], drive: f32, blend: f32) -> [f32; 2] {
+        std::array::from_fn(|ch| {
+            self.tone[ch] =
+                flush_denormal(self.tone[ch] + blend * ((drive * x[ch]).tanh() - self.tone[ch]));
+            self.tone[ch]
         })
+    }
+}
+impl Dsp for Crunch {
+    // 0x43524e44: 4x oversampling through two half-band stages each way.
+    const MAGIC: u32 = 0x43524e44;
+    /// Two half-band stages up and down: 16 frames for the 2x pair, 8 for the 4x pair.
+    const LATENCY_FRAMES: u32 = 24;
+    fn settled(&self) -> bool {
+        self.tone == [0.; 2] && self.up.iter().chain(&self.down).all(Fir::silent)
+    }
+    fn clear_tail(&mut self) {
+        *self = Self::default();
+    }
+    fn sample(&mut self, p: &Params, rate: f32, x: [f32; 2], _key: [f32; 2]) -> [f32; 2] {
+        use muz_types::devices::param::fx_amp_crunch::{DRIVE, OUTPUT_DB, TONE_HZ};
+        let blend =
+            -(-std::f32::consts::TAU * (p[TONE_HZ] / (rate * 4.)).clamp(0.00001, 0.11)).exp_m1();
+        let trim = db_gain(p[OUTPUT_DB]);
+        let taps = halfband_taps();
+        let mut outer = self.up[0].upsample(x, taps);
+        for frame in &mut outer {
+            let inner = self.up[1].upsample(*frame, taps);
+            let inner = inner.map(|v| self.shape(v, p[DRIVE], blend));
+            *frame = self.down[1].decimate(inner, taps);
+        }
+        self.down[0].decimate(outer, taps).map(|v| v * trim)
     }
 }
 state!(

@@ -36,6 +36,8 @@ pub(crate) type Params = [f32; PARAM_SLOTS];
 pub(crate) trait Dsp: State + Copy + Default + Send {
     const MAGIC: u32;
     const SIDECHAIN_CHANNELS: usize = 1;
+    /// Fixed processing delay reported to the graph for latency compensation.
+    const LATENCY_FRAMES: u32 = 0;
     fn event(&mut self, _event: GestureKind) {}
     fn settled(&self) -> bool {
         false
@@ -115,6 +117,9 @@ impl<D: Dsp> SnapshotBlob for Processor<D> {
 impl<D: Dsp> AudioKernel for Processor<D> {
     fn node_id(&self) -> NodeId {
         self.id
+    }
+    fn latency_frames(&self) -> u32 {
+        D::LATENCY_FRAMES
     }
     fn horizon(&self) -> RenderHorizon {
         RenderHorizon::ExactCheckpoint {
@@ -201,4 +206,10 @@ impl<D: Dsp> AudioKernel for Processor<D> {
 }
 pub(crate) fn db_gain(db: f32) -> f32 {
     10f32.powf(db.clamp(-160., 60.) * 0.05)
+}
+/// Flushes values far below audibility to exact zero so recursive state never decays into
+/// subnormal floats, which are slow on most CPUs. The floor stays well above `f32::MIN_POSITIVE`
+/// so products of flushed values with ordinary gains remain normal.
+pub(crate) fn flush_denormal(x: f32) -> f32 {
+    if x.abs() < 1e-20 { 0. } else { x }
 }

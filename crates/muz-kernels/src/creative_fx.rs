@@ -616,6 +616,11 @@ effect!(
         true
     }
 );
+/// The shared Kaiser half-band used by every 2x oversampling stage outside patches.
+pub(crate) fn halfband_taps() -> &'static [f32; FIR_TAPS] {
+    static TAPS: std::sync::OnceLock<[f32; FIR_TAPS]> = std::sync::OnceLock::new();
+    TAPS.get_or_init(drive_taps)
+}
 fn drive_taps() -> [f32; FIR_TAPS] {
     fn bessel(x: f64) -> f64 {
         let (mut sum, mut term) = (1., 1.);
@@ -1209,7 +1214,6 @@ struct Stutter {
     initial_loop_len: f64,
     phase: f64,
     speed: f64,
-    live_delay: f64,
     ghost: StutterGhost,
 }
 payload!(
@@ -1222,10 +1226,10 @@ payload!(
     initial_loop_len,
     phase,
     speed,
-    live_delay,
     ghost
 );
-effect!(Stutter, 0x53545534, s, rate, {
+// The magic changed when the inactive path stopped buffering varispeed live audio.
+effect!(Stutter, 0x53545535, s, rate, {
     s.line.reset(frames(16100., rate) + 16);
     s.frozen.resize(s.line.capacity(), FrozenFrame::default());
     s.frozen.fill(FrozenFrame::default());
@@ -1235,7 +1239,6 @@ effect!(Stutter, 0x53545534, s, rate, {
     s.initial_loop_len = 0.;
     s.phase = 0.;
     s.speed = 1.;
-    s.live_delay = 0.;
     s.ghost = StutterGhost::default();
 });
 
@@ -1309,36 +1312,6 @@ impl Stutter {
         self.line.push(x);
     }
 
-    fn live(&mut self, x: [f32; 2], speed: f64, length: f64, fade: f64, max: f64) -> [f32; 2] {
-        let write = self.line.position();
-        self.push(x);
-        if speed == 1. {
-            if self.live_delay > 0. {
-                self.start_buffer_ghost(write - self.live_delay, 1., false, fade);
-                self.live_delay = 0.;
-            }
-            return x;
-        }
-
-        self.live_delay += 1. - speed;
-        if speed > 1. && self.live_delay < 0. {
-            self.start_live_ghost(fade);
-            let wrap = (length * (speed - 1.)).clamp(16., max);
-            self.live_delay = (self.live_delay + wrap).clamp(0., max);
-        } else if speed < 0. {
-            let wrap = (length * (1. - speed)).clamp(16., max);
-            if self.live_delay >= wrap {
-                self.start_buffer_ghost(write - self.live_delay, speed, false, fade);
-                self.live_delay = self.live_delay.rem_euclid(wrap);
-            }
-        } else {
-            self.live_delay = self.live_delay.min(max);
-        }
-        self.line
-            .cubic_at(write - self.live_delay)
-            .map(|v| v * stop_fade(speed))
-    }
-
     fn crossfade(&mut self, x: [f32; 2], wet: [f32; 2], speed: f64) -> [f32; 2] {
         let ghost = self.ghost;
         if ghost.remaining <= 0. {
@@ -1370,11 +1343,7 @@ impl Stutter {
 
         if active && !self.holding {
             let write = self.line.position();
-            if self.live_delay == 0. {
-                self.start_live_ghost(fade);
-            } else {
-                self.start_buffer_ghost(write - self.live_delay, speed, false, fade);
-            }
+            self.start_live_ghost(fade);
             self.epoch = self.epoch.wrapping_add(1);
             self.anchor = write;
             self.initial_loop_len = length;
@@ -1425,13 +1394,18 @@ impl Stutter {
                     fade,
                 );
                 self.holding = false;
-                self.live_delay = 0.;
             }
-            self.live(x, speed, length, fade, max)
+            // Inactive means a clean dry pass: `rate` and `tape_stop` only shape the held slice.
+            self.push(x);
+            x
         };
 
+        let fading = self.ghost.remaining > 0.;
         let wet = self.crossfade(x, wet, speed);
         self.speed = speed;
+        if !active && !fading {
+            return x;
+        }
         let mix = p[6].clamp(0., 1.);
         core::array::from_fn(|ch| x[ch] * (1. - mix) + wet[ch] * mix)
     }

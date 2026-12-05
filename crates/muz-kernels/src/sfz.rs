@@ -1,8 +1,8 @@
-use crate::mono::{HeldNotes, expression_events, is_mono};
+use crate::mono::{HeldNotes, expression_events, is_mono, overlap_glide_frames};
 use crate::{
     engine::{Engine, Unit},
     samples::{self, Stereo},
-    sfz_parse::{self, Opcodes, Program},
+    sfz_parse::{self, Opcodes, Program, SfzParseErrorKind},
 };
 use dsp::{RegionDsp, VoiceDsp};
 use muz_types::*;
@@ -82,10 +82,12 @@ enum Off {
 #[derive(Default)]
 struct Gates(Vec<(usize, f32, f32)>);
 impl Gates {
-    fn compile(op: &Opcodes, prefix: &str) -> io::Result<Self> {
+    /// Errors name the offending `opcode=value`.
+    fn compile(op: &Opcodes, prefix: &str) -> Result<Self, String> {
         let mut gates = BTreeMap::new();
-        for (k, v) in op {
-            let Some(k) = k.strip_prefix(prefix) else {
+        for (opcode, v) in op {
+            let bad = || format!("{opcode}={v}");
+            let Some(k) = opcode.strip_prefix(prefix) else {
                 continue;
             };
             let (suffix, low) = if let Some(n) = k.strip_prefix("locc") {
@@ -95,19 +97,21 @@ impl Gates {
             } else {
                 continue;
             };
-            let n: usize = suffix.parse().map_err(|_| invalid())?;
+            let n: usize = suffix.parse().map_err(|_| bad())?;
             if n >= 128 {
-                return Err(invalid());
+                return Err(bad());
             }
             let entry = gates.entry(n).or_insert((0., 1.));
-            let v = number(v)? / 127.;
+            let v = number(v).map_err(|_| bad())? / 127.;
             if low { entry.0 = v } else { entry.1 = v }
         }
-        if gates
-            .values()
-            .any(|&(lo, hi)| lo < 0. || hi > 1. || lo > hi)
+        if let Some((n, _)) = gates
+            .iter()
+            .find(|&(_, &(lo, hi))| lo < 0. || hi > 1. || lo > hi)
         {
-            return Err(invalid());
+            let get = |k: String| op.get(&k).map_or(String::new(), |v| format!("{k}={v}"));
+            let (lo, hi) = (get(format!("{prefix}locc{n}")), get(format!("{prefix}hicc{n}")));
+            return Err(format!("{lo} {hi}").trim().to_string());
         }
         Ok(Self(
             gates.into_iter().map(|(n, (lo, hi))| (n, lo, hi)).collect(),
@@ -173,6 +177,9 @@ state!(
         glide: u32,
         gain: f32,
         expression: f32,
+        volume: f32,
+        level: f32,
+        lane_pan: f32,
         pan: [f32; 2],
         tuning: f64,
         looped: bool,
@@ -192,6 +199,7 @@ state!(
         sustained: bool,
         slot: u32,
         tone: u64,
+        voicing: u64,
         pitch: f64,
         key: u8,
         velocity: f32,
@@ -226,6 +234,8 @@ pub struct Sfz {
     musical_keys: u32,
     legacy: bool,
     labels: BTreeMap<u8, String>,
+    switch_labels: BTreeMap<u8, String>,
+    lanes: Vec<u16>,
 }
 payload!(
     Sfz,
@@ -346,6 +356,48 @@ impl SfzKernel {
     pub fn controller_label(&self, cc: u8) -> Option<&str> {
         self.unit.labels.get(&cc).map(String::as_str)
     }
+    /// Keys that select articulations: every region `sw_last` inside its `sw_lokey..sw_hikey`
+    /// range, ascending, with the `sw_label` the program gives it. A `Keyswitch` gesture for any
+    /// other key leaves no region selectable until a declared key is pressed.
+    pub fn keyswitches(&self) -> Vec<(u8, Option<&str>)> {
+        (0..128u8)
+            .filter(|&k| self.unit.switch_keys[k as usize])
+            .map(|k| (k, self.unit.switch_labels.get(&k).map(String::as_str)))
+            .collect()
+    }
+    /// The articulation key active before any keyswitch (`sw_default`).
+    pub fn default_keyswitch(&self) -> Option<u8> {
+        self.unit.default_switch
+    }
+    /// Per-note expression lanes (`EXPRESSION_LANES` indices) this program responds to,
+    /// ascending: volume, pan, expression, tuning and level always; brightness only when a
+    /// region routes controller 74, pressure only when one routes controller 129.
+    pub fn consumed_expression_lanes(&self) -> &[u16] {
+        &self.unit.lanes
+    }
+    /// `consumed_expression_lanes` for the program at `path` (a file or a sample directory),
+    /// from its source text alone: no sample is decoded.
+    pub fn program_expression_lanes(
+        path: &Path,
+        opts: Option<&SfzProgramOptions>,
+    ) -> io::Result<Vec<u16>> {
+        let defaults = Default::default();
+        let program = if path.is_dir() {
+            sfz_parse::directory(path)?
+        } else {
+            let root = path.parent().unwrap_or(Path::new("."));
+            sfz_parse::parse(Some(path), "", root, opts.unwrap_or(&defaults))?
+        };
+        Ok(Self::program_lanes(&program))
+    }
+    fn program_lanes(program: &Program) -> Vec<u16> {
+        crate::expression_lanes::sfz_program_lanes(
+            program
+                .regions
+                .iter()
+                .flat_map(|r| r.ops.keys().map(String::as_str)),
+        )
+    }
     fn prepare(
         id: NodeId,
         rate: u32,
@@ -354,9 +406,17 @@ impl SfzKernel {
         legacy: bool,
         mode: VoiceMode,
     ) -> io::Result<Self> {
-        if rate < 3 || program.regions.is_empty() {
+        if rate < 3 {
             return Err(invalid());
         }
+        if program.regions.is_empty() {
+            let source = sfz_parse::SourceLine {
+                path: program.source.clone(),
+                ..Default::default()
+            };
+            return Err(source.error(SfzParseErrorKind::NoRegions, ""));
+        }
+        let lanes = Self::program_lanes(&program);
         // Preserve first-use sample indices regardless of decoder completion order.
         let mut paths = HashMap::new();
         let mut unique = Vec::new();
@@ -374,23 +434,25 @@ impl SfzKernel {
         let mut keys: [Vec<u32>; 128] = std::array::from_fn(|_| vec![]);
         let mut cc_regions: [Vec<u32>; 128] = std::array::from_fn(|_| vec![]);
         let mut switch_keys = [false; 128];
+        let mut switch_labels = BTreeMap::new();
         let mut default_switch = None;
         for source in program.regions {
             let op = source.ops;
             let path = source.path;
+            let origin = source.origin;
+            // Opcode value errors name the region header and the offending `opcode=value`.
+            let located = |text: String| origin.error(SfzParseErrorKind::BadValue, text);
+            let bad = |k: &str| located(format!("{k}={}", op.get(k).map_or("", String::as_str)));
             let sample = paths[&path];
             let meta = metadata[sample];
             let len = samples[sample].1.len();
             let get = |k: &str, d: &'static str| op.get(k).map_or(d, String::as_str);
-            let num = |k: &str, d: f32| op.get(k).map_or(Ok(d), |s| number(s));
-            let int = |k: &str, d: u32| {
-                op.get(k)
-                    .map_or(Ok(d), |s| s.parse().map_err(|_| invalid()))
-            };
+            let num = |k: &str, d: f32| op.get(k).map_or(Ok(d), |s| number(s).map_err(|_| bad(k)));
+            let int = |k: &str, d: u32| op.get(k).map_or(Ok(d), |s| s.parse().map_err(|_| bad(k)));
             let key = |k: &str| {
                 op.get(k)
                     .filter(|v| v.as_str() != "-1")
-                    .map(|s| sfz_parse::key(s).ok_or_else(invalid))
+                    .map(|s| sfz_parse::key(s).ok_or_else(|| bad(k)))
                     .transpose()
             };
             let fixed = key("key")?;
@@ -402,10 +464,10 @@ impl SfzKernel {
                 key("pitch_keycenter")?.or(fixed).unwrap_or(60)
             };
             if high < low {
-                return Err(invalid());
+                return Err(located(format!("lokey={low} hikey={high}")));
             }
             let index = regions.len() as u32;
-            let on = Gates::compile(&op, "on_")?;
+            let on = Gates::compile(&op, "on_").map_err(located)?;
             if on.0.is_empty() {
                 for k in low..=high {
                     if get("key", "") == "-1" || get("hikey", "") == "-1" {
@@ -421,7 +483,10 @@ impl SfzKernel {
             if let Some(k) = key("sw_last")?
                 && (key("sw_lokey")?.unwrap_or(0)..=key("sw_hikey")?.unwrap_or(127)).contains(&k)
             {
-                switch_keys[k as usize] = true
+                switch_keys[k as usize] = true;
+                if let Some(label) = op.get("sw_label") {
+                    switch_labels.entry(k).or_insert_with(|| label.clone());
+                }
             }
             default_switch = key("sw_default")?.or(default_switch);
             let end = if get("end", "") == "-1" {
@@ -449,7 +514,7 @@ impl SfzKernel {
                 "loop_sustain" => Loop::Sustain,
                 "one_shot" => Loop::Once,
                 "no_loop" => Loop::None,
-                _ => return Err(invalid()),
+                _ => return Err(bad("loop_mode")),
             };
             let trigger = match get("trigger", "attack") {
                 "attack" => Trigger::Attack,
@@ -457,7 +522,7 @@ impl SfzKernel {
                 "legato" => Trigger::Legato,
                 "release" => Trigger::Release,
                 "release_key" => Trigger::ReleaseKey,
-                _ => return Err(invalid()),
+                _ => return Err(bad("trigger")),
             };
             let off = match get("off_mode", "fast") {
                 "fast"
@@ -468,7 +533,7 @@ impl SfzKernel {
                 "fast" => Off::Fast,
                 "normal" => Off::Normal,
                 "time" => Off::Time,
-                _ => return Err(invalid()),
+                _ => return Err(bad("off_mode")),
             };
             // Sample selection does not affect the compiled per-voice signal chain.
             let config: Opcodes = op
@@ -508,16 +573,18 @@ impl SfzKernel {
                 dsp.clone()
             } else {
                 let dsp = Arc::new(
-                    RegionDsp::compile_with_curves(&config, &program.curves)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+                    RegionDsp::compile_with_curves(&config, &program.curves).map_err(located)?,
                 );
                 configs.insert(config, dsp.clone());
                 dsp
             };
             let length = int("seq_length", 1)?;
             let position = int("seq_position", 1)?;
-            if length == 0 || position == 0 {
-                return Err(invalid());
+            if length == 0 {
+                return Err(bad("seq_length"));
+            }
+            if position == 0 {
+                return Err(bad("seq_position"));
             }
             let next = scopes.len();
             let scope = *scopes.entry((source.group_id, length)).or_insert(next);
@@ -528,13 +595,13 @@ impl SfzKernel {
                 track: num("pitch_keytrack", 100.)? as f64 / 100.,
                 transpose: num("transpose", 0.)? as f64 + num("tune", 0.)? as f64 / 100.,
                 offset: dsp::Param::compile(&op, "offset", 0., &program.curves)
-                    .map_err(io::Error::other)?,
+                    .map_err(located)?,
                 polyphony: int("polyphony", u32::MAX)?.max(1) as usize,
                 note_polyphony: int("note_polyphony", u32::MAX)?.max(1) as usize,
                 sustain_cc: usize::try_from(int("sustain_cc", 64)?)
                     .ok()
                     .filter(|&cc| cc < 128)
-                    .ok_or_else(invalid)?,
+                    .ok_or_else(|| bad("sustain_cc"))?,
                 end,
                 loops,
                 mode,
@@ -550,7 +617,7 @@ impl SfzKernel {
                 off,
                 off_time: num("off_time", 0.006)?.max(0.) as f64,
                 delay: dsp::Param::compile(&op, "delay", 0., &program.curves)
-                    .map_err(io::Error::other)?,
+                    .map_err(located)?,
                 delay_random: num("delay_random", 0.)? as f64,
                 amp_random: num("amp_random", 0.)?,
                 pitch_random: num("pitch_random", 0.)? as f64,
@@ -559,7 +626,7 @@ impl SfzKernel {
                 previous: key("sw_previous")?,
                 up: key("sw_up")?,
                 down: key("sw_down")?,
-                gates: Gates::compile(&op, "")?,
+                gates: Gates::compile(&op, "").map_err(located)?,
                 on,
                 rt_decay: num("rt_decay", 0.)?,
                 bend: [
@@ -624,6 +691,8 @@ impl SfzKernel {
                 musical_keys: 0,
                 legacy,
                 labels: program.labels,
+                switch_labels,
+                lanes,
             },
             vec![0.],
         ))
@@ -638,6 +707,25 @@ impl Sfz {
         } else {
             self.held.iter().position(matches)
         }
+    }
+    /// In `PolyLegato`, the held note an incoming note of `voicing` joins: the nearest-pitched
+    /// note still held from another voicing whose voice is sounding. Chord siblings share a
+    /// voicing, so they never glide into one another.
+    fn legato_source(&self, voicing: u64, pitch: f64) -> Option<usize> {
+        (0..self.held.len())
+            .filter(|&s| {
+                let h = &self.held[s];
+                h.active
+                    && !h.sustained
+                    && h.voicing != voicing
+                    && self.voices.iter().any(|v| {
+                        v.active && !v.released && v.slot == s as u32 && v.tone == h.tone
+                    })
+            })
+            .min_by(|&a, &b| {
+                let distance = |s: usize| (self.held[s].pitch - pitch).abs();
+                distance(a).total_cmp(&distance(b))
+            })
     }
     fn allocate_note(&self, slot: u16) -> usize {
         if let Some(i) = self.held_index(slot) {
@@ -840,6 +928,8 @@ impl Sfz {
                 target: pitch,
                 gain: gain * crate::processor::db_gain(random * r.amp_random),
                 expression: 1.,
+                volume: 1.,
+                level: 1.,
                 pan: [1.; 2],
                 fade: 1.,
                 ..Default::default()
@@ -885,8 +975,27 @@ impl Sfz {
                 tone_id,
                 pitch_midi,
                 velocity,
-                ..
+                voicing_id,
             } => {
+                if self.mode == VoiceMode::PolyLegato
+                    && let Some(s) = self.legato_source(voicing_id.0, pitch_midi)
+                {
+                    // The overlapping note continues the sounding voice without a new attack.
+                    self.held[s].slot = voice_slot.into();
+                    self.held[s].voicing = voicing_id.0;
+                    self.apply_event(
+                        GestureKind::NoteGlide {
+                            voice_slot,
+                            tone_id,
+                            voicing_id,
+                            target_pitch_midi: pitch_midi,
+                            glide_frames: overlap_glide_frames(rate),
+                            velocity,
+                        },
+                        rate,
+                    );
+                    return;
+                }
                 let s = self.allocate_note(voice_slot);
                 let old = self.held[s];
                 if old.active {
@@ -902,6 +1011,7 @@ impl Sfz {
                     key,
                     pitch: pitch_midi,
                     tone: tone_id.0,
+                    voicing: voicing_id.0,
                     velocity: velocity.clamp(0., 1.),
                     started: self.frame,
                     ..Default::default()
@@ -1005,10 +1115,14 @@ impl Sfz {
                 };
                 for (v, dsp) in self.voices.iter_mut().zip(&mut self.dsp) {
                     if v.active && v.slot == s as u32 && v.tone == self.held[s].tone {
+                        let unit = |default| if value.is_finite() { value } else { default };
                         match param.0 {
-                            0 | 6 => dsp.note_controller(74, value),
-                            1 | 7 => dsp.note_controller(129, value),
-                            2 | 4 => v.expression = if value.is_finite() { value } else { 1. },
+                            0 => v.volume = unit(1.).max(0.),
+                            1 => v.lane_pan = unit(0.).clamp(-1., 1.),
+                            2 => v.expression = unit(1.),
+                            4 => v.level = unit(1.).max(0.),
+                            6 => dsp.note_controller(74, value),
+                            7 => dsp.note_controller(129, value),
                             3 => {
                                 v.tuning = if value.is_finite() {
                                     f64::from(value)
@@ -1047,6 +1161,9 @@ impl Sfz {
                     if v.active && !v.released && v.slot == s as u32 && v.tone == h.tone {
                         if h.tone != tone_id.0 {
                             v.expression = 1.;
+                            v.volume = 1.;
+                            v.level = 1.;
+                            v.lane_pan = 0.;
                             v.tuning = 0.;
                             dsp.note_controller(74, f32::NAN);
                             dsp.note_controller(129, f32::NAN);
@@ -1082,7 +1199,8 @@ impl Sfz {
     }
 }
 impl Unit for Sfz {
-    const MAGIC: u32 = 0x53465a35;
+    // 0x53465a37: per-voice volume, level and pan lanes; held-note voicing for PolyLegato.
+    const MAGIC: u32 = 0x53465a37;
     fn reset(&mut self, _: u32) {
         self.active_slots.clear();
         self.voices.fill(Default::default());
@@ -1220,8 +1338,15 @@ impl Unit for Sfz {
             let (sr, l, right) = &self.samples[r.sample];
             let loop_bounds = (looping && (v.looped || v.cursor >= b as f64 - 2.))
                 .then_some((a as f64, b as f64));
-            let input =
-                samples::interpolate(v.cursor, l.len(), loop_bounds, |idx| [l[idx], right[idx]]);
+            let wrap = looping.then_some(samples::LoopWrap {
+                start: a as f64,
+                end: b as f64,
+                below: v.looped,
+                above: true,
+            });
+            let input = samples::resample(v.cursor, v.step, l.len(), loop_bounds, wrap, |idx| {
+                [l[idx], right[idx]]
+            });
 
             let dsp = &mut self.dsp[i];
             let cents = dsp.pitch_cents_with_generation(&r.dsp, &self.cc, self.generation);
@@ -1230,11 +1355,12 @@ impl Unit for Sfz {
                 input,
                 &self.cc,
                 0.,
-                v.expression * v.gain * v.fade,
+                v.expression * v.volume * v.level * v.gain * v.fade,
                 self.generation,
             );
+            let lane_pan = crate::expression_lanes::pan_gains(v.lane_pan);
             for ch in 0..2 {
-                out[ch] += y[ch] * v.pan[ch]
+                out[ch] += y[ch] * v.pan[ch] * lane_pan[ch]
             }
             if v.glide > 0 {
                 v.pitch += (v.target - v.pitch) / v.glide as f64;
@@ -1323,7 +1449,8 @@ mod dsp {
                 let Some(cc) = cc.and_then(|x| x.parse::<usize>().ok()) else {
                     continue;
                 };
-                if cc >= 128 && ![131, 133, 135, 140].contains(&cc) {
+                // 129 is channel aftertouch, fed per note by the pressure expression lane.
+                if cc >= 128 && ![129, 131, 133, 135, 140].contains(&cc) {
                     return Err(format!(
                         "{k}: extended controller semantics are not yet verified"
                     ));

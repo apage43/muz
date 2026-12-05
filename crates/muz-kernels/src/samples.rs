@@ -197,6 +197,37 @@ pub(crate) fn decode(path: &Path) -> io::Result<Recording> {
     }
 }
 
+/// Loop wrapping for wide interpolation kernels. Taps at or past `end` wrap back into the loop
+/// when `above` is set; taps before `start` wrap to the loop end when `below` is set (that is,
+/// once playback has actually wrapped, so first-pass reads still see the pre-loop history).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LoopWrap {
+    pub start: f64,
+    pub end: f64,
+    pub below: bool,
+    pub above: bool,
+}
+
+impl LoopWrap {
+    /// The wrapping `interpolate` applies to its four taps when given loop bounds.
+    pub fn both(start: f64, end: f64) -> Self {
+        Self {
+            start,
+            end,
+            below: true,
+            above: true,
+        }
+    }
+    fn tap(&self, n: isize) -> isize {
+        let x = n as f64;
+        if (x < self.start && self.below) || (x >= self.end && self.above) {
+            (self.start + (x - self.start).rem_euclid(self.end - self.start)).floor() as isize
+        } else {
+            n
+        }
+    }
+}
+
 /// Catmull-Rom interpolation, with independently wrapped loop taps.
 pub(crate) fn interpolate(
     pos: f64,
@@ -210,20 +241,104 @@ pub(crate) fn interpolate(
         return frame(i as usize);
     }
     let taps = [i - 1, i, i + 1, i + 2].map(|n| {
-        let wrapped = if let Some((a, b)) = loops {
-            let x = n as f64;
-            if x < a || x >= b {
-                (a + (x - a).rem_euclid(b - a)).floor() as isize
-            } else {
-                n
-            }
-        } else {
-            n
-        };
+        let wrapped = loops.map_or(n, |(a, b)| LoopWrap::both(a, b).tap(n));
         frame(wrapped.clamp(0, len as isize - 1) as usize)
     });
     std::array::from_fn(|ch| {
         let [a, b, c, d] = taps.map(|s| s[ch]);
         b + 0.5 * f * (c - a + f * (2. * a - 5. * b + 4. * c - d + f * (3. * (b - c) + d - a)))
     })
+}
+
+/// Zero crossings per side of the band-limiting kernel.
+const SINC_ZEROS: usize = 8;
+/// Table entries per zero crossing.
+const SINC_RES: usize = 256;
+/// Passband edge as a fraction of the output Nyquist frequency.
+const SINC_ROLLOFF: f64 = 0.9;
+/// Steps above this are filtered as if they were this step: aliasing from more than three
+/// octaves of upward transposition is accepted to bound the per-sample cost.
+const MAX_FILTERED_STEP: f64 = 8.;
+/// Steps from 1 up to `1 + SINC_BLEND` crossfade from Catmull-Rom into the band-limited kernel,
+/// so vibrato and bends around the native pitch stay continuous and unity playback is unchanged.
+const SINC_BLEND: f64 = 0.25;
+
+fn sinc_table() -> &'static [f32; SINC_ZEROS * SINC_RES + 2] {
+    static TABLE: std::sync::OnceLock<[f32; SINC_ZEROS * SINC_RES + 2]> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        fn bessel(x: f64) -> f64 {
+            let (mut sum, mut term) = (1., 1.);
+            for k in 1..40 {
+                term *= (x / (2. * f64::from(k))).powi(2);
+                sum += term;
+            }
+            sum
+        }
+        let beta = 8.;
+        std::array::from_fn(|i| {
+            let u = i as f64 / SINC_RES as f64;
+            if u >= SINC_ZEROS as f64 {
+                return 0.;
+            }
+            let x = std::f64::consts::PI * u;
+            let sinc = if i == 0 { 1. } else { x.sin() / x };
+            let r = u / SINC_ZEROS as f64;
+            (sinc * bessel(beta * (1. - r * r).sqrt()) / bessel(beta)) as f32
+        })
+    })
+}
+
+/// Windowed-sinc read at `pos` with its cutoff lowered to the output Nyquist for `step` source
+/// frames per output frame. Weights are normalised so DC passes at unity.
+fn sinc_read(
+    pos: f64,
+    step: f64,
+    len: usize,
+    wrap: Option<LoopWrap>,
+    frame: impl Fn(usize) -> [f32; 2],
+) -> [f32; 2] {
+    let table = sinc_table();
+    let cutoff = SINC_ROLLOFF / step.min(MAX_FILTERED_STEP);
+    let support = SINC_ZEROS as f64 / cutoff;
+    let first = (pos - support).ceil() as isize;
+    let last = (pos + support).floor() as isize;
+    let (mut acc, mut total) = ([0f32; 2], 0f32);
+    for n in first..=last {
+        let u = ((n as f64 - pos).abs() * cutoff * SINC_RES as f64) as f32;
+        let i = u as usize;
+        if i >= SINC_ZEROS * SINC_RES {
+            continue;
+        }
+        let w = table[i] + (u - i as f32) * (table[i + 1] - table[i]);
+        let wrapped = wrap.map_or(n, |loops| loops.tap(n));
+        let x = frame(wrapped.clamp(0, len as isize - 1) as usize);
+        acc[0] += w * x[0];
+        acc[1] += w * x[1];
+        total += w;
+    }
+    if total.abs() < 1e-12 {
+        return [0.; 2];
+    }
+    acc.map(|v| v / total)
+}
+
+/// Sample read for transposed playback. At or below unity step this is exactly `interpolate`
+/// (with the caller's four-tap loop policy `loops`); above it, content that would fold back
+/// past the output Nyquist is removed by a windowed-sinc kernel scaled to the step.
+pub(crate) fn resample(
+    pos: f64,
+    step: f64,
+    len: usize,
+    loops: Option<(f64, f64)>,
+    wrap: Option<LoopWrap>,
+    frame: impl Fn(usize) -> [f32; 2] + Copy,
+) -> [f32; 2] {
+    let narrow = interpolate(pos, len, loops, frame);
+    let blend = ((step - 1.) / SINC_BLEND).clamp(0., 1.) as f32;
+    if blend.is_nan() || blend <= 0. || len == 0 {
+        return narrow;
+    }
+    let wide = sinc_read(pos, step, len, wrap, frame);
+    std::array::from_fn(|ch| narrow[ch] + blend * (wide[ch] - narrow[ch]))
 }

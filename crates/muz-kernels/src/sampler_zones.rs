@@ -1,7 +1,7 @@
 //! Sample slices are decoded and warped at construction. Timeline zones use project frames.
 use crate::{
     engine::{Engine, Unit},
-    mono::{HeldNotes, is_mono},
+    mono::{HeldNotes, is_mono, overlap_glide_frames},
     processor::{Ramp, db_gain},
     samples, warp,
 };
@@ -204,9 +204,11 @@ struct Zone {
     fade: f64,
 }
 impl Zone {
-    fn sample(&self, pos: f64, looping: bool) -> [f32; 2] {
+    fn sample(&self, pos: f64, step: f64, looping: bool) -> [f32; 2] {
         let taps = self.loops.filter(|&(a, b)| looping && pos >= a && pos < b);
-        let y = samples::interpolate(pos, self.audio.len(), taps, |i| self.audio[i]);
+        let wrap = taps.map(|(a, b)| samples::LoopWrap::both(a, b));
+        let audio = &*self.audio;
+        let y = samples::resample(pos, step, audio.len(), taps, wrap, |i| audio[i]);
         std::array::from_fn(|c| y[c] * self.gain * self.pan[c])
     }
     fn step(&self, rate: f32, pitch: f64) -> f64 {
@@ -219,12 +221,16 @@ state!(
         zone: u32,
         slot: u32,
         tone: u64,
+        voicing: u64,
         pos: f64,
         pitch: Ramp,
         step_pitch: f32,
         step: f64,
         tuning: f32,
         expression: f32,
+        volume: f32,
+        lane_level: f32,
+        pan: f32,
         sustained: bool,
         level: f32,
         velocity: f32,
@@ -232,6 +238,40 @@ state!(
         age: u64,
     }
 );
+impl Zones {
+    /// In `PolyLegato`, the voice an incoming note of `voicing` joins: the nearest-pitched voice
+    /// still held from another voicing. Chord siblings share a voicing and never glide together.
+    fn legato_source(&self, voicing: u64, pitch: f64) -> Option<usize> {
+        (0..self.voices.len())
+            .filter(|&i| {
+                let v = &self.voices[i];
+                v.stage == 1 && !v.sustained && v.voicing != voicing
+            })
+            .min_by(|&a, &b| {
+                let distance = |i: usize| (f64::from(self.voices[i].pitch.target) - pitch).abs();
+                distance(a).total_cmp(&distance(b))
+            })
+    }
+}
+impl Voice {
+    /// Applies one per-note expression lane; see `consumed_expression_lanes("sampler.zones")`.
+    fn set_lane(&mut self, lane: u16, value: f32) {
+        let unit = |default| if value.is_finite() { value } else { default };
+        match lane {
+            0 => self.volume = unit(1.).max(0.),
+            1 => self.pan = unit(0.).clamp(-1., 1.),
+            2 => self.expression = unit(1.),
+            3 => self.tuning = unit(0.),
+            4 => self.lane_level = unit(1.).max(0.),
+            _ => {}
+        }
+    }
+    fn apply_lanes(&mut self, lanes: &[f32; 8]) {
+        for (lane, &value) in lanes.iter().enumerate().take(5) {
+            self.set_lane(lane as u16, value);
+        }
+    }
+}
 struct Zones {
     zones: Vec<Zone>,
     timeline: Vec<usize>,
@@ -380,7 +420,8 @@ impl SampleZoneKernel {
     }
 }
 impl Unit for Zones {
-    const MAGIC: u32 = 0x5a4f4e47;
+    // 0x5a4f4e49: per-voice volume, level and pan lanes; voice voicing for PolyLegato.
+    const MAGIC: u32 = 0x5a4f4e49;
     fn advance_silence(&mut self, audio: &AudioBlock<'_>) -> bool {
         if !self.timeline.is_empty() || self.voices.iter().any(|v| v.stage != 0) {
             return false;
@@ -427,6 +468,25 @@ impl Unit for Zones {
                     _ => 0,
                 };
                 let lanes = self.held.expression().unwrap_or([f32::NAN; 8]);
+                let voicing = match e {
+                    GestureKind::NoteOn { voicing_id, .. }
+                    | GestureKind::NoteGlide { voicing_id, .. } => voicing_id.0,
+                    _ => 0,
+                };
+                if self.mode == VoiceMode::PolyLegato
+                    && matches!(e, GestureKind::NoteOn { .. })
+                    && let Some(i) = self.legato_source(voicing, pitch_midi)
+                {
+                    // The overlapping note continues the sounding voice without a new attack.
+                    let v = &mut self.voices[i];
+                    v.slot = voice_slot.into();
+                    v.tone = tone_id.0;
+                    v.voicing = voicing;
+                    v.pitch.set(pitch_midi as f32, overlap_glide_frames(rate));
+                    v.velocity = velocity.clamp(0., 1.);
+                    v.apply_lanes(&lanes);
+                    return;
+                }
                 let existing = self
                     .voices
                     .iter()
@@ -439,9 +499,9 @@ impl Unit for Zones {
                     v.pitch.set(pitch_midi as f32, frames);
                     v.velocity = velocity.clamp(0., 1.);
                     v.tone = tone_id.0;
+                    v.voicing = voicing;
                     v.sustained = false;
-                    v.tuning = if lanes[3].is_finite() { lanes[3] } else { 0. };
-                    v.expression = if lanes[2].is_finite() { lanes[2] } else { 1. };
+                    v.apply_lanes(&lanes);
                     return;
                 }
                 let key = pitch_midi.round().clamp(0., 127.) as u8;
@@ -491,6 +551,7 @@ impl Unit for Zones {
                     zone: idx as u32,
                     slot: voice_slot.into(),
                     tone: tone_id.0,
+                    voicing,
                     pos: if z.spec.reverse {
                         (z.end - 1.).max(z.start)
                     } else {
@@ -499,14 +560,14 @@ impl Unit for Zones {
                     pitch,
                     step_pitch: f32::NAN,
                     step: 0.,
-                    tuning: if lanes[3].is_finite() { lanes[3] } else { 0. },
-                    expression: if lanes[2].is_finite() { lanes[2] } else { 1. },
                     sustained: false,
                     velocity: velocity.clamp(0., 1.),
                     velocity_gain: Default::default(),
                     level: 0.,
                     age: self.next,
+                    ..Default::default()
                 };
+                self.voices[i].apply_lanes(&lanes);
             }
             GestureKind::NoteOff {
                 voice_slot,
@@ -556,11 +617,7 @@ impl Unit for Zones {
                     .iter_mut()
                     .filter(|v| v.stage == 1 && v.slot == u32::from(voice_slot))
                 {
-                    match param.0 {
-                        2 => v.expression = value,
-                        3 => v.tuning = value,
-                        _ => {}
-                    }
+                    v.set_lane(param.0, value);
                 }
             }
             _ => {}
@@ -582,7 +639,7 @@ impl Unit for Zones {
                     z.start + elapsed
                 };
                 if (z.start..z.end).contains(&pos) {
-                    let y = z.sample(pos, false);
+                    let y = z.sample(pos, z.rate / rate as f64, false);
                     for ch in 0..2 {
                         out[ch] += y[ch]
                     }
@@ -615,7 +672,7 @@ impl Unit for Zones {
                 v.stage = 0;
                 continue;
             }
-            let y = z.sample(v.pos, looping);
+            let y = z.sample(v.pos, v.step, looping);
             let edge = if z.fade > 1. {
                 let t = ((v.pos - z.start).min(z.end - 1. - v.pos) / z.fade).clamp(0., 1.);
                 (0.5 - 0.5 * (std::f64::consts::PI * t).cos()) as f32
@@ -632,8 +689,10 @@ impl Unit for Zones {
                     gain
                 }
             };
+            let gain = edge * velocity_gain * v.expression * v.volume * v.lane_level * v.level;
+            let pan = crate::expression_lanes::pan_gains(v.pan);
             for ch in 0..2 {
-                out[ch] += edge * velocity_gain * v.expression * v.level * y[ch]
+                out[ch] += gain * pan[ch] * y[ch]
             }
             let pitch = v.pitch.value + v.tuning + self.bend;
             if pitch != v.step_pitch {
@@ -783,7 +842,10 @@ mod tests {
             after_size_mod + 1,
             "updating mtime on same-size file must invalidate cache and re-decode"
         );
-        assert!(!Arc::ptr_eq(&k4.0.unit.zones[0].audio, &k5.0.unit.zones[0].audio));
+        assert!(!Arc::ptr_eq(
+            &k4.0.unit.zones[0].audio,
+            &k5.0.unit.zones[0].audio
+        ));
         assert!((k5.0.unit.zones[0].audio[0][0] - 0.75).abs() < 1e-3);
     }
 
