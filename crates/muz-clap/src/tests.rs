@@ -66,14 +66,15 @@ fn chain() -> Vec<DeviceInstanceSpec> {
 const COMP: usize = 3;
 
 /// `(on, off, key, velocity, engine voice slot)`: slots follow the engine's
-/// lowest-released-voice allocation.
+/// default allocation, which takes an unused slot before a released one so
+/// releases ring out.
 const PHRASE: [(usize, usize, i16, f32, u16); 6] = [
     (0, 12_000, 60, 0.8, 0),
     (0, 12_000, 64, 0.7, 1),
     (0, 18_000, 67, 0.6, 2),
-    (12_000, 30_000, 62, 0.9, 0),
-    (18_000, 44_001, 71, 0.5, 1),
-    (30_000, 60_000, 65, 0.75, 0),
+    (12_000, 30_000, 62, 0.9, 3),
+    (18_000, 44_001, 71, 0.5, 4),
+    (30_000, 60_000, 65, 0.75, 5),
 ];
 /// `(frame, phrase note, semitone offset)`.
 const BEND: (usize, usize, f64) = (20_123, 4, 0.37);
@@ -181,7 +182,7 @@ fn gestures(device: usize) -> Vec<GestureEvent> {
                     param,
                     value: value as f32,
                 },
-                Muz2EventKind::NoteChoke { .. } => unreachable!(),
+                _ => unreachable!("not in the phrase"),
             };
             GestureEvent {
                 sample_offset: at as u32,
@@ -519,19 +520,31 @@ fn flooding_notes_never_strands_a_voice() {
 // C ABI
 // ----------------------------------------------------------------------------
 
-enum RawEvent {
+pub(crate) enum RawEvent {
     Note(clap_event_note),
     Expression(clap_event_note_expression),
     Param(clap_event_param_value),
+    Midi(clap_event_midi),
+    Midi2(clap_event_midi2),
 }
 
-fn raw_event(offset: u32, kind: Muz2EventKind) -> RawEvent {
+/// The CLAP event a host sends for `kind`: controllers, pitch wheel and
+/// aftertouch as MIDI 1.0 (7- and 14-bit), the pitch-wheel range as a MIDI 2.0
+/// registered controller.
+pub(crate) fn raw_event(offset: u32, kind: Muz2EventKind) -> RawEvent {
     let header = |size: usize, type_| clap_event_header {
         size: size as u32,
         time: offset,
         space_id: CLAP_CORE_EVENT_SPACE_ID,
         type_,
         flags: 0,
+    };
+    let midi = |status: u8, a: u8, b: u8| {
+        RawEvent::Midi(clap_event_midi {
+            header: header(size_of::<clap_event_midi>(), CLAP_EVENT_MIDI),
+            port_index: 0,
+            data: [status, a, b],
+        })
     };
     let note_event = |type_, note: NoteAddress, velocity| {
         RawEvent::Note(clap_event_note {
@@ -549,20 +562,30 @@ fn raw_event(offset: u32, kind: Muz2EventKind) -> RawEvent {
             note_event(CLAP_EVENT_NOTE_OFF, note, velocity)
         }
         Muz2EventKind::NoteChoke { note } => note_event(CLAP_EVENT_NOTE_CHOKE, note, 0.),
-        Muz2EventKind::NoteExpression { note, value, .. } => {
-            RawEvent::Expression(clap_event_note_expression {
-                header: header(
-                    size_of::<clap_event_note_expression>(),
-                    CLAP_EVENT_NOTE_EXPRESSION,
-                ),
-                expression_id: CLAP_NOTE_EXPRESSION_TUNING,
-                note_id: note.note_id,
-                port_index: note.port,
-                channel: note.channel,
-                key: note.key,
-                value,
-            })
-        }
+        Muz2EventKind::NoteExpression {
+            note,
+            value,
+            expression,
+        } => RawEvent::Expression(clap_event_note_expression {
+            header: header(
+                size_of::<clap_event_note_expression>(),
+                CLAP_EVENT_NOTE_EXPRESSION,
+            ),
+            expression_id: match expression {
+                Muz2Expression::Volume => CLAP_NOTE_EXPRESSION_VOLUME,
+                Muz2Expression::Pan => CLAP_NOTE_EXPRESSION_PAN,
+                Muz2Expression::Tuning => CLAP_NOTE_EXPRESSION_TUNING,
+                Muz2Expression::Vibrato => CLAP_NOTE_EXPRESSION_VIBRATO,
+                Muz2Expression::Expression => CLAP_NOTE_EXPRESSION_EXPRESSION,
+                Muz2Expression::Brightness => CLAP_NOTE_EXPRESSION_BRIGHTNESS,
+                Muz2Expression::Pressure => CLAP_NOTE_EXPRESSION_PRESSURE,
+            },
+            note_id: note.note_id,
+            port_index: note.port,
+            channel: note.channel,
+            key: note.key,
+            value,
+        }),
         Muz2EventKind::ParamValue { param, value } => RawEvent::Param(clap_event_param_value {
             header: header(size_of::<clap_event_param_value>(), CLAP_EVENT_PARAM_VALUE),
             param_id: param.0.into(),
@@ -572,6 +595,27 @@ fn raw_event(offset: u32, kind: Muz2EventKind) -> RawEvent {
             channel: -1,
             key: -1,
             value,
+        }),
+        Muz2EventKind::ControlChange { cc, value } => midi(0xB0, cc, (value * 127.0).round() as u8),
+        Muz2EventKind::PitchWheel { value } => {
+            let wheel = (8192.0 + value * 8192.0).round().clamp(0.0, 16_383.0) as u16;
+            midi(0xE0, (wheel & 0x7F) as u8, (wheel >> 7) as u8)
+        }
+        Muz2EventKind::PolyPressure { note, value } if note.key < 0 => {
+            midi(0xD0, (value * 127.0).round() as u8, 0)
+        }
+        Muz2EventKind::PolyPressure { note, value } => {
+            midi(0xA0, note.key as u8, (value * 127.0).round() as u8)
+        }
+        Muz2EventKind::BendRange { semitones, cents } => RawEvent::Midi2(clap_event_midi2 {
+            header: header(size_of::<clap_event_midi2>(), CLAP_EVENT_MIDI2),
+            port_index: 0,
+            data: [
+                0x4020_0000,
+                u32::from(semitones) << 25 | u32::from(cents) << 18,
+                0,
+                0,
+            ],
         }),
     }
 }
@@ -591,10 +635,12 @@ unsafe extern "C" fn event_get(
         RawEvent::Note(e) => &e.header,
         RawEvent::Expression(e) => &e.header,
         RawEvent::Param(e) => &e.header,
+        RawEvent::Midi(e) => &e.header,
+        RawEvent::Midi2(e) => &e.header,
     }
 }
 
-fn event_list(events: &mut Vec<RawEvent>) -> clap_input_events {
+pub(crate) fn event_list(events: &mut Vec<RawEvent>) -> clap_input_events {
     clap_input_events {
         ctx: ptr::from_mut(events).cast(),
         size: Some(event_count),
@@ -903,3 +949,8 @@ fn c_abi_chain_nulls_against_kernels() {
         entry.deinit.unwrap()();
     }
 }
+
+#[allow(non_snake_case)]
+mod W_clap_events;
+#[allow(non_snake_case)]
+mod W_clap_roundtrip;

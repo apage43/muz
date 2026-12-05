@@ -8,6 +8,7 @@ pub const MUZ2_CLAP_INSTRUMENT_ID: &str = "com.plausiblyreliable.muz2.instrument
 pub const MUZ2_CLAP_FX_ID: &str = "com.plausiblyreliable.muz2.fx";
 
 mod instance;
+mod midi;
 mod plugin;
 #[cfg(test)]
 mod tests;

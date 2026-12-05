@@ -2056,7 +2056,12 @@ impl Translator {
                 }
                 let expr = match param.0 {
                     0 | 4 => Some((NoteExpressionKind::Volume, f64::from(value).clamp(0.0, 4.0))),
-                    1 => Some((NoteExpressionKind::Pan, f64::from(value).clamp(0.0, 1.0))),
+                    // The lane is -1 (left) to 1 (right), as the native
+                    // kernels read it; CLAP pan is 0 to 1 with 0.5 centred.
+                    1 => Some((
+                        NoteExpressionKind::Pan,
+                        ((f64::from(value) + 1.0) / 2.0).clamp(0.0, 1.0),
+                    )),
                     2 => Some((
                         NoteExpressionKind::Expression,
                         f64::from(value).clamp(0.0, 1.0),

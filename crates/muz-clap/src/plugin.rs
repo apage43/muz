@@ -14,7 +14,7 @@
 
 use crate::{
     HostTransport, Muz2ClapInstance, Muz2Event, Muz2EventKind, Muz2Expression, Muz2PluginKind,
-    NoteAddress,
+    NoteAddress, midi,
 };
 use clap_sys::{
     audio_buffer::clap_audio_buffer,
@@ -641,7 +641,7 @@ unsafe extern "C" fn plugin_on_main_thread(_plugin: *const clap_plugin) {}
 
 /// # Safety
 /// `header` must point to a live CLAP event of at least `header.size` bytes.
-unsafe fn translate(header: *const clap_event_header) -> Option<Muz2Event> {
+pub(crate) unsafe fn translate(header: *const clap_event_header) -> Option<Muz2Event> {
     // SAFETY: per the function contract.
     let head = unsafe { *header };
     if head.space_id != CLAP_CORE_EVENT_SPACE_ID {
@@ -677,7 +677,12 @@ unsafe fn translate(header: *const clap_event_header) -> Option<Muz2Event> {
             let e = unsafe { header.cast::<clap_event_note_expression>().read_unaligned() };
             let expression = match e.expression_id {
                 CLAP_NOTE_EXPRESSION_VOLUME => Muz2Expression::Volume,
+                CLAP_NOTE_EXPRESSION_PAN => Muz2Expression::Pan,
                 CLAP_NOTE_EXPRESSION_TUNING => Muz2Expression::Tuning,
+                CLAP_NOTE_EXPRESSION_VIBRATO => Muz2Expression::Vibrato,
+                CLAP_NOTE_EXPRESSION_EXPRESSION => Muz2Expression::Expression,
+                CLAP_NOTE_EXPRESSION_BRIGHTNESS => Muz2Expression::Brightness,
+                CLAP_NOTE_EXPRESSION_PRESSURE => Muz2Expression::Pressure,
                 _ => return None,
             };
             Muz2EventKind::NoteExpression {
@@ -702,6 +707,16 @@ unsafe fn translate(header: *const clap_event_header) -> Option<Muz2Event> {
                 param: ParamIdx(u16::try_from(e.param_id).ok()?),
                 value: e.value,
             }
+        }
+        CLAP_EVENT_MIDI if fits(size_of::<clap_event_midi>()) => {
+            // SAFETY: the type tag and size identify a MIDI 1.0 message.
+            let e = unsafe { header.cast::<clap_event_midi>().read_unaligned() };
+            midi::midi1(e.port_index, e.data)?
+        }
+        CLAP_EVENT_MIDI2 if fits(size_of::<clap_event_midi2>()) => {
+            // SAFETY: the type tag and size identify a MIDI 2.0 packet.
+            let e = unsafe { header.cast::<clap_event_midi2>().read_unaligned() };
+            midi::midi2(e.port_index, e.data)?
         }
         _ => return None,
     };
@@ -1018,7 +1033,10 @@ unsafe extern "C" fn note_port_get(
         }
         let mut port = clap_note_port_info {
             id: 0,
-            supported_dialects: CLAP_NOTE_DIALECT_CLAP,
+            // Controllers, pitch wheel and aftertouch arrive as MIDI.
+            supported_dialects: CLAP_NOTE_DIALECT_CLAP
+                | CLAP_NOTE_DIALECT_MIDI
+                | CLAP_NOTE_DIALECT_MIDI2,
             preferred_dialect: CLAP_NOTE_DIALECT_CLAP,
             name: [0; 256],
         };

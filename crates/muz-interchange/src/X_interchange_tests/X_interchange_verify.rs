@@ -226,10 +226,11 @@ fn dawproject_report(
     )
 }
 
-/// Controllers and bends reach an external plugin through the host, but a
-/// native device inside Muz2.clap ignores them: that must not pass strict.
+/// Controllers and bends reach an external plugin through the host, and a
+/// native device inside Muz2.clap receives them as MIDI: exact within 7-bit
+/// controller steps and the default pitch-wheel range.
 #[test]
-fn controllers_on_muz2_hosted_devices_are_reported() {
+fn controllers_on_muz2_hosted_devices_are_exact() {
     let ws = compile(
         r#"piece cc_hosts
 meter 4/4
@@ -253,23 +254,16 @@ track bent_trk = bent -> synth.studio () -> master @ 0dB
 "#,
     );
     let report = dawproject_report(&ws, false).unwrap();
-    let unsupported: Vec<_> = report
+    let losses: Vec<_> = report
         .non_exact()
         .iter()
-        .filter(|i| i.code == "gesture.muz2_unsupported")
-        .map(|i| (i.node_path.as_str(), i.severity))
+        .map(|i| (i.code.as_str(), i.node_path.as_str()))
         .collect();
+    // Only the external plugin's bundle path, which the host must resolve.
     assert_eq!(
-        unsupported,
-        [
-            ("native", FidelitySeverity::Dropped),
-            ("bent", FidelitySeverity::Dropped)
-        ]
+        losses,
+        [("device.external_reference_path", "ext_trk.instrument")]
     );
-    assert!(matches!(
-        dawproject_report(&ws, true),
-        Err(InterchangeError::StrictFidelityRejected(_))
-    ));
 }
 
 /// A non-finite bend never becomes a plausible centred bend.

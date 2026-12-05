@@ -226,10 +226,23 @@ fn strict_dawproject_bundle_for_multi_track_piece() {
         "bass_trk".to_owned(),
         (48_000_u32, vec![0.25_f32; 480], vec![-0.25_f32; 480]),
     )]);
-    let report = export_dawproject(&ws.topology, &ws.parts, &stems, &out, true).unwrap();
-    assert!(report.passes_strict(), "{report:?}");
-    assert_eq!(report.issues.len(), ws.topology.devices.len());
-    assert!(report.issues.iter().all(|i| i.code == "device.muz2_state"));
+    // The lead's timed glides reach its synth inside Muz2.clap as the host's
+    // stepped tuning values, not as the renderer's glide: the only loss.
+    let Err(InterchangeError::StrictFidelityRejected(rejected)) =
+        export_dawproject(&ws.topology, &ws.parts, &stems, &out, true)
+    else {
+        panic!("strict export must reject the glides");
+    };
+    let losses: Vec<_> = rejected
+        .non_exact()
+        .iter()
+        .map(|i| (i.code.as_str(), i.node_path.as_str()))
+        .collect();
+    assert_eq!(losses, [("note.glide_mapped", "lead")]);
+    assert!(!out.exists());
+    let report = export_dawproject(&ws.topology, &ws.parts, &stems, &out, false).unwrap();
+    assert_eq!(report, rejected);
+    assert_eq!(report.issues.len(), ws.topology.devices.len() + 1);
 
     let metadata = String::from_utf8(read_entry(&out, "metadata.xml")).unwrap();
     parse_xml(&metadata);
@@ -352,7 +365,7 @@ fn strict_dawproject_bundle_for_multi_track_piece() {
 
     // Reproducible bytes.
     let again = dir.path().join("again.dawproject");
-    export_dawproject(&ws.topology, &ws.parts, &stems, &again, true).unwrap();
+    export_dawproject(&ws.topology, &ws.parts, &stems, &again, false).unwrap();
     assert_eq!(std::fs::read(out).unwrap(), std::fs::read(again).unwrap());
 }
 

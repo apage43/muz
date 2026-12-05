@@ -2242,11 +2242,16 @@ name = "muz-clap"
 version = "0.2.0"
 dependencies = [
  "clap-sys",
+ "libloading",
  "muz-graph",
  "muz-interchange",
  "muz-kernels",
+ "muz-perform",
  "muz-rt",
+ "muz-score",
  "muz-types",
+ "tempfile",
+ "zip",
 ]
 
 [[package]]
@@ -2317,6 +2322,7 @@ dependencies = [
  "hound",
  "midly",
  "muz-graph",
+ "muz-kernels",
  "muz-perform",
  "muz-score",
  "muz-types",
