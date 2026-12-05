@@ -79,3 +79,29 @@ fn X_cli_a_pick_needs_an_answer() {
     assert!(!run.ok);
     assert!(run.stderr.contains("--answer"), "{}", run.all());
 }
+
+#[test]
+fn X_cli_an_answer_needs_a_pick_or_a_comment() {
+    let p = Project::new();
+    p.write("p.mz", &piece("cli_request", "c4:q e4:q g4:q c5:q", ""));
+    let made = p.mz(&["request", "--prompt", "which?", "--candidate", "A:first"]);
+    assert!(made.ok, "{}", made.all());
+    let request = made
+        .stdout
+        .trim()
+        .strip_prefix("recorded request ")
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap_or_else(|| panic!("{}", made.all()))
+        .to_owned();
+    let empty = p.mz(&["request", "--answer", &request]);
+    assert!(!empty.ok, "{}", empty.all());
+    assert!(
+        empty
+            .stderr
+            .contains("an answer needs `--pick <candidate>`"),
+        "{}",
+        empty.all()
+    );
+    let listed = p.mz(&["request"]);
+    assert!(listed.stdout.contains("answers: none"), "{}", listed.all());
+}

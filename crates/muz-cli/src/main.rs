@@ -1615,6 +1615,9 @@ pub fn run_request(
 ) -> Result<String> {
     let store = CollaborationStore::open(root)?;
     if let Some(request_ulid) = answer_for {
+        if pick.is_none() && comment.is_none() {
+            bail!("an answer needs `--pick <candidate>`, `--comment <text>`, or both");
+        }
         let ans = AnswerRecord {
             ulid: generate_ulid(),
             request_ulid: request_ulid.clone(),
