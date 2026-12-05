@@ -546,7 +546,30 @@ fn W_kernels_instrument_profile_reads_coverage_and_lanes_without_decoding() {
     );
     let kit = instrument_profile(&instance("synth.kit")).unwrap();
     assert_eq!(kit.coverage, Some(KeyCoverage::default()));
-    assert_eq!(kit.unconsumed_lanes([0]), [0]);
+    assert_eq!(kit.unconsumed_lanes([0, 2, 4]), [2]);
+    // A patch pad that reads a lane adds it.
+    let patch_pad = DeviceInstanceSpec {
+        extra: Some(Box::new(DeviceExtraSpec {
+            kit: Some(KitSpec {
+                voices: vec![KitVoiceSpec {
+                    name: "fm".into(),
+                    midi_note: 50,
+                    source: KitVoiceSource::Patch(Box::new(PatchProgram {
+                        ops: vec![PatchOp::NoteExpr { slot: 6 }],
+                        ..PatchProgram::default()
+                    })),
+                    gain_db: 0.,
+                    pan_bias: 0.,
+                    choke_group: None,
+                }],
+            }),
+            ..DeviceExtraSpec::default()
+        })),
+        ..instance("synth.kit")
+    };
+    let profile = instrument_profile(&patch_pad).unwrap();
+    assert_eq!(profile.expression_lanes.as_deref(), Some(&[0, 1, 4, 6][..]));
+    assert!(profile.coverage.unwrap().answers(50., 0.1));
     let synth = instrument_profile(&instance("synth.studio")).unwrap();
     assert_eq!(synth.coverage, None);
 }
@@ -602,5 +625,58 @@ fn W_kernels_sfz_layouts_restore_from_a_snapshot_exactly() {
         assert!(energy(&reference[0][2_048..]) > 1e-3);
         assert_eq!(tail[0], reference[0][2_048..], "{}", d.spec.type_id);
         assert_eq!(tail[1], reference[1][2_048..], "{}", d.spec.type_id);
+    }
+}
+
+fn kit_with_tone(tone: &Path) -> DeviceInstanceSpec {
+    DeviceInstanceSpec {
+        extra: Some(Box::new(DeviceExtraSpec {
+            kit: Some(KitSpec {
+                voices: vec![KitVoiceSpec {
+                    name: "tom".into(),
+                    midi_note: 45,
+                    source: KitVoiceSource::Sample(Box::new(SampleZoneSpec {
+                        path: tone.to_str().unwrap().into(),
+                        ..SampleZoneSpec::default()
+                    })),
+                    gain_db: 0.,
+                    pan_bias: 0.,
+                    choke_group: None,
+                }],
+            }),
+            ..DeviceExtraSpec::default()
+        })),
+        ..instance("synth.kit")
+    }
+}
+
+#[test]
+fn W_kernels_kit_lane_data_matches_its_pads() {
+    let dir = tempfile::tempdir().unwrap();
+    let tone = write_tone(dir.path(), "tom.wav", 110.);
+    let kit = kit_with_tone(&tone);
+    let lane = |param: u16, value: f32| {
+        at(
+            0,
+            GestureKind::VoiceExpression {
+                voice_slot: 0,
+                param: ParamIdx(param),
+                value,
+            },
+        )
+    };
+    let consumed = consumed_expression_lanes("synth.kit").unwrap();
+    let mut k = instantiate_kernel(&kit, RATE).unwrap();
+    let base = play(&mut *k, &[on(0, 0, 45.)], 4_800);
+    assert!(energy(&base[0]) > 1.);
+    for which in 0..EXPRESSION_LANES.len() as u16 {
+        let value = if which == 1 { -0.6 } else { 0.3 };
+        let moved = play(&mut *k, &[on(0, 0, 45.), lane(which, value)], 4_800);
+        assert_eq!(
+            consumed.contains(&which),
+            moved != base,
+            "synth.kit lane {}",
+            EXPRESSION_LANES[which as usize]
+        );
     }
 }

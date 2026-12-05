@@ -12,7 +12,7 @@ use crate::{
     registry::{sfz_load_error, sfz_program_path},
     sfz_parse,
 };
-use muz_types::{DeviceInstanceSpec, builtin_device};
+use muz_types::{DeviceInstanceSpec, KitVoiceSource, builtin_device};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -138,7 +138,17 @@ pub fn instrument_profile(instance: &DeviceInstanceSpec) -> Result<InstrumentPro
         return Ok(InstrumentProfile::default());
     };
     let extra = instance.extra.as_deref();
-    let lanes = consumed_expression_lanes(type_id).map(<[u16]>::to_vec);
+    let mut lanes = consumed_expression_lanes(type_id).map(<[u16]>::to_vec);
+    // A kit's patch pads add the lanes their programs read.
+    if let (Some(lanes), Some(kit)) = (&mut lanes, extra.and_then(|e| e.kit.as_ref())) {
+        for pad in &kit.voices {
+            if let KitVoiceSource::Patch(patch) = &pad.source {
+                lanes.extend(patch_expression_lanes(patch));
+            }
+        }
+        lanes.sort_unstable();
+        lanes.dedup();
+    }
     let coverage = match type_id {
         "sampler.sfz" | "sampler.dir" => true,
         "sampler.clean_strat" => instance.asset_path.is_some(),
