@@ -336,7 +336,7 @@ pub(crate) fn resample(
 ) -> [f32; 2] {
     let narrow = interpolate(pos, len, loops, frame);
     let blend = ((step - 1.) / SINC_BLEND).clamp(0., 1.) as f32;
-    if !(blend > 0.) || len == 0 {
+    if blend.is_nan() || blend <= 0. || len == 0 {
         return narrow;
     }
     let wide = sinc_read(pos, step, len, wrap, frame);

@@ -282,7 +282,8 @@ fn E_kernels_dsp_sampler_volume_level_and_pan_lanes_scale_voices() {
         root_midi: 69.,
         ..Default::default()
     };
-    let makers: [(&str, Box<dyn Fn() -> Box<dyn AudioKernel>>); 2] = [
+    type Maker<'a> = Box<dyn Fn() -> Box<dyn AudioKernel> + 'a>;
+    let makers: [(&str, Maker); 2] = [
         (
             "sampler.sfz",
             Box::new(|| {
