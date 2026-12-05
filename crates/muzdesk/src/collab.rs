@@ -179,11 +179,15 @@ impl CollabScanner {
             .name("mz-desk-collab".into())
             .spawn(move || {
                 let mut last: Option<CollabSnapshot> = None;
+                let mut rescan_now = false;
                 loop {
-                    match kick_rx.recv_timeout(interval) {
-                        Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    if !rescan_now {
+                        match kick_rx.recv_timeout(interval) {
+                            Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
                     }
+                    rescan_now = false;
                     if stop_bg.load(Ordering::Relaxed) {
                         break;
                     }
@@ -196,6 +200,7 @@ impl CollabScanner {
                     snap.epoch = started_at;
                     // A scan that raced a local store mutation is stale: read again at once.
                     if epoch_bg.load(Ordering::Acquire) != started_at {
+                        rescan_now = true;
                         continue;
                     }
                     if last.as_ref() == Some(&snap) {
@@ -235,15 +240,23 @@ impl CollabScanner {
     }
 
     /// Newest snapshot that was read entirely after the last local mutation, if any arrived.
+    /// Dropping a stale snapshot asks for a fresh scan at once, so what it would have shown
+    /// is not left waiting for the next interval.
     pub fn take_latest(&self) -> Option<CollabSnapshot> {
         let current = self.inner.epoch.load(Ordering::Acquire);
         let mut latest = None;
+        let mut dropped_stale = false;
         if let Ok(rx) = self.inner.rx.lock() {
             while let Ok(snap) = rx.try_recv() {
                 if snap.epoch == current {
                     latest = Some(snap);
+                } else {
+                    dropped_stale = true;
                 }
             }
+        }
+        if dropped_stale && latest.is_none() {
+            self.request();
         }
         latest
     }

@@ -3698,12 +3698,18 @@ impl DeskState {
 
         // Back at the source value: withdraw the pending record instead of staging a no-op.
         if (to_value - from_value).abs() < 1e-3 {
+            let held = existing_idx.map(|idx| self.changes[idx].record.ulid.clone());
+            let withdrawn = self
+                .pending_record_for_control(&node_path, &param_id, held.as_deref())
+                .and_then(|found| match found {
+                    Some(ulid) => self.withdraw_change_in_store(&ulid),
+                    None => Ok(()),
+                });
+            if let Err(e) = withdrawn {
+                self.report_store_failure("Discard edit failed", &e);
+                return;
+            }
             if let Some(idx) = existing_idx {
-                let ulid = self.changes[idx].record.ulid.clone();
-                if let Err(e) = self.withdraw_change_in_store(&ulid) {
-                    self.report_store_failure("Discard edit failed", &e);
-                    return;
-                }
                 self.changes.remove(idx);
             }
             self.set_status(format!("{node_path} {param_id} reset to source"));
@@ -3711,6 +3717,8 @@ impl DeskState {
         }
 
         let summary = format!("{node_path} · {param_id} → {formatted_to}");
+        let held = existing_idx.map(|idx| self.changes[idx].record.ulid.clone());
+        let replaces = self.pending_record_for_control(&node_path, &param_id, held.as_deref());
         let record = ChangeRecord {
             ulid: generate_ulid(),
             base_revision: self.revision,
@@ -3724,8 +3732,8 @@ impl DeskState {
                 to_value,
             })],
         };
-        let replaces = existing_idx.map(|idx| self.changes[idx].record.ulid.clone());
-        let record = match self.stage_record(replaces.as_deref(), record) {
+        let staged = replaces.and_then(|old| self.stage_record(old.as_deref(), record));
+        let record = match staged {
             Ok(record) => record,
             Err(e) => {
                 self.report_store_failure("Save edit failed", &e);
@@ -3738,6 +3746,39 @@ impl DeskState {
             None => self.changes.push(card),
         }
         self.set_status(format!("Staged edit: {summary}"));
+    }
+
+    /// The store's pending record for one control, which a new move supersedes and a return
+    /// to the source value withdraws. The card list can lag the store (a record applied or
+    /// rebased elsewhere since the last scan), so the store decides: `held` (the card's
+    /// record) when it is still pending, else the newest pending single-parameter record on
+    /// the same control, else none. Without a project folder the card's record is the
+    /// in-memory pending record.
+    fn pending_record_for_control(
+        &self,
+        node_path: &str,
+        param_id: &str,
+        held: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(root) = self.project_root.as_deref() else {
+            return Ok(held.map(str::to_owned));
+        };
+        let pending = CollaborationStore::open(root)?.list_pending_changes()?;
+        if let Some(held) = held
+            && pending.iter().any(|r| r.ulid == held)
+        {
+            return Ok(Some(held.to_owned()));
+        }
+        Ok(pending
+            .iter()
+            .rev()
+            .find(|r| {
+                matches!(
+                    r.mutations.as_slice(),
+                    [ChangeMutation::Param(p)] if p.node_path == node_path && p.param_id == param_id
+                )
+            })
+            .map(|r| r.ulid.clone()))
     }
 
     /// Persist `record` through the project's store, based on the store's revision and the
@@ -4032,7 +4073,27 @@ impl DeskState {
             return;
         }
         let ulid = self.changes[card_idx].record.ulid.clone();
-        if let Err(e) = self.withdraw_change_in_store(&ulid) {
+        // A card whose record was rebased elsewhere since the last scan stands for the
+        // pending copy on the same control: withdraw that too, or it would come back.
+        let control = match self.changes[card_idx].record.mutations.as_slice() {
+            [ChangeMutation::Param(p)] => Some((p.node_path.clone(), p.param_id.clone())),
+            _ => None,
+        };
+        let successor = match &control {
+            Some((node, param)) => self
+                .pending_record_for_control(node, param, Some(&ulid))
+                .map(|found| found.filter(|id| *id != ulid)),
+            None => Ok(None),
+        };
+        let withdrawn = successor.and_then(|successor| {
+            // Withdrawing the card's own record first refuses an applied one.
+            self.withdraw_change_in_store(&ulid)?;
+            match successor {
+                Some(id) => self.withdraw_change_in_store(&id),
+                None => Ok(()),
+            }
+        });
+        if let Err(e) = withdrawn {
             self.report_store_failure("Discard edit failed", &e);
             return;
         }

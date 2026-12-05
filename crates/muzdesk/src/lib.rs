@@ -99,6 +99,10 @@ mod D_desk_tests;
 mod D_desk_live_tests;
 
 #[cfg(test)]
+#[allow(non_snake_case)]
+mod D_desk_verify_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use muz_proto::{NoteRecord, RequestCandidate, RequestRecord, SketchCoordinateSpace};
