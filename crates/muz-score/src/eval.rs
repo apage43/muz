@@ -4828,7 +4828,7 @@ impl Evaluator {
                 return Ok(Value::Device(Rc::new(self.build_zones_device(pos, named)?)));
             }
             "plugin" | "clap" | "vst3" => {
-                return Ok(Value::Device(Rc::new(self.build_plugin_device(pos, named))));
+                return Ok(Value::Device(Rc::new(self.build_plugin_device(name, pos, named)?)));
             }
             _ => {}
         }
@@ -5104,6 +5104,29 @@ impl Evaluator {
                 name: written.to_owned(),
                 found: number.to_string(),
                 valid: valid(),
+            });
+        }
+        // A value outside a catalogue parameter's range would be clamped by
+        // the engine, so `gain_db = 500dB` is a typo, not +24 dB. Patch
+        // parameters carry a nominal scale from their type, not a range.
+        let catalogued = self.builtins.contains_key(&spec.type_id);
+        let bounds = match param.scale {
+            _ if !catalogued => None,
+            muz_types::ParamScale::Linear { min, max } => Some((min, max)),
+            muz_types::ParamScale::LogHz { min_hz, max_hz } => Some((min_hz, max_hz)),
+            muz_types::ParamScale::Decibel { min_db, max_db } => Some((min_db, max_db)),
+            muz_types::ParamScale::Stepped { .. } | muz_types::ParamScale::Boolean => None,
+        };
+        if let Some((min, max)) = bounds
+            && min <= max
+            && !(f64::from(min) - 1e-6..=f64::from(max) + 1e-6).contains(&number)
+        {
+            return self.fail(EvalErrorKind::ArgumentRange {
+                callee,
+                name: written.to_owned(),
+                value: number,
+                min: f64::from(min),
+                max: f64::from(max),
             });
         }
         Ok(Some(number as f32))
@@ -5769,7 +5792,7 @@ impl Evaluator {
         let mut merged = named;
         let mut opts_rec = BTreeMap::new();
         let mut path_str = None;
-        for v in pos {
+        for (i, v) in pos.into_iter().enumerate() {
             match v {
                 Value::Str(s) if path_str.is_none() => path_str = Some(s),
                 Value::Record(r) => {
@@ -5777,7 +5800,15 @@ impl Evaluator {
                         opts_rec.insert(k.clone(), rv.clone());
                     }
                 }
-                _ => {}
+                // A second path or a number used to be dropped silently.
+                other => {
+                    return self.fail(EvalErrorKind::ArgumentType {
+                        callee: "sampler.sfz".to_owned(),
+                        name: format!("argument {}", i + 1),
+                        expected: "one `.sfz` path and an options record",
+                        found: other.type_name(),
+                    });
+                }
             }
         }
         for (k, v) in opts_rec {
@@ -5937,93 +5968,168 @@ impl Evaluator {
         Ok(base)
     }
 
-    fn build_plugin_device(&self, pos: Vec<Value>, named: BTreeMap<String, Value>) -> DeviceVal {
+    /// A hosted plugin: `plugin("<bundle id>", { ... })`. Every option is
+    /// checked for its name and kind; a misspelled option, a value of the
+    /// wrong kind or a stray positional argument is an error, not ignored.
+    fn build_plugin_device(
+        &mut self,
+        callee: &str,
+        pos: Vec<Value>,
+        named: BTreeMap<String, Value>,
+    ) -> Result<DeviceVal, String> {
+        const OPTIONS: &[&str] = &[
+            "id",
+            "alias",
+            "state",
+            "state_nih_json",
+            "offline",
+            "legato_notes",
+            "glide_mode",
+            "bend_range",
+            "keyswitch_mode",
+            "params",
+            "voice_mode",
+            "sidechain",
+        ];
         let mut merged = named;
         let mut bundle_id = None;
-        for v in pos {
+        for (i, v) in pos.into_iter().enumerate() {
             match v {
-                Value::Str(s) if bundle_id.is_none() => bundle_id = Some(s),
+                Value::Str(s) if bundle_id.is_none() && i == 0 => bundle_id = Some(s),
                 Value::Record(r) => {
                     for (k, rv) in r.iter() {
                         merged.entry(k.clone()).or_insert_with(|| rv.clone());
                     }
                 }
-                _ => {}
+                other => {
+                    return self.fail(EvalErrorKind::ArgumentType {
+                        callee: callee.to_owned(),
+                        name: format!("argument {}", i + 1),
+                        expected: "a bundle id followed by an options record",
+                        found: other.type_name(),
+                    });
+                }
             }
         }
+        // `p<id>` keys set CLAP parameters by number.
+        let is_clap_param = |k: &str| k.strip_prefix('p').is_some_and(|s| s.parse::<u32>().is_ok());
+        if let Some(unknown) = merged
+            .keys()
+            .find(|k| !OPTIONS.contains(&k.as_str()) && !is_clap_param(k))
+        {
+            return self.fail(EvalErrorKind::UnknownArgument {
+                callee: callee.to_owned(),
+                name: unknown.clone(),
+                accepted: OPTIONS.iter().map(|o| (*o).to_owned()).collect(),
+            });
+        }
+        let wrong = |name: &str, expected: &'static str, v: &Value| EvalErrorKind::ArgumentType {
+            callee: callee.to_owned(),
+            name: name.to_owned(),
+            expected,
+            found: v.type_name(),
+        };
+        // `null` and "" leave an option unset.
+        let text = |this: &mut Self, key: &str| -> Result<Option<String>, String> {
+            match merged.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Str(s)) => Ok(Some(s.clone()).filter(|s| !s.is_empty())),
+                Some(other) => this.fail(wrong(key, "a string", other)),
+            }
+        };
+        let id_opt = text(self, "id")?;
+        let alias = text(self, "alias")?;
+        let state = text(self, "state")?;
+        let state_nih_json = text(self, "state_nih_json")?;
+        let glide_mode = text(self, "glide_mode")?;
+        let keyswitch_mode = text(self, "keyswitch_mode")?;
+        let flag = |this: &mut Self, key: &str| -> Result<Option<bool>, String> {
+            match merged.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Bool(b)) => Ok(Some(*b)),
+                Some(other) => this.fail(wrong(key, "`true` or `false`", other)),
+            }
+        };
+        let offline = flag(self, "offline")?;
+        let legato_notes = flag(self, "legato_notes")?;
+
         let has_positional_bundle = bundle_id.is_some();
-        let id = bundle_id
-            .or_else(|| merged.get("id").and_then(Value::as_str).map(str::to_owned))
-            .unwrap_or_else(|| "plugin".to_owned());
+        let Some(id) = bundle_id.or_else(|| id_opt.clone()) else {
+            return self.fail(EvalErrorKind::MissingArgument {
+                callee: callee.to_owned(),
+                name: "bundle id".to_owned(),
+            });
+        };
         let short_name = if has_positional_bundle {
-            merged
-                .get("id")
-                .or_else(|| merged.get("alias"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| id.clone())
+            id_opt.or_else(|| alias.clone()).unwrap_or_else(|| id.clone())
         } else {
-            merged
-                .get("alias")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| id.clone())
+            alias.unwrap_or_else(|| id.clone())
         };
 
-        let mut extra = DeviceExtraSpec::default();
-        if let Some(s) = merged.get("state").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            extra.plugin_state_path = Some(s.to_owned());
+        let mut extra = DeviceExtraSpec {
+            plugin_state_path: state,
+            plugin_state_nih_json: state_nih_json,
+            ..DeviceExtraSpec::default()
+        };
+        if let Some(b) = offline {
+            extra.offline_render = b;
         }
-        if let Some(s) = merged
-            .get("state_nih_json")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            extra.plugin_state_nih_json = Some(s.to_owned());
-        }
-        if let Some(b) = merged.get("offline") {
-            extra.offline_render = b.as_bool();
-        }
-        if let Some(b) = merged.get("legato_notes") {
-            extra.plugin_legato_notes = b.as_bool();
-        } else if let Some(mode) = merged.get("glide_mode").and_then(Value::as_str) {
+        if let Some(b) = legato_notes {
+            extra.plugin_legato_notes = b;
+        } else if let Some(mode) = glide_mode {
             extra.plugin_legato_notes = matches!(
                 mode.to_ascii_lowercase().as_str(),
                 "legato" | "note" | "note_on" | "retrigger"
             );
         }
-        if let Some(br) = merged.get("bend_range") {
-            match br {
-                Value::Num { value, .. } if value.is_finite() => {
-                    let s = *value as f32;
-                    extra.plugin_bend_range = Some((s, s));
+        match merged.get("bend_range") {
+            None | Some(Value::Null) => {}
+            Some(Value::Num { value, .. }) if value.is_finite() => {
+                let s = *value as f32;
+                extra.plugin_bend_range = Some((s, s));
+            }
+            Some(Value::Record(r)) => {
+                if let Some(k) = r.keys().find(|k| !matches!(k.as_str(), "up" | "down")) {
+                    return self.fail(EvalErrorKind::UnknownArgument {
+                        callee: format!("{callee} bend_range"),
+                        name: k.clone(),
+                        accepted: vec!["up".to_owned(), "down".to_owned()],
+                    });
                 }
-                Value::Record(r) => {
-                    let up = r.get("up").and_then(Value::as_f64).unwrap_or(2.0) as f32;
-                    let down = r.get("down").and_then(Value::as_f64).unwrap_or(up as f64) as f32;
-                    extra.plugin_bend_range = Some((up, down));
-                }
-                _ => {}
+                let semitones = |key: &str| match r.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::Num { value, .. }) if value.is_finite() => Ok(Some(*value as f32)),
+                    Some(other) => Err(wrong(key, "a number of semitones", other)),
+                };
+                let (up, down) = (semitones("up"), semitones("down"));
+                let up = match up {
+                    Ok(v) => v.unwrap_or(2.0),
+                    Err(kind) => return self.fail(kind),
+                };
+                let down = match down {
+                    Ok(v) => v.unwrap_or(up),
+                    Err(kind) => return self.fail(kind),
+                };
+                extra.plugin_bend_range = Some((up, down));
+            }
+            Some(other) => {
+                let kind = wrong("bend_range", "a number of semitones or `{ up, down }`", other);
+                return self.fail(kind);
             }
         }
-        if let Some(ks) = merged
-            .get("keyswitch_mode")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            extra.plugin_keyswitch_mode = Some(ks.to_ascii_lowercase());
-        }
-        let param_value_f64 = |v: &Value| -> Option<f64> {
+        extra.plugin_keyswitch_mode = keyswitch_mode.map(|ks| ks.to_ascii_lowercase());
+        let param_value = |this: &mut Self, key: &str, v: &Value| -> Result<f64, String> {
             match v {
-                Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-                _ => v.as_f64(),
+                Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+                Value::Num { value, .. } if value.is_finite() => Ok(*value),
+                other => this.fail(wrong(key, "a number or `true`/`false`", other)),
             }
         };
-        if let Some(Value::Record(params)) = merged.get("params") {
-            for (k, v) in params.iter() {
-                if let Some(f) = param_value_f64(v) {
+        match merged.get("params") {
+            None | Some(Value::Null) => {}
+            Some(Value::Record(params)) => {
+                for (k, v) in params.iter() {
+                    let f = param_value(self, k, v)?;
                     if let Some(pid) = k.strip_prefix('p').and_then(|s| s.parse::<u32>().ok()) {
                         extra.clap_param_values.push((pid, f));
                     } else {
@@ -6031,21 +6137,28 @@ impl Evaluator {
                     }
                 }
             }
+            Some(other) => return self.fail(wrong("params", "a record of parameter values", other)),
         }
         // Also accept direct `p<u32>` named keys in top-level record
         for (k, v) in &merged {
-            if let Some(pid) = k.strip_prefix('p').and_then(|s| s.parse::<u32>().ok())
-                && let Some(f) = param_value_f64(v)
-            {
+            if let Some(pid) = k.strip_prefix('p').and_then(|s| s.parse::<u32>().ok()) {
+                let f = param_value(self, k, v)?;
                 extra.clap_param_values.push((pid, f));
             }
         }
-        let voice_mode = merged.get("voice_mode").and_then(parse_voice_mode);
-        let sidechain = merged.get("sidechain").and_then(|v| match v {
-            Value::SendAt { target, gain_db } => Some((target.clone(), *gain_db)),
-            Value::Str(s) if !s.is_empty() => Some((s.clone(), 0.0)),
-            _ => None,
-        });
+        let voice_mode = match merged.get("voice_mode") {
+            None | Some(Value::Null) => None,
+            Some(v) => match parse_voice_mode(v) {
+                Some(m) => Some(m),
+                None => return self.fail(wrong("voice_mode", "Poly, Mono, MonoLegato or PolyLegato", v)),
+            },
+        };
+        let sidechain = match merged.get("sidechain") {
+            None | Some(Value::Null) => None,
+            Some(Value::SendAt { target, gain_db }) => Some((target.clone(), *gain_db)),
+            Some(Value::Str(s)) if !s.is_empty() => Some((s.clone(), 0.0)),
+            Some(other) => return self.fail(wrong("sidechain", "a track, bus or part name", other)),
+        };
 
         let spec = DeviceSpec {
             type_id: format!("plugin.{id}"),
@@ -6056,7 +6169,7 @@ impl Evaluator {
             params: Vec::new(),
             supports_exact_checkpoint: false,
         };
-        DeviceVal {
+        Ok(DeviceVal {
             short_name,
             spec,
             param_values: Vec::new(),
@@ -6068,7 +6181,7 @@ impl Evaluator {
             sidechain,
             kit_pads: None,
             vocal_opts: None,
-        }
+        })
     }
 
     /// Evaluates a first-class `score { ... }` expression into a `Value::Pattern`.

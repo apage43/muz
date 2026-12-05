@@ -428,3 +428,71 @@ fn a_with_item_resolves_built_in_modifiers_first_and_must_be_a_modifier() {
         Ok(Value::Record(_))
     ));
 }
+
+#[test]
+fn catalogue_parameters_outside_their_range_are_errors() {
+    // The engine would clamp these: a typo must not become +24 dB.
+    for src in [
+        "let x = fx(\"fx.gain\", { gain_db: 500dB })",
+        "let x = fx(\"fx.reverb\", { mix: 150% })",
+        "let x = synth.studio(cutoff_hz = 50kHz)",
+        "let x = synth.studio(gain_db = -100dB)",
+    ] {
+        assert_eq!(code(src), "E0347", "{src}");
+    }
+    assert_eq!(
+        param("let x = fx(\"fx.gain\", { gain_db: 24dB })", "gain_db"),
+        24.0
+    );
+    assert_eq!(
+        param("let x = fx(\"fx.reverb\", { mix: 100% })", "mix"),
+        1.0
+    );
+    // A patch parameter's scale comes from its type, not from a range.
+    compile_ok(&format!(
+        "patch vib(rate: Freq = 5Hz) : Instrument {{\n  out stereo(osc.sine(note.freq * (1.0 + 0.01 * osc.sine(rate))))\n}}\n{PART}track t = p -> vib(rate = 5.2Hz) -> master\n"
+    ));
+}
+
+#[test]
+fn sampler_and_plugin_constructors_reject_what_they_used_to_drop() {
+    for (src, wanted) in [
+        ("let x = sampler.sfz(3)", "E0327"),
+        ("let x = sampler.sfz(\"a.sfz\", \"b.sfz\")", "E0327"),
+        (
+            "let x = plugin(\"com.example.synth\", { stat: \"a.state\" })",
+            "E0323",
+        ),
+        (
+            "let x = plugin(\"com.example.synth\", { offline: 1 })",
+            "E0327",
+        ),
+        (
+            "let x = plugin(\"com.example.synth\", { params: { p12: \"x\" } })",
+            "E0327",
+        ),
+        (
+            "let x = plugin(\"com.example.synth\", { bend_range: { up: 2, dwn: 2 } })",
+            "E0323",
+        ),
+        (
+            "let x = plugin(\"com.example.synth\", { voice_mode: \"Bogus\" })",
+            "E0327",
+        ),
+        ("let x = plugin(\"com.example.synth\", 3)", "E0327"),
+        ("let x = plugin({ offline: true })", "E0326"),
+    ] {
+        assert_eq!(code(src), wanted, "{src}");
+    }
+    let Value::Device(d) = value(
+        "let x = plugin(\"com.example.synth\", { offline: true, p7: 0.5, params: { cutoff: 0.25 }, bend_range: { up: 12 } })",
+    ) else {
+        panic!("a plugin device");
+    };
+    assert_eq!(d.plugin_bundle_id.as_deref(), Some("com.example.synth"));
+    let extra = d.extra.as_ref().expect("plugin options");
+    assert!(extra.offline_render);
+    assert_eq!(extra.clap_param_values, vec![(7, 0.5)]);
+    assert_eq!(extra.plugin_named_params, vec![("cutoff".to_owned(), 0.25)]);
+    assert_eq!(extra.plugin_bend_range, Some((12.0, 12.0)));
+}

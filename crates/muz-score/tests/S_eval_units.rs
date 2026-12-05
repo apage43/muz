@@ -101,9 +101,11 @@ fn device_options_outside_the_catalogue_are_unit_checked() {
 
 #[test]
 fn the_studio_synth_reads_its_first_argument_by_unit_not_magnitude() {
-    // A bare 30 used to become a 30 Hz cutoff because it was above 24.
-    assert_eq!(param("let d = synth.studio(30)", "gain_db"), 30.0);
-    assert_eq!(param("let d = synth.studio(30)", "cutoff_hz"), 3200.0);
+    // A bare 30 used to become a 30 Hz cutoff because it was above 24; it is
+    // a gain, and one above the +24 dB the synth allows.
+    assert_eq!(param("let d = synth.studio(20)", "gain_db"), 20.0);
+    assert_eq!(param("let d = synth.studio(20)", "cutoff_hz"), 3200.0);
+    assert_eq!(code("let d = synth.studio(30)"), "E0347");
     assert_eq!(param("let d = synth.studio(-6dB)", "gain_db"), -6.0);
     assert_eq!(param("let d = synth.studio(800Hz)", "cutoff_hz"), 800.0);
     assert_eq!(param("let d = synth.studio(800Hz)", "gain_db"), -12.0);
