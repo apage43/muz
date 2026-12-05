@@ -4,15 +4,17 @@
 
 use crate::{
     DeviceState, FidelityReport, InterchangeError, MUZ2_FX_PLUGIN_ID, MUZ2_INSTRUMENT_PLUGIN_ID,
-    NATIVE_DEVICE_TYPE_IDS,
+    MUZ2_PITCH_BEND_RANGE_SEMITONES, MUZ2_RESERVED_CONTROLLERS, NATIVE_DEVICE_TYPE_IDS,
+    muz2_tuning_is_lane,
     notes::{PartTimeline, PerformedNote, perform_part, tick_at_seconds},
     write_atomic,
 };
 use muz_perform::lower_to_gestures;
 use muz_score::{ExpressCurve, PartPerformanceData, PartScore, expression_lane_slot};
 use muz_types::{
-    AutomationSegment, CANONICAL_PPQ, DeviceCategory, DeviceInstanceSpec, FidelitySeverity,
-    GestureKind, Meter, NodeId, ParamScale, ScoreTick, Seconds, SessionTopology, TempoCurve,
+    AutomationSegment, CANONICAL_PPQ, DeviceCategory, DeviceExtraSpec, DeviceInstanceSpec,
+    FidelitySeverity, GestureKind, Meter, NodeId, ParamScale, ScoreTick, Seconds, SessionTopology,
+    TempoCurve,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -505,6 +507,11 @@ impl<'a> Builder<'a> {
             self.report.approximated("device.unhosted_patch", path);
         } else if instance.asset_path.is_some() {
             self.report.approximated("device.asset_external", path);
+        } else if instance.extra.as_deref().is_some_and(carries_kernel_spec) {
+            // The `Muz2.clap` state holds the device's parameters, voice
+            // mode, patch and asset path, but not the rack branches, kit,
+            // zones or procedural impulse response it was built with.
+            self.report.approximated("device.unhosted_spec", path);
         } else {
             self.report
                 .record("device.muz2_state", path, FidelitySeverity::Exact);
@@ -776,9 +783,9 @@ impl<'a> Builder<'a> {
 
     /// The clip content of one part: its notes (with per-note pitch, gain and
     /// expression timelines) and its controller and pitch-bend gestures.
-    fn clip_content(&mut self, timeline: &PartTimeline, part_id: &str, external: bool) -> El {
-        let notes = self.note_elements(timeline, part_id, external);
-        let gestures = self.gesture_lanes(timeline, part_id, external);
+    fn clip_content(&mut self, timeline: &PartTimeline, part_id: &str, target: ClipTarget) -> El {
+        let notes = self.note_elements(timeline, part_id, target);
+        let gestures = self.gesture_lanes(timeline, part_id, target);
         if gestures.is_empty() {
             return notes;
         }
@@ -788,9 +795,12 @@ impl<'a> Builder<'a> {
         lanes
     }
 
-    fn note_elements(&mut self, timeline: &PartTimeline, part_id: &str, external: bool) -> El {
+    fn note_elements(&mut self, timeline: &PartTimeline, part_id: &str, target: ClipTarget) -> El {
         let spine = &self.topology.spine;
         let mut list = El::new("Notes").attr("id", self.ids.next());
+        if target.tone_seeded && !timeline.notes.is_empty() {
+            self.report.approximated("note.tone_identity", part_id);
+        }
         for note in &timeline.notes {
             let start = note.start();
             let first = note.segments[0];
@@ -820,6 +830,14 @@ impl<'a> Builder<'a> {
                 Vec::new();
             if note.segments.len() > 1 || first.pitch_midi != key {
                 expressions.push(("transpose", "semitones", None, pitch_curve(note, key)));
+                // `Muz2.clap` turns each tuning value into an instant glide,
+                // or into the tuning lane of a device that consumes one. The
+                // renderer starts a note on its exact pitch and glides over
+                // time, so only instant changes from a whole key are exact.
+                let glides = note.segments[1..].iter().any(|s| s.glide_end > s.onset);
+                if target.native() && (target.tuning_lane || glides || first.pitch_midi != key) {
+                    self.report.approximated("note.glide_mapped", part_id);
+                }
             }
             if note.segments.iter().any(|s| s.velocity != first.velocity) {
                 self.report.approximated("note.tie_velocity_gain", part_id);
@@ -847,19 +865,28 @@ impl<'a> Builder<'a> {
                 let next_onset = note.segments.get(index + 1).map(|s| s.onset);
                 let duration_s = (segment.release_s.0 - segment.onset_s.0).max(0.0);
                 for (lane, curve) in &meta.express {
-                    if expression_lane_slot(lane).is_none() {
+                    let Some(slot) = expression_lane_slot(lane) else {
                         // The renderer ignores lanes it does not know.
                         continue;
-                    }
-                    let Some((target, unit)) = dawproject_expression(lane) else {
+                    };
+                    let Some((expression, unit)) = dawproject_expression(lane) else {
                         self.report.dropped("note.expression_unmapped", part_id);
                         continue;
                     };
-                    if !external {
-                        // Muz2.clap reads CLAP note expressions, which feed its
-                        // voices differently from the native render's lanes.
-                        self.report.approximated("note.expression_mapped", part_id);
+                    if target.native() {
+                        match expression {
+                            // A device without a tuning lane ignores it in the
+                            // renderer; `Muz2.clap` would glide the note.
+                            "transpose" if !target.tuning_lane => continue,
+                            // `level` shares the gain timeline with `volume`,
+                            // which is the lane `Muz2.clap` feeds from it.
+                            "gain" if lane != "volume" => {
+                                self.report.approximated("note.expression_mapped", part_id);
+                            }
+                            _ => {}
+                        }
                     }
+                    let pan = expression == "pan";
                     let piecewise = matches!(curve, ExpressCurve::Piecewise(_));
                     let samples: Vec<(f32, f32)> = match curve {
                         ExpressCurve::Scalar(v) => vec![(0.0, *v)],
@@ -873,6 +900,12 @@ impl<'a> Builder<'a> {
                             samples
                         }
                     };
+                    if target.consumes(slot) && samples.windows(2).any(|w| w[0].1 != w[1].1) {
+                        // The renderer steps a curve every 15 ms or so; a host
+                        // ramps between the points, so the device hears other
+                        // values.
+                        self.report.approximated("note.expression_ramped", part_id);
+                    }
                     let mut points = Vec::with_capacity(samples.len());
                     for (i, &(t, value)) in samples.iter().enumerate() {
                         let tick = if t == 0.0 {
@@ -885,13 +918,23 @@ impl<'a> Builder<'a> {
                             break;
                         }
                         let ramps = piecewise && i + 1 < samples.len();
+                        let mut value = f64::from(value);
+                        if pan {
+                            // The lane runs from -1 to 1; DAWProject and CLAP
+                            // pan from 0 to 1, centred on 0.5.
+                            if !(-1.0..=1.0).contains(&value) {
+                                self.report.approximated("note.pan_out_of_range", part_id);
+                            }
+                            let centred = if value.is_finite() { value } else { 0.0 };
+                            value = (centred.clamp(-1.0, 1.0) + 1.0) / 2.0;
+                        }
                         points.push(real_point(
                             beats(ScoreTick(tick.0 - start.0)),
-                            f64::from(value),
+                            value,
                             if ramps { "linear" } else { "hold" },
                         ));
                     }
-                    match expressions.iter_mut().find(|e| e.0 == target) {
+                    match expressions.iter_mut().find(|e| e.0 == expression) {
                         Some(existing) if existing.2 == Some(lane.as_str()) => {
                             existing.3.extend(points)
                         }
@@ -900,7 +943,7 @@ impl<'a> Builder<'a> {
                             self.report
                                 .approximated("note.expression_conflict", part_id);
                         }
-                        None => expressions.push((target, unit, Some(lane.as_str()), points)),
+                        None => expressions.push((expression, unit, Some(lane.as_str()), points)),
                     }
                 }
             }
@@ -923,10 +966,17 @@ impl<'a> Builder<'a> {
     }
 
     /// Controller and pitch-bend gestures as channel expression timelines.
-    /// `external` says the part plays an external plugin, which receives them
-    /// from the host; a native device hosted in `Muz2.clap` does not consume
-    /// controller or pitch-bend events, so they are reported there.
-    fn gesture_lanes(&mut self, timeline: &PartTimeline, part_id: &str, external: bool) -> Vec<El> {
+    /// A host delivers them as MIDI, so for a native device hosted in
+    /// `Muz2.clap` a controller value between 7-bit steps, a controller that
+    /// carries `Muz2.clap`'s RPN protocol and a bend beyond its default
+    /// pitch-wheel range are reported. An external plugin receives them as the
+    /// renderer sends them.
+    fn gesture_lanes(
+        &mut self,
+        timeline: &PartTimeline,
+        part_id: &str,
+        target: ClipTarget,
+    ) -> Vec<El> {
         // `(controller, or None for pitch bend) -> points`.
         let mut lanes: BTreeMap<Option<u8>, Vec<El>> = BTreeMap::new();
         for gesture in &timeline.gestures {
@@ -939,12 +989,28 @@ impl<'a> Builder<'a> {
                     if !(0.0..=1.0).contains(&value) {
                         self.report.approximated("gesture.cc_out_of_range", part_id);
                     }
-                    (Some(cc), finite_or_zero(value).clamp(0.0, 1.0))
+                    let value = finite_or_zero(value).clamp(0.0, 1.0);
+                    if target.native() {
+                        if MUZ2_RESERVED_CONTROLLERS.contains(&cc) {
+                            self.report.approximated("gesture.cc_reserved", part_id);
+                        }
+                        // A host sends the nearest 7-bit step, which
+                        // `Muz2.clap` reads back as `step / 127`.
+                        let step = (f64::from(value) * 127.0).round();
+                        if (step / 127.0) as f32 != value {
+                            self.report.approximated("gesture.cc_quantized", part_id);
+                        }
+                    }
+                    (Some(cc), value)
                 }
                 GestureKind::PitchBend { semitones } => {
                     if !semitones.is_finite() {
                         self.report.dropped("gesture.pitch_bend_invalid", part_id);
                         continue;
+                    }
+                    if target.native() && semitones.abs() > MUZ2_PITCH_BEND_RANGE_SEMITONES {
+                        self.report
+                            .approximated("gesture.pitch_bend_out_of_range", part_id);
                     }
                     (None, semitones)
                 }
@@ -958,9 +1024,6 @@ impl<'a> Builder<'a> {
                     continue;
                 }
             };
-            if !external {
-                self.report.dropped("gesture.muz2_unsupported", part_id);
-            }
             self.content_end = self.content_end.max(gesture.at);
             lanes.entry(lane).or_default().push(real_point(
                 beats(gesture.at),
@@ -1239,6 +1302,75 @@ fn dawproject_expression(lane: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// What plays a clip: a native device hosted in `Muz2.clap`, which turns
+/// what the host sends back into engine gestures, or an external plugin (or
+/// nothing), which receives notes, expression and controllers from the host
+/// as the renderer sends them.
+#[derive(Clone, Copy)]
+struct ClipTarget {
+    muz2: bool,
+    /// The native device reads CLAP tuning as its `tuning` lane.
+    tuning_lane: bool,
+    /// Bit `n` set: the native device responds to expression lane `n`.
+    lanes: u8,
+    /// The native device varies each note from its tone identity.
+    tone_seeded: bool,
+}
+
+/// Built-in instruments whose kernels seed per-note variation (noise,
+/// ensemble jitter and detune) from the renderer's tone id. A host numbers
+/// the notes it sends itself, so `Muz2.clap` plays each note with another
+/// variation than the render.
+pub(crate) const TONE_SEEDED_DEVICES: [&str; 3] =
+    ["synth.bowed_string", "synth.drums", "synth.waveguide"];
+
+impl ClipTarget {
+    fn of(instrument: Option<&DeviceInstanceSpec>) -> Self {
+        let native = instrument.filter(|d| !is_external(d));
+        Self {
+            muz2: native.is_some(),
+            tuning_lane: native
+                .is_some_and(|d| muz2_tuning_is_lane(&d.spec.type_id, d.patch.as_ref())),
+            lanes: native.map_or(0, |d| {
+                let mask = |lanes: &[u16]| {
+                    lanes
+                        .iter()
+                        .filter(|&&lane| lane < 8)
+                        .fold(0, |mask, &lane| mask | 1 << lane)
+                };
+                match &d.patch {
+                    Some(program) => mask(&muz_kernels::patch_expression_lanes(program)),
+                    // A type the catalogue does not list may read any lane.
+                    None => muz_kernels::consumed_expression_lanes(&d.spec.type_id)
+                        .map_or(u8::MAX, mask),
+                }
+            }),
+            tone_seeded: native.is_some_and(|d| {
+                d.patch.is_none() && TONE_SEEDED_DEVICES.contains(&d.spec.type_id.as_str())
+            }),
+        }
+    }
+
+    fn native(self) -> bool {
+        self.muz2
+    }
+
+    /// The native device responds to expression lane `slot`.
+    fn consumes(self, slot: u16) -> bool {
+        self.muz2 && slot < 8 && self.lanes & (1 << slot) != 0
+    }
+}
+
+/// Whether `extra` holds data a built-in kernel is built from, which the
+/// `Muz2.clap` device state does not carry.
+fn carries_kernel_spec(extra: &DeviceExtraSpec) -> bool {
+    !extra.zones.is_empty()
+        || extra.procedural_ir.is_some()
+        || extra.sfz_options.is_some()
+        || extra.rack.is_some()
+        || extra.kit.is_some()
+}
+
 /// Same definition as the renderer's plugin host dispatch.
 fn is_external(device: &DeviceInstanceSpec) -> bool {
     device.spec.category == DeviceCategory::ExternalPlugin
@@ -1394,12 +1526,9 @@ fn build<'a>(
         }
         let timeline = perform_part(part, performance.get(part_id), &topology.spine)?;
         if !timeline.notes.is_empty() || !timeline.gestures.is_empty() {
-            let external = spec
-                .devices
-                .first()
-                .and_then(|node| builder.devices.get(node))
-                .is_some_and(|device| is_external(device));
-            let element = builder.clip_content(&timeline, part_id, external);
+            let instrument = spec.devices.first().and_then(|n| builder.devices.get(n));
+            let target = ClipTarget::of(instrument.copied());
+            let element = builder.clip_content(&timeline, part_id, target);
             track_notes.insert(&spec.track_id, element);
         }
     }

@@ -20,11 +20,12 @@ use muz_types::{
     RenderHorizon, TransportSlice,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
+use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Weak};
 use std::thread::{self, ThreadId};
 
 /// Capacity of each direction of the parameter queue pair.
@@ -758,6 +759,9 @@ struct HostedSlot {
     settings: Settings,
     /// Arguments of the latest activation, reused by `reactivate`.
     last_activation: Option<(ActivationConfig, NodeId, u64)>,
+    /// The processor of the latest activation's kernel, while that kernel
+    /// lives, so `restart_in_place` can swap it.
+    kernel: Option<Weak<ProcessorCell>>,
 }
 
 /// Resolved `PluginDeviceOptions` kept for each activation.
@@ -987,6 +991,7 @@ impl MainThreadHost {
                 active: false,
                 settings: Settings::default(),
                 last_activation: None,
+                kernel: None,
             },
         );
         Ok(handle)
@@ -1053,6 +1058,7 @@ impl MainThreadHost {
         );
         kernel.translator.set_current(&current);
         kernel.restart = slot.controller.restart_signal();
+        slot.kernel = Some(Arc::downgrade(&kernel.cell));
         kernel.set_bend_range(slot.settings.bend_range);
         kernel.set_keyswitch_mode(slot.settings.keyswitch_mode);
         kernel.set_legato_notes(slot.settings.legato_notes);
@@ -1103,6 +1109,91 @@ impl MainThreadHost {
             self.deactivate(handle)?;
         }
         self.activate_in_mode(handle, config, node_id, input_digest)
+    }
+
+    /// Reactivates a plugin whose kernel is still in use (typically boxed
+    /// inside a `GraphExecutor`), without replacing that kernel: its
+    /// processor is dropped, the plugin is deactivated and activated again
+    /// with the arguments of its latest activation, and the new processor and
+    /// latency are handed to the same kernel. The kernel's `latency_frames`
+    /// then reports the new value, so the graph owner's next
+    /// `GraphExecutor::refresh_latency` (or the executor's own check before
+    /// each block) recompensates the graph.
+    ///
+    /// Call between blocks. A live audio thread that finds the processor
+    /// being swapped renders that block silent instead of waiting. The
+    /// kernel's parameter values, initial values and note bookkeeping are
+    /// kept: plugins keep their parameters across reactivation.
+    ///
+    /// [`HostError::NotActive`] when the plugin is not active or its kernel
+    /// was dropped (use [`Self::reactivate`] then). If activation fails the
+    /// plugin is left inactive and the kernel renders silence.
+    pub fn restart_in_place(&mut self, handle: PluginHandle) -> Result<PluginRestart, HostError> {
+        let slot = self.slot(handle)?;
+        let (config, node_id, _) = slot.last_activation.ok_or(HostError::NotActive)?;
+        let cell = slot
+            .kernel
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .filter(|_| slot.active)
+            .ok_or(HostError::NotActive)?;
+        let mut guard = cell.lock();
+        let from_frames = cell.latency_frames.load(Ordering::Acquire);
+        // Dropping the processor detaches it, which `deactivate` requires.
+        drop(guard.processor().take());
+        slot.controller.deactivate()?;
+        slot.active = false;
+        let activation = slot.controller.activate(config)?;
+        slot.active = true;
+        let to_frames = activation.latency_frames;
+        cell.latency_frames.store(to_frames, Ordering::Release);
+        cell.bend_by_expression
+            .store(activation.bend_by_expression, Ordering::Release);
+        *guard.processor() = Some(activation.processor);
+        drop(guard);
+        Ok(PluginRestart {
+            handle,
+            node_id,
+            from_frames,
+            to_frames,
+        })
+    }
+
+    /// [`Self::restart_in_place`] for every plugin in [`Self::pending_restarts`]
+    /// whose kernel is still in use, in handle order. Plugins whose kernel
+    /// was dropped are left for [`Self::reactivate`]. A graph owner polls this
+    /// at block boundaries and calls `GraphExecutor::refresh_latency` when
+    /// the result is not empty.
+    ///
+    /// One plugin failing to restart does not hold back the others: every
+    /// pending plugin is tried, and the first failure is returned. The
+    /// plugins that did restart report their new latency through their
+    /// kernels all the same, so call `GraphExecutor::refresh_latency` after
+    /// an error too. A plugin whose activation failed is inactive and is not
+    /// tried again.
+    pub fn restart_pending_in_place(&mut self) -> Result<Vec<PluginRestart>, HostError> {
+        let mut restarted = Vec::new();
+        let mut failure = None;
+        for handle in self.pending_restarts()? {
+            let attached = self.plugins.get(&handle).is_some_and(|slot| {
+                slot.kernel
+                    .as_ref()
+                    .is_some_and(|cell| cell.strong_count() > 0)
+            });
+            if !attached {
+                continue;
+            }
+            match self.restart_in_place(handle) {
+                Ok(restart) => restarted.push(restart),
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(restarted),
+        }
     }
 
     pub fn deactivate(&mut self, handle: PluginHandle) -> Result<(), HostError> {
@@ -1982,7 +2073,12 @@ impl Translator {
                 }
                 let expr = match param.0 {
                     0 | 4 => Some((NoteExpressionKind::Volume, f64::from(value).clamp(0.0, 4.0))),
-                    1 => Some((NoteExpressionKind::Pan, f64::from(value).clamp(0.0, 1.0))),
+                    // The lane is -1 (left) to 1 (right), as the native
+                    // kernels read it; CLAP pan is 0 to 1 with 0.5 centred.
+                    1 => Some((
+                        NoteExpressionKind::Pan,
+                        ((f64::from(value) + 1.0) / 2.0).clamp(0.0, 1.0),
+                    )),
                     2 => Some((
                         NoteExpressionKind::Expression,
                         f64::from(value).clamp(0.0, 1.0),
@@ -2069,14 +2165,83 @@ impl MeterSpan {
     }
 }
 
+/// A plugin reactivated in place because it asked to restart (most often
+/// because its latency changed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PluginRestart {
+    pub handle: PluginHandle,
+    /// The kernel's node in the graph.
+    pub node_id: NodeId,
+    pub from_frames: u32,
+    pub to_frames: u32,
+}
+
+/// The processor of an active plugin, shared by its kernel (which runs it)
+/// and its host slot (which may reactivate it in place). The audio side only
+/// ever tries to take `busy`; the main thread waits for it.
+pub(crate) struct ProcessorCell {
+    busy: AtomicBool,
+    processor: UnsafeCell<Option<Box<dyn PluginProcessor>>>,
+    latency_frames: AtomicU32,
+    bend_by_expression: AtomicBool,
+}
+
+// SAFETY: `processor` is only reached through a `CellGuard`, which holds
+// `busy`, so at most one thread touches it at a time; the processor is `Send`.
+unsafe impl Sync for ProcessorCell {}
+
+struct CellGuard<'a>(&'a ProcessorCell);
+
+impl ProcessorCell {
+    fn new(activation: Activation) -> Self {
+        Self {
+            busy: AtomicBool::new(false),
+            processor: UnsafeCell::new(Some(activation.processor)),
+            latency_frames: AtomicU32::new(activation.latency_frames),
+            bend_by_expression: AtomicBool::new(activation.bend_by_expression),
+        }
+    }
+
+    fn try_lock(&self) -> Option<CellGuard<'_>> {
+        self.busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| CellGuard(self))
+    }
+
+    /// Main thread only: the audio side holds the cell for one block at most.
+    fn lock(&self) -> CellGuard<'_> {
+        loop {
+            if let Some(guard) = self.try_lock() {
+                return guard;
+            }
+            thread::yield_now();
+        }
+    }
+}
+
+impl CellGuard<'_> {
+    fn processor(&mut self) -> &mut Option<Box<dyn PluginProcessor>> {
+        // SAFETY: the guard holds `busy`, and the borrow is tied to the guard.
+        unsafe { &mut *self.0.processor.get() }
+    }
+}
+
+impl Drop for CellGuard<'_> {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::Release);
+    }
+}
+
 /// `AudioKernel` adapter around an opaque external plugin.
 pub struct HostedPluginKernel {
     node_id: NodeId,
     input_digest: u64,
-    latency_frames: u32,
     config: ActivationConfig,
     rate_matches: bool,
-    processor: Box<dyn PluginProcessor>,
+    /// The processor and its latency, swappable by
+    /// [`MainThreadHost::restart_in_place`].
+    cell: Arc<ProcessorCell>,
     params_in: Consumer<ParamEvent>,
     params_out: Producer<ParamEvent>,
     translator: Translator,
@@ -2103,10 +2268,9 @@ impl HostedPluginKernel {
         Self {
             node_id,
             input_digest,
-            latency_frames: activation.latency_frames,
             config,
             rate_matches: true,
-            processor: activation.processor,
+            cell: Arc::new(ProcessorCell::new(activation)),
             params_in,
             params_out,
             translator,
@@ -2227,10 +2391,11 @@ impl HostedPluginKernel {
     }
 
     /// Whether the plugin asked to be restarted (for example because its
-    /// latency changed) since this kernel's activation. A lock-free load, safe
+    /// latency changed) since its latest activation. A lock-free load, safe
     /// on the audio thread. The plugin keeps processing with its old
-    /// configuration until the graph owner drops this kernel and calls
-    /// [`MainThreadHost::reactivate`].
+    /// configuration until the graph owner calls
+    /// [`MainThreadHost::restart_in_place`] (or drops this kernel and calls
+    /// [`MainThreadHost::reactivate`]).
     pub fn restart_requested(&self) -> bool {
         self.restart
             .as_ref()
@@ -2272,7 +2437,7 @@ impl AudioKernel for HostedPluginKernel {
     }
 
     fn latency_frames(&self) -> u32 {
-        self.latency_frames
+        self.cell.latency_frames.load(Ordering::Acquire)
     }
 
     fn horizon(&self) -> RenderHorizon {
@@ -2285,7 +2450,12 @@ impl AudioKernel for HostedPluginKernel {
         self.rate_matches = sample_rate == self.config.sample_rate;
         self.translator.reset();
         self.apply_initial = !self.initial.is_empty();
-        self.processor.reset();
+        // A processor being swapped in is fresh already.
+        if let Some(mut guard) = self.cell.try_lock()
+            && let Some(processor) = guard.processor()
+        {
+            processor.reset();
+        }
     }
 
     fn process(
@@ -2305,8 +2475,20 @@ impl AudioKernel for HostedPluginKernel {
         if frames == 0 {
             return;
         }
+        // Never waits: a block that finds the processor being swapped by
+        // `restart_in_place` is silent.
+        let Some(mut guard) = self.cell.try_lock() else {
+            silence(audio);
+            return;
+        };
+        let bend_by_expression = self.cell.bend_by_expression.load(Ordering::Acquire);
+        let Some(processor) = guard.processor().as_mut() else {
+            silence(audio);
+            return;
+        };
         let last = frames - 1;
         let translator = &mut self.translator;
+        translator.performance.bend_by_expression = bend_by_expression;
         translator.events.clear();
         translator.release_controls();
         if self.apply_initial {
@@ -2352,7 +2534,7 @@ impl AudioKernel for HostedPluginKernel {
             let block_beat = start_beat + beats_per_frame * f64::from(start);
             let (tsig_num, tsig_denom, bar_number, bar_start_beats) =
                 MeterSpan::resolve(&self.meters, block_beat);
-            self.processor.process(PluginBlock {
+            processor.process(PluginBlock {
                 transport: BlockTransport {
                     start_frame: transport.start_frame.saturating_add(u64::from(start)),
                     start_beat: block_beat,
@@ -2498,3 +2680,7 @@ impl PortBuffers {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod W_clap_restart;

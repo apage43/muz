@@ -1,0 +1,490 @@
+//! A piece exported strictly to `DAWProject`, replayed as a host would play
+//! it through `Muz2.clap` (notes and CLAP note expressions, controllers and
+//! pitch wheel as MIDI 1.0), sounds as the native render does.
+
+use super::{RawEvent, raw_event};
+use crate::{plugin::translate, *};
+use muz_interchange::{DawProjectOptions, export_dawproject_performed};
+use muz_kernels::instantiate_kernel;
+use muz_perform::{lower_part_performed, lower_performed_to_gestures};
+use muz_rt::AudioBlock;
+use muz_score::{CompiledWorkspace, ScoreEvent, compile_source_str};
+use muz_types::*;
+use std::{collections::BTreeMap, io::Read, path::Path};
+
+const RATE: u32 = 48_000;
+const FRAMES: usize = 3 * RATE as usize;
+
+const PIECE: &str = r#"piece roundtrip
+meter 4/4
+tempo 120bpm
+key C major
+form a:1
+
+part line in a : Poly = score { | c4:q@cc(1, 1.0) e4:q@bend(1) g4:q@cc(11, 0.0) c5:q@bend(-2) | }.express({ volume: 0.5, pan: -0.5, tuning: 0.25, brightness: 0.25, pressure: 0.75 })
+part held in a : Poly { score { | c4~>e4:h g4:h | } }
+
+track line_trk = line -> synth.bowed_string () -> master @ 0dB
+track held_trk = held -> synth.studio () -> master @ 0dB
+"#;
+
+type Stereo = [Vec<f32>; 2];
+/// Host events at absolute frames.
+type HostEvents = Vec<(usize, Muz2EventKind)>;
+
+/// One XML element: its name, attributes and the elements inside it.
+#[derive(Debug)]
+struct Element {
+    name: String,
+    attrs: BTreeMap<String, String>,
+    children: Vec<Element>,
+}
+
+impl Element {
+    fn attr<T: std::str::FromStr>(&self, key: &str) -> T
+    where
+        T::Err: std::fmt::Debug,
+    {
+        self.attrs[key].parse().unwrap()
+    }
+
+    fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Element> + 'a {
+        self.children.iter().filter(move |c| c.name == name)
+    }
+
+    /// Every element named `name` at any depth, in document order.
+    fn find<'a>(&'a self, name: &str, out: &mut Vec<&'a Element>) {
+        for child in &self.children {
+            if child.name == name {
+                out.push(child);
+            }
+            child.find(name, out);
+        }
+    }
+}
+
+fn parse(text: &str) -> Element {
+    let mut stack = vec![Element {
+        name: String::new(),
+        attrs: BTreeMap::new(),
+        children: Vec::new(),
+    }];
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        let close = open + rest[open..].find('>').unwrap();
+        let tag = &rest[open + 1..close];
+        rest = &rest[close + 1..];
+        if tag.starts_with('?') {
+            continue;
+        }
+        if tag.starts_with('/') {
+            let done = stack.pop().unwrap();
+            stack.last_mut().unwrap().children.push(done);
+            continue;
+        }
+        let empty = tag.ends_with('/');
+        let tag = tag.trim_end_matches('/');
+        let (name, mut list) = tag.split_once(' ').unwrap_or((tag, ""));
+        let mut attrs = BTreeMap::new();
+        while let Some((key, tail)) = list.split_once("=\"") {
+            let (value, tail) = tail.split_once('"').unwrap();
+            attrs.insert(key.trim().to_owned(), value.to_owned());
+            list = tail;
+        }
+        let element = Element {
+            name: name.to_owned(),
+            attrs,
+            children: Vec::new(),
+        };
+        if empty {
+            stack.last_mut().unwrap().children.push(element);
+        } else {
+            stack.push(element);
+        }
+    }
+    assert_eq!(stack.len(), 1, "unbalanced XML");
+    stack.pop().unwrap()
+}
+
+fn read_entry(archive: &Path, name: &str) -> Vec<u8> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive).unwrap()).unwrap();
+    let mut bytes = Vec::new();
+    zip.by_name(name).unwrap().read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
+fn compile(piece: &str) -> CompiledWorkspace {
+    let mut ws = compile_source_str("roundtrip.mz", piece).unwrap();
+    // `~>` glides for 35 ms unless told otherwise; an instant glide is exact.
+    for part in ws.parts.values_mut() {
+        for event in &mut part.events {
+            let ScoreEvent::Voicing { tones, .. } = event;
+            for tie in tones.iter_mut().filter_map(|t| t.tie_from.as_mut()) {
+                tie.glide = Seconds(0.0);
+            }
+        }
+    }
+    ws
+}
+
+/// Some kernels seed per-note variation from a tone's identity, which a host
+/// cannot carry: it numbers notes itself. Renumbers the renderer's tones in
+/// the order `Muz2.clap` numbers the notes it is sent, a tied tone keeping
+/// the number of the note it continues.
+fn renumber_tones(gestures: &mut [GestureEvent]) {
+    let mut tones = BTreeMap::new();
+    let mut slots = BTreeMap::new();
+    let mut next = 1;
+    for gesture in gestures {
+        match &mut gesture.kind {
+            GestureKind::NoteOn {
+                voice_slot,
+                voicing_id,
+                tone_id,
+                ..
+            } => {
+                let id = DefId(next);
+                next += 1;
+                tones.insert(*tone_id, id);
+                slots.insert(*voice_slot, id);
+                (*voicing_id, *tone_id) = (id, id);
+            }
+            GestureKind::NoteGlide {
+                voice_slot,
+                voicing_id,
+                tone_id,
+                ..
+            } => {
+                let id = slots[voice_slot];
+                tones.insert(*tone_id, id);
+                (*voicing_id, *tone_id) = (id, id);
+            }
+            GestureKind::NoteOff { tone_id, .. } => *tone_id = tones[tone_id],
+            _ => {}
+        }
+    }
+}
+
+/// The native render of `part` on `track`'s instrument, in one call, with
+/// its tones renumbered as a host numbers notes when `renumber` is set.
+fn native(ws: &CompiledWorkspace, part: &str, track: &str, renumber: bool) -> Stereo {
+    let spine = &ws.topology.spine;
+    let performed =
+        lower_part_performed(&ws.parts[part], ws.part_performance.get(part), spine).unwrap();
+    let mut gestures =
+        lower_performed_to_gestures(&performed, &[], None, spine, RATE, 0, FRAMES as u32);
+    if renumber {
+        renumber_tones(&mut gestures);
+    }
+    let path = format!("{track}.instrument");
+    let device = ws.topology.devices.iter().find(|d| d.path == path).unwrap();
+    let mut kernel = instantiate_kernel(device, RATE).unwrap();
+    kernel.reset(RATE);
+    let mut out: Stereo = [vec![0.; FRAMES], vec![0.; FRAMES]];
+    let silence = vec![0.; FRAMES];
+    let [left, right] = &mut out;
+    kernel.process(
+        TransportSlice {
+            start_tick: ScoreTick(0),
+            end_tick: ScoreTick(0),
+            start_frame: 0,
+            frames: FRAMES as u32,
+        },
+        &gestures,
+        &mut AudioBlock {
+            inputs: &[&silence, &silence],
+            sidechain: &[],
+            outputs: &mut [left, right],
+            frames: FRAMES,
+            sample_rate: RATE,
+        },
+    );
+    out
+}
+
+/// What a host sends for the clip of `track`, at absolute frames: notes and
+/// their expressions, channel controllers and pitch bend.
+fn host_events(
+    ws: &CompiledWorkspace,
+    project: &Element,
+    track: &str,
+) -> Vec<(usize, Muz2EventKind)> {
+    let spine = &ws.topology.spine;
+    let frame = |beats: f64| {
+        let tick = ScoreTick((beats * CANONICAL_PPQ as f64).round() as i64);
+        (spine.ticks_to_seconds(tick).0 * f64::from(RATE)).round() as usize
+    };
+    let mut tracks = Vec::new();
+    project.find("Track", &mut tracks);
+    let id = &tracks
+        .iter()
+        .find(|t| t.attrs["name"] == track)
+        .unwrap()
+        .attrs["id"];
+    let mut lanes = Vec::new();
+    project.find("Lanes", &mut lanes);
+    let lane = lanes
+        .into_iter()
+        .find(|l| l.attrs.get("track") == Some(id))
+        .unwrap();
+    let mut clips = Vec::new();
+    lane.find("Clip", &mut clips);
+    let [clip] = clips[..] else {
+        panic!("one clip")
+    };
+    assert_eq!(clip.attr::<f64>("time"), 0.0);
+
+    // `(frame, order within the frame, event)`: releases, then controllers,
+    // then attacks, then the expressions of the notes just attacked.
+    let mut events = Vec::new();
+    let mut notes = Vec::new();
+    clip.find("Note", &mut notes);
+    for (index, note) in notes.into_iter().enumerate() {
+        let start = note.attr::<f64>("time");
+        let address = NoteAddress {
+            note_id: index as i32,
+            port: 0,
+            channel: note.attr("channel"),
+            key: note.attr("key"),
+        };
+        let velocity = note.attr("vel");
+        events.push((
+            frame(start),
+            2,
+            Muz2EventKind::NoteOn {
+                note: address,
+                velocity,
+            },
+        ));
+        let end = frame(start + note.attr::<f64>("duration"));
+        events.push((
+            end,
+            0,
+            Muz2EventKind::NoteOff {
+                note: address,
+                velocity: 0.,
+            },
+        ));
+        let mut points = Vec::new();
+        note.find("Points", &mut points);
+        for timeline in points {
+            let target = &timeline.all("Target").next().unwrap().attrs["expression"];
+            let expression = match target.as_str() {
+                "gain" => Muz2Expression::Volume,
+                "pan" => Muz2Expression::Pan,
+                "transpose" => Muz2Expression::Tuning,
+                "timbre" => Muz2Expression::Brightness,
+                "pressure" => Muz2Expression::Pressure,
+                other => panic!("unexpected note expression {other}"),
+            };
+            for point in timeline.all("RealPoint") {
+                assert_eq!(point.attrs["interpolation"], "hold");
+                events.push((
+                    frame(start + point.attr::<f64>("time")),
+                    3,
+                    Muz2EventKind::NoteExpression {
+                        note: address,
+                        expression,
+                        value: point.attr("value"),
+                    },
+                ));
+            }
+        }
+    }
+    for timeline in clip.children.iter().flat_map(|c| c.all("Points")) {
+        let target = timeline.all("Target").next().unwrap();
+        for point in timeline.all("RealPoint") {
+            assert_eq!(point.attrs["interpolation"], "hold");
+            let value = point.attr::<f64>("value");
+            let kind = match target.attrs["expression"].as_str() {
+                "pitchBend" => Muz2EventKind::PitchWheel {
+                    value: value / muz_interchange::MUZ2_PITCH_BEND_RANGE_SEMITONES as f64,
+                },
+                "channelController" => Muz2EventKind::ControlChange {
+                    cc: target.attr("controller"),
+                    value,
+                },
+                other => panic!("unexpected channel expression {other}"),
+            };
+            events.push((frame(point.attr("time")), 1, kind));
+        }
+    }
+    events.sort_by_key(|e| (e.0, e.1));
+    events.into_iter().map(|(at, _, kind)| (at, kind)).collect()
+}
+
+/// Plays `events` through `Muz2.clap`, loaded from `state`, as CLAP events in
+/// awkward host blocks.
+fn hosted(state: &[u8], events: &[(usize, Muz2EventKind)]) -> Stereo {
+    let mut plugin = Muz2ClapInstance::new(Muz2PluginKind::Instrument, RATE).unwrap();
+    plugin.load_state(state).unwrap();
+    let mut out: Stereo = [vec![0.; FRAMES], vec![0.; FRAMES]];
+    let mut start = 0;
+    for n in [333, 1, 4096, 257, 1000].into_iter().cycle() {
+        if start >= FRAMES {
+            break;
+        }
+        let n = n.min(FRAMES - start);
+        let block: Vec<Muz2Event> = events
+            .iter()
+            .filter(|(at, _)| (start..start + n).contains(at))
+            .map(|&(at, kind)| {
+                let raw = raw_event((at - start) as u32, kind);
+                let header = match &raw {
+                    RawEvent::Note(e) => &e.header,
+                    RawEvent::Expression(e) => &e.header,
+                    RawEvent::Param(e) => &e.header,
+                    RawEvent::Midi(e) => &e.header,
+                    RawEvent::Midi2(e) => &e.header,
+                };
+                // SAFETY: `header` heads the live event `raw`.
+                unsafe { translate(header) }.expect("Muz2.clap reads the event")
+            })
+            .collect();
+        let [left, right] = &mut out;
+        plugin.process(
+            &block,
+            None,
+            None,
+            [&mut left[start..start + n], &mut right[start..start + n]],
+        );
+        start += n;
+    }
+    out
+}
+
+/// Exports `ws` (strictly when `strict`), replays each `(part, track)` clip
+/// through `Muz2.clap` as a host would and compares it with the native
+/// render; returns the non-exact fidelity codes and the replayed events.
+fn replay(
+    ws: &CompiledWorkspace,
+    clips: &[(&str, &str)],
+    strict: bool,
+    renumber: bool,
+) -> (Vec<(String, String)>, Vec<HostEvents>) {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("roundtrip.dawproject");
+    let options = DawProjectOptions {
+        strict,
+        ..DawProjectOptions::default()
+    };
+    let report = export_dawproject_performed(
+        &ws.topology,
+        &ws.parts,
+        &ws.part_performance,
+        &options,
+        &archive,
+    )
+    .expect("the export is written");
+    let losses = report
+        .non_exact()
+        .iter()
+        .map(|i| (i.code.clone(), i.node_path.clone()))
+        .collect();
+    let project = parse(&String::from_utf8(read_entry(&archive, "project.xml")).unwrap());
+    let mut replayed = Vec::new();
+    for &(part, track) in clips {
+        let mut devices = Vec::new();
+        project.find("ClapPlugin", &mut devices);
+        let instrument = devices
+            .iter()
+            .find(|d| d.attrs["name"] == format!("{track}.instrument"))
+            .unwrap();
+        let state_path = &instrument.all("State").next().unwrap().attrs["path"];
+        let events = host_events(ws, &project, track);
+        let rendered = hosted(&read_entry(&archive, state_path), &events);
+        let reference = native(ws, part, track, renumber);
+        super::assert_null(&rendered, &reference);
+        replayed.push(events);
+    }
+    (losses, replayed)
+}
+
+fn count(events: &[(usize, Muz2EventKind)], pred: fn(&Muz2EventKind) -> bool) -> usize {
+    events.iter().filter(|e| pred(&e.1)).count()
+}
+
+/// Controllers, bends and five note expressions on the bowed string, and an
+/// instant tie glide on the studio synth. The bowed string varies each note
+/// from its tone id, which a host cannot carry: the export says so, and the
+/// replay matches once the render numbers its tones as the host does.
+#[test]
+fn a_dawproject_export_replays_through_muz2_clap_as_rendered() {
+    let ws = compile(PIECE);
+    let (losses, events) = replay(
+        &ws,
+        &[("line", "line_trk"), ("held", "held_trk")],
+        false,
+        true,
+    );
+    assert_eq!(
+        losses,
+        [("note.tone_identity".to_owned(), "line".to_owned())]
+    );
+    let line = &events[0];
+    assert_eq!(
+        count(line, |k| matches!(k, Muz2EventKind::ControlChange { .. })),
+        2
+    );
+    assert_eq!(
+        count(line, |k| matches!(k, Muz2EventKind::PitchWheel { .. })),
+        4
+    );
+    assert_eq!(
+        count(line, |k| matches!(k, Muz2EventKind::NoteExpression { .. })),
+        20
+    );
+    assert_eq!(
+        count(&events[1], |k| matches!(
+            k,
+            Muz2EventKind::NoteExpression { .. }
+        )),
+        2
+    );
+}
+
+/// Chords whose releases ring under later notes, controllers, bends and the
+/// volume lane on the studio synth, which does not vary notes by tone id: the
+/// export passes `--strict` and the replay is bit-exact without renumbering.
+#[test]
+fn a_strict_dawproject_export_replays_through_muz2_clap_as_rendered() {
+    const CHORDS: &str = r#"piece chords
+meter 3/4
+tempo 96bpm
+key C major
+form a:1
+
+part pad in a : Poly = score { | [c4 e4 g4]:q@cc(74, 1.0) [d4 f4 a4]:q@bend(0.5) [e4 g4 b4]:q@cc(74, 0.0) | }.express({ volume: 0.625 })
+part bass in a : Poly { score { | c2~>e2:h g2:q@bend(-1.5) | } }
+
+track pad_trk = pad -> synth.studio () -> master @ 0dB
+track bass_trk = bass -> synth.studio () -> master @ 0dB
+"#;
+    let ws = compile(CHORDS);
+    let (losses, events) = replay(
+        &ws,
+        &[("pad", "pad_trk"), ("bass", "bass_trk")],
+        true,
+        false,
+    );
+    assert!(losses.is_empty(), "{losses:?}");
+    let pad = &events[0];
+    assert_eq!(count(pad, |k| matches!(k, Muz2EventKind::NoteOn { .. })), 9);
+    // A controller or bend written on a chord is sent for each chord tone,
+    // and each bend returns to centre when its note ends.
+    assert_eq!(
+        count(pad, |k| matches!(k, Muz2EventKind::ControlChange { .. })),
+        6
+    );
+    assert_eq!(
+        count(pad, |k| matches!(k, Muz2EventKind::PitchWheel { .. })),
+        6
+    );
+    assert_eq!(
+        count(&events[1], |k| matches!(
+            k,
+            Muz2EventKind::PitchWheel { .. }
+        )),
+        2
+    );
+}

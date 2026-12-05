@@ -1112,3 +1112,6 @@ fn sleeping_effect_wakes_on_signal_transport_and_host_request() {
 
 #[allow(non_snake_case)]
 mod P_plugins_restart;
+
+#[allow(non_snake_case)]
+mod W_clap_restart;

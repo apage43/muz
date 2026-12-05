@@ -193,14 +193,9 @@ fn dawproject_notes_follow_the_performed_timeline() {
         &out,
     )
     .unwrap();
-    // Everything is exact except the pad's pedal and vibrato, which the
-    // native synth hosted in Muz2.clap would not receive.
-    let non_exact: Vec<_> = report
-        .non_exact()
-        .iter()
-        .map(|i| (i.code.as_str(), i.node_path.as_str()))
-        .collect();
-    assert_eq!(non_exact, [("gesture.muz2_unsupported", "pad")]);
+    // Everything is exact, the pad's pedal and vibrato included: Muz2.clap
+    // hands the native synth the same controller and bend gestures.
+    assert!(report.passes_strict(), "{report:?}");
 
     let elements = project(&out);
     let spine = &ws.topology.spine;

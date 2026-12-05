@@ -1006,3 +1006,6 @@ fn voice_expression_legato_notes_nih_state_automations_and_meter_map() {
         ]
     );
 }
+
+#[allow(non_snake_case)]
+mod W_clap_pan;

@@ -5,7 +5,10 @@
 //! allocate; construction and state serialisation do.
 
 use crate::{MUZ2_CLAP_FX_ID, MUZ2_CLAP_INSTRUMENT_ID};
-use muz_interchange::{DEVICE_STATE_MAGIC, DEVICE_STATE_VERSION, DeviceState, DeviceStateError};
+use muz_interchange::{
+    DEVICE_STATE_MAGIC, DEVICE_STATE_VERSION, DeviceState, DeviceStateError,
+    MUZ2_PITCH_BEND_RANGE_SEMITONES, MUZ2_RESERVED_CONTROLLERS,
+};
 use muz_kernels::{KernelError, instantiate_kernel};
 use muz_rt::{AudioBlock, AudioKernel, SnapshotError, SnapshotReader, SnapshotWriter};
 use muz_types::{
@@ -22,10 +25,15 @@ const EVENT_CAPACITY: usize = 4096;
 /// Releases may use the headroom so a flooded queue never strands a note.
 const EVENT_SOFT_LIMIT: usize = EVENT_CAPACITY - MUZ2_VOICES;
 const SNAPSHOT_MAGIC: &[u8; 4] = b"MZSB";
-const SNAPSHOT_VERSION: u32 = 1;
-/// Magic, version, rate, tone counter and the two section lengths.
-const SNAPSHOT_FIXED_BYTES: usize = 4 + 4 + 4 + 8 + 4 + 4;
-const SNAPSHOT_VOICE_BYTES: usize = 1 + 4 + 3 * 2 + 8 + 4 + 4 + 8;
+const SNAPSHOT_VERSION: u32 = 2;
+/// Magic, version, rate, tone counter, controller state and the two section
+/// lengths.
+const SNAPSHOT_FIXED_BYTES: usize = 4 + 4 + 4 + 8 + CONTROLLER_BYTES + 4 + 4;
+/// Pitch-wheel range (semitones, cents) and the selected (N)RPN.
+const CONTROLLER_BYTES: usize = 4;
+const SNAPSHOT_VOICE_BYTES: usize = 1 + 4 + 3 * 2 + 8 + 4 + 8 + 8;
+/// A null (N)RPN selector byte.
+const RPN_NULL: u8 = 127;
 const SNAPSHOT_PARAM_BYTES: usize = 2 + 4;
 
 type Channels = [[f32; MUZ2_BLOCK_FRAMES]; 2];
@@ -80,12 +88,51 @@ impl NoteAddress {
     }
 }
 
+/// CLAP note expressions, each delivered to the device's per-note expression
+/// lane of the same name with the value the renderer would send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Muz2Expression {
-    /// Linear gain relative to the attack velocity; 1 is unchanged.
+    /// Linear gain (CLAP: `0 < x <= 4`): the `volume` lane.
     Volume,
-    /// Semitones relative to the note's key.
+    /// `0` left, `0.5` centre, `1` right: the `pan` lane, read as `-1..1`.
+    Pan,
+    /// Semitones relative to the note's key: the `tuning` lane for a device
+    /// that consumes it, otherwise an instant glide of the note's pitch (see
+    /// [`muz_interchange::muz2_tuning_is_lane`]).
     Tuning,
+    /// `0..1`: the `vibrato` lane.
+    Vibrato,
+    /// `0..1`: the `expression` lane.
+    Expression,
+    /// `0..1`: the `brightness` lane.
+    Brightness,
+    /// `0..1`: the `pressure` lane.
+    Pressure,
+}
+
+impl Muz2Expression {
+    /// The `GestureKind::VoiceExpression` parameter, as in
+    /// `muz_kernels::EXPRESSION_LANES`.
+    pub const fn lane(self) -> ParamIdx {
+        ParamIdx(match self {
+            Self::Volume => 0,
+            Self::Pan => 1,
+            Self::Expression => 2,
+            Self::Tuning => 3,
+            Self::Vibrato => 5,
+            Self::Brightness => 6,
+            Self::Pressure => 7,
+        })
+    }
+
+    /// The lane value for a CLAP expression value.
+    fn lane_value(self, value: f64) -> f32 {
+        match self {
+            Self::Volume => value.max(0.0) as f32,
+            Self::Pan => (value.clamp(0.0, 1.0) * 2.0 - 1.0) as f32,
+            _ => value as f32,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -108,6 +155,30 @@ pub enum Muz2EventKind {
     },
     ParamValue {
         param: ParamIdx,
+        value: f64,
+    },
+    /// MIDI controller `cc` (0-127), `value` normalised to `0..=1`. The
+    /// controllers in `MUZ2_RESERVED_CONTROLLERS` drive RPN 0 (the pitch-wheel
+    /// range) instead of reaching the device.
+    ControlChange {
+        cc: u8,
+        value: f64,
+    },
+    /// Pitch wheel, `-1..=1` with `0` centred; scaled by the pitch-wheel
+    /// range into a channel pitch bend.
+    PitchWheel {
+        value: f64,
+    },
+    /// Pitch-wheel range (MIDI 2.0 RPN 0); MIDI 1.0 hosts set it with the
+    /// controller sequence instead.
+    BendRange {
+        semitones: u8,
+        cents: u8,
+    },
+    /// Aftertouch `0..=1`: the `pressure` lane of the held notes `note`
+    /// selects (every note for channel aftertouch).
+    PolyPressure {
+        note: NoteAddress,
         value: f64,
     },
 }
@@ -170,11 +241,12 @@ impl From<SnapshotError> for Muz2Error {
 struct Voice {
     held: bool,
     note: NoteAddress,
-    /// Monotonic, so it also orders voices by age.
+    /// Monotonic, so it also orders voices by age; 0 for a slot never used.
     tone: u64,
     velocity: f32,
-    gain: f32,
     pitch: f64,
+    /// Instance frame of the note-off, once released.
+    released: u64,
 }
 
 const SILENT_VOICE: Voice = Voice {
@@ -187,13 +259,66 @@ const SILENT_VOICE: Voice = Voice {
     },
     tone: 0,
     velocity: 0.0,
-    gain: 1.0,
     pitch: 0.0,
+    released: 0,
 };
 
-impl Voice {
-    fn sounding_velocity(&self) -> f32 {
-        (self.velocity * self.gain).clamp(0.0, 1.0)
+/// Same-frame order of gestures, as the renderer sorts them
+/// (`muz_perform::gestures`): keyswitches, controllers, parameters,
+/// releases, attacks, then per-note expression.
+fn gesture_priority(kind: &GestureKind) -> u8 {
+    match kind {
+        GestureKind::Keyswitch { .. } => 0,
+        GestureKind::ControlChange { .. } | GestureKind::PitchBend { .. } => 1,
+        GestureKind::ParamSet { .. } | GestureKind::ParamLinearRamp { .. } => 2,
+        GestureKind::NoteOff { .. } => 3,
+        GestureKind::NoteOn { .. } | GestureKind::NoteGlide { .. } => 4,
+        GestureKind::VoiceExpression { .. } => 5,
+    }
+}
+
+fn voice_slot(kind: &GestureKind) -> Option<u16> {
+    match *kind {
+        GestureKind::NoteOn { voice_slot, .. }
+        | GestureKind::NoteGlide { voice_slot, .. }
+        | GestureKind::NoteOff { voice_slot, .. }
+        | GestureKind::VoiceExpression { voice_slot, .. } => Some(voice_slot),
+        _ => None,
+    }
+}
+
+/// Pitch-wheel range and the registered-parameter selection (MIDI RPN).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Controllers {
+    bend_semitones: u8,
+    bend_cents: u8,
+    /// Selected registered parameter `(msb, lsb)`; [`RPN_NULL`] when none,
+    /// or when a non-registered parameter is selected.
+    rpn: [u8; 2],
+}
+
+impl Controllers {
+    const DEFAULT: Self = Self {
+        bend_semitones: MUZ2_PITCH_BEND_RANGE_SEMITONES as u8,
+        bend_cents: 0,
+        rpn: [RPN_NULL; 2],
+    };
+
+    fn bend_range(self) -> f64 {
+        f64::from(self.bend_semitones) + f64::from(self.bend_cents) / 100.0
+    }
+
+    /// Applies one controller of the RPN protocol.
+    fn apply(&mut self, cc: u8, value: u8) {
+        match cc {
+            101 => self.rpn[0] = value,
+            100 => self.rpn[1] = value,
+            // A non-registered parameter takes data entry away from RPN 0.
+            98 | 99 => self.rpn = [RPN_NULL; 2],
+            6 if self.rpn == [0, 0] => self.bend_semitones = value,
+            38 if self.rpn == [0, 0] => self.bend_cents = value,
+            _ => {}
+        }
     }
 }
 
@@ -220,6 +345,9 @@ pub struct Muz2ClapInstance {
     transport: Option<HostTransport>,
     pending: Vec<GestureEvent>,
     chunk: Vec<GestureEvent>,
+    /// Tuning expressions reach the device as its `tuning` lane.
+    tuning_lane: bool,
+    controllers: Controllers,
 }
 
 /// Catalogue schema for built-in types; otherwise one synthesised from the
@@ -327,6 +455,7 @@ impl Muz2ClapInstance {
             .collect();
         params.sort_by_key(|p| p.index);
         params.dedup_by_key(|p| p.index);
+        let tuning_lane = state.tuning_is_lane();
         Ok(Self {
             kind,
             document: state,
@@ -340,7 +469,21 @@ impl Muz2ClapInstance {
             transport: None,
             pending: Vec::with_capacity(EVENT_CAPACITY),
             chunk: Vec::with_capacity(EVENT_CAPACITY),
+            tuning_lane,
+            controllers: Controllers::DEFAULT,
         })
+    }
+
+    /// Gestures queued for the next block.
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> &[GestureEvent] {
+        &self.pending
+    }
+
+    /// Pitch-wheel travel each way, in semitones: the MIDI default of
+    /// `MUZ2_PITCH_BEND_RANGE_SEMITONES` until RPN 0 sets another.
+    pub fn pitch_bend_range(&self) -> f64 {
+        self.controllers.bend_range()
     }
 
     pub fn kind(&self) -> Muz2PluginKind {
@@ -418,6 +561,8 @@ impl Muz2ClapInstance {
         w.write_u32(SNAPSHOT_VERSION)?;
         w.write_u32(self.sample_rate)?;
         w.write_u64(self.next_tone)?;
+        let c = self.controllers;
+        w.write_bytes(&[c.bend_semitones, c.bend_cents, c.rpn[0], c.rpn[1]])?;
         for v in &self.voices {
             w.write_bytes(&[u8::from(v.held)])?;
             w.write_u32(v.note.note_id as u32)?;
@@ -426,8 +571,8 @@ impl Muz2ClapInstance {
             }
             w.write_u64(v.tone)?;
             w.write_f32(v.velocity)?;
-            w.write_f32(v.gain)?;
             w.write_f64(v.pitch)?;
+            w.write_u64(v.released)?;
         }
         let queued = |e: &GestureEvent| match e.kind {
             GestureKind::ParamSet { param, value } => Some((param, value)),
@@ -483,6 +628,20 @@ impl Muz2ClapInstance {
             .into());
         }
         let next_tone = r.read_u64()?;
+        let controllers = match *r.read_bytes(CONTROLLER_BYTES)? {
+            [bend_semitones, bend_cents, msb, lsb]
+                if [bend_semitones, bend_cents, msb, lsb]
+                    .iter()
+                    .all(|&b| b < 128) =>
+            {
+                Controllers {
+                    bend_semitones,
+                    bend_cents,
+                    rpn: [msb, lsb],
+                }
+            }
+            _ => return Err(Muz2Error::CorruptSnapshot),
+        };
         let mut voices = [SILENT_VOICE; MUZ2_VOICES];
         let read_i16 = |r: &mut SnapshotReader<'_>| -> Result<i16, Muz2Error> {
             let bytes = r.read_bytes(2)?;
@@ -496,8 +655,8 @@ impl Muz2ClapInstance {
             v.note.key = read_i16(&mut r)?;
             v.tone = r.read_u64()?;
             v.velocity = r.read_f32()?;
-            v.gain = r.read_f32()?;
             v.pitch = r.read_f64()?;
+            v.released = r.read_u64()?;
         }
         let count = r.read_u32()? as usize;
         if count > EVENT_CAPACITY {
@@ -516,6 +675,7 @@ impl Muz2ClapInstance {
         self.kernel.read_snapshot(self.sample_rate, kernel)?;
         self.voices = voices;
         self.next_tone = next_tone;
+        self.controllers = controllers;
         self.pending.clear();
         for (param, value) in queued {
             self.pending.push(GestureEvent {
@@ -535,10 +695,12 @@ impl Muz2ClapInstance {
         Ok(())
     }
 
-    /// Silences all voices and clears DSP history; parameter values persist.
+    /// Silences all voices and clears DSP history; parameter values and the
+    /// pitch-wheel range persist.
     pub fn reset(&mut self) {
         self.kernel.reset(self.sample_rate);
         self.voices = [SILENT_VOICE; MUZ2_VOICES];
+        self.controllers.rpn = [RPN_NULL; 2];
         self.frame = 0;
         self.pending.clear();
         for p in self.params.iter().filter(|p| p.touched) {
@@ -592,12 +754,53 @@ impl Muz2ClapInstance {
         }
     }
 
+    /// Queues a gesture at `offset`, which is never before the last queued
+    /// one. Within a frame it is placed in the renderer's order, except that
+    /// it never moves before an earlier gesture of the same voice.
     fn emit(&mut self, offset: u32, kind: GestureKind) {
-        if self.pending.len() < EVENT_CAPACITY {
-            self.pending.push(GestureEvent {
+        if self.pending.len() >= EVENT_CAPACITY {
+            return;
+        }
+        let priority = gesture_priority(&kind);
+        let slot = voice_slot(&kind);
+        let mut at = self.pending.len();
+        while at > 0 {
+            let before = &self.pending[at - 1];
+            let same_voice = slot.is_some() && voice_slot(&before.kind) == slot;
+            if before.sample_offset < offset
+                || gesture_priority(&before.kind) <= priority
+                || same_voice
+            {
+                break;
+            }
+            at -= 1;
+        }
+        // Within the reserved capacity, so this never allocates.
+        self.pending.insert(
+            at,
+            GestureEvent {
                 sample_offset: offset,
                 kind,
-            });
+            },
+        );
+    }
+
+    /// Per-note expression `lane` for the held voices `note` selects.
+    /// Released voices are left alone: a glide would re-open them.
+    fn express(&mut self, offset: u32, note: NoteAddress, lane: ParamIdx, value: f32) {
+        for slot in 0..MUZ2_VOICES {
+            let v = self.voices[slot];
+            if !v.held || !note.selects(v.note) || self.pending.len() >= EVENT_SOFT_LIMIT {
+                continue;
+            }
+            self.emit(
+                offset,
+                GestureKind::VoiceExpression {
+                    voice_slot: slot as u16,
+                    param: lane,
+                    value,
+                },
+            );
         }
     }
 
@@ -617,15 +820,10 @@ impl Muz2ClapInstance {
                 if full || !instrument || note.key < 0 || !velocity.is_finite() {
                     return;
                 }
-                // Lowest released slot, as the engine allocates; else steal the oldest.
-                let slot = self
-                    .voices
-                    .iter()
-                    .position(|v| !v.held)
-                    .or_else(|| (0..MUZ2_VOICES).min_by_key(|&i| self.voices[i].tone))
-                    .unwrap_or(0);
+                let slot = self.allocate();
                 let tone = self.next_tone;
-                self.next_tone = self.next_tone.wrapping_add(1);
+                // Tone 0 marks a slot never used.
+                self.next_tone = self.next_tone.wrapping_add(1).max(1);
                 let velocity = (velocity as f32).clamp(0.0, 1.0);
                 let pitch = f64::from(note.key);
                 self.voices[slot] = Voice {
@@ -633,8 +831,8 @@ impl Muz2ClapInstance {
                     note,
                     tone,
                     velocity,
-                    gain: 1.0,
                     pitch,
+                    released: 0,
                 };
                 self.emit(
                     offset,
@@ -659,38 +857,94 @@ impl Muz2ClapInstance {
                 if !value.is_finite() {
                     return;
                 }
-                // Released voices are left alone: a glide would re-open them.
+                if expression != Muz2Expression::Tuning || self.tuning_lane {
+                    let value = expression.lane_value(value);
+                    self.express(offset, note, expression.lane(), value);
+                    return;
+                }
+                // A device without a tuning lane glides the note's pitch, as
+                // the renderer plays a tied pitch change.
                 for slot in 0..MUZ2_VOICES {
                     let mut v = self.voices[slot];
                     if !v.held || !note.selects(v.note) || self.pending.len() >= EVENT_SOFT_LIMIT {
                         continue;
                     }
-                    let kind = match expression {
-                        Muz2Expression::Tuning => {
-                            v.pitch = f64::from(v.note.key) + value;
-                            GestureKind::NoteGlide {
-                                voice_slot: slot as u16,
-                                voicing_id: DefId(v.tone),
-                                tone_id: DefId(v.tone),
-                                target_pitch_midi: v.pitch,
-                                glide_frames: 0,
-                                velocity: v.sounding_velocity(),
-                            }
-                        }
-                        Muz2Expression::Volume => {
-                            v.gain = (value as f32).max(0.0);
-                            GestureKind::VoiceExpression {
-                                voice_slot: slot as u16,
-                                param: ParamIdx(0),
-                                value: v.sounding_velocity(),
-                            }
-                        }
-                    };
+                    let pitch = f64::from(v.note.key) + value;
+                    if pitch == v.pitch {
+                        // A glide to the pitch it plays changes nothing.
+                        continue;
+                    }
+                    v.pitch = pitch;
                     self.voices[slot] = v;
-                    self.emit(offset, kind);
+                    self.emit(
+                        offset,
+                        GestureKind::NoteGlide {
+                            voice_slot: slot as u16,
+                            voicing_id: DefId(v.tone),
+                            tone_id: DefId(v.tone),
+                            target_pitch_midi: v.pitch,
+                            glide_frames: 0,
+                            velocity: v.velocity,
+                        },
+                    );
+                }
+            }
+            Muz2EventKind::ControlChange { cc, value } => {
+                if full || cc > 127 || !value.is_finite() {
+                    return;
+                }
+                let value = value.clamp(0.0, 1.0);
+                if MUZ2_RESERVED_CONTROLLERS.contains(&cc) {
+                    self.controllers.apply(cc, (value * 127.0).round() as u8);
+                    return;
+                }
+                self.emit(
+                    offset,
+                    GestureKind::ControlChange {
+                        cc,
+                        value: value as f32,
+                    },
+                );
+            }
+            Muz2EventKind::PitchWheel { value } => {
+                if full || !value.is_finite() {
+                    return;
+                }
+                let semitones = value.clamp(-1.0, 1.0) * self.controllers.bend_range();
+                self.emit(
+                    offset,
+                    GestureKind::PitchBend {
+                        semitones: semitones as f32,
+                    },
+                );
+            }
+            Muz2EventKind::BendRange { semitones, cents } => {
+                self.controllers.bend_semitones = semitones.min(127);
+                self.controllers.bend_cents = cents.min(127);
+            }
+            Muz2EventKind::PolyPressure { note, value } => {
+                if value.is_finite() {
+                    let lane = Muz2Expression::Pressure;
+                    self.express(offset, note, lane.lane(), lane.lane_value(value));
                 }
             }
         }
+    }
+
+    /// The voice slot for a new note, as the renderer allocates with its
+    /// default policy (`muz_perform::allocate_voices`): the lowest slot never
+    /// used, so a release rings out while another is free; else the slot
+    /// released longest ago; else the held note that started earliest.
+    fn allocate(&self) -> usize {
+        if let Some(unused) = self.voices.iter().position(|v| v.tone == 0) {
+            return unused;
+        }
+        (0..MUZ2_VOICES)
+            .min_by_key(|&i| {
+                let v = self.voices[i];
+                (v.held, if v.held { v.tone } else { v.released })
+            })
+            .unwrap_or(0)
     }
 
     fn release(&mut self, offset: u32, note: NoteAddress, velocity: f32) {
@@ -698,6 +952,7 @@ impl Muz2ClapInstance {
             let v = self.voices[slot];
             if v.held && note.selects(v.note) {
                 self.voices[slot].held = false;
+                self.voices[slot].released = self.frame.wrapping_add(u64::from(offset));
                 self.emit(
                     offset,
                     GestureKind::NoteOff {

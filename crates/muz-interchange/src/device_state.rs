@@ -257,6 +257,37 @@ impl DeviceState {
             .map_err(|_| DeviceStateError::InvalidBase64)?;
         Self::from_chunk(&bytes)
     }
+
+    /// See [`muz2_tuning_is_lane`].
+    pub fn tuning_is_lane(&self) -> bool {
+        muz2_tuning_is_lane(&self.type_id, self.patch.as_ref())
+    }
+}
+
+/// Pitch-wheel travel, in semitones each way, with which `Muz2.clap` reads
+/// MIDI pitch bend until a host sets another with RPN 0 (the MIDI default).
+/// A `DAWProject` bend beyond it on a native device is reported.
+pub const MUZ2_PITCH_BEND_RANGE_SEMITONES: f32 = 2.0;
+
+/// Controllers `Muz2.clap` reads as the registered-parameter protocol (RPN 0
+/// sets its pitch-wheel range) instead of passing them to the device: data
+/// entry, increment/decrement and the (N)RPN selectors.
+pub const MUZ2_RESERVED_CONTROLLERS: [u8; 8] = [6, 38, 96, 97, 98, 99, 100, 101];
+
+/// How `Muz2.clap` hands a CLAP tuning note expression to a native device:
+/// as the `tuning` per-note expression lane when the device consumes that
+/// lane (the samplers, the bowed string, patches that read it), otherwise as
+/// an instant glide of the note's pitch, which is how the renderer plays tied
+/// pitch changes. One definition for the plugin and the exporter.
+pub fn muz2_tuning_is_lane(type_id: &str, patch: Option<&PatchProgram>) -> bool {
+    let Some(tuning) = muz_score::expression_lane_slot("tuning") else {
+        return false;
+    };
+    match patch {
+        Some(program) => muz_kernels::patch_expression_lanes(program).contains(&tuning),
+        None => muz_kernels::consumed_expression_lanes(type_id)
+            .is_some_and(|lanes| lanes.contains(&tuning)),
+    }
 }
 
 fn put_len(out: &mut Vec<u8>, len: usize) -> Result<(), DeviceStateError> {

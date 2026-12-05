@@ -11,6 +11,7 @@ flate2 = { workspace = true }
 hound = { workspace = true }
 midly = { workspace = true }
 muz-graph = { workspace = true }
+muz-kernels = { workspace = true }
 muz-perform = { workspace = true }
 muz-score = { workspace = true }
 muz-types = { workspace = true }
@@ -21,4 +22,5 @@ thiserror = { workspace = true }
 zip = { workspace = true }
 
 [dev-dependencies]
+muz-rt = { workspace = true }
 tempfile = { workspace = true }

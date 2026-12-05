@@ -31,9 +31,9 @@ pub use host::{
     Activation, ActivationConfig, BlockTransport, HostError, HostedPluginKernel, MainThreadGuard,
     MainThreadHost, NoteExpressionKind, NoteRef, ParamEvent, ParamMapping, ParamSlot, PluginBlock,
     PluginController, PluginDeviceOptions, PluginError, PluginEvent, PluginFormat, PluginHandle,
-    PluginParamSummary, PluginProcessor, RenderMode, TimedEvent, inspect_plugin_params,
-    parse_clap_param_key, plugin_input_fingerprint, resolve_external_automations,
-    resolve_param_key, scan_plugin_paths,
+    PluginParamSummary, PluginProcessor, PluginRestart, RenderMode, TimedEvent,
+    inspect_plugin_params, parse_clap_param_key, plugin_input_fingerprint,
+    resolve_external_automations, resolve_param_key, scan_plugin_paths,
 };
 pub use isolation::{
     IsolatedPluginKernel, IsolationError, PLUGIN_HOST_BIN, PLUGIN_HOST_ENV, PLUGIN_ISOLATION_ENV,

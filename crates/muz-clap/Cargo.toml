@@ -15,3 +15,10 @@ muz-interchange = { workspace = true }
 muz-kernels = { workspace = true }
 muz-rt = { workspace = true }
 muz-types = { workspace = true }
+
+[dev-dependencies]
+libloading = { workspace = true }
+muz-perform = { workspace = true }
+muz-score = { workspace = true }
+tempfile = { workspace = true }
+zip = { workspace = true }

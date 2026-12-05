@@ -16,6 +16,12 @@ use std::{
 
 #[cfg(test)]
 #[allow(non_snake_case)]
+mod W_clap_tests;
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod W_clap_verify;
+#[cfg(test)]
+#[allow(non_snake_case)]
 mod X_interchange_tests;
 pub mod dawproject;
 pub mod device_state;
@@ -30,7 +36,8 @@ pub use dawproject::{
 };
 pub use device_state::{
     DEVICE_STATE_MAGIC, DEVICE_STATE_VERSION, DeviceState, DeviceStateError, MUZ2_FX_PLUGIN_ID,
-    MUZ2_INSTRUMENT_PLUGIN_ID, NATIVE_DEVICE_TYPE_IDS,
+    MUZ2_INSTRUMENT_PLUGIN_ID, MUZ2_PITCH_BEND_RANGE_SEMITONES, MUZ2_RESERVED_CONTROLLERS,
+    NATIVE_DEVICE_TYPE_IDS, muz2_tuning_is_lane,
 };
 pub use smf::{SMF_TICKS_PER_BEAT, export_smf, export_smf_performed};
 pub use smf_import::{
