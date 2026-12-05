@@ -390,33 +390,55 @@ pub struct IncomingSustain {
 }
 
 /// Detect all tones in `part_score` that begin strictly before `span.start` and
-/// ring past `span.start`.
+/// ring past `span.start`, by their length or through a tie into a note at or after
+/// `span.start` (the compiler splits a tied note into one event per segment). For a tie,
+/// `ends_at` is the end of the segment the tie continues into.
 pub fn detect_incoming_sustains(
     part_score: &PartScore,
     span: TickSpan,
     spine: &FormSpine,
 ) -> Vec<IncomingSustain> {
-    let mut out = Vec::new();
+    let mut out: Vec<IncomingSustain> = Vec::new();
+    let mut before = std::collections::BTreeMap::new();
     for ev in &part_score.events {
-        match ev {
-            ScoreEvent::Voicing {
-                at, dur, tones, ..
-            } => {
-                let ends_at = ScoreTick(at.0 + dur.0);
-                if *at < span.start && ends_at > span.start {
-                    for tone in tones {
-                        if let Ok(midi) = resolve_pitch(&tone.pitch, &part_score.part_id, *at, spine)
-                        {
-                            out.push(IncomingSustain {
-                                tone_id: tone.id,
-                                pitch_midi: midi,
-                                started_at: *at,
-                                ends_at,
-                                label: format_midi_name(midi),
-                            });
-                        }
-                    }
-                }
+        let ScoreEvent::Voicing {
+            at, dur, tones, ..
+        } = ev;
+        let ends_at = ScoreTick(at.0 + dur.0);
+        if *at >= span.start {
+            continue;
+        }
+        for tone in tones {
+            let Ok(midi) = resolve_pitch(&tone.pitch, &part_score.part_id, *at, spine) else {
+                continue;
+            };
+            let sustain = IncomingSustain {
+                tone_id: tone.id,
+                pitch_midi: midi,
+                started_at: *at,
+                ends_at,
+                label: format_midi_name(midi),
+            };
+            if ends_at > span.start {
+                out.push(sustain);
+            } else {
+                before.insert(tone.id, sustain);
+            }
+        }
+    }
+    for ev in &part_score.events {
+        let ScoreEvent::Voicing {
+            at, dur, tones, ..
+        } = ev;
+        if *at < span.start {
+            continue;
+        }
+        for tone in tones {
+            if let Some(tie) = tone.tie_from
+                && let Some(mut sustain) = before.remove(&tie.prev_tone)
+            {
+                sustain.ends_at = ScoreTick(at.0 + dur.0);
+                out.push(sustain);
             }
         }
     }

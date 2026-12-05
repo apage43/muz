@@ -1667,19 +1667,47 @@ pub fn put_opaque_override(
     write_override(src, op, spine, LensKind::Opaque, Some(expected_hash)).map_err(LensError::from)
 }
 
-/// Number of tones of `part` that start before `start` and still sound at it.
+/// Number of tones of `part` that start before `start` and still sound at it, either by their
+/// length or through a tie into a note at or after `start`.
 pub fn incoming_sustaining_tones(part: &PartScore, start: ScoreTick) -> usize {
-    part.events
-        .iter()
-        .map(|ev| {
-            let crate::ScoreEvent::Voicing { at, dur, tones, .. } = ev;
-            if *at < start && at.0 + dur.0 > start.0 {
-                tones.len()
-            } else {
-                0
+    sustains_across(part, start, |at| at < start)
+}
+
+/// Number of tones of `part` that start inside `start..end` and still sound at `end`, either
+/// by their length or through a tie into a note at or after `end`.
+pub fn outgoing_sustaining_tones(part: &PartScore, start: ScoreTick, end: ScoreTick) -> usize {
+    sustains_across(part, end, |at| at >= start && at < end)
+}
+
+/// Tones of events whose onset satisfies `from` and that sound across `line`: by length, or by a
+/// tie from such a tone into an event starting at or after `line`.
+fn sustains_across(part: &PartScore, line: ScoreTick, from: impl Fn(ScoreTick) -> bool) -> usize {
+    let mut origin = BTreeSet::new();
+    let mut crossing = BTreeSet::new();
+    for ev in &part.events {
+        let crate::ScoreEvent::Voicing { at, dur, tones, .. } = ev;
+        if from(*at) && *at < line {
+            for t in tones {
+                origin.insert(t.id.0);
+                if at.0 + dur.0 > line.0 {
+                    crossing.insert(t.id.0);
+                }
             }
-        })
-        .sum()
+        }
+    }
+    for ev in &part.events {
+        let crate::ScoreEvent::Voicing { at, tones, .. } = ev;
+        if *at >= line {
+            for t in tones {
+                if let Some(tie) = t.tie_from
+                    && origin.contains(&tie.prev_tone.0)
+                {
+                    crossing.insert(tie.prev_tone.0);
+                }
+            }
+        }
+    }
+    crossing.len()
 }
 
 /// `Proj`/`Opaque` lens against a compiled workspace: the boundary policy is evaluated on the
@@ -1705,10 +1733,13 @@ pub fn put_score_checked(
     let w = override_window(op, spine)?;
     let empty = PartScore::default();
     let part = ws.parts.get(&op.part_id).unwrap_or(&empty);
-    let incoming = incoming_sustaining_tones(part, w.start);
-    if incoming > 0 && op.boundary_policy == BoundaryPolicy::ForbidCrossingSustains {
+    // The override replaces the events starting in the window, so a tone sounding across either
+    // barline of the window (by length or by a tie) changes outside the edited bars.
+    let crossing =
+        incoming_sustaining_tones(part, w.start) + outgoing_sustaining_tones(part, w.start, w.end);
+    if crossing > 0 && op.boundary_policy == BoundaryPolicy::ForbidCrossingSustains {
         return Err(LensEditError::Guard(LensError::CrossingSustainAmbiguity {
-            count: incoming,
+            count: crossing,
         }));
     }
     let current: BTreeSet<u64> = part.events.iter().map(|e| e.semantic_hash().0).collect();

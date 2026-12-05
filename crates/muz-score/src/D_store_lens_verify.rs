@@ -342,3 +342,39 @@ fn a_device_path_from_the_topology_wins_over_a_matching_callee_spelling() {
         Err(LensEditError::DeviceAmbiguous { .. })
     ));
 }
+
+fn crossing(src: &str, bars: (i64, i64)) -> Result<LensPutResult, LensEditError> {
+    let w = ws(src);
+    let mut o = op(bars, vec![note(bars.0 * BAR, BAR, 60, 0.8)]);
+    o.boundary_policy = BoundaryPolicy::ForbidCrossingSustains;
+    put_score_checked(src, &o, &w)
+}
+
+#[test]
+fn tied_and_outgoing_sustains_count_as_crossing_the_edited_bars() {
+    let guard = |count| {
+        Err::<LensPutResult, _>(LensEditError::Guard(
+            muz_types::LensError::CrossingSustainAmbiguity { count },
+        ))
+    };
+    // A note tied across the barline into the window (the compiler splits it into two events).
+    let tied_in = SONG.replace("| e4:q g4:q b4:h | c5:w |", "| e4:q g4:q b4~:h | b4:w |");
+    assert_eq!(crossing(&tied_in, (1, 2)), guard(1));
+    // A two-chord tie into the window counts both tones.
+    let chord_in = SONG.replace(
+        "| e4:q g4:q b4:h | c5:w |",
+        "| e4:q g4:q [b4~ d5~]:h | [b4 d5]:w |",
+    );
+    assert_eq!(crossing(&chord_in, (1, 2)), guard(2));
+    // A note starting in the window that sustains, or is tied, past its end.
+    let long_out = SONG.replace(
+        "| e4:q g4:q b4:h | c5:w |",
+        "| e4:q g4:q b4:w | c5:q r:h. |",
+    );
+    assert_eq!(crossing(&long_out, (0, 1)), guard(1));
+    let tied_out = SONG.replace("| e4:q g4:q b4:h | c5:w |", "| e4:q g4:q b4~:h | b4:w |");
+    assert_eq!(crossing(&tied_out, (0, 1)), guard(1));
+    // Notes that end on the barlines do not cross.
+    assert!(crossing(SONG, (1, 2)).is_ok());
+    assert!(crossing(SONG, (0, 1)).is_ok());
+}

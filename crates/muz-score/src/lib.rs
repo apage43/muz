@@ -14,7 +14,8 @@ pub use compiler::{CompiledWorkspace, compile_source_str, compile_target};
 pub use lens::{
     LensEditError, LensPutResult, OverrideWindow, apply_change_to_source,
     apply_change_to_workspace, apply_change_to_workspace_checked, apply_mutation_checked,
-    bus_owner, incoming_sustaining_tones, override_window, put_opaque_override, put_param_checked,
+    bus_owner, incoming_sustaining_tones, outgoing_sustaining_tones, override_window,
+    put_opaque_override, put_param_checked,
     put_param_iso, put_score_checked, put_score_proj, recompile_with_sources,
     render_score_override, verify_param_written,
 };

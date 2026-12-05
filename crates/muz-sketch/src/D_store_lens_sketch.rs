@@ -64,6 +64,62 @@ fn preview_is_exactly_what_apply_writes_for_every_note() {
 }
 
 #[test]
+fn a_note_tied_into_the_span_is_an_incoming_sustain() {
+    use muz_score::{PitchSpec, ToneAtom};
+    use muz_types::{Seconds, TieFrom};
+    let bar = Meter { beats: 4, unit: 4 }.bar_ticks().0;
+    let tone = |id, tie: Option<u64>| ToneAtom {
+        id: DefId(id),
+        pitch: PitchSpec::Midi(71.0),
+        velocity: 0.8,
+        tie_from: tie.map(|p| TieFrom {
+            prev_tone: DefId(p),
+            glide: Seconds(0.0),
+        }),
+    };
+    let voicing = |id, at, tie| ScoreEvent::Voicing {
+        voicing_id: DefId(100 + id),
+        at: ScoreTick(at),
+        dur: ScoreTick(bar),
+        tones: vec![tone(id, tie)],
+        strum: None,
+        gate: 1.0,
+    };
+    // `b4~:w | b4:w`: two events, the second tied from the first.
+    let part = PartScore {
+        part_id: "lead".into(),
+        events: vec![voicing(1, 0, None), voicing(2, bar, Some(1))],
+        syllables: Vec::new(),
+    };
+    let span = TickSpan {
+        start: ScoreTick(bar),
+        end: ScoreTick(bar * 2),
+    };
+    let sustains = detect_incoming_sustains(&part, span, &spine());
+    assert_eq!(sustains.len(), 1, "{sustains:?}");
+    assert_eq!(sustains[0].tone_id, DefId(1));
+    assert_eq!(sustains[0].ends_at, ScoreTick(bar * 2));
+    let mut roll = SketchRoll::from_part_score(
+        &part,
+        OccurrencePath(vec!["verse#1".into()]),
+        span,
+        spine(),
+        SketchCoordinateSpace::Chromatic,
+    );
+    roll.boundary_policy = BoundaryPolicy::ForbidCrossingSustains;
+    assert_eq!(
+        roll.to_score_override_op(),
+        Err(SketchError::CrossingSustainsForbidden { count: 1 })
+    );
+    // Nothing is tied into the first bar.
+    let first = TickSpan {
+        start: ScoreTick(0),
+        end: ScoreTick(bar),
+    };
+    assert!(detect_incoming_sustains(&part, first, &spine()).is_empty());
+}
+
+#[test]
 fn change_records_can_name_their_target_file() {
     let bar = Meter { beats: 4, unit: 4 }.bar_ticks().0;
     let roll = SketchRoll::new(
