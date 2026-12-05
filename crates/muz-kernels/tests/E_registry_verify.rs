@@ -224,7 +224,7 @@ fn malformed_patch_programs_are_invalid_patch_with_their_pad() {
         instantiate_kernel(&d, RATE),
         Err(KernelError::InvalidPatch {
             pad: None,
-            error: PatchError::InvalidProgram,
+            error: PatchError::InvalidProgram { op: Some(0) },
             ..
         })
     ));

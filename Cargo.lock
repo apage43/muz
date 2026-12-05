@@ -2352,6 +2352,7 @@ dependencies = [
  "cranelift-native",
  "hound",
  "muz-rt",
+ "muz-sema",
  "muz-types",
  "realfft",
  "rustfft",

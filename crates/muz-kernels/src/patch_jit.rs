@@ -16,16 +16,18 @@ use crate::patch_interp::{
     footprint, segment_seconds, validate,
 };
 use cranelift_codegen::{
+    CodegenError,
     ir::{
-        AbiParam, BlockArg, FuncRef, InstBuilder, MemFlagsData, Type, Value,
+        AbiParam, BlockArg, FuncRef, Function, InstBuilder, MemFlagsData, SourceLoc, Type, Value,
         condcodes::{FloatCC, IntCC},
+        entities::AnyEntity,
         types,
     },
     settings::{self, Configurable},
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{Linkage, Module, default_libcall_names};
+use cranelift_module::{Linkage, Module, ModuleError, default_libcall_names};
 use muz_types::{PatchOp, PatchProgram};
 use std::{
     f32::consts::{PI, TAU},
@@ -184,14 +186,34 @@ thread_local! {
     // Forces the named stage to fail so tests can observe the reported outcome.
     pub(crate) static FAIL_AT: std::cell::Cell<Option<JitStage>> =
         const { std::cell::Cell::new(None) };
+    // Emits code the verifier refuses for the named instruction.
+    pub(crate) static BREAK_OP: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 fn stage<T, E>(stage: JitStage, result: Result<T, E>) -> Result<T, PatchError> {
     #[cfg(test)]
     if FAIL_AT.get() == Some(stage) {
-        return Err(PatchError::Jit(stage));
+        return Err(PatchError::Jit { stage, op: None });
     }
-    result.map_err(|_| PatchError::Jit(stage))
+    result.map_err(|_| PatchError::Jit { stage, op: None })
+}
+
+// The instruction whose code the verifier refused: each instruction's code
+// carries the instruction index as its source location.
+fn refused_op(func: &Function, error: &ModuleError) -> Option<u16> {
+    let ModuleError::Compilation(CodegenError::Verifier(errors)) = error else {
+        return None;
+    };
+    errors.0.iter().find_map(|e| {
+        let inst = match e.location {
+            AnyEntity::Inst(inst) => inst,
+            AnyEntity::Value(v) => func.dfg.value_def(v).inst()?,
+            _ => return None,
+        };
+        let loc = func.srcloc(inst);
+        (!loc.is_default()).then(|| loc.bits() as u16)
+    })
 }
 
 impl Native {
@@ -206,21 +228,29 @@ impl Native {
     ) -> Result<Self, PatchError> {
         validate(p)?;
         if slots.len() != p.ops.len()
-            || p.ops
-                .iter()
-                .zip(slots)
-                .any(|(op, &slot)| footprint(op, p).node && slot >= nodes)
             || assets.waves.tables.len() != p.wavetables.len()
             || assets.shapes.tables.len() != p.shape_tables.len()
-            || writes.iter().any(|w| {
-                w.slot >= usize::from(p.delay_line_slots)
-                    || [w.input, w.feedback, w.damping]
-                        .into_iter()
-                        .chain(w.tap)
-                        .any(|r| r >= p.ops.len())
-            })
         {
-            return Err(PatchError::InvalidProgram);
+            return Err(PatchError::InvalidProgram { op: None });
+        }
+        if let Some(i) = p
+            .ops
+            .iter()
+            .zip(slots)
+            .position(|(op, &slot)| footprint(op, p).node && slot >= nodes)
+        {
+            return Err(PatchError::InvalidProgram { op: Some(i as u16) });
+        }
+        if let Some(w) = writes.iter().find(|w| {
+            w.slot >= usize::from(p.delay_line_slots)
+                || [w.input, w.feedback, w.damping]
+                    .into_iter()
+                    .chain(w.tap)
+                    .any(|r| r >= p.ops.len())
+        }) {
+            return Err(PatchError::InvalidProgram {
+                op: u16::try_from(w.op).ok(),
+            });
         }
         let mut flags = settings::builder();
         for (name, value) in [
@@ -344,6 +374,7 @@ impl Native {
             interpreted_ops: 0,
         };
         for (i, op) in p.ops.iter().enumerate() {
+            g.b.set_srcloc(SourceLoc::new(i as u32));
             let value = match g.lower(i, op, &regs) {
                 Some(value) => {
                     report.native_ops += 1;
@@ -354,16 +385,36 @@ impl Native {
                     g.interpret(i)
                 }
             };
+            #[cfg(test)]
+            let value = if BREAK_OP.get() == Some(i) && !matches!(op, PatchOp::DelayWrite { .. }) {
+                // An integer add of floats, which the verifier refuses.
+                g.b.ins().iadd(value, value)
+            } else {
+                value
+            };
             g.b.ins().store(mem, value, g.regs, (i * 4) as i32);
             regs.push(value);
         }
         for write in writes {
+            g.b.set_srcloc(SourceLoc::new(write.op as u32));
             g.delay_write(write, &regs);
+            #[cfg(test)]
+            if BREAK_OP.get() == Some(write.op) {
+                let x = g.k(0.);
+                g.b.ins().iadd(x, x);
+            }
         }
+        g.b.set_srcloc(SourceLoc::default());
         g.b.ins().return_(&[]);
         g.b.seal_all_blocks();
         g.b.finalize(module.target_config());
-        stage(JitStage::Define, module.define_function(entry, &mut ctx))?;
+        stage(JitStage::Define, Ok::<(), ()>(()))?;
+        if let Err(error) = module.define_function(entry, &mut ctx) {
+            return Err(PatchError::Jit {
+                stage: JitStage::Define,
+                op: refused_op(&ctx.func, &error),
+            });
+        }
         stage(JitStage::Finalize, module.finalize_definitions())?;
         // The entry signature above uses the native C calling convention.
         let step =
@@ -2171,3 +2222,6 @@ impl Gen<'_> {
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod E_jit_failure;
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod W_patch_errors;

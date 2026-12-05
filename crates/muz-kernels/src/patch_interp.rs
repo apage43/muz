@@ -162,37 +162,56 @@ fn white_noise_step(slot_ref: &mut f32, state_slot: u16, voice: u16) -> f32 {
     (mix32(st) as i32) as f32 * (1.0 / 2_147_483_648.0)
 }
 
+/// The longest delay a `delay.read` may declare (`max_s`), in seconds. Each
+/// read reserves `max_s` of samples per voice at the oversampled rate, so a
+/// larger value is refused rather than allocated.
+pub const MAX_DELAY_READ_S: f32 = 10.;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatchError {
-    InvalidProgram,
+    /// The program is malformed. `op` is the instruction at fault, when the
+    /// fault lies in one (the compiler maps it back to its source span).
+    InvalidProgram { op: Option<u16> },
     /// The host has no native code generator.
     UnsupportedTarget,
-    /// `sample_zones[zone]` could not be loaded (missing or unreadable file,
-    /// or an empty region).
-    ZoneLoad {
-        zone: u16,
-        kind: std::io::ErrorKind,
-    },
-    /// Native code generation stopped at the named stage.
-    Jit(JitStage),
+    /// `sample_zones[zone]` could not be loaded (missing or unreadable file).
+    ZoneLoad { zone: u16, kind: std::io::ErrorKind },
+    /// `sample_zones[zone]` selects no samples: its start (`offset_s`) is at
+    /// or past its end (`end_s`, or the end of the file).
+    EmptyZone { zone: u16 },
+    /// Native code generation stopped at the named stage; `op` is the
+    /// instruction whose code was refused, when the failure names one.
+    Jit { stage: JitStage, op: Option<u16> },
 }
+
+impl PatchError {
+    /// The instruction the error is located at, if any.
+    pub fn op(&self) -> Option<u16> {
+        match *self {
+            Self::InvalidProgram { op } | Self::Jit { op, .. } => op,
+            _ => None,
+        }
+    }
+}
+
+const fn invalid(op: usize) -> PatchError {
+    PatchError::InvalidProgram {
+        op: Some(op as u16),
+    }
+}
+
 /// Loads every sample zone in order, so zone indices in the program stay valid.
 fn load_zones(p: &PatchProgram) -> Result<Vec<Zone>, PatchError> {
     p.sample_zones
         .iter()
         .enumerate()
-        .map(|(i, spec)| {
-            Zone::load(spec).map_err(|kind| PatchError::ZoneLoad {
-                zone: i as u16,
-                kind,
-            })
-        })
+        .map(|(i, spec)| Zone::load(spec, i as u16))
         .collect()
 }
 pub(crate) fn validate(p: &PatchProgram) -> Result<(), PatchError> {
     let len = p.ops.len();
     if len > 65536 || usize::from(p.out_left) >= len || usize::from(p.out_right) >= len {
-        return Err(PatchError::InvalidProgram);
+        return Err(PatchError::InvalidProgram { op: None });
     }
     // A waveguide string owns its delay slot outright.
     let mut strings = vec![0usize; usize::from(p.delay_line_slots)];
@@ -207,27 +226,23 @@ pub(crate) fn validate(p: &PatchProgram) -> Result<(), PatchError> {
             })
             && f.delay.is_none_or(|slot| slot < p.delay_line_slots);
         if !ok {
-            return Err(PatchError::InvalidProgram);
+            return Err(invalid(i));
         }
         if let Some(slot) = f.delay {
-            let users = if matches!(op, PatchOp::WaveguideString { .. }) {
-                &mut strings
+            let slot = usize::from(slot);
+            if matches!(op, PatchOp::WaveguideString { .. }) {
+                strings[slot] += 1;
             } else {
-                &mut lines
-            };
-            users[usize::from(slot)] += 1;
+                lines[slot] += 1;
+            }
+            if strings[slot] > 1 || (strings[slot] == 1 && lines[slot] > 0) {
+                return Err(invalid(i));
+            }
         }
-    }
-    if strings
-        .iter()
-        .zip(&lines)
-        .any(|(&s, &l)| s > 1 || (s == 1 && l > 0))
-    {
-        return Err(PatchError::InvalidProgram);
     }
     for &(a, b) in &p.feedback_edges {
         if usize::from(a) >= len || usize::from(b) >= len {
-            return Err(PatchError::InvalidProgram);
+            return Err(PatchError::InvalidProgram { op: None });
         }
     }
     Ok(())
@@ -297,7 +312,7 @@ pub(crate) struct DelayWritePlan {
     pub(crate) feedback: usize,
     pub(crate) damping: usize,
     pub(crate) tap: Option<usize>,
-    op: usize,
+    pub(crate) op: usize,
 }
 
 struct Plan {
@@ -423,16 +438,24 @@ struct Zone {
     gain: f32,
 }
 impl Zone {
-    fn load(spec: &SampleZoneSpec) -> Result<Self, std::io::ErrorKind> {
+    fn load(spec: &SampleZoneSpec, zone: u16) -> Result<Self, PatchError> {
         let (rate, left, right) =
-            crate::samples::load(&crate::samples::resolve(Path::new(&spec.path)))
-                .map_err(|e| e.kind())?;
+            crate::samples::load(&crate::samples::resolve(Path::new(&spec.path))).map_err(|e| {
+                PatchError::ZoneLoad {
+                    zone,
+                    kind: e.kind(),
+                }
+            })?;
         let rate = f64::from(rate);
         let limit = left.len() as f64;
         let start = (spec.offset_s * rate).clamp(0., limit);
+        if start.is_nan() {
+            return Err(PatchError::EmptyZone { zone });
+        }
         let end = (spec.end_s.unwrap_or(limit / rate) * rate).clamp(start, limit);
-        if end <= start {
-            return Err(std::io::ErrorKind::InvalidInput);
+        // `!(end > start)` also refuses a NaN bound.
+        if !(end > start) {
+            return Err(PatchError::EmptyZone { zone });
         }
         let loop_range = spec.loop_bounds_s.and_then(|(lo, hi)| {
             let lo = (lo * rate).clamp(start, end);

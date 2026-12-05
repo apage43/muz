@@ -1363,13 +1363,19 @@ fn non_finite_bow_friction_is_an_invalid_program() {
                     noise,
                 })
             });
+            let op = case
+                .program
+                .ops
+                .iter()
+                .position(|op| matches!(op, PatchOp::BowJunction { .. }))
+                .map(|i| i as u16);
             assert_eq!(
                 VoicePatchKernel::new(ID, RATE, case.program.clone()).err(),
-                Some(muz_kernels::PatchError::InvalidProgram)
+                Some(muz_kernels::PatchError::InvalidProgram { op })
             );
             assert_eq!(
                 PatchJitKernel::new(ID, RATE, case.program).err(),
-                Some(muz_kernels::PatchError::InvalidProgram)
+                Some(muz_kernels::PatchError::InvalidProgram { op })
             );
         }
     }

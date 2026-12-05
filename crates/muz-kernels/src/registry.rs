@@ -56,7 +56,19 @@ pub enum KernelError {
         pad: Option<usize>,
         zone: usize,
     },
-    /// The compiled patch program is malformed.
+    /// A patch sample zone selects no samples: its `offset_s` is at or past
+    /// its `end_s` or the end of the file. `zone` and `pad` index as in
+    /// [`KernelError::ZoneLoad`].
+    #[error("`{path}`: sample zone {zone} `{}` of `{type_id}` is empty", .asset.display())]
+    EmptyZone {
+        path: String,
+        type_id: String,
+        pad: Option<usize>,
+        zone: usize,
+        asset: PathBuf,
+    },
+    /// The compiled patch program is malformed. [`PatchError::op`] names the
+    /// instruction at fault, when there is one.
     #[error("`{path}`: invalid patch program for `{type_id}` ({error:?})")]
     InvalidPatch {
         path: String,
@@ -91,6 +103,7 @@ impl KernelError {
             | Self::AssetLoad { path, .. }
             | Self::ZoneLoad { path, .. }
             | Self::ZoneWithoutPath { path, .. }
+            | Self::EmptyZone { path, .. }
             | Self::InvalidPatch { path, .. } => path,
         }
     }
@@ -204,17 +217,27 @@ fn patch_error(
 ) -> KernelError {
     let path = instance.path.clone();
     let type_id = instance.spec.type_id.clone();
+    let asset = |zone: u16| {
+        patch
+            .sample_zones
+            .get(usize::from(zone))
+            .map_or_else(PathBuf::new, |z| zone_asset(&z.path))
+    };
     match error {
         PatchError::ZoneLoad { zone, kind } => KernelError::ZoneLoad {
             path,
             type_id,
             pad,
             zone: usize::from(zone),
-            asset: patch
-                .sample_zones
-                .get(usize::from(zone))
-                .map_or_else(PathBuf::new, |z| zone_asset(&z.path)),
+            asset: asset(zone),
             kind,
+        },
+        PatchError::EmptyZone { zone } => KernelError::EmptyZone {
+            path,
+            type_id,
+            pad,
+            zone: usize::from(zone),
+            asset: asset(zone),
         },
         error => KernelError::InvalidPatch {
             path,

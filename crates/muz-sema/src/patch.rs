@@ -59,12 +59,44 @@ pub struct CompiledPatch {
     /// Ids of parameters read in compile-time operator slots (see the module docs). Their
     /// runtime value cannot reach those slots, so automating them is an error.
     pub compile_time_params: BTreeSet<String>,
+    /// Module key (source file) of the declaration.
+    pub file: String,
+    /// Span of the `patch` declaration.
+    pub span: ByteSpan,
+    /// For each instruction of `program.ops`, the span of the expression it was lowered
+    /// from (a parameter's name for its `Param` instruction).
+    pub op_spans: Vec<ByteSpan>,
 }
+
+/// The longest delay a `delay.read` may declare (`max_s`), in seconds; a larger value is
+/// E0246. The engine refuses the same programs (`muz_kernels::MAX_DELAY_READ_S`), since
+/// each read reserves `max_s` of samples per voice.
+pub const MAX_DELAY_READ_S: f64 = 10.0;
 
 impl CompiledPatch {
     /// True if parameter `id` is read in a compile-time operator slot.
     pub fn is_compile_time_param(&self, id: &str) -> bool {
         self.compile_time_params.contains(id)
+    }
+
+    /// Source span of instruction `op` of `program`: the expression it was lowered from.
+    pub fn op_span(&self, op: u16) -> Option<ByteSpan> {
+        self.op_spans.get(usize::from(op)).copied()
+    }
+
+    /// E0249: the engine refused this patch's program. `op` is the instruction it names
+    /// (a kernel `PatchError::op()`); the diagnostic points at the expression that
+    /// instruction was lowered from, or at the declaration when there is none. `detail`
+    /// is the engine's reason.
+    pub fn engine_rejection(&self, op: Option<u16>, detail: &str) -> Diagnostic {
+        PatchError {
+            kind: PatchErrorKind::EngineRejected {
+                patch: self.program.name.clone(),
+                detail: detail.to_owned(),
+            },
+            span: op.and_then(|op| self.op_span(op)).unwrap_or(self.span),
+        }
+        .to_diagnostic(&self.file)
     }
 }
 
@@ -218,6 +250,8 @@ pub enum PatchErrorKind {
     },
     /// E0248: a computed table reads a patch-local signal.
     TableReadsSignal { name: String },
+    /// E0249: the engine refused the compiled program at this operation.
+    EngineRejected { patch: String, detail: String },
 }
 
 impl PatchErrorKind {
@@ -246,6 +280,7 @@ impl PatchErrorKind {
             Self::ConstDomain { .. } => "E0246",
             Self::InvalidTable { .. } => "E0247",
             Self::TableReadsSignal { .. } => "E0248",
+            Self::EngineRejected { .. } => "E0249",
         }
     }
 
@@ -345,6 +380,9 @@ impl PatchErrorKind {
             Self::TableReadsSignal { name } => format!(
                 "a computed table reads signal `{name}`; tables are fixed when the patch is compiled"
             ),
+            Self::EngineRejected { patch, detail } => {
+                format!("the engine cannot run patch `{patch}` here: {detail}")
+            }
         }
     }
 }
@@ -465,6 +503,8 @@ fn compile_impl(
         extern_data,
         diagnostics,
         ops: Vec::new(),
+        op_spans: Vec::new(),
+        cur_span: patch.span,
         state_f32_slots: 0,
         delay_line_slots: 0,
         oversample: 1,
@@ -580,7 +620,9 @@ fn compile_impl(
                 lowerer.diagnostics.push(err.to_diagnostic(&v.file));
             }
         }
+        lowerer.cur_span = p.name.span;
         let op_idx = lowerer.push_op(PatchOp::Param(ParamIdx(idx as u16)));
+        lowerer.cur_span = patch.span;
         lowerer.bind_name(&p.name, op_idx, dim);
         lowerer
             .param_values
@@ -733,6 +775,7 @@ fn compile_impl(
         }
     }
 
+    let op_spans = std::mem::take(&mut lowerer.op_spans);
     let program = PatchProgram {
         name: patch.name.name.clone(),
         state_f32_slots: lowerer.state_f32_slots,
@@ -767,6 +810,9 @@ fn compile_impl(
         program,
         device_spec,
         compile_time_params,
+        file: file.to_owned(),
+        span: patch.span,
+        op_spans,
     }
 }
 
@@ -1466,6 +1512,10 @@ struct PatchLowerer<'a> {
     extern_data: &'a PatchExternData,
     diagnostics: &'a mut Vec<Diagnostic>,
     ops: Vec<PatchOp>,
+    /// Span of the expression each instruction of `ops` was lowered from.
+    op_spans: Vec<ByteSpan>,
+    /// Span of the expression being lowered.
+    cur_span: ByteSpan,
     state_f32_slots: u16,
     delay_line_slots: u16,
     oversample: u8,
@@ -1515,6 +1565,7 @@ impl<'a> PatchLowerer<'a> {
     fn push_op(&mut self, op: PatchOp) -> u16 {
         let idx = self.ops.len() as u16;
         self.ops.push(op);
+        self.op_spans.push(self.cur_span);
         idx
     }
 
@@ -2203,6 +2254,13 @@ impl<'a> PatchLowerer<'a> {
     }
 
     fn lower_expr(&mut self, expr: &Expr, ctx: StateContext) -> (u16, DimType) {
+        let outer = std::mem::replace(&mut self.cur_span, expr.span);
+        let lowered = self.lower_expr_here(expr, ctx);
+        self.cur_span = outer;
+        lowered
+    }
+
+    fn lower_expr_here(&mut self, expr: &Expr, ctx: StateContext) -> (u16, DimType) {
         match &expr.kind {
             ExprKind::Number { value, unit, .. } => {
                 let norm = normalize_unit_value(*value, *unit);
@@ -2945,13 +3003,24 @@ impl<'a> PatchLowerer<'a> {
             "delay.read" => {
                 let (delay_s, _) = self.sig_arg(path, sig, &b, 0, c);
                 let (max_s, max_dim) = self.const_arg(path, sig, &b, 1);
+                let max_span = b.slots[1].map_or(span, |a| a.value.span);
                 if max_dim != DimType::Any && max_s <= 0.0 {
                     self.report(
                         PatchErrorKind::ConstDomain {
                             op: path.to_owned(),
                             detail: format!("`max_s` must be positive, found {max_s}"),
                         },
-                        b.slots[1].map_or(span, |a| a.value.span),
+                        max_span,
+                    );
+                } else if max_s > MAX_DELAY_READ_S {
+                    self.report(
+                        PatchErrorKind::ConstDomain {
+                            op: path.to_owned(),
+                            detail: format!(
+                                "`max_s` is at most {MAX_DELAY_READ_S} s, found {max_s} s"
+                            ),
+                        },
+                        max_span,
                     );
                 }
                 let interp = self.choice_arg(path, sig, &b, 2);
@@ -3533,12 +3602,17 @@ impl<'a> PatchLowerer<'a> {
         if let Some(name) = expr_dotted_name(&resolved)
             && let Some(zones) = self.extern_data.sample_zones.get(&name)
         {
-            return zones.clone();
+            let zones = zones.clone();
+            self.check_zone_ranges(&zones, true, resolved.span);
+            return zones;
         }
         if matches!(resolved.kind, ExprKind::Call { .. }) {
             let value = self.computed_table("zone_reader", "zones", &resolved);
             return match value.map(|v| v.zones) {
-                Some(Some(zones)) => zones,
+                Some(Some(zones)) => {
+                    self.check_zone_ranges(&zones, true, resolved.span);
+                    zones
+                }
                 Some(None) => {
                     let detail = format!("the computed table is not {FORM}");
                     self.table_entry_error("zone_reader", "zones", &detail, resolved.span);
@@ -3679,10 +3753,32 @@ impl<'a> PatchLowerer<'a> {
                 );
             }
             if !z.path.is_empty() {
+                self.check_zone_ranges(std::slice::from_ref(&z), false, it.span);
                 out.push(z);
             }
         }
         out
+    }
+
+    /// A zone whose `end_s` is not after its `offset_s` selects no samples (E0247).
+    /// `indexed` names the zone's index in a table that `span` locates as a whole.
+    fn check_zone_ranges(&mut self, zones: &[SampleZoneSpec], indexed: bool, span: ByteSpan) {
+        for (i, z) in zones.iter().enumerate() {
+            if let Some(end) = z.end_s
+                && end <= z.offset_s
+            {
+                let which = if indexed {
+                    format!("zone {i}")
+                } else {
+                    "the zone".to_owned()
+                };
+                let detail = format!(
+                    "{which} is empty: `end_s` {end} s is not after `offset_s` {} s",
+                    z.offset_s
+                );
+                self.table_entry_error("zone_reader", "zones", &detail, span);
+            }
+        }
     }
 }
 
@@ -3959,7 +4055,7 @@ fn collect_table_only_let_indices(stmts: &[Stmt], out_expr: Option<&Expr>) -> BT
 pub const PATCH_DIAGNOSTIC_CODES: &[&str] = &[
     "E0201", "E0202", "E0203", "E0210", "E0211", "E0212", "E0213", "E0221", "E0230", "E0231",
     "E0232", "E0233", "E0234", "E0235", "E0236", "E0237", "E0238", "E0239", "E0240", "E0241",
-    "E0242", "E0243", "E0244", "E0245", "E0246", "E0247", "E0248",
+    "E0242", "E0243", "E0244", "E0245", "E0246", "E0247", "E0248", "E0249",
 ];
 
 /// The `&'static` form of a code from [`PATCH_DIAGNOSTIC_CODES`].
