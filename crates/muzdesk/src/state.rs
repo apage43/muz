@@ -5284,8 +5284,6 @@ impl DeskState {
         self.noodle.panic(self.engine.as_ref());
     }
 
-    /// Record the audio producer's scheduling; a refusal of real-time priority is reported
-    /// once in the status line. Returns `true` when it changed.
     /// Takes in how the engine uses the shared telemetry region; a region the desk cannot
     /// create, or another engine owns, is reported in the status line once per change.
     pub fn note_telemetry_region(&mut self, region: TelemetryRegion) -> bool {
@@ -5378,6 +5376,8 @@ impl DeskState {
         );
     }
 
+    /// Record the audio producer's scheduling; a refusal of real-time priority is reported
+    /// once in the status line. Returns `true` when it changed.
     pub fn note_audio_scheduling(&mut self, sched: RealtimeScheduling) -> bool {
         if sched == self.audio_scheduling {
             return false;

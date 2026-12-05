@@ -51,6 +51,18 @@ fn main() {
             "W_attach_a_crashing_worker_leaves_the_cli_and_daemon_standing",
             a_crashing_worker_leaves_the_cli_and_daemon_standing,
         ),
+        (
+            "W_attach_directory_piece_from_a_subdirectory_matches_in_process",
+            directory_piece_from_a_subdirectory_matches_in_process,
+        ),
+        (
+            "W_attach_render_failures_read_the_same_through_the_daemon",
+            render_failures_read_the_same_through_the_daemon,
+        ),
+        (
+            "W_attach_static_check_ignores_an_unusable_daemon",
+            static_check_ignores_an_unusable_daemon,
+        ),
     ];
     let (mut passed, mut failed) = (0, 0);
     for (name, test) in tests {
@@ -164,10 +176,14 @@ impl Project {
     /// Runs `mz <args>` in the project with every XDG directory inside it; `env` adds or
     /// overrides variables.
     fn mz(&self, args: &[&str], env: &[(&str, &Path)]) -> Result<Run> {
+        self.mz_in(&self.root, args, env)
+    }
+    /// [`Self::mz`] with `cwd` as the working directory.
+    fn mz_in(&self, cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<Run> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mz"));
         command
             .args(args)
-            .current_dir(&self.root)
+            .current_dir(cwd)
             .env("XDG_CACHE_HOME", self.xdg("cache"))
             .env("XDG_DATA_HOME", self.xdg("data"))
             .env("XDG_CONFIG_HOME", self.xdg("config"))
@@ -547,5 +563,144 @@ fn a_crashing_worker_leaves_the_cli_and_daemon_standing() -> Result<()> {
     if p.jobs() != 2 {
         bail!("expected two jobs, saw {}", p.jobs());
     }
+    Ok(())
+}
+
+/// A two-file piece (a directory target) that imports a library module.
+const SPINE: &str = r#"piece dir_probe
+meter 4/4
+tempo 100bpm
+form a:1 b:1
+
+bus band = [fx.gain()] -> master @ -2dB
+"#;
+const PARTS: &str = r#"use "std/perform.mz"
+
+part lead : Poly {
+  score { | c4:q e4:q g4:h | a4:q g4~:q g4:h | }
+}
+track lead_trk = lead -> synth.studio() -> band @ -4dB
+"#;
+
+fn directory_piece_from_a_subdirectory_matches_in_process() -> Result<()> {
+    let p = Project::new()?;
+    let sub = p.root.join("sub");
+    fs::create_dir(&sub)?;
+    fs::write(sub.join("spine.mz"), SPINE)?;
+    fs::write(sub.join("parts.mz"), PARTS)?;
+    let _daemon = p.daemon()?;
+    for extra in [
+        &[][..],
+        &["--section", "b#1", "--preview"][..],
+        &["--section", "b#1"][..],
+    ] {
+        let before = p.jobs();
+        let d = p.mz_in(
+            &sub,
+            &[&["render", ".", "-o", "../d.wav"], extra].concat(),
+            &[],
+        )?;
+        ensure!(d.ok, "{}", d.all());
+        ensure!(
+            p.jobs() == before + 1,
+            "{extra:?}: not rendered in the daemon"
+        );
+        let l = p.mz_in(
+            &sub,
+            &[&["render", ".", "-o", "../l.wav", "--no-daemon"], extra].concat(),
+            &[],
+        )?;
+        ensure!(l.ok, "{}", l.all());
+        ensure!(
+            fs::read(p.root.join("d.wav"))? == fs::read(p.root.join("l.wav"))?,
+            "{extra:?}: the WAV files differ"
+        );
+        ensure!(
+            d.stdout.replace("d.wav", "X") == l.stdout.replace("l.wav", "X"),
+            "{extra:?}:\n{}\n{}",
+            d.stdout,
+            l.stdout
+        );
+        ensure!(
+            d.stderr == l.stderr,
+            "{extra:?}:\n{}\n---\n{}",
+            d.stderr,
+            l.stderr
+        );
+    }
+    Ok(())
+}
+
+fn render_failures_read_the_same_through_the_daemon() -> Result<()> {
+    let p = Project::new()?;
+    fs::write(
+        p.root.join("missing.mz"),
+        PIECE.replace(
+            "track bass_trk = bass -> synth.studio()",
+            "track bass_trk = bass -> sampler.sfz(\"no_such_instrument.sfz\")",
+        ),
+    )?;
+    let _daemon = p.daemon()?;
+    for args in [
+        &[
+            "render",
+            "p.mz",
+            "-o",
+            "x.wav",
+            "--section",
+            "no_such_section",
+        ][..],
+        &["render", "missing.mz", "-o", "x.wav"],
+        &["stems", "missing.mz", "-o", "xs"],
+        &["check", "missing.mz", "--audio"],
+    ] {
+        let before = p.jobs();
+        let d = p.mz(&[args, &["--daemon"]].concat(), &[])?;
+        let l = p.mz(&[args, &["--no-daemon"]].concat(), &[])?;
+        ensure!(
+            !d.ok && !l.ok,
+            "{args:?} should fail:\n{}\n---\n{}",
+            d.all(),
+            l.all()
+        );
+        ensure!(p.jobs() == before + 1, "{args:?}: not run in the daemon");
+        ensure!(
+            d.stderr == l.stderr && d.stderr.contains("error[E05"),
+            "{args:?}:\n{}\n---\n{}",
+            d.stderr,
+            l.stderr
+        );
+        ensure!(
+            d.stdout == l.stdout,
+            "{args:?}:\n{}\n---\n{}",
+            d.stdout,
+            l.stdout
+        );
+        ensure!(!p.root.join("x.wav").exists());
+    }
+    Ok(())
+}
+
+fn static_check_ignores_an_unusable_daemon() -> Result<()> {
+    let p = Project::new()?;
+    // Something listens on the daemon socket but never answers `Hello`.
+    let socket = p.socket();
+    fs::create_dir_all(socket.parent().unwrap())?;
+    let _listener = std::os::unix::net::UnixListener::bind(&socket)?;
+    // A static check renders nothing, so the daemon does not matter to it.
+    let run = p.mz(&["check", "p.mz"], &[])?;
+    ensure!(run.ok, "{}", run.all());
+    let run = p.mz(&["check", "p.mz", "--json"], &[])?;
+    ensure!(run.ok, "{}", run.all());
+    // A render in auto mode does not fall back silently: the daemon is reported.
+    let run = p.mz(&["render", "p.mz", "-o", "x.wav"], &[])?;
+    ensure!(
+        !run.ok && run.stderr.contains("error[E0545]"),
+        "{}",
+        run.all()
+    );
+    ensure!(!p.root.join("x.wav").exists());
+    // `--no-daemon` is not affected.
+    p.ok(&["render", "p.mz", "-o", "x.wav", "--no-daemon"], &[])?;
     Ok(())
 }

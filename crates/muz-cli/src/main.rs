@@ -549,8 +549,13 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     // Warnings are printed once: in the report (or as `--json` rows) for a
     // static check, on stderr beside an acoustic report table.
     let warnings_to_stderr = run_audio && !opts.json;
-    // Only the render of an acoustic check runs in the daemon; `--daemon` still requires one.
-    let mut daemon = cli_daemon::attach_render(&opts.daemon, path, "check")?.filter(|_| run_audio);
+    // Only the render of an acoustic check runs in the daemon, so a static check does not
+    // look for one; `--daemon` still requires one.
+    let mut daemon = if run_audio || opts.daemon.mode == muz_workspace::DaemonMode::Require {
+        cli_daemon::attach_render(&opts.daemon, path, "check")?.filter(|_| run_audio)
+    } else {
+        None
+    };
     let ws = compile_workspace(path, warnings_to_stderr)?;
     // What performing the parts refuses or changes unasked is reported like a
     // compile diagnostic: errors stop the check, warnings join the report.
