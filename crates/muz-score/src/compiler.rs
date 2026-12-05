@@ -1118,13 +1118,7 @@ fn lower_part_decl(
                 .diagnostic(mod_key, pat_expr.span),
             ),
             Err(msg) => {
-                diagnostics.push(Diagnostic {
-                    code: "E0303".to_owned(),
-                    severity: DiagnosticSeverity::Error,
-                    file: mod_key.to_owned(),
-                    span: pat_expr.span,
-                    message: msg,
-                });
+                diagnostics.push(eval.error_diagnostic("E0303", mod_key, pat_expr.span, msg));
             }
         }
         return;
@@ -1760,13 +1754,7 @@ fn compile_pass(
                 }
                 Err(msg) => {
                     failed.insert(key);
-                    diagnostics.push(Diagnostic {
-                        code: "E0302".to_owned(),
-                        severity: DiagnosticSeverity::Error,
-                        file: mod_key.clone(),
-                        span: ld.span,
-                        message: msg,
-                    });
+                    diagnostics.push(eval.error_diagnostic("E0302", &mod_key, ld.span, msg));
                 }
             }
             true
@@ -2175,13 +2163,7 @@ fn compile_pass(
                 }
                 Err(msg) => {
                     let_failed = true;
-                    diagnostics.push(Diagnostic {
-                        code: "E0302".to_owned(),
-                        severity: DiagnosticSeverity::Error,
-                        file: key.0.clone(),
-                        span: ld.span,
-                        message: msg,
-                    });
+                    diagnostics.push(eval.error_diagnostic("E0302", &key.0, ld.span, msg));
                 }
             }
         }

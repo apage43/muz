@@ -244,7 +244,9 @@ let c = a
 part p = b.transpose(12st)
 "#,
     );
-    assert_eq!(codes(&diags), vec!["E0302"], "{diags:#?}");
+    // The evaluator's own code, at the failing call inside the function.
+    assert_eq!(codes(&diags), vec!["E0322"], "{diags:#?}");
+    assert_eq!(diags[0].span, muz_types::ByteSpan { start: 30, end: 43 });
     assert!(diags[0].message.contains("nosuch"));
 }
 

@@ -1697,7 +1697,7 @@ track t = p -> synth.studio() -> duck
             "expected E0307 unresolved sidechain error, got {errs:?}"
         );
 
-        // 3. Unknown fx(...) parameter key fails with E0302 listing valid params
+        // 3. Unknown fx(...) parameter key fails with E0341 listing valid params
         let bad_fx_key = compile_source_str(
             "bad_fx_key.mz",
             r#"
@@ -1712,10 +1712,10 @@ track t = p -> synth.studio() -> [c] -> master
         );
         let errs = bad_fx_key.expect_err("unknown fx parameter key must fail");
         assert!(
-            errs.iter().any(|d| d.code == "E0302"
+            errs.iter().any(|d| d.code == "E0341"
                 && d.message.contains("threshhold_db")
                 && d.message.contains("threshold_db")),
-            "expected E0302 unknown fx key error, got {errs:?}"
+            "expected E0341 unknown fx key error, got {errs:?}"
         );
 
         // 4. Valid fx.transient (attack_db/sustain_db) & sampler.zones (velocity_track, attack_ms, release_s)
