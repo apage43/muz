@@ -31,7 +31,10 @@ use muz_types::{PatchOp, PatchProgram};
 use std::{
     f32::consts::{PI, TAU},
     mem::{offset_of, size_of},
+    sync::{Arc, Mutex},
 };
+
+mod cache;
 
 const F32: Type = types::F32;
 const F64: Type = types::F64;
@@ -106,24 +109,35 @@ pub(crate) struct Arenas {
     pub(crate) rows: usize,
     pub(crate) shapes: usize,
     pub(crate) zones: usize,
-    pub(crate) samples: usize,
 }
 
 type Step = unsafe extern "C" fn(*mut f32, *mut Frame);
+
+/// A kernel's compiled program. Kernels running identical programs share one
+/// compilation (see the `cache` module).
 pub struct Native {
-    module: Option<JITModule>,
+    code: Arc<Code>,
+}
+
+// Native code for one program.
+struct Code {
+    // Only touched when the last kernel running this code drops it.
+    module: Mutex<Option<JITModule>>,
     step: Step,
     arenas: Arenas,
     report: JitReport,
 }
-impl Drop for Native {
+impl Drop for Code {
     fn drop(&mut self) {
-        if let Some(module) = self.module.take() {
-            // Exclusive ownership of the private entry point ends here.
+        let module = self.module.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(module) = module.take() {
+            // The last owner of the private entry point is gone.
             unsafe { module.free_memory() }
         }
     }
 }
+
+static CODE: cache::Cache<Code> = cache::Cache::new();
 
 // The interpreter reaches the platform maths library through these `f32`
 // methods. Native code calls the same entry points, which keeps transcendental
@@ -217,6 +231,7 @@ fn refused_op(func: &Function, error: &ModuleError) -> Option<u16> {
 impl Native {
     // `slots` and `nodes` are the per-instruction node indices and node count
     // of the plan the program runs under, and `writes` its delay-line writes.
+    // A program another live kernel already runs reuses that kernel's code.
     pub(crate) fn compile(
         p: &PatchProgram,
         slots: &[usize],
@@ -224,32 +239,81 @@ impl Native {
         writes: &[DelayWritePlan],
         assets: &Assets,
     ) -> Result<Self, PatchError> {
-        validate(p)?;
-        if slots.len() != p.ops.len()
-            || assets.waves.tables.len() != p.wavetables.len()
-            || assets.shapes.tables.len() != p.shape_tables.len()
-        {
-            return Err(PatchError::InvalidProgram { op: None });
-        }
-        if let Some(i) = p
-            .ops
-            .iter()
-            .zip(slots)
-            .position(|(op, &slot)| footprint(op, p).node && slot >= nodes)
-        {
-            return Err(PatchError::InvalidProgram { op: Some(i as u16) });
-        }
-        if let Some(w) = writes.iter().find(|w| {
-            w.slot >= usize::from(p.delay_line_slots)
-                || [w.input, w.feedback, w.damping]
-                    .into_iter()
-                    .chain(w.tap)
-                    .any(|r| r >= p.ops.len())
-        }) {
-            return Err(PatchError::InvalidProgram {
-                op: u16::try_from(w.op).ok(),
+        check(p, slots, nodes, writes, assets)?;
+        let generate = || Code::generate(p, slots, nodes, writes, assets);
+        #[cfg(test)]
+        if FAIL_AT.get().is_some() || BREAK_OP.get().is_some() {
+            // Injected failures belong to this compilation alone.
+            return Ok(Self {
+                code: Arc::new(generate()?),
             });
         }
+        let code = CODE.get_or_compile(cache::key(p), generate)?;
+        Ok(Self { code })
+    }
+
+    pub(crate) fn report(&self) -> JitReport {
+        self.code.report
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arenas(&self) -> Arenas {
+        self.code.arenas
+    }
+
+    /// Whether `other` runs this kernel's compiled code.
+    #[cfg(test)]
+    pub(crate) fn shares_code_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.code, &other.code)
+    }
+}
+
+// The plan and assets a program is compiled against must be the program's own.
+fn check(
+    p: &PatchProgram,
+    slots: &[usize],
+    nodes: usize,
+    writes: &[DelayWritePlan],
+    assets: &Assets,
+) -> Result<(), PatchError> {
+    validate(p)?;
+    if slots.len() != p.ops.len()
+        || assets.waves.tables.len() != p.wavetables.len()
+        || assets.shapes.tables.len() != p.shape_tables.len()
+        || assets.zones.len() != p.sample_zones.len()
+    {
+        return Err(PatchError::InvalidProgram { op: None });
+    }
+    if let Some(i) = p
+        .ops
+        .iter()
+        .zip(slots)
+        .position(|(op, &slot)| footprint(op, p).node && slot >= nodes)
+    {
+        return Err(PatchError::InvalidProgram { op: Some(i as u16) });
+    }
+    if let Some(w) = writes.iter().find(|w| {
+        w.slot >= usize::from(p.delay_line_slots)
+            || [w.input, w.feedback, w.damping]
+                .into_iter()
+                .chain(w.tap)
+                .any(|r| r >= p.ops.len())
+    }) {
+        return Err(PatchError::InvalidProgram {
+            op: u16::try_from(w.op).ok(),
+        });
+    }
+    Ok(())
+}
+
+impl Code {
+    fn generate(
+        p: &PatchProgram,
+        slots: &[usize],
+        nodes: usize,
+        writes: &[DelayWritePlan],
+        assets: &Assets,
+    ) -> Result<Self, PatchError> {
         let mut flags = settings::builder();
         for (name, value) in [
             ("use_colocated_libcalls", "false"),
@@ -420,7 +484,7 @@ impl Native {
             p.ops.iter().filter_map(index).max().map_or(0, |i| i + 1)
         };
         Ok(Self {
-            module: Some(module),
+            module: Mutex::new(Some(module)),
             step,
             arenas: Arenas {
                 regs: p.ops.len(),
@@ -463,24 +527,14 @@ impl Native {
                 rows: assets.waves.rows.len(),
                 shapes: assets.shapes.data.len(),
                 zones: assets.zones.len(),
-                samples: assets.samples.len(),
             },
             report,
         })
     }
-
-    pub(crate) fn report(&self) -> JitReport {
-        self.report
-    }
-
-    #[cfg(test)]
-    pub(crate) fn arenas(&self) -> Arenas {
-        self.arenas
-    }
 }
 impl Backend for Native {
     fn step(&self, r: &mut [f32], frame: &mut StepContext<'_>) {
-        let need = self.arenas;
+        let need = self.code.arenas;
         let have = frame.arenas(r.len());
         // The code addresses these arenas by offsets fixed at compile time.
         assert!(
@@ -493,7 +547,6 @@ impl Backend for Native {
                 && have.rows == need.rows
                 && have.shapes == need.shapes
                 && have.zones == need.zones
-                && have.samples == need.samples
                 && have.params >= need.params
                 && have.expression >= need.expression
                 && have.delays >= need.delays,
@@ -501,7 +554,7 @@ impl Backend for Native {
         );
         let mut native = frame.native_frame();
         // The code and these checked arenas belong to the same validated program.
-        unsafe { (self.step)(r.as_mut_ptr(), &mut native) }
+        unsafe { (self.code.step)(r.as_mut_ptr(), &mut native) }
     }
 }
 
@@ -2426,6 +2479,9 @@ impl Gen<'_> {
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod E_jit_failure;
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod W_patch_cache;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod W_patch_errors;

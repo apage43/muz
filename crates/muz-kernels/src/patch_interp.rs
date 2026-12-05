@@ -803,7 +803,6 @@ impl StepContext<'_> {
             rows: self.assets.waves.rows.len(),
             shapes: self.assets.shapes.data.len(),
             zones: self.assets.zones.len(),
-            samples: self.assets.samples.len(),
         }
     }
 
@@ -1514,6 +1513,11 @@ impl PatchJitKernel {
     /// How this program's instructions were lowered to native code.
     pub fn jit_report(&self) -> JitReport {
         self.0.unit.backend.report()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native(&self) -> &Native {
+        &self.0.unit.backend
     }
 }
 #[allow(private_bounds)]
