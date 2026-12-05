@@ -77,18 +77,11 @@ fn variant(op: &PatchOp) -> &'static str {
 }
 const VARIANTS: usize = 53;
 
-/// The variants that own tables, sample data or delay memory. Compiled code
-/// calls the interpreter for these and for nothing else.
+/// The variants that read wavetables, shaper tables or sample data. Compiled
+/// code calls the interpreter for these and for nothing else.
 fn interpreted(op: &PatchOp) -> bool {
     use PatchOp::*;
-    matches!(
-        op,
-        WaveguideString { .. }
-            | Wavetable { .. }
-            | Shape { .. }
-            | DelayRead { .. }
-            | ZoneReader { .. }
-    )
+    matches!(op, Wavetable { .. } | Shape { .. } | ZoneReader { .. })
 }
 
 struct Build {
@@ -640,6 +633,54 @@ fn cases(dir: &Path) -> Vec<Case> {
             }));
         }
     }
+    // Delays of one to two samples, where the allpass reads fall back to linear.
+    for interp in 0..=2 {
+        all.push(fx(&format!("delay_short_{interp}"), |b, x, y| {
+            let delay_slot = b.line();
+            let span = b.op(Abs(y));
+            let delay_s = b.affine(span, 1. / RATE as f32, 1. / RATE as f32);
+            let read = b.op(DelayRead {
+                delay_slot,
+                delay_s,
+                max_s: 0.0001,
+                interp,
+            });
+            let feedback = b.k(-0.7);
+            let damping = b.k(0.1);
+            let written = b.op(DelayWrite {
+                delay_slot,
+                input: x,
+                feedback,
+                damping,
+            });
+            b.add(read, written)
+        }));
+    }
+    // Strings tuned to a whole number of samples, and swept through and past
+    // the line's range.
+    for sweep in [false, true] {
+        all.push(fx(
+            if sweep {
+                "string_sweep"
+            } else {
+                "string_whole"
+            },
+            |b, x, y| {
+                let delay_slot = b.line();
+                let excite = b.scaled(x, 0.1);
+                let freq_hz = if sweep { b.scaled(y, 6000.) } else { b.k(480.) };
+                let feedback = b.affine(y, 0.2, 0.9);
+                let damping = b.op(Abs(x));
+                b.op(WaveguideString {
+                    delay_slot,
+                    excite,
+                    freq_hz,
+                    feedback,
+                    damping,
+                })
+            },
+        ));
+    }
     // A write that reads a later register, resolved through a feedback edge.
     all.push(fx("delay_feedback_edge", |b, x, _| {
         let (read_line, write_line) = (b.line(), b.line());
@@ -1045,6 +1086,8 @@ fn drive_effect(case: &Case) {
     }
     pair.run(37, Signal::Tame, &[], true);
     pair.run(256, Signal::Wide, &[], true);
+    // Long enough for the longest delay and string lines to wrap.
+    pair.run(4400, Signal::Tame, &[], true);
     pair.swap();
     // With infinities and NaNs among the inputs the outputs still agree bit
     // for bit. Snapshots are not compared here: when an operation meets two
@@ -1164,7 +1207,7 @@ fn every_variant_matches_the_interpreter() {
 }
 
 #[test]
-fn only_table_sample_and_delay_operations_call_the_interpreter() {
+fn only_table_and_sample_operations_call_the_interpreter() {
     let dir = tempfile::tempdir().unwrap();
     let mut native = BTreeSet::new();
     for case in cases(dir.path()) {
@@ -1187,7 +1230,7 @@ fn only_table_sample_and_delay_operations_call_the_interpreter() {
                 .map(variant),
         );
     }
-    assert_eq!(native.len(), VARIANTS - 5, "native variants: {native:?}");
+    assert_eq!(native.len(), VARIANTS - 3, "native variants: {native:?}");
 }
 
 // Friction constants are resolved with `clamp`, which a NaN bound would turn

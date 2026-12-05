@@ -1,14 +1,17 @@
 //! Cranelift backend for patch programs.
 //!
-//! Pure and simple-state instructions are emitted as native code that reads and
-//! writes the per-voice arenas the interpreter snapshots, so the two backends
+//! Instructions are emitted as native code that reads and writes the per-voice
+//! arenas the interpreter snapshots, delay lines included, so the two backends
 //! exchange state freely. Each lowering mirrors the interpreter's operation
 //! order exactly; transcendental functions reach the same maths-library entry
-//! points. Instructions that own tables, sample data or delay memory call back
-//! into the interpreter and are counted in [`JitReport`].
+//! points. Only the instructions that read wavetables, shaper tables or sample
+//! data call back into the interpreter, and they are counted in [`JitReport`].
+//! Delay lines are written by the interpreter's `finish` after every
+//! instruction has run, for both backends.
 
 use crate::patch_interp::{
-    Backend, NodeState, PatchError, StepContext, exponential_curve_scale, segment_seconds, validate,
+    Backend, DelayLayout, NodeState, PatchError, STRIDE, StepContext, exponential_curve_scale,
+    segment_seconds, validate,
 };
 use cranelift_codegen::{
     ir::{
@@ -58,6 +61,8 @@ pub(crate) struct Frame {
     pub(crate) nodes: *mut NodeState,
     pub(crate) params: *const f32,
     pub(crate) expression: *const f32,
+    // Delay line placement, which follows the sample rate.
+    pub(crate) delay: *const DelayLayout,
     pub(crate) note: [f32; 4],
     pub(crate) target: f32,
     pub(crate) age: f32,
@@ -78,6 +83,8 @@ pub(crate) struct Arenas {
     pub(crate) nodes: usize,
     pub(crate) params: usize,
     pub(crate) expression: usize,
+    // Delay lines whose placement lies inside the state arena.
+    pub(crate) delays: usize,
 }
 
 type Step = unsafe extern "C" fn(*mut f32, *mut c_void, *mut Frame);
@@ -284,6 +291,8 @@ impl Native {
             nodes: field(&mut b, ptr, offset_of!(Frame, nodes)),
             params: field(&mut b, ptr, offset_of!(Frame, params)),
             expression: field(&mut b, ptr, offset_of!(Frame, expression)),
+            delay: field(&mut b, ptr, offset_of!(Frame, delay)),
+            legacy: usize::from(p.state_f32_slots),
             freq: scalar(&mut b, note),
             velocity: scalar(&mut b, note + 4),
             gate: scalar(&mut b, note + 8),
@@ -333,7 +342,17 @@ impl Native {
             step,
             arenas: Arenas {
                 regs: p.ops.len(),
-                state: usize::from(p.state_f32_slots),
+                // Waveguide strings keep their lines after the state slots.
+                state: usize::from(p.state_f32_slots)
+                    + if p
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, PatchOp::WaveguideString { .. }))
+                    {
+                        STRIDE * usize::from(p.delay_line_slots)
+                    } else {
+                        0
+                    },
                 nodes,
                 params: count(|op| match op {
                     PatchOp::Param(idx) => Some(usize::from(idx.0)),
@@ -341,6 +360,10 @@ impl Native {
                 }),
                 expression: count(|op| match op {
                     PatchOp::NoteExpr { slot } => Some(usize::from(*slot)),
+                    _ => None,
+                }),
+                delays: count(|op| match op {
+                    PatchOp::DelayRead { delay_slot, .. } => Some(usize::from(*delay_slot)),
                     _ => None,
                 }),
             },
@@ -362,7 +385,8 @@ impl Backend for Native {
                 && have.state >= need.state
                 && have.nodes >= need.nodes
                 && have.params >= need.params
-                && have.expression >= need.expression,
+                && have.expression >= need.expression
+                && have.delays >= need.delays,
             "patch arenas do not match the compiled program"
         );
         let mut native = frame.native_frame();
@@ -409,6 +433,9 @@ struct Gen<'a> {
     nodes: Value,
     params: Value,
     expression: Value,
+    delay: Value,
+    // The state slot where waveguide string lines begin.
+    legacy: usize,
     freq: Value,
     velocity: Value,
     gate: Value,
@@ -869,6 +896,145 @@ impl Gen<'_> {
         let x = self.b.use_var(position);
         self.b.ins().store(self.mem, x, self.nodes, position_offset);
         self.b.use_var(value)
+    }
+
+    // `usize as f32` and back, as the interpreter converts indices.
+    fn index_of(&mut self, x: Value) -> Value {
+        self.b.ins().fcvt_to_uint_sat(self.ptr, x)
+    }
+    fn float_of(&mut self, x: Value) -> Value {
+        self.b.ins().fcvt_from_uint(F32, x)
+    }
+    // The address of element `index` of `base`, an array of `f32`.
+    fn element(&mut self, base: Value, index: Value) -> Value {
+        let bytes = self.b.ins().ishl_imm_u(index, 2);
+        self.b.ins().iadd(base, bytes)
+    }
+
+    // `DelayRead` in the interpreter. The line's offset and length are read
+    // from the plan on every sample, because they change with the sample rate.
+    fn delay_read(&mut self, i: usize, slot: u16, delay_s: Value, max_s: f32, interp: u8) -> Value {
+        let entry = (usize::from(slot) * size_of::<DelayLayout>()) as i32;
+        let offset = self.b.ins().load(
+            self.ptr,
+            self.mem,
+            self.delay,
+            entry + offset_of!(DelayLayout, offset) as i32,
+        );
+        let len = self.b.ins().load(
+            self.ptr,
+            self.mem,
+            self.delay,
+            entry + offset_of!(DelayLayout, len) as i32,
+        );
+        let line = self.element(self.state, offset);
+        let x = self.k(max_s);
+        let x = self.mul(x, self.rate);
+        let one = self.k(1.);
+        let room = self.b.ins().iadd_imm_s(len, -3);
+        let room = self.float_of(room);
+        let max = self.clamp(x, one, room);
+        let x = self.finite(delay_s);
+        let x = self.mul(x, self.rate);
+        let delay = self.clamp(x, one, max);
+        let cursor = self.b.ins().load(I32, self.mem, line, 0);
+        let cursor = self.b.ins().uextend(self.ptr, cursor);
+        let cursor = self.b.ins().urem(cursor, len);
+        let end = self.b.ins().iadd(cursor, len);
+        let tap = |g: &mut Self, back: Value| {
+            let x = g.b.ins().isub(end, back);
+            let x = g.b.ins().urem(x, len);
+            let at = g.element(line, x);
+            g.b.ins().load(F32, g.mem, at, 16)
+        };
+        let whole = self.index_of(delay);
+        let a = tap(self, whole);
+        let next = self.b.ins().iadd_imm_u(whole, 1);
+        let b = tap(self, next);
+        let frac = self.fract(delay);
+        let x = self.sub(b, a);
+        let x = self.mul(frac, x);
+        let linear = self.add(a, x);
+        if interp != 1 && interp != 2 {
+            return linear;
+        }
+        let prev = self.load_node(i, 0);
+        let half = self.k(0.5);
+        let x = self.sub(delay, half);
+        let x = self.b.ins().floor(x);
+        let whole = self.index_of(x);
+        let x = self.float_of(whole);
+        let delta = self.sub(delay, x);
+        let near = tap(self, whole);
+        let next = self.b.ins().iadd_imm_u(whole, 1);
+        let far = tap(self, next);
+        let top = self.sub(one, delta);
+        let bottom = self.add(one, delta);
+        let coeff = self.div(top, bottom);
+        let x = self.sub(near, prev);
+        let x = self.mul(coeff, x);
+        let fractional = self.add(far, x);
+        let long = self.k(1.5);
+        let long = self.ge(delay, long);
+        let y = self.sel(long, fractional, linear);
+        self.store_node(i, 0, y);
+        y
+    }
+
+    // `string_step` in the interpreter, on the fixed line after the state slots.
+    fn string(&mut self, slot: u16, [excite, freq, feedback, damping]: [Value; 4]) -> Value {
+        const LINE: usize = STRIDE - 4;
+        let base = ((self.legacy + usize::from(slot) * STRIDE) * 4) as i32;
+        let line = self.b.ins().iadd_imm_s(self.state, i64::from(base));
+        let load = |g: &mut Self, k: i32| g.b.ins().load(F32, g.mem, line, k * 4);
+        let store = |g: &mut Self, k: i32, x: Value| {
+            g.b.ins().store(g.mem, x, line, k * 4);
+        };
+        let x = load(self, 0);
+        let cursor = self.index_of(x);
+        let cursor = self.b.ins().band_imm_u(cursor, (LINE - 1) as i64);
+        // `freq.max(1.)`: a NaN frequency resolves to one.
+        let one = self.k(1.);
+        let above = self.gt(freq, one);
+        let freq = self.sel(above, freq, one);
+        let x = self.div(self.rate, freq);
+        let delay = self.clamp_k(x, 2., (LINE - 1) as f32);
+        let whole = self.index_of(delay);
+        let x = self.b.ins().iadd_imm_u(cursor, LINE as i64);
+        let x = self.b.ins().isub(x, whole);
+        let x = self.b.ins().band_imm_u(x, (LINE - 1) as i64);
+        let at = self.element(line, x);
+        let tap = self.b.ins().load(F32, self.mem, at, 16);
+        let frac = self.fract(delay);
+        let top = self.sub(one, frac);
+        let bottom = self.add(one, frac);
+        let coeff = self.div(top, bottom);
+        let (previous_in, previous_out) = (load(self, 1), load(self, 2));
+        let x = self.sub(tap, previous_out);
+        let x = self.mul(coeff, x);
+        let blended = self.add(x, previous_in);
+        let tiny = self.k(1e-5);
+        let whole_delay = self.lt(frac, tiny);
+        let y = self.sel(whole_delay, tap, blended);
+        store(self, 1, tap);
+        store(self, 2, y);
+        let low = load(self, 3);
+        let damping = self.clamp_k(damping, 0., 0.999);
+        let keep = self.sub(one, damping);
+        let x = self.sub(y, low);
+        let x = self.mul(keep, x);
+        let low = self.add(low, x);
+        store(self, 3, low);
+        let feedback = self.clamp_k(feedback, -0.99999, 0.99999);
+        let x = self.mul(feedback, low);
+        let x = self.add(excite, x);
+        let at = self.element(line, cursor);
+        self.b.ins().store(self.mem, x, at, 16);
+        let next = self.b.ins().iadd_imm_u(cursor, 1);
+        let next = self.b.ins().band_imm_u(next, (LINE - 1) as i64);
+        let next = self.float_of(next);
+        store(self, 0, next);
+        y
     }
 
     fn k64(&mut self, x: f64) -> Value {
@@ -1483,11 +1649,23 @@ impl Gen<'_> {
                 let impedance = self.finite(at(z_eff));
                 self.bow(i, relative, force, impedance, [mu_s, mu_d, v0, noise])
             }
-            WaveguideString { .. }
-            | Wavetable { .. }
-            | Shape { .. }
-            | DelayRead { .. }
-            | ZoneReader { .. } => return None,
+            DelayRead {
+                delay_slot,
+                delay_s,
+                max_s,
+                interp,
+            } => self.delay_read(i, delay_slot, at(delay_s), max_s, interp),
+            WaveguideString {
+                delay_slot,
+                excite,
+                freq_hz,
+                feedback,
+                damping,
+            } => self.string(
+                delay_slot,
+                [at(excite), at(freq_hz), at(feedback), at(damping)],
+            ),
+            Wavetable { .. } | Shape { .. } | ZoneReader { .. } => return None,
         })
     }
 

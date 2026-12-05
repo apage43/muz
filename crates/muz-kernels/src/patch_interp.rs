@@ -460,9 +460,10 @@ state!(
 );
 
 #[derive(Clone, Copy)]
-struct DelayLayout {
-    offset: usize,
-    len: usize,
+#[repr(C)]
+pub(crate) struct DelayLayout {
+    pub(crate) offset: usize,
+    pub(crate) len: usize,
 }
 struct Assets {
     waves: Vec<Vec<MipFrame>>,
@@ -1034,6 +1035,7 @@ impl StepContext<'_> {
             nodes: self.nodes.as_mut_ptr(),
             params: self.params.as_ptr(),
             expression: self.c.expression.as_ptr(),
+            delay: self.plan.delay.as_ptr(),
             note: self.c.note,
             target: self.c.target,
             age: self.c.age,
@@ -1059,6 +1061,12 @@ impl StepContext<'_> {
             nodes: self.nodes.len(),
             params: self.params.len(),
             expression: self.c.expression.len(),
+            delays: self
+                .plan
+                .delay
+                .iter()
+                .take_while(|d| d.offset + d.len + 4 <= self.s.len())
+                .count(),
         }
     }
 
