@@ -5,14 +5,14 @@
 use crate::{
     DeviceState, FidelityReport, InterchangeError, MUZ2_FX_PLUGIN_ID, MUZ2_INSTRUMENT_PLUGIN_ID,
     NATIVE_DEVICE_TYPE_IDS,
-    notes::{PerformedNote, perform_part},
+    notes::{PartTimeline, PerformedNote, perform_part, tick_at_seconds},
     write_atomic,
 };
-use muz_perform::seconds_to_tick;
-use muz_score::PartScore;
+use muz_perform::lower_to_gestures;
+use muz_score::{ExpressCurve, PartPerformanceData, PartScore, expression_lane_slot};
 use muz_types::{
-    AutomationSegment, CANONICAL_PPQ, DeviceCategory, DeviceInstanceSpec, FidelitySeverity, Meter,
-    NodeId, ParamScale, ScoreTick, Seconds, SessionTopology, TempoCurve,
+    AutomationSegment, CANONICAL_PPQ, DeviceCategory, DeviceInstanceSpec, FidelitySeverity,
+    GestureKind, Meter, NodeId, ParamScale, ScoreTick, Seconds, SessionTopology, TempoCurve,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -29,7 +29,20 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const XML_HEADER: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
 
 /// Per-track audio stems: `track id -> (sample rate, left, right)`.
-type Stems = BTreeMap<String, (u32, Vec<f32>, Vec<f32>)>;
+pub type AudioStems = BTreeMap<String, (u32, Vec<f32>, Vec<f32>)>;
+type Stems = AudioStems;
+
+/// Sample rate whose frame grid automation breakpoints are rendered on.
+const AUTOMATION_RATE: u32 = 48_000;
+
+/// Options for [`export_dawproject_performed`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DawProjectOptions<'a> {
+    /// Reject the export, writing nothing, on any non-`Exact` record.
+    pub strict: bool,
+    /// Rendered stems to embed as muted audio tracks (`track id -> (rate, L, R)`).
+    pub audio_stems: Option<&'a AudioStems>,
+}
 
 // ----------------------------------------------------------------------------
 // Minimal deterministic XML tree
@@ -210,6 +223,8 @@ struct ChannelSpec {
     mute: bool,
     solo: bool,
     part_id: Option<String>,
+    /// `(destination channel id, send volume in dB)`, post-fader.
+    sends: Vec<(String, f32)>,
 }
 
 struct Builder<'a> {
@@ -258,6 +273,40 @@ impl<'a> Builder<'a> {
         })?;
         self.mapped_edges[index] = true;
         Some(self.topology.edges[index].gain_db)
+    }
+
+    /// Pan applied by the last stereo fader device of a chain, if any.
+    fn chain_pan(&self, chain: &[NodeId]) -> Option<f32> {
+        chain.iter().rev().find_map(|node| {
+            let device = self.devices.get(node)?;
+            if device.spec.type_id != "bus.stereo" || is_external(device) {
+                return None;
+            }
+            let param = device.spec.params.iter().find(|p| p.id == "pan")?;
+            Some(
+                device
+                    .param_values
+                    .iter()
+                    .rev()
+                    .find(|(i, _)| *i == param.index)
+                    .map_or(param.default_value, |(_, v)| *v),
+            )
+        })
+    }
+
+    /// The channel `Pan` for a binding's pan: centred when a fader device in
+    /// the chain (exported as a plugin) already applies it, so it is never
+    /// applied twice; otherwise the host's pan law stands in for the engine's.
+    fn channel_pan(&mut self, chain: &[NodeId], pan: f32, path: &str) -> f32 {
+        if self
+            .chain_pan(chain)
+            .is_some_and(|applied| (applied - pan).abs() <= 1e-6)
+            || pan == 0.0
+        {
+            return 0.0;
+        }
+        self.report.approximated("channel.pan_law", path);
+        pan
     }
 
     /// A channel's device list is serial at unity gain; report anything else.
@@ -310,9 +359,7 @@ impl<'a> Builder<'a> {
                         .approximated("channel.unrouted", &track.track_id),
                 }
             }
-            if track.pan != 0.0 {
-                self.report.approximated("channel.pan_law", &track.track_id);
-            }
+            let pan = self.channel_pan(&chain, track.pan, &track.track_id);
             channels.push(ChannelSpec {
                 track_id: self.ids.next(),
                 track_name: track.track_id.clone(),
@@ -324,10 +371,11 @@ impl<'a> Builder<'a> {
                 ),
                 devices: chain,
                 volume_db,
-                pan: track.pan,
+                pan,
                 mute: track.mute,
                 solo: track.solo,
                 part_id: track.part_id.clone(),
+                sends: Vec::new(),
             });
         }
 
@@ -361,6 +409,7 @@ impl<'a> Builder<'a> {
                     Some(master_channel.clone())
                 }
             };
+            let pan = self.channel_pan(&chain, bus.pan, &bus.bus_id);
             let spec = ChannelSpec {
                 track_id: self.ids.next(),
                 track_name: bus.bus_id.clone(),
@@ -370,10 +419,11 @@ impl<'a> Builder<'a> {
                 destination: if is_master { None } else { destination },
                 devices: chain,
                 volume_db,
-                pan: 0.0,
+                pan,
                 mute: false,
                 solo: false,
                 part_id: None,
+                sends: Vec::new(),
             };
             if is_master {
                 master_spec = Some(spec);
@@ -394,7 +444,31 @@ impl<'a> Builder<'a> {
             mute: false,
             solo: false,
             part_id: None,
+            sends: Vec::new(),
         }));
+
+        // Aux sends: further audio edges from a channel's output into a bus
+        // input become post-fader sends, compensated for the channel volume
+        // the host applies before the send tap.
+        for spec in &mut channels {
+            let Some(&out) = spec.devices.last() else {
+                continue;
+            };
+            for (i, edge) in topology.edges.iter().enumerate() {
+                if self.mapped_edges[i] || edge.is_sidechain || edge.from != out {
+                    continue;
+                }
+                let Some(bus) = topology.buses.iter().position(|b| b.node_id == edge.to) else {
+                    continue;
+                };
+                if !edge.gain_db.is_finite() || !spec.volume_db.is_finite() {
+                    continue;
+                }
+                self.mapped_edges[i] = true;
+                spec.sends
+                    .push((bus_channels[bus].clone(), edge.gain_db - spec.volume_db));
+            }
+        }
 
         for (i, edge) in topology.edges.iter().enumerate() {
             if !self.mapped_edges[i] {
@@ -418,16 +492,12 @@ impl<'a> Builder<'a> {
         };
         let path = instance.path.as_str();
         let type_id = instance.spec.type_id.as_str();
-        if instance.spec.category == DeviceCategory::ExternalPlugin
-            || instance.plugin_bundle_id.is_some()
-            || type_id.starts_with("vst3")
-        {
-            self.report.dropped("device.external_unhosted", path);
-            return Ok(None);
-        }
         if !self.placed.insert(node) {
             self.report.approximated("device.shared", path);
             return Ok(None);
+        }
+        if is_external(instance) {
+            return Ok(Some(self.external_element(node, instance)));
         }
         if !NATIVE_DEVICE_TYPE_IDS.contains(&type_id) {
             self.report.approximated("device.unhosted_kernel", path);
@@ -504,6 +574,140 @@ impl<'a> Builder<'a> {
         Ok(Some(element))
     }
 
+    /// An external CLAP/VST3 plugin by reference: plugin id (or the bundle
+    /// path when no id is known), native parameter values and its saved state.
+    fn external_element(&mut self, node: NodeId, instance: &DeviceInstanceSpec) -> El {
+        let path = instance.path.as_str();
+        let non_empty =
+            |s: &Option<String>| s.as_deref().filter(|s| !s.is_empty()).map(str::to_owned);
+        let asset = non_empty(&instance.asset_path);
+        let bundle = non_empty(&instance.plugin_bundle_id);
+        let type_id = instance.spec.type_id.as_str();
+        let reference = asset.clone().or_else(|| bundle.clone()).unwrap_or_else(|| {
+            type_id
+                .strip_prefix("plugin.")
+                .unwrap_or(type_id)
+                .to_owned()
+        });
+        // With a path, a separate bundle id selects the plugin inside it.
+        let plugin_id = asset
+            .as_ref()
+            .and_then(|asset| bundle.clone().filter(|b| b != asset));
+        let lower = reference.to_ascii_lowercase();
+        let is_vst3 = lower.ends_with(".vst3") || type_id.starts_with("vst3");
+        let path_like =
+            reference.contains(['/', '\\']) || lower.ends_with(".clap") || lower.ends_with(".vst3");
+        if plugin_id.is_none() && path_like {
+            // The host must resolve the plugin from its bundle.
+            self.report
+                .approximated("device.external_reference_path", path);
+        }
+        self.report
+            .record("device.external_plugin", path, FidelitySeverity::Exact);
+        if !instance.param_values.is_empty() {
+            // Engine parameter slots map to native ids only once loaded.
+            self.report
+                .approximated("device.external_params_unresolved", path);
+        }
+
+        let mut parameters = El::new("Parameters");
+        let mut state: Option<Vec<u8>> = None;
+        if let Some(extra) = &instance.extra {
+            for &(id, value) in &extra.clap_param_values {
+                parameters.push(
+                    real_parameter(
+                        &self.ids.next(),
+                        &format!("param{id}"),
+                        "linear",
+                        value,
+                        value,
+                        value,
+                    )
+                    .attr("parameterID", id),
+                );
+            }
+            if !extra.plugin_named_params.is_empty() {
+                self.report
+                    .approximated("device.external_named_params", path);
+            }
+            if extra.plugin_bend_range.is_some()
+                || extra.plugin_keyswitch_mode.is_some()
+                || extra.plugin_legato_notes
+            {
+                self.report
+                    .approximated("device.external_host_options", path);
+            }
+            if let Some(json) = extra
+                .plugin_state_nih_json
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                // `nih-plug` CLAP state framing: little-endian u64 length, JSON.
+                let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
+                bytes.extend_from_slice(json.as_bytes());
+                if is_vst3 {
+                    self.report
+                        .approximated("device.external_state_container", path);
+                }
+                state = Some(bytes);
+            } else if let Some(file) = extra.plugin_state_path.as_deref().filter(|s| !s.is_empty())
+            {
+                match std::fs::read(file) {
+                    Ok(bytes) => {
+                        let raw = if is_vst3 {
+                            bytes.starts_with(b"VST3")
+                        } else {
+                            !is_state_container(&bytes)
+                        };
+                        if !raw {
+                            self.report
+                                .approximated("device.external_state_container", path);
+                        }
+                        state = Some(bytes);
+                    }
+                    Err(_) => self
+                        .report
+                        .dropped("device.external_state_unreadable", path),
+                }
+            }
+        }
+
+        let device_name = Path::new(&reference)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&reference)
+            .to_owned();
+        let is_instrument = matches!(
+            instance.spec.category,
+            DeviceCategory::Instrument | DeviceCategory::VocalSynth
+        ) || self
+            .topology
+            .tracks
+            .iter()
+            .any(|t| t.instrument_node == Some(node));
+        let role = if is_instrument {
+            "instrument"
+        } else {
+            "audioFX"
+        };
+        let mut element = El::new(if is_vst3 { "Vst3Plugin" } else { "ClapPlugin" })
+            .attr("id", self.ids.next())
+            .attr("name", path)
+            .attr("deviceID", plugin_id.as_deref().unwrap_or(&reference))
+            .attr("deviceName", device_name)
+            .attr("deviceRole", role)
+            .attr("loaded", true)
+            .child(parameters)
+            .child(bool_parameter("Enabled", self.ids.next(), "On/Off", true));
+        if let Some(bytes) = state {
+            let ext = if is_vst3 { "vstpreset" } else { "clap-preset" };
+            let state_path = format!("plugins/node{}.{ext}", node.0);
+            element.push(El::new("State").attr("path", &state_path));
+            self.states.push((state_path, bytes));
+        }
+        element
+    }
+
     fn track_element(&mut self, spec: &ChannelSpec) -> Result<El, InterchangeError> {
         let mut devices = El::new("Devices");
         for &node in &spec.devices {
@@ -539,6 +743,29 @@ impl<'a> Builder<'a> {
         )
         .tag("Volume");
         channel = channel.child(devices).child(mute).child(pan).child(volume);
+        if !spec.sends.is_empty() {
+            let mut sends = El::new("Sends");
+            for (destination, volume_db) in &spec.sends {
+                let volume = real_parameter(
+                    &self.ids.next(),
+                    "Volume",
+                    "decibel",
+                    f64::from(*volume_db),
+                    -96.0,
+                    24.0,
+                )
+                .tag("Volume");
+                sends.push(
+                    El::new("Send")
+                        .attr("id", self.ids.next())
+                        .attr("destination", destination)
+                        .attr("type", "post")
+                        .child(volume)
+                        .child(bool_parameter("Enable", self.ids.next(), "Enable", true)),
+                );
+            }
+            channel.push(sends);
+        }
         Ok(El::new("Track")
             .attr("id", &spec.track_id)
             .attr("name", &spec.track_name)
@@ -547,9 +774,24 @@ impl<'a> Builder<'a> {
             .child(channel))
     }
 
-    fn note_elements(&mut self, notes: &[PerformedNote], part_id: &str) -> El {
+    /// The clip content of one part: its notes (with per-note pitch, gain and
+    /// expression timelines) and its controller and pitch-bend gestures.
+    fn clip_content(&mut self, timeline: &PartTimeline, part_id: &str, external: bool) -> El {
+        let notes = self.note_elements(timeline, part_id, external);
+        let gestures = self.gesture_lanes(timeline, part_id);
+        if gestures.is_empty() {
+            return notes;
+        }
+        let mut lanes = El::new("Lanes").attr("id", self.ids.next());
+        lanes.push(notes);
+        lanes.children.extend(gestures);
+        lanes
+    }
+
+    fn note_elements(&mut self, timeline: &PartTimeline, part_id: &str, external: bool) -> El {
+        let spine = &self.topology.spine;
         let mut list = El::new("Notes").attr("id", self.ids.next());
-        for note in notes {
+        for note in &timeline.notes {
             let start = note.start();
             let first = note.segments[0];
             let rounded = first.pitch_midi.round();
@@ -573,9 +815,11 @@ impl<'a> Builder<'a> {
                 .attr("key", key as u8)
                 .attr("vel", finite_or_zero(first.velocity).clamp(0.0, 1.0));
 
-            let mut expressions = Vec::new();
+            // `(DAWProject expression, unit, owning lane, points)`.
+            let mut expressions: Vec<(&'static str, &'static str, Option<&str>, Vec<El>)> =
+                Vec::new();
             if note.segments.len() > 1 || first.pitch_midi != key {
-                expressions.push(self.expression("transpose", "semitones", pitch_curve(note, key)));
+                expressions.push(("transpose", "semitones", None, pitch_curve(note, key)));
             }
             if note.segments.iter().any(|s| s.velocity != first.velocity) {
                 self.report.approximated("note.tie_velocity_gain", part_id);
@@ -591,19 +835,153 @@ impl<'a> Builder<'a> {
                         )
                     })
                     .collect();
-                expressions.push(self.expression("gain", "linear", gain));
+                expressions.push(("gain", "linear", None, gain));
             }
+
+            // Per-note expression lanes, segment by segment; each curve stops
+            // where the next tone takes over the voice, as in the renderer.
+            for (index, segment) in note.segments.iter().enumerate() {
+                let Some(meta) = timeline.tone_meta.get(&segment.tone_id) else {
+                    continue;
+                };
+                let next_onset = note.segments.get(index + 1).map(|s| s.onset);
+                let duration_s = (segment.release_s.0 - segment.onset_s.0).max(0.0);
+                for (lane, curve) in &meta.express {
+                    if expression_lane_slot(lane).is_none() {
+                        // The renderer ignores lanes it does not know.
+                        continue;
+                    }
+                    let Some((target, unit)) = dawproject_expression(lane) else {
+                        self.report.dropped("note.expression_unmapped", part_id);
+                        continue;
+                    };
+                    if !external {
+                        // Muz2.clap reads CLAP note expressions, which feed its
+                        // voices differently from the native render's lanes.
+                        self.report.approximated("note.expression_mapped", part_id);
+                    }
+                    let piecewise = matches!(curve, ExpressCurve::Piecewise(_));
+                    let samples: Vec<(f32, f32)> = match curve {
+                        ExpressCurve::Scalar(v) => vec![(0.0, *v)],
+                        ExpressCurve::Piecewise(points) if points.is_empty() => continue,
+                        ExpressCurve::Piecewise(points) => {
+                            let mut samples = Vec::with_capacity(points.len() + 1);
+                            if points[0].0 > 0.0 {
+                                samples.push((0.0, points[0].1));
+                            }
+                            samples.extend(points.iter().map(|&(t, v)| (t.clamp(0.0, 1.0), v)));
+                            samples
+                        }
+                    };
+                    let mut points = Vec::with_capacity(samples.len());
+                    for (i, &(t, value)) in samples.iter().enumerate() {
+                        let tick = if t == 0.0 {
+                            segment.onset
+                        } else {
+                            let at = Seconds(segment.onset_s.0 + duration_s * f64::from(t));
+                            tick_at_seconds(spine, at)
+                        };
+                        if next_onset.is_some_and(|next| tick >= next) {
+                            break;
+                        }
+                        let ramps = piecewise && i + 1 < samples.len();
+                        points.push(real_point(
+                            beats(ScoreTick(tick.0 - start.0)),
+                            f64::from(value),
+                            if ramps { "linear" } else { "hold" },
+                        ));
+                    }
+                    match expressions.iter_mut().find(|e| e.0 == target) {
+                        Some(existing) if existing.2 == Some(lane.as_str()) => {
+                            existing.3.extend(points)
+                        }
+                        Some(_) => {
+                            // A glide, tie gain or other lane owns this timeline.
+                            self.report
+                                .approximated("note.expression_conflict", part_id);
+                        }
+                        None => expressions.push((target, unit, Some(lane.as_str()), points)),
+                    }
+                }
+            }
+
+            let mut timelines: Vec<El> = expressions
+                .into_iter()
+                .map(|(target, unit, _, points)| self.expression(target, unit, points))
+                .collect();
             // `<Note>` admits a single child timeline.
-            if expressions.len() > 1 {
+            if timelines.len() > 1 {
                 let mut lanes = El::new("Lanes").attr("id", self.ids.next());
-                lanes.children = expressions;
+                lanes.children = std::mem::take(&mut timelines);
                 element.push(lanes);
             } else {
-                element.children = expressions;
+                element.children = timelines;
             }
             list.push(element);
         }
         list
+    }
+
+    /// Controller and pitch-bend gestures as channel expression timelines.
+    fn gesture_lanes(&mut self, timeline: &PartTimeline, part_id: &str) -> Vec<El> {
+        // `(controller, or None for pitch bend) -> points`.
+        let mut lanes: BTreeMap<Option<u8>, Vec<El>> = BTreeMap::new();
+        for gesture in &timeline.gestures {
+            let (lane, value) = match gesture.kind {
+                GestureKind::ControlChange { cc, value } => {
+                    if cc > 127 {
+                        self.report.dropped("gesture.cc_invalid", part_id);
+                        continue;
+                    }
+                    if !(0.0..=1.0).contains(&value) {
+                        self.report.approximated("gesture.cc_out_of_range", part_id);
+                    }
+                    (Some(cc), finite_or_zero(value).clamp(0.0, 1.0))
+                }
+                GestureKind::PitchBend { semitones } => (None, finite_or_zero(semitones)),
+                GestureKind::Keyswitch { .. } => {
+                    // No DAWProject element switches articulation without a note.
+                    self.report.dropped("gesture.keyswitch", part_id);
+                    continue;
+                }
+                _ => {
+                    self.report.dropped("gesture.unsupported", part_id);
+                    continue;
+                }
+            };
+            self.content_end = self.content_end.max(gesture.at);
+            lanes.entry(lane).or_default().push(real_point(
+                beats(gesture.at),
+                f64::from(value),
+                "hold",
+            ));
+        }
+        lanes
+            .into_iter()
+            .map(|(lane, points)| {
+                let (target, unit) = match lane {
+                    Some(cc) => (
+                        El::new("Target")
+                            .attr("expression", "channelController")
+                            .attr("channel", 0)
+                            .attr("controller", cc),
+                        "normalized",
+                    ),
+                    None => (
+                        El::new("Target")
+                            .attr("expression", "pitchBend")
+                            .attr("channel", 0),
+                        "semitones",
+                    ),
+                };
+                let mut element = El::new("Points")
+                    .attr("id", self.ids.next())
+                    .attr("unit", unit)
+                    .child(target);
+                element.children.extend(points);
+                element
+            })
+            .collect()
     }
 
     fn expression(&mut self, target: &str, unit: &str, points: Vec<El>) -> El {
@@ -615,8 +993,13 @@ impl<'a> Builder<'a> {
         element
     }
 
+    /// Parameter automation as the renderer plays it: the breakpoint stream is
+    /// produced by the engine's own lowering (holds, linear ramps, smoothstep
+    /// subdivisions, multi-point waypoints) and written back on the timeline,
+    /// keeping exact score positions for every written breakpoint.
     fn automation_lanes(&mut self) -> BTreeMap<String, Vec<El>> {
         let topology = self.topology;
+        let spine = &topology.spine;
         let mut grouped: BTreeMap<(NodeId, u16), Vec<&AutomationSegment>> = BTreeMap::new();
         for a in &topology.automations {
             grouped
@@ -624,6 +1007,8 @@ impl<'a> Builder<'a> {
                 .or_default()
                 .push(a);
         }
+        let rate = f64::from(AUTOMATION_RATE);
+        let frame_of = |tick: ScoreTick| (spine.ticks_to_seconds(tick).0 * rate).round() as u64;
         let mut lanes: BTreeMap<String, Vec<El>> = BTreeMap::new();
         for (key, mut segments) in grouped {
             let path = segments[0].node_path.clone();
@@ -631,33 +1016,92 @@ impl<'a> Builder<'a> {
                 self.report.dropped("automation.unmapped_param", &path);
                 continue;
             };
+            let (xml_id, unit, initial, lane) = (
+                target.xml_id.clone(),
+                target.unit,
+                target.value,
+                target.lane.clone(),
+            );
             segments.sort_by_key(|a| a.span.start);
-            let mut points = El::new("Points")
-                .attr("id", self.ids.next())
-                .attr("unit", target.unit)
-                .child(El::new("Target").attr("parameter", &target.xml_id));
-            if segments[0].span.start > ScoreTick::ZERO {
-                points.push(real_point(0.0, f64::from(target.value), "hold"));
-            }
+            let mut valid: Vec<AutomationSegment> = Vec::new();
             let mut previous_end = ScoreTick(i64::MIN);
             for a in segments {
-                if !a.from_value.is_finite() || !a.to_value.is_finite() {
+                if !a.from_value.is_finite()
+                    || !a.to_value.is_finite()
+                    || a.waypoints.iter().any(|w| !w.1.is_finite())
+                {
                     self.report.dropped("automation.non_finite", &path);
                     continue;
                 }
                 if a.span.start < previous_end {
                     self.report.approximated("automation.overlap", &path);
                 }
-                previous_end = a.span.end;
-                let ramp = a.smooth && a.span.end > a.span.start;
-                points.push(real_point(
-                    beats(a.span.start),
-                    f64::from(a.from_value),
-                    if ramp { "linear" } else { "hold" },
-                ));
-                points.push(real_point(beats(a.span.end), f64::from(a.to_value), "hold"));
+                previous_end = previous_end.max(a.span.end);
+                valid.push(a.clone());
             }
-            lanes.entry(target.lane.clone()).or_default().push(points);
+            if valid.is_empty() {
+                continue;
+            }
+
+            let mut exact: BTreeMap<u64, ScoreTick> = BTreeMap::new();
+            for a in &valid {
+                for tick in [a.span.start, a.span.end]
+                    .into_iter()
+                    .chain(a.waypoints.iter().map(|w| w.0))
+                {
+                    exact.entry(frame_of(tick)).or_insert(tick);
+                }
+            }
+            let events =
+                lower_to_gestures(&[], &[], &valid, None, spine, AUTOMATION_RATE, 0, u32::MAX);
+            // `(frame, value, ramps to the next point)`.
+            let mut breakpoints: Vec<(u64, f32, bool)> = Vec::new();
+            if events.first().is_some_and(|e| e.sample_offset > 0) {
+                breakpoints.push((0, initial, false));
+            }
+            for event in &events {
+                let frame = u64::from(event.sample_offset);
+                match event.kind {
+                    GestureKind::ParamSet { value, .. } => {
+                        // A set inside a pending ramp interrupts it.
+                        while breakpoints.last().is_some_and(|p| p.0 > frame) {
+                            breakpoints.pop();
+                        }
+                        match breakpoints.last_mut() {
+                            Some(last) if last.0 == frame => *last = (frame, value, false),
+                            _ => breakpoints.push((frame, value, false)),
+                        }
+                    }
+                    GestureKind::ParamLinearRamp {
+                        target,
+                        duration_frames,
+                        ..
+                    } => {
+                        if let Some(last) = breakpoints.last_mut() {
+                            last.2 = true;
+                        }
+                        breakpoints.push((frame + u64::from(duration_frames), target, false));
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut points = El::new("Points")
+                .attr("id", self.ids.next())
+                .attr("unit", unit)
+                .child(El::new("Target").attr("parameter", &xml_id));
+            for (frame, value, ramps) in breakpoints {
+                let tick = exact
+                    .get(&frame)
+                    .copied()
+                    .unwrap_or_else(|| tick_at_seconds(spine, Seconds(frame as f64 / rate)));
+                points.push(real_point(
+                    beats(tick),
+                    f64::from(value),
+                    if ramps { "linear" } else { "hold" },
+                ));
+            }
+            lanes.entry(lane).or_default().push(points);
         }
         lanes
     }
@@ -696,7 +1140,10 @@ impl<'a> Builder<'a> {
                     }
                 }
                 TempoCurve::LinearRamp { start_bpm, end_bpm } => {
-                    if [start_bpm, end_bpm].iter().all(|b| b.is_finite() && **b > 0.0) {
+                    if [start_bpm, end_bpm]
+                        .iter()
+                        .all(|b| b.is_finite() && **b > 0.0)
+                    {
                         initial_bpm.get_or_insert(*start_bpm);
                         if start_bpm == end_bpm {
                             tempo.push(real_point(start, *start_bpm, "hold"));
@@ -761,20 +1208,58 @@ impl<'a> Builder<'a> {
 
     /// Timeline position of an absolute time, extrapolating past the form end.
     fn beats_at_seconds(&self, seconds: f64) -> f64 {
-        let spine = &self.topology.spine;
-        let Some(last) = spine.sections.last() else {
-            return seconds * 2.0;
-        };
-        let total = spine.ticks_to_seconds(last.span.end).0;
-        if seconds <= total {
-            return beats(seconds_to_tick(spine, Seconds(seconds)));
+        beats(tick_at_seconds(&self.topology.spine, Seconds(seconds)))
+    }
+}
+
+/// DAWProject per-note expression for an engine lane, matching the CLAP note
+/// expression each lane lowers to for plugins; `None` where DAWProject has no
+/// equivalent (`expression`, `vibrato`, `level`).
+fn dawproject_expression(lane: &str) -> Option<(&'static str, &'static str)> {
+    match lane {
+        "volume" => Some(("gain", "linear")),
+        "pan" => Some(("pan", "normalized")),
+        "tuning" | "pitch" => Some(("transpose", "semitones")),
+        "brightness" | "timbre" => Some(("timbre", "normalized")),
+        "pressure" | "aftertouch" => Some(("pressure", "normalized")),
+        _ => None,
+    }
+}
+
+/// Same definition as the renderer's plugin host dispatch.
+fn is_external(device: &DeviceInstanceSpec) -> bool {
+    device.spec.category == DeviceCategory::ExternalPlugin
+        || device
+            .plugin_bundle_id
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        || device.spec.type_id == "plugin"
+        || device.spec.type_id.starts_with("plugin.")
+        || device.spec.type_id.starts_with("vst3")
+}
+
+/// A state file wrapped in one of mz's own containers (the `MZV3` frame or
+/// the JSON base64 envelope) rather than the plugin's raw bytes.
+fn is_state_container(bytes: &[u8]) -> bool {
+    const ENVELOPE_KEYS: [&str; 9] = [
+        "format",
+        "version",
+        "plugin_id",
+        "class",
+        "component",
+        "controller",
+        "state",
+        "state_base64",
+        "controller_base64",
+    ];
+    if bytes.starts_with(b"MZV3") {
+        return true;
+    }
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(serde_json::Value::Object(map)) => {
+            !map.is_empty() && map.keys().all(|k| ENVELOPE_KEYS.contains(&k.as_str()))
         }
-        let bpm = match &last.tempo {
-            TempoCurve::ConstantBpm(bpm) => *bpm,
-            TempoCurve::LinearRamp { end_bpm, .. } => *end_bpm,
-            TempoCurve::PiecewisePoints(pts) => pts.last().map(|p| p.1).unwrap_or(120.0),
-        };
-        beats(last.span.end) + (seconds - total) * bpm / 60.0
+        _ => false,
     }
 }
 
@@ -858,6 +1343,7 @@ fn stem_file_name(track_id: &str, used: &mut BTreeSet<String>) -> String {
 fn build<'a>(
     topology: &SessionTopology,
     parts: &BTreeMap<String, PartScore>,
+    performance: &BTreeMap<String, PartPerformanceData>,
     audio_stems: &'a Stems,
 ) -> Result<Bundle<'a>, InterchangeError> {
     let mut builder = Builder::new(topology);
@@ -893,9 +1379,14 @@ fn build<'a>(
         if !part.syllables.is_empty() {
             builder.report.dropped("note.lyrics", part_id);
         }
-        let notes = perform_part(part, &topology.spine)?;
-        if !notes.is_empty() {
-            let element = builder.note_elements(&notes, part_id);
+        let timeline = perform_part(part, performance.get(part_id), &topology.spine)?;
+        if !timeline.notes.is_empty() || !timeline.gestures.is_empty() {
+            let external = spec
+                .devices
+                .first()
+                .and_then(|node| builder.devices.get(node))
+                .is_some_and(|device| is_external(device));
+            let element = builder.clip_content(&timeline, part_id, external);
             track_notes.insert(&spec.track_id, element);
         }
     }
@@ -1044,8 +1535,9 @@ fn stem_wav(rate: u32, left: &[f32], right: &[f32]) -> Result<Vec<u8>, Interchan
     Ok(bytes.into_inner())
 }
 
-/// Exports a session as a `.dawproject` archive. With `strict`, any
-/// non-`Exact` fidelity record rejects the export before anything is written.
+/// Exports a session as a `.dawproject` archive without performance data.
+/// Equivalent to [`export_dawproject_performed`] with no part carrying `with`
+/// modifiers, gestures or expression.
 pub fn export_dawproject(
     topology: &SessionTopology,
     parts: &BTreeMap<String, PartScore>,
@@ -1053,8 +1545,33 @@ pub fn export_dawproject(
     out_zip_path: &Path,
     strict: bool,
 ) -> Result<FidelityReport, InterchangeError> {
-    let bundle = build(topology, parts, audio_stems)?;
-    if strict && !bundle.report.passes_strict() {
+    export_dawproject_performed(
+        topology,
+        parts,
+        &BTreeMap::new(),
+        &DawProjectOptions {
+            strict,
+            audio_stems: Some(audio_stems),
+        },
+        out_zip_path,
+    )
+}
+
+/// Exports the performed session as a `.dawproject` archive. `performance` is
+/// the compiled workspace's per-part performance table. With
+/// `options.strict`, any non-`Exact` fidelity record rejects the export before
+/// anything is written.
+pub fn export_dawproject_performed(
+    topology: &SessionTopology,
+    parts: &BTreeMap<String, PartScore>,
+    performance: &BTreeMap<String, PartPerformanceData>,
+    options: &DawProjectOptions<'_>,
+    out_zip_path: &Path,
+) -> Result<FidelityReport, InterchangeError> {
+    let no_stems = AudioStems::new();
+    let audio_stems = options.audio_stems.unwrap_or(&no_stems);
+    let bundle = build(topology, parts, performance, audio_stems)?;
+    if options.strict && !bundle.report.passes_strict() {
         return Err(InterchangeError::StrictFidelityRejected(bundle.report));
     }
     write_atomic(out_zip_path, |file| {

@@ -6,7 +6,9 @@ use muz_gates::{
     evaluate_static_gates_with_tracks,
 };
 use muz_graph::{GraphExecutor, StereoBuffer};
-use muz_interchange::{InterchangeError, export_dawproject, export_smf};
+use muz_interchange::{
+    DawProjectOptions, InterchangeError, export_dawproject_performed, export_smf_performed,
+};
 use muz_kernels::{
     GainKernel, StudioSynthKernel, builtin_device_specs, instantiate_kernel, write_wav_stereo,
     write_wavpack_stereo,
@@ -35,8 +37,8 @@ use muz_score::{CompiledWorkspace, ScoreEvent, compile_target};
 use muz_syntax::format_source;
 use muz_types::{
     AudioEdge, BusBinding, DeviceCategory, DeviceInstanceSpec, DeviceSpec, Diagnostic,
-    DiagnosticSeverity, FidelitySeverity, GateMetric, GateRule, GateSeverity, NodeId, ParamIdx,
-    ParamScale, SessionTopology, TrackBinding, VoiceMode,
+    DiagnosticSeverity, GateMetric, GateRule, GateSeverity, NodeId, ParamIdx, ParamScale,
+    SessionTopology, TrackBinding, VoiceMode,
 };
 #[cfg(test)]
 use muz_workspace::{
@@ -126,6 +128,9 @@ enum Command {
         out: PathBuf,
         #[arg(long)]
         strict: bool,
+        /// Render every track and embed the stems as muted audio tracks
+        #[arg(long)]
+        stems: bool,
     },
     /// Synthesize or warm cached vocal renders via configured JSON-stdio backend
     Vocals {
@@ -283,8 +288,13 @@ fn main() -> Result<()> {
             let msg = run_stems_with_buses(&path, out_dir.as_deref(), buses)?;
             println!("{msg}");
         }
-        Command::Dawproject { path, out, strict } => {
-            let msg = run_dawproject(&path, &out, strict)?;
+        Command::Dawproject {
+            path,
+            out,
+            strict,
+            stems,
+        } => {
+            let msg = run_dawproject(&path, &out, strict, stems)?;
             println!("{msg}");
         }
         Command::Vocals {
@@ -2050,7 +2060,7 @@ pub fn run_devices_inspect(alias_or_path: &str, json: bool) -> Result<String> {
     Ok(out.trim_end().to_owned())
 }
 
-pub fn run_dawproject(path: &Path, out: &Path, strict: bool) -> Result<String> {
+pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -> Result<String> {
     let ws = compile_or_report(path)?;
     let topo = ensure_renderable_topology(&ws);
     if let Some(parent) = out.parent()
@@ -2059,33 +2069,83 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool) -> Result<String> {
         std::fs::create_dir_all(parent)?;
     }
     let is_smf = out.extension().is_some_and(|e| e == "mid" || e == "midi");
+    if with_stems && is_smf {
+        bail!("`--stems` embeds audio and needs a `.dawproject` output");
+    }
     let res = if is_smf {
-        export_smf(&topo, &ws.parts, out, strict)
+        export_smf_performed(&topo, &ws.parts, &ws.part_performance, out, strict)
     } else {
-        let empty_stems = BTreeMap::new();
-        export_dawproject(&topo, &ws.parts, &empty_stems, out, strict)
+        let mut audio_stems = BTreeMap::new();
+        if with_stems {
+            let mut render_topo = topo.clone();
+            let (mut prepared, schedule) = prepare_graph_with_schedule(
+                &ws,
+                &mut render_topo,
+                DEFAULT_SAMPLE_RATE,
+                true,
+                false,
+                false,
+            )?;
+            prepared.executor.reserve_gestures(&schedule);
+            let mut stems: BTreeMap<String, StereoBuffer> = BTreeMap::new();
+            let _ = render_with_stem_cache(
+                &mut prepared,
+                &render_topo,
+                &schedule,
+                None,
+                false,
+                false,
+                Some(&mut stems),
+            )?;
+            drop(prepared);
+            audio_stems = stems
+                .into_iter()
+                .map(|(track_id, (l, r))| (track_id, (DEFAULT_SAMPLE_RATE, l, r)))
+                .collect();
+        }
+        let options = DawProjectOptions {
+            strict,
+            audio_stems: Some(&audio_stems),
+        };
+        export_dawproject_performed(&topo, &ws.parts, &ws.part_performance, &options, out)
     };
 
+    let print_issue = |issue: &muz_types::FidelityIssue| {
+        eprintln!(
+            "fidelity[{:?}:{}]: {}",
+            issue.severity, issue.code, issue.node_path
+        );
+    };
     match res {
-        Ok(report) => Ok(format!(
-            "exported `{}` -> {} (strict={}, {} fidelity record(s))",
-            topo.piece_name,
-            out.display(),
-            strict,
-            report.issues.len()
-        )),
-        Err(InterchangeError::StrictFidelityRejected(report)) => {
-            let mut non_exact = 0usize;
-            for issue in &report.issues {
-                if issue.severity != FidelitySeverity::Exact {
-                    non_exact += 1;
-                    eprintln!(
-                        "fidelity[{:?}:{}]: {}",
-                        issue.severity, issue.code, issue.node_path
-                    );
-                }
+        Ok(report) => {
+            let non_exact = report.non_exact();
+            for issue in &non_exact {
+                print_issue(issue);
             }
-            bail!("`--strict` interchange rejected {non_exact} non-exact fidelity issue(s)");
+            for issue in &report.outside_format {
+                eprintln!(
+                    "outside format[{:?}:{}]: {}",
+                    issue.severity, issue.code, issue.node_path
+                );
+            }
+            Ok(format!(
+                "exported `{}` -> {} (strict={}, {} non-exact fidelity issue(s), {} outside the format)",
+                topo.piece_name,
+                out.display(),
+                strict,
+                non_exact.len(),
+                report.outside_format.len()
+            ))
+        }
+        Err(InterchangeError::StrictFidelityRejected(report)) => {
+            let non_exact = report.non_exact();
+            for issue in &non_exact {
+                print_issue(issue);
+            }
+            bail!(
+                "`--strict` interchange rejected {} non-exact fidelity issue(s)",
+                non_exact.len()
+            );
         }
         Err(other) => bail!("interchange export failed: {other}"),
     }
