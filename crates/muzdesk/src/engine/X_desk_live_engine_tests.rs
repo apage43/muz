@@ -503,3 +503,98 @@ track ta = pa -> hold() -> [fx("fx.gain", { gain_db: 0dB, invert: false })] -> m
         "the restored state gets the knob's value again"
     );
 }
+
+// ---------------------------------------------------------------- verification variations
+
+#[test]
+fn X_desk_a_loop_wrap_continues_from_the_loop_start_state() {
+    let ws = compile("desk_live_held", HELD_PIECE);
+    let mut reference = loaded(&ws);
+    reference.worker.handle_cmd(EngineCmd::Play);
+    let continuous = take(&mut reference, 200_000);
+
+    let mut h = loaded(&ws);
+    // Loop the second bar: the pad's tied note sounds across both ends of the loop.
+    h.worker.handle_cmd(EngineCmd::SetLoop(Some(TickSpan {
+        start: ScoreTick(CANONICAL_PPQ * 4),
+        end: ScoreTick(CANONICAL_PPQ * 8),
+    })));
+    h.worker.handle_cmd(EngineCmd::SetLooping(true));
+    let (loop_start, loop_end) = h.worker.loop_frames.expect("loop set");
+    let (loop_start, loop_end) = (loop_start as usize, loop_end as usize);
+    h.worker.handle_cmd(EngineCmd::Play);
+    let played = take(&mut h, loop_end + 20_000);
+    assert_eq!(played[..loop_end], continuous[..loop_end]);
+    let worst = played[loop_end..]
+        .iter()
+        .zip(&continuous[loop_start..])
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        worst < 1e-6,
+        "the second pass sounds what the first did, held pad included (worst {worst})"
+    );
+}
+
+#[test]
+fn X_desk_a_kernel_panic_while_catching_up_to_a_seek_is_reported_not_fatal() {
+    let ws = compile("desk_live_held", HELD_PIECE);
+    let mut h = loaded(&ws);
+    let node = instrument_of(&h, "bass_trk");
+    let exec = h.worker.executor.as_mut().unwrap();
+    let _ = exec.replace_kernel(node, Box::new(Exploding(node)));
+    h.worker
+        .handle_cmd(EngineCmd::SeekTick(ScoreTick(CANONICAL_PPQ * 6)));
+    // Idle catch-up to the playhead renders the score without output, and fails there.
+    while h.worker.executor.is_some() && h.worker.idle_step() {}
+    assert!(
+        h.worker.executor.is_none(),
+        "the failed revision is retired"
+    );
+    let error = h.worker.telemetry.take_error().expect("reported");
+    assert!(error.contains("panicked"), "{error}");
+    // The engine keeps running (silence) and a play request does not bring it down.
+    h.worker.handle_cmd(EngineCmd::Play);
+    for _ in 0..4 {
+        h.worker.render_one_block();
+    }
+}
+
+#[test]
+fn X_desk_a_staged_revision_that_fails_names_its_own_device() {
+    let ws = compile("desk_live_held", HELD_PIECE);
+    let mut h = loaded(&ws);
+    h.worker.handle_cmd(EngineCmd::Play);
+    take(&mut h, 20_000);
+    // The reload adds a track with an insert, so its graph has nodes the playing one lacks.
+    let edited = HELD_PIECE.replace(
+        "track pad_trk",
+        "part lead in main : Mono { score { | c5:w | c5:w | c5:w | c5:w | } }\n\
+         track lead_trk = lead -> synth.studio() -> [fx(\"fx.gain\", { gain_db: 0dB, invert: false })] -> master @ -6.0dB\n\
+         track pad_trk",
+    );
+    let ws2 = compile("desk_live_held", &edited);
+    let mut next = prepared(&h, &ws2, 2);
+    let (node, path) = next
+        .topo
+        .devices
+        .iter()
+        .filter(|d| !h.worker.topo.devices.iter().any(|o| o.node_id == d.node_id))
+        .map(|d| (d.node_id, d.path.clone()))
+        .last()
+        .expect("a node only the reload has");
+    let exec = next.executor.as_mut().unwrap();
+    let _ = exec.replace_kernel(node, Box::new(Exploding(node)));
+    h.worker.swap_prepared(next);
+    assert!(h.worker.staged.is_some());
+    while h.worker.staged.is_some() {
+        h.worker.staged_step(Duration::from_millis(50));
+    }
+    let error = h.worker.telemetry.take_error().expect("reported");
+    assert!(error.contains(&format!("`{path}`")), "{error}");
+    assert!(
+        h.worker.playing && h.worker.executor.is_some(),
+        "the playing revision carries on"
+    );
+    take(&mut h, 2_000);
+}

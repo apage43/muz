@@ -200,11 +200,6 @@ pub fn compile_default_or_target(
 
 pub fn compile_embedded_centrifuge() -> CompiledWorkspace {
     compile_source_str("examples/centrifuge_band.mz", EMBEDDED_CENTRIFUGE)
-        .or_else(|_| {
-            // Compatibility bridge until `check` top-level syntax lands from `lang-parity`.
-            let compat = EMBEDDED_CENTRIFUGE.replace("\ncheck ", "\ngate ");
-            compile_source_str("examples/centrifuge_band.mz", &compat)
-        })
         .expect("embedded examples/centrifuge_band.mz must compile cleanly")
 }
 
@@ -581,6 +576,8 @@ impl std::fmt::Debug for PreparedRevision {
 /// Previous revision held briefly across `REVISION_CROSSFADE_FRAMES` (~10.67 ms) so
 /// hot-swapping mid-playback has zero dropout and zero click, then retired off-thread.
 struct FadingRevision {
+    /// The outgoing revision's topology, which names the devices of its executor.
+    topo: SessionTopology,
     executor: Option<GraphExecutor>,
     plugins: Option<u64>,
     schedule: GestureSchedule,
@@ -1354,13 +1351,6 @@ fn open_cpal_sink(
     Ok((stream, out_rate, dev_name))
 }
 
-/// Dedicated background loader & reaper thread owning every revision's hosted plugins.
-///
-/// Builds new revisions through the shared render pipeline (topology, performed events,
-/// SFZ/FLAC sample decoding, DSP/CLAP kernel instantiation, `GraphExecutor`), reactivates
-/// plugins that asked for a restart, and retires old revisions (`GraphExecutor` drop,
-/// then the plugins) completely off the audio producer thread.
-#[allow(clippy::too_many_arguments)]
 /// A revision built for the live engine, before the loader files its plugin session.
 struct BuiltRevision {
     topo: SessionTopology,
@@ -1508,6 +1498,12 @@ fn build_revision(
     }
 }
 
+/// Dedicated background loader & reaper thread owning every revision's hosted plugins.
+///
+/// Builds new revisions through the shared render pipeline (topology, performed events,
+/// SFZ/FLAC sample decoding, DSP/CLAP kernel instantiation, `GraphExecutor`), reactivates
+/// plugins that asked for a restart, and retires old revisions (`GraphExecutor` drop,
+/// then the plugins) completely off the audio producer thread.
 #[allow(clippy::too_many_arguments)]
 fn run_loader_reaper_thread(
     loader_rx: mpsc::Receiver<LoaderMsg>,
@@ -1935,6 +1931,7 @@ impl EngineWorker {
 
         if should_crossfade {
             self.fading_out = Some(FadingRevision {
+                topo: std::mem::take(&mut self.topo),
                 executor: old_executor,
                 plugins: old_plugins,
                 schedule: old_schedule,
@@ -2147,10 +2144,10 @@ impl EngineWorker {
             Ok(false) => {}
             Err(error) => {
                 if let Some((prep, _)) = self.staged.take() {
+                    self.telemetry
+                        .report(live_fault_message(&error, &prep.topo));
                     self.retire_off_thread(prep.executor, prep.plugins);
                 }
-                self.telemetry
-                    .report(live_fault_message(&error, &self.topo));
             }
         }
         true
@@ -2953,8 +2950,7 @@ impl EngineWorker {
                         }
                         // The outgoing revision broke; the new one carries on alone.
                         Err(error) => {
-                            self.telemetry
-                                .report(live_fault_message(&error, &self.topo));
+                            self.telemetry.report(live_fault_message(&error, &old.topo));
                             old.xfade_pos = old.xfade_len;
                         }
                     }
