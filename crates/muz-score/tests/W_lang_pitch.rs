@@ -93,7 +93,7 @@ fn sharp_and_flat_spellings_cross_the_octave_boundary_when_evaluated() {
     };
     let midi = |v: &Value| match v {
         Value::Num { value, .. } => *value,
-        Value::Pattern(p) => p.notes[0].midi_or_default(),
+        Value::Pattern(p) => p.notes[0].midi_in_key(None),
         other => panic!("{other:?}"),
     };
     let got: Vec<f64> = xs.iter().map(midi).collect();

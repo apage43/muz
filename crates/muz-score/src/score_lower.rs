@@ -25,6 +25,12 @@
 //! (`_4` by default) is the octave of the root; higher steps stack above it.
 //! `#` and `b` raise or lower the result by a semitone. The bass of a slash
 //! chord is not used. A degree note where no chord is active is an error.
+//!
+//! A pattern value keeps its degree notes until it is placed, so
+//! `m.transpose(12st)` moves each resolved degree pitch by an octave. Read
+//! before placement (`notes(m)`, `map_notes`, guards), a degree note has no
+//! chord and is the step of the piece's key (C major with no `key`): `^3` in A
+//! minor is C. A note record handed back with that same pitch keeps its degree.
 
 use crate::binding::{BindIssue, nearest};
 use crate::eval::{EvalError, PatternNote, PatternVal};
@@ -506,17 +512,15 @@ pub(crate) fn place(pat: &PatternVal, pl: &Placement) -> Placed {
             degree,
             accidental,
             octave,
+            shift_st,
         } = n.pitch
         {
             match pl.spine.chord_at(pl.part, at) {
                 Some(chord) => {
-                    n.pitch = PitchSpec::Midi(degree_midi(
-                        chord,
-                        pl.spine.key_at(at),
-                        degree,
-                        accidental,
-                        octave,
-                    ))
+                    n.pitch = PitchSpec::Midi(
+                        degree_midi(chord, pl.spine.key_at(at), degree, accidental, octave)
+                            + shift_st,
+                    )
                 }
                 None => {
                     out.chordless.push(at);

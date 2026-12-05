@@ -104,6 +104,10 @@ pub enum PitchSpec {
         degree: i8,
         accidental: i8,
         octave: i8,
+        /// Semitones added to the resolved pitch: a `.transpose` applied to
+        /// the pattern before it was placed.
+        #[serde(default)]
+        shift_st: f64,
     },
 }
 
@@ -201,8 +205,10 @@ impl ScoreEvent {
                             degree,
                             accidental,
                             octave,
+                            shift_st,
                         } => {
                             mix(&[4, degree as u8, accidental as u8, octave as u8]);
+                            mix(&shift_st.to_bits().to_le_bytes());
                         }
                     }
                     mix(&t.velocity.to_bits().to_le_bytes());
@@ -257,13 +263,15 @@ pub fn resolve_pitch(
             degree,
             accidental,
             octave,
+            shift_st,
         } => {
             let chord = spine
                 .chord_at(part_id, tick)
                 .ok_or("no active chord at tick")?;
-            Ok(score_lower::degree_midi(
-                chord, spine.key, degree, accidental, octave,
-            ))
+            Ok(
+                score_lower::degree_midi(chord, spine.key_at(tick), degree, accidental, octave)
+                    + shift_st,
+            )
         }
     }
 }

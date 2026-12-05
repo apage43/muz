@@ -466,22 +466,42 @@ pub struct PatternNote {
 }
 
 impl PatternNote {
-    pub fn midi_or_default(&self) -> f64 {
+    /// The note's pitch as a MIDI note number. Before placement a `^n` degree
+    /// note has no chord, so it is read as a step of `key`, the piece's key
+    /// (C major when the piece declares none): `^3` in A minor is C.
+    pub fn midi_in_key(&self, key: Option<muz_types::KeySignature>) -> f64 {
         match self.pitch {
             PitchSpec::Midi(m) => m,
             PitchSpec::ChordDegree { degree, octave } => {
                 ((octave as i32 + 1) * 12 + (degree as i32) * 2) as f64
             }
-            // Before placement a degree has no chord; read it in C major.
             PitchSpec::Degree {
                 degree,
                 accidental,
                 octave,
-            } => muz_types::KeySignature {
-                root: muz_types::PitchClass::C,
-                mode: muz_types::KeyMode::Major,
+                shift_st,
+            } => {
+                key.unwrap_or(muz_types::KeySignature {
+                    root: muz_types::PitchClass::C,
+                    mode: muz_types::KeyMode::Major,
+                })
+                .degree_to_midi(degree as i16 - 1, accidental, octave)
+                    + shift_st
             }
-            .degree_to_midi(degree as i16 - 1, accidental, octave),
+        }
+    }
+
+    /// Moves the note by `semitones`. A `^n` degree note stays a degree note
+    /// and keeps following the chord where it is placed, moved by `semitones`.
+    pub fn transpose(&mut self, semitones: f64) {
+        match &mut self.pitch {
+            PitchSpec::Midi(m) => *m += semitones,
+            PitchSpec::Degree { shift_st, .. } => *shift_st += semitones,
+            // Pattern values never hold a chord-member index (a sketch
+            // coordinate): the evaluator reads a written `^n` as `Degree`.
+            PitchSpec::ChordDegree { .. } => {
+                debug_assert!(false, "a pattern note holds a sketch chord index")
+            }
         }
     }
 
@@ -489,7 +509,9 @@ impl PatternNote {
         self.at_ticks + ((self.dur_ticks as f64) * (self.gate as f64)).round() as i64
     }
 
-    pub fn to_record(&self) -> Value {
+    /// The note as a record; a degree note's `pitch` is read in `key` (see
+    /// [`PatternNote::midi_in_key`]).
+    pub fn to_record_in_key(&self, key: Option<muz_types::KeySignature>) -> Value {
         let mut m = BTreeMap::new();
         m.insert(
             "at".into(),
@@ -508,7 +530,7 @@ impl PatternNote {
         m.insert(
             "pitch".into(),
             Value::Num {
-                value: self.midi_or_default(),
+                value: self.midi_in_key(key),
                 dim: DimHint::Pitch,
             },
         );
@@ -594,11 +616,15 @@ impl PatternNote {
     /// Reads a note record returned to `callee` (`map_notes`, `from_notes`,
     /// ...). Fields it does not give keep the values of `fallback`. A field
     /// notes do not have, or a value of the wrong kind or dimension, is an
-    /// error: `{ keyswitch: 24 }` used to be ignored without a word.
+    /// error: `{ keyswitch: 24 }` used to be ignored without a word. A degree
+    /// note of `fallback` whose record comes back with the pitch it was read
+    /// as in `key` stays a degree note, so it still follows the chord where
+    /// it is placed.
     pub fn from_record(
         rec: &BTreeMap<String, Value>,
         fallback: Option<&Self>,
         callee: &str,
+        key: Option<muz_types::KeySignature>,
     ) -> Result<Self, EvalErrorKind> {
         let mut out = fallback.cloned().unwrap_or(Self {
             at_ticks: 0,
@@ -670,7 +696,12 @@ impl PatternNote {
             let Some(midi) = midi else {
                 return Err(wrong_kind("pitch", "a pitch or a MIDI note number", v));
             };
-            out.pitch = PitchSpec::Midi(midi);
+            let unchanged_degree = fallback.is_some_and(|f| {
+                matches!(f.pitch, PitchSpec::Degree { .. }) && f.midi_in_key(key) == midi
+            });
+            if !unchanged_degree {
+                out.pitch = PitchSpec::Midi(midi);
+            }
         }
         for field in ["velocity", "vel"] {
             if let Some(v) = given(field) {
@@ -1693,6 +1724,11 @@ impl Evaluator {
         }
     }
 
+    /// The key a degree note is read in before it is placed: the piece's key.
+    pub fn unplaced_key(&self) -> Option<muz_types::KeySignature> {
+        self.spine.as_ref().and_then(|s| s.key)
+    }
+
     pub fn current_bpm(&self) -> f64 {
         self.spine
             .as_ref()
@@ -1858,7 +1894,10 @@ impl Evaluator {
             Value::Pattern(p) => match field {
                 "span" => Ok(Value::ticks(p.span_ticks)),
                 "notes" => Ok(Value::list(
-                    p.notes.iter().map(PatternNote::to_record).collect(),
+                    p.notes
+                        .iter()
+                        .map(|n| n.to_record_in_key(self.unplaced_key()))
+                        .collect(),
                 )),
                 _ => {
                     // A part or track id followed by a kit pad name is a routing
@@ -1890,7 +1929,10 @@ impl Evaluator {
                 match self.part_patterns_by_name.get(&prefix) {
                     Some(p) if field == "span" => Ok(Value::ticks(p.span_ticks)),
                     Some(p) if field == "notes" => Ok(Value::list(
-                        p.notes.iter().map(PatternNote::to_record).collect(),
+                        p.notes
+                            .iter()
+                            .map(|n| n.to_record_in_key(self.unplaced_key()))
+                            .collect(),
                     )),
                     _ => Ok(Value::Str(format!("{prefix}.{field}"))),
                 }
@@ -2982,9 +3024,7 @@ impl Evaluator {
                     )?;
                     let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
-                        if let PitchSpec::Midi(m) = &mut n.pitch {
-                            *m += st;
-                        }
+                        n.transpose(st);
                     }
                     Ok(Value::Pattern(p_rc))
                 }
@@ -3117,10 +3157,18 @@ impl Evaluator {
                     let orig_span = p_rc.span_ticks;
                     let mut mapped = Vec::with_capacity(p_rc.notes.len());
                     for n in &p_rc.notes {
-                        let res = self.invoke_callback(func.clone(), vec![n.to_record()])?;
+                        let res = self.invoke_callback(
+                            func.clone(),
+                            vec![n.to_record_in_key(self.unplaced_key())],
+                        )?;
                         match res {
                             Value::Record(rec) => {
-                                match PatternNote::from_record(&rec, Some(n), "pattern.map_notes") {
+                                match PatternNote::from_record(
+                                    &rec,
+                                    Some(n),
+                                    "pattern.map_notes",
+                                    self.unplaced_key(),
+                                ) {
                                     Ok(note) => mapped.push(note),
                                     Err(kind) => return self.fail(kind),
                                 }
@@ -3149,7 +3197,10 @@ impl Evaluator {
                     let orig_span = p_rc.span_ticks;
                     let mut out = Vec::new();
                     for n in &p_rc.notes {
-                        let res = self.invoke_callback(func.clone(), vec![n.to_record()])?;
+                        let res = self.invoke_callback(
+                            func.clone(),
+                            vec![n.to_record_in_key(self.unplaced_key())],
+                        )?;
                         match res {
                             Value::List(items) => {
                                 for it in items.iter() {
@@ -3159,6 +3210,7 @@ impl Evaluator {
                                                 rec,
                                                 Some(n),
                                                 "pattern.flat_map_notes",
+                                                self.unplaced_key(),
                                             ) {
                                                 Ok(note) => out.push(note),
                                                 Err(kind) => return self.fail(kind),
@@ -3180,6 +3232,7 @@ impl Evaluator {
                                 &rec,
                                 Some(n),
                                 "pattern.flat_map_notes",
+                                self.unplaced_key(),
                             ) {
                                 Ok(note) => out.push(note),
                                 Err(kind) => return self.fail(kind),
@@ -3209,7 +3262,10 @@ impl Evaluator {
                     let orig_span = p_rc.span_ticks;
                     let mut out = Vec::new();
                     for n in &p_rc.notes {
-                        let kept = self.invoke_callback(func.clone(), vec![n.to_record()])?;
+                        let kept = self.invoke_callback(
+                            func.clone(),
+                            vec![n.to_record_in_key(self.unplaced_key())],
+                        )?;
                         let keep = self.condition("pattern.filter_notes", kept)?;
                         if keep {
                             out.push(n.clone());
@@ -3241,7 +3297,10 @@ impl Evaluator {
                 }
                 "span" => Ok(Value::ticks(p_rc.span_ticks)),
                 "notes" => Ok(Value::list(
-                    p_rc.notes.iter().map(PatternNote::to_record).collect(),
+                    p_rc.notes
+                        .iter()
+                        .map(|n| n.to_record_in_key(self.unplaced_key()))
+                        .collect(),
                 )),
                 other => Err(format!("pattern method `{other}` is not implemented")),
             },
@@ -3773,7 +3832,9 @@ impl Evaluator {
             }
             "has" => {
                 let ok = match (pos.first(), pos.get(1)) {
-                    (Some(v), Some(Value::Str(k))) => lenient_field(v, k).is_some(),
+                    (Some(v), Some(Value::Str(k))) => {
+                        lenient_field(v, k, self.unplaced_key()).is_some()
+                    }
                     (Some(Value::List(xs)), Some(Value::Num { value, .. })) => {
                         let i = value.round() as i64;
                         let i = if i < 0 { i + xs.len() as i64 } else { i };
@@ -3786,7 +3847,9 @@ impl Evaluator {
             "get" => {
                 let def = pos.get(2).cloned().unwrap_or(Value::Null);
                 let val = match (pos.first(), pos.get(1)) {
-                    (Some(v), Some(Value::Str(k))) => lenient_field(v, k).unwrap_or(def),
+                    (Some(v), Some(Value::Str(k))) => {
+                        lenient_field(v, k, self.unplaced_key()).unwrap_or(def)
+                    }
                     (Some(Value::List(xs)), Some(Value::Num { value, .. })) => {
                         let i = value.round() as i64;
                         let i = if i < 0 { i + xs.len() as i64 } else { i };
@@ -5074,7 +5137,10 @@ impl Evaluator {
             "notes" => {
                 if let Some(Value::Pattern(p)) = pos.first() {
                     return Ok(Value::list(
-                        p.notes.iter().map(PatternNote::to_record).collect(),
+                        p.notes
+                            .iter()
+                            .map(|n| n.to_record_in_key(self.unplaced_key()))
+                            .collect(),
                     ));
                 }
                 return Ok(Value::list(Vec::new()));
@@ -5090,7 +5156,7 @@ impl Evaluator {
                             let kind = wrong_type(name, "notes", "a list of note records", x);
                             return self.fail(kind);
                         };
-                        let mut n = match PatternNote::from_record(rec, None, "from_notes") {
+                        let mut n = match PatternNote::from_record(rec, None, "from_notes", None) {
                             Ok(n) => n,
                             Err(kind) => return self.fail(kind),
                         };
@@ -7184,6 +7250,7 @@ impl Evaluator {
                 degree: *degree,
                 accidental: *accidental,
                 octave: *octave,
+                shift_st: 0.0,
             },
         };
         let articulation = ann.articulations.join("+");
@@ -7339,14 +7406,18 @@ fn curve_points_value(c: &CurveVal) -> Value {
 /// `value.field` when the value has that field, for the lenient `has` and
 /// `get`: records, imported modules, a curve's `points` and a pattern's
 /// `span` and `notes`. Any other value has no fields.
-fn lenient_field(value: &Value, field: &str) -> Option<Value> {
+fn lenient_field(
+    value: &Value,
+    field: &str,
+    key: Option<muz_types::KeySignature>,
+) -> Option<Value> {
     match value {
         Value::Record(m) | Value::Module(m) => m.get(field).cloned(),
         Value::Curve(c) if field == "points" => Some(curve_points_value(c)),
         Value::Pattern(p) => match field {
             "span" => Some(Value::ticks(p.span_ticks)),
             "notes" => Some(Value::list(
-                p.notes.iter().map(PatternNote::to_record).collect(),
+                p.notes.iter().map(|n| n.to_record_in_key(key)).collect(),
             )),
             _ => None,
         },

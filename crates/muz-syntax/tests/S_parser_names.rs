@@ -25,22 +25,15 @@ fn let_value<'a>(out: &'a ParseOutput, name: &str) -> &'a ExprKind {
 }
 
 #[test]
-fn binding_a_pitch_shaped_name_is_one_clear_diagnostic() {
-    let out = p("let F1 = [1, 2]\nlet G2 = [3]\nlet B1 = [4]\nlet ok = 1\n");
-    assert_eq!(
-        codes(&out),
-        vec!["E0132", "E0132", "E0132"],
-        "{:?}",
-        out.diagnostics
-    );
+fn binding_a_pitch_spelling_that_is_not_an_identifier_is_one_clear_diagnostic() {
+    // Identifier-shaped pitch words are names in binding position (see
+    // `W_lang_binding_names.rs`); a spelling with `#` cannot be one.
+    let out = p("let F#1 = [1, 2]\nlet ok = 1\n");
+    assert_eq!(codes(&out), vec!["E0132"], "{:?}", out.diagnostics);
     assert!(out.diagnostics[0].message.contains("pitch literal"));
     assert_eq!(out.diagnostics[0].span.start, 4);
-    assert_eq!(out.file.items.len(), 4, "declarations still parse");
-    // Section names in `form` follow the same rule, without a per-token cascade.
-    let out = p("form A1:4 A2:4\n");
-    assert_eq!(codes(&out), vec!["E0132", "E0132"], "{:?}", out.diagnostics);
-    // Function and parameter names too.
-    let out = p("fn f(C4) = 1\n");
+    assert_eq!(out.file.items.len(), 2, "declarations still parse");
+    let out = p("fn f(C#4) = 1\n");
     assert_eq!(codes(&out), vec!["E0132"]);
 }
 

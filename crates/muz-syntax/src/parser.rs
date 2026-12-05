@@ -81,10 +81,22 @@ pub fn check_extension_and_legacy_guard(path: &str, src: &str) -> Vec<Diagnostic
 }
 
 /// Parses a `.mz` source file into a lossless CST, typed AST, and diagnostics.
+///
+/// Lexing is binding-aware: an uppercase pitch-shaped word such as `F1` or
+/// `Bb3` written in a binding position (`let F1 = ...`, a parameter, a part)
+/// is a name, and every other `F1` in the file's expressions is that name too
+/// (an unbound one still reads as the pitch, like a lowercase `f1`). Such a
+/// file is parsed twice: once to find those names, once with them.
 pub fn parse(path: &str, src: &str) -> ParseOutput {
     let mut diagnostics = check_extension_and_legacy_guard(path, src);
     let mut parser = Parser::new(path, src);
-    let file = parser.parse_source_file();
+    let mut file = parser.parse_source_file();
+    if !parser.pitch_shaped_bindings.is_empty() {
+        let names = std::mem::take(&mut parser.pitch_shaped_bindings);
+        parser = Parser::new(path, src);
+        parser.name_words = names;
+        file = parser.parse_source_file();
+    }
     diagnostics.extend(std::mem::take(&mut parser.diagnostics));
     let cst = parser.finish_root();
     ParseOutput {
@@ -124,6 +136,11 @@ struct Parser<'a> {
     modal_errors_left: u32,
     /// An end-of-file error has been reported (see `eof_error_already_reported`).
     eof_reported: bool,
+    /// Uppercase pitch-shaped words (`F1`, `Bb3`) this file binds as names; they lex as
+    /// identifiers in normal mode. Score, drums and harmony text is not affected.
+    name_words: std::collections::BTreeSet<String>,
+    /// Uppercase pitch-shaped words met in a binding position during this pass.
+    pitch_shaped_bindings: std::collections::BTreeSet<String>,
 }
 
 /// Maximum diagnostics reported from one `score` or `drums` block.
@@ -151,6 +168,8 @@ impl<'a> Parser<'a> {
             allow_prefix_cmp: false,
             modal_errors_left: u32::MAX,
             eof_reported: false,
+            name_words: Default::default(),
+            pitch_shaped_bindings: Default::default(),
         }
     }
 
@@ -564,7 +583,9 @@ impl<'a> Parser<'a> {
 
         // Uppercase scientific pitch literal in normal mode (e.g. `G3`, `F5`, `F#4`, `Bb3`)
         if matches!(bytes[0], b'A'..=b'G') {
-            if let Some(len) = scan_uppercase_pitch_lit(rem) {
+            if let Some(len) = scan_uppercase_pitch_lit(rem)
+                && !self.name_words.contains(&rem[..len])
+            {
                 return Some((SyntaxKind::PitchLit, &rem[..len], start, start + len));
             }
         }
@@ -895,9 +916,11 @@ impl<'a> Parser<'a> {
     }
 
     /// Expects a name in a binding position (let, fn, parameter, part, track, bus, asset,
-    /// patch, node, section, alias). Contextual keywords are accepted; reserved keywords and
-    /// uppercase pitch literals such as `F1` get one diagnostic and are still consumed as the
-    /// name so the declaration parses on without a cascade.
+    /// patch, node, section, alias). Contextual keywords are accepted, and so is an
+    /// identifier-shaped uppercase pitch word such as `F1` or `Bb3`: it is a name, and the
+    /// file is reparsed so its uses are names too (see [`parse`]). Reserved keywords and
+    /// pitch spellings that are not identifiers (`F#1`) get one diagnostic and are still
+    /// consumed as the name so the declaration parses on without a cascade.
     fn expect_binding_name(&mut self, what: &str) -> Option<Ident> {
         self.consume_trivia();
         let Some((kind, text, start, end)) = self.scan_normal_at(self.pos) else {
@@ -907,7 +930,9 @@ impl<'a> Parser<'a> {
             start: start as u32,
             end: end as u32,
         };
-        if kind == SyntaxKind::PitchLit {
+        if kind == SyntaxKind::PitchLit && text.bytes().all(is_ident_continue) {
+            self.pitch_shaped_bindings.insert(text.to_owned());
+        } else if kind == SyntaxKind::PitchLit {
             self.error(
                 "E0132",
                 span,

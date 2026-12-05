@@ -29,7 +29,7 @@ const CASES: &[(&str, &str, &str)] = &[
     ("E0120", "t.mz", "gate vocal: range(G3..F5)\n"),
     ("E0130", "t.mz", "let s = \"open\nlet t = 1\n"),
     ("E0131", "t.mz", "fn f() {\n  1\n"),
-    ("E0132", "t.mz", "let G2 = 1\n"),
+    ("E0132", "t.mz", "let G#2 = 1\n"),
     ("E0133", "t.mz", "let with = 1\n"),
     ("E0134", "t.mz", "let r = { 36: \"kick\" }\n"),
     ("E0135", "t.mz", "let x = <= 3\n"),
