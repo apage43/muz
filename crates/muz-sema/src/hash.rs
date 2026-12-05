@@ -189,12 +189,16 @@ pub fn fingerprint_of<T: Serialize + ?Sized>(tag: &str, value: &T, anchor: u32) 
 
 /// A `serde::Serializer` that hashes instead of encoding.
 ///
-/// Every value is framed by a type tag and every compound by an end marker, so distinct
-/// trees cannot produce one byte stream. Values inside a `ByteSpan` struct go to the
-/// layout hasher instead of the semantic one.
+/// Every value is framed by a type tag, every variant by its index and every compound by
+/// an end marker, so distinct trees of one type cannot produce one byte stream. Type and
+/// field names are left out: the static type of the tree fixes them. Values inside a
+/// `ByteSpan` struct go to the layout stream instead of the semantic one.
 struct Walker {
-    sem: Sha256,
-    layout: DefaultHasher,
+    /// The semantic byte stream, hashed once at the end: the walk writes a few bytes at a
+    /// time, and feeding those to a hasher one by one cost more than the walk itself.
+    sem: Vec<u8>,
+    /// Span offsets relative to the anchor, hashed once at the end.
+    layout: Vec<u8>,
     anchor: i64,
     collect: bool,
     reads: BTreeSet<String>,
@@ -208,12 +212,12 @@ const END: u8 = 0xFE;
 
 impl Walker {
     fn new(tag: &str, anchor: u32, collect: bool) -> Self {
-        let mut sem = Sha256::new();
-        sem.update(tag.as_bytes());
-        sem.update([0]);
+        let mut sem = Vec::with_capacity(1024);
+        sem.extend_from_slice(tag.as_bytes());
+        sem.push(0);
         Self {
             sem,
-            layout: DefaultHasher::new(),
+            layout: Vec::with_capacity(256),
             anchor: i64::from(anchor),
             collect,
             reads: BTreeSet::new(),
@@ -223,30 +227,39 @@ impl Walker {
     }
 
     fn finish(self) -> Fingerprint {
-        let digest = self.sem.finalize();
+        // SipHash over the whole stream; the hash keys memo entries inside one process.
+        let hash = |bytes: &[u8]| {
+            let mut h = DefaultHasher::new();
+            h.write(bytes);
+            h.finish()
+        };
         Fingerprint {
-            semantic_hash: SemanticHash(u64::from_le_bytes(digest[..8].try_into().unwrap())),
+            semantic_hash: SemanticHash(hash(&self.sem)),
             reads: self.reads,
-            layout: self.layout.finish(),
+            layout: hash(&self.layout),
         }
     }
 
     fn tag(&mut self, t: u8) {
-        self.sem.update([t]);
+        self.sem.push(t);
     }
 
     fn name(&mut self, s: &str) {
-        self.sem.update((s.len() as u32).to_le_bytes());
-        self.sem.update(s.as_bytes());
+        self.sem.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        self.sem.extend_from_slice(s.as_bytes());
     }
 
     fn int(&mut self, t: u8, v: i128) {
         if self.in_span {
             // Span offsets: only their position relative to the anchor matters.
-            self.layout.write_i128(v - i128::from(self.anchor));
-        } else {
+            self.layout
+                .extend_from_slice(&(v - i128::from(self.anchor)).to_le_bytes());
+        } else if let Ok(v) = i64::try_from(v) {
             self.tag(t);
-            self.sem.update(v.to_le_bytes());
+            self.sem.extend_from_slice(&v.to_le_bytes());
+        } else {
+            self.tag(t | 0x80);
+            self.sem.extend_from_slice(&v.to_le_bytes());
         }
     }
 }
@@ -323,22 +336,22 @@ impl ser::Serializer for &mut Walker {
     }
     fn serialize_u128(self, v: u128) -> R {
         self.tag(3);
-        self.sem.update(v.to_le_bytes());
+        self.sem.extend_from_slice(&v.to_le_bytes());
         Ok(())
     }
     fn serialize_f32(self, v: f32) -> R {
         self.tag(4);
-        self.sem.update(v.to_bits().to_le_bytes());
+        self.sem.extend_from_slice(&v.to_bits().to_le_bytes());
         Ok(())
     }
     fn serialize_f64(self, v: f64) -> R {
         self.tag(5);
-        self.sem.update(v.to_bits().to_le_bytes());
+        self.sem.extend_from_slice(&v.to_bits().to_le_bytes());
         Ok(())
     }
     fn serialize_char(self, v: char) -> R {
         self.tag(6);
-        self.sem.update(u32::from(v).to_le_bytes());
+        self.sem.extend_from_slice(&u32::from(v).to_le_bytes());
         Ok(())
     }
     fn serialize_str(self, v: &str) -> R {
@@ -351,8 +364,8 @@ impl ser::Serializer for &mut Walker {
     }
     fn serialize_bytes(self, v: &[u8]) -> R {
         self.tag(8);
-        self.sem.update((v.len() as u64).to_le_bytes());
-        self.sem.update(v);
+        self.sem.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        self.sem.extend_from_slice(v);
         Ok(())
     }
     fn serialize_none(self) -> R {
@@ -372,15 +385,13 @@ impl ser::Serializer for &mut Walker {
         self.name(name);
         Ok(())
     }
-    fn serialize_unit_variant(self, name: &'static str, index: u32, _variant: &'static str) -> R {
+    fn serialize_unit_variant(self, _name: &'static str, index: u32, _variant: &'static str) -> R {
         self.tag(13);
-        self.name(name);
-        self.sem.update(index.to_le_bytes());
+        self.sem.extend_from_slice(&index.to_le_bytes());
         Ok(())
     }
-    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, name: &'static str, value: &T) -> R {
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _name: &'static str, value: &T) -> R {
         self.tag(14);
-        self.name(name);
         value.serialize(self)
     }
     fn serialize_newtype_variant<T: Serialize + ?Sized>(
@@ -391,8 +402,7 @@ impl ser::Serializer for &mut Walker {
         value: &T,
     ) -> R {
         self.tag(15);
-        self.name(name);
-        self.sem.update(index.to_le_bytes());
+        self.sem.extend_from_slice(&index.to_le_bytes());
         self.ident_next = name == "ExprKind" && variant == "Ident";
         let r = value.serialize(&mut *self);
         self.ident_next = false;
@@ -406,21 +416,19 @@ impl ser::Serializer for &mut Walker {
         self.tag(17);
         Ok(self)
     }
-    fn serialize_tuple_struct(self, name: &'static str, _len: usize) -> Result<Self, HashError> {
+    fn serialize_tuple_struct(self, _name: &'static str, _len: usize) -> Result<Self, HashError> {
         self.tag(18);
-        self.name(name);
         Ok(self)
     }
     fn serialize_tuple_variant(
         self,
-        name: &'static str,
+        _name: &'static str,
         index: u32,
         _variant: &'static str,
         _len: usize,
     ) -> Result<Self, HashError> {
         self.tag(19);
-        self.name(name);
-        self.sem.update(index.to_le_bytes());
+        self.sem.extend_from_slice(&index.to_le_bytes());
         Ok(self)
     }
     fn serialize_map(self, _len: Option<usize>) -> Result<Self, HashError> {
@@ -432,20 +440,18 @@ impl ser::Serializer for &mut Walker {
             self.in_span = true;
         } else {
             self.tag(21);
-            self.name(name);
         }
         Ok(self)
     }
     fn serialize_struct_variant(
         self,
-        name: &'static str,
+        _name: &'static str,
         index: u32,
         _variant: &'static str,
         _len: usize,
     ) -> Result<Self, HashError> {
         self.tag(22);
-        self.name(name);
-        self.sem.update(index.to_le_bytes());
+        self.sem.extend_from_slice(&index.to_le_bytes());
         Ok(self)
     }
 }
@@ -516,10 +522,7 @@ impl SerializeMap for &mut Walker {
 impl SerializeStruct for &mut Walker {
     type Ok = ();
     type Error = HashError;
-    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> R {
-        if !self.in_span {
-            self.name(key);
-        }
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _key: &'static str, value: &T) -> R {
         value.serialize(&mut **self)
     }
     fn skip_field(&mut self, key: &'static str) -> R {
@@ -542,8 +545,7 @@ impl SerializeStruct for &mut Walker {
 impl SerializeStructVariant for &mut Walker {
     type Ok = ();
     type Error = HashError;
-    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> R {
-        self.name(key);
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _key: &'static str, value: &T) -> R {
         value.serialize(&mut **self)
     }
     fn end(self) -> R {
