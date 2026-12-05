@@ -27,30 +27,46 @@ pub fn check_extension_and_legacy_guard(path: &str, src: &str) -> Vec<Diagnostic
                 .to_owned(),
         });
     }
-    for (needle, msg) in [
-        (
-            "phrase(\"",
-            "legacy string `phrase(\"...\")` is replaced by typed `score { | ... | }` blocks in `.mz`",
-        ),
-        (
-            "drum_grid(\"",
-            "legacy string `drum_grid(\"...\")` is replaced by typed `drums { | ... | }` blocks in `.mz`",
-        ),
-    ] {
-        let mut search_from = 0;
-        while let Some(rel) = src[search_from..].find(needle) {
-            let offset = search_from + rel;
+    // Work on the token stream so comments, string contents and user functions whose names
+    // merely end in `phrase` are never flagged.
+    let lexer = Parser::new(path, src);
+    let mut toks: Vec<(SyntaxKind, &str, usize, usize)> = Vec::new();
+    let mut pos = 0;
+    loop {
+        let start = lexer.peek_non_trivia_from(pos);
+        let Some(tok) = lexer.scan_normal_at(start) else {
+            break;
+        };
+        pos = tok.3;
+        toks.push(tok);
+    }
+    for (i, &(kind, text, start, _)) in toks.iter().enumerate() {
+        let msg = match text {
+            "phrase" => {
+                "legacy string `phrase(\"...\")` is replaced by typed `score { | ... | }` blocks in `.mz`"
+            }
+            "drum_grid" => {
+                "legacy string `drum_grid(\"...\")` is replaced by typed `drums { | ... | }` blocks in `.mz`"
+            }
+            _ => continue,
+        };
+        let after_dot = i > 0 && toks[i - 1].0 == SyntaxKind::Dot;
+        let is_legacy_call = kind == SyntaxKind::Ident
+            && !after_dot
+            && toks.get(i + 1).is_some_and(|t| t.0 == SyntaxKind::LParen)
+            && toks.get(i + 2).is_some_and(|t| t.0 == SyntaxKind::StringLit);
+        if is_legacy_call {
+            let string_start = toks[i + 2].2;
             out.push(Diagnostic {
                 code: "E0002".to_owned(),
                 severity: DiagnosticSeverity::Error,
                 file: path.to_owned(),
                 span: ByteSpan {
-                    start: offset as u32,
-                    end: (offset + needle.len()) as u32,
+                    start: start as u32,
+                    end: (string_start + 1) as u32,
                 },
                 message: msg.to_owned(),
             });
-            search_from = offset + needle.len();
         }
     }
     out
@@ -141,6 +157,16 @@ impl<'a> Parser<'a> {
     }
 
     fn push_token(&mut self, kind: SyntaxKind, start: usize, end: usize) -> SyntaxToken {
+        if kind == SyntaxKind::StringLit && !string_lit_terminated(&self.src[start..end]) {
+            self.error(
+                "E0130",
+                ByteSpan {
+                    start: start as u32,
+                    end: end as u32,
+                },
+                "unterminated string literal; close it with `\"` before the end of the line",
+            );
+        }
         let tok = SyntaxToken {
             kind,
             text: self.src[start..end].to_owned(),
@@ -213,35 +239,41 @@ impl<'a> Parser<'a> {
                 }
                 self.push_token(SyntaxKind::LineComment, s, self.pos);
             } else if rem.starts_with("/*") {
-                let s = self.pos;
-                self.pos += 2;
-                let mut depth = 1usize;
-                while self.pos < self.src.len() && depth > 0 {
-                    if self.remaining().starts_with("/*") {
-                        depth += 1;
-                        self.pos += 2;
-                    } else if self.remaining().starts_with("*/") {
-                        depth -= 1;
-                        self.pos += 2;
-                    } else {
-                        self.pos += self.remaining().chars().next().unwrap().len_utf8();
-                    }
-                }
-                if depth > 0 {
-                    self.error(
-                        "E0100",
-                        ByteSpan {
-                            start: s as u32,
-                            end: self.pos as u32,
-                        },
-                        "unterminated block comment `/*`",
-                    );
-                }
-                self.push_token(SyntaxKind::BlockComment, s, self.pos);
+                self.lex_block_comment();
             } else {
                 break;
             }
         }
+    }
+
+    /// Lexes a (nestable) `/* ... */` comment at the cursor, reporting E0100 at the opener
+    /// when it runs to end of file.
+    fn lex_block_comment(&mut self) {
+        let s = self.pos;
+        self.pos += 2;
+        let mut depth = 1usize;
+        while self.pos < self.src.len() && depth > 0 {
+            if self.remaining().starts_with("/*") {
+                depth += 1;
+                self.pos += 2;
+            } else if self.remaining().starts_with("*/") {
+                depth -= 1;
+                self.pos += 2;
+            } else {
+                self.pos += self.remaining().chars().next().unwrap().len_utf8();
+            }
+        }
+        if depth > 0 {
+            self.error(
+                "E0100",
+                ByteSpan {
+                    start: s as u32,
+                    end: (s + 2) as u32,
+                },
+                "unterminated block comment `/*`",
+            );
+        }
+        self.push_token(SyntaxKind::BlockComment, s, self.pos);
     }
 
     /// Consumes horizontal whitespace and comments, stopping before newlines.
@@ -271,21 +303,7 @@ impl<'a> Parser<'a> {
                 }
                 self.push_token(SyntaxKind::LineComment, s, self.pos);
             } else if rem.starts_with("/*") {
-                let s = self.pos;
-                self.pos += 2;
-                let mut depth = 1usize;
-                while self.pos < self.src.len() && depth > 0 {
-                    if self.remaining().starts_with("/*") {
-                        depth += 1;
-                        self.pos += 2;
-                    } else if self.remaining().starts_with("*/") {
-                        depth -= 1;
-                        self.pos += 2;
-                    } else {
-                        self.pos += self.remaining().chars().next().unwrap().len_utf8();
-                    }
-                }
-                self.push_token(SyntaxKind::BlockComment, s, self.pos);
+                self.lex_block_comment();
             } else {
                 break;
             }
@@ -384,11 +402,15 @@ impl<'a> Parser<'a> {
             return Some((SyntaxKind::PipePipe, "||", start, start + 2));
         }
 
-        // String literal
+        // String literal. A string cannot span lines: an unterminated literal ends at the end
+        // of its line (reported as E0130 when the token is pushed) so it cannot swallow the file.
         if bytes[0] == b'"' {
             let mut i = 1;
             while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                if matches!(bytes[i], b'\n' | b'\r') {
+                    break;
+                }
+                if bytes[i] == b'\\' && i + 1 < bytes.len() && !matches!(bytes[i + 1], b'\n' | b'\r') {
                     i += 2;
                 } else if bytes[i] == b'"' {
                     i += 1;
@@ -3695,11 +3717,27 @@ fn dynamic_velocity(name: &str) -> Option<f32> {
     }
 }
 
+/// True when a lexed string token ends with its closing (unescaped) quote.
+fn string_lit_terminated(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return i + 1 == bytes.len(),
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 fn unquote_string(raw: &str) -> String {
-    let inner = raw
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(raw);
+    let body = raw.strip_prefix('"').unwrap_or(raw);
+    let inner = if string_lit_terminated(raw) {
+        body.strip_suffix('"').unwrap_or(body)
+    } else {
+        body
+    };
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
