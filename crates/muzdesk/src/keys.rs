@@ -232,7 +232,7 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
             "g" | "G" => {
                 if !repeat {
                     let id = s.selected_track_name().to_owned();
-                    s.jump_to_source_for_id(&id);
+                    s.jump_to_source_for_id(&id, tx);
                 }
                 true
             }

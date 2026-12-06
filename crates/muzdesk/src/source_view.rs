@@ -17,7 +17,7 @@ use crate::widgets::{
     body_bold, close_button, compact_toggle, control_text, dot, heading_text, meta_bold, meta_mono,
     meta_text, styled_text,
 };
-use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, col, el, row};
+use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, row};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -326,6 +326,20 @@ pub fn find_section_line_in_source(src: &str, section_id: &str) -> Option<usize>
     best.map(|(_, li)| li)
 }
 
+/// Key of the code viewport's scroll container.
+pub const SOURCE_SCROLL_KEY: &str = "mz-source-scroll";
+
+/// Key of the code viewport's virtual row for zero-based line `line`.
+pub fn source_line_key(line: usize) -> String {
+    format!("src-line-{line}")
+}
+
+/// Scroll the code viewport so zero-based line `line` sits in its vertical centre, mounting the
+/// row first when it has never been built.
+pub fn reveal_source_line(tx: &mut Tx, line: usize) {
+    tx.scroll_center_in(SOURCE_SCROLL_KEY, source_line_key(line));
+}
+
 pub fn source_stage_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let map_h = 56.0_f32;
     let gap = 8.0_f32;
@@ -610,7 +624,7 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
         .virtual_rows(
             lines_count,
             row_h,
-            |_st: &DeskState, row_i| format!("src-line-{row_i}").into(),
+            |_st: &DeskState, row_i| source_line_key(row_i).into(),
             move |st: &DeskState, row_i| {
                 let line = active_path
                     .as_ref()
@@ -689,7 +703,7 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
         );
 
     col()
-        .key("mz-source-scroll")
+        .key(SOURCE_SCROLL_KEY)
         .size(w, h)
         .items_start()
         .radius(6.0)

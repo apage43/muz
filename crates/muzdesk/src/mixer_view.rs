@@ -2517,8 +2517,8 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
                         "↗ Source",
                         format!("Jump to {strip_id} declaration in Source"),
                     )
-                    .on_press(move |state: &mut DeskState| {
-                        state.jump_to_source_for_id(&strip_id_jump)
+                    .on_press_tx(move |state: &mut DeskState, tx: &mut Tx| {
+                        state.jump_to_source_for_id(&strip_id_jump, tx)
                     }),
                 )
                 .child(
