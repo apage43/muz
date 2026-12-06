@@ -17,16 +17,37 @@
 //! catch-up.
 
 use super::{ENGINE_BLOCK_FRAMES, is_score_note_gesture};
-use muz_graph::{GraphCheckpoint, GraphError, GraphExecutor, LiveMixOverride};
+use muz_graph::{GraphCheckpoint, GraphError, GraphExecutor, LiveMixOverride, SnapshotBuffers};
 use muz_perform::GestureSchedule;
 use muz_types::{GestureEvent, GestureKind, NodeId, ParamIdx, TransportSlice};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// Default checkpoint spacing.
 pub const LIVE_CHECKPOINT_INTERVAL_SECS: u64 = 4;
 /// Memory the checkpoints of one revision may hold.
 pub const LIVE_CHECKPOINT_BUDGET_BYTES: usize = 256 << 20;
+/// Assumed speed of a save into prepared buffers before one has been timed.
+const WARM_SAVE_BYTES_PER_SEC: f64 = 4e9;
+/// Assumed speed of a save that must map fresh memory.
+const COLD_SAVE_BYTES_PER_SEC: f64 = 1e9;
+/// Margin on a timed save, for the next one's estimate.
+const SAVE_ESTIMATE_MARGIN: f64 = 1.5;
+
+/// How much audio the output ring holds while a checkpoint waits to be saved.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RingRoom {
+    /// Frames queued once the block being rendered is pushed.
+    pub queued: usize,
+    /// The depth the producer keeps queued anyway (one device callback and some slack).
+    pub base: usize,
+    pub capacity: usize,
+    pub sample_rate: u32,
+    /// Saves wait for the ring to cover them. Off only in tests that take every block off
+    /// the ring as soon as it is rendered, which no device does.
+    pub guarded: bool,
+}
 
 /// Where a revision's live executor stands relative to its score.
 pub(super) struct LiveChase {
@@ -37,6 +58,20 @@ pub(super) struct LiveChase {
     /// such a stream.
     exact: bool,
     checkpoints: BTreeMap<u64, GraphCheckpoint>,
+    /// Buffers the next checkpoint writes into: a dropped checkpoint's, or prepared by a
+    /// helper thread. They are outside the budget.
+    spare: Option<SnapshotBuffers>,
+    /// A helper thread preparing `spare`.
+    warming: Option<mpsc::Receiver<SnapshotBuffers>>,
+    /// Kernel-state bytes one checkpoint takes, as last measured.
+    state_bytes: usize,
+    /// Duration of the last save into prepared buffers.
+    last_warm_save: Option<Duration>,
+    /// A checkpoint boundary was crossed while playing and the save waits for the output
+    /// ring to hold enough audio to cover it.
+    wanted: Option<u64>,
+    /// Checkpoints given up because the ring could not cover them.
+    pub skipped: u64,
     bytes: usize,
     budget: usize,
     /// Checkpoint spacing in frames.
@@ -57,6 +92,12 @@ impl LiveChase {
             position: None,
             exact: false,
             checkpoints: BTreeMap::new(),
+            spare: None,
+            warming: None,
+            state_bytes: 0,
+            last_warm_save: None,
+            wanted: None,
+            skipped: 0,
             bytes: 0,
             budget: LIVE_CHECKPOINT_BUDGET_BYTES,
             interval: u64::from(sample_rate) * LIVE_CHECKPOINT_INTERVAL_SECS,
@@ -75,7 +116,6 @@ impl LiveChase {
         self.exact && self.position == Some(frame)
     }
 
-    #[cfg(test)]
     pub fn checkpoint_frames(&self) -> impl Iterator<Item = u64> + '_ {
         self.checkpoints.keys().copied()
     }
@@ -93,7 +133,11 @@ impl LiveChase {
 
     /// A change that the saved states do not reflect (score mutes, frozen stems).
     pub fn invalidate(&mut self) {
+        if let Some((_, last)) = self.checkpoints.pop_last() {
+            self.spare.get_or_insert(last.into_buffers());
+        }
         self.checkpoints.clear();
+        self.wanted = None;
         self.bytes = 0;
         self.exact = false;
     }
@@ -112,8 +156,90 @@ impl LiveChase {
         self.interval > 0 && (start + frames as u64) / self.interval > start / self.interval
     }
 
+    /// While playing, the block `[start, start + frames)` was rendered: a checkpoint
+    /// boundary it crossed makes a save wanted, and a helper thread prepares the buffers
+    /// for it if none are ready.
+    pub fn playing_block(&mut self, exec: &GraphExecutor, start: u64, frames: usize) {
+        if self.unsupported || !self.exact {
+            self.wanted = None;
+            return;
+        }
+        if self.due(start, frames) {
+            self.wanted.get_or_insert(start + frames as u64);
+        }
+        if let Some(warming) = &self.warming {
+            match warming.try_recv() {
+                Ok(buffers) => {
+                    self.spare = Some(buffers);
+                    self.warming = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.warming = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.spare.is_none() && self.warming.is_none() {
+            let lens = exec.snapshot_lens();
+            self.state_bytes = lens.iter().map(|&(_, len)| len).sum();
+            let (tx, rx) = mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("mz-checkpoint-warm".into())
+                .spawn(move || {
+                    let _ = tx.send(SnapshotBuffers::prefaulted(&lens));
+                });
+            if spawned.is_ok() {
+                self.warming = Some(rx);
+            }
+        }
+    }
+
+    /// How long the next save is expected to take: a timed save into prepared buffers with
+    /// a margin, else an estimate from the state size.
+    fn save_estimate(&self) -> Duration {
+        let bytes = self.state_bytes as f64;
+        let estimate = match (&self.spare, self.last_warm_save) {
+            (Some(_), Some(timed)) => timed.as_secs_f64() * SAVE_ESTIMATE_MARGIN,
+            (Some(_), None) => bytes / WARM_SAVE_BYTES_PER_SEC,
+            (None, _) => bytes / COLD_SAVE_BYTES_PER_SEC,
+        };
+        Duration::from_secs_f64(estimate)
+    }
+
+    /// Frames the output ring should hold beyond its usual depth while a save is wanted,
+    /// so the producer can stop for the save without the output running dry.
+    pub fn wanted_headroom(&self, sample_rate: u32) -> Option<usize> {
+        self.wanted?;
+        Some((self.save_estimate().as_secs_f64() * f64::from(sample_rate)).ceil() as usize)
+    }
+
+    /// Saves a wanted checkpoint at `frame` once the ring holds enough audio to cover the
+    /// save. A save the ring cannot cover even when full, or that has waited half an
+    /// interval, is given up: a later seek catches up from an earlier checkpoint instead.
+    pub fn checkpoint_when_safe(&mut self, exec: &mut GraphExecutor, frame: u64, room: RingRoom) {
+        let (Some(since), Some(headroom)) = (self.wanted, self.wanted_headroom(room.sample_rate))
+        else {
+            return;
+        };
+        let waited = frame.saturating_sub(since);
+        let decision = if room.guarded {
+            save_decision(room, headroom, waited, self.interval / 2)
+        } else {
+            SaveDecision::Save
+        };
+        match decision {
+            SaveDecision::Save => {
+                self.wanted = None;
+                self.checkpoint(exec, room.sample_rate, frame);
+            }
+            SaveDecision::Wait => {}
+            SaveDecision::Skip => {
+                self.wanted = None;
+                self.skipped += 1;
+            }
+        }
+    }
+
     /// Saves the executor's state when it is the exact score state at `frame`.
-    pub fn checkpoint(&mut self, exec: &GraphExecutor, sample_rate: u32, frame: u64) {
+    pub fn checkpoint(&mut self, exec: &mut GraphExecutor, sample_rate: u32, frame: u64) {
         if self.unsupported
             || frame == 0
             || !self.is_exact_at(frame)
@@ -121,10 +247,19 @@ impl LiveChase {
         {
             return;
         }
-        match exec.save_checkpoints(sample_rate) {
+        let buffers = self.spare.take();
+        let warm = buffers.is_some();
+        let started = Instant::now();
+        let saved = exec.save_checkpoints(sample_rate, buffers.unwrap_or_default());
+        if warm {
+            self.last_warm_save = Some(started.elapsed());
+        }
+        match saved {
             Ok(checkpoint) => {
                 let len = checkpoint.byte_len();
+                self.state_bytes = len;
                 if len > self.budget {
+                    self.spare = Some(checkpoint.into_buffers());
                     return;
                 }
                 self.bytes += len;
@@ -149,8 +284,35 @@ impl LiveChase {
                 .unwrap_or(frames[0]);
             if let Some(dropped) = self.checkpoints.remove(&victim) {
                 self.bytes -= dropped.byte_len();
+                self.spare.get_or_insert(dropped.into_buffers());
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SaveDecision {
+    Save,
+    Wait,
+    Skip,
+}
+
+/// Whether a wanted save of `headroom` frames' duration can run now: the ring must hold
+/// its usual depth on top. It waits while the ring fills, up to `patience` frames, and
+/// skips a save the ring could not cover even when full.
+pub(super) fn save_decision(
+    room: RingRoom,
+    headroom: usize,
+    waited: u64,
+    patience: u64,
+) -> SaveDecision {
+    let need = room.base.saturating_add(headroom);
+    if need <= room.queued {
+        SaveDecision::Save
+    } else if need > room.capacity || waited > patience {
+        SaveDecision::Skip
+    } else {
+        SaveDecision::Wait
     }
 }
 

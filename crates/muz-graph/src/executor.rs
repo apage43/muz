@@ -145,6 +145,60 @@ enum Restore {
     Kernel(NodeId, SnapshotError),
 }
 
+/// Below this many bytes of kernel state a snapshot is written on the calling thread.
+const PARALLEL_SNAPSHOT_BYTES: usize = 4 << 20;
+const MAX_SNAPSHOT_THREADS: usize = 8;
+
+/// Kernel-state buffers lent to [`GraphExecutor::save_checkpoints`], so a checkpoint taken
+/// while playing writes into memory that is already mapped instead of faulting in fresh
+/// pages. They come from a checkpoint no longer needed ([`GraphCheckpoint::into_buffers`])
+/// or are prepared on another thread ([`SnapshotBuffers::prefaulted`]).
+#[derive(Default)]
+pub struct SnapshotBuffers(BTreeMap<NodeId, Vec<u8>>);
+impl SnapshotBuffers {
+    /// Buffers of the given sizes with every page already touched. Slow (it maps the
+    /// memory): call it off the audio thread.
+    pub fn prefaulted(lens: &[(NodeId, usize)]) -> Self {
+        const PAGE: usize = 4096;
+        Self(
+            lens.iter()
+                .map(|&(id, len)| {
+                    let mut buf = vec![0_u8; len];
+                    for page in buf.chunks_mut(PAGE) {
+                        // A volatile store, so the write that maps the page is not elided
+                        // for memory known to be zero.
+                        // SAFETY: `page` is a valid, non-empty, exclusively borrowed slice.
+                        unsafe { std::ptr::write_volatile(page.as_mut_ptr(), 0) };
+                    }
+                    (id, buf)
+                })
+                .collect(),
+        )
+    }
+    /// Bytes held.
+    pub fn byte_len(&self) -> usize {
+        self.0.values().map(Vec::len).sum()
+    }
+}
+
+/// One kernel's part of [`GraphExecutor::snapshot_states`].
+struct SnapshotJob<'a> {
+    /// Position in graph order, for reporting the first failure.
+    order: usize,
+    id: NodeId,
+    kernel: &'a mut Box<dyn AudioKernel>,
+    buf: Vec<u8>,
+    result: Result<(), SnapshotError>,
+}
+impl SnapshotJob<'_> {
+    fn write(&mut self, sample_rate: u32) {
+        self.result = self
+            .kernel
+            .write_snapshot(sample_rate, &mut self.buf)
+            .map(|n| self.buf.truncate(n));
+    }
+}
+
 #[derive(Clone)]
 pub struct GraphCheckpoint {
     input_digests: BTreeMap<NodeId, u64>,
@@ -162,6 +216,10 @@ pub struct GraphCheckpoint {
     nodes: BTreeMap<NodeId, GraphNode>,
 }
 impl GraphCheckpoint {
+    /// Gives up the checkpoint, keeping its kernel-state buffers for the next one.
+    pub fn into_buffers(self) -> SnapshotBuffers {
+        SnapshotBuffers(self.states)
+    }
     /// Approximate memory held: kernel states and delay lines.
     pub fn byte_len(&self) -> usize {
         let delay = |d: &Delay| d.ring.len() * std::mem::size_of::<[f32; 2]>();
@@ -1296,27 +1354,109 @@ impl GraphExecutor {
             }
         }
     }
-    /// Every kernel's snapshot, or the first node that could not write one.
+    /// Each kernel's snapshot size now, for [`SnapshotBuffers::prefaulted`].
+    pub fn snapshot_lens(&self) -> Vec<(NodeId, usize)> {
+        self.nodes()
+            .map(|node| (node.id, node.kernel.snapshot_byte_len()))
+            .collect()
+    }
+    /// Every kernel's snapshot, or the first node (in graph order) that could not write one.
+    /// A buffer in `recycle` is reused for the node it held, so a checkpoint taken while
+    /// playing does not fault in fresh pages. Large states are written on several threads.
     fn snapshot_states(
-        &self,
+        &mut self,
         sample_rate: u32,
+        mut recycle: BTreeMap<NodeId, Vec<u8>>,
     ) -> Result<BTreeMap<NodeId, Vec<u8>>, (NodeId, SnapshotError)> {
+        let mut jobs: Vec<SnapshotJob<'_>> = self
+            .slots
+            .iter_mut()
+            .filter_map(|slot| slot.node.as_deref_mut())
+            .enumerate()
+            .map(|(order, node)| {
+                let mut buf = recycle.remove(&node.id).unwrap_or_default();
+                buf.resize(node.kernel.snapshot_byte_len(), 0);
+                SnapshotJob {
+                    order,
+                    id: node.id,
+                    kernel: &mut node.kernel,
+                    buf,
+                    result: Ok(()),
+                }
+            })
+            .collect();
+        let total: usize = jobs.iter().map(|job| job.buf.len()).sum();
+        let threads = if total < PARALLEL_SNAPSHOT_BYTES {
+            1
+        } else {
+            thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .clamp(1, MAX_SNAPSHOT_THREADS)
+                .min(jobs.len())
+        };
+        if threads <= 1 {
+            jobs.iter_mut().for_each(|job| job.write(sample_rate));
+        } else {
+            // Largest first onto the least-loaded group keeps the groups' bytes even.
+            jobs.sort_by_key(|job| std::cmp::Reverse(job.buf.len()));
+            let mut groups: Vec<(usize, Vec<SnapshotJob<'_>>)> =
+                (0..threads).map(|_| (0, Vec::new())).collect();
+            for job in jobs {
+                let group = groups
+                    .iter_mut()
+                    .min_by_key(|(bytes, _)| *bytes)
+                    .expect("at least one group");
+                group.0 += job.buf.len();
+                group.1.push(job);
+            }
+            // Each group is locked by whoever writes it: its own thread, or this one when a
+            // thread cannot be started.
+            let groups: Vec<std::sync::Mutex<Vec<SnapshotJob<'_>>>> = groups
+                .into_iter()
+                .map(|(_, group)| std::sync::Mutex::new(group))
+                .collect();
+            let write = |group: &std::sync::Mutex<Vec<SnapshotJob<'_>>>| {
+                let mut group = group.lock().unwrap_or_else(|poison| poison.into_inner());
+                group.iter_mut().for_each(|job| job.write(sample_rate));
+            };
+            thread::scope(|scope| {
+                for group in &groups[1..] {
+                    let spawned = thread::Builder::new()
+                        .name("mz-snapshot".into())
+                        .spawn_scoped(scope, || write(group));
+                    if spawned.is_err() {
+                        write(group);
+                    }
+                }
+                write(&groups[0]);
+            });
+            jobs = groups
+                .into_iter()
+                .flat_map(|group| {
+                    group
+                        .into_inner()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                })
+                .collect();
+            jobs.sort_by_key(|job| job.order);
+        }
         let mut states = BTreeMap::new();
-        for node in self.nodes() {
-            let k = &node.kernel;
-            let mut buf = vec![0; k.snapshot_byte_len()];
-            let n = k
-                .write_snapshot(sample_rate, &mut buf)
-                .map_err(|error| (node.id, error))?;
-            buf.truncate(n);
-            states.insert(node.id, buf);
+        for job in jobs {
+            job.result.map_err(|error| (job.id, error))?;
+            states.insert(job.id, job.buf);
         }
         Ok(states)
     }
-    pub fn save_checkpoints(&self, sample_rate: u32) -> Result<GraphCheckpoint, GraphError> {
+    /// Saves every kernel's state and the graph's delay lines, writing kernel states into
+    /// `buffers` where they hold a buffer for the node.
+    pub fn save_checkpoints(
+        &mut self,
+        sample_rate: u32,
+        buffers: SnapshotBuffers,
+    ) -> Result<GraphCheckpoint, GraphError> {
         self.check_usable()?;
         let states = self
-            .snapshot_states(sample_rate)
+            .snapshot_states(sample_rate, buffers.0)
             .map_err(|(_, error)| GraphError::KernelSnapshot(error))?;
         let mut frozen = BTreeMap::new();
         for node in self.nodes() {
@@ -1392,7 +1532,7 @@ impl GraphExecutor {
             return Err(Restore::Mismatch);
         }
         let backup = self
-            .snapshot_states(sample_rate)
+            .snapshot_states(sample_rate, BTreeMap::new())
             .map_err(|(node, error)| Restore::Kernel(node, error))?;
         for i in 0..self.slots.len() {
             let Some(node) = self.slots[i].node.as_mut() else {

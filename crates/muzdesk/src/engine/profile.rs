@@ -1,9 +1,18 @@
-//! Paced headless measurement of the desk producer and stereo output ring.
+//! Paced headless measurement of the desk producer and stereo output ring. The sink takes
+//! [`RING_ASSUMED_CALLBACK_FRAMES`] at a time in real time, as an audio device would, and the
+//! producer fills the ring only as deep as it does for a device, so a stalled block shows up
+//! as an underrun just as it would be heard.
 use super::*;
 
 pub struct DeskBlockProfile {
     pub block_ms: Vec<f64>,
+    /// The frame each block of `block_ms` started at.
+    pub block_frames: Vec<u64>,
+    /// The sum of the per-node compute times in each block of `block_ms`, in microseconds.
+    pub block_node_us: Vec<u64>,
     pub sink_underruns: u64,
+    /// Live checkpoints held at the end, and those given up for lack of ring headroom.
+    pub checkpoints: (usize, u64),
     pub missing_frames: u64,
     pub warm_seconds: f64,
     pub cached_blocks: u64,
@@ -102,6 +111,12 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
     worker.handle_cmd(EngineCmd::Play);
     let total = worker.total_frames;
     let mut block_ms = Vec::with_capacity(total.div_ceil(ENGINE_BLOCK_FRAMES as u64) as usize);
+    let mut block_frames = Vec::with_capacity(block_ms.capacity());
+    let mut block_node_us = Vec::with_capacity(block_ms.capacity());
+    // The engine keeps playing past the score's end until its tail goes quiet; the sink
+    // drains that tail unpaced until the producer stops.
+    let producer_done = Arc::new(AtomicBool::new(false));
+    let sink_done = producer_done.clone();
     let sink = std::thread::Builder::new()
         .name("mz-profile-sink".into())
         .spawn(move || {
@@ -111,7 +126,7 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
             let mut underruns = 0;
             let mut missing = 0;
             while received < total {
-                let n = (total - received).min(ENGINE_BLOCK_FRAMES as u64);
+                let n = (total - received).min(RING_ASSUMED_CALLBACK_FRAMES as u64);
                 demand += n;
                 let due =
                     start + Duration::from_secs_f64(demand as f64 / f64::from(DEFAULT_SAMPLE_RATE));
@@ -129,18 +144,30 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
                 cursors.commit_read(read);
                 received += read;
             }
+            while !sink_done.load(Ordering::Acquire) {
+                let mut read = 0;
+                while consumer.pop().is_ok() {
+                    read += 1;
+                }
+                cursors.commit_read(read);
+                std::thread::sleep(Duration::from_millis(2));
+            }
             (underruns, missing)
         })?;
     let (mut peak, mut error, mut power) = (0.0_f64, 0., 0.);
     while worker.playing {
-        if worker.producer.slots() < ENGINE_BLOCK_FRAMES {
-            std::thread::sleep(Duration::from_millis(2));
+        let free = worker.producer.slots();
+        if free < ENGINE_BLOCK_FRAMES
+            || RING_CAPACITY_FRAMES.saturating_sub(free) >= worker.fill_target()
+        {
+            std::thread::sleep(Duration::from_millis(1));
             continue;
         }
         let frame = worker.current_frame as usize;
         let start = Instant::now();
         worker.render_one_block();
         block_ms.push(start.elapsed().as_secs_f64() * 1000.);
+        block_frames.push(frame as u64);
         if let Some((l, r)) = &reference
             && !l.is_empty()
         {
@@ -154,10 +181,12 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
                 }
             }
         }
+        let mut node_sum = 0;
         for (entry, &(_, us)) in nodes
             .iter_mut()
             .zip(worker.executor.as_ref().unwrap().node_micros())
         {
+            node_sum += u64::from(us);
             entry.2 += u64::from(us);
             entry.3 = entry.3.max(us);
             entry.4 += u32::from(
@@ -165,16 +194,22 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
                     > 1_000_000 * ENGINE_BLOCK_FRAMES as u64,
             );
         }
+        block_node_us.push(node_sum);
     }
+    producer_done.store(true, Ordering::Release);
     let (sink_underruns, missing_frames) = sink.join().unwrap();
     let cached_blocks = worker.audition_cache.hits().map(|(_, n)| n).sum();
+    let checkpoints = (worker.live.checkpoint_frames().count(), worker.live.skipped);
     let waves = worker.executor.as_ref().unwrap().wave_times().to_vec();
     drop(worker);
     let _ = loader_tx.send(LoaderMsg::Shutdown);
     let _ = loader_handle.join();
     Ok(DeskBlockProfile {
         block_ms,
+        block_frames,
+        block_node_us,
         sink_underruns,
+        checkpoints,
         missing_frames,
         warm_seconds,
         cached_blocks,

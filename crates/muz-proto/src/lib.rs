@@ -259,7 +259,13 @@ pub struct ShmTelemetrySnapshot {
     pub current_frame: u64,
     pub current_tick: i64,
     pub underrun_count: u64,
+    /// The last block's render time as a share of its duration.
     pub cpu_load_permille: u32,
+    /// The highest `cpu_load_permille` of the last couple of seconds: a single block that
+    /// took too long, which the last block's load hides almost at once.
+    pub peak_load_permille: u32,
+    /// Live seek checkpoints given up because the output ring could not cover their save.
+    pub skipped_checkpoints: u32,
     pub active_strips: u32,
     pub strip_peak_l: [f32; 64],
     pub strip_peak_r: [f32; 64],
@@ -280,6 +286,8 @@ impl Default for ShmTelemetrySnapshot {
             current_tick: 0,
             underrun_count: 0,
             cpu_load_permille: 0,
+            peak_load_permille: 0,
+            skipped_checkpoints: 0,
             active_strips: 0,
             strip_peak_l: [0.0; 64],
             strip_peak_r: [0.0; 64],

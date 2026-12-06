@@ -174,7 +174,7 @@ fn section_checkpoint_restores_delay_and_kernel_state() {
     running
         .try_render(&t.spine, 1024, 0, boundary as usize, |_, _| vec![], None)
         .unwrap();
-    let saved = running.save_checkpoints(1024).unwrap();
+    let saved = running.save_checkpoints(1024, Default::default()).unwrap();
     let mut resumed = executor(&t);
     resumed.restore_checkpoints(1024, &saved).unwrap();
     let section = resumed

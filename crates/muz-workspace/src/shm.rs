@@ -26,7 +26,7 @@ const SIZE: usize = size_of::<ShmTelemetrySnapshot>();
 const WORDS: usize = SIZE / 8;
 const SEQ: usize = std::mem::offset_of!(ShmTelemetrySnapshot, sequence) / 8;
 // The wire struct consists entirely of initialized integers and IEEE floats, without padding.
-const _: () = assert!(SIZE == 576 && SEQ == 1);
+const _: () = assert!(SIZE == 584 && SEQ == 1);
 
 /// How long a would-be writer waits for a region that is only briefly held: the daemon's idle
 /// publish, or a lock that lingers while a concurrently forked child has not yet exec'd.
@@ -237,6 +237,7 @@ pub fn idle_frame(frame: ShmTelemetrySnapshot) -> ShmTelemetrySnapshot {
     ShmTelemetrySnapshot {
         playing: 0,
         cpu_load_permille: 0,
+        peak_load_permille: 0,
         active_strips: 0,
         strip_peak_l: [0.0; 64],
         strip_peak_r: [0.0; 64],

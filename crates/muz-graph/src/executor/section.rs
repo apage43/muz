@@ -656,12 +656,12 @@ impl GraphExecutor {
     /// Serialises the executor's state at timeline frame `frame`, which must
     /// be where the offline stream stands.
     fn encode_checkpoint(
-        &self,
+        &mut self,
         rate: u32,
         key: u64,
         frame: u64,
     ) -> Result<Vec<u8>, (NodeId, SnapshotError)> {
-        let states = self.snapshot_states(rate)?;
+        let states = self.snapshot_states(rate, BTreeMap::new())?;
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&key.to_le_bytes());

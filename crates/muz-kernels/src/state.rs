@@ -6,9 +6,29 @@ pub(crate) trait State {
     }
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError>;
     fn decode(&mut self, r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError>;
+    /// Encodes `xs` in order. Scalars and arrays of them override this to write a whole
+    /// buffer at once, which keeps large delay lines cheap to checkpoint.
+    fn encode_all(xs: &[Self], w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError>
+    where
+        Self: Sized,
+    {
+        for x in xs {
+            x.encode(w)?;
+        }
+        Ok(())
+    }
+    fn decode_all(xs: &mut [Self], r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError>
+    where
+        Self: Sized,
+    {
+        for x in xs {
+            x.decode(r)?;
+        }
+        Ok(())
+    }
 }
 macro_rules! scalar {
-    ($t:ty,$put:ident,$get:ident) => {
+    ($t:ty,$put:ident,$get:ident,$put_all:ident,$get_all:ident) => {
         impl State for $t {
             const SIZE: usize = size_of::<Self>();
             fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
@@ -18,13 +38,22 @@ macro_rules! scalar {
                 *self = r.$get()?;
                 Ok(())
             }
+            fn encode_all(xs: &[Self], w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
+                w.$put_all(xs)
+            }
+            fn decode_all(
+                xs: &mut [Self],
+                r: &mut SnapshotReader<'_>,
+            ) -> Result<(), SnapshotError> {
+                r.$get_all(xs)
+            }
         }
     };
 }
-scalar!(f32, write_f32, read_f32);
-scalar!(f64, write_f64, read_f64);
-scalar!(u32, write_u32, read_u32);
-scalar!(u64, write_u64, read_u64);
+scalar!(f32, write_f32, read_f32, write_f32s, read_f32s);
+scalar!(f64, write_f64, read_f64, write_f64s, read_f64s);
+scalar!(u32, write_u32, read_u32, write_u32s, read_u32s);
+scalar!(u64, write_u64, read_u64, write_u64s, read_u64s);
 impl<T: State, const N: usize> State for [T; N] {
     const SIZE: usize = T::SIZE * N;
     fn bytes(&self) -> usize {
@@ -35,16 +64,16 @@ impl<T: State, const N: usize> State for [T; N] {
         }
     }
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
-        for elem in self {
-            elem.encode(w)?;
-        }
-        Ok(())
+        T::encode_all(self, w)
     }
     fn decode(&mut self, r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError> {
-        for elem in self {
-            elem.decode(r)?;
-        }
-        Ok(())
+        T::decode_all(self, r)
+    }
+    fn encode_all(xs: &[Self], w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
+        T::encode_all(xs.as_flattened(), w)
+    }
+    fn decode_all(xs: &mut [Self], r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError> {
+        T::decode_all(xs.as_flattened_mut(), r)
     }
 }
 macro_rules! state {
@@ -79,15 +108,10 @@ impl<T: State> State for Vec<T> {
         }
     }
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
-        for x in self {
-            x.encode(w)?;
-        }
-        Ok(())
+        T::encode_all(self, w)
     }
     fn decode(&mut self, r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError> {
-        for x in self {
-            x.decode(r)?;
-        }
+        T::decode_all(self, r)?;
         Ok(())
     }
 }

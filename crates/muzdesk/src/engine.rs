@@ -54,6 +54,8 @@ pub const RING_CAPACITY_FRAMES: usize = 4096;
 /// Live blocks between per-node CPU measurements: the mixer's meters are sampled, so the
 /// node clocks do not run on every block.
 pub const NODE_CPU_SAMPLE_BLOCKS: u64 = 8;
+/// How long the telemetry keeps reporting the slowest block's load.
+pub const LOAD_PEAK_HOLD: Duration = Duration::from_secs(2);
 /// Longest stretch of seek catch-up rendering between two looks at the command queue.
 const CATCH_UP_SLICE: Duration = Duration::from_millis(4);
 
@@ -1658,6 +1660,11 @@ struct EngineWorker {
     /// Time every node of every block (the headless profiler), not one block in
     /// [`NODE_CPU_SAMPLE_BLOCKS`].
     profile_nodes: bool,
+    /// See [`live_chase::RingRoom::guarded`].
+    checkpoint_ring_guard: bool,
+    /// The highest block load of the last [`LOAD_PEAK_HOLD`], and when it stops counting.
+    load_peak_permille: u32,
+    load_peak_until: Instant,
     /// Device parameters moved live (desk knobs) in this revision. Saved states and resets
     /// may predate them, so they are set again after every catch-up or reset.
     live_params: BTreeMap<(NodeId, ParamIdx), f32>,
@@ -1734,6 +1741,9 @@ impl EngineWorker {
             staged: None,
             blocks_rendered: 0,
             profile_nodes: false,
+            checkpoint_ring_guard: true,
+            load_peak_permille: 0,
+            load_peak_until: Instant::now(),
             live_params: BTreeMap::new(),
             audition_cache: AuditionCache::default(),
             warm_next: None,
@@ -2230,7 +2240,7 @@ impl EngineWorker {
             // monitoring latency on top of the device's own buffer.
             let free = self.producer.slots();
             let queued = RING_CAPACITY_FRAMES.saturating_sub(free);
-            if free < ENGINE_BLOCK_FRAMES || queued >= self.telemetry.ring_target_frames() {
+            if free < ENGINE_BLOCK_FRAMES || queued >= self.fill_target() {
                 // Spare time goes to a staged revision's catch-up.
                 if !self.staged_step(Duration::from_millis(1)) {
                     std::thread::sleep(Duration::from_millis(1));
@@ -2702,6 +2712,17 @@ impl EngineWorker {
         self.bounce_player.switch(idx);
     }
 
+    /// Queue depth the producer fills the output ring to: the sink's usual depth, deeper
+    /// while a checkpoint waits for room to be saved without the output running dry.
+    fn fill_target(&self) -> usize {
+        let base = self.telemetry.ring_target_frames();
+        self.live
+            .wanted_headroom(self.sample_rate)
+            .map_or(base, |headroom| {
+                base.saturating_add(headroom).min(RING_CAPACITY_FRAMES)
+            })
+    }
+
     fn render_one_block(&mut self) {
         let t_start = Instant::now();
         self.poll_plugin_restarts();
@@ -2869,10 +2890,18 @@ impl EngineWorker {
                 if !self.pending_gestures.is_empty() || self.noodle_replay.is_some() {
                     self.live.mark_inexact();
                 }
-                if self.live.due(frame_pos, n) {
-                    self.live
-                        .checkpoint(exec, sample_rate, frame_pos + n as u64);
-                }
+                // A due checkpoint waits until the ring holds enough audio to cover the
+                // save (the producer fills it deeper meanwhile, see `fill_target`).
+                self.live.playing_block(exec, frame_pos, n);
+                let room = live_chase::RingRoom {
+                    queued: RING_CAPACITY_FRAMES.saturating_sub(self.producer.slots()) + n,
+                    base: self.telemetry.ring_target_frames(),
+                    capacity: RING_CAPACITY_FRAMES,
+                    sample_rate,
+                    guarded: self.checkpoint_ring_guard,
+                };
+                self.live
+                    .checkpoint_when_safe(exec, frame_pos + n as u64, room);
             } else {
                 self.live.lose_position();
             }
@@ -3018,6 +3047,11 @@ impl EngineWorker {
         let elapsed_us = t_start.elapsed().as_secs_f64() * 1_000_000.0;
         let cpu_permille =
             ((elapsed_us / block_budget_us.max(1.0)) * 1000.0).clamp(0.0, 9999.0) as u32;
+        let now = Instant::now();
+        if cpu_permille >= self.load_peak_permille || now >= self.load_peak_until {
+            self.load_peak_permille = cpu_permille;
+            self.load_peak_until = now + LOAD_PEAK_HOLD;
+        }
 
         self.publish_snapshot(cpu_permille);
     }
@@ -3107,6 +3141,8 @@ impl EngineWorker {
             current_tick: tick.0,
             underrun_count: self.cursors.underrun_count(),
             cpu_load_permille: cpu_permille,
+            peak_load_permille: self.load_peak_permille,
+            skipped_checkpoints: u32::try_from(self.live.skipped).unwrap_or(u32::MAX),
             active_strips: self.strip_nodes.len().min(64) as u32,
             master_peak_l: self.smooth_master_l,
             master_peak_r: self.smooth_master_r,

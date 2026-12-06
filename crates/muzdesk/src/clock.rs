@@ -24,6 +24,34 @@ pub fn meter_color(db: f32) -> Color {
     }
 }
 
+/// Status-bar CPU readout text color based on current load, held 2 s peak, and underruns.
+#[inline]
+pub fn cpu_load_color(snap: &ShmTelemetrySnapshot) -> Color {
+    let load_pct = snap.cpu_load_permille.max(snap.peak_load_permille) as f32 / 10.0;
+    if snap.underrun_count > 0 || load_pct > 85.0 {
+        theme::bad()
+    } else if load_pct > 65.0 {
+        theme::warn()
+    } else {
+        theme::dim()
+    }
+}
+
+/// Status-bar CPU indicator dot color based on playback state, load/peak, and underruns.
+#[inline]
+pub fn cpu_dot_color(snap: &ShmTelemetrySnapshot, playing: bool) -> Color {
+    let load_pct = snap.cpu_load_permille.max(snap.peak_load_permille) as f32 / 10.0;
+    if snap.underrun_count > 0 || load_pct > 85.0 {
+        theme::bad()
+    } else if load_pct > 65.0 {
+        theme::warn()
+    } else if playing {
+        theme::ok()
+    } else {
+        theme::faint()
+    }
+}
+
 /// Convert linear amplitude to normalized meter fraction `0..=1` over `-60..=0 dBFS`.
 #[inline]
 pub fn meter_frac(linear: f32) -> f32 {
@@ -107,6 +135,8 @@ pub struct LiveBindings {
     pub secs_text: LiveText,
     pub lyric_text: LiveText,
     pub cpu_text: LiveText,
+    pub cpu_color: Live<Color>,
+    pub cpu_dot_color: Live<Color>,
     pub master_text: LiveText,
     pub master_l: LiveBar,
     pub master_r: LiveBar,
@@ -142,7 +172,9 @@ impl LiveBindings {
             clock_text: LiveText::new("01:1.0"),
             secs_text: LiveText::new("0.00s"),
             lyric_text: LiveText::new(""),
-            cpu_text: LiveText::new("CPU 0.0% · 48000Hz · 0 xruns"),
+            cpu_text: LiveText::new("CPU 0.0% (peak 0.0%) · 48000Hz · 0 xruns"),
+            cpu_color: Live::new(theme::dim()),
+            cpu_dot_color: Live::new(theme::faint()),
             master_text: LiveText::new("Master -inf dBFS"),
             master_l: LiveBar::default(),
             master_r: LiveBar::default(),
@@ -191,11 +223,15 @@ impl LiveBindings {
         self.lyric_text.set(lyric.to_owned());
 
         let cpu_pct = snap.cpu_load_permille as f32 / 10.0;
+        let peak_pct = snap.peak_load_permille.max(snap.cpu_load_permille) as f32 / 10.0;
         self.cpu_text.set(format!(
-            "CPU {cpu_pct:.1}% · {}Hz · {} xruns",
+            "CPU {cpu_pct:.1}% (peak {peak_pct:.1}%) · {}Hz · {} xruns",
             snap.sample_rate.max(48_000),
             snap.underrun_count
         ));
+        self.cpu_color.set(cpu_load_color(snap));
+        self.cpu_dot_color
+            .set(cpu_dot_color(snap, snap.playing != 0));
 
         let mpeak = snap.master_peak_l.max(snap.master_peak_r);
         let mdb = if mpeak <= 1e-5 {

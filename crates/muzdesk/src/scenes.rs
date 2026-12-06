@@ -170,6 +170,7 @@ fn apply_active_meters(s: &mut DeskState) {
     s.playing = true;
     s.telemetry.playing = 1;
     s.telemetry.cpu_load_permille = 248;
+    s.telemetry.peak_load_permille = 312;
     s.telemetry.master_peak_l = 0.86;
     s.telemetry.master_peak_r = 0.83;
     let peaks_l = [0.82, 0.74, 0.68, 0.79, 0.84, 0.62, 0.71, 0.66];

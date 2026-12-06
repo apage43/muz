@@ -61,7 +61,7 @@ fn harness() -> Harness {
     let cursors = Arc::new(PcmRingCursors::new(RING_CAPACITY_FRAMES as u64));
     let telemetry = Arc::new(SharedTelemetry::new(Default::default(), String::new()));
     let (loader_tx, loader_rx) = mpsc::channel();
-    let worker = EngineWorker::new(
+    let mut worker = EngineWorker::new(
         DEFAULT_SAMPLE_RATE,
         producer,
         cursors,
@@ -71,6 +71,8 @@ fn harness() -> Harness {
         Arc::new(AtomicBool::new(false)),
         loader_tx,
     );
+    // `take` empties the ring after every block, so no save could ever wait for room.
+    worker.checkpoint_ring_guard = false;
     Harness {
         worker,
         consumer,
@@ -131,6 +133,29 @@ fn take(h: &mut Harness, frames: usize) -> Vec<f32> {
     assert!(out.len() >= frames, "only {} of {frames} frames", out.len());
     out.truncate(frames);
     out
+}
+
+/// Plays `frames` the way an audio device does: the producer fills the ring to its target
+/// depth, then a callback's worth is taken.
+fn play_paced(h: &mut Harness, frames: usize) {
+    let mut taken = 0;
+    for _ in 0..frames * 4 / ENGINE_BLOCK_FRAMES + 64 {
+        if taken >= frames {
+            return;
+        }
+        let free = h.worker.producer.slots();
+        if free >= ENGINE_BLOCK_FRAMES && RING_CAPACITY_FRAMES - free < h.worker.fill_target() {
+            h.worker.render_one_block();
+            continue;
+        }
+        for _ in 0..RING_ASSUMED_CALLBACK_FRAMES {
+            if h.consumer.pop().is_err() {
+                break;
+            }
+            taken += 1;
+        }
+    }
+    assert!(taken >= frames, "only {taken} of {frames} frames");
 }
 
 fn first_above(x: &[f32], level: f32) -> usize {
@@ -235,6 +260,29 @@ fn X_desk_seeking_back_restores_a_checkpoint_and_resuming_is_exact() {
     let resumed = take(&mut h, 2_000);
     assert_eq!(h.worker.live.last_start, Some(paused_at as u64));
     assert_eq!(resumed[..], continuous[paused_at..paused_at + 2_000]);
+}
+
+#[test]
+fn X_desk_a_live_checkpoint_waits_until_the_ring_covers_its_save() {
+    let ws = compile("desk_live_held", HELD_PIECE);
+    let interval = ENGINE_BLOCK_FRAMES as u64 * 64;
+
+    let mut paced = loaded(&ws);
+    paced.worker.checkpoint_ring_guard = true;
+    paced.worker.live.interval = interval;
+    paced.worker.handle_cmd(EngineCmd::Play);
+    play_paced(&mut paced, 100_000);
+    assert!(paced.worker.live.checkpoint_frames().count() > 4);
+    assert_eq!(paced.worker.live.skipped, 0);
+
+    // A sink that empties the ring after every block never leaves room for a save.
+    let mut drained = loaded(&ws);
+    drained.worker.checkpoint_ring_guard = true;
+    drained.worker.live.interval = interval;
+    drained.worker.handle_cmd(EngineCmd::Play);
+    take(&mut drained, 100_000);
+    assert_eq!(drained.worker.live.checkpoint_frames().count(), 0);
+    assert!(drained.worker.live.skipped > 4);
 }
 
 #[test]

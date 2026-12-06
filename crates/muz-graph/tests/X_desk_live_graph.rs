@@ -5,7 +5,7 @@
 
 mod E_graph_support;
 use E_graph_support::*;
-use muz_graph::{GraphExecutor, LiveMixOverride, WorkerSetup};
+use muz_graph::{GraphExecutor, LiveMixOverride, SnapshotBuffers, WorkerSetup};
 use muz_rt::{AudioBlock, AudioKernel, ProcessStatus, SnapshotBlob, SnapshotError};
 use muz_types::*;
 use std::collections::BTreeMap;
@@ -229,7 +229,9 @@ fn X_desk_a_live_stream_resumed_from_a_checkpoint_keeps_its_latent_events() {
     let mut exec = latent_chain();
     assert_eq!(exec.total_latency_frames(), LATENCY as u64);
     live(&mut exec, &spine, 0, checkpoint_at, event_at);
-    let checkpoint = exec.save_checkpoints(RATE).expect("snapshotable graph");
+    let checkpoint = exec
+        .save_checkpoints(RATE, Default::default())
+        .expect("snapshotable graph");
     assert!(checkpoint.byte_len() >= LATENCY * 4);
     let reference = live(&mut exec, &spine, checkpoint_at, end, event_at);
     let rise = reference
@@ -248,6 +250,107 @@ fn X_desk_a_live_stream_resumed_from_a_checkpoint_keeps_its_latent_events() {
         .expect("restore");
     let resumed = live(&mut exec, &spine, checkpoint_at, end, event_at);
     assert_eq!(resumed, reference);
+}
+
+/// Plays back a large table that it keeps rewriting as it hops through it, so its output
+/// depends on all of its state at once.
+struct Scramble {
+    id: NodeId,
+    table: Vec<f32>,
+    cursor: usize,
+}
+impl SnapshotBlob for Scramble {
+    fn snapshot_byte_len(&self) -> usize {
+        8 + self.table.len() * 4
+    }
+    fn write_snapshot(&self, _: u32, dst: &mut [u8]) -> Result<usize, SnapshotError> {
+        dst[..8].copy_from_slice(&(self.cursor as u64).to_le_bytes());
+        for (chunk, v) in dst[8..].as_chunks_mut::<4>().0.iter_mut().zip(&self.table) {
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        Ok(self.snapshot_byte_len())
+    }
+    fn read_snapshot(&mut self, _: u32, src: &[u8]) -> Result<(), SnapshotError> {
+        self.cursor = u64::from_le_bytes(src[..8].try_into().unwrap()) as usize;
+        for (chunk, v) in src[8..].as_chunks::<4>().0.iter().zip(&mut self.table) {
+            *v = f32::from_le_bytes(*chunk);
+        }
+        Ok(())
+    }
+}
+impl AudioKernel for Scramble {
+    fn node_id(&self) -> NodeId {
+        self.id
+    }
+    fn horizon(&self) -> RenderHorizon {
+        RenderHorizon::ExactFiniteHistory { frames: 0 }
+    }
+    fn reset(&mut self, _: u32) {
+        for (i, v) in self.table.iter_mut().enumerate() {
+            *v = (i as f32 * 0.37).sin();
+        }
+        self.cursor = 0;
+    }
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        audio: &mut AudioBlock<'_>,
+    ) -> ProcessStatus {
+        for i in 0..audio.frames {
+            let out = self.table[self.cursor];
+            self.table[self.cursor] = out * 0.9 + audio.inputs[0][i];
+            self.cursor = (self.cursor + 9_973) % self.table.len();
+            audio.outputs[0][i] = out;
+            audio.outputs[1][i] = out;
+        }
+        ProcessStatus::SOUNDING
+    }
+}
+
+/// Four tracks holding 1.6 MB of state each, more than one thread snapshots.
+fn wide_state() -> GraphExecutor {
+    let mut s = Session::new();
+    let bus = s.effect(Pass(NodeId(40)));
+    for i in 0..4 {
+        let source = s.instrument(Dc(NodeId(i * 10 + 1)));
+        let scramble = s.effect(Scramble {
+            id: NodeId(i * 10 + 2),
+            table: (0..400_000 + i).map(|j| (j as f32 * 0.37).sin()).collect(),
+            cursor: 0,
+        });
+        s.track(&format!("t{i}"), source, &[scramble], Some(bus));
+    }
+    s.master(bus, &[]);
+    s.build().1
+}
+
+#[test]
+fn X_desk_checkpoints_into_lent_buffers_restore_the_same_stream() {
+    let spine = Session::new().topo.spine;
+    let (at, end) = (256 * 40, 256 * 48);
+    let mut exec = wide_state();
+    live(&mut exec, &spine, 0, at, u64::MAX);
+    let fresh = exec
+        .save_checkpoints(RATE, SnapshotBuffers::default())
+        .expect("fresh");
+    let warmed = SnapshotBuffers::prefaulted(&exec.snapshot_lens());
+    assert!(warmed.byte_len() > 6_000_000);
+    let prefaulted = exec.save_checkpoints(RATE, warmed).expect("prefaulted");
+    assert_eq!(prefaulted.byte_len(), fresh.byte_len());
+    let reference = live(&mut exec, &spine, at, end, u64::MAX);
+    assert!(reference.iter().any(|&x| x != 0.), "the tables play");
+
+    exec.restore_checkpoints(RATE, &prefaulted)
+        .expect("restore");
+    // The fresh checkpoint lends its buffers to one taken at the same point again.
+    let recycled = exec
+        .save_checkpoints(RATE, fresh.into_buffers())
+        .expect("recycled");
+    assert_eq!(live(&mut exec, &spine, at, end, u64::MAX), reference);
+    live(&mut exec, &spine, 90_000, 92_048, u64::MAX);
+    exec.restore_checkpoints(RATE, &recycled).expect("restore");
+    assert_eq!(live(&mut exec, &spine, at, end, u64::MAX), reference);
 }
 
 #[test]

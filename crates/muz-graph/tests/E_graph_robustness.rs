@@ -73,7 +73,7 @@ fn kernel_panic_in_a_single_chain_is_a_typed_error() {
         failure
     );
     assert!(matches!(
-        exec.save_checkpoints(RATE),
+        exec.save_checkpoints(RATE, Default::default()),
         Err(GraphError::KernelPanicked { .. })
     ));
     assert_eq!(exec.node_totals().count(), 3);

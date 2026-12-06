@@ -320,3 +320,33 @@ fn D_desk_engine_plays_the_hidden_clip_it_is_told_for_x() {
     assert!(wait_for_side(false), "and clip A again");
     engine.shutdown();
 }
+
+#[test]
+fn D_desk_a_live_checkpoint_saves_only_when_the_ring_covers_it() {
+    use live_chase::{RingRoom, SaveDecision, save_decision};
+    let room = |queued| RingRoom {
+        queued,
+        base: 1024,
+        capacity: RING_CAPACITY_FRAMES,
+        sample_rate: DEFAULT_SAMPLE_RATE,
+        guarded: true,
+    };
+    assert_eq!(
+        save_decision(room(1024 + 480), 480, 0, 96_000),
+        SaveDecision::Save
+    );
+    assert_eq!(
+        save_decision(room(1024), 480, 0, 96_000),
+        SaveDecision::Wait
+    );
+    // It waits for the producer to fill the ring deeper, but not forever.
+    assert_eq!(
+        save_decision(room(1024), 480, 96_001, 96_000),
+        SaveDecision::Skip
+    );
+    // A save longer than a full ring can cover never runs.
+    assert_eq!(
+        save_decision(room(RING_CAPACITY_FRAMES), RING_CAPACITY_FRAMES, 0, 96_000),
+        SaveDecision::Skip
+    );
+}

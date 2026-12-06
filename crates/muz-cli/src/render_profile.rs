@@ -191,12 +191,33 @@ pub(super) fn report_desk(mut stats: muzdesk::engine::DeskBlockProfile) {
     for (ty, us) in types.into_iter().take(20) {
         eprintln!("type={ty} compute_us={us}");
     }
+    let budget_ms = 256000. / 48000.;
+    let mut slowest: Vec<usize> = (0..stats.block_ms.len()).collect();
+    slowest.sort_by(|&a, &b| stats.block_ms[b].total_cmp(&stats.block_ms[a]));
+    for &i in slowest.iter().take(40) {
+        eprintln!(
+            "slow_block at_s={:.3} ms={:.3} node_sum_ms={:.3}",
+            stats.block_frames[i] as f64 / 48000.,
+            stats.block_ms[i],
+            stats.block_node_us[i] as f64 / 1000.
+        );
+    }
+    let over_node_sum = stats
+        .block_node_us
+        .iter()
+        .filter(|&&us| us as f64 / 1000. > budget_ms)
+        .count();
+    eprintln!("blocks_with_node_sum_over_budget={over_node_sum}");
+    eprintln!(
+        "live_checkpoints_held={} live_checkpoints_skipped={}",
+        stats.checkpoints.0, stats.checkpoints.1
+    );
     let times = &mut stats.block_ms;
     times.sort_by(f64::total_cmp);
     let n = times.len();
     let p = |pct: usize| times[(n * pct).div_ceil(100) - 1];
     let mean = times.iter().sum::<f64>() / n as f64;
-    let overruns = times.iter().filter(|&&v| v > 256000. / 48000.).count();
+    let overruns = times.iter().filter(|&&v| v > budget_ms).count();
     println!(
         "blocks={n} mean_ms={mean:.6} p50_ms={:.6} p95_ms={:.6} p99_ms={:.6} max_ms={:.6} overruns={overruns} sink_underruns={} missing_frames={} warm_s={:.6} cached_blocks={}",
         p(50),

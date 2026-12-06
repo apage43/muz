@@ -778,35 +778,23 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
         )
     });
 
-    let cpu_pct = s.telemetry.cpu_load_permille as f32 / 10.0;
-    let xruns = s.telemetry.underrun_count;
-    let cpu_color = if xruns > 0 || cpu_pct > 85.0 {
-        theme::bad()
-    } else if cpu_pct > 65.0 {
-        theme::warn()
-    } else {
-        theme::dim()
-    };
+    let cpu_color = crate::clock::cpu_load_color(&s.telemetry);
+    let cpu_dot = crate::clock::cpu_dot_color(&s.telemetry, s.playing);
     let cpu_readout = row()
         .key("status-cpu-readout")
         .items_center()
         .gap(5.0)
         .cursor(Cursor::Default)
-        .help("Live audio engine CPU load and dropout count (open Flow to inspect per-track CPU)")
-        .child(dot(
-            6.0,
-            if xruns > 0 {
-                theme::bad()
-            } else if s.playing {
-                theme::ok()
-            } else {
-                theme::faint()
-            },
-        ))
+        .help(
+            "Audio engine load: last block % (highest block % over the last 2 s), \
+             output sample rate, and buffer dropouts (xruns). Open Flow for per-track CPU.",
+        )
+        .child(dot(6.0, cpu_dot).live_fill(&s.live.cpu_dot_color))
         .child(
-            text("CPU 100.0% · 48000Hz · 00 xruns")
+            text("CPU 100.0% (peak 999.9%) · 48000Hz · 00 xruns")
                 .font(theme::type_meta_mono())
                 .color(cpu_color)
+                .live_text_color(&s.live.cpu_color)
                 .live_text(&s.live.cpu_text),
         );
 

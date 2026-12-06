@@ -75,7 +75,7 @@ impl<'a> SnapshotReader<'a> {
     }
 }
 macro_rules! scalar {
-    ($ty:ty, $read:ident, $write:ident) => {
+    ($ty:ty, $read:ident, $write:ident, $read_all:ident, $write_all:ident) => {
         impl SnapshotReader<'_> {
             pub fn $read(&mut self) -> Result<$ty, SnapshotError> {
                 let bytes = self.read_bytes(core::mem::size_of::<$ty>())?;
@@ -86,21 +86,71 @@ macro_rules! scalar {
                 ))
             }
         }
+        impl SnapshotReader<'_> {
+            /// Reads `values.len()` values in one bounds check: the same bytes as that many
+            /// calls of the single-value read.
+            pub fn $read_all(&mut self, values: &mut [$ty]) -> Result<(), SnapshotError> {
+                const SIZE: usize = core::mem::size_of::<$ty>();
+                let bytes = self.read_bytes(values.len().saturating_mul(SIZE))?;
+                for (value, chunk) in values.iter_mut().zip(bytes.as_chunks::<SIZE>().0) {
+                    *value = <$ty>::from_le_bytes(*chunk);
+                }
+                Ok(())
+            }
+        }
         impl SnapshotWriter<'_> {
             pub fn $write(&mut self, value: $ty) -> Result<(), SnapshotError> {
                 self.write_bytes(&value.to_le_bytes())
             }
+            /// Writes `values` in one bounds check: the same bytes as one single-value write
+            /// per value.
+            pub fn $write_all(&mut self, values: &[$ty]) -> Result<(), SnapshotError> {
+                const SIZE: usize = core::mem::size_of::<$ty>();
+                let end = self.pos.saturating_add(values.len().saturating_mul(SIZE));
+                let dst = self
+                    .dst
+                    .get_mut(self.pos..end)
+                    .ok_or(SnapshotError::BufferTooSmall {
+                        required_bytes: end,
+                    })?;
+                for (chunk, value) in dst.as_chunks_mut::<SIZE>().0.iter_mut().zip(values) {
+                    *chunk = value.to_le_bytes();
+                }
+                self.pos = end;
+                Ok(())
+            }
         }
     };
 }
-scalar!(u32, read_u32, write_u32);
-scalar!(u64, read_u64, write_u64);
-scalar!(f32, read_f32, write_f32);
-scalar!(f64, read_f64, write_f64);
+scalar!(u32, read_u32, write_u32, read_u32s, write_u32s);
+scalar!(u64, read_u64, write_u64, read_u64s, write_u64s);
+scalar!(f32, read_f32, write_f32, read_f32s, write_f32s);
+scalar!(f64, read_f64, write_f64, read_f64s, write_f64s);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slice_writes_match_single_writes() {
+        let values = [1.5_f32, -0.25, f32::MAX, 0.];
+        let (mut one, mut all) = ([0; 17], [0; 17]);
+        let mut w = SnapshotWriter::new(&mut one);
+        for v in values {
+            w.write_f32(v).unwrap();
+        }
+        let mut w = SnapshotWriter::new(&mut all);
+        w.write_f32s(&values).unwrap();
+        assert_eq!(w.position(), 16);
+        assert_eq!(
+            w.write_f32s(&values[..1]),
+            Err(SnapshotError::BufferTooSmall { required_bytes: 20 })
+        );
+        assert_eq!(one, all);
+        let mut back = [0.; 4];
+        SnapshotReader::new(&all).read_f32s(&mut back).unwrap();
+        assert_eq!(back, values);
+    }
+
     #[test]
     fn binary_roundtrip_and_header_errors() {
         let mut buf = [0; 35];
@@ -121,6 +171,7 @@ mod tests {
         assert_eq!(r.read_f64(), Ok(0.25));
         assert_eq!(r.read_bytes(5), Ok(&[1; 5][..]));
         assert!(r.read_f32().is_err());
+        assert!(r.read_f32s(&mut [0.; 1]).is_err());
         assert_eq!(
             SnapshotReader::new(&buf).read_header(3, 2, 48000),
             Err(SnapshotError::InvalidMagicOrVersion)
