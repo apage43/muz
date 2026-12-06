@@ -9,7 +9,9 @@
 mod live_chase;
 mod profile;
 use live_chase::{ChaseContext, LiveChase, catch_up, live_param_events, score_events};
-pub use live_chase::{LIVE_CHECKPOINT_BUDGET_BYTES, LIVE_CHECKPOINT_INTERVAL_SECS};
+pub use live_chase::{
+    LIVE_CHECKPOINT_BUDGET_BYTES, LIVE_CHECKPOINT_INTERVAL_SECS, LIVE_PRE_ROLL_SECS, SeekMode,
+};
 pub use profile::{DeskBlockProfile, profile_workspace};
 
 use crate::daemon_link::{ShmPublisher, TelemetryRegion};
@@ -629,6 +631,8 @@ pub enum EngineCmd {
     SetFrozenStem(NodeId, Option<FrozenStem>),
     SetLoop(Option<TickSpan>),
     SetLooping(bool),
+    /// How seeks reach the playhead (see [`SeekMode`]).
+    SetSeekMode(SeekMode),
     SetTrackMix {
         node_id: NodeId,
         mix: LiveMixOverride,
@@ -1737,7 +1741,7 @@ impl EngineWorker {
             loader_tx,
             vocal_playing_flag,
             schedule: GestureSchedule::default(),
-            live: LiveChase::new(sample_rate.max(8_000)),
+            live: LiveChase::new(sample_rate.max(8_000), SeekMode::PreRoll),
             staged: None,
             blocks_rendered: 0,
             profile_nodes: false,
@@ -1881,10 +1885,13 @@ impl EngineWorker {
             && !self.bounce_player.enabled
             && !self.render_player.enabled
         {
-            self.staged = Some((Box::new(prep), LiveChase::new(self.sample_rate)));
+            self.staged = Some((
+                Box::new(prep),
+                LiveChase::new(self.sample_rate, self.live.mode()),
+            ));
             return;
         }
-        self.install_prepared(prep, LiveChase::new(self.sample_rate));
+        self.install_prepared(prep, LiveChase::new(self.sample_rate, self.live.mode()));
     }
 
     /// Installs a revision, crossfading from the active one (~10.67 ms, equal power) when
@@ -2382,6 +2389,12 @@ impl EngineWorker {
             }
             EngineCmd::SetLooping(l) => {
                 self.looping = l;
+            }
+            EngineCmd::SetSeekMode(mode) => {
+                self.live.set_mode(mode, self.sample_rate);
+                if let Some((_, staged)) = self.staged.as_mut() {
+                    staged.set_mode(mode, self.sample_rate);
+                }
             }
             EngineCmd::SetTrackMix { node_id, mix } => {
                 if changed_mix {

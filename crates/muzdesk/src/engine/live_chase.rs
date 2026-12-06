@@ -2,12 +2,24 @@
 //!
 //! The executor's state at a playhead position is whatever playing the score from frame
 //! zero leaves there: notes still sounding, reverb tails, envelopes part-way through. A
-//! seek reproduces that state instead of approximating it: it restores the nearest
-//! in-memory checkpoint at or before the target (or resets to frame zero) and renders
-//! the score from there to the target without output. Checkpoints are taken while a
-//! stream carries score events only, spaced [`LiveChase::interval`] apart and at every
-//! seek target, within a memory budget. A graph whose kernels cannot snapshot (hosted
-//! plugins) is still caught up exactly, always from frame zero.
+//! seek renders the score up to the target without output, from one of two starts
+//! ([`SeekMode`]):
+//!
+//! - **Pre-roll** (the default): the kernels are reset [`LIVE_PRE_ROLL_SECS`] before the
+//!   target, the notes, controllers and automation in force there are chased, and the
+//!   score is rendered from there. Tails, envelopes and dynamics settle within the
+//!   pre-roll; free-running oscillator, noise and LFO phases start from their reset, so
+//!   the result sounds like playing from the top without being sample-identical to it. A
+//!   seek costs the same anywhere in a piece, and nothing is saved while playing.
+//! - **Exact**: the nearest in-memory checkpoint at or before the target is restored (or
+//!   the kernels reset to frame zero), so the result is sample-identical to playing from
+//!   the top. Checkpoints are also taken while playing, every [`LiveChase::interval`]. A
+//!   graph whose kernels cannot snapshot (hosted plugins) is caught up from frame zero.
+//!
+//! In both modes the state at a seek target, a pause and a loop start is saved, so
+//! returning there (a loop wrap, a resume, the same cue again) restores it instead of
+//! rendering, within a memory budget. Pre-roll mode uses a saved state only when it lies
+//! within the pre-roll before the target.
 //!
 //! Live mix moves (faders, pans, mutes, solos) are gestures on top of the score and do
 //! not invalidate checkpoints; they apply from the restored point on. Device parameters
@@ -24,8 +36,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// Default checkpoint spacing.
+/// Default checkpoint spacing while playing in exact seek mode.
 pub const LIVE_CHECKPOINT_INTERVAL_SECS: u64 = 4;
+/// How far before a seek target pre-roll mode starts rendering.
+pub const LIVE_PRE_ROLL_SECS: u64 = 4;
+
+/// Where a seek starts rendering from: see the module documentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeekMode {
+    PreRoll,
+    Exact,
+}
 /// Memory the checkpoints of one revision may hold.
 pub const LIVE_CHECKPOINT_BUDGET_BYTES: usize = 256 << 20;
 /// Assumed speed of a save into prepared buffers before one has been timed.
@@ -54,9 +75,16 @@ pub(super) struct LiveChase {
     /// Step frame the next contiguous live block starts on, when the executor holds a
     /// stream (it trails the timeline by the graph latency like all live output).
     position: Option<u64>,
-    /// The stream carries score events only, from frame zero or from a checkpoint of
-    /// such a stream.
+    /// The stream carries score events only, from a start the seek mode accepts: frame
+    /// zero, a checkpoint of such a stream, or in pre-roll mode a pre-roll.
     exact: bool,
+    mode: SeekMode,
+    /// Pre-roll length in frames.
+    pre_roll: u64,
+    /// A pre-roll starts at this frame: its first block chases the score's state there.
+    chase_from: Option<u64>,
+    /// Nodes whose state the current pre-roll block has chased.
+    chased: Vec<NodeId>,
     checkpoints: BTreeMap<u64, GraphCheckpoint>,
     /// Buffers the next checkpoint writes into: a dropped checkpoint's, or prepared by a
     /// helper thread. They are outside the budget.
@@ -74,23 +102,27 @@ pub(super) struct LiveChase {
     pub skipped: u64,
     bytes: usize,
     budget: usize,
-    /// Checkpoint spacing in frames.
+    /// Spacing in frames of the checkpoints taken while playing; zero in pre-roll mode.
     pub interval: u64,
     /// A kernel cannot snapshot its state; seeks render from frame zero.
     unsupported: bool,
     /// The kernels were restored or reset and the next block has not yet set the live
     /// device parameters again.
     pub params_due: bool,
-    /// Frame the last catch-up restarted from: a restored checkpoint, or zero after a
-    /// reset. A catch-up that continues the running stream leaves it.
+    /// Frame the last catch-up restarted from: a restored checkpoint, zero, or a pre-roll
+    /// start. A catch-up that continues the running stream leaves it.
     pub last_start: Option<u64>,
 }
 
 impl LiveChase {
-    pub fn new(sample_rate: u32) -> Self {
-        Self {
+    pub fn new(sample_rate: u32, mode: SeekMode) -> Self {
+        let mut chase = Self {
             position: None,
             exact: false,
+            mode,
+            pre_roll: u64::from(sample_rate) * LIVE_PRE_ROLL_SECS,
+            chase_from: None,
+            chased: Vec::new(),
             checkpoints: BTreeMap::new(),
             spare: None,
             warming: None,
@@ -100,10 +132,33 @@ impl LiveChase {
             skipped: 0,
             bytes: 0,
             budget: LIVE_CHECKPOINT_BUDGET_BYTES,
-            interval: u64::from(sample_rate) * LIVE_CHECKPOINT_INTERVAL_SECS,
+            interval: 0,
             unsupported: false,
             last_start: None,
             params_due: false,
+        };
+        chase.interval = chase.interval_for(sample_rate);
+        chase
+    }
+
+    fn interval_for(&self, sample_rate: u32) -> u64 {
+        match self.mode {
+            SeekMode::PreRoll => 0,
+            SeekMode::Exact => u64::from(sample_rate) * LIVE_CHECKPOINT_INTERVAL_SECS,
+        }
+    }
+
+    pub fn mode(&self) -> SeekMode {
+        self.mode
+    }
+
+    /// Switches seek mode. Saved states of the other mode are dropped, and the running
+    /// stream takes no checkpoints until the next catch-up.
+    pub fn set_mode(&mut self, mode: SeekMode, sample_rate: u32) {
+        if mode != self.mode {
+            self.mode = mode;
+            self.interval = self.interval_for(sample_rate);
+            self.invalidate();
         }
     }
 
@@ -124,6 +179,7 @@ impl LiveChase {
     pub fn lose_position(&mut self) {
         self.position = None;
         self.exact = false;
+        self.chase_from = None;
     }
 
     /// Live input reached the stream; it keeps playing but is no longer the score's.
@@ -177,7 +233,7 @@ impl LiveChase {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if self.spare.is_none() && self.warming.is_none() {
+        if self.interval > 0 && self.spare.is_none() && self.warming.is_none() {
             let lens = exec.snapshot_lens();
             self.state_bytes = lens.iter().map(|&(_, len)| len).sum();
             let (tx, rx) = mpsc::channel();
@@ -365,7 +421,32 @@ pub(super) fn score_events(
     }
 }
 
-/// Moves the executor toward the exact score state at `target`. Returns `Ok(true)` once
+/// The state `node` is in just before `frame` (see
+/// [`GestureSchedule::append_initial_state`]), without the notes of score-muted
+/// instruments.
+fn chased_state(
+    schedule: &GestureSchedule,
+    score_muted: &BTreeSet<NodeId>,
+    node: NodeId,
+    frame: u64,
+    out: &mut Vec<GestureEvent>,
+) {
+    let from = out.len();
+    schedule.append_initial_state(node, frame, out);
+    if score_muted.contains(&node) {
+        let mut keep = from;
+        for idx in from..out.len() {
+            if !is_score_note_gesture(&out[idx].kind) {
+                out.swap(keep, idx);
+                keep += 1;
+            }
+        }
+        out.truncate(keep);
+    }
+}
+
+/// Moves the executor toward the score state at `target`, exactly or through a pre-roll as
+/// the seek mode says. Returns `Ok(true)` once
 /// it stands there, `Ok(false)` when `deadline` passed first (call again to continue).
 pub(super) fn catch_up(
     exec: &mut GraphExecutor,
@@ -375,11 +456,19 @@ pub(super) fn catch_up(
     deadline: Option<Instant>,
 ) -> Result<bool, GraphError> {
     if !chase.is_exact_at(target) {
-        // Start from the latest of: the running exact stream, a checkpoint, frame zero.
-        let stream = chase.position.filter(|&at| chase.exact && at <= target);
+        // Start from the latest of: the running exact stream, a checkpoint, frame zero or
+        // (in pre-roll mode) the pre-roll start. Pre-roll mode ignores anything earlier
+        // than its pre-roll.
+        let earliest = match chase.mode {
+            SeekMode::PreRoll => target.saturating_sub(chase.pre_roll),
+            SeekMode::Exact => 0,
+        };
+        let stream = chase
+            .position
+            .filter(|&at| chase.exact && (earliest..=target).contains(&at));
         let saved = chase
             .checkpoints
-            .range(..=target)
+            .range(earliest..=target)
             .next_back()
             .map(|(&frame, _)| frame)
             .filter(|&frame| stream.is_none_or(|at| frame > at));
@@ -398,12 +487,18 @@ pub(super) fn catch_up(
                 Err(_) => chase.invalidate(),
             }
         }
-        if !(chase.exact && chase.position.is_some_and(|at| at <= target)) {
+        if !(chase.exact
+            && chase
+                .position
+                .is_some_and(|at| (earliest..=target).contains(&at)))
+        {
             exec.reset_all(cx.sample_rate);
-            chase.position = Some(0);
+            let from = earliest - earliest % ENGINE_BLOCK_FRAMES as u64;
+            chase.position = Some(from);
             chase.exact = true;
-            chase.last_start = Some(0);
+            chase.last_start = Some(from);
             chase.params_due = true;
+            chase.chase_from = (from > 0).then_some(from);
         }
     }
     let mut silent_l = [0.0_f32; ENGINE_BLOCK_FRAMES];
@@ -411,12 +506,22 @@ pub(super) fn catch_up(
     while let Some(at) = chase.position.filter(|&at| at < target) {
         let frames = (target - at).min(ENGINE_BLOCK_FRAMES as u64) as usize;
         let params = std::mem::take(&mut chase.params_due).then_some(cx.live_params);
-        exec.try_render_block_live(
+        // A pre-roll's first block restarts the notes held there and restores controllers
+        // and automation, once per node (a latent node's events come in more than one
+        // slice).
+        let chasing = chase.chase_from == Some(at);
+        let mut chased = std::mem::take(&mut chase.chased);
+        chased.clear();
+        let rendered = exec.try_render_block_live(
             &cx.schedule.tempo,
             cx.sample_rate,
             at,
             frames,
             |node, slice, out| {
+                if chasing && !chased.contains(&node) {
+                    chased.push(node);
+                    chased_state(cx.schedule, cx.score_muted, node, slice.start_frame, out);
+                }
                 score_events(cx.schedule, cx.score_muted, node, slice, out);
                 if let Some(params) = params {
                     live_param_events(params, node, out);
@@ -428,7 +533,12 @@ pub(super) fn catch_up(
             &mut silent_r[..frames],
             &mut [],
             &mut [],
-        )?;
+        );
+        chase.chased = chased;
+        if chasing {
+            chase.chase_from = None;
+        }
+        rendered?;
         chase.advanced(at, frames);
         if chase.due(at, frames) {
             chase.checkpoint(exec, cx.sample_rate, at + frames as u64);

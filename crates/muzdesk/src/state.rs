@@ -18,7 +18,7 @@ use crate::desk_worker::{
     SourceStamp, SourceValues,
 };
 use crate::engine::{
-    DEFAULT_SAMPLE_RATE, EngineCmd, EngineHandle, compile_concrete_target,
+    DEFAULT_SAMPLE_RATE, EngineCmd, EngineHandle, SeekMode, compile_concrete_target,
     compile_default_or_target, compile_embedded_centrifuge, ensure_renderable_topology,
     first_sounding_tick, measure_piece_cpu_offline, render_piece_bounce_offline,
     render_track_stem_offline, render_workspace_span_clip, span_clip_request,
@@ -1430,6 +1430,9 @@ pub struct DeskState {
     // Library & live engine
     pub library: LibraryState,
     pub auto_follow: bool,
+    /// Seeks resume sample-identical to playing from the start, at the cost of checkpoints
+    /// saved while playing; off, a seek pre-rolls a few seconds with held notes chased.
+    pub perfect_seek: bool,
     /// A recompiled source waiting for the user to switch to it (auto-follow off).
     pub pending_workspace: Option<Box<PreparedSource>>,
     /// Fader and pan source values as they were before a refresh (an apply elsewhere, a source
@@ -1782,6 +1785,7 @@ impl DeskState {
             pending_initial_target: None,
             library,
             auto_follow: true,
+            perfect_seek: false,
             pending_workspace: None,
             source_values_before_refresh: SourceValues::new(),
             live,
@@ -1881,6 +1885,7 @@ impl DeskState {
                 waker.clone(),
             ) {
                 Ok(handle) => {
+                    handle.send(EngineCmd::SetSeekMode(self.seek_mode()));
                     handle.send(EngineCmd::SetLooping(self.looping));
                     handle.send(EngineCmd::SetLoop(self.loop_span));
                     let mix = compute_live_mix_state(self.mix_reference_topology(), &self.strips);
@@ -2309,6 +2314,22 @@ impl DeskState {
         self.services.collab_scanner = None;
         // Ends the worker thread once the command it is running (if any) finishes.
         self.rebuild_desk_worker(false);
+    }
+
+    pub fn seek_mode(&self) -> SeekMode {
+        if self.perfect_seek {
+            SeekMode::Exact
+        } else {
+            SeekMode::PreRoll
+        }
+    }
+
+    /// Switches between exact and pre-roll seeks; the engine keeps the mode across reloads.
+    pub fn set_perfect_seek(&mut self, on: bool) {
+        self.perfect_seek = on;
+        if let Some(eng) = &self.services.engine {
+            eng.send(EngineCmd::SetSeekMode(self.seek_mode()));
+        }
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {

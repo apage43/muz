@@ -73,6 +73,8 @@ fn harness() -> Harness {
     );
     // `take` empties the ring after every block, so no save could ever wait for room.
     worker.checkpoint_ring_guard = false;
+    // These tests hold seeks to sample-identical playback; pre-roll seeks have their own.
+    worker.live.set_mode(SeekMode::Exact, DEFAULT_SAMPLE_RATE);
     Harness {
         worker,
         consumer,
@@ -593,6 +595,85 @@ fn X_desk_a_loop_wrap_continues_from_the_loop_start_state() {
     assert!(
         worst < 1e-6,
         "the second pass sounds what the first did, held pad included (worst {worst})"
+    );
+}
+
+// ---------------------------------------------------------------- pre-roll seeks
+
+fn rms_db(x: &[f32]) -> f64 {
+    let power = x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / x.len() as f64;
+    10.0 * power.max(1e-20).log10()
+}
+
+#[test]
+fn X_desk_a_pre_roll_seek_renders_only_the_pre_roll_and_keeps_held_notes() {
+    let ws = compile("desk_live_held", HELD_PIECE);
+    let mut reference = loaded(&ws);
+    reference.worker.handle_cmd(EngineCmd::Play);
+    let continuous = take(&mut reference, 340_000);
+
+    let mut seeker = loaded(&ws);
+    seeker
+        .worker
+        .handle_cmd(EngineCmd::SetSeekMode(SeekMode::PreRoll));
+    // Into the last bar: the pad's tied note has been sounding for six seconds.
+    let tick = ScoreTick(CANONICAL_PPQ * 12 + CANONICAL_PPQ / 3);
+    seeker.worker.handle_cmd(EngineCmd::SeekTick(tick));
+    let at = seeker.worker.current_frame;
+    seeker.worker.handle_cmd(EngineCmd::Play);
+    let resumed = take(&mut seeker, 40_000);
+    let pre_roll_start = at - LIVE_PRE_ROLL_SECS * u64::from(DEFAULT_SAMPLE_RATE);
+    assert_eq!(
+        seeker.worker.live.last_start,
+        Some(pre_roll_start - pre_roll_start % ENGINE_BLOCK_FRAMES as u64),
+        "the seek rendered from the pre-roll start, not from frame zero"
+    );
+    let at = at as usize;
+    let exact = &continuous[at..at + 40_000];
+    let (heard, expected) = (rms_db(&resumed), rms_db(exact));
+    assert!(
+        (heard - expected).abs() < 0.5,
+        "the held pad and bass are chased into the pre-roll ({heard:.2} dB, exact {expected:.2} dB)"
+    );
+}
+
+#[test]
+fn X_desk_pre_roll_mode_saves_nothing_while_playing() {
+    let ws = compile("desk_live_held", HELD_PIECE);
+    let mut h = loaded(&ws);
+    h.worker
+        .handle_cmd(EngineCmd::SetSeekMode(SeekMode::PreRoll));
+    assert_eq!(h.worker.live.interval, 0);
+    h.worker.handle_cmd(EngineCmd::Play);
+    take(&mut h, 300_000);
+    assert_eq!(h.worker.live.checkpoint_frames().count(), 0);
+}
+
+#[test]
+fn X_desk_a_loop_wrap_in_pre_roll_mode_restores_the_loop_start() {
+    let ws = compile("desk_live_held", HELD_PIECE);
+    let mut reference = loaded(&ws);
+    reference.worker.handle_cmd(EngineCmd::Play);
+    let continuous = take(&mut reference, 400_000);
+
+    let mut h = loaded(&ws);
+    h.worker
+        .handle_cmd(EngineCmd::SetSeekMode(SeekMode::PreRoll));
+    // Loop the last bar, more than a pre-roll after the start.
+    h.worker.handle_cmd(EngineCmd::SetLoop(Some(TickSpan {
+        start: ScoreTick(CANONICAL_PPQ * 12),
+        end: ScoreTick(CANONICAL_PPQ * 16),
+    })));
+    h.worker.handle_cmd(EngineCmd::SetLooping(true));
+    let (loop_start, loop_end) = h.worker.loop_frames.expect("loop set");
+    let (loop_start, loop_end) = (loop_start as usize, loop_end as usize);
+    h.worker.handle_cmd(EngineCmd::Play);
+    let played = take(&mut h, loop_end + 20_000);
+    assert_eq!(played[..loop_end], continuous[..loop_end]);
+    assert_eq!(
+        played[loop_end..],
+        continuous[loop_start..loop_start + 20_000],
+        "the wrap restores the state saved at the loop start instead of pre-rolling"
     );
 }
 

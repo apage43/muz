@@ -769,6 +769,24 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
         });
     });
 
+    let perfect_seek_toggle = compact_toggle(
+        "status-perfect-seek",
+        "Perfect seek",
+        s.perfect_seek,
+        "Sample-identical seeks by saving checkpoints while playing (slower far seeks); \
+         off uses a fast 4 s pre-roll that sounds the same without being bit-identical",
+    )
+    .h(22.0)
+    .px(7.0)
+    .on_press(|st: &mut DeskState| {
+        st.set_perfect_seek(!st.perfect_seek);
+        st.set_status(if st.perfect_seek {
+            "Perfect seek on (exact)"
+        } else {
+            "Perfect seek off (4 s pre-roll)"
+        });
+    });
+
     let silent_status = s.silent.then(|| {
         status_label(
             Some(theme::silent_ink()),
@@ -846,6 +864,7 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                 .children(silent_status)
                 .child(rev_label)
                 .child(auto_reload_toggle)
+                .child(perfect_seek_toggle)
                 .child(cpu_readout)
                 .children(daemon_restart)
                 .child(shortcuts_link),
