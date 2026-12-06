@@ -1940,7 +1940,7 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
             "// packs\n".into(),
         );
 
-        st.jump_to_source_for_id("bass_sub");
+        st.jump_to_source_for_id("bass_sub", &mut rune::Tx::default());
         assert_eq!(st.shell.stage, Stage::Source);
         assert_eq!(st.shell.source_tab, SourceTab::Source);
         assert_eq!(
@@ -1957,7 +1957,7 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
                 .starts_with("track bass_sub")
         );
 
-        st.jump_to_source_for_id("bass_bus");
+        st.jump_to_source_for_id("bass_bus", &mut rune::Tx::default());
         let bus_line = st.shell.source_focus_line.expect("bass_bus focus line");
         assert!(
             spine_src
@@ -1967,7 +1967,7 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
                 .starts_with("bus bass_bus")
         );
 
-        st.jump_to_source_for_id("warm_cello");
+        st.jump_to_source_for_id("warm_cello", &mut rune::Tx::default());
         assert_eq!(
             st.shell.source_file_path.as_deref(),
             Some(patch_path.as_path())
@@ -2021,6 +2021,75 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         assert_eq!(st.shell.source_tab, SourceTab::Changes);
         st.shell.source_tab = SourceTab::Source;
         assert_eq!(st.shell.source_tab, SourceTab::Source);
+    }
+
+    #[test]
+    fn jump_to_source_scrolls_the_focused_line_into_view() {
+        // A module long enough that its last declaration starts far below the first screen.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let spine_path = build_25_track_12_bus_fixture(tmp.path());
+        let mut st = DeskState::load_project_dir(&spine_path, true);
+        st.viewport = (1680.0, 980.0);
+        let deep_line = 400usize;
+        let mut deep_src = "// filler\n".repeat(deep_line);
+        deep_src.push_str("patch deep_pad {\n  osc(110Hz)\n}\n");
+        deep_src.push_str(&"// tail\n".repeat(200));
+        st.workspace
+            .sources
+            .insert(tmp.path().join("deep.mz"), deep_src);
+
+        let mut rt = Runtime::new(st, view::desk_view, (1680.0, 980.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        let assert_line_in_view = |rt: &Runtime<DeskState>, line: usize| {
+            let (vp, _) = rt
+                .presented(source_view::SOURCE_SCROLL_KEY)
+                .expect("source viewport must be presented");
+            let (row, _) = rt
+                .presented(&source_view::source_line_key(line))
+                .unwrap_or_else(|| panic!("line {line} must be presented"));
+            let (vp_top, vp_bot) = (vp[1], vp[1] + vp[3]);
+            let (row_top, row_bot) = (row[1], row[1] + row[3]);
+            assert!(
+                row_top >= vp_top && row_bot <= vp_bot,
+                "line {line} at {row_top:.1}..{row_bot:.1} must sit inside the viewport {vp_top:.1}..{vp_bot:.1}"
+            );
+            // Centred, so there is context above it, not pinned to an edge.
+            let mid = (row_top + row_bot) * 0.5;
+            assert!(
+                (mid - (vp_top + vp_bot) * 0.5).abs() <= theme::CODE_ROW_H * 1.5,
+                "line {line} centre {mid:.1} must be near the viewport centre {:.1}",
+                (vp_top + vp_bot) * 0.5
+            );
+        };
+
+        // Following a link from another stage opens the file and scrolls down to the line.
+        rt.update(|s, tx| s.jump_to_source_for_id("deep_pad", tx));
+        for _ in 0..40 {
+            rt.frame(0.016);
+        }
+        assert_eq!(rt.state.shell.source_focus_line, Some(deep_line));
+        assert_line_in_view(&rt, deep_line);
+
+        // A second link into the same file, far above, scrolls back up to it.
+        let early_line = 120usize;
+        let mut src = rt.state.workspace.sources[&tmp.path().join("deep.mz")].clone();
+        src.replace_range(
+            src.match_indices('\n').nth(early_line - 1).unwrap().0 + 1
+                ..src.match_indices('\n').nth(early_line).unwrap().0,
+            "patch early_pad {}",
+        );
+        rt.state
+            .workspace
+            .sources
+            .insert(tmp.path().join("deep.mz"), src);
+        rt.update(|s, tx| s.jump_to_source_for_id("early_pad", tx));
+        for _ in 0..40 {
+            rt.frame(0.016);
+        }
+        assert_eq!(rt.state.shell.source_focus_line, Some(early_line));
+        assert_line_in_view(&rt, early_line);
     }
 
     #[test]

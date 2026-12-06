@@ -5803,8 +5803,8 @@ impl DeskState {
 
     /// Jump straight to `track <id>`, `bus <id>`, `patch <id>`, or `part <id>` declaration
     /// in Source stage (`G` or `↗ Source`), preferring piece files first and matching exact
-    /// identifier word boundaries.
-    pub fn jump_to_source_for_id(&mut self, needle_id: &str) {
+    /// identifier word boundaries, and scroll the code viewport to centre that line.
+    pub fn jump_to_source_for_id(&mut self, needle_id: &str, tx: &mut Tx) {
         let matches_decl = |line: &str| -> bool {
             let t = line.trim_start();
             for kw in ["track", "bus", "patch", "part"] {
@@ -5844,6 +5844,7 @@ impl DeskState {
                         self.shell.source_tab = SourceTab::Source;
                         self.set_status(format!("Opened source for {needle_id} (line {})", li + 1));
                         self.sync_live_bindings();
+                        crate::source_view::reveal_source_line(tx, li);
                         return;
                     }
                 }
