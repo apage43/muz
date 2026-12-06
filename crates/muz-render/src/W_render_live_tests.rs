@@ -96,6 +96,94 @@ fn a_plugin_restart_mid_render_reactivates_and_recompensates_latency() {
     let _ = insert;
 }
 
+/// A plugin that reports one latency at activation and announces its real
+/// one from `process` (as JUCE-wrapped CLAP plugins with offline oversampling
+/// do) is not reactivated for it, which would put the first latency back and
+/// never settle: its latency is read where it stands.
+#[test]
+fn a_latency_announced_while_processing_settles_without_reactivating() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = RenderRequest::full().stem_cache(StemCaching::Off);
+
+    let mut ws = compile(dir.path(), PIECE);
+    with_fake_insert(&mut ws, "test.render.settled");
+    FakePlugin::register("test.render.settled", 48);
+    let mut reference =
+        PreparedRender::prepare(&ws, ensure_renderable_topology(&ws), &options(true)).unwrap();
+    let reference = reference.render(&request).unwrap().master;
+
+    let mut ws = compile(dir.path(), PIECE);
+    with_fake_insert(&mut ws, "test.render.settling");
+    let plugin = FakePlugin::register_settling("test.render.settling", 32, 48);
+    let mut prepared =
+        PreparedRender::prepare(&ws, ensure_renderable_topology(&ws), &options(true)).unwrap();
+    // Settled on a silent block while preparing, before any render.
+    assert_eq!(prepared.executor.total_latency_frames(), 48);
+    assert!(!prepared.restart_requested());
+    let output = prepared.render(&request).unwrap();
+    assert_eq!(plugin.activations(), 1);
+    assert_eq!(bits(&output.master.0), bits(&reference.0));
+    assert_eq!(bits(&output.master.1), bits(&reference.1));
+
+    // Announced mid-render, the latency is read and the render starts over:
+    // the plugin is not reactivated and the render is not taken as cancelled.
+    let asked = RefCell::new(false);
+    let output = prepared
+        .render_monitored(&request, &|progress| {
+            if progress.frame > 0 && !asked.replace(true) {
+                plugin.announce_latency();
+            }
+            true
+        })
+        .unwrap();
+    assert!(*asked.borrow());
+    assert_eq!(plugin.activations(), 1, "the plugin was not reactivated");
+    assert!(!plugin.restart_pending());
+    assert!(!prepared.restart_requested());
+    assert_eq!(prepared.executor.total_latency_frames(), 48);
+    assert_eq!(bits(&output.master.0), bits(&reference.0));
+    assert_eq!(bits(&output.master.1), bits(&reference.1));
+
+    // A restart it does ask for reactivates it, and it settles again.
+    let asked = RefCell::new(false);
+    let output = prepared
+        .render_monitored(&request, &|progress| {
+            if progress.frame > 0 && !asked.replace(true) {
+                plugin.change_latency(16);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(plugin.activations(), 2);
+    assert!(!prepared.restart_requested());
+    assert_eq!(prepared.executor.total_latency_frames(), 48);
+    assert_eq!(bits(&output.master.0), bits(&reference.0));
+    assert_eq!(bits(&output.master.1), bits(&reference.1));
+
+    // A live block loop that hands its kernel over for an announcement gets
+    // the same kernel back.
+    let mut ws = compile(dir.path(), PIECE);
+    let insert = with_fake_insert(&mut ws, "test.render.settling_live");
+    let plugin = FakePlugin::register_settling("test.render.settling_live", 32, 48);
+    let prepared =
+        PreparedRender::prepare(&ws, ensure_renderable_topology(&ws), &options(false)).unwrap();
+    let (mut live, mut plugins) = prepared.into_live();
+    assert_eq!(live.executor.total_latency_frames(), 48);
+    plugin.announce_latency();
+    let old = live
+        .executor
+        .replace_kernel(insert, Box::new(GainKernel::new(insert, 1.0)))
+        .unwrap();
+    let same = plugins.restart(insert, old).unwrap();
+    assert_eq!(same.latency_frames(), 48);
+    assert_eq!(plugin.activations(), 1);
+    assert!(!plugin.restart_pending());
+    drop(live.executor.replace_kernel(insert, same).unwrap());
+    assert!(live.executor.refresh_latency().is_none());
+    drop(live);
+    drop(plugins);
+}
+
 #[test]
 fn live_plugins_restart_a_kernel_the_block_loop_took_out_of_the_graph() {
     let dir = tempfile::tempdir().unwrap();

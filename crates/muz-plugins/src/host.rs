@@ -897,11 +897,22 @@ pub trait PluginController {
     fn render_mode(&self) -> Option<RenderMode> {
         None
     }
-    /// Raised by the plugin when it must be deactivated and activated again
-    /// (CLAP `request_restart`, `latency.changed` or a parameter info rescan;
-    /// VST3 `restartComponent` for latency, I/O or reload); cleared by
-    /// `activate`. `None` when the plugin cannot ask.
+    /// Raised by the plugin when it needs the main thread: it must be
+    /// deactivated and activated again (CLAP `request_restart` or a parameter
+    /// info rescan; VST3 `restartComponent` for latency, I/O or reload), or
+    /// it announced a new latency while active (CLAP `latency.changed`),
+    /// which [`Self::take_latency_change`] serves. Cleared by `activate`.
+    /// `None` when the plugin cannot ask.
     fn restart_signal(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+    /// The latency of an active plugin that announced a new one without
+    /// asking to be restarted: it already runs with that latency, and
+    /// reactivating it could put the old one back. Taking it lowers
+    /// [`Self::restart_signal`]. `None` when there is no such announcement,
+    /// or when the plugin asked for a restart as well (reactivation reads
+    /// the latency then).
+    fn take_latency_change(&mut self) -> Option<u32> {
         None
     }
 }
@@ -1239,12 +1250,47 @@ impl MainThreadHost {
         Ok(kernel)
     }
 
+    /// Reads the latency of every active plugin that announced a new one
+    /// while running without asking to be restarted
+    /// ([`PluginController::take_latency_change`]) and hands it to the
+    /// plugin's kernel, whose `latency_frames` reports it from then on. The
+    /// plugin is not reactivated. Returns one entry per announcement, also
+    /// when the latency read is the one the kernel already had; the graph
+    /// owner then calls `GraphExecutor::refresh_latency`. Call it before
+    /// [`Self::pending_restarts`]: an announcement raises the same signal.
+    pub fn take_latency_changes(&mut self) -> Result<Vec<PluginRestart>, HostError> {
+        self.guard.check()?;
+        let mut changes = Vec::new();
+        for (&handle, slot) in &mut self.plugins {
+            let Some((_, node_id, _)) = slot.last_activation.filter(|_| slot.active) else {
+                continue;
+            };
+            let Some(to_frames) = slot.controller.take_latency_change() else {
+                continue;
+            };
+            // Without a kernel nothing is compensated for the plugin; its
+            // next activation reads the latency.
+            let Some(cell) = slot.kernel.as_ref().and_then(Weak::upgrade) else {
+                continue;
+            };
+            let from_frames = cell.latency_frames.swap(to_frames, Ordering::AcqRel);
+            changes.push(PluginRestart {
+                handle,
+                node_id,
+                from_frames,
+                to_frames,
+            });
+        }
+        Ok(changes)
+    }
+
     /// Active plugins that asked to be restarted since their latest
-    /// activation, most often because their latency changed. For each, the
-    /// graph owner drops the plugin's kernel, calls [`Self::reactivate`] and
-    /// recompensates the graph with the new kernel's `latency_frames`. The
-    /// same request is visible lock-free on the kernel as
-    /// [`HostedPluginKernel::restart_requested`].
+    /// activation. For each, the graph owner drops the plugin's kernel, calls
+    /// [`Self::reactivate`] and recompensates the graph with the new kernel's
+    /// `latency_frames`. The same request is visible lock-free on the kernel
+    /// as [`HostedPluginKernel::restart_requested`], which a latency
+    /// announcement raises too: serve those first with
+    /// [`Self::take_latency_changes`].
     pub fn pending_restarts(&mut self) -> Result<Vec<PluginHandle>, HostError> {
         self.guard.check()?;
         Ok(self
@@ -1337,8 +1383,11 @@ impl MainThreadHost {
     /// kernels all the same, so call `GraphExecutor::refresh_latency` after
     /// an error too. A plugin whose activation failed is inactive and is not
     /// tried again.
+    ///
+    /// Latencies announced without a restart request
+    /// ([`Self::take_latency_changes`]) are read first and lead the result.
     pub fn restart_pending_in_place(&mut self) -> Result<Vec<PluginRestart>, HostError> {
-        let mut restarted = Vec::new();
+        let mut restarted = self.take_latency_changes()?;
         let mut failure = None;
         for handle in self.pending_restarts()? {
             let attached = self.plugins.get(&handle).is_some_and(|slot| {
@@ -2327,8 +2376,8 @@ impl MeterSpan {
     }
 }
 
-/// A plugin reactivated in place because it asked to restart (most often
-/// because its latency changed).
+/// A plugin whose latency was read again: it was reactivated in place because
+/// it asked to restart, or it announced a new latency while running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PluginRestart {
     pub handle: PluginHandle,
@@ -2556,12 +2605,14 @@ impl HostedPluginKernel {
         self.rate_matches
     }
 
-    /// Whether the plugin asked to be restarted (for example because its
-    /// latency changed) since its latest activation. A lock-free load, safe
-    /// on the audio thread. The plugin keeps processing with its old
-    /// configuration until the graph owner calls
-    /// [`MainThreadHost::restart_in_place`] (or drops this kernel and calls
-    /// [`MainThreadHost::reactivate`]).
+    /// Whether the plugin asked to be restarted, or announced a new latency,
+    /// since its latest activation. A lock-free load, safe on the audio
+    /// thread. The graph owner then calls
+    /// [`MainThreadHost::restart_pending_in_place`] (or
+    /// [`MainThreadHost::take_latency_changes`], then drops this kernel and
+    /// calls [`MainThreadHost::reactivate`] if the plugin is still in
+    /// [`MainThreadHost::pending_restarts`]); a plugin that asked to be
+    /// restarted keeps processing with its old configuration until then.
     pub fn restart_requested(&self) -> bool {
         self.restart
             .as_ref()

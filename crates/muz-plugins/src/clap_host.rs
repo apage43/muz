@@ -220,7 +220,14 @@ impl Descriptor {
 struct HostShared {
     host: clap_host,
     main_thread: ThreadId,
+    /// Raised when the plugin needs the main thread: with
+    /// `reactivation_wanted`, `latency_announced` or both.
     restart_requested: Arc<AtomicBool>,
+    /// The plugin asked for a deactivate / activate cycle (`request_restart`
+    /// or a parameter info rescan).
+    reactivation_wanted: AtomicBool,
+    /// The plugin called `latency.changed`.
+    latency_announced: AtomicBool,
     process_requested: AtomicBool,
     callback_requested: AtomicBool,
     state_dirty: AtomicBool,
@@ -244,6 +251,8 @@ impl HostShared {
             },
             main_thread: thread::current().id(),
             restart_requested: Arc::new(AtomicBool::new(false)),
+            reactivation_wanted: AtomicBool::new(false),
+            latency_announced: AtomicBool::new(false),
             process_requested: AtomicBool::new(false),
             callback_requested: AtomicBool::new(false),
             state_dirty: AtomicBool::new(false),
@@ -273,7 +282,7 @@ static HOST_PARAMS: clap_host_params = clap_host_params {
     request_flush: Some(host_request_process),
 };
 static HOST_LATENCY: clap_host_latency = clap_host_latency {
-    changed: Some(host_request_restart),
+    changed: Some(host_latency_changed),
 };
 static HOST_STATE: clap_host_state = clap_host_state {
     mark_dirty: Some(host_mark_dirty),
@@ -316,6 +325,18 @@ unsafe extern "C" fn host_request_process(host: *const clap_host) {
 unsafe extern "C" fn host_noop(_: *const clap_host) {}
 unsafe extern "C" fn host_request_restart(host: *const clap_host) {
     if let Some(s) = unsafe { shared(host) } {
+        s.reactivation_wanted.store(true, Ordering::Release);
+        s.restart_requested.store(true, Ordering::Release);
+    }
+}
+// CLAP lets a plugin change its latency only while it activates, yet plugins
+// (every JUCE-wrapped one) call this from `process` and carry on with the new
+// latency. Reactivating such a plugin would put the old latency back, so the
+// announcement is kept apart from a restart request and the latency is read
+// where the plugin stands (`ClapController::take_latency_change`).
+unsafe extern "C" fn host_latency_changed(host: *const clap_host) {
+    if let Some(s) = unsafe { shared(host) } {
+        s.latency_announced.store(true, Ordering::Release);
         s.restart_requested.store(true, Ordering::Release);
     }
 }
@@ -750,7 +771,8 @@ impl ClapController {
         })
     }
 
-    /// Whether the plugin asked to be reactivated since the last activation.
+    /// Whether the plugin asked to be reactivated, or announced a new
+    /// latency, since the last activation.
     pub fn restart_requested(&self) -> bool {
         self.instance
             .shared
@@ -764,6 +786,17 @@ impl ClapController {
             .shared
             .state_dirty
             .swap(false, Ordering::AcqRel)
+    }
+
+    /// What the plugin reports through `clap.latency` now. Main thread only.
+    fn plugin_latency(&self) -> u32 {
+        // SAFETY: the extension id matches the vtable type.
+        unsafe {
+            self.instance
+                .extension::<clap_plugin_latency>(CLAP_EXT_LATENCY)
+                .and_then(|ext| ext.get)
+                .map_or(0, |get| get(self.instance.plugin))
+        }
     }
 
     fn state_extension(&self) -> Result<&clap_plugin_state, HostError> {
@@ -841,17 +874,11 @@ impl PluginController for ClapController {
         // Cleared after `activate` returns: a plugin announces its latency
         // through `latency.changed` during activation, which the read below
         // already honours, so it is no request to restart again.
-        self.instance
-            .shared
-            .restart_requested
-            .store(false, Ordering::Release);
-        // SAFETY: the extension id matches the vtable type.
-        let latency_frames = unsafe {
-            self.instance
-                .extension::<clap_plugin_latency>(CLAP_EXT_LATENCY)
-                .and_then(|ext| ext.get)
-                .map_or(0, |get| get(self.instance.plugin))
-        };
+        let shared = &self.instance.shared;
+        shared.latency_announced.store(false, Ordering::Release);
+        shared.reactivation_wanted.store(false, Ordering::Release);
+        shared.restart_requested.store(false, Ordering::Release);
+        let latency_frames = self.plugin_latency();
         let (attachment, attached) = Attachment::new();
         self.attached = attached;
         let max = config.max_block_frames as usize;
@@ -882,6 +909,27 @@ impl PluginController for ClapController {
 
     fn restart_signal(&self) -> Option<Arc<AtomicBool>> {
         Some(self.instance.shared.restart_requested.clone())
+    }
+
+    fn take_latency_change(&mut self) -> Option<u32> {
+        let shared = &self.instance.shared;
+        if !self.instance.active.load(Ordering::Acquire)
+            || !shared.latency_announced.swap(false, Ordering::AcqRel)
+        {
+            return None;
+        }
+        // A restart asked for as well reads the latency when it reactivates.
+        if shared.reactivation_wanted.load(Ordering::Acquire) {
+            return None;
+        }
+        shared.restart_requested.store(false, Ordering::Release);
+        // A request that raced the store above keeps its signal.
+        if shared.reactivation_wanted.load(Ordering::Acquire)
+            || shared.latency_announced.load(Ordering::Acquire)
+        {
+            shared.restart_requested.store(true, Ordering::Release);
+        }
+        Some(self.plugin_latency())
     }
 
     fn deactivate(&mut self) -> Result<(), HostError> {

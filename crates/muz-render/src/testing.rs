@@ -1,7 +1,8 @@
 //! Test doubles for render callers (cargo feature `testing`): an in-process
 //! external plugin that delays its input by the latency it reports and can
-//! change that latency and ask for a restart the way a hosted plugin does, or
-//! crash the process while rendering the way a broken plugin does.
+//! change that latency and ask for a restart the way a hosted plugin does,
+//! announce its real latency only once it processes, or crash the process
+//! while rendering the way a broken plugin does.
 
 use muz_plugins::{
     Activation, ActivationConfig, EditorError, HostError, ParamMapping, ParamSlot,
@@ -20,6 +21,10 @@ pub struct FakePlugin {
     restart: Arc<AtomicBool>,
     refuse_activation: AtomicBool,
     crash: Arc<AtomicBool>,
+    /// The latency the plugin runs with and announces while processing,
+    /// when it differs from the one it reports at activation.
+    running_latency: Option<u32>,
+    announced: AtomicBool,
 }
 
 static REGISTRY: Mutex<BTreeMap<String, Arc<FakePlugin>>> = Mutex::new(BTreeMap::new());
@@ -40,11 +45,41 @@ impl FakePlugin {
         plugin
     }
 
+    /// Registers a fake plugin that reports `activation_frames` whenever it
+    /// is activated but delays by `running_frames`, which it announces from
+    /// the first block it processes after each activation without asking for
+    /// a restart, as a plugin that settles its latency only while processing
+    /// does (CLAP `latency.changed` from `process`). Reactivating it puts
+    /// `activation_frames` back.
+    pub fn register_settling(
+        bundle_id: &str,
+        activation_frames: u32,
+        running_frames: u32,
+    ) -> Arc<Self> {
+        let plugin = Arc::new(Self {
+            latency: AtomicU32::new(activation_frames),
+            running_latency: Some(running_frames),
+            ..Self::default()
+        });
+        REGISTRY
+            .lock()
+            .unwrap()
+            .insert(bundle_id.to_owned(), plugin.clone());
+        plugin
+    }
+
     /// Reports a new latency and asks the host for a restart, as a plugin
-    /// does through `latency.changed`. The running processor keeps its old
+    /// does through `request_restart`. The running processor keeps its old
     /// delay until it is reactivated.
     pub fn change_latency(&self, frames: u32) {
         self.latency.store(frames, Ordering::Release);
+        self.restart.store(true, Ordering::Release);
+    }
+
+    /// Announces the running latency again without asking for a restart, as
+    /// a [`Self::register_settling`] plugin may at any time.
+    pub fn announce_latency(&self) {
+        self.announced.store(true, Ordering::Release);
         self.restart.store(true, Ordering::Release);
     }
 
@@ -122,8 +157,10 @@ impl PluginController for FakeController {
             return Err(HostError::ActivateFailed);
         }
         self.plugin.activations.fetch_add(1, Ordering::AcqRel);
+        self.plugin.announced.store(false, Ordering::Release);
         self.plugin.restart.store(false, Ordering::Release);
-        let delay = self.plugin.latency.load(Ordering::Acquire) as usize;
+        let reported = self.plugin.latency.load(Ordering::Acquire);
+        let delay = self.plugin.running_latency.unwrap_or(reported) as usize;
         self.attached = Arc::new(AtomicBool::new(true));
         Ok(Activation {
             processor: Box::new(DelayProcessor {
@@ -131,8 +168,9 @@ impl PluginController for FakeController {
                 lines: [delay_line(delay), delay_line(delay)],
                 attached: self.attached.clone(),
                 crash: self.plugin.crash.clone(),
+                announce: self.plugin.running_latency.map(|_| self.plugin.clone()),
             }),
-            latency_frames: delay as u32,
+            latency_frames: reported,
             bend_by_expression: false,
         })
     }
@@ -154,6 +192,13 @@ impl PluginController for FakeController {
     fn restart_signal(&self) -> Option<Arc<AtomicBool>> {
         Some(self.plugin.restart.clone())
     }
+    fn take_latency_change(&mut self) -> Option<u32> {
+        if !self.plugin.announced.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        self.plugin.restart.store(false, Ordering::Release);
+        self.plugin.running_latency
+    }
 }
 
 fn delay_line(delay: usize) -> VecDeque<f32> {
@@ -168,6 +213,8 @@ struct DelayProcessor {
     lines: [VecDeque<f32>; 2],
     attached: Arc<AtomicBool>,
     crash: Arc<AtomicBool>,
+    /// The plugin to announce the running latency to, until the first block.
+    announce: Option<Arc<FakePlugin>>,
 }
 
 impl PluginProcessor for DelayProcessor {
@@ -181,6 +228,10 @@ impl PluginProcessor for DelayProcessor {
     fn process(&mut self, block: PluginBlock<'_, '_>) {
         if self.crash.load(Ordering::Acquire) {
             std::process::abort();
+        }
+        if let Some(plugin) = self.announce.take() {
+            plugin.announced.store(true, Ordering::Release);
+            plugin.restart.store(true, Ordering::Release);
         }
         let audio = block.audio;
         for (channel, line) in self.lines.iter_mut().enumerate() {

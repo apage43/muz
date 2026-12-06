@@ -506,9 +506,10 @@ impl PreparedRender {
 
     /// Renders `range` and its tail, restarting the render when a device's
     /// latency changes or a hosted plugin asks to be restarted mid-render.
-    /// Restart requests are polled wherever the executor reports progress;
-    /// a requested restart abandons the attempt there, reactivates the
-    /// plugin, recompensates the graph and renders again.
+    /// Plugin requests are polled wherever the executor reports progress;
+    /// one abandons the attempt there, the plugin is reactivated (or, when
+    /// all it did was announce a new latency, left running and its latency
+    /// read), the graph is recompensated and the render starts again.
     fn run(
         &mut self,
         range: Range<u64>,

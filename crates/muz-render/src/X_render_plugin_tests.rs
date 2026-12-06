@@ -264,13 +264,15 @@ fn an_isolated_plugin_renders_what_the_same_plugin_renders_in_process() {
 fn a_crashing_isolated_plugin_fails_the_render_and_leaves_the_caller_running() {
     let dir = tempfile::tempdir().unwrap();
     let ws = piece_with_plugin_insert(dir.path(), &installed_module(dir.path()));
-    let mut prepared = PreparedRender::prepare(
+    // It crashes in the first block it processes: the silent one that
+    // settles its latency while preparing.
+    let error = PreparedRender::prepare(
         &ws,
         ensure_renderable_topology(&ws),
         &isolated(crashing_host),
     )
-    .unwrap_or_else(|e| panic!("{e}"));
-    let error = prepared.render(&no_cache()).unwrap_err();
+    .err()
+    .expect("a plugin that crashes must fail the render");
     assert_eq!(error.code(), "E0532", "{error}");
     let RenderError::Plugin {
         node,

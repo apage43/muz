@@ -17,10 +17,11 @@ use muz_plugins::{
     plugin_input_fingerprint, resolve_external_automations,
 };
 use muz_proto::VocalSynthRequest;
-use muz_rt::AudioKernel;
+use muz_rt::{AudioBlock, AudioKernel};
 use muz_score::CompiledWorkspace;
 use muz_types::{
-    DeviceCategory, DeviceInstanceSpec, FormSpine, NodeId, SessionTopology, TrackBinding,
+    DeviceCategory, DeviceInstanceSpec, FormSpine, NodeId, ScoreTick, SessionTopology,
+    TrackBinding, TransportSlice,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -118,6 +119,40 @@ impl Default for PrepareOptions {
     }
 }
 
+/// Frames of the silent block that settles a plugin's latency.
+const SETTLE_FRAMES: usize = 256;
+
+/// Runs one silent block through a freshly activated plugin and resets it.
+/// Some plugins only settle their latency once they process (JUCE-wrapped
+/// ones prepare with their real-time oversampling and switch to the offline
+/// one in `process`, announcing the new latency there). This brings that out
+/// before the graph is compensated and before the plugin has heard any of the
+/// piece, instead of some way into a render that then starts over. A plugin
+/// hosted in process announces to its host: follow this with
+/// `MainThreadHost::take_latency_changes`.
+fn settle_latency(kernel: &mut dyn AudioKernel, rate: u32) {
+    let silent = [0.0f32; SETTLE_FRAMES];
+    let (mut left, mut right) = (silent, silent);
+    let transport = TransportSlice {
+        start_tick: ScoreTick::ZERO,
+        end_tick: ScoreTick::ZERO,
+        start_frame: 0,
+        frames: SETTLE_FRAMES as u32,
+    };
+    kernel.reset(rate);
+    let _ = kernel.process(
+        transport,
+        &[],
+        &mut AudioBlock {
+            inputs: &[&silent, &silent],
+            sidechain: &[],
+            outputs: &mut [&mut left, &mut right],
+            frames: SETTLE_FRAMES,
+        },
+    );
+    kernel.reset(rate);
+}
+
 /// Hosted plugins of a render. Dropped after the executor, whose kernels
 /// hold the plugins' processors.
 pub(crate) struct PluginSession {
@@ -134,7 +169,26 @@ impl Drop for PluginSession {
 }
 
 impl PluginSession {
+    /// Nodes whose plugin announced a new latency while running without
+    /// asking to be restarted. Their kernels report the latency read from
+    /// now on; the plugins are not reactivated.
+    fn take_latency_changes(&mut self) -> Result<Vec<NodeId>, RenderError> {
+        if self.handles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let changes = self
+            .host
+            .take_latency_changes()
+            .map_err(|e| RenderError::PluginRestart {
+                node: "host".to_owned(),
+                message: e.to_string(),
+            })?;
+        Ok(changes.iter().map(|change| change.node_id).collect())
+    }
+
     /// Nodes whose plugin asked to be restarted since its latest activation.
+    /// [`Self::take_latency_changes`] goes first: an announced latency raises
+    /// the same signal.
     fn pending(&mut self) -> Result<Vec<NodeId>, RenderError> {
         if self.handles.is_empty() {
             return Ok(Vec::new());
@@ -155,13 +209,15 @@ impl PluginSession {
     }
 
     /// Drops `old` (the kernel holding `node`'s processor) and reactivates
-    /// the plugin, returning its new kernel with a fresh `latency_frames`.
+    /// the plugin, returning its new kernel with a fresh, settled
+    /// `latency_frames`.
     fn reactivate(
         &mut self,
         node: NodeId,
         old: Box<dyn AudioKernel>,
         spine: &FormSpine,
         path: &str,
+        rate: u32,
     ) -> Result<Box<dyn AudioKernel>, RenderError> {
         let failed = |message: String| RenderError::PluginRestart {
             node: path.to_owned(),
@@ -177,6 +233,10 @@ impl PluginSession {
             .reactivate(handle)
             .map_err(|e| failed(e.to_string()))?;
         hosted.set_meter_map(spine);
+        settle_latency(&mut hosted, rate);
+        self.host
+            .take_latency_changes()
+            .map_err(|e| failed(e.to_string()))?;
         Ok(Box::new(hosted))
     }
 }
@@ -446,6 +506,8 @@ impl PreparedRender {
             if resolved.is_external_plugin() {
                 if let Some(mut kernel) = isolated.remove(&dev.node_id) {
                     kernel.set_meter_map(&topology.spine);
+                    // Its host process reports the latency with the block.
+                    settle_latency(&mut kernel, rate);
                     let health = kernel.health();
                     health
                         .check()
@@ -463,6 +525,11 @@ impl PreparedRender {
                     .map_err(|e| plugin_error(dev, PluginFailure::Activate(e)))?;
                 plugin_modes.push((dev.node_id, plugins.host.render_mode(handle).ok().flatten()));
                 hosted.set_meter_map(&topology.spine);
+                settle_latency(&mut hosted, rate);
+                plugins
+                    .host
+                    .take_latency_changes()
+                    .map_err(|e| plugin_error(dev, PluginFailure::Activate(e)))?;
                 if let Some(flag) = hosted.restart_signal() {
                     restart_signals.insert(dev.node_id, flag);
                 }
@@ -627,10 +694,15 @@ impl PreparedRender {
             .any(|flag| flag.load(Ordering::Acquire))
     }
 
-    /// Reactivates every hosted plugin that asked to be restarted and
-    /// recompensates the graph for its new latency. Returns the nodes
-    /// restarted. [`Self::render`] calls this whenever it sees a request.
+    /// Reads the latency of every hosted plugin that announced a new one
+    /// while running, reactivates every hosted plugin that asked to be
+    /// restarted, and recompensates the graph for the new latencies. Returns
+    /// the nodes served, those that announced a latency first.
+    /// [`Self::render`] calls this whenever it sees a request.
     pub fn restart_pending_plugins(&mut self) -> Result<Vec<NodeId>, RenderError> {
+        // A plugin that announced its latency runs with it already, and
+        // reactivating it could put the old one back, so it is left active.
+        let mut served = self.plugins.take_latency_changes()?;
         let pending = self.plugins.pending()?;
         for &node in &pending {
             let path = self.node_path(node);
@@ -644,17 +716,22 @@ impl PreparedRender {
                 .executor
                 .replace_kernel(node, Box::new(GainKernel::new(node, 1.0)))
                 .map_err(|e| failed(format!("{e:?}")))?;
-            let new = self
-                .plugins
-                .reactivate(node, old, &self.topology.spine, &path)?;
+            let new = self.plugins.reactivate(
+                node,
+                old,
+                &self.topology.spine,
+                &path,
+                self.sample_rate,
+            )?;
             self.executor
                 .replace_kernel(node, new)
                 .map_err(|e| failed(format!("{e:?}")))?;
         }
-        if !pending.is_empty() {
+        served.extend(pending);
+        if !served.is_empty() {
             self.executor.refresh_latency();
         }
-        Ok(pending)
+        Ok(served)
     }
 
     /// Splits the render for a real-time block loop on another thread: the
@@ -673,6 +750,7 @@ impl PreparedRender {
             spine: self.topology.spine.clone(),
             paths,
             session: self.plugins,
+            sample_rate: self.sample_rate,
         };
         (
             LiveRender {
@@ -721,10 +799,11 @@ pub struct LiveRender {
     pub audition: Option<AuditionCache>,
     pub sample_rate: u32,
     pub warnings: Vec<RenderWarning>,
-    /// Each hosted plugin's restart request flag. Poll these (lock-free) at
-    /// block boundaries; for a raised flag take the node's kernel out of the
-    /// graph, hand it to [`LivePlugins::restart`] on the plugins' thread, put
-    /// the returned kernel back and call `GraphExecutor::refresh_latency`.
+    /// Each hosted plugin's flag for a restart request or an announced
+    /// latency. Poll these (lock-free) at block boundaries; for a raised flag
+    /// take the node's kernel out of the graph, hand it to
+    /// [`LivePlugins::restart`] on the plugins' thread, put the returned
+    /// kernel back and call `GraphExecutor::refresh_latency`.
     pub restart_signals: Vec<(NodeId, Arc<AtomicBool>)>,
     pub vocal_nodes: BTreeSet<NodeId>,
 }
@@ -736,6 +815,7 @@ pub struct LivePlugins {
     session: PluginSession,
     spine: FormSpine,
     paths: BTreeMap<NodeId, String>,
+    sample_rate: u32,
 }
 
 impl LivePlugins {
@@ -747,12 +827,14 @@ impl LivePlugins {
     /// of the graph for it. When the host confirms the plugin's request
     /// (`MainThreadHost::pending_restarts`), `old` is dropped and the plugin
     /// reactivated, and the new kernel (with its new `latency_frames`) is
-    /// returned; otherwise `old` comes back unchanged.
+    /// returned; otherwise `old` comes back, reporting the plugin's new
+    /// latency if all the plugin did was announce one.
     pub fn restart(
         &mut self,
         node: NodeId,
         old: Box<dyn AudioKernel>,
     ) -> Result<Box<dyn AudioKernel>, RenderError> {
+        self.session.take_latency_changes()?;
         if !self.session.pending()?.contains(&node) {
             return Ok(old);
         }
@@ -761,6 +843,7 @@ impl LivePlugins {
             .get(&node)
             .cloned()
             .unwrap_or_else(|| format!("node {}", node.0));
-        self.session.reactivate(node, old, &self.spine, &path)
+        self.session
+            .reactivate(node, old, &self.spine, &path, self.sample_rate)
     }
 }
