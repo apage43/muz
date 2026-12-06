@@ -60,7 +60,7 @@ Group notes before editing `.mz` source files:
      ```
    - Handle `mz apply` refusals according to their cause:
      - **Lease / fence refusals (`FenceError` / daemon wire codes):**
-       - `FenceError::ActiveAgentLease` (`fence.active_agent_lease`): another client holds the daemon's edit lease (the refusal names the holder, e.g. `mz desk (pid N)`). Passing `--no-daemon` while a daemon serves the project is refused with `E0542`. Reusing a fenced `op_id` for a different command is refused with `fence.op_id_reused`.
+       - `FenceError::ActiveAgentLease` (`fence.active_agent_lease`): another client holds the daemon's edit lease (the refusal names the holder, e.g. `mz desk (pid N)`). Passing `--no-daemon` while a daemon serves the project is refused with `E0542`. If `mz apply` or `mz changes rebase` fails with `E0545` because a running `mz-daemon` speaks another protocol (from an older build), inspect it with `mz daemon status` and replace it with `mz daemon restart`. Reusing a fenced `op_id` for a different command is refused with `fence.op_id_reused`.
        - `FenceError::DirtySourceTreeMismatch` (`fence.dirty_source_tree_mismatch`) or `FenceError::StaleRevision` (`fence.stale_revision`): the target `.mz` files changed since `base_tree_digest` or the store revision advanced. Re-stage stale records against the current tree with `mz changes rebase <piece_dir>`, or withdraw a record with `mz changes discard <change_ulid> --path <piece_dir>`.
      - **Store & lens refusals (`StoreError` / `LensEditError` / `LensError`):**
        - `store.not_staged`, `store.superseded`, `store.discarded`: the record is no longer staged.

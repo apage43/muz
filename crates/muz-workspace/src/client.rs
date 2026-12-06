@@ -265,6 +265,8 @@ pub struct CollaborationRecords {
 pub struct DaemonInfo {
     pub root: PathBuf,
     pub protocol: u32,
+    /// The daemon's process id.
+    pub pid: u32,
     pub revision: u64,
     pub lease_epoch: u64,
 }
@@ -335,6 +337,7 @@ fn hello(
     match conn.call(&request, timeout) {
         Ok(DaemonResponse::Welcome {
             protocol,
+            pid,
             lease_epoch,
             revision,
             root,
@@ -346,6 +349,7 @@ fn hello(
             Ok(DaemonInfo {
                 root: root.into(),
                 protocol,
+                pid,
                 revision,
                 lease_epoch,
             })

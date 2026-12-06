@@ -31,11 +31,11 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) const FRAME_LIMIT: usize = 16 * 1024 * 1024;
@@ -117,6 +117,10 @@ pub enum ErrorCode {
     CompileEnvironment,
     /// The compiler panicked on a `Compile`; the daemon dropped that piece's session.
     CompilePanicked,
+    /// `Shutdown` without `force` while jobs run.
+    Busy,
+    /// A job arrived after `Shutdown`.
+    ShuttingDown,
     /// Malformed or unsupported request, or an untyped store error. Typed store errors
     /// travel as `Other` with their `StoreError::code()`.
     Request,
@@ -147,6 +151,8 @@ impl ErrorCode {
             Self::PluginInspect => "plugin.inspect",
             Self::CompileEnvironment => "compile.environment",
             Self::CompilePanicked => "compile.panicked",
+            Self::Busy => "daemon.busy",
+            Self::ShuttingDown => "daemon.shutting_down",
             Self::Request => "daemon.request",
             Self::Other(code) => code,
         }
@@ -175,6 +181,8 @@ impl ErrorCode {
             Self::PluginInspect,
             Self::CompileEnvironment,
             Self::CompilePanicked,
+            Self::Busy,
+            Self::ShuttingDown,
             Self::Request,
         ]
         .into_iter()
@@ -327,6 +335,12 @@ impl DaemonState {
     }
     pub fn client_of(&self, conn: ConnectionId) -> Option<u64> {
         self.clients.get(&conn).copied()
+    }
+    /// The labels connected clients gave in `Hello`, sorted.
+    pub fn client_labels(&self) -> Vec<String> {
+        let mut labels: Vec<String> = self.labels.values().cloned().collect();
+        labels.sort();
+        labels
     }
     /// The label a bound client gave in `Hello`.
     pub fn client_label(&self, client_id: u64) -> Option<&str> {
@@ -512,6 +526,7 @@ impl DaemonState {
             Hello { client_id, .. } => DaemonResponse::Welcome {
                 client_id,
                 protocol: DAEMON_PROTOCOL_VERSION,
+                pid: std::process::id(),
                 lease_epoch: self.edit.epoch,
                 revision: self.revision,
                 root: self.root.to_string_lossy().into_owned(),
@@ -590,7 +605,9 @@ impl DaemonState {
             | RunGates { .. }
             | Render(_)
             | InspectPlugin { .. }
-            | Compile { .. } => {
+            | Compile { .. }
+            | Status
+            | Shutdown { .. } => {
                 return Err(DaemonError::NotCollaboration.into());
             }
         })
@@ -655,12 +672,37 @@ pub(crate) fn is_worker_job(request: &DaemonRequest) -> bool {
 
 struct Service {
     root: PathBuf,
+    socket: PathBuf,
     state: Mutex<DaemonState>,
     pool: SupervisedWorkerPool,
     compiles: CompileSessions,
     telemetry_path: PathBuf,
     next_connection: AtomicU64,
+    /// Set by `Shutdown`: the accept loop ends and new jobs are refused.
+    stopping: AtomicBool,
+    /// Worker jobs and compiles running now.
+    jobs: AtomicU32,
+    /// Each open connection's `closed` flag; a forced `Shutdown` sets them all, which cancels
+    /// the connections' running jobs.
+    connections: Mutex<HashMap<ConnectionId, Arc<AtomicBool>>>,
 }
+
+/// Counts one running job in `Service::jobs` while alive.
+struct JobGuard<'a>(&'a AtomicU32);
+impl<'a> JobGuard<'a> {
+    fn new(jobs: &'a AtomicU32) -> Self {
+        jobs.fetch_add(1, Ordering::SeqCst);
+        Self(jobs)
+    }
+}
+impl Drop for JobGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How long a stopping daemon waits for its jobs to end before it exits anyway.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
 impl Service {
     fn state(&self) -> MutexGuard<'_, DaemonState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -672,16 +714,29 @@ impl Service {
         closed: &AtomicBool,
         request: DaemonRequest,
     ) -> Option<DaemonResponse> {
+        match &request {
+            DaemonRequest::Status => return Some(DaemonResponse::Status(self.status())),
+            DaemonRequest::Shutdown { force } => return Some(self.shutdown(*force)),
+            _ => {}
+        }
+        if is_daemon_only(&request) && self.stopping.load(Ordering::SeqCst) {
+            return Some(DaemonResponse::Error {
+                code: ErrorCode::ShuttingDown.as_str().into(),
+                message: "mz-daemon is shutting down".into(),
+            });
+        }
         if let DaemonRequest::Compile { path, context } = &request {
             if closed.load(Ordering::SeqCst) {
                 return None;
             }
+            let _job = JobGuard::new(&self.jobs);
             return Some(self.compiles.compile(&self.root, path, context));
         }
         if is_worker_job(&request) {
             if closed.load(Ordering::SeqCst) {
                 return None;
             }
+            let _job = JobGuard::new(&self.jobs);
             // A job whose client has gone is stopped: nobody would read its result.
             return Some(self.pool.execute_cancellable(&self.root, &request, closed));
         }
@@ -697,6 +752,61 @@ impl Service {
             self.engine_gone();
         }
         Some(response)
+    }
+    fn status(&self) -> DaemonStatus {
+        DaemonStatus {
+            pid: std::process::id(),
+            protocol: DAEMON_PROTOCOL_VERSION,
+            root: self.root.to_string_lossy().into_owned(),
+            clients: self.state().client_labels(),
+            jobs: self.jobs.load(Ordering::SeqCst),
+        }
+    }
+    /// Starts stopping, unless jobs run and `force` is not set. A forced stop cancels every
+    /// connection's running job. The accept loop is woken once the answer is sent.
+    fn shutdown(&self, force: bool) -> DaemonResponse {
+        let jobs = self.jobs.load(Ordering::SeqCst);
+        if jobs > 0 && !force {
+            let clients = self.state().client_labels();
+            let verb = if jobs == 1 { "job is" } else { "jobs are" };
+            let client_list = if clients.is_empty() {
+                "none named".to_owned()
+            } else {
+                clients.join(", ")
+            };
+            return DaemonResponse::Error {
+                code: ErrorCode::Busy.as_str().into(),
+                message: format!(
+                    "refusing to stop while {jobs} {verb} running (connected clients: \
+                     {client_list}); pass --force to cancel"
+                ),
+            };
+        }
+        self.stopping.store(true, Ordering::SeqCst);
+        if force {
+            for closed in self.connections().values() {
+                closed.store(true, Ordering::SeqCst);
+            }
+        }
+        DaemonResponse::ShuttingDown {
+            pid: std::process::id(),
+        }
+    }
+    fn connections(&self) -> MutexGuard<'_, HashMap<ConnectionId, Arc<AtomicBool>>> {
+        self.connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Unblocks the accept loop so that it sees `stopping`.
+    fn wake(&self) {
+        let _ = UnixStream::connect(&self.socket);
+    }
+    /// Waits up to [`SHUTDOWN_DRAIN`] for running jobs to end.
+    fn drain(&self) {
+        let deadline = Instant::now() + SHUTDOWN_DRAIN;
+        while self.jobs.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
     fn close(&self, conn: ConnectionId, closed: &AtomicBool) {
         let gone = {
@@ -719,6 +829,7 @@ impl Service {
         let Ok(mut writer) = stream.try_clone() else {
             return;
         };
+        self.connections().insert(conn, closed.clone());
         // Requests are handled in order on a second thread so that a closed connection is
         // noticed (and its leases released) even while a long worker job is running.
         let (tx, rx) = mpsc::channel::<Result<DaemonRequest, String>>();
@@ -737,7 +848,12 @@ impl Service {
                             message,
                         },
                     };
-                    if send(&mut writer, &response).is_err() {
+                    let stopping = matches!(response, DaemonResponse::ShuttingDown { .. });
+                    let sent = send(&mut writer, &response);
+                    if stopping {
+                        service.wake();
+                    }
+                    if sent.is_err() {
                         break;
                     }
                 }
@@ -753,6 +869,7 @@ impl Service {
         self.close(conn, &closed);
         drop(tx);
         let _ = handler.join();
+        self.connections().remove(&conn);
     }
 }
 
@@ -951,7 +1068,12 @@ impl DaemonServer {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(socket.with_extension("lock"))?;
         match lock.try_lock() {
-            Ok(()) => {}
+            Ok(()) => {
+                // The lock holder's pid, so that `mz daemon stop` can signal a daemon that
+                // cannot take a `Shutdown` request.
+                lock.set_len(0)?;
+                writeln!(&lock, "{}", std::process::id())?;
+            }
             Err(TryLockError::WouldBlock) => {
                 return Err(BindError::AlreadyRunning {
                     socket: socket.to_owned(),
@@ -982,11 +1104,15 @@ impl DaemonServer {
             socket: socket.to_owned(),
             service: Arc::new(Service {
                 root,
+                socket: socket.to_owned(),
                 state: Mutex::new(state),
                 pool,
                 compiles: CompileSessions::default(),
                 telemetry_path,
                 next_connection: AtomicU64::new(1),
+                stopping: AtomicBool::new(false),
+                jobs: AtomicU32::new(0),
+                connections: Mutex::new(HashMap::new()),
             }),
             _lock: lock,
         })
@@ -1007,8 +1133,13 @@ impl DaemonServer {
         let service = self.service.clone();
         thread::Builder::new().spawn(move || service.connection(stream))
     }
+    /// Serves until a `Shutdown` request, then waits for running jobs to end.
     pub fn serve(&self) -> io::Result<()> {
         loop {
+            if self.service.stopping.load(Ordering::SeqCst) {
+                self.service.drain();
+                return Ok(());
+            }
             match self.serve_connection() {
                 Ok(_) => {}
                 Err(e)
@@ -1029,7 +1160,7 @@ impl DaemonServer {
             let stop = stop.clone();
             thread::Builder::new().spawn(move || {
                 while let Ok((stream, _)) = self.listener.accept() {
-                    if stop.load(Ordering::SeqCst) {
+                    if stop.load(Ordering::SeqCst) || self.service.stopping.load(Ordering::SeqCst) {
                         break;
                     }
                     let service = self.service.clone();

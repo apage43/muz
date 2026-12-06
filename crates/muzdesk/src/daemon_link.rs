@@ -24,8 +24,8 @@ use muz_score::{CompileSession, CompiledWorkspace};
 use muz_workspace::attach::{self, DaemonRenderError};
 use muz_workspace::{
     AttachError, AttachScope, ClientConfig, ClientError, DaemonChoice, DaemonMode, DaemonSpawn,
-    Session, TelemetryRead, TelemetryShmReader, TelemetryShmWriter, attach_or_spawn,
-    daemon_socket_path,
+    Session, StopOptions, TelemetryRead, TelemetryShmReader, TelemetryShmWriter, attach_or_spawn,
+    daemon_socket_path, stop_daemon,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -159,6 +159,17 @@ pub fn refuse_lease_bypass(config: &DaemonLinkConfig, root: &Path) -> Result<(),
         socket: Some(config.socket.clone()),
     };
     attach::attach(&choice, AttachScope::Edit(root), &config.label).map(|_| ())
+}
+
+/// Stops the daemon on `config`'s socket (forcing: running jobs are cancelled) and attaches
+/// to a new one for `root`, which `config.spawn` starts. The error is the status line.
+pub fn restart_daemon_link(root: &Path, config: &DaemonLinkConfig) -> Result<DaemonLink, String> {
+    let force = StopOptions {
+        force: true,
+        ..StopOptions::default()
+    };
+    stop_daemon(&config.socket, force).map_err(|e| format!("Could not stop mz-daemon: {e}"))?;
+    DaemonLink::attach(root, config).map_err(|e| unattached_text(&e))
 }
 
 /// The status line when the desk could not attach.

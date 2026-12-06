@@ -68,6 +68,11 @@ enum Command {
         #[command(subcommand)]
         action: cli_devices::DevicesCommand,
     },
+    /// Inspect, stop, or restart the running `mz-daemon`
+    Daemon {
+        #[command(subcommand)]
+        action: cli_daemon::DaemonCommand,
+    },
     /// Launch the `mz desk` companion UI (or run headless `--check-render` / `--check-engine` checks)
     Desk(cli_desk::DeskCmd),
     /// Inspect or record `.muzdesk/notes/` entries
@@ -117,6 +122,7 @@ fn run(command: Command) -> Result<()> {
         Command::Import { what } => print(cli_import::run_import(&what)),
         Command::Vocals(cmd) => cli_vocals::run(cmd),
         Command::Devices { action } => cli_devices::run(action),
+        Command::Daemon { action } => print(cli_daemon::run(action)),
         Command::Desk(cmd) => cli_desk::run(cmd),
         Command::Note(cmd) => cli_collab::run_note_cmd(cmd),
         Command::Request(cmd) => cli_collab::run_request_cmd(cmd),

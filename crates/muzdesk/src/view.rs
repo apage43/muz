@@ -810,6 +810,33 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                 .live_text(&s.live.cpu_text),
         );
 
+    let daemon_restart = s.can_restart_daemon().then(|| {
+        if s.daemon_restarting() {
+            button_disabled(
+                "status-restart-daemon",
+                "Restarting daemon…",
+                "Stopping mz-daemon and starting a fresh one for this project",
+            )
+            .h(22.0)
+            .px(7.0)
+            .radius(5.0)
+        } else {
+            let tip = if s.services.daemon.is_some() {
+                "Restart mz-daemon for this project (force-stops the running daemon and cancels \
+                 any active jobs, including from other clients)"
+            } else {
+                "Stop any running or incompatible mz-daemon and start a fresh one for this \
+                 project (cancels any active daemon jobs)"
+            };
+            compact_button("status-restart-daemon", "Restart daemon", tip)
+                .h(22.0)
+                .px(7.0)
+                .fill(theme::surface())
+                .border(1.0, theme::line())
+                .on_press(|st: &mut DeskState| st.restart_daemon())
+        }
+    });
+
     let shortcuts_link = link("status-shortcuts", "Keys ?", "Show keyboard shortcuts").on_press(
         |st: &mut DeskState| st.shell.show_shortcuts_popup = !st.shell.show_shortcuts_popup,
     );
@@ -832,6 +859,7 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                 .child(rev_label)
                 .child(auto_reload_toggle)
                 .child(cpu_readout)
+                .children(daemon_restart)
                 .child(shortcuts_link),
         )
 }

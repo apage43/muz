@@ -1,6 +1,6 @@
 # `mz` CLI, Rendering, Verification (`mz check`), & Interchange Reference
 
-The single `mz` binary drives static and acoustic verification (`mz check`), expression and score inspection (`mz eval`), formatting (`mz fmt`), checkpointed rendering (`mz render`), stem export (`mz stems`), session interchange (`mz dawproject`, `mz import midi`), vocal synthesis (`mz vocals`), device and plugin inspection (`mz devices`), studio collaboration (`mz desk`, `mz note`, `mz request`, `mz stage`, `mz apply`, `mz changes`), and bundled offline documentation (`mz docs`).
+The single `mz` binary drives static and acoustic verification (`mz check`), expression and score inspection (`mz eval`), formatting (`mz fmt`), checkpointed rendering (`mz render`), stem export (`mz stems`), session interchange (`mz dawproject`, `mz import midi`), vocal synthesis (`mz vocals`), device and plugin inspection (`mz devices`), daemon lifecycle control (`mz daemon`), studio collaboration (`mz desk`, `mz note`, `mz request`, `mz stage`, `mz apply`, `mz changes`), and bundled offline documentation (`mz docs`).
 
 ---
 
@@ -21,6 +21,9 @@ Every public subcommand and option matches `mz <command> --help`:
 | `mz devices list` | List all 42 built-in devices with categories, I/O layouts, and parameter names. | `--json` |
 | `mz devices inspect <alias_or_path>` | Inspect a built-in device ID or an external CLAP/VST3 plugin alias or path. | `--json`, `--daemon`, `--no-daemon` |
 | `mz devices state <alias_or_path> -o <file>` | Load an external CLAP/VST3 plugin headlessly and write its saved state (`clap.state` or VST3 `MZV3` frame) for a project `state = "..."` file. | `-o`/`--out <file>` (required), `--class <id>`, `--load <file>` (load and re-save through the plugin) |
+| `mz daemon status` | Show the running `mz-daemon` (pid, socket, project, connected clients, active jobs, build mismatch, or rebuilt binary). | `--json` |
+| `mz daemon stop` | Stop the running `mz-daemon` (refuses while jobs run unless `--force`; falls back to `SIGTERM`, then `SIGKILL` if unreachable or unresponsive). | `--force` |
+| `mz daemon restart [root]` | Stop the running `mz-daemon` and start a fresh one for `[root]` (defaults to the stopped daemon's project, or the current directory). | `--force` |
 | `mz desk [path]` | Launch the `mz desk` GPU companion UI, or run headless verification. | `--check-render <out.png>` (GPU-only, no software fallback), `--scene <name>`, `--check-engine`, `--size <WxH>` (default `1680x980`), `--silent`, `--midi-in [SOURCE]` (refused with `--silent`, `--check-render`, `--check-engine`), `--no-daemon` |
 | `mz note [path]` | List, inspect, or append `.muzdesk/notes/<ulid>.toml` entries. | `--add <text>`, `--section <sec>`, `--part <part>`, `--json` |
 | `mz request [path]` | List, create, or answer `.muzdesk/requests/<ulid>.toml` A/B listening checkpoints. | `--prompt <text>`, `--candidate <id:label[:audio_path][:recommended]>`, `--answer <id>`, `--pick <candidate>` (requires `--answer`), `--comment <text>` (requires `--answer`), `--json` |
@@ -66,9 +69,16 @@ Diagnostics print as `error[CODE]: message` or `warning[CODE]: message`, followe
 
 - `--daemon` requires a running `mz-daemon` serving the project (`E0540` when none is running, `E0541` when it serves another project, `E0543` when combined with `MZ_PROFILE`).
 - `--no-daemon` forces in-process execution (`E0542` if an in-process `apply` would bypass a running daemon's edit lease).
+- **Incompatible-build fallback:** Without `--daemon`, `mz render`, `mz stems`, `mz check --audio`, and external `mz devices inspect` run in-process with a warning when the daemon on the socket speaks another wire protocol (from an older or newer build), instead of failing; passing `--daemon` still fails with `E0545`. `mz apply` and `mz changes rebase` still fail with `E0545` on a protocol mismatch because editing around a daemon would bypass its edit lease.
 - Static `mz check` and built-in `mz devices inspect` never contact a daemon unless `--daemon` is passed.
 - `mz desk` attaches on start and spawns `mz-daemon` if none is running (locating `$MZ_DAEMON`, then `mz-daemon` next to the `mz` executable, then on `PATH`); `mz desk --no-daemon` keeps offline plugin renders in the desk process.
 - Daemon attach diagnostics use codes `E0540`–`E0549` (including `E0544` when worker sources differ from the client, `E0545` for daemon/worker failures, `E0546` for capture read failures, `E0548`/`E0549` when starting the daemon fails).
+
+### Managing `mz-daemon` (`mz daemon`)
+
+- **`mz daemon status [--json]`** reports whether an `mz-daemon` is running on `$XDG_RUNTIME_DIR/mz/daemon.sock`, along with its PID, socket, project root, connected client labels, and active job count. It also flags when the daemon is from an incompatible build, when it is running but not responding within 5 s, and when its executable was rebuilt or deleted since startup (detected from `/proc/<pid>/exe`). `--json` outputs `{ socket, running, pid, root, other_build, program_replaced, clients, jobs }`. (`mz-daemon --status [SOCKET]` remains available for combined daemon and shared-memory telemetry JSON.)
+- **`mz daemon stop [--force]`** asks the daemon to shut down cleanly (`Shutdown`). Without `--force`, the daemon refuses (`daemon.busy`, listing connected clients) while worker jobs or compiles are running; with `--force`, running jobs are cancelled (their clients receive `worker.cancelled`). Once accepted, the daemon stops accepting new connections, refuses new jobs (`daemon.shutting_down`), waits up to 10 s for running jobs to end, removes its socket, and exits. If the daemon cannot handle the request (incompatible build), does not answer within 5 s, or has not exited within 15 s after accepting, `mz daemon stop` locates its process from the PID recorded in `$XDG_RUNTIME_DIR/mz/daemon.lock` (or from the process table for an older daemon serving the socket), verifies the process is `mz-daemon` (never signalling an unrelated process), and sends `SIGTERM`, followed by `SIGKILL` 3 s later if it still has not exited.
+- **`mz daemon restart [root] [--force]`** stops the running daemon as `mz daemon stop` does and starts a fresh `mz-daemon` (via `$MZ_DAEMON`, sibling `mz-daemon` next to `mz`, or `PATH`) for `root`, defaulting to the project the stopped daemon served, or the current directory.
 
 ### Plugin Crash Isolation & No Substitution
 
@@ -234,6 +244,6 @@ An installed `mz` binary with no source checkout still compiles pieces that impo
 | `MZ_VOCAL_CONFIG` | Path to a `vocals.json` backend/voice configuration file (takes priority over piece and XDG files). |
 | `MZ_VOCAL_CACHE_DIR` | Override directory for the shared vocal phrase cache. |
 | `MZ_VOCAL_CACHE_MAX_BYTES` | Maximum size in bytes of the external vocal phrase cache (default 8 GiB). |
-| `MZ_DAEMON` | Path to the `mz-daemon` executable that `mz desk` starts (default: `mz-daemon` next to `mz`, else on `PATH`). |
+| `MZ_DAEMON` | Path to the `mz-daemon` executable started by `mz desk` and `mz daemon restart` (default: `mz-daemon` next to `mz`, else on `PATH`). |
 | `MZ_PROFILE` | Enable render profiling output (`1`, `full`, `audition`, or `offline`). Incompatible with `--daemon` (`E0543`). |
 | `MZ_LIBRARY` | Colon-separated extra piece-library root directories scanned by `mz desk`. |

@@ -63,6 +63,10 @@ fn main() {
             "W_attach_desk_reports_a_daemon_it_cannot_use",
             desk_reports_a_daemon_it_cannot_use,
         ),
+        (
+            "W_attach_desk_restarts_the_daemon_and_renders_in_the_new_one",
+            desk_restarts_the_daemon_and_renders_in_the_new_one,
+        ),
     ];
     let (mut passed, mut failed) = (0, 0);
     for (name, test) in tests {
@@ -490,5 +494,48 @@ fn desk_reports_a_daemon_it_cannot_use() -> Result<()> {
     let refused = st.attach_daemon_now(config).unwrap_err();
     ensure!(refused.contains("error[E0548]"), "{refused}");
     ensure!(st.services.daemon.is_none());
+    Ok(())
+}
+
+fn desk_restarts_the_daemon_and_renders_in_the_new_one() -> Result<()> {
+    let project = Project::new()?;
+    let (mut st, _old) = project.desk()?;
+    let old_pid = st.services.daemon.as_ref().and_then(|d| d.spawned());
+    ensure!(st.can_restart_daemon());
+
+    st.restart_daemon();
+    ensure!(st.daemon_restarting());
+    ensure!(
+        st.services.daemon.is_none(),
+        "the old link is dropped at once"
+    );
+    let deadline = Instant::now() + WAIT;
+    while st.daemon_restarting() {
+        st.poll_background_jobs();
+        ensure!(Instant::now() < deadline, "the restart did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let link = st.services.daemon.clone().context("attached again")?;
+    let new_pid = link.spawned().context("the desk started the new daemon")?;
+    let _new = Stop(new_pid, project.socket.clone());
+    ensure!(Some(new_pid) != old_pid, "{new_pid} {old_pid:?}");
+    ensure!(
+        !Path::new(&format!("/proc/{}", old_pid.unwrap_or_default())).exists()
+            || fs::read_to_string(format!("/proc/{}/stat", old_pid.unwrap_or_default()))
+                .is_ok_and(|stat| stat.contains(") Z ")),
+        "the old daemon is gone"
+    );
+    ensure!(
+        st.last_status.starts_with("Started mz-daemon (pid"),
+        "{}",
+        st.last_status
+    );
+
+    // The new daemon renders the piece.
+    let before = project.jobs();
+    st.start_render_and_play();
+    wait_for_job(&mut st)?;
+    ensure!(st.error_banner.is_none(), "{:?}", st.error_banner);
+    ensure!(project.jobs() == before + 1, "jobs: {}", project.jobs());
     Ok(())
 }

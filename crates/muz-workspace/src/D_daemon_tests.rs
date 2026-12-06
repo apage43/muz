@@ -608,3 +608,96 @@ fn error_codes_round_trip() {
         ErrorCode::Other("future.code".into())
     );
 }
+
+/// A worker that never answers, so its job runs until it is cancelled.
+fn sleeping_pool() -> SupervisedWorkerPool {
+    SupervisedWorkerPool::new(
+        "/bin/sh",
+        vec!["-c".into(), "sleep 30".into()],
+        Duration::from_secs(60),
+    )
+}
+
+#[test]
+fn bind_records_the_daemon_pid_in_the_socket_lock() -> Result<()> {
+    let dir = tempdir()?;
+    let project = dir.path().join("project");
+    fs::create_dir(&project)?;
+    let socket = dir.path().join("run/daemon.sock");
+    let _daemon = DaemonServer::bind(&project, &socket, exit_pool())?;
+    let lock = fs::read_to_string(socket.with_extension("lock"))?;
+    assert_eq!(lock.trim(), std::process::id().to_string());
+    Ok(())
+}
+
+#[test]
+fn shutdown_waits_for_jobs_unless_forced_and_force_cancels_them() -> Result<()> {
+    let dir = tempdir()?;
+    let project = dir.path().join("project");
+    fs::create_dir(&project)?;
+    let socket = dir.path().join("run/daemon.sock");
+    let _daemon = DaemonServer::bind(&project, &socket, sleeping_pool())?.spawn()?;
+
+    let mut desk = Session::connect(
+        &project,
+        ClientConfig {
+            label: Some("mz desk (test)".into()),
+            ..ClientConfig::new(&socket)
+        },
+    )?;
+    let job = {
+        let socket = socket.clone();
+        std::thread::spawn(move || {
+            let mut conn = DaemonClient::connect(&socket).unwrap();
+            conn.call(
+                &DaemonRequest::ScanPlugins {
+                    search_dirs: vec![],
+                },
+                Duration::from_secs(30),
+            )
+        })
+    };
+    let status = |socket: &Path| -> Result<DaemonStatus> {
+        match DaemonClient::connect(socket)?.call(&DaemonRequest::Status, Duration::from_secs(5))? {
+            DaemonResponse::Status(status) => Ok(status),
+            other => anyhow::bail!("unexpected {other:?}"),
+        }
+    };
+    eventually(|| Ok(status(&socket)?.jobs == 1))?;
+    let now = status(&socket)?;
+    assert_eq!(now.clients, vec!["mz desk (test)".to_owned()]);
+    assert_eq!(now.pid, std::process::id());
+
+    let mut control = DaemonClient::connect(&socket)?;
+    let refused = control.call(
+        &DaemonRequest::Shutdown { force: false },
+        Duration::from_secs(5),
+    )?;
+    assert!(
+        matches!(&refused, DaemonResponse::Error { code, message }
+            if code == "daemon.busy" && message.contains("mz desk (test)")),
+        "{refused:?}"
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(
+        control.call(
+            &DaemonRequest::Shutdown { force: true },
+            Duration::from_secs(5)
+        )?,
+        DaemonResponse::ShuttingDown {
+            pid: std::process::id()
+        }
+    );
+    let cancelled = job.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the forced stop cancelled the job"
+    );
+    assert!(
+        !matches!(cancelled, Ok(DaemonResponse::PluginScanCompleted { .. })),
+        "{cancelled:?}"
+    );
+    eventually(|| Ok(!socket.exists()))?;
+    assert!(desk.ping().is_err());
+    Ok(())
+}

@@ -291,7 +291,7 @@ impl Default for ShmTelemetrySnapshot {
 
 /// Version of the `DaemonRequest`/`DaemonResponse` wire protocol spoken over `daemon.sock`.
 /// A client states it in `DaemonRequest::Hello`; a daemon speaking another version refuses.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DaemonRequest {
@@ -374,6 +374,13 @@ pub enum DaemonRequest {
         path: String,
         context: JobContext,
     },
+    /// What the daemon is doing: its process, connected clients and running jobs.
+    Status,
+    /// Stops the daemon. Refused with `daemon.busy` while jobs run, unless `force`, which
+    /// cancels them (their clients get `worker.cancelled`).
+    Shutdown {
+        force: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -421,6 +428,8 @@ pub enum DaemonResponse {
     Welcome {
         client_id: u64,
         protocol: u32,
+        /// The daemon's process id.
+        pid: u32,
         lease_epoch: u64,
         revision: u64,
         root: String,
@@ -430,6 +439,24 @@ pub enum DaemonResponse {
     RenderFailed(RenderFailure),
     PluginInspected(PluginInspection),
     Compiled(CompileOutcome),
+    Status(DaemonStatus),
+    /// Answer to `Shutdown`: the daemon stops accepting and exits once its jobs end.
+    ShuttingDown {
+        pid: u32,
+    },
+}
+
+/// Answer to `DaemonRequest::Status`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub pid: u32,
+    pub protocol: u32,
+    /// The canonical project directory the daemon serves.
+    pub root: String,
+    /// The label of each connected client that gave one in `Hello` (`mz desk (pid 4242)`).
+    pub clients: Vec<String>,
+    /// Worker jobs and compiles running now.
+    pub jobs: u32,
 }
 
 /// Working directory and render-relevant environment of the client that asked for a worker

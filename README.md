@@ -86,7 +86,7 @@ cargo install --path crates/muz-cli
 cargo install --path crates/muz-workspace --bin mz-daemon
 ```
 
-`mz-daemon` lets `mz desk` run offline renders of saved pieces in supervised worker processes (instead of in-process, where a crashing plugin can take the desk down), avoids slower per-block `mz plugin-host` round trips for CLI plugin renders, and shares compile sessions and edit leases between `mz desk` and the CLI. (Or run directly from the repo with `cargo run --release -p muz-cli -- <command>`.)
+`mz-daemon` lets `mz desk` run offline renders of saved pieces in supervised worker processes (instead of in-process, where a crashing plugin can take the desk down), avoids slower per-block `mz plugin-host` round trips for CLI plugin renders, and shares compile sessions and edit leases between `mz desk` and the CLI. Inspect, stop, or replace a running daemon with `mz daemon status`, `mz daemon stop`, and `mz daemon restart`. (Or run directly from the repo with `cargo run --release -p muz-cli -- <command>`.)
 
 The pieces in [`examples/`](examples/README.md) are self-contained—they use built-in synthesis and physical modeling and need no external sample packs, plugins, or running audio daemon (all four pass `mz check --audio`; pass `--allow-vocal-fallback` for `examples/centrifuge_band.mz` without a working external vocal backend):
 

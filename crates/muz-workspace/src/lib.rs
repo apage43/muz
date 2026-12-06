@@ -1,5 +1,6 @@
 pub mod attach;
 pub mod client;
+pub mod control;
 pub mod daemon;
 pub mod paths;
 pub mod shm;
@@ -13,6 +14,10 @@ pub use attach::{
     AttachError, AttachScope, Attached, DaemonChoice, DaemonMode, DaemonSpawn, attach_or_spawn,
 };
 pub use client::{ClientConfig, ClientError, DaemonClient, Fallback, Session};
+pub use control::{
+    DaemonProcess, DaemonReport, RestartError, Restarted, StopError, StopMethod, StopOptions,
+    Stopped, daemon_report, restart_daemon, stop_daemon,
+};
 pub use daemon::{
     BindError, DaemonError, DaemonHandle, DaemonServer, DaemonState, ErrorCode, LeaseKind,
 };

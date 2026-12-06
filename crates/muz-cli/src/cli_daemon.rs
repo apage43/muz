@@ -18,10 +18,213 @@ use muz_render::{RenderOutput, RenderRequest, VocalPolicy};
 use muz_score::CompiledWorkspace;
 use muz_types::DiagCode;
 use muz_workspace::{
-    AttachError, AttachScope, ClientError, DaemonChoice, DaemonMode, ErrorCode, Session,
+    AttachError, AttachScope, ClientError, DaemonChoice, DaemonMode, DaemonReport, DaemonSpawn,
+    ErrorCode, Session, StopMethod, StopOptions, Stopped,
     attach::{self, DaemonRenderError},
+    daemon_report, daemon_socket_path, restart_daemon, stop_daemon,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// `mz daemon`.
+#[derive(Debug, clap::Subcommand)]
+pub(crate) enum DaemonCommand {
+    /// Show the running `mz-daemon` status (process, project, clients, and active jobs)
+    Status {
+        /// Print status as JSON
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        socket: SocketArg,
+    },
+    /// Stop the running `mz-daemon`
+    Stop {
+        /// Cancel running jobs instead of refusing to stop while the daemon is busy
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        socket: SocketArg,
+    },
+    /// Stop the running `mz-daemon` and start a fresh one
+    Restart {
+        /// Project directory to serve (defaults to the stopped daemon's project, or the
+        /// current directory)
+        root: Option<PathBuf>,
+        /// Cancel running jobs instead of refusing to stop while the daemon is busy
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        socket: SocketArg,
+    },
+}
+
+/// The daemon socket (default `$XDG_RUNTIME_DIR/mz/daemon.sock`).
+#[derive(Debug, Clone, clap::Args)]
+pub(crate) struct SocketArg {
+    #[arg(long, hide = true)]
+    socket: Option<PathBuf>,
+}
+impl SocketArg {
+    fn path(&self) -> PathBuf {
+        self.socket
+            .clone()
+            .unwrap_or_else(|| daemon_socket_path(None))
+    }
+}
+
+pub(crate) fn run(action: DaemonCommand) -> Result<String> {
+    match action {
+        DaemonCommand::Status { json, socket } => {
+            let report = daemon_report(&socket.path());
+            Ok(if json {
+                status_json(&report).to_string()
+            } else {
+                status_text(&report)
+            })
+        }
+        DaemonCommand::Stop { force, socket } => {
+            let socket = socket.path();
+            let stopped = stop_daemon(
+                &socket,
+                StopOptions {
+                    force,
+                    ..StopOptions::default()
+                },
+            )?;
+            Ok(match stopped {
+                Some(stopped) => stopped_text(&stopped),
+                None => format!("no mz-daemon is running on `{}`", socket.display()),
+            })
+        }
+        DaemonCommand::Restart {
+            root,
+            force,
+            socket,
+        } => {
+            let socket = socket.path();
+            let root = match root {
+                Some(root) => root,
+                None => match daemon_report(&socket).root() {
+                    Some(root) => root,
+                    None => std::env::current_dir()?,
+                },
+            };
+            let restarted = restart_daemon(
+                &socket,
+                Some(&root),
+                &DaemonSpawn::locate(),
+                StopOptions {
+                    force,
+                    ..StopOptions::default()
+                },
+                &label("daemon restart"),
+            )?;
+            let mut text = String::new();
+            if let Some(stopped) = &restarted.stopped {
+                text.push_str(&stopped_text(stopped));
+                text.push('\n');
+            }
+            text.push_str(&format!(
+                "started mz-daemon (pid {}) for `{}`",
+                restarted.pid,
+                restarted.root.display()
+            ));
+            Ok(text)
+        }
+    }
+}
+
+fn stopped_text(stopped: &Stopped) -> String {
+    let pid = stopped
+        .pid
+        .map_or_else(String::new, |pid| format!(" (pid {pid})"));
+    match stopped.method {
+        StopMethod::Requested => format!("stopped mz-daemon{pid}"),
+        StopMethod::Terminated => format!("stopped mz-daemon{pid} via SIGTERM"),
+        StopMethod::Killed => format!("killed mz-daemon{pid} via SIGKILL"),
+    }
+}
+
+fn status_text(report: &DaemonReport) -> String {
+    if !report.running() {
+        return format!("no mz-daemon is running on `{}`", report.socket.display());
+    }
+    let mut lines = Vec::new();
+    let pid = report
+        .status
+        .as_ref()
+        .map(|s| s.pid)
+        .or(report.process.as_ref().map(|p| p.pid));
+    lines.push(match pid {
+        Some(pid) => format!(
+            "daemon: running (pid {pid}) on `{}`",
+            report.socket.display()
+        ),
+        None => format!("daemon: running on `{}`", report.socket.display()),
+    });
+    if let Some(root) = report.root() {
+        lines.push(format!("project: {}", root.display()));
+    }
+    match &report.status {
+        Some(status) => {
+            lines.push(format!(
+                "clients: {}",
+                if status.clients.is_empty() {
+                    "none".to_owned()
+                } else {
+                    status.clients.join(", ")
+                }
+            ));
+            lines.push(format!("jobs: {}", status.jobs));
+        }
+        None if report.other_build => lines.push(
+            "build: incompatible `mz` build; run `mz daemon restart` to replace it".to_owned(),
+        ),
+        None => {
+            lines.push("state: not responding; run `mz daemon restart` to replace it".to_owned())
+        }
+    }
+    if report.process.as_ref().is_some_and(|p| p.program_replaced) {
+        lines.push(
+            "binary: rebuilt or removed since this daemon started; run `mz daemon restart` to \
+             switch to the new build"
+                .to_owned(),
+        );
+    }
+    lines.join("\n")
+}
+
+fn status_json(report: &DaemonReport) -> serde_json::Value {
+    serde_json::json!({
+        "socket": report.socket,
+        "running": report.running(),
+        "pid": report.status.as_ref().map(|s| s.pid).or(report.process.as_ref().map(|p| p.pid)),
+        "root": report.root(),
+        "other_build": report.other_build,
+        "program_replaced": report.process.as_ref().is_some_and(|p| p.program_replaced),
+        "clients": report.status.as_ref().map(|s| s.clients.clone()),
+        "jobs": report.status.as_ref().map(|s| s.jobs),
+    })
+}
+
+/// `--daemon` aside, a daemon from another build is no reason to fail work that can run in
+/// this process: it runs here, with a warning. Edits are not covered, since applying around
+/// a daemon would bypass its edit lease.
+fn in_process_past_other_build(
+    choice: &DaemonChoice,
+    attached: Result<Option<Session>, AttachError>,
+) -> Result<Option<Session>, AttachError> {
+    match attached {
+        Err(AttachError::Client(error @ ClientError::ProtocolMismatch { .. }))
+            if choice.mode == DaemonMode::Auto =>
+        {
+            eprintln!(
+                "warning: {error}; running in-process instead (run `mz daemon restart` to replace the daemon)"
+            );
+            Ok(None)
+        }
+        other => other,
+    }
+}
 
 /// `--daemon` / `--no-daemon`.
 #[derive(Debug, Clone, Copy, Default, clap::Args)]
@@ -85,7 +288,8 @@ pub(crate) fn attach_render(
         }
         return Ok(None);
     }
-    attach::attach(choice, AttachScope::Render(path), &label(command)).map_err(attach_error)
+    let attached = attach::attach(choice, AttachScope::Render(path), &label(command));
+    in_process_past_other_build(choice, attached).map_err(attach_error)
 }
 
 /// Prints a daemon render's warnings on stderr as diagnostics.
@@ -173,8 +377,8 @@ pub(crate) fn devices_inspect(
     if builtin && choice.mode != DaemonMode::Require {
         return crate::cli_devices::run_devices_inspect(alias_or_path, json);
     }
-    let session = attach::attach(choice, AttachScope::Any, &label("devices inspect"))
-        .map_err(attach_error)?;
+    let attached = attach::attach(choice, AttachScope::Any, &label("devices inspect"));
+    let session = in_process_past_other_build(choice, attached).map_err(attach_error)?;
     let Some(mut session) = session.filter(|_| !builtin) else {
         return crate::cli_devices::run_devices_inspect(alias_or_path, json);
     };

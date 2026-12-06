@@ -11,7 +11,7 @@ use crate::clock::LiveBindings;
 use crate::collab::{CollabScanner, CollabSnapshot, CollabStoreError, load_collab_snapshot};
 use crate::daemon_link::{
     DaemonLink, DaemonLinkConfig, SharedCompileSession, TelemetryRegion, daemon_render,
-    new_compile_session, unattached_text,
+    new_compile_session, restart_daemon_link, unattached_text,
 };
 use crate::desk_worker::{
     ControlKey, DeskCommand, DeskMessage, DeskReply, DeskWorker, DeskWorkerCore, RefreshCause,
@@ -1283,6 +1283,8 @@ pub struct DeskServices {
     pub daemon_config: Option<DaemonLinkConfig>,
     /// Bumped per attach attempt; a late answer for an older attempt is ignored.
     daemon_attach_seq: u64,
+    /// A restart of the daemon ([`DeskState::restart_daemon`]) is under way.
+    daemon_restarting: bool,
     /// The open piece's compile session, shared by the watcher and the desk worker.
     pub compile_session: SharedCompileSession,
     /// The running hardware MIDI input, when one is open.
@@ -1826,6 +1828,7 @@ impl DeskState {
                 daemon_config: None,
                 daemon: None,
                 daemon_attach_seq: 0,
+                daemon_restarting: false,
                 compile_session: new_compile_session(),
                 telemetry_region: TelemetryRegion::Off,
                 bg_jobs: BgJobChannel::default(),
@@ -2572,6 +2575,7 @@ impl DeskState {
                 BgCompletion::Desk(msg) => self.ingest_desk_message(msg),
                 BgCompletion::DaemonAttached { seq, root, result } => {
                     if seq == self.services.daemon_attach_seq {
+                        self.services.daemon_restarting = false;
                         self.finish_daemon_attach(root, result);
                     }
                 }
@@ -5380,6 +5384,53 @@ impl DeskState {
             .name("mz-desk-daemon-attach".into())
             .spawn(move || {
                 let result = DaemonLink::attach(&root, &config).map_err(|e| unattached_text(&e));
+                let _ = tx.send(BgCompletion::DaemonAttached { seq, root, result });
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+    }
+
+    /// Whether the desk can restart the daemon: it looks for one and may start one, and a
+    /// project folder is open.
+    pub fn can_restart_daemon(&self) -> bool {
+        self.services
+            .daemon_config
+            .as_ref()
+            .is_some_and(|c| c.attach && c.spawn.is_some())
+            && self.project_root.as_ref().is_some_and(|r| r.is_dir())
+    }
+
+    /// A restart started by [`Self::restart_daemon`] has not finished yet.
+    pub fn daemon_restarting(&self) -> bool {
+        self.services.daemon_restarting
+    }
+
+    /// Stops the daemon on the desk's socket, whatever build it is and whatever it is doing
+    /// (running jobs are cancelled), then starts a new one for the open project and attaches
+    /// to it, on a background thread. Applies and renders run in the desk until it is back.
+    pub fn restart_daemon(&mut self) {
+        if !self.can_restart_daemon() || self.services.daemon_restarting {
+            return;
+        }
+        let (Some(config), Some(root)) = (
+            self.services.daemon_config.clone(),
+            self.project_root.clone(),
+        ) else {
+            return;
+        };
+        self.services.daemon = None;
+        self.use_daemon_in_worker();
+        self.services.daemon_restarting = true;
+        self.services.daemon_attach_seq += 1;
+        let seq = self.services.daemon_attach_seq;
+        self.set_status("Restarting mz-daemon…");
+        let tx = self.services.bg_jobs.sender();
+        let waker = self.services.waker.0.clone();
+        let _ = std::thread::Builder::new()
+            .name("mz-desk-daemon-restart".into())
+            .spawn(move || {
+                let result = restart_daemon_link(&root, &config);
                 let _ = tx.send(BgCompletion::DaemonAttached { seq, root, result });
                 if let Some(w) = waker {
                     w();
