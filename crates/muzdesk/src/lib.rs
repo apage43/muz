@@ -16,6 +16,7 @@ pub mod headless;
 pub mod keys;
 pub mod lanes_view;
 pub mod library;
+pub mod library_tree;
 pub mod midi_input;
 pub mod mix;
 pub mod mixer_view;
@@ -1077,13 +1078,13 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         )
         .unwrap();
 
-        let lib = library::LibraryState::scan_with_roots(
-            Some(&projects),
-            None,
-            &library::DeskConfig::default(),
-            None,
-            Some(tmp.path()),
-        );
+        let (lib, _) = library::LibraryQuery {
+            explicit: Some(projects.clone()),
+            config: library::DeskConfig::default(),
+            env_library: None,
+            cwd: Some(tmp.path().to_owned()),
+        }
+        .scan();
 
         let names: Vec<(&str, &str)> = lib
             .entries
@@ -1094,19 +1095,13 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         assert!(names.contains(&("projects/electronic", "pulse_study")));
         assert!(names.contains(&("projects/studio", "quartet_sketch")));
         assert!(names.contains(&("projects/studio/series", "etude_song")));
-        assert!(names.contains(&("examples", "sample_etude")));
+        assert!(names.contains(&("examples", "sample_etude.mz")));
+        assert!(!names.iter().any(|(_, n)| n.contains("ignored")));
         assert!(
-            !names
+            lib.entries
                 .iter()
-                .any(|(_, n)| n.contains("ignored") || *n == "v1")
+                .any(|e| e.path == skipped_rev && e.archived)
         );
-
-        let pulse = lib
-            .entries
-            .iter()
-            .find(|e| e.name == "pulse_study")
-            .unwrap();
-        assert_eq!(pulse.revisions.len(), 1);
     }
 
     #[test]

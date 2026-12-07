@@ -19,12 +19,13 @@ use crate::desk_worker::{
 };
 use crate::engine::{
     DEFAULT_SAMPLE_RATE, EngineCmd, EngineHandle, SeekMode, compile_concrete_target,
-    compile_default_or_target, compile_embedded_centrifuge, ensure_renderable_topology,
-    first_sounding_tick, measure_piece_cpu_offline, render_piece_bounce_offline,
-    render_track_stem_offline, render_workspace_span_clip, span_clip_request,
-    synthesize_workspace_vocals_offline,
+    compile_embedded_centrifuge, ensure_renderable_topology, first_sounding_tick,
+    measure_piece_cpu_offline, render_piece_bounce_offline, render_track_stem_offline,
+    render_workspace_span_clip, span_clip_request, synthesize_workspace_vocals_offline,
 };
-use crate::library::{DeskConfig, LibraryState, env_library_var, resolve_launch_target};
+use crate::library::{
+    DeskConfig, LibraryIndex, LibraryQuery, LibraryState, ResolvedLaunch, env_library_var,
+};
 use crate::midi_input::{MidiInputEvent, MidiInputLink};
 use crate::mix::{compute_live_mix_state, format_param_value, norm_to_param, param_to_norm};
 use crate::noodle::NoodleBuffer;
@@ -461,6 +462,7 @@ pub struct SourceTreeFile {
 /// installing a new source there is only a swap.
 #[derive(Clone)]
 pub struct PreparedSource {
+    local_spine: Option<PathBuf>,
     pub workspace: CompiledWorkspace,
     /// A second copy for the audio engine, so the UI thread never clones a workspace.
     pub engine_copy: Box<CompiledWorkspace>,
@@ -498,6 +500,7 @@ impl PreparedSource {
             values: source_values_of(&strips),
         };
         Self {
+            local_spine: compiled_local_spine(&ws),
             engine_copy: Box::new(ws.clone()),
             workspace: ws,
             topology,
@@ -532,6 +535,16 @@ pub fn source_values_of(strips: &[StripInfo]) -> SourceValues {
 pub enum BgCompletion {
     /// Progress and results of the desk worker (see [`crate::desk_worker`]).
     Desk(DeskMessage),
+    DirectLibraryPiece {
+        seq: u64,
+        path: PathBuf,
+        source: Box<PreparedSource>,
+    },
+    LibraryScanned {
+        seq: u64,
+        index: LibraryIndex,
+        launch: ResolvedLaunch,
+    },
     FreezeDone {
         track_id: String,
         out_node: NodeId,
@@ -1326,6 +1339,12 @@ pub struct ShellView {
     pub collapsed_source_groups: BTreeSet<String>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SwitchOrigin {
+    tick: ScoreTick,
+    playing: bool,
+}
+
 /// Complete live state backing `mz desk`.
 #[derive(Clone, Debug)]
 pub struct DeskState {
@@ -1426,6 +1445,14 @@ pub struct DeskState {
     pub play_when_ready: bool,
     /// Optional piece path deferred to background compilation right after the window opens.
     pub pending_initial_target: Option<PathBuf>,
+    library_query: LibraryQuery,
+    library_scan_seq: u64,
+    library_scan_cancel: Option<Arc<AtomicBool>>,
+    scan_on_start: bool,
+    awaiting_library_target: bool,
+    active_spine: Option<PathBuf>,
+    switch_origin: Option<SwitchOrigin>,
+    resume_compatible: bool,
 
     // Library & live engine
     pub library: LibraryState,
@@ -1475,73 +1502,34 @@ impl DeskState {
     /// Lightweight interactive shell initializer: opens the window immediately (~30ms)
     /// and compiles the initial piece target asynchronously on a background thread in `setup()`.
     pub fn load_shell_for_interactive(path: Option<&Path>, silent: bool) -> Self {
-        let cfg = DeskConfig::load();
-        let env_lib = env_library_var();
-        let cwd = std::env::current_dir().ok();
-        let resolved = resolve_launch_target(path, &cfg, env_lib.as_deref(), cwd.as_deref());
-        let Some(target) = resolved.compile_target.clone() else {
-            return Self::load_with_env(path, silent, &cfg, env_lib.as_deref(), cwd.as_deref());
-        };
-        let label = target
-            .file_stem()
-            .or_else(|| target.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("piece")
-            .to_owned();
-        let safe_ident: String = label
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let piece_ident = if safe_ident.is_empty()
-            || safe_ident
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_digit())
-        {
-            format!("p_{safe_ident}")
+        let query = LibraryQuery::for_launch(path);
+        let direct = path.filter(|p| p.is_file()).map(Path::to_owned);
+        let label = path
+            .and_then(Path::file_name)
+            .unwrap_or_default()
+            .to_string_lossy();
+        let ws = if path.is_none() {
+            compile_embedded_centrifuge()
         } else {
-            safe_ident
+            muz_score::compile_source_str(
+                "<loading>.mz",
+                "piece loading\nmeter 4/4\ntempo 120bpm\nform main:1\n",
+            )
+            .expect("loading form compiles")
         };
-        let placeholder_ws = muz_score::compile_source_str(
-            "<loading>.mz",
-            &format!("piece {piece_ident}\nmeter 4/4\ntempo 120bpm\nform main:4\n"),
-        )
-        .expect("placeholder workspace compiles");
-        let root = if target.is_dir() {
-            Some(target.clone())
-        } else {
-            target.parent().map(Path::to_path_buf)
-        };
-        let library = LibraryState::scan_with_roots(
-            resolved.primary_library_root.as_deref(),
-            root.as_deref(),
-            &cfg,
-            env_lib.as_deref(),
-            cwd.as_deref(),
-        );
         let mut st = Self::from_compiled_workspace_with_library(
-            placeholder_ws,
-            root.clone(),
-            Some(target.clone()),
+            ws,
+            None,
+            None,
             silent,
             format!("Loading {label}…"),
-            library,
+            LibraryState::default(),
+            query,
         );
-        st.primary_library_root = resolved.primary_library_root;
-        st.loading_piece_label = Some(label);
-        st.pending_initial_target = Some(target);
-        if resolved.launched_on_library_dir {
-            st.library.drawer_open = true;
-        }
-        if let Some(dir) = &root {
-            st.reload_collaboration_from_disk(dir);
-        }
+        st.scan_on_start = true;
+        st.awaiting_library_target = direct.is_none();
+        st.loading_piece_label = Some(label.into_owned());
+        st.pending_initial_target = direct;
         st.sync_live_bindings();
         st
     }
@@ -1553,20 +1541,17 @@ impl DeskState {
         env_library: Option<&str>,
         cwd: Option<&Path>,
     ) -> Self {
-        let resolved = resolve_launch_target(path, config, env_library, cwd);
-        let (ws, root, status) =
-            compile_concrete_target(resolved.compile_target.as_deref(), resolved.status_hint);
-        let target_path = resolved.compile_target.clone().or_else(|| {
-            let p = PathBuf::from("examples/centrifuge_band.mz");
-            p.is_file().then_some(p)
-        });
-        let library = LibraryState::scan_with_roots(
-            resolved.primary_library_root.as_deref(),
-            root.as_deref(),
-            config,
-            env_library,
-            cwd,
-        );
+        let query = LibraryQuery {
+            explicit: path.map(Path::to_owned),
+            config: config.clone(),
+            env_library: env_library.map(str::to_owned),
+            cwd: cwd.map(Path::to_owned),
+        };
+        let (index, resolved) = query.scan();
+        let (ws, root, status) = compile_concrete_target(resolved.compile_target.as_deref(), None);
+        let target_path = resolved.compile_target.clone();
+        let mut library = LibraryState::default();
+        library.install(index, resolved.primary_library_root.as_deref());
         let mut st = Self::from_compiled_workspace_with_library(
             ws,
             root.clone(),
@@ -1574,6 +1559,7 @@ impl DeskState {
             silent,
             status,
             library,
+            query,
         );
         st.primary_library_root = resolved.primary_library_root.clone();
         if resolved.launched_on_library_dir {
@@ -1597,7 +1583,11 @@ impl DeskState {
         silent: bool,
         status: String,
     ) -> Self {
-        let library = LibraryState::scan(project_root.as_deref());
+        let mut library = LibraryState::default();
+        let query =
+            LibraryQuery::for_launch(compile_target_path.as_deref().or(project_root.as_deref()));
+        let (index, launch) = query.scan();
+        library.install(index, launch.primary_library_root.as_deref());
         Self::from_compiled_workspace_with_library(
             ws,
             project_root,
@@ -1605,6 +1595,7 @@ impl DeskState {
             silent,
             status,
             library,
+            query,
         )
     }
 
@@ -1614,8 +1605,13 @@ impl DeskState {
         compile_target_path: Option<PathBuf>,
         silent: bool,
         status: String,
-        library: LibraryState,
+        mut library: LibraryState,
+        library_query: LibraryQuery,
     ) -> Self {
+        if let Some(path) = &compile_target_path {
+            library.activate(path);
+        }
+        let active_spine = compiled_local_spine(&ws);
         let topo = ensure_renderable_topology(&ws);
         let initial_tick = ScoreTick::ZERO;
         let initial_secs = topo.spine.ticks_to_seconds(initial_tick).0;
@@ -1783,6 +1779,14 @@ impl DeskState {
             engine_loading_piece: None,
             play_when_ready: false,
             pending_initial_target: None,
+            library_query,
+            library_scan_seq: 0,
+            library_scan_cancel: None,
+            scan_on_start: false,
+            awaiting_library_target: false,
+            active_spine,
+            switch_origin: None,
+            resume_compatible: false,
             library,
             auto_follow: true,
             perfect_seek: false,
@@ -1872,6 +1876,12 @@ impl DeskState {
     /// Start the live audio engine and file watcher.
     pub fn start_runtime(&mut self, waker: Option<Waker>, fast_null_sink: bool) {
         self.services.waker = DeskWaker(waker.clone());
+        if std::mem::take(&mut self.scan_on_start) {
+            self.refresh_library();
+            if self.awaiting_library_target {
+                return;
+            }
+        }
         if let Some(initial_target) = self.pending_initial_target.take() {
             self.open_piece_path(&initial_target);
             return;
@@ -2304,6 +2314,9 @@ impl DeskState {
     }
 
     pub fn shutdown(&mut self) {
+        if let Some(cancel) = self.library_scan_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.cancel_active_bg_job();
         let _ = self.services.midi_router.release_all();
         self.services.midi_input = None;
@@ -2480,6 +2493,27 @@ impl DeskState {
         }
     }
 
+    fn begin_piece_switch(&mut self, path: &Path) {
+        self.awaiting_library_target = false;
+        let siblings = self
+            .active_spine
+            .as_ref()
+            .is_some_and(|spine| target_spine(path).as_ref() == Some(spine));
+        // Until a compile succeeds, subsequent clicks switch away from the same source.
+        let origin = self.switch_origin.unwrap_or_else(|| SwitchOrigin {
+            tick: self.playhead_tick(),
+            playing: self.playing || self.play_when_ready,
+        });
+        if self.playing {
+            self.pause();
+        }
+        self.switch_origin = Some(origin);
+        self.panic_audition();
+        self.play_when_ready = siblings && origin.playing;
+        self.resume_compatible = self.play_when_ready;
+        self.engine_loading_piece = None;
+    }
+
     /// Open a different `.mz` piece or directory asynchronously on a background thread
     /// so the UI event loop NEVER freezes while compiling large multi-file arrangements.
     pub fn open_piece_path(&mut self, path: &Path) {
@@ -2489,13 +2523,7 @@ impl DeskState {
             .and_then(|n| n.to_str())
             .unwrap_or("piece")
             .to_owned();
-        // Immediately silence the previous piece so switching never leaves old audio running
-        if self.playing {
-            self.pause();
-        }
-        self.panic_audition();
-        self.play_when_ready = false;
-        self.engine_loading_piece = None;
+        self.begin_piece_switch(path);
         self.pending_compile_seq = self.pending_compile_seq.wrapping_add(1);
         let seq = self.pending_compile_seq;
         self.loading_piece_label = Some(label.clone());
@@ -2509,11 +2537,7 @@ impl DeskState {
             .spawn(move || {
                 let result = match muz_score::compile_target(&path_owned) {
                     Ok(ws) => {
-                        let root = if path_owned.is_dir() {
-                            Some(path_owned.clone())
-                        } else {
-                            path_owned.parent().map(Path::to_path_buf)
-                        };
+                        let root = Some(ws.root_dir.clone());
                         let status = format!("Loaded {}", ws.topology.piece_name);
                         Ok((Box::new(PreparedSource::prepare(ws)), root, status))
                     }
@@ -2539,8 +2563,24 @@ impl DeskState {
 
     /// Synchronous piece open kept for deterministic unit tests and headless CLI checks.
     pub fn open_piece_path_sync(&mut self, path: &Path) {
-        let (ws, root, status) = compile_default_or_target(Some(path));
-        self.finish_open_piece(path, PreparedSource::prepare(ws), root, status, true);
+        self.begin_piece_switch(path);
+        self.pending_compile_seq = self.pending_compile_seq.wrapping_add(1);
+        self.loading_piece_label = None;
+        match muz_score::compile_target(path) {
+            Ok(ws) => {
+                let root = Some(ws.root_dir.clone());
+                let status = format!("Loaded {}", ws.topology.piece_name);
+                self.finish_open_piece(path, PreparedSource::prepare(ws), root, status, true);
+            }
+            Err(diags) => {
+                self.switch_origin = None;
+                self.play_when_ready = false;
+                self.resume_compatible = false;
+                if let Some(d) = diags.first() {
+                    self.set_error(&d.message);
+                }
+            }
+        }
     }
 
     fn finish_open_piece(
@@ -2562,9 +2602,26 @@ impl DeskState {
             self.render_play_revision = None;
             self.abx = AbxState::default();
         }
+        let keep_position = self.switch_origin.is_some()
+            && source.local_spine.is_some()
+            && self.active_spine == source.local_spine
+            && compatible_bars(&self.topology.spine, &source.topology.spine);
+        if self.resume_compatible && !keep_position {
+            self.play_when_ready = false;
+        }
+        self.resume_compatible = false;
+        if !keep_position {
+            self.switch_origin = None;
+        }
         self.project_root = root.clone();
         self.compile_target_path = Some(path.to_path_buf());
-        self.install_prepared_source(source, switching_piece, switching_piece, status);
+        self.library.activate(path);
+        self.install_prepared_source(
+            source,
+            switching_piece && !keep_position,
+            switching_piece,
+            status,
+        );
         if switching_piece {
             // Nothing of the previous piece's collaboration state carries over; a project
             // that has no store yet is at the store's revision 0.
@@ -2593,6 +2650,36 @@ impl DeskState {
         for done in self.services.bg_jobs.drain() {
             changed = true;
             match done {
+                BgCompletion::DirectLibraryPiece { seq, path, source } => {
+                    if seq == self.library_scan_seq
+                        && std::mem::take(&mut self.awaiting_library_target)
+                    {
+                        self.loading_piece_label = None;
+                        let root = Some(source.workspace.root_dir.clone());
+                        let status = format!("Loaded {}", source.topology.piece_name);
+                        self.finish_open_piece(&path, *source, root, status, true);
+                    }
+                }
+                BgCompletion::LibraryScanned { seq, index, launch } => {
+                    if seq != self.library_scan_seq {
+                        continue;
+                    }
+                    self.library_scan_cancel = None;
+                    self.primary_library_root = launch.primary_library_root;
+                    self.library
+                        .install(index, self.primary_library_root.as_deref());
+                    if std::mem::take(&mut self.awaiting_library_target) {
+                        self.library.drawer_open |= launch.launched_on_library_dir;
+                        if let Some(target) = launch.compile_target {
+                            let queued = self.play_when_ready;
+                            self.open_piece_path(&target);
+                            self.play_when_ready |= queued;
+                        } else {
+                            self.loading_piece_label = None;
+                            self.start_runtime(self.services.waker.0.clone(), false);
+                        }
+                    }
+                }
                 BgCompletion::Desk(msg) => self.ingest_desk_message(msg),
                 BgCompletion::DaemonAttached { seq, root, result } => {
                     if seq == self.services.daemon_attach_seq {
@@ -2626,6 +2713,8 @@ impl DeskState {
                             }
                         }
                         Err(err) => {
+                            self.switch_origin = None;
+                            self.resume_compatible = false;
                             self.play_when_ready = false;
                             self.engine_loading_piece = None;
                             self.set_error(format!("Could not load {label}: {err}"));
@@ -2730,7 +2819,7 @@ impl DeskState {
                                 self.vocals = done.vocals;
                                 self.sync_live_bindings();
                                 if let Some(eng) = &self.services.engine {
-                                    eng.send(EngineCmd::LoadWorkspace(done.engine_copy));
+                                    eng.send(EngineCmd::LoadWorkspace(done.engine_copy, None));
                                 }
                             } else {
                                 // The source changed while synthesizing: what the thread
@@ -2842,6 +2931,7 @@ impl DeskState {
         status: String,
     ) {
         let PreparedSource {
+            local_spine,
             workspace: ws,
             engine_copy,
             topology: topo,
@@ -2857,13 +2947,17 @@ impl DeskState {
         let prev_tick = if reset_playhead {
             ScoreTick::ZERO
         } else {
-            self.playhead_tick().min(
-                topo.spine
-                    .sections
-                    .last()
-                    .map(|s| s.span.end)
-                    .unwrap_or(ScoreTick::ZERO),
-            )
+            self.switch_origin
+                .filter(|_| switching_piece)
+                .map(|origin| origin.tick)
+                .unwrap_or_else(|| self.playhead_tick())
+                .min(
+                    topo.spine
+                        .sections
+                        .last()
+                        .map(|s| s.span.end)
+                        .unwrap_or(ScoreTick::ZERO),
+                )
         };
         if !switching_piece {
             // Preserve live mix overrides (mute/solo, and a fader or pan moved away from
@@ -2918,6 +3012,7 @@ impl DeskState {
         // The worker stages moves from the source the desk shows.
         self.send_desk_command(DeskCommand::SourceShown(Box::new(stamp)), None);
         self.workspace = ws;
+        self.active_spine = local_spine;
         self.topology = topo;
         self.source_generation = self.source_generation.wrapping_add(1);
         // The engine is sent this source below; pending records are evaluated against it
@@ -2936,6 +3031,7 @@ impl DeskState {
         self.error_banner = None;
 
         if switching_piece {
+            self.switch_origin = None;
             self.selected_track = self
                 .topology
                 .tracks
@@ -2944,10 +3040,12 @@ impl DeskState {
                 .unwrap_or(0);
             self.selected_flow_node = None;
             self.hovered_flow_node = None;
-            self.looping = false;
-            self.loop_span = None;
-            self.camera = ArrangementCamera::default();
-            self.follow_paused_by_scroll = false;
+            if reset_playhead {
+                self.looping = false;
+                self.loop_span = None;
+                self.camera = ArrangementCamera::default();
+                self.follow_paused_by_scroll = false;
+            }
             self.selection = Selection {
                 tracks: vec![self.selected_track],
                 bars: None,
@@ -3040,15 +3138,19 @@ impl DeskState {
         self.sync_keyboard_to_playhead();
 
         if let Some(eng) = &self.services.engine {
-            eng.send(EngineCmd::LoadWorkspace(engine_copy));
+            if switching_piece {
+                eng.send(EngineCmd::SetRenderPlayback(None));
+                eng.send(EngineCmd::SetAbxCompareActive(false));
+            }
+            eng.send(EngineCmd::LoadWorkspace(
+                engine_copy,
+                (switching_piece || reset_playhead).then_some(prev_tick),
+            ));
             if switching_piece {
                 self.engine_loading_piece = Some(self.topology.piece_name.clone());
             }
             eng.send(EngineCmd::SetLooping(self.looping));
             eng.send(EngineCmd::SetLoop(self.loop_span));
-            if reset_playhead {
-                eng.send(EngineCmd::SeekTick(prev_tick));
-            }
             let mix = compute_live_mix_state(self.mix_reference_topology(), &self.strips);
             eng.send(EngineCmd::SetAllMix {
                 overrides: mix.overrides,
@@ -3077,7 +3179,11 @@ impl DeskState {
 
     pub fn play(&mut self) {
         if let Some((target, _)) = self.piece_loading_summary() {
+            self.resume_compatible = false;
             self.play_when_ready = true;
+            if let Some(origin) = &mut self.switch_origin {
+                origin.playing = true;
+            }
             self.set_status(format!(
                 "Will play {target} as soon as it finishes loading…"
             ));
@@ -3105,6 +3211,10 @@ impl DeskState {
     }
 
     pub fn pause(&mut self) {
+        if let Some(origin) = &mut self.switch_origin {
+            origin.playing = false;
+        }
+        self.resume_compatible = false;
         self.play_when_ready = false;
         self.playing = false;
         self.telemetry.playing = 0;
@@ -3117,6 +3227,10 @@ impl DeskState {
     pub fn toggle_play(&mut self) {
         if let Some((target, _)) = self.piece_loading_summary() {
             self.play_when_ready = !self.play_when_ready;
+            if let Some(origin) = &mut self.switch_origin {
+                origin.playing = self.play_when_ready;
+            }
+            self.resume_compatible = false;
             self.set_status(if self.play_when_ready {
                 format!("Queued to play {target} as soon as it's ready…")
             } else {
@@ -6018,16 +6132,47 @@ impl DeskState {
     }
 
     pub fn refresh_library(&mut self) {
-        let was_open = self.library.drawer_open;
-        self.library = LibraryState::scan_for_launch(
-            self.primary_library_root.as_deref(),
-            self.project_root.as_deref(),
-        );
-        self.library.drawer_open = was_open;
-        self.set_status(format!(
-            "Library refreshed ({} pieces)",
-            self.library.entries.len()
-        ));
+        self.library_scan_seq = self.library_scan_seq.wrapping_add(1);
+        let seq = self.library_scan_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(old) = self.library_scan_cancel.replace(cancel.clone()) {
+            old.store(true, Ordering::Relaxed);
+        }
+        let query = self.library_query.clone();
+        let resolve = self.awaiting_library_target;
+        let tx = self.services.bg_jobs.sender();
+        let waker = self.services.waker.0.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("mz-desk-library".into())
+            .spawn(move || {
+                let Some((index, launch)) = query.scan_until(&cancel, |path, ws| {
+                    if resolve {
+                        let source = Box::new(PreparedSource::prepare(ws));
+                        let _ = tx.send(BgCompletion::DirectLibraryPiece {
+                            seq,
+                            path: path.to_owned(),
+                            source,
+                        });
+                        if let Some(wake) = &waker {
+                            wake();
+                        }
+                    }
+                }) else {
+                    return;
+                };
+                let _ = tx.send(BgCompletion::LibraryScanned { seq, index, launch });
+                if let Some(wake) = waker {
+                    wake();
+                }
+            })
+        {
+            if self.awaiting_library_target {
+                self.loading_piece_label = None;
+            }
+            self.library_scan_cancel = None;
+            self.awaiting_library_target = false;
+            self.set_error(err.to_string());
+        }
     }
 
     /// Esc ladder — one clean step per press:
@@ -6497,7 +6642,7 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
             s.noodle_replay_progress = replay_prog;
             structural_change = true;
         }
-        if seq != s.last_telemetry_seq {
+        if seq != s.last_telemetry_seq && !s.is_piece_loading() {
             s.last_telemetry_seq = seq;
             let snap = eng.telemetry();
             let was_playing = s.playing;
@@ -8235,4 +8380,33 @@ mod tests {
             "subsequent rescan after ingesting edit must return changed=false"
         );
     }
+}
+
+fn compatible_bars(old: &muz_types::FormSpine, new: &muz_types::FormSpine) -> bool {
+    old.pickup_ticks == new.pickup_ticks
+        && !old.sections.is_empty()
+        && old.sections.len() == new.sections.len()
+        && old
+            .sections
+            .iter()
+            .zip(&new.sections)
+            .all(|(a, b)| a.id == b.id && a.span == b.span && a.bars() == b.bars())
+}
+
+fn compiled_local_spine(ws: &CompiledWorkspace) -> Option<PathBuf> {
+    let spine = ws.root_dir.join("spine.mz").canonicalize().ok()?;
+    ws.loaded_files
+        .iter()
+        .filter(|file| file.file_name().is_some_and(|name| name == "spine.mz"))
+        .any(|file| file.canonicalize().ok().as_ref() == Some(&spine))
+        .then_some(spine)
+}
+
+fn target_spine(target: &Path) -> Option<PathBuf> {
+    let dir = if target.is_dir() {
+        target
+    } else {
+        target.parent()?
+    };
+    dir.join("spine.mz").canonicalize().ok()
 }

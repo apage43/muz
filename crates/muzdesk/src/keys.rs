@@ -12,9 +12,141 @@
 //!    `Backspace` Flow drill up, `[`/`]` sections, `Home` bar 1, `+`/`-`/`0` zoom,
 //!    `a`/`b`/`x` A/B/X, `?` shortcuts.
 
+use crate::library_tree::{
+    LIBRARY_FILTER_KEY, LIBRARY_TREE_KEY, TreeActivate, open_library_target,
+};
 use crate::state::{AbxSide, DeskState, Dock, FlowDrill, FlowMode, Rail};
 use muz_kb::handle_code;
 use rune::{Key, KeyEvent, PhysicalKeyCode as Code, Tx};
+
+/// Keyboard handler for the focused Library tree (`LIBRARY_TREE_KEY`).
+///
+/// Captures arrows, Home/End, Enter, and Escape while focused; preserves `Space`
+/// for Play/Pause and leaves text shortcuts (`1`–`6`, `L`, `F`, `K`, etc.) and
+/// modifier chords (`Ctrl+K`, `Ctrl+B`) untouched so global shortcuts still work.
+pub fn on_library_tree_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
+    if !s.library.drawer_open || s.library.picker.is_some() || s.shell.show_shortcuts_popup {
+        return false;
+    }
+    if e.mods.ctrl || e.mods.cmd || e.mods.alt {
+        return false;
+    }
+    let repeat = tx.key_repeat();
+
+    // Handle Space directly before Rune's `focus_key` can consume it as a control press.
+    if matches!(&e.key, Key::Text(t) if t == " ") {
+        if !repeat {
+            s.toggle_play();
+        }
+        return true;
+    }
+
+    match &e.key {
+        Key::Down => {
+            if let Some(row) = s.library.tree.move_focus(1) {
+                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
+            }
+            true
+        }
+        Key::Up => {
+            if let Some(row) = s.library.tree.move_focus(-1) {
+                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
+            }
+            true
+        }
+        Key::Right => {
+            if let Some(row) = s.library.tree.handle_right() {
+                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
+            }
+            true
+        }
+        Key::Left => {
+            if let Some(row) = s.library.tree.handle_left() {
+                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
+            }
+            true
+        }
+        Key::Home => {
+            if let Some(row) = s.library.tree.focus_first() {
+                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
+            }
+            true
+        }
+        Key::End => {
+            if let Some(row) = s.library.tree.focus_last() {
+                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
+            }
+            true
+        }
+        Key::Enter => {
+            if !repeat {
+                match s.library.tree.activate_focused() {
+                    TreeActivate::Open(path) => open_library_target(s, &path),
+                    TreeActivate::Toggled(_, _) | TreeActivate::None => {}
+                }
+            }
+            true
+        }
+        Key::Escape => {
+            if !repeat {
+                tx.blur();
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Key handler for the inline Library filter `TextEdit` (`LIBRARY_FILTER_KEY`).
+pub fn on_library_filter_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
+    if e.mods.ctrl || e.mods.cmd || e.mods.alt {
+        return false;
+    }
+    let repeat = tx.key_repeat();
+    match &e.key {
+        Key::Down => {
+            if !s.library.tree.visible_rows().is_empty() {
+                if s.library.tree.focused_row().is_none() {
+                    s.library.tree.focus_first();
+                }
+                if let Some(row) = s.library.tree.focused_row() {
+                    tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
+                }
+                tx.focus(LIBRARY_TREE_KEY, true);
+                return true;
+            }
+            false
+        }
+        Key::Escape => {
+            if !repeat {
+                if s.library.tree.is_filtering() {
+                    s.library.tree.clear_filter();
+                } else {
+                    tx.blur();
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Submit handler (`Enter`) for the inline Library filter `TextEdit`.
+pub fn submit_library_filter(s: &mut DeskState, tx: &mut Tx) {
+    match s.library.tree.activate_focused() {
+        TreeActivate::Open(path) => {
+            tx.blur();
+            open_library_target(s, &path);
+        }
+        TreeActivate::Toggled(_, _) => {
+            if let Some(row) = s.library.tree.focused_row() {
+                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
+            }
+            tx.focus(LIBRARY_TREE_KEY, true);
+        }
+        TreeActivate::None => {}
+    }
+}
 
 /// Main `AppSpec::on_key` handler. Returns `true` when the key was consumed.
 pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
@@ -46,12 +178,18 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Down => {
                 if let Some(p) = s.library.picker.as_mut() {
                     p.step(true);
+                    if let Some(idx) = p.chosen_entry_index() {
+                        tx.scroll_into_view_in("switcher-scroll", format!("switcher-row-{idx}"));
+                    }
                 }
                 return true;
             }
             Key::Up => {
                 if let Some(p) = s.library.picker.as_mut() {
                     p.step(false);
+                    if let Some(idx) = p.chosen_entry_index() {
+                        tx.scroll_into_view_in("switcher-scroll", format!("switcher-row-{idx}"));
+                    }
                 }
                 return true;
             }
@@ -65,7 +203,7 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
                     && let Some(entry) = s.library.entries.get(idx).cloned()
                 {
                     s.library.close_picker();
-                    s.open_piece_path(&entry.path);
+                    open_library_target(s, &entry.path);
                 }
                 return true;
             }
@@ -73,13 +211,24 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
-    // 2. If any TextEdit has focus (note draft, answer comment), only intercept Escape to blur
-    if tx.focused().is_some() {
-        if matches!(e.key, Key::Escape) {
-            tx.blur();
-            return true;
+    // 2. If the Library tree has focus, capture tree navigation keys while letting Space &
+    //    text shortcuts fall through. If any TextEdit has focus, only intercept Escape.
+    if let Some(focused) = tx.focused() {
+        if focused == LIBRARY_TREE_KEY {
+            if on_library_tree_key(s, e, tx) {
+                return true;
+            }
+        } else {
+            if matches!(e.key, Key::Escape) {
+                if focused == LIBRARY_FILTER_KEY && s.library.tree.is_filtering() {
+                    s.library.tree.clear_filter();
+                } else {
+                    tx.blur();
+                }
+                return true;
+            }
+            return false;
         }
-        return false;
     }
 
     // 3. Esc ladder (one step per press)
@@ -323,7 +472,7 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// Root `.on_key_up` handler releasing held `muz-kb` QWERTY notes cleanly.
 pub fn on_key_up(s: &mut DeskState, _e: &KeyEvent, tx: &mut Tx) -> bool {
-    if tx.focused().is_some() || s.library.picker.is_some() {
+    if tx.focused().is_some_and(|k| k != LIBRARY_TREE_KEY) || s.library.picker.is_some() {
         return false;
     }
     if s.qwerty_armed

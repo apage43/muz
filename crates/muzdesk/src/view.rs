@@ -49,14 +49,16 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
 
             if let Some((target_name, phase_msg)) = s.piece_loading_summary() {
                 let compiling_new = s.loading_piece_label.is_some();
+                let (prev_label, _) = s
+                    .library
+                    .target_display(s.compile_target_path.as_deref(), &s.topology.piece_name);
                 let show_old_note = compiling_new
-                    && !s.topology.piece_name.is_empty()
-                    && s.topology.piece_name != target_name
+                    && !prev_label.is_empty()
+                    && prev_label != target_name
                     && !s.topology.tracks.is_empty();
                 let subtitle = if show_old_note {
                     format!(
-                        "{phase_msg} · Previous piece ({}) is paused until {target_name} is ready",
-                        s.topology.piece_name
+                        "{phase_msg} · Previous piece ({prev_label}) is paused until {target_name} is ready"
                     )
                 } else {
                     phase_msg.to_owned()
@@ -257,10 +259,13 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
 
     let loading_summary = s.piece_loading_summary();
     let is_loading_piece = loading_summary.is_some();
+    let (active_label, active_help) = s
+        .library
+        .target_display(s.compile_target_path.as_deref(), &s.topology.piece_name);
     let piece_label = match &loading_summary {
         Some((lbl, _)) if s.loading_piece_label.is_some() => format!("Compiling {lbl}…"),
         Some((lbl, _)) => format!("Loading {lbl}…"),
-        None => s.topology.piece_name.clone(),
+        None => active_label,
     };
     let piece_btn = row()
         .key("piece-switcher-btn")
@@ -288,7 +293,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         .cursor(Cursor::Default)
         .help(match &loading_summary {
             Some((lbl, phase)) => format!("Switching to {lbl}: {phase}"),
-            None => "Switch piece".into(),
+            None => active_help,
         })
         .help_keys(["Ctrl", "K"])
         .on_press(|st: &mut DeskState| st.library.toggle_picker())
@@ -1432,6 +1437,7 @@ fn shortcuts_overlay() -> El {
         ("← / → / Home", "Step bars / Jump to bar 1"),
         ("+ / − / 0", "Zoom timeline in / out / fit"),
         ("Ctrl+K / Ctrl+B", "Switch piece / Toggle Library"),
+        ("↑ / ↓ / ← / → / Enter", "Navigate focused Library tree"),
         (
             "Esc",
             "Close popup -> disarm Keys -> clear selection -> close panels",

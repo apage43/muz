@@ -7,7 +7,7 @@
 ## 1. `mz desk` Workspace Layout
 
 1. **Top Transport & Workspace Bar:**
-   - Piece/library switcher (additional library roots can be configured via `MZ_LIBRARY`), transport controls (`Play`/`Pause`, `Loop`, `Follow`), `bar:beat` + `Seconds` readout, active section/chord/meter/tempo context readout, live stereo master meter, playhead lyric readout when vocal parts carry lyrics, the A/B/X render-comparison pill when comparing rendered clips, and workspace tabs (`Mix`, `Flow`, `Sketch`, `Keys`, `Source`, `Review`).
+   - Library sidebar toggle (`Ctrl+B`), piece switcher (`Ctrl+K`), transport controls (`Play`/`Pause`, `Loop`, `Follow`), `bar:beat` + `Seconds` readout, active section/chord/meter/tempo context readout, live stereo master meter, playhead lyric readout when vocal parts carry lyrics, the A/B/X render-comparison pill when comparing rendered clips, and workspace tabs (`Mix`, `Flow`, `Sketch`, `Keys`, `Source`, `Review`).
 2. **Center Stage & Bottom Dock:**
    - **Arrangement (`Timeline`) or `Source` Stage:** `FormSpine` section markers, chord ruler (`ChordSpec`), and per-track lanes with live peak meters, or a full-stage `.mz` source browser (`This piece`, `Project modules`, `Standard library`) with pending-edit diff previews.
    - **Bottom Dock (one at a time, resizable):**
@@ -20,6 +20,13 @@
 4. **Optional Bottom Virtual Keyboard Strip (`muz-kb`) & Persistent Status Bar:**
    - Embedded QWERTY/isomorphic & piano controller with `BaseOctave`, velocity layers, sustain latch, and scale/chord guides. Hardware MIDI input can be attached with `mz desk --midi-in [SOURCE]` (notes and sustain play the selected track; unsupported messages such as pitch bend are reported).
    - Persistent status bar showing background job progress, daemon/telemetry status, `No audio output` when launched with `--silent`, the store's `Revision N` (`0` before any apply), `Auto-reload`, `Perfect seek`, live CPU (last block % and 2 s peak %) / sample rate / underrun readout, and a compact `Restart daemon` recovery button (shown only when the desk can manage a daemon for an open project; hidden under `--no-daemon` and headless checks).
+
+### Piece Library & Switching
+
+- **Opening targets:** Pass a `.mz` file or playable piece directory to open it directly; pass a workspace directory to open the Library sidebar (`Ctrl+B`) on the most recently modified active target.
+- **Targets & archives:** Files and directories are validated independently—any `.mz` file or piece directory compiling at least one track or part is playable, while form-only and container folders group children. `revisions`, `archive`, and `archives` folders are dimmed, sorted after active targets, collapsed by default, and remain searchable.
+- **Navigation & search:** Click a chevron (`▸`/`▾`) to expand or collapse without opening; click a row to open a playable target or toggle a folder. In a focused tree, use `↑`/`↓`, `←`/`→`, `Home`/`End`, `Enter`, and `Esc` (`Space` stays Play/Pause). Filter inline or press `Ctrl+K` to search by name and path.
+- **Switching & session state:** Folder expansion persists for the session, and opening a target reveals its ancestors. Switching between targets sharing a compatible `spine.mz` preserves playhead, loop, timeline view, and playback; incompatible switches reset to bar 1 and pause.
 
 ### Headless Visual Verification
 

@@ -165,12 +165,11 @@ pub fn compile_concrete_target(
 pub fn compile_default_or_target(
     path: Option<&Path>,
 ) -> (CompiledWorkspace, Option<PathBuf>, String) {
-    let cfg = crate::library::DeskConfig::load();
-    let env_lib = crate::library::env_library_var();
-    let cwd = std::env::current_dir().ok();
-    let resolved =
-        crate::library::resolve_launch_target(path, &cfg, env_lib.as_deref(), cwd.as_deref());
-    compile_concrete_target(resolved.compile_target.as_deref(), resolved.status_hint)
+    if path.is_some_and(Path::is_file) {
+        return compile_concrete_target(path, None);
+    }
+    let (_, resolved) = crate::library::LibraryQuery::for_launch(path).scan();
+    compile_concrete_target(resolved.compile_target.as_deref(), None)
 }
 
 pub fn compile_embedded_centrifuge() -> CompiledWorkspace {
@@ -663,7 +662,7 @@ pub enum EngineCmd {
     },
     /// Stop any active noodle replay audition immediately.
     StopNoodleReplay,
-    LoadWorkspace(Box<CompiledWorkspace>),
+    LoadWorkspace(Box<CompiledWorkspace>, Option<ScoreTick>),
     #[doc(hidden)]
     SwapPrepared(Box<PreparedRevision>),
     #[doc(hidden)]
@@ -1162,13 +1161,13 @@ impl EngineHandle {
 
     pub fn send(&self, cmd: EngineCmd) {
         match cmd {
-            EngineCmd::LoadWorkspace(ws) => {
+            EngineCmd::LoadWorkspace(ws, seek_to) => {
                 let seq = self.inner.load_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 let _ = self.inner.loader_tx.send(LoaderMsg::Prepare {
                     seq,
                     ws,
                     is_initial: false,
-                    seek_to: None,
+                    seek_to,
                 });
             }
             other => {
@@ -1654,6 +1653,8 @@ struct EngineWorker {
     fading_out: Option<FadingRevision>,
     active_load_seq: u64,
     user_seeked: bool,
+    /// Exact musical position of a seek between audio sample boundaries.
+    seek_position: Option<(u64, ScoreTick)>,
     loader_tx: mpsc::Sender<LoaderMsg>,
     vocal_playing_flag: Arc<AtomicBool>,
     schedule: GestureSchedule,
@@ -1741,6 +1742,7 @@ impl EngineWorker {
             fading_out: None,
             active_load_seq: 0,
             user_seeked: false,
+            seek_position: None,
             loader_tx,
             vocal_playing_flag,
             schedule: GestureSchedule::default(),
@@ -1966,12 +1968,14 @@ impl EngineWorker {
         }
 
         if let Some(t) = prep.seek_to
-            && !self.user_seeked
+            && (!prep.is_initial || !self.user_seeked)
         {
             let secs = self.topo.spine.ticks_to_seconds(t).0;
-            self.current_frame = ((secs * self.sample_rate as f64).round().max(0.0) as u64)
-                .min(self.total_frames.saturating_sub(1));
+            self.set_seek_position(t, secs);
         } else {
+            if !prep.is_initial {
+                self.seek_position = None;
+            }
             self.current_frame = self.current_frame.min(self.total_frames.saturating_sub(1));
         }
         self.warm_completed = None;
@@ -2298,7 +2302,7 @@ impl EngineWorker {
                 | EngineCmd::SeekTick(_)
                 | EngineCmd::AllNotesOff
                 | EngineCmd::Shutdown
-                | EngineCmd::LoadWorkspace(_)
+                | EngineCmd::LoadWorkspace(..)
                 | EngineCmd::SwapPrepared(_)
         );
         let restart = self.warm_next.is_some() && changed_mix;
@@ -2375,8 +2379,7 @@ impl EngineWorker {
                     self.retire_off_thread(old_fade.executor, old_fade.plugins);
                 }
                 let secs = self.topo.spine.ticks_to_seconds(tick).0;
-                self.current_frame = ((secs * self.sample_rate as f64).round().max(0.0) as u64)
-                    .min(self.total_frames.saturating_sub(1));
+                self.set_seek_position(tick, secs);
                 self.bounce_player.seek_secs(secs);
                 self.render_player.seek_secs(secs);
                 if let Some(exec) = self.executor.as_mut() {
@@ -2648,14 +2651,14 @@ impl EngineWorker {
                 }
                 self.telemetry.set_noodle_replay_progress(None);
             }
-            EngineCmd::LoadWorkspace(ws) => {
+            EngineCmd::LoadWorkspace(ws, seek_to) => {
                 // Fallback if sent directly on channel: dispatch onto background loader thread
                 let next_seq = self.active_load_seq.saturating_add(1);
                 let _ = self.loader_tx.send(LoaderMsg::Prepare {
                     seq: next_seq,
                     ws,
                     is_initial: false,
-                    seek_to: None,
+                    seek_to,
                 });
             }
             EngineCmd::SwapPrepared(prep) => {
@@ -3081,7 +3084,14 @@ impl EngineWorker {
         });
     }
 
+    fn set_seek_position(&mut self, tick: ScoreTick, secs: f64) {
+        let frame = (secs * self.sample_rate as f64).round().max(0.0) as u64;
+        self.current_frame = frame.min(self.total_frames.saturating_sub(1));
+        self.seek_position = (tick.0 >= 0 && frame == self.current_frame).then_some((frame, tick));
+    }
+
     fn advance_playhead(&mut self, frames: u64, block_peak: f32) {
+        self.seek_position = None;
         let next = self.current_frame.saturating_add(frames);
         if self.looping
             && let Some((loop_start, loop_end)) = self.loop_frames
@@ -3148,7 +3158,11 @@ impl EngineWorker {
         self.seq = self.seq.wrapping_add(1);
         let tick_frame = self.current_frame.min(self.total_frames);
         let secs = Seconds(tick_frame as f64 / self.sample_rate as f64);
-        let tick = self.schedule.tempo.seconds_to_tick(secs);
+        let tick = self
+            .seek_position
+            .filter(|(frame, _)| *frame == tick_frame)
+            .map(|(_, tick)| tick)
+            .unwrap_or_else(|| self.schedule.tempo.seconds_to_tick(secs));
         let mut snap = ShmTelemetrySnapshot {
             sequence: self.seq,
             playing: u32::from(self.playing),

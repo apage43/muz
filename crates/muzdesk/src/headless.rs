@@ -325,7 +325,9 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
 
     let digest1 = compute_mz_tree_digest(&tmp_dir)?;
     let score_ulid = generate_ulid();
-    let chorus_span = ws
+    let fixture = muz_score::compile_target(&piece_file)
+        .map_err(|d| anyhow::anyhow!("compiling the CAS fixture failed: {d:?}"))?;
+    let chorus_span = fixture
         .topology
         .spine
         .sections
@@ -335,10 +337,7 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
             start: s.span.start,
             end: ScoreTick(s.span.start.0 + s.meter.bar_ticks().0),
         })
-        .unwrap_or(TickSpan {
-            start: ScoreTick::ZERO,
-            end: ScoreTick(CANONICAL_PPQ * 4),
-        });
+        .context("CAS fixture lacks its score override section")?;
     let score_change = ChangeRecord {
         ulid: score_ulid.clone(),
         base_revision: rev1,
@@ -373,7 +372,7 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
     );
     let recompiled = muz_score::compile_target(&piece_file)
         .map_err(|d| anyhow::anyhow!("recompiling after CAS apply failed: {d:?}"))?;
-    engine.send(EngineCmd::LoadWorkspace(Box::new(recompiled)));
+    engine.send(EngineCmd::LoadWorkspace(Box::new(recompiled), None));
 
     // 5. A/B/X BouncePlayer switch on NullSink
     let ab_span = TickSpan {

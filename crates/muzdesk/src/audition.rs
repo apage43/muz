@@ -317,7 +317,7 @@ impl DeskState {
     fn load_audition_graph(&mut self, ws: CompiledWorkspace, graph: AuditionGraph) {
         match &self.services.engine {
             Some(eng) => {
-                eng.send(EngineCmd::LoadWorkspace(Box::new(ws)));
+                eng.send(EngineCmd::LoadWorkspace(Box::new(ws), None));
                 self.audition.loading = Some(graph);
             }
             None => {
