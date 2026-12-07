@@ -12,11 +12,18 @@ use X_cli_shipped::{check_problems, mz_files, repo_root, subdirs};
 use std::path::PathBuf;
 
 /// Every entry of `examples/` that is a piece, each with its own acoustic test below.
-const EXAMPLES: [&str; 4] = [
+const EXAMPLES: [&str; 11] = [
     "centrifuge_band.mz",
     "chamber_miniature.mz",
     "midnight_arpeggio.mz",
     "polyrhythm_etude",
+    "string_etude_01_cello_one_pitch_four_ways.mz",
+    "string_etude_02_violin_cantabile_and_shifts.mz",
+    "string_etude_03_violin_agility_strokes.mz",
+    "string_etude_04_cello_polyphony_and_pluck.mz",
+    "string_etude_05_viola_elegy_and_mute.mz",
+    "string_etude_06_contrabass_scherzo.mz",
+    "string_etude_07_quartet_and_section_divisi.mz",
 ];
 
 #[test]
@@ -138,4 +145,39 @@ fn X_cli_acoustic_centrifuge_band() {
         &["--allow-vocal-fallback"],
         &["W0363", "render.vocal_fallback"],
     );
+}
+
+#[test]
+fn X_cli_acoustic_string_etude_01_cello_one_pitch_four_ways() {
+    acoustic("string_etude_01_cello_one_pitch_four_ways.mz", &[]);
+}
+
+#[test]
+fn X_cli_acoustic_string_etude_02_violin_cantabile_and_shifts() {
+    acoustic("string_etude_02_violin_cantabile_and_shifts.mz", &[]);
+}
+
+#[test]
+fn X_cli_acoustic_string_etude_03_violin_agility_strokes() {
+    acoustic("string_etude_03_violin_agility_strokes.mz", &[]);
+}
+
+#[test]
+fn X_cli_acoustic_string_etude_04_cello_polyphony_and_pluck() {
+    acoustic("string_etude_04_cello_polyphony_and_pluck.mz", &[]);
+}
+
+#[test]
+fn X_cli_acoustic_string_etude_05_viola_elegy_and_mute() {
+    acoustic("string_etude_05_viola_elegy_and_mute.mz", &[]);
+}
+
+#[test]
+fn X_cli_acoustic_string_etude_06_contrabass_scherzo() {
+    acoustic("string_etude_06_contrabass_scherzo.mz", &[]);
+}
+
+#[test]
+fn X_cli_acoustic_string_etude_07_quartet_and_section_divisi() {
+    acoustic("string_etude_07_quartet_and_section_divisi.mz", &[]);
 }

@@ -1493,13 +1493,14 @@ pub fn lower_modifiers(
     modifiers: &[PerformModifier],
     ordinal_base: u64,
 ) -> Result<PerformProgram, PerformError> {
-    lower_modifiers_located(modifiers, ordinal_base).map_err(|(_, e)| e)
+    lower_modifiers_located(modifiers, ordinal_base, false).map_err(|(_, e)| e)
 }
 
 /// [`lower_modifiers`], also returning the modifier an error belongs to.
 fn lower_modifiers_located(
     modifiers: &[PerformModifier],
     ordinal_base: u64,
+    suppress_pitch_bend_vibrato: bool,
 ) -> Result<PerformProgram, (Option<usize>, PerformError)> {
     use crate::builtin;
     let mut ops: Vec<PerformOp> = Vec::new();
@@ -1613,7 +1614,11 @@ fn lower_modifiers_located(
                 rate_hz,
                 depth_cents,
                 delay_s,
-            } => ops.push(builtin::vibrato(*rate_hz, *depth_cents, *delay_s)),
+            } => {
+                if !suppress_pitch_bend_vibrato {
+                    ops.push(builtin::vibrato(*rate_hz, *depth_cents, *delay_s));
+                }
+            }
             PerformModifier::Function(f) => {
                 ops.push(builtin::user_fn(f).map_err(|e| (Some(index), PerformError::Modifier(e)))?)
             }
@@ -1626,6 +1631,17 @@ fn lower_modifiers_located(
     Ok(program)
 }
 
+/// A sample-rate-independent string-lane ramp planned in seconds; lowered to
+/// [`GestureKind::StringLaneRamp`] with frame-accurate duration at render time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimedStringLaneRamp {
+    pub at: Seconds,
+    pub target: muz_types::StringLaneTarget,
+    pub param: muz_types::ParamIdx,
+    pub value: f32,
+    pub duration: Seconds,
+}
+
 /// Complete lowered performance stream for a single part, including voice allocations,
 /// per-tone MPE expression/articulation metadata, and timed CC/PitchBend/Keyswitch gestures.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1634,6 +1650,7 @@ pub struct PerformedPart {
     pub allocations: Vec<(u16, bool)>,
     pub tone_meta: BTreeMap<DefId, TonePerformanceMeta>,
     pub extra_gestures: Vec<(Seconds, GestureKind)>,
+    pub extra_string_ramps: Vec<TimedStringLaneRamp>,
     /// Changes the performance layer made that the score did not ask for.
     pub warnings: Vec<PerformWarning>,
 }
@@ -1654,6 +1671,16 @@ pub fn apply_part_performance(
     part_id: &str,
     spine: &FormSpine,
 ) -> Result<PerformanceOutcome, PerformError> {
+    apply_part_performance_with(tones, perf, part_id, spine, false)
+}
+
+pub fn apply_part_performance_with(
+    tones: &mut Vec<PerformedTone>,
+    perf: &PartPerformanceData,
+    part_id: &str,
+    spine: &FormSpine,
+    suppress_pitch_bend_vibrato: bool,
+) -> Result<PerformanceOutcome, PerformError> {
     let clock = PartClock::new(spine, part_id);
     let mut outcome = PerformanceOutcome::default();
     let mut perform = |tones: &mut Vec<PerformedTone>,
@@ -1661,7 +1688,8 @@ pub fn apply_part_performance(
                        ordinal_base: u64,
                        scope: Option<usize>|
      -> Result<(), (Option<usize>, PerformError)> {
-        let program = lower_modifiers_located(modifiers, ordinal_base)?;
+        let program =
+            lower_modifiers_located(modifiers, ordinal_base, suppress_pitch_bend_vibrato)?;
         if program.ops.is_empty() {
             return Ok(());
         }

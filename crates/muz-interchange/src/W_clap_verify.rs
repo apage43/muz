@@ -89,7 +89,7 @@ part ext in a : Poly = score { | c4:h e4:h | }.express({ volume: [[0, 0.3], [1, 
 track swell_trk = swell -> synth.studio () -> master @ 0dB
 track flat_trk = flat -> synth.studio () -> master @ 0dB
 track ignored_trk = ignored -> synth.studio () -> master @ 0dB
-track bright_trk = bright -> synth.bowed_string () -> master @ 0dB
+track bright_trk = bright -> synth.string_instrument () -> master @ 0dB
 track ext_trk = ext -> clap("/opt/plugins/Example.clap", {}) -> master @ 0dB
 "#,
     );

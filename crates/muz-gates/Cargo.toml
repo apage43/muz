@@ -15,5 +15,7 @@ realfft = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+muz-kernels = { workspace = true }
+muz-rt = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

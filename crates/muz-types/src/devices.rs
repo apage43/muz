@@ -335,27 +335,27 @@ catalogue! {
         DAMPING = "damping": 0.18, MIX;
         EXCITATION = "excitation": 0., stepped(3);
     }
-    synth_bowed_string = "synth.bowed_string", Instrument, sidechain 0 {
+    synth_string_instrument = "synth.string_instrument", Instrument, sidechain 0 {
         GAIN_DB = "gain_db": 0., DB;
         // 0 violin, 1 viola, 2 cello, 3 contrabass.
         FAMILY = "family": 0., stepped(4);
-        // 0 legato, 1 spiccato, 2 marcato, 3 tremolo, 4 pizzicato, 5 detache.
-        ARTICULATION = "articulation": 0., stepped(6);
-        BOW_FORCE = "bow_force": 1., linear(0., 2.);
-        BOW_SPEED = "bow_speed": 1., linear(0., 2.);
-        BOW_POS = "bow_pos": 0.125, linear(0.04, 0.28);
-        ROSIN = "rosin": 0.28, MIX;
-        BRIGHTNESS = "brightness": 4800., HZ;
-        VIBRATO_DEPTH = "vibrato_depth": 0.45, linear(0., 1.2);
+        BODY_VARIANT = "body_variant": 0., stepped(8);
+        // 0 monitor, 1 standard, 2 hq.
+        TIER = "tier": 1., stepped(3);
+        PLAYERS = "players": 1., linear(1., 16.);
+        SEED = "seed": 0., linear(0., 10000.);
+        DYNAMIC = "dynamic": 0.62, MIX;
+        COLOR = "color": 0.5, MIX;
+        CONTACT = "contact": 0.5, MIX;
+        ROSIN = "rosin": 1.0, linear(0., 2.);
+        VIBRATO_DEPTH = "vibrato_depth": 22., linear(0., 60.);
         VIBRATO_RATE = "vibrato_rate": 5.4, linear(2., 9.);
-        MUTE = "mute": 0., MIX;
-        ENSEMBLE_SIZE = "ensemble_size": 1., linear(1., 16.);
-        ENSEMBLE_SPREAD = "ensemble_spread": 0.55, MIX;
-        ENSEMBLE_DETUNE = "ensemble_detune": 6.5, linear(0., 30.);
+        MUTE_GRAMS = "mute_grams": 0., linear(0., 15.);
+        REFLEX_ASSIST = "reflex_assist": 0., MIX;
+        ENSEMBLE_SPREAD = "ensemble_spread": 0.5, MIX;
+        ENSEMBLE_DETUNE = "ensemble_detune": 6., linear(0., 30.);
         ENSEMBLE_TIMING_MS = "ensemble_timing_ms": 12., linear(0., 50.);
-        BODY_MIX = "body_mix": 0.85, MIX;
-        SEED = "seed": 1., linear(0., 10000.);
-        GLIDE_MS = "glide_ms": 55., linear(0., 500.);
+        GLIDE_MS = "glide_ms": 0., linear(0., 500.);
     }
     fx_convolution = "fx.convolution", InsertFx, sidechain 0 {
         MIX = "mix": 1., MIX;

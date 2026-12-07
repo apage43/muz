@@ -873,34 +873,22 @@ impl<'a> ExprChecker<'a> {
                 for bar in &seg.bars {
                     for item in &bar.items {
                         match item {
-                            ScoreItem::Note { annotations, .. }
-                            | ScoreItem::Chord { annotations, .. } => {
+                            ScoreItem::Note { annotations, .. } => {
                                 for ann in annotations {
-                                    match ann {
-                                        NoteAnnotation::Glide { expr, .. } => {
-                                            let (ty, e) = self.check_expr(expr);
-                                            eff = eff.union(e);
-                                            if !ty.is_compatible_with(DimType::Seconds) {
-                                                self.error(
-                                                    DiagCode::E0201,
-                                                    expr.span,
-                                                    format!("`@glide(...)` expects Seconds (`ms`/`s`), found `{ty}`"),
-                                                );
-                                            }
-                                        }
-                                        NoteAnnotation::Velocity { expr, .. } => {
-                                            let (ty, e) = self.check_expr(expr);
-                                            eff = eff.union(e);
-                                            if !ty.is_compatible_with(DimType::Ratio) {
-                                                self.error(
-                                                    DiagCode::E0201,
-                                                    expr.span,
-                                                    format!("`@vel(...)` expects Ratio (`%` or scalar), found `{ty}`"),
-                                                );
-                                            }
-                                        }
-                                        _ => {}
-                                    }
+                                    eff = eff.union(self.check_note_annotation(ann));
+                                }
+                            }
+                            ScoreItem::Chord {
+                                pitches,
+                                annotations,
+                                ..
+                            } => {
+                                for ann in pitches
+                                    .iter()
+                                    .flat_map(|gp| gp.annotations.iter())
+                                    .chain(annotations.iter())
+                                {
+                                    eff = eff.union(self.check_note_annotation(ann));
                                 }
                             }
                             ScoreItem::Interpolation { expr, .. } => {
@@ -916,6 +904,36 @@ impl<'a> ExprChecker<'a> {
         for m in body.modifiers.iter().chain(&body.lyrics_expr) {
             let (_, e) = self.check_expr(m);
             eff = eff.union(e);
+        }
+        eff
+    }
+
+    fn check_note_annotation(&mut self, ann: &NoteAnnotation) -> EffectSet {
+        let mut eff = EffectSet::PURE;
+        match ann {
+            NoteAnnotation::Glide { expr, .. } => {
+                let (ty, e) = self.check_expr(expr);
+                eff = eff.union(e);
+                if !ty.is_compatible_with(DimType::Seconds) {
+                    self.error(
+                        DiagCode::E0201,
+                        expr.span,
+                        format!("`@glide(...)` expects Seconds (`ms`/`s`), found `{ty}`"),
+                    );
+                }
+            }
+            NoteAnnotation::Velocity { expr, .. } => {
+                let (ty, e) = self.check_expr(expr);
+                eff = eff.union(e);
+                if !ty.is_compatible_with(DimType::Ratio) {
+                    self.error(
+                        DiagCode::E0201,
+                        expr.span,
+                        format!("`@vel(...)` expects Ratio (`%` or scalar), found `{ty}`"),
+                    );
+                }
+            }
+            _ => {}
         }
         eff
     }

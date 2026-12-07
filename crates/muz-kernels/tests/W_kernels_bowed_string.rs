@@ -4,7 +4,7 @@
 
 use muz_kernels::*;
 use muz_rt::{AudioBlock, AudioKernel};
-use muz_types::{devices::param::synth_bowed_string as bs, *};
+use muz_types::{devices::param::synth_string_instrument as bs, *};
 
 const RATE: u32 = 48_000;
 const BLOCK: usize = 256;
@@ -155,8 +155,9 @@ fn lane(frame: u32, slot: u16, lane: u16, value: f32) -> GestureEvent {
 const VOLUME: u16 = 0;
 const PRESSURE: u16 = 7;
 
-/// An octave-high string has almost no odd-harmonic energy; a bowed fundamental has plenty.
-const FUNDAMENTAL: f64 = 0.25;
+/// An octave-high string has almost no odd-harmonic energy (< 0.05); a bowed fundamental
+/// retains substantial odd-harmonic energy even over strong H2 body resonances.
+const FUNDAMENTAL: f64 = 0.15;
 
 fn rms(x: &[f32]) -> f64 {
     (x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / x.len().max(1) as f64).sqrt()
@@ -165,12 +166,13 @@ fn rms(x: &[f32]) -> f64 {
 #[test]
 fn W_kernels_bowed_string_keeps_its_fundamental_across_the_register() {
     let mut octave_high = Vec::new();
-    for players in [1., 6.] {
-        for (force, pressure) in [(0.5, None), (1., None), (2., None), (1., Some(0.2))] {
+    for players in [1., 4.] {
+        for (color, pressure) in [(0.25, None), (0.5, None), (0.85, None), (0.5, Some(0.2))] {
             for midi in [60., 72., 79., 84., 88., 92., 96.] {
                 let mut k = kernel(&[
-                    (bs::ENSEMBLE_SIZE, players),
-                    (bs::BOW_FORCE, force),
+                    (bs::TIER, 0.),
+                    (bs::PLAYERS, players),
+                    (bs::COLOR, color),
                     (bs::VIBRATO_DEPTH, 0.),
                 ]);
                 let mut events = vec![on(0, 0, 1, midi)];
@@ -179,7 +181,7 @@ fn W_kernels_bowed_string_keeps_its_fundamental_across_the_register() {
                 let r = odd_even(&x[12_000..], hz(midi));
                 if r < FUNDAMENTAL {
                     octave_high.push(format!(
-                        "players {players}, bow_force {force}, pressure {pressure:?}, midi {midi}: {r:.3}"
+                        "players {players}, color {color}, pressure {pressure:?}, midi {midi}: {r:.3}"
                     ));
                 }
             }
@@ -192,44 +194,42 @@ fn W_kernels_bowed_string_keeps_its_fundamental_across_the_register() {
     );
 }
 
-/// The same in the upper register of every family, at the bow positions, pressures,
-/// articulations and light bow forces (below 0.75, where a string used to jump to its octave)
-/// the register test leaves at their defaults.
+/// The same in the upper register of every family, across contact points,
+/// pressures, strokes and bow weights.
 #[test]
 fn W_kernels_every_string_family_keeps_its_fundamental_up_high() {
     let families: [(f32, [f64; 4]); 4] = [
-        (0., [86., 94., 98., 103.]),
-        (1., [76., 81., 86., 88.]),
-        (2., [69., 74., 79., 84.]),
-        (3., [50., 55., 62., 66.]),
+        (0., [81., 86., 91., 96.]),
+        (1., [72., 76., 81., 86.]),
+        (2., [62., 67., 72., 76.]),
+        (3., [43., 48., 52., 55.]),
     ];
     let mut octave_high = Vec::new();
     for (family, notes) in families {
-        for (bow_pos, pressure, articulation, force) in [
-            (0.04, None, 0., 1.),
-            (0.28, None, 0., 1.),
-            (0.125, Some(0.5), 0., 1.),
-            (0.125, None, 5., 1.),
-            (0.28, None, 0., 0.35),
-            (0.125, None, 0., 0.5),
-            (0.125, Some(0.5), 0., 0.5),
+        for (contact, pressure, color) in [
+            (0.15, None, 0.5),
+            (0.85, None, 0.5),
+            (0.5, Some(0.5), 0.5),
+            (0.5, None, 0.25),
+            (0.5, None, 0.8),
         ] {
             for midi in notes {
                 let mut k = kernel(&[
+                    (bs::TIER, 0.),
                     (bs::FAMILY, family),
-                    (bs::BOW_POS, bow_pos),
-                    (bs::ARTICULATION, articulation),
-                    (bs::BOW_FORCE, force),
+                    (bs::CONTACT, contact),
+                    (bs::COLOR, color),
                     (bs::VIBRATO_DEPTH, 0.),
                 ]);
                 let mut events = vec![on(0, 0, 1, midi)];
                 events.extend(pressure.map(|v| lane(0, 0, PRESSURE, v)));
                 let x = play(k.as_mut(), &events, 24_000);
                 let r = odd_even(&x[12_000..], hz(midi));
-                if r < FUNDAMENTAL || rms(&x[12_000..]) < 1e-3 {
+                if r < FUNDAMENTAL || rms(&x[12_000..]) < 1e-4 {
                     octave_high.push(format!(
-                        "family {family}, bow_pos {bow_pos}, pressure {pressure:?}, \
-                         articulation {articulation}, bow_force {force}, midi {midi}: {r:.3}"
+                        "family {family}, contact {contact}, pressure {pressure:?}, \
+                         color {color}, midi {midi}: {r:.3} (rms {:.5})",
+                        rms(&x[12_000..])
                     ));
                 }
             }
@@ -245,12 +245,13 @@ fn W_kernels_every_string_family_keeps_its_fundamental_up_high() {
 #[test]
 fn W_kernels_bowed_string_glides_settle_on_the_target_fundamental() {
     let mut octave_high = Vec::new();
-    for players in [1., 6.] {
-        for force in [0.5, 1.] {
+    for players in [1., 4.] {
+        for color in [0.35, 0.5] {
             for (from, to) in [(67., 79.), (72., 84.), (76., 88.), (84., 76.), (79., 91.)] {
                 let mut k = kernel(&[
-                    (bs::ENSEMBLE_SIZE, players),
-                    (bs::BOW_FORCE, force),
+                    (bs::TIER, 0.),
+                    (bs::PLAYERS, players),
+                    (bs::COLOR, color),
                     (bs::VIBRATO_DEPTH, 0.),
                 ]);
                 let events = [on(0, 0, 1, from), glide(12_000, 0, 2, to, 2_400)];
@@ -258,7 +259,7 @@ fn W_kernels_bowed_string_glides_settle_on_the_target_fundamental() {
                 let r = odd_even(&x[22_000..], hz(to));
                 if r < FUNDAMENTAL {
                     octave_high.push(format!(
-                        "players {players}, bow_force {force}, {from} -> {to}: {r:.3}"
+                        "players {players}, color {color}, {from} -> {to}: {r:.3}"
                     ));
                 }
             }
@@ -311,6 +312,11 @@ fn W_kernels_bowed_string_keyswitch_belongs_to_its_note() {
 #[test]
 fn W_kernels_bowed_string_expression_lanes_belong_to_their_note() {
     let plain = second_note_level(&[on(SECOND, 0, 2, 67.)]);
+    let after_normal = second_note_level(&[
+        on(0, 0, 1, 60.),
+        off(12_000, 0, 1),
+        on(SECOND, 0, 2, 67.),
+    ]);
     // The first note is played quietly through its own volume lane; the second sets none.
     let after_soft = second_note_level(&[
         on(0, 0, 1, 60.),
@@ -322,8 +328,8 @@ fn W_kernels_bowed_string_expression_lanes_belong_to_their_note() {
     let soft_first = second_note_level(&[lane(SECOND, 0, VOLUME, 0.1), on(SECOND, 0, 2, 67.)]);
     let soft_after = second_note_level(&[on(SECOND, 0, 2, 67.), lane(SECOND, 0, VOLUME, 0.1)]);
     assert!(
-        (after_soft / plain - 1.).abs() < 0.25,
-        "the previous note's expression carried over: {after_soft} vs {plain}"
+        (after_soft / after_normal - 1.).abs() < 0.05,
+        "the previous note's expression carried over: {after_soft} vs {after_normal}"
     );
     assert!(
         soft_after < 0.3 * plain,

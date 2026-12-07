@@ -1,0 +1,257 @@
+// Benchmark Étude 7: String Quartet & 60-Player Symphonic Section Divisi
+// Exercises chamber transparency, mixed concurrent techniques, bowing policies, and scale:
+//   1. Exposed string quartet: unison D4 -> 4-part divisi -> reconverged unison D4
+//   2. Simultaneous arco + pizzicato on identical onsets, swapping roles and rejoining
+//   3. Symphonic sections: synchronized desk bowings vs. `staggered_bowing` free sustains
+//   4. Full 60-player symphonic tutti (16 + 14 + 12 + 10 + 8 on `Monitor` tier) in shared hall
+
+piece etude_07_quartet_and_section_divisi
+
+use "std/strings.mz" as strings
+use "std/mix.mz" as mix
+
+tail 3.5s
+meter 4/4
+tempo 84bpm, tutti_60_players#1: 76bpm
+key D minor
+form quartet_unison_divisi:4 concurrent_arco_pizz:4 shared_vs_staggered:4 tutti_60_players:4
+
+// --- Exposed String Quartet (Sections 1 & 2) ------------------------------------------
+
+part q_vln1 in quartet_unison_divisi : Poly {
+  score {
+    | d4:w@down@mf |
+    | (d4:h@up@mf@< f4:h@f) |
+    | (g4:q@down@f a4:q g4:q f4:q) |
+    | (e4:h@up@mp d4:h@p) |
+  }
+}
+
+part q_vln2 in quartet_unison_divisi : Poly {
+  score {
+    | d4:w@down@mf |
+    | (d4:h@up@mf d4:h@f) |
+    | (e4:h@down@mf d4:h) |
+    | (c#4:h@up@mp d4:h@p) |
+  }
+}
+
+part q_vla in quartet_unison_divisi : Poly {
+  score {
+    | d4:w@down@mf |
+    | (d4:h@up@mf a3:h@f) |
+    | (bb3:h@down@mf a3:h) |
+    | (g3:h@up@mp d4:h@p) |
+  }
+}
+
+part q_vc in quartet_unison_divisi : Poly {
+  score {
+    | d4:w@down@mf |
+    | (d4:h@up@mf d3:h@f) |
+    | (g2:h@down@f a2:h) |
+    | (a3:h@up@mp d4:h@p) |
+  }
+}
+
+part q_vln1 in concurrent_arco_pizz : Poly {
+  score {
+    | (f4:h@down@legato@mf g4:h) |
+    | (a4:h@up@legato@mf f4:h) |
+    | d4:q@pizz@mf f4:q@pizz a4:q@pizz f4:q@pizz |
+    | d4:w@down@legato@f |
+  }
+}
+
+part q_vln2 in concurrent_arco_pizz : Poly {
+  score {
+    | d4:q@pizz@mp a4:q@pizz d4:q@pizz a4:q@pizz |
+    | c4:q@pizz@mp g4:q@pizz d4:q@pizz a4:q@pizz |
+    | (f4:h@down@legato@mf e4:h) |
+    | d4:w@down@legato@f |
+  }
+}
+
+part q_vla in concurrent_arco_pizz : Poly {
+  score {
+    | a3:q@pizz@mp f3:q@pizz a3:q@pizz f3:q@pizz |
+    | g3:q@pizz@mp e3:q@pizz a3:q@pizz f3:q@pizz |
+    | (bb3:h@down@legato@mf a3:h) |
+    | d4:w@down@legato@f |
+  }
+}
+
+part q_vc in concurrent_arco_pizz : Poly {
+  score {
+    | d3:h@down@legato@mf c3:h@up |
+    | bb2:h@down@legato@mf a2:h@up |
+    | g2:q@pizz@mf bb2:q@pizz a2:q@pizz a2:q@pizz |
+    | d4:w@down@legato@f |
+  }
+}
+
+// --- Symphonic 60-Player Sections (Sections 3 & 4) ------------------------------------
+
+part vln1_p in shared_vs_staggered : Poly {
+  score {
+    | a4:h@down@mf g4:h@up@mf |
+    | f4:h@down@mf e4:h@up@mf |
+    | d4~:w@mp |
+    | d4:w@mf |
+  }
+}
+
+part vc_p in shared_vs_staggered : Poly {
+  score {
+    | d2:h@down@mf e2:h@up@mf |
+    | f2:h@down@mf g2:h@up@mf |
+    | a2~:w@mp |
+    | a2:w@mf |
+  }
+}
+
+part vln1_p in tutti_60_players : Poly {
+  score {
+    | f5:h@down@mp@< g5:h@up |
+    | a5:w@down@f |
+    | bb5:h@up@f@< a5:h@down@ff |
+    | a5:w@up@ff |
+  }
+}
+
+part vln2_p in tutti_60_players : Poly {
+  score {
+    | d5:h@down@mp@< e5:h@up |
+    | f5:w@down@f |
+    | g5:h@up@f@< e5:h@down@ff |
+    | f5:w@up@ff |
+  }
+}
+
+part vla_p in tutti_60_players : Poly {
+  score {
+    | a3:h@down@mp@< bb3:h@up |
+    | c4:w@down@f |
+    | d4:h@up@f@< c#4:h@down@ff |
+    | d4:w@up@ff |
+  }
+}
+
+part vc_p in tutti_60_players : Poly {
+  score {
+    | d3:h@down@mp@< c3:h@up |
+    | f2:w@down@f |
+    | g2:h@up@f@< a2:h@down@ff |
+    | d2:w@up@ff |
+  }
+}
+
+part cb_p in tutti_60_players : Poly {
+  score {
+    | d2:h@down@mp@< c2:h@up |
+    | f1:w@down@f |
+    | g1:h@up@f@< a1:h@down@ff |
+    | d1:w@up@ff |
+  }
+}
+
+// --- Concert-Hall Sound-Staging, Shared Hall & Transparent Master Polish --------------
+
+bus hall = [
+  strings.scoring_hall(rt60_s = 2.35, room_size = 1.15, damping = 0.46, early_mix = 0.16, width = 1.12),
+  hp(48Hz)
+] -> master @ -8.5dB
+
+bus quartet_bus = [
+  hp(38Hz),
+  mix.eq(260Hz, +0.8dB, 0.9),
+  mix.high_shelf(6.5kHz, +1.0dB, 0.707)
+] -> master @ -2.2dB
+
+bus orch_bus = [
+  hp(26Hz),
+  mix.eq(240Hz, -0.8dB, 1.0),
+  mix.high_shelf(7.5kHz, +1.0dB, 0.707),
+  fx("fx.comp", { threshold_db: -14dB, ratio: 1.6, attack_ms: 35ms, release_ms: 180ms, makeup_db: 0.8dB, knee_db: 5dB })
+] -> master @ -2.5dB
+
+bus master = [
+  hp(24Hz),
+  mix.low_shelf(110Hz, +0.6dB, 0.707),
+  mix.high_shelf(9.0kHz, +0.6dB, 0.707),
+  fx("fx.limiter", { ceiling_db: -1.6dB, release_ms: 85ms, lookahead_ms: 5ms, gain_db: 0dB })
+]
+
+// Chamber Quartet (Sections 1 & 2): intimate front-row semi-circle perspective.
+track q_vln1_trk = q_vln1 -> strings.solo_violin(profile = strings.profiles.chamber_intimate, tier = "standard", seed = 11)
+  -> [
+    hp(175Hz),
+    mix.high_shelf(7.0kHz, +0.8dB, 0.707),
+    strings.scoring_stage("quartet_vln1", spot_mix = 0.72, tree_mix = 0.36, outrigger_mix = 0.16, early_mix = 0.24)
+  ] -> quartet_bus @ -1.0dB, sends = { hall: -14.0dB }
+
+track q_vln2_trk = q_vln2 -> strings.solo_violin(profile = strings.profiles.chamber_intimate, tier = "standard", seed = 12)
+  -> [
+    hp(170Hz),
+    mix.eq(3.2kHz, -0.6dB, 1.2),
+    strings.scoring_stage("quartet_vln2", spot_mix = 0.72, tree_mix = 0.36, outrigger_mix = 0.16, early_mix = 0.24)
+  ] -> quartet_bus @ -1.5dB, sends = { hall: -14.0dB }
+
+track q_vla_trk = q_vla -> strings.solo_viola(profile = strings.profiles.chamber_intimate, tier = "standard", seed = 13)
+  -> [
+    hp(120Hz),
+    mix.eq(420Hz, +0.8dB, 1.0),
+    strings.scoring_stage("quartet_vla", spot_mix = 0.72, tree_mix = 0.36, outrigger_mix = 0.16, early_mix = 0.24)
+  ] -> quartet_bus @ -1.2dB, sends = { hall: -14.0dB }
+
+track q_vc_trk = q_vc -> strings.solo_cello(profile = strings.profiles.chamber_intimate, tier = "standard", seed = 14)
+  -> [
+    hp(58Hz),
+    mix.eq(190Hz, +0.7dB, 1.0),
+    strings.scoring_stage("quartet_vc", spot_mix = 0.72, tree_mix = 0.36, outrigger_mix = 0.16, early_mix = 0.24)
+  ] -> quartet_bus @ -0.8dB, sends = { hall: -14.0dB }
+
+// 60-Player Symphonic Orchestra (Sections 3 & 4): front-to-back scoring-stage depth.
+track vln1_sec = vln1_p -> strings.violins_1(players = 16, tier = "monitor")
+  -> [
+    hp(160Hz),
+    mix.high_shelf(6.5kHz, +1.0dB, 0.707),
+    strings.scoring_stage("violins_1", spot_mix = 0.40, tree_mix = 0.62, outrigger_mix = 0.38, early_mix = 0.34)
+  ] -> orch_bus @ -1.8dB, sends = { hall: -9.5dB }
+
+track vln2_sec = vln2_p -> strings.violins_2(players = 14, tier = "monitor")
+  -> [
+    hp(150Hz),
+    mix.eq(3.4kHz, -0.8dB, 1.1),
+    strings.scoring_stage("violins_2", spot_mix = 0.34, tree_mix = 0.64, outrigger_mix = 0.40, early_mix = 0.38)
+  ] -> orch_bus @ -2.8dB, sends = { hall: -8.5dB }
+
+track vla_sec = vla_p -> strings.violas(players = 12, tier = "monitor")
+  -> [
+    hp(110Hz),
+    mix.eq(480Hz, +1.0dB, 1.0),
+    strings.scoring_stage("violas", spot_mix = 0.32, tree_mix = 0.64, outrigger_mix = 0.38, early_mix = 0.38)
+  ] -> orch_bus @ -3.0dB, sends = { hall: -8.0dB }
+
+track vc_sec = vc_p -> strings.cellos(players = 10, tier = "monitor")
+  -> [
+    hp(55Hz),
+    mix.eq(180Hz, +0.8dB, 1.0),
+    strings.scoring_stage("cellos", spot_mix = 0.38, tree_mix = 0.62, outrigger_mix = 0.38, early_mix = 0.34)
+  ] -> orch_bus @ -2.2dB, sends = { hall: -9.0dB }
+
+track cb_sec = cb_p -> strings.basses(players = 8, tier = "monitor")
+  -> [
+    hp(30Hz),
+    mix.eq(85Hz, +1.0dB, 0.9),
+    strings.scoring_stage("basses", spot_mix = 0.26, tree_mix = 0.66, outrigger_mix = 0.44, early_mix = 0.42)
+  ] -> orch_bus @ -3.2dB, sends = { hall: -7.5dB }
+
+// Bars 1..3 hold tight synchronized timing (5 ms), widening to loose staggered timing (28 ms) at bar 3.
+automate vln1_sec.instrument.ensemble_timing_ms in shared_vs_staggered#1 [bars 1..3]: 5 -> 28 step
+automate vc_sec.instrument.ensemble_timing_ms in shared_vs_staggered#1 [bars 1..3]: 5 -> 28 step
+
+check q_vln1_trk: range(D4..A4)
+check vln1_sec: range(D4..Bb5)
+check cb_sec: range(D1..D2)
+check master: lufs(-18.0LUFS .. -15.0LUFS), lra(> 9.0LU), true_peak(< -1.5dBTP)

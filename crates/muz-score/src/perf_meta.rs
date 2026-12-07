@@ -928,14 +928,26 @@ pub struct CheckAssertionResult {
 /// Helper for mapping a standard articulation name to default gate scaling, velocity multiplier,
 /// and optional GM/library keyswitch hint.
 pub fn articulation_effect(name: &str) -> (f32, f32, Option<u8>) {
-    match name.to_ascii_lowercase().as_str() {
+    let base = name.split('(').next().unwrap_or(name).trim();
+    match base.to_ascii_lowercase().as_str() {
         "accent" => (1.0, 1.15, None),
         "staccato" | "stacc" => (0.45, 1.0, None),
         "spiccato" | "spicc" => (0.35, 1.05, None),
+        "sautille" => (0.48, 1.0, None),
+        "ricochet" => (0.45, 1.0, None),
         "tenuto" => (0.98, 1.02, None),
+        "loure" | "portato" => (0.92, 1.0, None),
+        "detache" => (0.90, 1.0, None),
+        "martele" => (0.76, 1.10, None),
         "marcato" => (0.75, 1.18, None),
+        "tremolo" => (0.98, 1.0, None),
+        "col_legno" | "clb" => (0.38, 1.0, None),
+        "clt" => (0.90, 0.85, None),
         "palm_mute" | "pm" => (0.55, 0.92, None),
         "pizz" | "pizzicato" => (0.50, 0.95, None),
+        "snap" | "snap_pizz" | "bartok" => (0.45, 1.15, None),
+        "lh_pizz" => (0.50, 0.92, None),
+        "retake" => (0.85, 1.0, None),
         "slur" | "legato" => (1.02, 1.0, None),
         _ => (1.0, 1.0, None),
     }

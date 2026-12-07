@@ -394,6 +394,23 @@ impl AudioKernel for CachedProcessor {
                         param,
                         value,
                     } => (voice_slot, param, value.to_bits()).hash(&mut hash),
+                    VoiceExpressionRamp {
+                        voice_slot,
+                        param,
+                        target,
+                        duration_frames,
+                    } => (voice_slot, param, target.to_bits(), duration_frames).hash(&mut hash),
+                    StringTechniqueSet {
+                        player_id,
+                        string_idx,
+                        technique,
+                    } => (player_id, string_idx, technique).hash(&mut hash),
+                    StringLaneRamp {
+                        target,
+                        param,
+                        value,
+                        duration_frames,
+                    } => (target, param, value.to_bits(), duration_frames).hash(&mut hash),
                     ParamSet { param, value } => (param, value.to_bits()).hash(&mut hash),
                     ParamLinearRamp {
                         param,

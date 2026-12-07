@@ -40,7 +40,7 @@ pub fn consumed_expression_lanes(type_id: &str) -> Option<&'static [u16]> {
         "sampler.zones" => ZONES,
         "synth.studio" | "vocal.synth" | "sampler.clean_strat" => VELOCITY_ONLY,
         "synth.waveguide" => WAVEGUIDE,
-        "synth.bowed_string" => ALL,
+        "synth.string_instrument" => ALL,
         "synth.kit" => KIT,
         "synth.drums" => NONE,
         id if id.starts_with("fx.") || id.starts_with("bus.") => NONE,

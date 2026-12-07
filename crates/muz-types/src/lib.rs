@@ -225,6 +225,107 @@ pub struct TieFrom {
     pub glide: Seconds,
 }
 
+/// Bowed or plucked string articulation stroke.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StringStroke {
+    Legato,
+    Detache,
+    Martele,
+    Marcato,
+    Staccato,
+    Spiccato,
+    Sautille,
+    Ricochet(u8),
+    Loure,
+    TremoloMeasured,
+    TremoloUnmeasured,
+    ColLegnoBattuto,
+    ColLegnoTratto,
+    Pizzicato,
+    SnapPizzicato,
+    LeftHandPizzicato,
+}
+
+/// Right-hand bow direction or retake instruction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BowDirection {
+    #[default]
+    Auto,
+    Down,
+    Up,
+    Retake,
+}
+
+/// Bow sounding-point region along the string.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StringContactZone {
+    #[default]
+    Auto,
+    Ordinario,
+    SulPonticello,
+    SulTasto,
+    Flautando,
+}
+
+/// Left-hand string selection constraint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StringConstraint {
+    #[default]
+    Auto,
+    Required(u8),
+    Prefer(u8),
+    Open,
+    Stopped,
+}
+
+/// Natural or artificial harmonic touch instruction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StringHarmonic {
+    #[default]
+    None,
+    Natural(u8),
+    Artificial(u8),
+}
+
+/// Per-note vibrato policy override.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StringVibratoMode {
+    #[default]
+    Auto,
+    Senza,
+    Molto,
+}
+
+/// Bridge mute state transition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StringMuteState {
+    #[default]
+    Inherit,
+    Off,
+    On,
+}
+
+/// Orthogonal typed string technique payload replacing mandatory keyswitches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StringTechnique {
+    pub stroke: Option<StringStroke>,
+    pub bow_dir: BowDirection,
+    pub contact_zone: StringContactZone,
+    pub string_constraint: StringConstraint,
+    pub harmonic: StringHarmonic,
+    pub vibrato_mode: StringVibratoMode,
+    pub mute: StringMuteState,
+    pub bow_span_id: u32,
+}
+
+/// Target addressing for string-instrument lane ramps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StringLaneTarget {
+    AllPlayers,
+    Player(u16),
+    String { player: u16, string: u8 },
+}
+
 /// Sample-accurate performance gesture consumed directly by `muz-rt` kernels without MIDI-1 quantization.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GestureKind {
@@ -252,6 +353,23 @@ pub enum GestureKind {
         voice_slot: u16,
         param: ParamIdx,
         value: f32,
+    },
+    VoiceExpressionRamp {
+        voice_slot: u16,
+        param: ParamIdx,
+        target: f32,
+        duration_frames: u32,
+    },
+    StringTechniqueSet {
+        player_id: u16,
+        string_idx: Option<u8>,
+        technique: StringTechnique,
+    },
+    StringLaneRamp {
+        target: StringLaneTarget,
+        param: ParamIdx,
+        value: f32,
+        duration_frames: u32,
     },
     ParamSet {
         param: ParamIdx,

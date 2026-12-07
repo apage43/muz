@@ -24,7 +24,7 @@ form a:1
 part line in a : Poly = score { | c4:q@cc(1, 1.0) e4:q@bend(1) g4:q@cc(11, 0.0) c5:q@bend(-2) | }.express({ volume: 0.5, pan: -0.5, tuning: 0.25, brightness: 0.25, pressure: 0.75 })
 part held in a : Poly { score { | c4~>e4:h g4:h | } }
 
-track line_trk = line -> synth.bowed_string () -> master @ 0dB
+track line_trk = line -> synth.string_instrument () -> master @ 0dB
 track held_trk = held -> synth.studio () -> master @ 0dB
 "#;
 

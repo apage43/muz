@@ -69,16 +69,16 @@ part strings_bed in outro#1 : Poly {
 
 track gtr_trk = guitar -> plucked_nylon(damping = 40%, body_tone = 2.6kHz)
   -> [hp(85Hz)] -> chamber_bus @ -4.0dB
-track cello_trk = cello -> solo_cello(brightness = 1.9kHz, warmth = 44%)
-  -> [hp(55Hz)] -> chamber_bus @ -3.5dB
+track cello_trk = cello -> solo_cello()
+  -> [hp(55Hz)] -> chamber_bus @ +1.0dB
 track flute_trk = flute_mel -> concert_flute(breath_level = 12%, vib_rate = 5.1Hz)
   -> [hp(180Hz)] -> chamber_bus @ -2.5dB
-track str_trk = strings_bed -> chamber_ensemble(cutoff = 2.7kHz, width_detune = 52%)
-  -> [hp(110Hz)] -> chamber_bus @ -6.5dB
+track str_trk = strings_bed -> chamber_ensemble(players = 4)
+  -> [hp(110Hz)] -> chamber_bus @ -1.0dB
 
-bus chamber_bus = [hp(28Hz), comp(thresh = -16dB, ratio = 1.8)] -> master @ -1.0dB
+bus chamber_bus = [hp(28Hz), comp(thresh = -16dB, ratio = 1.8)] -> master @ +0.5dB
 
-automate str_trk.instrument.brightness in theme#2 [bars 1..9]: 1.8kHz -> 3.4kHz smooth
+automate str_trk.instrument.contact in theme#2 [bars 1..9]: 0.25 -> 0.72 smooth
 
 check flute_trk: range(C4..C6)
 check master: lufs(-15.5LUFS .. -12.0LUFS), true_peak(< -1.0dBTP), crest(> 8.0dB)

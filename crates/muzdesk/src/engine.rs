@@ -1637,6 +1637,9 @@ fn is_score_note_gesture(kind: &GestureKind) -> bool {
             | GestureKind::NoteGlide { .. }
             | GestureKind::NoteOff { .. }
             | GestureKind::VoiceExpression { .. }
+            | GestureKind::VoiceExpressionRamp { .. }
+            | GestureKind::StringTechniqueSet { .. }
+            | GestureKind::StringLaneRamp { .. }
             | GestureKind::PitchBend { .. }
             | GestureKind::Keyswitch { .. }
     )

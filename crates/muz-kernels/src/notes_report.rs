@@ -112,8 +112,8 @@ pub struct InstrumentProfile {
     pub keyswitches: Option<Vec<u8>>,
 }
 
-/// Keys `synth.bowed_string` reads as articulations: 0..=5 and C1..F1 (24..=29).
-const BOWED_STRING_KEYSWITCHES: [u8; 12] = [0, 1, 2, 3, 4, 5, 24, 25, 26, 27, 28, 29];
+/// Keys `synth.string_instrument` reads as fallback articulations: 0..=5 and C1..F1 (24..=29).
+const STRING_INSTRUMENT_KEYSWITCHES: [u8; 12] = [0, 1, 2, 3, 4, 5, 24, 25, 26, 27, 28, 29];
 
 impl InstrumentProfile {
     /// Whether a keyswitch (a per-note `ks` value or a keyswitch event) at `key` selects an
@@ -218,7 +218,7 @@ pub fn instrument_profile(instance: &DeviceInstanceSpec) -> Result<InstrumentPro
         _ => None,
     };
     let keyswitches = match type_id {
-        "synth.bowed_string" => BOWED_STRING_KEYSWITCHES.to_vec(),
+        "synth.string_instrument" => STRING_INSTRUMENT_KEYSWITCHES.to_vec(),
         _ => Vec::new(),
     };
     Ok(InstrumentProfile {

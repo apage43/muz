@@ -443,12 +443,14 @@ fn emit_tones(
 
 fn gesture_priority(kind: &GestureKind) -> u8 {
     match kind {
-        GestureKind::Keyswitch { .. } => 0,
-        GestureKind::ControlChange { .. } | GestureKind::PitchBend { .. } => 1,
+        GestureKind::Keyswitch { .. } | GestureKind::StringTechniqueSet { .. } => 0,
+        GestureKind::ControlChange { .. }
+        | GestureKind::PitchBend { .. }
+        | GestureKind::StringLaneRamp { .. } => 1,
         GestureKind::ParamSet { .. } | GestureKind::ParamLinearRamp { .. } => 2,
         GestureKind::NoteOff { .. } => 3,
         GestureKind::NoteOn { .. } | GestureKind::NoteGlide { .. } => 4,
-        GestureKind::VoiceExpression { .. } => 5,
+        GestureKind::VoiceExpression { .. } | GestureKind::VoiceExpressionRamp { .. } => 5,
     }
 }
 
@@ -498,6 +500,18 @@ fn emit_performed(
     for &(at_s, kind) in &performed.extra_gestures {
         emit(frame(at_s), kind);
     }
+    // Emit render-rate-scaled string lane ramps (e.g. vibrato swells).
+    for r in &performed.extra_string_ramps {
+        emit(
+            frame(r.at),
+            GestureKind::StringLaneRamp {
+                target: r.target,
+                param: r.param,
+                value: r.value,
+                duration_frames: frame(r.duration).min(u32::MAX.into()) as u32,
+            },
+        );
+    }
 
     // A curve stops when a new tone takes over its slot, including a tied continuation.
     let mut next_onset = BTreeMap::new();
@@ -534,19 +548,73 @@ fn emit_performed(
                         },
                     );
                 }
-                ExpressCurve::Piecewise(_) => {
-                    let steps = ((dur_s / 0.015).ceil() as usize).clamp(2, 64);
-                    for s in 0..=steps {
-                        let u = s as f32 / steps as f32;
-                        let at_s = Seconds(t.onset.0 + dur_s * u as f64);
-                        emit_lane(
-                            frame(at_s),
-                            GestureKind::VoiceExpression {
-                                voice_slot,
-                                param: ParamIdx(slot),
-                                value: curve.sample(u),
-                            },
-                        );
+                ExpressCurve::Piecewise(pts) => {
+                    let onset_frame = frame(t.onset);
+                    let start_val = curve.sample(0.0);
+                    emit_lane(
+                        onset_frame,
+                        GestureKind::VoiceExpression {
+                            voice_slot,
+                            param: ParamIdx(slot),
+                            value: start_val,
+                        },
+                    );
+                    if pts.is_empty() || dur_s <= 0.0 {
+                        continue;
+                    }
+                    // Build sorted breakpoint list starting at u=0.0 and ending at u=1.0.
+                    let mut knots: Vec<(f32, f32)> = pts
+                        .iter()
+                        .map(|&(u, v)| (u.clamp(0.0, 1.0), v))
+                        .collect();
+                    knots.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let mut prev_frame = onset_frame;
+                    let mut prev_val = start_val;
+                    for (u, v) in knots {
+                        let mut next_frame = frame(Seconds(t.onset.0 + dur_s * f64::from(u)));
+                        if let Some(limit) = end {
+                            if prev_frame >= limit {
+                                break;
+                            }
+                            if next_frame > limit {
+                                let frac = (limit - prev_frame) as f32
+                                    / (next_frame - prev_frame).max(1) as f32;
+                                let interp = prev_val + (v - prev_val) * frac;
+                                emit_lane(
+                                    prev_frame,
+                                    GestureKind::VoiceExpressionRamp {
+                                        voice_slot,
+                                        param: ParamIdx(slot),
+                                        target: interp,
+                                        duration_frames: (limit - prev_frame) as u32,
+                                    },
+                                );
+                                break;
+                            }
+                        }
+                        if next_frame > prev_frame {
+                            emit_lane(
+                                prev_frame,
+                                GestureKind::VoiceExpressionRamp {
+                                    voice_slot,
+                                    param: ParamIdx(slot),
+                                    target: v,
+                                    duration_frames: (next_frame - prev_frame) as u32,
+                                },
+                            );
+                        } else if (v - prev_val).abs() > 0.0 {
+                            next_frame = prev_frame;
+                            emit_lane(
+                                next_frame,
+                                GestureKind::VoiceExpression {
+                                    voice_slot,
+                                    param: ParamIdx(slot),
+                                    value: v,
+                                },
+                            );
+                        }
+                        prev_frame = next_frame;
+                        prev_val = v;
                     }
                 }
             }
@@ -574,9 +642,32 @@ struct HeldSpan {
     velocity: f32,
 }
 
+#[derive(Clone, Copy)]
+struct ChaseRampPoint {
+    frame: u64,
+    start_value: f32,
+    target: f32,
+    duration: u32,
+}
+
+impl ChaseRampPoint {
+    fn value_at(self, frame: u64) -> (f32, u32) {
+        if self.duration == 0 || frame >= self.frame.saturating_add(u64::from(self.duration)) {
+            (self.target, 0)
+        } else {
+            let elapsed = frame.saturating_sub(self.frame);
+            let frac = elapsed as f32 / self.duration as f32;
+            let cur = self.start_value + (self.target - self.start_value) * frac;
+            (cur, self.duration - elapsed as u32)
+        }
+    }
+}
+
 /// Index of everything a part sends besides automation, so that a seek can restore what
 /// is in force at the new position without allocating: held notes, controller values,
-/// pitch bend, the latched keyswitch and per-voice expression.
+/// pitch bend, the latched keyswitch, string techniques, string lanes, and per-voice expression.
+type StringTechniqueHistory = BTreeMap<(u16, Option<u8>), Vec<(u64, muz_types::StringTechnique)>>;
+
 #[derive(Default)]
 struct PartChase {
     /// Sorted by `on`.
@@ -586,9 +677,41 @@ struct PartChase {
     controllers: BTreeMap<u8, Vec<(u64, f32)>>,
     bends: Vec<(u64, f32)>,
     keyswitches: Vec<(u64, u8)>,
-    expressions: BTreeMap<(u16, ParamIdx), Vec<(u64, f32)>>,
+    expressions: BTreeMap<(u16, ParamIdx), Vec<ChaseRampPoint>>,
+    string_techniques: StringTechniqueHistory,
+    string_lanes: BTreeMap<(u64, ParamIdx), (muz_types::StringLaneTarget, Vec<ChaseRampPoint>)>,
     /// Most events a chase can append.
     capacity: usize,
+}
+
+fn default_voice_expr_value(param: ParamIdx) -> f32 {
+    match param.0 {
+        0 | 2 | 4 => 1.0,
+        _ => 0.0,
+    }
+}
+
+fn default_string_lane_value(param: ParamIdx) -> f32 {
+    use muz_types::devices::param::synth_string_instrument as p;
+    match usize::from(param.0) {
+        p::DYNAMIC => 0.62,
+        p::COLOR => 0.5,
+        p::CONTACT => 0.5,
+        p::VIBRATO_DEPTH => 22.0,
+        p::VIBRATO_RATE => 5.4,
+        p::MUTE_GRAMS => 0.0,
+        _ => 0.0,
+    }
+}
+
+fn lane_target_key(target: muz_types::StringLaneTarget) -> u64 {
+    match target {
+        muz_types::StringLaneTarget::AllPlayers => 0,
+        muz_types::StringLaneTarget::Player(p) => 1u64 | (u64::from(p) << 8),
+        muz_types::StringLaneTarget::String { player, string } => {
+            2u64 | (u64::from(player) << 8) | (u64::from(string) << 24)
+        }
+    }
 }
 
 impl PartChase {
@@ -654,7 +777,65 @@ impl PartChase {
                     .expressions
                     .entry((voice_slot, param))
                     .or_default()
-                    .push((frame, value)),
+                    .push(ChaseRampPoint {
+                        frame,
+                        start_value: value,
+                        target: value,
+                        duration: 0,
+                    }),
+                GestureKind::VoiceExpressionRamp {
+                    voice_slot,
+                    param,
+                    target,
+                    duration_frames,
+                } => {
+                    let note_on = open
+                        .get(&voice_slot)
+                        .map(|&i| chase.spans[i].on)
+                        .unwrap_or(0);
+                    let list = chase.expressions.entry((voice_slot, param)).or_default();
+                    let start_value = list
+                        .last()
+                        .filter(|prev| prev.frame >= note_on)
+                        .map_or_else(|| default_voice_expr_value(param), |prev| prev.value_at(frame).0);
+                    list.push(ChaseRampPoint {
+                        frame,
+                        start_value,
+                        target,
+                        duration: duration_frames,
+                    });
+                }
+                GestureKind::StringTechniqueSet {
+                    player_id,
+                    string_idx,
+                    technique,
+                } => chase
+                    .string_techniques
+                    .entry((player_id, string_idx))
+                    .or_default()
+                    .push((frame, technique)),
+                GestureKind::StringLaneRamp {
+                    target,
+                    param,
+                    value,
+                    duration_frames,
+                } => {
+                    let key = (lane_target_key(target), param);
+                    let entry = chase
+                        .string_lanes
+                        .entry(key)
+                        .or_insert_with(|| (target, Vec::new()));
+                    let start_value = entry
+                        .1
+                        .last()
+                        .map_or_else(|| default_string_lane_value(param), |prev| prev.value_at(frame).0);
+                    entry.1.push(ChaseRampPoint {
+                        frame,
+                        start_value,
+                        target: value,
+                        duration: duration_frames,
+                    });
+                }
                 GestureKind::ParamSet { .. } | GestureKind::ParamLinearRamp { .. } => {}
             }
         }
@@ -680,7 +861,11 @@ impl PartChase {
             most = most.max(sounding);
         }
         let lanes: BTreeSet<ParamIdx> = chase.expressions.keys().map(|k| k.1).collect();
-        chase.capacity = chase.controllers.len() + 2 + most as usize * (1 + lanes.len());
+        chase.capacity = chase.controllers.len()
+            + 2
+            + chase.string_techniques.len()
+            + chase.string_lanes.len() * 2
+            + most as usize * (1 + lanes.len() * 2);
         chase
     }
 
@@ -688,6 +873,11 @@ impl PartChase {
     fn append_state(&self, frame: u64, out: &mut Vec<GestureEvent>) {
         fn last_before<T: Copy>(points: &[(u64, T)], frame: u64) -> Option<(u64, T)> {
             points[..points.partition_point(|p| p.0 < frame)]
+                .last()
+                .copied()
+        }
+        fn last_ramp_before(points: &[ChaseRampPoint], frame: u64) -> Option<ChaseRampPoint> {
+            points[..points.partition_point(|p| p.frame < frame)]
                 .last()
                 .copied()
         }
@@ -699,6 +889,34 @@ impl PartChase {
         };
         if let Some((_, key)) = last_before(&self.keyswitches, frame) {
             push(GestureKind::Keyswitch { key });
+        }
+        for (&(player_id, string_idx), points) in &self.string_techniques {
+            if let Some((_, technique)) = last_before(points, frame) {
+                push(GestureKind::StringTechniqueSet {
+                    player_id,
+                    string_idx,
+                    technique,
+                });
+            }
+        }
+        for (&(_, param), &(target, ref points)) in &self.string_lanes {
+            if let Some(p) = last_ramp_before(points, frame) {
+                let (cur, rem) = p.value_at(frame);
+                push(GestureKind::StringLaneRamp {
+                    target,
+                    param,
+                    value: cur,
+                    duration_frames: 0,
+                });
+                if rem > 0 {
+                    push(GestureKind::StringLaneRamp {
+                        target,
+                        param,
+                        value: p.target,
+                        duration_frames: rem,
+                    });
+                }
+            }
         }
         for (&cc, points) in &self.controllers {
             if let Some((_, value)) = last_before(points, frame) {
@@ -733,12 +951,21 @@ impl PartChase {
                 .range((s.slot, ParamIdx(0))..=(s.slot, ParamIdx(u16::MAX)));
             for (&(voice_slot, param), points) in lanes {
                 // Only expression sent to this note, not to an earlier one on its slot.
-                if let Some((_, value)) = last_before(points, frame).filter(|p| p.0 >= s.on) {
+                if let Some(p) = last_ramp_before(points, frame).filter(|p| p.frame >= s.on) {
+                    let (cur, rem) = p.value_at(frame);
                     push(GestureKind::VoiceExpression {
                         voice_slot,
                         param,
-                        value,
+                        value: cur,
                     });
+                    if rem > 0 {
+                        push(GestureKind::VoiceExpressionRamp {
+                            voice_slot,
+                            param,
+                            target: p.target,
+                            duration_frames: rem,
+                        });
+                    }
                 }
             }
         }
@@ -902,6 +1129,96 @@ impl GestureSchedule {
                     }
                     GestureKind::Keyswitch { key } => {
                         mix(&mut h, &[9, key]);
+                    }
+                    GestureKind::VoiceExpressionRamp {
+                        voice_slot,
+                        param,
+                        target,
+                        duration_frames,
+                    } => {
+                        mix(&mut h, &[10]);
+                        mix(&mut h, &voice_slot.to_le_bytes());
+                        mix(&mut h, &param.0.to_le_bytes());
+                        mix(&mut h, &target.to_bits().to_le_bytes());
+                        mix(&mut h, &duration_frames.to_le_bytes());
+                    }
+                    GestureKind::StringTechniqueSet {
+                        player_id,
+                        string_idx,
+                        technique,
+                    } => {
+                        mix(&mut h, &[11]);
+                        mix(&mut h, &player_id.to_le_bytes());
+                        mix(&mut h, &[string_idx.unwrap_or(0xFF)]);
+                        let stroke_tag: (u8, u8) = match technique.stroke {
+                            None => (0, 0),
+                            Some(muz_types::StringStroke::Legato) => (1, 0),
+                            Some(muz_types::StringStroke::Detache) => (2, 0),
+                            Some(muz_types::StringStroke::Martele) => (3, 0),
+                            Some(muz_types::StringStroke::Marcato) => (4, 0),
+                            Some(muz_types::StringStroke::Staccato) => (5, 0),
+                            Some(muz_types::StringStroke::Spiccato) => (6, 0),
+                            Some(muz_types::StringStroke::Sautille) => (7, 0),
+                            Some(muz_types::StringStroke::Ricochet(n)) => (8, n),
+                            Some(muz_types::StringStroke::Loure) => (9, 0),
+                            Some(muz_types::StringStroke::TremoloMeasured) => (10, 0),
+                            Some(muz_types::StringStroke::TremoloUnmeasured) => (11, 0),
+                            Some(muz_types::StringStroke::ColLegnoBattuto) => (12, 0),
+                            Some(muz_types::StringStroke::ColLegnoTratto) => (13, 0),
+                            Some(muz_types::StringStroke::Pizzicato) => (14, 0),
+                            Some(muz_types::StringStroke::SnapPizzicato) => (15, 0),
+                            Some(muz_types::StringStroke::LeftHandPizzicato) => (16, 0),
+                        };
+                        mix(&mut h, &[stroke_tag.0, stroke_tag.1]);
+                        let dir = match technique.bow_dir {
+                            muz_types::BowDirection::Auto => 0,
+                            muz_types::BowDirection::Down => 1,
+                            muz_types::BowDirection::Up => 2,
+                            muz_types::BowDirection::Retake => 3,
+                        };
+                        let cz = match technique.contact_zone {
+                            muz_types::StringContactZone::Auto => 0,
+                            muz_types::StringContactZone::Ordinario => 1,
+                            muz_types::StringContactZone::SulPonticello => 2,
+                            muz_types::StringContactZone::SulTasto => 3,
+                            muz_types::StringContactZone::Flautando => 4,
+                        };
+                        let (sc0, sc1) = match technique.string_constraint {
+                            muz_types::StringConstraint::Auto => (0, 0),
+                            muz_types::StringConstraint::Required(s) => (1, s),
+                            muz_types::StringConstraint::Prefer(s) => (2, s),
+                            muz_types::StringConstraint::Open => (3, 0),
+                            muz_types::StringConstraint::Stopped => (4, 0),
+                        };
+                        let (hm0, hm1) = match technique.harmonic {
+                            muz_types::StringHarmonic::None => (0, 0),
+                            muz_types::StringHarmonic::Natural(n) => (1, n),
+                            muz_types::StringHarmonic::Artificial(iv) => (2, iv),
+                        };
+                        let vm = match technique.vibrato_mode {
+                            muz_types::StringVibratoMode::Auto => 0,
+                            muz_types::StringVibratoMode::Senza => 1,
+                            muz_types::StringVibratoMode::Molto => 2,
+                        };
+                        let ms = match technique.mute {
+                            muz_types::StringMuteState::Inherit => 0,
+                            muz_types::StringMuteState::Off => 1,
+                            muz_types::StringMuteState::On => 2,
+                        };
+                        mix(&mut h, &[dir, cz, sc0, sc1, hm0, hm1, vm, ms]);
+                        mix(&mut h, &technique.bow_span_id.to_le_bytes());
+                    }
+                    GestureKind::StringLaneRamp {
+                        target,
+                        param,
+                        value,
+                        duration_frames,
+                    } => {
+                        mix(&mut h, &[12]);
+                        mix(&mut h, &lane_target_key(target).to_le_bytes());
+                        mix(&mut h, &param.0.to_le_bytes());
+                        mix(&mut h, &value.to_bits().to_le_bytes());
+                        mix(&mut h, &duration_frames.to_le_bytes());
                     }
                 }
             }

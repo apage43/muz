@@ -2289,7 +2289,9 @@ version = "0.2.0"
 dependencies = [
  "ebur128",
  "hound",
+ "muz-kernels",
  "muz-perform",
+ "muz-rt",
  "muz-score",
  "muz-types",
  "realfft",
@@ -2351,6 +2353,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "hound",
+ "muz-gates",
  "muz-rt",
  "muz-sema",
  "muz-types",

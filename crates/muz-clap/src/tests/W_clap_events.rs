@@ -245,7 +245,7 @@ fn note_expressions_reach_the_lane_of_the_same_name() {
             name
         );
     }
-    let mut plugin = plugin(&device("synth.bowed_string", &[]));
+    let mut plugin = plugin(&device("synth.string_instrument", &[]));
     let gestures = queue(
         &mut plugin,
         &[

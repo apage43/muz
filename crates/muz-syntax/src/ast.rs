@@ -494,6 +494,8 @@ pub struct GlidingPitch {
     pub from: PitchAtom,
     pub to: Option<PitchAtom>,
     pub tie_next: bool,
+    #[serde(default)]
+    pub annotations: Vec<NoteAnnotation>,
     pub span: ByteSpan,
 }
 

@@ -118,7 +118,7 @@ fn index_constants_match_table_positions() {
         ParamIdx(param::synth_studio::RELEASE_S as u16)
     );
     assert_eq!(param::fx_comp::MAX_UP_DB, 10);
-    assert_eq!(param::synth_bowed_string::GLIDE_MS, 17);
+    assert_eq!(param::synth_string_instrument::GLIDE_MS, 17);
 }
 
 #[test]

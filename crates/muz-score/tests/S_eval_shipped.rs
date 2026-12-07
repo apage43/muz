@@ -57,13 +57,18 @@ fn every_example_compiles() {
         .collect();
     dirs.sort();
     for dir in dirs {
-        // The whole piece, then each part file on its own beside the shared spine.
+        // A multi-file piece directory (carrying `spine.mz`) is compiled both
+        // as a whole directory and per part file; a collection directory of
+        // standalone pieces (such as `examples/strings/`) is compiled per file.
+        let is_multi_file_piece = dir.join("spine.mz").is_file();
         targets.extend(
             mz_files(&dir)
                 .into_iter()
                 .filter(|p| !p.ends_with("spine.mz")),
         );
-        targets.push(dir);
+        if is_multi_file_piece {
+            targets.push(dir);
+        }
     }
     assert!(
         targets.len() >= 4,

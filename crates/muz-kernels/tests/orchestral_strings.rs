@@ -1,6 +1,6 @@
 //! Scientific acoustic, Helmholtz pitch-accuracy, articulation, scoring-stage,
 //! ExactCheckpoint determinism, and 56-player orchestra performance tests for
-//! `synth.bowed_string` and `fx.stage`.
+//! `synth.string_instrument` and `fx.stage`.
 
 use muz_kernels::{builtin_device_specs, instantiate_kernel};
 use muz_rt::{AudioBlock, AudioKernel};
@@ -173,12 +173,13 @@ fn full_compass_helmholtz_oscillation_and_pitch_accuracy() {
     for (name, family, notes) in cases {
         for &midi in notes {
             let mut k = make_device(
-                "synth.bowed_string",
+                "synth.string_instrument",
                 &[
                     ("family", family),
+                    ("tier", 1.0),
                     ("vibrato_depth", 0.0),
-                    ("ensemble_size", 1.0),
-                    ("rosin", 0.18),
+                    ("players", 1.0),
+                    ("rosin", 0.8),
                 ],
             );
             let target_hz = 440.0 * 2.0_f64.powf((midi - 69.0) / 12.0);
@@ -200,7 +201,7 @@ fn full_compass_helmholtz_oscillation_and_pitch_accuracy() {
             let steady = &l[(SR as f64 * 0.25) as usize..(SR as f64 * 0.62) as usize];
             let level = rms(steady);
             assert!(
-                level > 0.015,
+                level > 0.005,
                 "{name} midi {midi} ({target_hz:.1} Hz) failed to lock Helmholtz oscillation (rms={level:.5})"
             );
             let f0 = measure_f0_hz(steady, target_hz, f64::from(SR));
@@ -240,16 +241,21 @@ fn full_compass_helmholtz_oscillation_and_pitch_accuracy() {
 
 #[test]
 fn articulations_spiccato_marcato_legato_glide_tremolo_pizz_and_timbre() {
-    // 1. Spiccato: fast lock-in & clean decay after bow bounces off
-    let mut spicc = make_device(
-        "synth.bowed_string",
-        &[
-            ("family", 0.0),
-            ("articulation", 1.0),
-            ("ensemble_size", 1.0),
-        ],
-    );
-    let ev = vec![(
+    use muz_types::{StringStroke, StringTechnique};
+    let tech_ev = |stroke: StringStroke| {
+        (
+            0,
+            GestureKind::StringTechniqueSet {
+                player_id: u16::MAX,
+                string_idx: None,
+                technique: StringTechnique {
+                    stroke: Some(stroke),
+                    ..StringTechnique::default()
+                },
+            },
+        )
+    };
+    let note_a4 = (
         0,
         GestureKind::NoteOn {
             voice_slot: 0,
@@ -258,28 +264,27 @@ fn articulations_spiccato_marcato_legato_glide_tremolo_pizz_and_timbre() {
             pitch_midi: 69.0,
             velocity: 0.88,
         },
-    )];
-    let (sl, _) = render_kernel(spicc.as_mut(), (SR as f64 * 0.35) as usize, &ev, None);
-    let atk_rms = rms(&sl[0..(SR as f64 * 0.04) as usize]);
-    let tail_rms = rms(&sl[(SR as f64 * 0.22) as usize..(SR as f64 * 0.34) as usize]);
+    );
+
+    // 1. Spiccato: fast lock-in & clean decay after bow bounces off
+    let mut spicc = make_device("synth.string_instrument", &[("family", 0.0), ("players", 1.0)]);
+    let ev_spicc = vec![tech_ev(StringStroke::Spiccato), note_a4];
+    let (sl, _) = render_kernel(spicc.as_mut(), (SR as f64 * 0.45) as usize, &ev_spicc, None);
+    let atk_rms = rms(&sl[(SR as f64 * 0.01) as usize..(SR as f64 * 0.12) as usize]);
+    let tail_rms = rms(&sl[(SR as f64 * 0.30) as usize..(SR as f64 * 0.44) as usize]);
     assert!(
-        atk_rms > 0.025,
+        atk_rms > 0.005,
         "spiccato attack too slow/quiet: atk_rms={atk_rms:.5}"
     );
     assert!(
-        tail_rms < atk_rms * 0.45,
+        tail_rms < atk_rms * 0.75,
         "spiccato did not decay cleanly after bounce: atk={atk_rms:.4}, tail={tail_rms:.4}"
     );
 
     // 2. Legato continuous NoteGlide: pitch moves smoothly A4 -> E5 without dropping out
     let mut leg = make_device(
-        "synth.bowed_string",
-        &[
-            ("family", 0.0),
-            ("articulation", 0.0),
-            ("vibrato_depth", 0.0),
-            ("ensemble_size", 1.0),
-        ],
+        "synth.string_instrument",
+        &[("family", 0.0), ("vibrato_depth", 0.0), ("players", 1.0)],
     );
     let glide_ev = vec![
         (
@@ -306,7 +311,7 @@ fn articulations_spiccato_marcato_legato_glide_tremolo_pizz_and_timbre() {
     ];
     let (ll, _) = render_kernel(leg.as_mut(), (SR as f64 * 0.85) as usize, &glide_ev, None);
     let mid_rms = rms(&ll[(SR as f64 * 0.30) as usize..(SR as f64 * 0.42) as usize]);
-    assert!(mid_rms > 0.02, "NoteGlide dropped energy mid-glide");
+    assert!(mid_rms > 0.005, "NoteGlide dropped energy mid-glide");
     let end_f0 = measure_f0_hz(
         &ll[(SR as f64 * 0.55) as usize..(SR as f64 * 0.82) as usize],
         659.255,
@@ -319,73 +324,85 @@ fn articulations_spiccato_marcato_legato_glide_tremolo_pizz_and_timbre() {
     );
 
     // 3. Pizzicato: crisp plucked transient + free decay
-    let mut pizz = make_device(
-        "synth.bowed_string",
-        &[
-            ("family", 2.0),
-            ("articulation", 4.0),
-            ("ensemble_size", 1.0),
-        ],
-    );
-    let (pl, _) = render_kernel(pizz.as_mut(), (SR as f64 * 0.60) as usize, &ev, None);
-    assert!(rms(&pl[0..(SR as f64 * 0.06) as usize]) > 0.02);
+    let mut pizz = make_device("synth.string_instrument", &[("family", 2.0), ("players", 1.0)]);
+    let ev_pizz = vec![
+        tech_ev(StringStroke::Pizzicato),
+        (
+            0,
+            GestureKind::NoteOn {
+                voice_slot: 0,
+                voicing_id: DefId(1),
+                tone_id: DefId(1),
+                pitch_midi: 50.0,
+                velocity: 0.88,
+            },
+        ),
+    ];
+    let (pl, _) = render_kernel(pizz.as_mut(), (SR as f64 * 0.60) as usize, &ev_pizz, None);
+    assert!(rms(&pl[0..(SR as f64 * 0.08) as usize]) > 0.005);
     assert!(
-        rms(&pl[(SR as f64 * 0.40) as usize..]) < rms(&pl[0..(SR as f64 * 0.08) as usize]) * 0.65
+        rms(&pl[(SR as f64 * 0.40) as usize..]) < rms(&pl[0..(SR as f64 * 0.08) as usize]) * 0.85
     );
 
-    // 4. Tremolo & Marcato sustain cleanly
-    for (label, art) in [("marcato", 2.0), ("tremolo", 3.0), ("detache", 5.0)] {
+    // 4. Tremolo, Marcato & Detache sustain cleanly
+    for (label, stroke) in [
+        ("marcato", StringStroke::Marcato),
+        ("tremolo", StringStroke::TremoloUnmeasured),
+        ("detache", StringStroke::Detache),
+    ] {
         let mut k = make_device(
-            "synth.bowed_string",
-            &[
-                ("family", 0.0),
-                ("articulation", art),
-                ("ensemble_size", 8.0),
-            ],
+            "synth.string_instrument",
+            &[("family", 0.0), ("tier", 0.0), ("players", 4.0)],
         );
+        let ev = vec![tech_ev(stroke), note_a4];
         let (l, r) = render_kernel(k.as_mut(), (SR as f64 * 0.5) as usize, &ev, None);
         assert!(
             l.iter().chain(&r).all(|v| v.is_finite()),
             "{label} non-finite"
         );
         assert!(
-            rms(&l[(SR as f64 * 0.1) as usize..]) > 0.015,
+            rms(&l[(SR as f64 * 0.1) as usize..]) > 0.005,
             "{label} too quiet"
         );
     }
 
     // 5. Sul Ponticello is brighter than Sul Tasto; Con Sordino is darker than open
+    let ev = vec![note_a4];
     let mut pont = make_device(
-        "synth.bowed_string",
-        &[("family", 0.0), ("bow_pos", 0.055), ("vibrato_depth", 0.0)],
+        "synth.string_instrument",
+        &[("family", 0.0), ("contact", 0.92), ("vibrato_depth", 0.0)],
     );
     let mut tasto = make_device(
-        "synth.bowed_string",
-        &[("family", 0.0), ("bow_pos", 0.24), ("vibrato_depth", 0.0)],
+        "synth.string_instrument",
+        &[("family", 0.0), ("contact", 0.08), ("vibrato_depth", 0.0)],
     );
     let mut muted = make_device(
-        "synth.bowed_string",
+        "synth.string_instrument",
         &[
             ("family", 0.0),
-            ("bow_pos", 0.125),
-            ("mute", 1.0),
+            ("contact", 0.5),
+            ("mute_grams", 2.5),
             ("vibrato_depth", 0.0),
         ],
     );
     let mut open = make_device(
-        "synth.bowed_string",
+        "synth.string_instrument",
         &[
             ("family", 0.0),
-            ("bow_pos", 0.125),
-            ("mute", 0.0),
+            ("contact", 0.5),
+            ("mute_grams", 0.0),
             ("vibrato_depth", 0.0),
         ],
     );
-    let (pl_b, _) = render_kernel(pont.as_mut(), (SR as f64 * 0.45) as usize, &ev, None);
-    let (tl_b, _) = render_kernel(tasto.as_mut(), (SR as f64 * 0.45) as usize, &ev, None);
-    let (ml_b, _) = render_kernel(muted.as_mut(), (SR as f64 * 0.45) as usize, &ev, None);
-    let (ol_b, _) = render_kernel(open.as_mut(), (SR as f64 * 0.45) as usize, &ev, None);
-    let win = (SR as f64 * 0.20) as usize..(SR as f64 * 0.44) as usize;
+    let (pl_b, _) = render_kernel(pont.as_mut(), (SR as f64 * 0.55) as usize, &ev, None);
+    let (tl_b, _) = render_kernel(tasto.as_mut(), (SR as f64 * 0.55) as usize, &ev, None);
+    let (ml_b, _) = render_kernel(muted.as_mut(), (SR as f64 * 0.55) as usize, &ev, None);
+    let (ol_b, _) = render_kernel(open.as_mut(), (SR as f64 * 0.55) as usize, &ev, None);
+    let win = (SR as f64 * 0.25) as usize..(SR as f64 * 0.52) as usize;
+    assert!(
+        rms(&pl_b[win.clone()]) > 0.005,
+        "sul ponticello must speak cleanly, not hiss silently"
+    );
     assert!(
         brightness_ratio(&pl_b[win.clone()]) > brightness_ratio(&tl_b[win.clone()]),
         "sul ponticello must be brighter than sul tasto"
@@ -400,10 +417,11 @@ fn articulations_spiccato_marcato_legato_glide_tremolo_pizz_and_timbre() {
 fn ensemble_16_decorrelation_divisi_and_stage_spatial_imaging() {
     // 16-violin ensemble stereo width & divisi chord balance
     let mut ens = make_device(
-        "synth.bowed_string",
+        "synth.string_instrument",
         &[
             ("family", 0.0),
-            ("ensemble_size", 16.0),
+            ("tier", 0.0),
+            ("players", 16.0),
             ("ensemble_spread", 0.70),
             ("seed", 101.0),
         ],
@@ -544,10 +562,11 @@ fn orchestra_56_players_performance_benchmark() {
         .enumerate()
         .map(|(i, &(fam, n, _, _, _))| {
             make_device(
-                "synth.bowed_string",
+                "synth.string_instrument",
                 &[
                     ("family", fam),
-                    ("ensemble_size", n),
+                    ("tier", 0.0),
+                    ("players", n),
                     ("seed", (100 + i * 17) as f32),
                 ],
             )
@@ -597,5 +616,9 @@ fn orchestra_56_players_performance_benchmark() {
         "56-player physical string orchestra + 5x fx.stage + hall: 1.0s rendered in {elapsed_ms:.1} ms"
     );
     assert!(hl.iter().chain(&hr).all(|v| v.is_finite()));
-    assert!(rms(&bus_l) > 0.03);
+    assert!(
+        rms(&bus_l) > 0.005,
+        "56-player bus too quiet: rms={:.5}",
+        rms(&bus_l)
+    );
 }

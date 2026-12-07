@@ -1,0 +1,2181 @@
+//! A player holding the instrument.
+//!
+//! Four layers, each driving the one below and each open to the caller:
+//!
+//! 0. Raw mechanics in SI units: [`RawBowCommand`] and
+//!    [`StringLeftHandCommand`].
+//! 1. The bow's own dynamics: the stick and hair between the arm's force and
+//!    the string, which settle, lag and bounce.
+//! 2. [`MusicalIntent`] and note gestures: the player picks string, finger
+//!    place, bow speed, force, contact point and attack from what the music
+//!    asks.
+//! 3. `reflex_assist`: off by default; the player's slow correction of bow
+//!    force from what the string is felt to do.
+//!
+//! [`StringInstrumentBank`] seats up to sixteen such players side by side.
+
+use muz_rt::{SnapshotBlob, SnapshotError, SnapshotReader, SnapshotWriter};
+use rustfft::num_complex::Complex64;
+
+use super::Diagnostics;
+use super::bridge::CoupledBridge;
+use super::calibration::{
+    InstrumentCalibration, QualityTier, SeedStream, StringFamily, midi_hz,
+};
+use super::corpus::DirectionalCorpus;
+use super::friction::{
+    BowStickDynamics, BowStickParams, FrictionLawKind, FrictionParams, HairMode, ribbon_shares,
+    roughness_seed,
+};
+use super::playability::PlayabilityMap;
+use super::waveguide::{
+    DECIMATED_CHANNELS, MAX_SITES, PhysicalString, PolyphaseDecimator, StringDrive,
+};
+use crate::state::State;
+
+/// Most strings an instrument carries.
+pub const MAX_STRINGS: usize = 5;
+
+/// The friction law an instrument uses unless told otherwise: the one that
+/// comes first, or level with the first, in the bake-off of
+/// `M1_M2_string_instrument`.
+pub const DEFAULT_FRICTION: FrictionLawKind = FrictionLawKind::ElastoPlastic;
+
+/// One player's instrument.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerConfig {
+    pub family: StringFamily,
+    pub tier: QualityTier,
+    pub sample_rate: u32,
+    /// Which instrument of the family; 0 is the nominal one.
+    pub instrument_seed: u64,
+    /// Whose hands: the player's own small irregularities.
+    pub player_seed: u64,
+    /// A fifth string below the contrabass's four.
+    pub low_extension: bool,
+    pub friction: FrictionLawKind,
+}
+
+impl PlayerConfig {
+    pub fn new(family: StringFamily, tier: QualityTier, sample_rate: u32) -> Self {
+        Self {
+            family,
+            tier,
+            sample_rate,
+            instrument_seed: 0,
+            player_seed: 0,
+            low_extension: false,
+            friction: DEFAULT_FRICTION,
+        }
+    }
+}
+
+/// Layer 0: where the bow is and how the arm drives it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RawBowCommand {
+    /// Along the bow; positive is a down-bow.
+    pub speed_m_s: f64,
+    /// The arm's force toward the string; negative lifts the bow.
+    pub force_n: f64,
+    /// Distance from the bridge over the open string's length.
+    pub beta: f64,
+    /// 0 with the hair flat on the string, 1 on its edge.
+    pub tilt: f64,
+    /// Where along the hair the string is: 0 at the frog, 1 at the tip.
+    pub bow_point: f64,
+    /// Which string the bow leans on, counted from the lowest; halfway
+    /// between two it plays both.
+    pub string_angle: f64,
+    pub hair_mode: HairMode,
+    /// 0 lets the stick bounce, 1 holds it.
+    pub grip: f64,
+}
+
+impl Default for RawBowCommand {
+    fn default() -> Self {
+        Self {
+            speed_m_s: 0.0,
+            force_n: LIFT_FORCE,
+            beta: 0.1,
+            tilt: 0.0,
+            bow_point: 0.3,
+            string_angle: 0.0,
+            hair_mode: HairMode::Hair,
+            grip: 1.0,
+        }
+    }
+}
+
+/// A pluck: the finger pulls the string aside and lets it go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PluckCommand {
+    /// Distance from the bridge over the open string's length.
+    pub position: f64,
+    /// Largest pull along and across the bowing plane, N; across and
+    /// positive is away from the fingerboard.
+    pub force_n: [f64; 2],
+    /// Lets the string strike the fingerboard on its way back.
+    pub snap: bool,
+}
+
+/// Layer 0: the left hand on one string.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StringLeftHandCommand {
+    /// Sounding length over the open length; ignored while
+    /// `finger_pressure` is 0.
+    pub stop_ratio: f64,
+    /// 0 no finger, 1 a firm stop; between, a finger that damps.
+    pub finger_pressure: f64,
+    /// Where a second finger only touches the string, as a length ratio;
+    /// 0 for none.
+    pub touch_ratio: f64,
+    pub pluck: Option<PluckCommand>,
+}
+
+impl Default for StringLeftHandCommand {
+    fn default() -> Self {
+        Self {
+            stop_ratio: 1.0,
+            finger_pressure: 0.0,
+            touch_ratio: 0.0,
+            pluck: None,
+        }
+    }
+}
+
+/// How a bowed note is begun and carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Technique {
+    /// From the string, no accent.
+    #[default]
+    Legato,
+    /// From the string with a small swell at the start of each stroke.
+    Detache,
+    /// Bitten: pressed, released fast, then relaxed.
+    Marcato,
+    /// Thrown from the air and left to bounce off.
+    Spiccato,
+    /// Thrown with the wood of the stick.
+    ColLegno,
+}
+
+impl Technique {
+    fn index(self) -> u32 {
+        match self {
+            Self::Legato => 0,
+            Self::Detache => 1,
+            Self::Marcato => 2,
+            Self::Spiccato => 3,
+            Self::ColLegno => 4,
+        }
+    }
+}
+
+/// Layer 2: what the music asks of the bow arm and the left hand.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MusicalIntent {
+    /// 0 pianissimo to 1 fortissimo.
+    pub dynamic: f32,
+    /// 0 airy (a light bow, a little toward the fingerboard) to 1 pressed
+    /// (a heavy bow, a little toward the bridge).
+    pub color: f32,
+    /// 0 over the fingerboard, 0.5 ordinary, 1 at the bridge.
+    pub contact: f32,
+    pub technique: Technique,
+    /// Peak deviation, cents.
+    pub vibrato_depth: f32,
+    /// Hz.
+    pub vibrato_rate: f32,
+}
+
+impl Default for MusicalIntent {
+    fn default() -> Self {
+        Self {
+            dynamic: 0.6,
+            color: 0.5,
+            contact: 0.5,
+            technique: Technique::Legato,
+            vibrato_depth: 0.0,
+            vibrato_rate: 5.6,
+        }
+    }
+}
+
+/// What the player feels and does, for meters and for tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Telemetry {
+    /// Force of the hair on the strings, N.
+    pub bow_normal_force_n: f64,
+    pub bow_speed_m_s: f64,
+    /// Height of the hair over the string, m; negative while it presses.
+    pub bow_height_m: f64,
+    /// Force on the bridge feet along and across the bowing plane, N.
+    pub bridge_force_n: [f64; 2],
+    /// Share of the time the bowed string spends sliding under the hair.
+    pub slip_duty: f64,
+    /// Layer 3's present correction: bow force is scaled by its exponential.
+    pub reflex_correction: f64,
+    /// String the bow is on.
+    pub string: usize,
+}
+
+const LIFT_FORCE: f64 = -0.4;
+const IDLE: u32 = 0;
+const STROKE: u32 = 1;
+const LIFTING: u32 = 2;
+const THROWN: u32 = 3;
+
+state! {
+    pub(crate) struct Hand {
+        stop_ratio: f64,
+        stop_from: f64,
+        glide_left: u32,
+        glide_len: u32,
+        glide_linear: u32,
+        pressure: f64,
+        pressure_target: f64,
+        touch_ratio: f64,
+        vibrato: u32,
+        pluck_phase: u32,
+        pluck_at: u32,
+        pluck_ratio: f64,
+        pluck_peak: [f64; 2],
+        snap_left: u32,
+        tap_left: u32,
+        tap_len: u32,
+        tap_peak: f64,
+        // Whose the string is: `OWN_BOW` the bow's, any other count the
+        // frames a pluck still has it for, 0 nobody's.
+        own: u32,
+        // The lever the string meets the bridge through.
+        coupling: f64,
+    }
+}
+
+state! {
+    pub(crate) struct Performer {
+        // Layer 0, as last commanded by the caller or by layer 2.
+        speed: f64,
+        force: f64,
+        beta: f64,
+        tilt: f64,
+        bow_point: f64,
+        string_angle: f64,
+        wood: u32,
+        grip: f64,
+        manual: u32,
+        // Layer 1.
+        stick: [f64; 4],
+        normal: f64,
+        // Layer 2.
+        dynamic: f64,
+        color: f64,
+        contact: f64,
+        technique: u32,
+        vibrato_cents: f64,
+        vibrato_rate: f64,
+        humanize: f64,
+        roughness: f64,
+        stroke: u32,
+        note_string: u32,
+        note_hz: f64,
+        note_ratio: f64,
+        direction: f64,
+        age: u64,
+        arrived: u32,
+        turning: u32,
+        turn_accel: f64,
+        attack_accel: f64,
+        catch_speed: f64,
+        angle_goal: f64,
+        touched: u32,
+        impedance: f64,
+        loss: f64,
+        vibrato_phase: f64,
+        vibrato_age: u64,
+        rng: u64,
+        per_stroke: [f64; 4],
+        drift: [f64; 3],
+        // Layer 3.
+        reflex_assist: f64,
+        reflex: f64,
+        slip_duty: f64,
+        mute_grams: f64,
+        mute_target: f64,
+        ticks: u64,
+        bridge_force: [f64; 2],
+    }
+}
+
+opaque_debug!(Hand, Performer);
+
+impl Hand {
+    /// Where the stopping finger is: on its way from `stop_from` to
+    /// `stop_ratio` while a slide lasts, eased at both ends for a slur and
+    /// at an even rate in cents for a retuning.
+    fn ratio_now(&self) -> f64 {
+        if self.glide_left == 0 {
+            return self.stop_ratio;
+        }
+        let t = 1.0 - f64::from(self.glide_left) / f64::from(self.glide_len.max(1));
+        if self.glide_linear == 1 {
+            self.stop_from * (self.stop_ratio / self.stop_from).powf(t)
+        } else {
+            let ease = 0.5 - 0.5 * (std::f64::consts::PI * t).cos();
+            self.stop_from + (self.stop_ratio - self.stop_from) * ease
+        }
+    }
+}
+
+/// How a family is bowed across the dynamic range.
+#[derive(Clone, Copy, Debug)]
+struct Bowing {
+    speed: (f64, f64),
+    beta: (f64, f64),
+    beta_tasto: f64,
+    beta_ponticello: f64,
+    /// Share of the sustained bow force a bow at rest on the string bears
+    /// before a legato, a detache and a marcato stroke.
+    start_share: (f64, f64, f64),
+    /// Pull of a soft and of a loud pluck, m.
+    pull_m: (f64, f64),
+    fingerboard_gap_m: f64,
+    /// Where in the force wedge the ordinary colour sits at the softest,
+    /// medium (`0.6`) and loudest dynamic.
+    depth: (f64, f64, f64),
+    /// On heavy low-frequency strings, bow-turn acceleration takes many
+    /// periods; capping force during `TURN_LEAVING` to `scale * max_force`
+    /// at `speed.max(floor * speed_goal)` prevents raucous choking without
+    /// slowing lighter instruments' turns.
+    turn_leave_cap: Option<(f64, f64)>,
+}
+
+impl Bowing {
+    fn start(&self, technique: u32) -> f64 {
+        match technique {
+            2 => self.start_share.2,
+            1 => self.start_share.1,
+            _ => self.start_share.0,
+        }
+    }
+
+    fn of(family: StringFamily) -> Self {
+        match family {
+            StringFamily::Violin => Self {
+                speed: (0.065, 0.46),
+                beta: (0.142, 0.080),
+                beta_tasto: 0.2,
+                beta_ponticello: 0.045,
+                start_share: (0.45, 0.7, 1.3),
+                pull_m: (0.0005, 0.003),
+                fingerboard_gap_m: 0.0035,
+                depth: (0.10, 0.62, 0.80),
+                turn_leave_cap: None,
+            },
+            StringFamily::Viola => Self {
+                speed: (0.065, 0.46),
+                beta: (0.155, 0.078),
+                beta_tasto: 0.2,
+                beta_ponticello: 0.045,
+                start_share: (0.45, 0.7, 1.3),
+                pull_m: (0.0005, 0.003),
+                fingerboard_gap_m: 0.0035,
+                depth: (0.10, 0.62, 0.84),
+                turn_leave_cap: None,
+            },
+            StringFamily::Cello => Self {
+                speed: (0.065, 0.46),
+                beta: (0.145, 0.076),
+                beta_tasto: 0.19,
+                beta_ponticello: 0.04,
+                start_share: (0.45, 0.7, 1.3),
+                pull_m: (0.0008, 0.005),
+                fingerboard_gap_m: 0.006,
+                depth: (0.10, 0.62, 0.80),
+                turn_leave_cap: None,
+            },
+            StringFamily::Contrabass => Self {
+                speed: (0.068, 0.41),
+                beta: (0.130, 0.076),
+                beta_tasto: 0.19,
+                beta_ponticello: 0.045,
+                start_share: (0.42, 0.7, 1.15),
+                pull_m: (0.001, 0.007),
+                fingerboard_gap_m: 0.008,
+                depth: (0.04, 0.62, 0.78),
+                turn_leave_cap: Some((0.85, 0.48)),
+            },
+        }
+    }
+}
+
+/// Partials a bowed string's pitch is taken over, and how fast their say
+/// falls with their number.
+const PITCH_PARTIALS: usize = 10;
+const PITCH_WEIGHT_POWER: i32 = 1;
+
+/// How far a round trip of string `s`, `cells` long, is from a whole number
+/// of periods at the pitch `theta` (radians per sample at the string's
+/// rate), in radians of the first partial. A bowed string locks its
+/// partials to one period, and each has its own round trip: the bridge
+/// pulls the low ones about and stiffness hurries the high ones. The pitch
+/// that comes out is the one they agree on, each with a say that falls
+/// with its number.
+fn bowed_phase(
+    string: &PhysicalString,
+    bridge: &CoupledBridge,
+    s: usize,
+    cells: f64,
+    stopped: bool,
+    theta: f64,
+) -> f64 {
+    let alpha = (cells / string.nut_cells()).min(1.0);
+    let pressure = if stopped { 1.0 } else { 0.0 };
+    let (mut sum, mut total) = (0.0, 0.0);
+    for k in 1..=PITCH_PARTIALS {
+        let at = k as f64 * theta;
+        if at > 2.5 {
+            break;
+        }
+        let weight = (k as f64).powi(-PITCH_WEIGHT_POWER);
+        let gain = string.loop_gain(cells, pressure, at, bridge.reflection(s, alpha, at));
+        sum += weight * gain.arg() / k as f64;
+        total += weight;
+    }
+    sum / total
+}
+
+/// A player and an instrument.
+#[derive(Clone, Debug)]
+pub struct PlayerInstrument {
+    config: PlayerConfig,
+    calibration: InstrumentCalibration,
+    oversampling: usize,
+    loop_rate: f64,
+    bowing: Bowing,
+    stick_params: BowStickParams,
+    rosin: FrictionParams,
+    strings: Vec<PhysicalString>,
+    bridge: CoupledBridge,
+    decimator: PolyphaseDecimator,
+    corpus: DirectionalCorpus,
+    performer: Performer,
+    hands: [Hand; MAX_STRINGS],
+    drives: [StringDrive; MAX_STRINGS],
+    diagnostics: Diagnostics,
+    /// Seeded per-player vibrato rate offset (±4% for non-zero player seeds).
+    vibrato_rate_bias: f64,
+    /// Output samples between two looks of the player at arm and hand.
+    interval: usize,
+    /// Where the last look left each string heading, and how fast.
+    targets: [StringDrive; MAX_STRINGS],
+    rates: [StringDrive; MAX_STRINGS],
+    /// What a string's drive is doing until the next look: [`RESTING`],
+    /// [`HELD`] or [`GLIDING`].
+    pace: [u8; MAX_STRINGS],
+    // Scratch of one span.
+    arriving: [[f64; 2]; MAX_STRINGS],
+    leaving: [[f64; 2]; MAX_STRINGS],
+    frames: [[f64; DECIMATED_CHANNELS]; SPAN],
+}
+
+payload!(
+    StringDrive,
+    stop_cells,
+    finger_pressure,
+    touch_cells,
+    dispersion,
+    bow_cells,
+    bow_velocity,
+    site_force,
+    pluck_cells,
+    pluck_force,
+    pluck_damping,
+    fingerboard_gap_m
+);
+
+const SNAPSHOT_MAGIC: u32 = 0x5354_5249;
+const SNAPSHOT_VERSION: u16 = 2;
+/// Ticks between looks over the strings for a non-finite state that has not
+/// reached the output yet.
+const NON_FINITE_CHECK_TICKS: u64 = 64;
+/// Ticks between looks at whether the instrument has fallen silent.
+const REST_CHECK_TICKS: u64 = 4096;
+/// Most output samples rendered in one go.
+const SPAN: usize = 64;
+// What a string's drive does between two looks of the player.
+/// Nothing touches the string and nothing is on its way to it.
+const RESTING: u8 = 0;
+/// The drive stays as it is.
+const HELD: u8 = 1;
+/// The drive moves toward its target.
+const GLIDING: u8 = 2;
+
+fn pace(drive: &StringDrive, rate: &StringDrive) -> u8 {
+    if *rate != StringDrive::default() {
+        GLIDING
+    } else if drive.touches_nothing() {
+        RESTING
+    } else {
+        HELD
+    }
+}
+/// Energy under which a silent instrument is put to rest, J.
+const REST_ENERGY: f64 = 1e-60;
+
+impl PlayerInstrument {
+    pub fn new(config: PlayerConfig) -> Self {
+        let calibration = InstrumentCalibration::build(
+            config.family,
+            config.tier,
+            config.instrument_seed,
+            config.low_extension,
+        );
+        let oversampling = config.tier.oversampling();
+        let loop_rate = f64::from(config.sample_rate) * oversampling as f64;
+        let stick_params = match config.family {
+            StringFamily::Violin => BowStickParams::violin(),
+            StringFamily::Viola => BowStickParams::viola(),
+            StringFamily::Cello => BowStickParams::cello(),
+            StringFamily::Contrabass => BowStickParams::contrabass(),
+        };
+        let mut bridge = CoupledBridge::new(
+            &calibration.in_loop,
+            &calibration.strings,
+            &calibration.notch_angles,
+            loop_rate,
+        );
+        bridge.set_listening(calibration.notch_coupling);
+        let strings = calibration
+            .strings
+            .iter()
+            .enumerate()
+            .map(|(i, spec)| {
+                let mut string = PhysicalString::new(
+                    spec,
+                    config.tier,
+                    loop_rate,
+                    stick_params.hair_width_m,
+                    roughness_seed(config.player_seed, i),
+                );
+                // The pegs: move the nut until the open string, bowed,
+                // sounds where the table says.
+                let theta = std::f64::consts::TAU * spec.f0_hz / loop_rate;
+                let mut cells = string.nut_cells();
+                for _ in 0..16 {
+                    string.set_nut_cells(cells);
+                    let error = bowed_phase(&string, &bridge, i, cells, false, theta);
+                    cells += error / (2.0 * theta);
+                }
+                string.set_nut_cells(cells);
+                string
+            })
+            .collect();
+        let vibrato_rate_bias = if config.player_seed != 0 {
+            let mut s = SeedStream::new(config.player_seed, 5);
+            let _ = s.unit();
+            0.04 * s.bipolar()
+        } else {
+            0.0
+        };
+        let mut player = Self {
+            config,
+            oversampling,
+            loop_rate,
+            bowing: Bowing::of(config.family),
+            stick_params,
+            rosin: FrictionParams::rosin(calibration.mu_static, calibration.mu_dynamic),
+            strings,
+            bridge,
+            decimator: PolyphaseDecimator::new(oversampling),
+            corpus: DirectionalCorpus::new(&calibration, f64::from(config.sample_rate)),
+            calibration,
+            performer: Performer::default(),
+            hands: [Hand::default(); MAX_STRINGS],
+            drives: [StringDrive::default(); MAX_STRINGS],
+            diagnostics: Diagnostics::default(),
+            vibrato_rate_bias,
+            interval: config.tier.control_interval(),
+            targets: [StringDrive::default(); MAX_STRINGS],
+            rates: [StringDrive::default(); MAX_STRINGS],
+            pace: [HELD; MAX_STRINGS],
+            arriving: [[0.0; 2]; MAX_STRINGS],
+            leaving: [[0.0; 2]; MAX_STRINGS],
+            frames: [[0.0; DECIMATED_CHANNELS]; SPAN],
+        };
+        player.reset();
+        player
+    }
+
+    pub fn config(&self) -> &PlayerConfig {
+        &self.config
+    }
+
+    pub fn calibration(&self) -> &InstrumentCalibration {
+        &self.calibration
+    }
+
+    pub fn string_count(&self) -> usize {
+        self.strings.len()
+    }
+
+    pub fn diagnostics(&self) -> Diagnostics {
+        self.diagnostics
+    }
+
+    /// Everything still, the bow in the air, no finger down, no mute, the
+    /// intent at its default.
+    pub fn reset(&mut self) {
+        for string in &mut self.strings {
+            string.reset();
+        }
+        self.bridge.clear();
+        self.bridge.set_mute(0.0);
+        self.decimator.clear();
+        self.corpus.clear();
+        self.diagnostics = Diagnostics::default();
+        let raw = RawBowCommand::default();
+        let intent = MusicalIntent::default();
+        let stick = BowStickDynamics::resting(&self.stick_params, raw.bow_point, raw.force_n);
+        let vibrato_phase = if self.config.player_seed != 0 {
+            SeedStream::new(self.config.player_seed, 5).unit() * std::f64::consts::TAU
+        } else {
+            0.0
+        };
+        self.performer = Performer {
+            speed: raw.speed_m_s,
+            force: raw.force_n,
+            beta: raw.beta,
+            tilt: raw.tilt,
+            bow_point: raw.bow_point,
+            string_angle: raw.string_angle,
+            grip: raw.grip,
+            stick: [stick.position, stick.velocity, stick.flex, stick.flex_velocity],
+            dynamic: f64::from(intent.dynamic),
+            color: f64::from(intent.color),
+            contact: f64::from(intent.contact),
+            technique: intent.technique.index(),
+            vibrato_rate: f64::from(intent.vibrato_rate),
+            vibrato_phase,
+            humanize: 1.0,
+            roughness: 1.0,
+            direction: -1.0,
+            rng: SeedStream::new(self.config.player_seed, 1).0,
+            per_stroke: [1.0; 4],
+            ..Performer::default()
+        };
+        self.hands = [Hand {
+            stop_ratio: 1.0,
+            stop_from: 1.0,
+            coupling: self.calibration.notch_coupling,
+            ..Hand::default()
+        }; MAX_STRINGS];
+        for (i, string) in self.strings.iter().enumerate() {
+            self.bridge.set_coupling(i, self.calibration.notch_coupling);
+            self.drives[i] = StringDrive {
+                stop_cells: string.nut_cells(),
+                dispersion: string.dispersion_for(1.0),
+                bow_cells: raw.beta * string.nut_cells(),
+                pluck_cells: 0.2 * string.nut_cells(),
+                ..StringDrive::default()
+            };
+        }
+        self.targets = self.drives;
+        self.rates = [StringDrive::default(); MAX_STRINGS];
+        self.pace = [HELD; MAX_STRINGS];
+    }
+
+    // ---- Layer 0 -------------------------------------------------------
+
+    /// Takes the bow out of layer 2's hands (`Some`) or gives it back
+    /// (`None`). The bow moves under the command through its own dynamics.
+    pub fn set_raw_bow(&mut self, command: Option<RawBowCommand>) {
+        let p = &mut self.performer;
+        match command {
+            Some(raw) => {
+                p.manual = 1;
+                p.stroke = IDLE;
+                p.speed = raw.speed_m_s;
+                p.force = raw.force_n;
+                p.beta = raw.beta;
+                p.tilt = raw.tilt;
+                p.bow_point = raw.bow_point;
+                p.string_angle = raw.string_angle;
+                p.wood = u32::from(raw.hair_mode == HairMode::ColLegno);
+                p.grip = raw.grip;
+            }
+            None => p.manual = 0,
+        }
+    }
+
+    /// [`Self::set_raw_bow`], with the bow already resting on the string
+    /// under the commanded force instead of coming down on it.
+    pub fn rest_raw_bow(&mut self, command: RawBowCommand) {
+        self.set_raw_bow(Some(command));
+        self.place_stick(command.force_n);
+    }
+
+    pub fn set_left_hand(&mut self, string: usize, command: StringLeftHandCommand) {
+        let snap = self.snap_ticks() + self.pull_ticks();
+        let Some(hand) = self.hands.get_mut(string) else {
+            return;
+        };
+        hand.stop_ratio = command.stop_ratio;
+        hand.stop_from = command.stop_ratio;
+        hand.glide_left = 0;
+        hand.glide_linear = 0;
+        hand.pressure = command.finger_pressure;
+        hand.pressure_target = command.finger_pressure;
+        hand.touch_ratio = command.touch_ratio;
+        hand.vibrato = 0;
+        if let Some(pluck) = command.pluck {
+            hand.pluck_phase = 1;
+            hand.pluck_at = 0;
+            hand.pluck_ratio = pluck.position;
+            hand.pluck_peak = pluck.force_n;
+            hand.snap_left = if pluck.snap { snap } else { 0 };
+        }
+    }
+
+    /// The constants of the friction between hair and string.
+    pub fn friction_params(&self) -> FrictionParams {
+        self.rosin
+    }
+
+    /// Replaces the constants of the friction between hair and string: a
+    /// different rosin.
+    pub fn set_friction_params(&mut self, params: FrictionParams) {
+        self.rosin = params;
+    }
+
+    /// Clips a mute of `grams` on the bridge; zero takes it off.
+    pub fn set_mute_grams(&mut self, grams: f64) {
+        let target = grams.max(0.0);
+        self.performer.mute_target = target;
+        if self.performer.ticks == 0 && self.stored_energy() < REST_ENERGY {
+            self.performer.mute_grams = target;
+            self.bridge.set_mute(1e-3 * target);
+        }
+    }
+
+    // ---- Layer 2 -------------------------------------------------------
+
+    pub fn set_intent(&mut self, intent: MusicalIntent) {
+        let p = &mut self.performer;
+        p.dynamic = f64::from(intent.dynamic).clamp(0.0, 1.0);
+        p.color = f64::from(intent.color).clamp(0.0, 1.0);
+        p.contact = f64::from(intent.contact).clamp(0.0, 1.0);
+        p.technique = intent.technique.index();
+        p.vibrato_cents = f64::from(intent.vibrato_depth).max(0.0);
+        p.vibrato_rate = f64::from(intent.vibrato_rate).max(0.0);
+    }
+
+    /// Scales the player's own irregularities: 1 is a person, 0 a machine.
+    pub fn set_humanize(&mut self, amount: f64) {
+        self.performer.humanize = amount.max(0.0);
+    }
+
+    /// Scales the roughness of the rosin: 1 is the calibrated hair, 0 a
+    /// perfectly even one that makes no bow noise.
+    pub fn set_roughness(&mut self, amount: f64) {
+        self.performer.roughness = amount.max(0.0);
+    }
+
+    /// Layer 3: how much the player corrects bow force by feel, 0 to 1.
+    pub fn set_reflex_assist(&mut self, assist: f32) {
+        self.performer.reflex_assist = f64::from(assist).clamp(0.0, 1.0);
+    }
+
+    /// Begins a bowed note with a new stroke. `string` picks the string,
+    /// counted from the lowest; `None` leaves it to the player.
+    pub fn bow_note(&mut self, midi: f64, string: Option<usize>) {
+        self.performer.manual = 0;
+        let (s, ratio) = self.finger_note(midi, string, self.performer.vibrato_cents > 0.0);
+        let ringing = self.strings[s].stored_energy() > 1e-12;
+        let ramp = (SLUR_S * f64::from(self.config.sample_rate)) as u32;
+        let hand = &mut self.hands[s];
+        if !ringing {
+            hand.glide_left = 0;
+            hand.stop_ratio = ratio;
+            hand.stop_from = ratio;
+            let p_val = if ratio < 1.0 { 1.0 } else { 0.0 };
+            hand.pressure = p_val;
+            hand.pressure_target = p_val;
+            hand.coupling = 1.0;
+            self.bridge.set_coupling(s, 1.0);
+        } else if ratio >= 1.0 {
+            if hand.pressure > 0.0 {
+                hand.pressure_target = 0.0;
+            } else {
+                hand.glide_left = 0;
+                hand.stop_ratio = 1.0;
+                hand.stop_from = 1.0;
+                hand.pressure_target = 0.0;
+            }
+        } else if hand.pressure > 0.0 && (hand.ratio_now() - ratio).abs() > 1e-6 {
+            hand.stop_from = hand.ratio_now();
+            hand.stop_ratio = ratio;
+            hand.glide_left = ramp;
+            hand.glide_len = ramp;
+            hand.glide_linear = 0;
+            hand.pressure_target = 1.0;
+        } else {
+            hand.glide_left = 0;
+            hand.stop_ratio = ratio;
+            hand.stop_from = ratio;
+            hand.pressure_target = 1.0;
+        }
+        hand.vibrato = u32::from(ratio < 1.0);
+        hand.touch_ratio = 0.0;
+        self.aim(s, midi, ratio);
+        self.new_stroke_factors();
+        self.set_attack();
+        let thrown = self.performer.technique >= Technique::Spiccato.index();
+        let (speed, beta) = self.bow_goal();
+        let force = self.force_goal(speed, beta);
+        let playability = self.playability();
+        let start_share = self.effective_start_share();
+        let on_string = self.performer.normal > 0.0 && self.performer.stroke == STROKE;
+        let p = &mut self.performer;
+        p.age = 0;
+        p.arrived = 0;
+        p.vibrato_age = 0;
+        p.angle_goal = s as f64;
+        p.wood = u32::from(p.technique == Technique::ColLegno.index());
+        if thrown {
+            p.direction = -p.direction;
+            p.stroke = THROWN;
+            p.touched = 0;
+            p.turning = 0;
+            p.string_angle = s as f64;
+            p.beta = beta * ratio;
+            p.bow_point = 0.45;
+            if p.wood == 0 && p.note_hz < 180.0 {
+                // Low cello & contrabass spiccato: shallow sweeping brush arc.
+                // The hair is already moving horizontally as it enters the
+                // string gently from zero force, peaks cleanly inside the
+                // Schelleng wedge, and lifts smoothly after ~3.5 periods so
+                // heavy wound strings lock into pitched tone without drop-slam
+                // scrapes.
+                let sweep = speed * (0.95 + 0.12 * p.dynamic);
+                let start_force = (0.45 * force).min(0.76 * playability.max_force(beta, sweep));
+                p.speed = p.direction * sweep;
+                p.force = start_force;
+                p.grip = 0.85;
+                self.place_stick(start_force);
+            } else {
+                p.speed = p.direction * speed;
+                p.force = (0.25 * force).min(0.85 * playability.max_force(beta, speed));
+                p.grip = 0.05;
+                // Dropped from a few millimetres over the string.
+                p.stick = [-0.003, 0.25 + 0.35 * p.dynamic, 0.0, 0.0];
+            }
+        } else if on_string {
+            // The bow is already sounding a note: turn it.
+            p.turning = TURN_STOPPING;
+            p.turn_accel = p.speed.abs().max(0.02) / turn_time(p.note_hz, p.dynamic);
+            p.stroke = STROKE;
+        } else {
+            p.direction = -p.direction;
+            p.turning = 0;
+            p.stroke = STROKE;
+            p.string_angle = s as f64;
+            p.beta = beta * ratio;
+            p.speed = p.direction * p.catch_speed;
+            let eff_speed = p.catch_speed.abs().max(0.50 * speed);
+            let start_force = (start_share * force).min(0.90 * playability.max_force(beta, eff_speed));
+            p.force = start_force;
+            p.grip = 1.0;
+            p.bow_point = if p.direction > 0.0 { 0.15 } else { 0.85 };
+            self.place_stick(start_force);
+        }
+    }
+
+    /// Goes on to another note inside the same stroke: the finger moves (or
+    /// the bow crosses to another string) and the bow keeps going. Without a
+    /// stroke under way this is [`Self::bow_note`].
+    pub fn slur_to(&mut self, midi: f64, string: Option<usize>) {
+        self.slur_to_over(midi, string, 0);
+    }
+
+    /// [`Self::slur_to`], sliding the finger over `glide_frames` output frames
+    /// (`0` uses the default crisp 3 ms fingered slur).
+    pub fn slur_to_over(&mut self, midi: f64, string: Option<usize>, glide_frames: u32) {
+        if self.performer.stroke != STROKE {
+            return self.bow_note(midi, string);
+        }
+        let from = self.performer.note_string as usize;
+        let stay = string.is_none() && midi_hz(midi) >= self.strings[from].spec().f0_hz * 0.9999;
+        let wants_stop = self.performer.vibrato_cents > 0.0;
+        let (s, ratio) = self.finger_note(midi, if stay { Some(from) } else { string }, wants_stop);
+        let glide = if glide_frames > 0 {
+            glide_frames
+        } else {
+            (SLUR_S * f64::from(self.config.sample_rate)) as u32
+        };
+        let tap = (TAP_S * f64::from(self.config.sample_rate)) as u32;
+        let dynamic = self.performer.dynamic;
+        let hand = &mut self.hands[s];
+        if ratio >= 1.0 {
+            // The finger comes off smoothly over 3 ms and the open string speaks.
+            hand.pressure_target = 0.0;
+            hand.vibrato = 0;
+        } else {
+            if s == from && (hand.pressure > 0.0 || glide_frames > 0) {
+                hand.stop_from = if hand.pressure > 0.0 { hand.ratio_now() } else { 1.0 };
+                hand.glide_left = glide;
+                hand.glide_len = glide;
+                hand.glide_linear = 0;
+            } else {
+                hand.stop_from = ratio;
+                hand.glide_left = 0;
+            }
+            hand.stop_ratio = ratio;
+            hand.pressure_target = 1.0;
+            hand.vibrato = 1;
+            if glide_frames == 0 {
+                // The finger lands with a small knock of its own.
+                hand.tap_left = tap;
+                hand.tap_len = tap;
+                hand.tap_peak = 0.02 + 0.08 * dynamic;
+            }
+        }
+        self.aim(s, midi, ratio);
+        self.performer.angle_goal = s as f64;
+    }
+
+    /// Mixes an onset seed into the performer's RNG so repeated or shifted
+    /// onsets vary naturally while staying independent of host note IDs.
+    pub fn mix_onset_seed(&mut self, seed: u64) {
+        if self.performer.humanize > 0.0 {
+            self.performer.rng = SeedStream::new(self.performer.rng ^ seed, 7).0;
+        }
+    }
+
+    /// Retunes the currently sounding string in place (for pitch bend or
+    /// per-note tuning expression lanes).
+    pub fn retune_active(&mut self, midi: f64) {
+        let s = (self.performer.note_string as usize).min(self.strings.len().saturating_sub(1));
+        let hz = midi_hz(midi);
+        let open_hz = self.strings[s].spec().f0_hz;
+        let ratio = if hz <= open_hz * 1.000_001 {
+            1.0
+        } else {
+            self.stop_ratio_for(s, hz)
+        };
+        let ringing = self.strings[s].stored_energy() > 1e-12;
+        let hand = &mut self.hands[s];
+        hand.stop_ratio = ratio;
+        hand.stop_from = ratio;
+        hand.glide_left = 0;
+        let p_val = if ratio < 1.0 { 1.0 } else { 0.0 };
+        hand.pressure_target = p_val;
+        if !ringing {
+            hand.pressure = p_val;
+        }
+        hand.vibrato = u32::from(ratio < 1.0);
+        self.aim(s, midi, ratio);
+    }
+
+    /// [`Self::retune_active`], with the finger sliding there over `frames`
+    /// output frames at an even rate in cents. The place the finger ends on
+    /// is found once, here; the slide itself costs no more than a held note.
+    pub fn retune_active_over(&mut self, midi: f64, frames: u32) {
+        let s = (self.performer.note_string as usize).min(self.strings.len().saturating_sub(1));
+        let hz = midi_hz(midi);
+        let open = hz <= self.strings[s].spec().f0_hz * 1.000_001;
+        if frames == 0 || open || self.hands[s].pressure <= 0.0 {
+            // Nothing to slide along: to or from an open string the finger
+            // lands or leaves.
+            return self.retune_active(midi);
+        }
+        let ratio = self.stop_ratio_for(s, hz);
+        let hand = &mut self.hands[s];
+        hand.stop_from = hand.ratio_now();
+        hand.stop_ratio = ratio;
+        hand.glide_left = frames;
+        hand.glide_len = frames;
+        hand.glide_linear = 1;
+        hand.pressure_target = 1.0;
+        hand.vibrato = 1;
+        self.aim(s, midi, ratio);
+    }
+
+    /// Chooses the direction of the next stroke that starts from rest: a
+    /// down-bow (`true`) or an up-bow. A bow that is on the string keeps
+    /// its course.
+    pub fn set_next_bow(&mut self, down: bool) {
+        let p = &mut self.performer;
+        if p.stroke != STROKE {
+            // The stroke turns from the direction the bow last had.
+            p.direction = if down { -1.0 } else { 1.0 };
+        }
+    }
+
+    /// Sends the bow the way asked: a bow sounding a note the other way is
+    /// turned on the string ([`Self::rebow`]), one already going that way
+    /// keeps its course, and a bow at rest starts its next stroke that way.
+    pub fn turn_bow_to(&mut self, down: bool) {
+        let p = &self.performer;
+        if p.stroke != STROKE {
+            return self.set_next_bow(down);
+        }
+        // A bow already slowing to a turn comes out of it the other way.
+        let heading = if p.turning == TURN_STOPPING { -p.direction } else { p.direction };
+        if (heading > 0.0) != down {
+            self.rebow();
+        }
+    }
+
+    /// Turns the bow: a new stroke on the same note.
+    pub fn rebow(&mut self) {
+        let p = &mut self.performer;
+        if p.stroke == STROKE {
+            p.turning = TURN_STOPPING;
+            p.turn_accel = p.speed.abs().max(0.02) / turn_time(p.note_hz, p.dynamic);
+            self.new_stroke_factors();
+        }
+    }
+
+    /// Lifts the bow off the string and lets the note ring.
+    pub fn lift_bow(&mut self) {
+        let p = &mut self.performer;
+        if p.stroke == STROKE || p.stroke == THROWN {
+            p.stroke = LIFTING;
+            p.age = 0;
+            p.grip = 1.0;
+        }
+    }
+
+    /// Plucks a note; with `snap` the string is pulled up and let slap the
+    /// fingerboard.
+    pub fn pluck_note(&mut self, midi: f64, string: Option<usize>, snap: bool) {
+        self.pluck_note_at(midi, string, snap, self.performer.dynamic);
+    }
+
+    /// [`Self::pluck_note`] at a dynamic of the pluck's own (0 to 1),
+    /// whatever the bow is doing: a finger of the stopping hand plucks one
+    /// string while the bow goes on with another.
+    pub fn pluck_note_at(&mut self, midi: f64, string: Option<usize>, snap: bool, dynamic: f64) {
+        let (s, ratio) = self.finger_note(midi, string, false);
+        let spec = *self.strings[s].spec();
+        let (soft, loud) = self.bowing.pull_m;
+        let jitter = 1.0 + 0.08 * self.performer.humanize * self.random();
+        let pull = (soft + (loud - soft) * dynamic.clamp(0.0, 1.0))
+            * jitter
+            * if snap { 2.2 } else { 1.0 };
+        let position = (0.2f64).min(0.45 * ratio);
+        // Force that holds the string `pull` aside at the plucking point.
+        let (x, sounding) = (position * spec.length_m, ratio * spec.length_m);
+        let peak = pull * spec.tension_n * sounding / (x * (sounding - x));
+        let angle = if snap { 80.0f64 } else { 20.0 }.to_radians();
+        let pull_ticks = self.pull_ticks();
+        let snap_ticks = self.snap_ticks();
+        let hand = &mut self.hands[s];
+        hand.glide_left = 0;
+        hand.stop_ratio = ratio;
+        hand.stop_from = ratio;
+        let p_val = if ratio < 1.0 { 1.0 } else { 0.0 };
+        hand.pressure = p_val;
+        hand.pressure_target = p_val;
+        hand.vibrato = u32::from(ratio < 1.0);
+        hand.touch_ratio = 0.0;
+        hand.pluck_phase = 1;
+        hand.pluck_at = 0;
+        hand.pluck_ratio = position;
+        hand.pluck_peak = [peak * angle.cos(), peak * angle.sin()];
+        hand.snap_left = if snap { snap_ticks + pull_ticks } else { 0 };
+        // A note the bow is on keeps its vibrato through a pluck beside it.
+        if self.performer.stroke != STROKE {
+            self.performer.vibrato_age = 0;
+        }
+    }
+
+    /// Lays (`true`) or lifts a damping finger on a string that is not
+    /// being stopped.
+    pub fn damp_string(&mut self, string: usize, damp: bool) {
+        if let Some(hand) = self.hands.get_mut(string) {
+            hand.touch_ratio = if damp { 0.62 } else { 0.0 };
+        }
+    }
+
+    /// String and length ratio the player would use for `midi`.
+    pub fn fingering(&self, midi: f64, string: Option<usize>) -> (usize, f64) {
+        self.finger_note(midi, string, false)
+    }
+
+    /// The playable region of the note now under the bow.
+    pub fn playability(&self) -> PlayabilityMap {
+        PlayabilityMap {
+            impedance: self.performer.impedance,
+            fundamental_hz: self.performer.note_hz,
+            mu_static: self.calibration.mu_static,
+            mu_dynamic: self.calibration.mu_dynamic,
+            round_trip_loss: self.performer.loss,
+        }
+    }
+
+    pub fn telemetry(&self) -> Telemetry {
+        let p = &self.performer;
+        Telemetry {
+            bow_normal_force_n: p.normal,
+            bow_speed_m_s: p.speed,
+            bow_height_m: -(p.stick[0] - p.stick[2]),
+            bridge_force_n: p.bridge_force,
+            slip_duty: p.slip_duty,
+            reflex_correction: p.reflex,
+            string: p.string_angle.round().max(0.0) as usize,
+        }
+    }
+
+    /// Energy held by the strings and the bridge, J.
+    pub fn stored_energy(&self) -> f64 {
+        self.strings.iter().map(PhysicalString::stored_energy).sum::<f64>()
+            + self.bridge.stored_energy()
+    }
+
+    // ---- Rendering -----------------------------------------------------
+
+    /// Renders `left.len()` samples.
+    pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let total = left.len().min(right.len());
+        let mut done = 0;
+        while done < total {
+            // The player looks at arm and hand on a grid of the sample count
+            // and not of the blocks asked for, so that a render does not
+            // depend on how it is cut up.
+            let phase = (self.performer.ticks % self.interval as u64) as usize;
+            if phase == 0 {
+                self.control();
+            }
+            let n = (self.interval - phase).min(total - done).min(SPAN);
+            self.render(&mut left[done..done + n], &mut right[done..done + n]);
+            done += n;
+        }
+    }
+
+    /// The player's look at arm and hand: where each string is to be by
+    /// the next look.
+    fn control(&mut self) {
+        let rate = f64::from(self.config.sample_rate);
+        let count = self.strings.len();
+        let p = &mut self.performer;
+        let bowed = (p.string_angle.round().max(0.0) as usize).min(count - 1);
+        let (mut on, mut slid) = (0, 0);
+        for (i, string) in self.strings.iter_mut().enumerate() {
+            let counts = string.take_slip_counts();
+            if i == bowed {
+                (on, slid) = counts;
+            }
+        }
+        if p.ticks > 0 {
+            let duty = if on > 0 { slid as f64 / on as f64 } else { 0.0 };
+            p.slip_duty += (duty - p.slip_duty)
+                * (self.interval as f64 / (REFLEX_TAU_S * rate)).min(1.0);
+        }
+
+        if self.performer.mute_grams != self.performer.mute_target {
+            let dt = self.interval as f64 / rate;
+            let p = &mut self.performer;
+            let alpha = (dt / MUTE_TAU_S).min(1.0);
+            p.mute_grams += (p.mute_target - p.mute_grams) * alpha;
+            if (p.mute_target - p.mute_grams).abs() < 1e-4 {
+                p.mute_grams = p.mute_target;
+            }
+            self.bridge.set_mute(1e-3 * p.mute_grams);
+        }
+
+        if self.performer.manual == 0 {
+            self.perform();
+        }
+        let normal = self.move_bow();
+        let shares = ribbon_shares(self.config.tier.bow_sites(), self.performer.tilt);
+        let step = 1.0 / (self.interval * self.oversampling) as f64;
+        let coarse = self.config.tier.coarse_nut();
+        for i in 0..count {
+            let target = self.target(i, normal, shares);
+            let now = &mut self.drives[i];
+            // A finger or a bow that was not there arrives where it lands.
+            if now.finger_pressure == 0.0 {
+                now.stop_cells = target.stop_cells;
+            }
+            if now.touch_cells == 0.0 || target.touch_cells == 0.0 {
+                now.touch_cells = target.touch_cells;
+            }
+            if now.site_force == [0.0; MAX_SITES] {
+                now.bow_cells = target.bow_cells;
+                now.bow_velocity = target.bow_velocity;
+            }
+            now.pluck_cells = target.pluck_cells;
+            now.pluck_damping = target.pluck_damping;
+            now.fingerboard_gap_m = target.fingerboard_gap_m;
+            if coarse {
+                // Where things touch the string moves in steps of one look:
+                // their footprints are then built once per look.
+                now.stop_cells = target.stop_cells;
+                now.touch_cells = target.touch_cells;
+                now.dispersion = target.dispersion;
+                now.bow_cells = target.bow_cells;
+            }
+            let mut rate = StringDrive {
+                stop_cells: step * (target.stop_cells - now.stop_cells),
+                finger_pressure: step * (target.finger_pressure - now.finger_pressure),
+                touch_cells: step * (target.touch_cells - now.touch_cells),
+                dispersion: step * (target.dispersion - now.dispersion),
+                bow_cells: step * (target.bow_cells - now.bow_cells),
+                bow_velocity: step * (target.bow_velocity - now.bow_velocity),
+                ..StringDrive::default()
+            };
+            for k in 0..MAX_SITES {
+                rate.site_force[k] = step * (target.site_force[k] - now.site_force[k]);
+            }
+            for k in 0..2 {
+                rate.pluck_force[k] = step * (target.pluck_force[k] - now.pluck_force[k]);
+            }
+            self.pace[i] = pace(&self.drives[i], &rate);
+            self.rates[i] = rate;
+            self.targets[i] = target;
+            if coarse {
+                self.strings[i].retension(&self.drives[i]);
+            }
+        }
+    }
+
+    /// Renders up to [`SPAN`] samples that lie between two looks of the
+    /// player.
+    fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let friction = {
+            let mut params = if self.performer.wood == 1 {
+                self.rosin.wood()
+            } else {
+                self.rosin
+            };
+            params.roughness *= self.performer.roughness;
+            params
+        };
+        let law = self.config.friction;
+        let count = self.strings.len().min(MAX_STRINGS);
+        let os = self.oversampling;
+        let interval = self.interval as u64;
+        let coarse = self.config.tier.coarse_nut();
+        // A coarse string's swing is weighed once per output sample.
+        let (every, weight) = if coarse { (os - 1, os as f64) } else { (0, 1.0) };
+        // Frames the body has already been given.
+        let mut heard = 0;
+        for k in 0..left.len() {
+            let lands = (self.performer.ticks + 1).is_multiple_of(interval);
+            if !coarse {
+                for (string, drive) in self.strings.iter_mut().zip(&self.drives) {
+                    string.retension(drive);
+                }
+            }
+            let mut frame = [0.0; DECIMATED_CHANNELS];
+            for sub in 0..os {
+                let last = sub + 1 == os;
+                for (i, string) in self.strings[..count].iter_mut().enumerate() {
+                    let drive = &mut self.drives[i];
+                    self.arriving[i] = match self.pace[i] {
+                        RESTING if string.is_free() => string.ring(drive.dispersion),
+                        at => {
+                            if at == GLIDING {
+                                if lands && last {
+                                    *drive = self.targets[i];
+                                } else {
+                                    drive.glide(&self.rates[i]);
+                                }
+                            }
+                            string.excite(drive, law, &friction, &mut self.diagnostics)
+                        }
+                    };
+                }
+                let out = self
+                    .bridge
+                    .step(&self.arriving[..count], &mut self.leaving[..count]);
+                for (i, string) in self.strings[..count].iter_mut().enumerate() {
+                    string.advance(self.leaving[i]);
+                    if sub >= every {
+                        let d = &self.drives[i];
+                        let sounding = if d.finger_pressure > 0.0 {
+                            d.stop_cells
+                        } else {
+                            string.nut_cells()
+                        };
+                        string.weigh(self.arriving[i], self.leaving[i], sounding, weight);
+                    }
+                }
+                if let Some(decimated) = self.decimator.push([
+                    out.radiated[0],
+                    out.radiated[1],
+                    out.foot_force[0],
+                    out.foot_force[1],
+                ]) {
+                    frame = decimated;
+                }
+            }
+            self.frames[k] = frame;
+            self.performer.bridge_force = [frame[2], frame[3]];
+            self.performer.ticks += 1;
+            let ticks = self.performer.ticks;
+
+            if !frame.iter().all(|x| x.is_finite())
+                || ticks.is_multiple_of(NON_FINITE_CHECK_TICKS)
+                    && self.strings.iter().any(|s| !s.seems_finite())
+            {
+                // What was sound before this sample is still heard.
+                self.corpus.process_block(
+                    &self.frames[heard..k],
+                    &mut left[heard..k],
+                    &mut right[heard..k],
+                );
+                self.diagnostics.non_finite_resets += 1;
+                self.silence();
+                (left[k], right[k]) = (0.0, 0.0);
+                heard = k + 1;
+            } else if ticks.is_multiple_of(REST_CHECK_TICKS) {
+                self.corpus.process_block(
+                    &self.frames[heard..=k],
+                    &mut left[heard..=k],
+                    &mut right[heard..=k],
+                );
+                heard = k + 1;
+                self.rest_if_silent();
+            }
+        }
+        let n = left.len();
+        self.corpus.process_block(
+            &self.frames[heard..n],
+            &mut left[heard..n],
+            &mut right[heard..n],
+        );
+    }
+
+    /// Puts every vibrating thing at rest without touching the player.
+    fn silence(&mut self) {
+        for string in &mut self.strings {
+            string.clear();
+        }
+        self.bridge.clear();
+        self.decimator.clear();
+        self.corpus.clear();
+    }
+
+    /// A sound that has died away far below anything representable in the
+    /// output is ended exactly, before its tail reaches subnormal numbers.
+    fn rest_if_silent(&mut self) {
+        let idle = self.performer.normal == 0.0
+            && self.hands.iter().all(|h| h.pluck_phase == 0 && h.tap_left == 0);
+        if idle
+            && self.stored_energy() < REST_ENERGY
+            && self.corpus.is_quiet(REST_ENERGY.sqrt())
+            && self.strings.iter().all(|s| !s.any_non_finite())
+        {
+            self.silence();
+        }
+    }
+
+    // ---- Layer 1 -------------------------------------------------------
+
+    fn place_stick(&mut self, force: f64) {
+        let stick =
+            BowStickDynamics::resting(&self.stick_params, self.performer.bow_point, force);
+        self.performer.stick = [stick.position, stick.velocity, stick.flex, stick.flex_velocity];
+    }
+
+    /// Moves the stick one tick under the arm and returns the hair's force
+    /// on the strings.
+    fn move_bow(&mut self) -> f64 {
+        let rate = f64::from(self.config.sample_rate) / self.interval as f64;
+        let p = &mut self.performer;
+        // Layer 3: a slow correction of the arm's force toward one slip per
+        // period, never faster than its slew and never on unless asked.
+        let bowing = p.normal > 0.0 && p.speed.abs() > 1e-3;
+        let goal = if p.reflex_assist > 0.0 && bowing && p.note_ratio > 0.0 {
+            let ideal = (p.beta / p.note_ratio).clamp(0.01, 0.5);
+            (p.slip_duty.max(1e-3) / ideal).ln().clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let slew = REFLEX_SLEW_PER_S / rate;
+        p.reflex += (goal - p.reflex).clamp(-slew, slew);
+        let arm = if p.force > 0.0 {
+            p.force * (REFLEX_DEPTH * p.reflex_assist * p.reflex).exp()
+        } else {
+            p.force
+        };
+        let mut stick = BowStickDynamics {
+            position: p.stick[0],
+            velocity: p.stick[1],
+            flex: p.stick[2],
+            flex_velocity: p.stick[3],
+        };
+        let normal = stick.step(
+            &self.stick_params,
+            p.bow_point,
+            arm,
+            p.grip,
+            p.wood == 1,
+            1.0 / rate,
+        );
+        p.stick = [stick.position, stick.velocity, stick.flex, stick.flex_velocity];
+        p.normal = normal;
+        normal
+    }
+
+    /// What string `i` is to be doing by the player's next look.
+    fn target(&mut self, i: usize, normal: f64, shares: [f64; MAX_SITES]) -> StringDrive {
+        let rate = f64::from(self.config.sample_rate);
+        let passed = self.interval as u32;
+        let p = &self.performer;
+        let hand = &mut self.hands[i];
+        let string = &self.strings[i];
+        let nut = string.nut_cells();
+        let (low, high) = string.stop_range();
+
+        hand.glide_left = hand.glide_left.saturating_sub(passed);
+        if hand.pressure != hand.pressure_target {
+            let ramp_s = if hand.pressure_target > hand.pressure {
+                PRESSURE_LAND_S
+            } else {
+                PRESSURE_LIFT_S
+            };
+            let pressure_step = f64::from(passed) / (ramp_s * rate);
+            hand.pressure += (hand.pressure_target - hand.pressure).clamp(-pressure_step, pressure_step);
+        }
+        let mut ratio = hand.ratio_now();
+        if hand.vibrato == 1 && p.vibrato_cents > 0.0 && p.note_string as usize == i {
+            let age = p.vibrato_age as f64 / rate;
+            let swell = ((age - VIBRATO_DELAY_S) / VIBRATO_SWELL_S).clamp(0.0, 1.0);
+            let cents = p.vibrato_cents * swell * p.vibrato_phase.sin();
+            ratio *= 2f64.powf(-cents / 1200.0);
+        }
+        let stopped = hand.pressure > 0.0;
+        let sounding = if stopped { ratio.min(1.0) } else { 1.0 };
+        self.bridge.set_sounding(i, sounding);
+
+        // The bow leans on the string it is turned to and, halfway between
+        // two, on both.
+        let lean = (1.5 - 2.0 * (p.string_angle - i as f64).abs()).clamp(0.0, 1.0);
+
+        // A string is the bow's from when the hair lands on it until the
+        // hair sounds another, and a pluck's for as long as a pluck rings.
+        // A string that is somebody's meets the bridge whole, at once; one
+        // that is let go comes to listen only, slowly enough that what it
+        // still rings with fades and does not drop.
+        if normal > 0.0 && lean > 0.0 {
+            hand.own = OWN_BOW;
+        } else if normal > 0.0 && hand.own == OWN_BOW {
+            hand.own = 0;
+        } else if hand.pluck_phase != 0 && hand.own != OWN_BOW {
+            hand.own = (PLUCK_RING_S * rate) as u32;
+        } else if hand.own != OWN_BOW {
+            hand.own = hand.own.saturating_sub(passed);
+        }
+        let listening = self.calibration.notch_coupling;
+        hand.coupling = if hand.own > 0 {
+            (hand.coupling + (1.0 - listening) * f64::from(passed) / (TAKE_NOTCH_S * rate)).min(1.0)
+        } else {
+            (hand.coupling - (1.0 - listening) * f64::from(passed) / (LET_GO_NOTCH_S * rate)).max(listening)
+        };
+        self.bridge.set_coupling(i, hand.coupling);
+        let mut site_force = [0.0; MAX_SITES];
+        for (force, share) in site_force.iter_mut().zip(shares) {
+            *force = normal * lean * share;
+        }
+
+        let mut drive = StringDrive {
+            stop_cells: (ratio * nut).clamp(low, high.min(nut)),
+            finger_pressure: hand.pressure,
+            touch_cells: if hand.touch_ratio > 0.0 {
+                (hand.touch_ratio * nut).clamp(low, nut)
+            } else {
+                0.0
+            },
+            dispersion: string.dispersion_for(sounding),
+            bow_cells: p.beta * nut,
+            bow_velocity: p.speed,
+            site_force,
+            pluck_cells: hand.pluck_ratio * nut,
+            ..StringDrive::default()
+        };
+
+        match hand.pluck_phase {
+            1 => {
+                let pull = (PULL_S * rate) as u32;
+                let t = f64::from(hand.pluck_at) / f64::from(pull.max(1));
+                let rise = 0.5 - 0.5 * (std::f64::consts::PI * t).cos();
+                drive.pluck_force = [hand.pluck_peak[0] * rise, hand.pluck_peak[1] * rise];
+                drive.pluck_damping = PLUCK_HOLD * string.impedance();
+                hand.pluck_at += passed;
+                if hand.pluck_at >= pull {
+                    hand.pluck_phase = 2;
+                    hand.pluck_at = 0;
+                }
+            }
+            2 => {
+                let slip = ((LET_GO_S * rate) as u32).max(1);
+                hand.pluck_at += passed;
+                let left = (1.0 - f64::from(hand.pluck_at) / f64::from(slip)).max(0.0);
+                drive.pluck_force = [hand.pluck_peak[0] * left, hand.pluck_peak[1] * left];
+                if hand.pluck_at >= slip {
+                    hand.pluck_phase = 0;
+                    drive.pluck_force = [0.0; 2];
+                }
+            }
+            _ => {
+                if hand.tap_left > 0 {
+                    // A landing finger knocks the string just short of itself.
+                    let t = 1.0 - f64::from(hand.tap_left) / f64::from(hand.tap_len.max(1));
+                    let bump = 0.5 - 0.5 * (std::f64::consts::TAU * t).cos();
+                    drive.pluck_cells = (drive.stop_cells - 3.0).max(1.0);
+                    drive.pluck_force = [0.0, -hand.tap_peak * bump];
+                    hand.tap_left = hand.tap_left.saturating_sub(passed);
+                }
+            }
+        }
+        if hand.snap_left > 0 {
+            hand.snap_left = hand.snap_left.saturating_sub(passed);
+            drive.fingerboard_gap_m = self.bowing.fingerboard_gap_m;
+        }
+        drive
+    }
+
+    // ---- Layer 2 -------------------------------------------------------
+
+    fn random(&mut self) -> f64 {
+        let mut stream = SeedStream(self.performer.rng);
+        let x = stream.bipolar();
+        self.performer.rng = stream.0;
+        x
+    }
+
+    fn new_stroke_factors(&mut self) {
+        let h = self.performer.humanize;
+        let spread = [0.09, 0.12, 0.3, 0.06];
+        for (k, amount) in spread.into_iter().enumerate() {
+            let r = self.random();
+            self.performer.per_stroke[k] = 1.0 + amount * h * r;
+        }
+    }
+
+    fn pull_ticks(&self) -> u32 {
+        (PULL_S * f64::from(self.config.sample_rate)) as u32
+    }
+
+    fn snap_ticks(&self) -> u32 {
+        (SNAP_S * f64::from(self.config.sample_rate)) as u32
+    }
+
+    /// Bow speed and contact point (over the sounding length) the intent
+    /// asks for.
+    fn bow_goal(&self) -> (f64, f64) {
+        let p = &self.performer;
+        let b = &self.bowing;
+        let speed = b.speed.0 * (b.speed.1 / b.speed.0).powf(p.dynamic) * p.per_stroke[0];
+        let ordinary = b.beta.0 * (b.beta.1 / b.beta.0).powf(p.dynamic);
+        let beta = if p.contact <= 0.5 {
+            let t = p.contact / 0.5;
+            b.beta_tasto * (ordinary / b.beta_tasto).powf(t)
+        } else {
+            let t = (p.contact - 0.5) / 0.5;
+            ordinary * (b.beta_ponticello / ordinary).powf(t)
+        };
+        (speed, beta * p.per_stroke[3])
+    }
+
+    /// Bow force the intent asks for at `speed` and `beta`.
+    fn force_goal(&self, speed: f64, beta: f64) -> f64 {
+        let p = &self.performer;
+        let (lo, hi) = FORCE_DEPTH;
+        let (soft, medium, loud) = self.bowing.depth;
+        let dyn_clamped = p.dynamic.clamp(0.0, 1.0);
+        let mid = if dyn_clamped <= 0.6 {
+            soft + (medium - soft) * (dyn_clamped / 0.6)
+        } else {
+            medium + (loud - medium) * ((dyn_clamped - 0.6) / 0.4)
+        };
+        let depth = if p.color <= 0.5 {
+            lo + (mid - lo) * 2.0 * p.color
+        } else {
+            mid + (hi - mid) * (2.0 * p.color - 1.0)
+        };
+        let map = self.playability();
+        (map.force(beta, speed, depth) * p.per_stroke[1]).min(0.98 * map.max_force(beta, speed))
+    }
+
+    fn effective_start_share(&self) -> f64 {
+        let base = self.bowing.start(self.performer.technique);
+        let p = &self.performer;
+        if p.technique == Technique::Legato.index() && p.dynamic > 0.45 {
+            if self.config.family == StringFamily::Cello && p.note_string == 0 {
+                return base.min(0.38);
+            }
+            if self.config.family == StringFamily::Contrabass && p.note_hz < 68.0 {
+                let blend = ((68.0 - p.note_hz) / (68.0 - 41.0)).clamp(0.0, 1.0);
+                return base - (base - 0.34) * blend;
+            }
+        }
+        base
+    }
+
+    /// Plans the start of the stroke now beginning. The string stays stuck
+    /// to the hair until the hair has pulled it far enough aside for it to
+    /// break away, and the note has not begun until then: the arm sets off
+    /// with the small speed that brings that moment when the technique
+    /// wants it, and then gathers speed over the technique's rise time.
+    fn set_attack(&mut self) {
+        let (speed, beta) = self.bow_goal();
+        let (rise, swell, press) = match self.performer.technique {
+            2 => (ATTACK_RISE_S.2, 1.0 + MARCATO_SWELL, 1.0 + MARCATO_PRESS),
+            1 => (ATTACK_RISE_S.1, 1.0 + DETACHE_SWELL, 1.0 + DETACHE_PRESS),
+            _ => (ATTACK_RISE_S.0, 1.0, 1.0),
+        };
+        let playability = self.playability();
+        let start_share = self.effective_start_share();
+        let force_ceil = 0.90 * playability.max_force(beta, speed * swell);
+        let force = (self.force_goal(speed, beta) * start_share * press).min(force_ceil);
+        let p = &self.performer;
+        let spec = self.strings[p.note_string as usize].spec();
+        let sounding = p.note_ratio.clamp(0.05, 1.0) * spec.length_m;
+        let at = (beta * sounding).min(0.5 * sounding);
+        // How far aside the hair holds the string before it lets go.
+        let stiffness = spec.tension_n * sounding / (at * (sounding - at));
+        let hold_m = self.calibration.mu_static * force / stiffness;
+        let p = &mut self.performer;
+        p.catch_speed = (hold_m / ATTACK_WAIT_S * p.per_stroke[2]).min(start_share * speed);
+        p.attack_accel = (speed * swell / rise * p.per_stroke[2]).clamp(0.5, ATTACK_LIMIT);
+    }
+
+    /// String and length ratio for `midi`. `stopped` asks for a note under
+    /// a finger even where an open string has the pitch.
+    fn finger_note(&self, midi: f64, string: Option<usize>, stopped: bool) -> (usize, f64) {
+        let hz = midi_hz(midi);
+        let count = self.strings.len();
+        let open = |i: usize| self.strings[i].spec().f0_hz;
+        let is_open = |i: usize| (hz / open(i) - 1.0).abs() < 1e-6;
+        let s = match string {
+            Some(s) => s.min(count - 1),
+            None => {
+                let mut s = (0..count).rev().find(|&i| hz >= open(i) * 0.999_999).unwrap_or(0);
+                if stopped && is_open(s) && s > 0 {
+                    s -= 1;
+                }
+                s
+            }
+        };
+        if hz <= open(s) * 1.000_001 {
+            return (s, 1.0);
+        }
+        (s, self.stop_ratio_for(s, hz))
+    }
+
+    /// Length ratio at which string `s` under a firm finger has its first
+    /// partial at `hz`, the bridge, the finger pad and the string's
+    /// stiffness all counted.
+    pub fn stop_ratio_for(&self, s: usize, hz: f64) -> f64 {
+        let string = &self.strings[s];
+        let theta = std::f64::consts::TAU * hz / self.loop_rate;
+        let nut = string.nut_cells();
+        let (low, _) = string.stop_range();
+        let mut cells = (nut * string.spec().f0_hz / hz).max(low);
+        for _ in 0..16 {
+            let error = bowed_phase(string, &self.bridge, s, cells, cells < nut, theta);
+            cells = (cells + error / (2.0 * theta)).clamp(low, nut);
+        }
+        cells / nut
+    }
+
+    fn round_trip(&self, s: usize, cells: f64, theta: f64) -> Complex64 {
+        let string = &self.strings[s];
+        let alpha = (cells / string.nut_cells()).min(1.0);
+        let stopped = alpha < 1.0;
+        let reflection = self.bridge.reflection(s, alpha, theta);
+        string.loop_gain(cells, if stopped { 1.0 } else { 0.0 }, theta, reflection)
+    }
+
+    /// Takes note of the string and pitch now to be bowed.
+    fn aim(&mut self, s: usize, midi: f64, ratio: f64) {
+        let hz = midi_hz(midi);
+        let string = &self.strings[s];
+        let theta = std::f64::consts::TAU * hz / self.loop_rate;
+        let gain = self.round_trip(s, ratio * string.nut_cells(), theta);
+        let impedance = string.impedance();
+        let p = &mut self.performer;
+        p.note_string = s as u32;
+        p.note_hz = hz;
+        p.note_ratio = ratio;
+        p.impedance = impedance;
+        p.loss = (1.0 - gain.norm()).clamp(1e-4, 0.5);
+    }
+
+    /// One tick of the bow arm.
+    fn perform(&mut self) {
+        let rate = f64::from(self.config.sample_rate);
+        let dt = self.interval as f64 / rate;
+        let passed = self.interval as u64;
+        // The player's slow wander: speed, force, vibrato rate.
+        let h = self.performer.humanize;
+        if h > 0.0 {
+            let c = std::f64::consts::TAU * DRIFT_HZ * dt;
+            for k in 0..3 {
+                let r = self.random();
+                let d = &mut self.performer.drift[k];
+                *d += -c * *d + (2.0 * c).sqrt() * r;
+            }
+        }
+        if self.performer.stroke == STROKE
+            && self.performer.turning == TURN_STOPPING
+            && self.performer.speed.abs() <= self.performer.turn_accel * dt
+        {
+            // If dynamic grew dramatically since the stroke began (e.g. a pp -> ff
+            // messa di voce crescendo into a tied rebow), refresh stale pianissimo
+            // catch_speed and attack_accel so the hair never drags stuck under ff weight.
+            let (live_speed, _) = self.bow_goal();
+            if live_speed / ATTACK_RISE_S.0 > 1.5 * self.performer.attack_accel {
+                self.set_attack();
+            }
+        }
+        let (speed_goal, mut beta_goal) = self.bow_goal();
+        // True portamento shifts (> 15 ms, not 3 ms fingered slurs): lighten bow
+        // weight smoothly in a sine bell and widen contact point slightly so the
+        // sliding finger never knocks the bow out of Helmholtz lock.
+        let active_s = (self.performer.note_string as usize).min(self.strings.len().saturating_sub(1));
+        let port_hand = self.hands[active_s];
+        let portamento_bell = if port_hand.glide_left > 0
+            && port_hand.glide_len > (0.015 * rate) as u32
+        {
+            let progress = (1.0 - f64::from(port_hand.glide_left) / f64::from(port_hand.glide_len.max(1)))
+                .clamp(0.0, 1.0);
+            (std::f64::consts::PI * progress).sin()
+        } else {
+            0.0
+        };
+        if portamento_bell > 0.0 {
+            beta_goal *= 1.0 + 0.08 * portamento_bell;
+        }
+        let force_goal = self.force_goal(speed_goal, beta_goal);
+        let start_share = self.effective_start_share();
+        // Fastest the bow may gather speed per newton it bears, for the
+        // string to keep letting go once a period.
+        let playability = self.playability();
+        let follow = playability.attack_acceleration(beta_goal, 1.0, ATTACK_PERIODS);
+        let hair_m = self.stick_params.hair_length_m;
+        let p = &mut self.performer;
+        p.vibrato_age += passed;
+        let vib_scale = 1.0 + h.min(1.0) * self.vibrato_rate_bias + 0.04 * h * p.drift[2];
+        p.vibrato_phase += std::f64::consts::TAU * p.vibrato_rate * vib_scale * dt;
+        if p.vibrato_phase > std::f64::consts::TAU {
+            p.vibrato_phase -= std::f64::consts::TAU;
+        }
+        let age = p.age as f64 * dt;
+        p.age += 1;
+        match p.stroke {
+            STROKE => {
+                // Accents: marcato bites and lets go, detache swells a little.
+                let (swell, press) = match p.technique {
+                    2 => (
+                        1.0 + MARCATO_SWELL * (-age / MARCATO_S).exp(),
+                        1.0 + MARCATO_PRESS * (-age / MARCATO_S).exp(),
+                    ),
+                    1 => (
+                        1.0 + DETACHE_SWELL * (-age / DETACHE_S).exp(),
+                        1.0 + DETACHE_PRESS * (-age / DETACHE_S).exp(),
+                    ),
+                    _ => (1.0, 1.0),
+                };
+                let wander = 1.0 + 0.015 * h * p.drift[0];
+                let mut want = p.direction * speed_goal * swell * wander;
+                let mut accel = if p.arrived == 1 {
+                    FOLLOW_ACCEL
+                } else {
+                    p.attack_accel
+                        .min((follow * p.force * p.per_stroke[2]).max(ATTACK_FLOOR))
+                };
+                if p.turning == TURN_STOPPING {
+                    // Slow to a stop, then set off the other way.
+                    want = 0.0;
+                    accel = p.turn_accel;
+                    if p.speed.abs() <= accel * dt {
+                        p.turning = TURN_LEAVING;
+                        p.direction = -p.direction;
+                        p.speed = p.direction * p.catch_speed;
+                        p.arrived = 0;
+                        p.age = 0;
+                    }
+                }
+                let step = (want - p.speed).clamp(-accel * dt, accel * dt);
+                p.speed += step;
+                if p.turning != TURN_STOPPING && (want - p.speed).abs() < 1e-9 {
+                    p.arrived = 1;
+                    p.turning = 0;
+                }
+                // The force a string bears grows with the speed of the bow:
+                // a bow that is only setting off rides lightly. A bow that
+                // turns on a sounding string keeps most of its weight on it
+                // while it stops, and all of it as it sets off again: the
+                // hair has to take hold of a string that is still swinging
+                // the old way round.
+                let stop_share = TURN_SHARE_SOFT
+                    + (TURN_SHARE_LOUD - TURN_SHARE_SOFT)
+                        * ((p.dynamic - 0.60) / 0.15).clamp(0.0, 1.0);
+                let share = (p.speed.abs() / speed_goal).max(match p.turning {
+                    TURN_STOPPING => stop_share,
+                    TURN_LEAVING => 1.0,
+                    _ => start_share,
+                });
+                let port_force_scale = 1.0 - 0.28 * portamento_bell;
+                let mut force = force_goal * share * press * port_force_scale * (1.0 + 0.03 * h * p.drift[1]);
+                if press > 1.001 || p.color > 0.72 {
+                    let cap_ratio = if press > 1.001 { 0.90 } else { 0.96 };
+                    let eff_speed = p.speed.abs().max(0.28 * speed_goal);
+                    let force_ceil = cap_ratio * playability.max_force(beta_goal, eff_speed);
+                    force = force.min(force_ceil);
+                }
+                if p.turning == TURN_LEAVING
+                    && let Some((scale, soft_floor)) = self.bowing.turn_leave_cap
+                {
+                    let loud = ((p.dynamic - 0.60) / 0.15).clamp(0.0, 1.0);
+                    let floor = soft_floor + (0.30 - soft_floor) * loud;
+                    let ceiling =
+                        scale * playability.max_force(beta_goal, p.speed.abs().max(floor * speed_goal));
+                    force = force.min(ceiling);
+                }
+                // Coax heavy sub-68 Hz wound strings (Cello C2, Contrabass A1/E1/D1/C1)
+                // gently into Helmholtz lock without disturbing Contrabass D2 (73.4 Hz).
+                let low_blend = ((68.0 - p.note_hz) / (68.0 - 41.0)).clamp(0.0, 1.0);
+                let force_tau_s = FORCE_TAU_S + (LOW_FORCE_TAU_S - FORCE_TAU_S) * low_blend;
+                p.force += (force - p.force) * (dt / force_tau_s).min(1.0);
+                p.beta += (beta_goal * p.note_ratio - p.beta) * (dt / BETA_TAU_S).min(1.0);
+                let cross = dt / CROSSING_S;
+                p.string_angle += (p.angle_goal - p.string_angle).clamp(-cross, cross);
+                p.grip = 1.0;
+            }
+            LIFTING => {
+                p.force += (LIFT_FORCE - p.force) * (dt / LIFT_TAU_S).min(1.0);
+                // Keep horizontal bow motion smooth while hair is still lifting off
+                // the string (no braking scrape or sympathetic damping), then decelerate
+                // cleanly once airborne.
+                let speed_tau = if p.normal > 0.0 { 0.20 } else { 0.08 };
+                p.speed -= p.speed * (dt / speed_tau).min(1.0);
+                if p.normal == 0.0 && age > 0.1 {
+                    p.stroke = IDLE;
+                    p.speed = 0.0;
+                }
+            }
+            THROWN => {
+                if p.wood == 0 && p.note_hz < 180.0 {
+                    // Low-string brushed spiccato: bow sweeps at full speed with
+                    // clean Schelleng-capped weight for ~2.1 periods, then lifts
+                    // crisply into free woody ring without sub-F_min drag or drop-slam.
+                    let brush_s = (2.1 / p.note_hz.max(35.0)).clamp(0.036, 0.056);
+                    let want = p.direction * speed_goal * (0.95 + 0.12 * p.dynamic);
+                    p.speed += (want - p.speed).clamp(-FOLLOW_ACCEL * dt, FOLLOW_ACCEL * dt);
+                    let target_f = (0.78 * force_goal)
+                        .min(0.80 * playability.max_force(beta_goal, p.speed.abs().max(0.6 * speed_goal)));
+                    p.force += (target_f - p.force) * (dt / FORCE_TAU_S).min(1.0);
+                    if age >= brush_s {
+                        p.stroke = LIFTING;
+                        p.age = 0;
+                        p.grip = 0.6;
+                    }
+                } else {
+                    // The hand lets the stick fall and catches it on the way up.
+                    if p.normal > 0.0 {
+                        p.touched = 1;
+                    } else if p.touched == 1 {
+                        p.stroke = LIFTING;
+                        p.age = 0;
+                        p.grip = 0.6;
+                    }
+                }
+            }
+            _ => {
+                p.force = LIFT_FORCE;
+                p.speed = 0.0;
+            }
+        }
+        p.bow_point = (p.bow_point + p.speed * dt / hair_m).clamp(0.04, 0.96);
+    }
+}
+
+/// A bow turn inside a note: the time the bow takes to stop, and the share
+/// of its force it keeps on the string while it does. The string follows a
+/// slowing bow only over several of its periods, so a low note is turned
+/// more slowly: over `TURN_PERIODS` periods, between `TURN_S.0` and
+/// `TURN_S.1`. Picked from the time the string takes to settle into its
+/// motion the other way round after loud turns on the four families, and
+/// from the dip the turn leaves in the sound.
+const TURN_S_SOFT: (f64, f64) = (0.022, 0.060);
+const TURN_S_LOUD: (f64, f64) = (0.025, 0.065);
+const TURN_PERIODS: f64 = 6.0;
+const TURN_SHARE_SOFT: f64 = 0.48;
+const TURN_SHARE_LOUD: f64 = 0.60;
+
+fn turn_time(note_hz: f64, dynamic: f64) -> f64 {
+    let loud = ((dynamic - 0.60) / 0.15).clamp(0.0, 1.0);
+    let lo = TURN_S_SOFT.0 + (TURN_S_LOUD.0 - TURN_S_SOFT.0) * loud;
+    let hi = TURN_S_SOFT.1 + (TURN_S_LOUD.1 - TURN_S_SOFT.1) * loud;
+    (TURN_PERIODS / note_hz).clamp(lo, hi)
+}
+/// `Performer::turning`: the bow is slowing to a stop; it has turned and is
+/// gathering speed the other way.
+const TURN_STOPPING: u32 = 1;
+const TURN_LEAVING: u32 = 2;
+const SLUR_S: f64 = 0.003;
+const PRESSURE_LAND_S: f64 = 0.0005;
+const PRESSURE_LIFT_S: f64 = 0.003;
+const MUTE_TAU_S: f64 = 0.005;
+const TAKE_NOTCH_S: f64 = 0.004;
+const TAP_S: f64 = 0.0015;
+const PULL_S: f64 = 0.012;
+const LET_GO_S: f64 = 0.0004;
+const SNAP_S: f64 = 0.5;
+const PLUCK_HOLD: f64 = 6.0;
+/// [`Hand::own`] of the string the bow is on.
+const OWN_BOW: u32 = u32::MAX;
+/// Time a plucked string is the pluck's, s: long enough for the note to
+/// have rung out.
+const PLUCK_RING_S: f64 = 6.0;
+/// Time a string the player has let go takes to come down to listening, s.
+const LET_GO_NOTCH_S: f64 = 0.5;
+const VIBRATO_DELAY_S: f64 = 0.04;
+const VIBRATO_SWELL_S: f64 = 0.15;
+const DRIFT_HZ: f64 = 1.0;
+const FOLLOW_ACCEL: f64 = 20.0;
+const ATTACK_LIMIT: f64 = 60.0;
+const FORCE_TAU_S: f64 = 0.008;
+const LOW_FORCE_TAU_S: f64 = 0.022;
+const BETA_TAU_S: f64 = 0.03;
+const LIFT_TAU_S: f64 = 0.010;
+const CROSSING_S: f64 = 0.035;
+/// Where in the force wedge the airy and the pressed colours sit; the
+/// ordinary one sits where the dynamic puts it ([`Bowing::depth`]), and the
+/// colours between lie on the two straight lines through the three.
+const FORCE_DEPTH: (f64, f64) = (0.06, 0.88);
+/// Time from the start of a stroke to the string's first release, and the
+/// time the bow of a legato, a detache and a marcato stroke takes to reach
+/// its speed where the string lets it, s.
+const ATTACK_WAIT_S: f64 = 0.003;
+const ATTACK_RISE_S: (f64, f64, f64) = (0.045, 0.035, 0.025);
+/// Periods from the first slip to regular slipping that the fastest clean
+/// attack takes: what sets how fast the bow may gather speed under a force.
+/// Picked from the share of notes that let go once a period inside 150 ms,
+/// over three octaves of each family from pianissimo to fortissimo.
+const ATTACK_PERIODS: f64 = 7.0;
+/// Slowest the bow ever gathers speed, m/s^2.
+const ATTACK_FLOOR: f64 = 0.3;
+/// Marcato: how much faster and heavier the bow starts, and how long the
+/// bite lasts, s.
+const MARCATO_SWELL: f64 = 1.8;
+const MARCATO_PRESS: f64 = 0.9;
+const MARCATO_S: f64 = 0.11;
+const DETACHE_SWELL: f64 = 0.25;
+const DETACHE_PRESS: f64 = 0.1;
+const DETACHE_S: f64 = 0.05;
+const REFLEX_TAU_S: f64 = 0.03;
+const REFLEX_SLEW_PER_S: f64 = 4.0;
+const REFLEX_DEPTH: f64 = 0.7;
+
+impl State for PlayerInstrument {
+    const SIZE: usize = 0;
+
+    fn bytes(&self) -> usize {
+        8 + self.rosin.bytes()
+            + self.strings.bytes()
+            + self.bridge.bytes()
+            + self.decimator.bytes()
+            + self.corpus.bytes()
+            + Performer::SIZE
+            + self.hands.bytes()
+            + self.drives.bytes()
+            + self.targets.bytes()
+            + self.rates.bytes()
+            + self.diagnostics.bytes()
+    }
+
+    fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
+        w.write_u64(self.identity())?;
+        self.rosin.encode(w)?;
+        self.strings.encode(w)?;
+        self.bridge.encode(w)?;
+        self.decimator.encode(w)?;
+        self.corpus.encode(w)?;
+        self.performer.encode(w)?;
+        self.hands.encode(w)?;
+        self.drives.encode(w)?;
+        self.targets.encode(w)?;
+        self.rates.encode(w)?;
+        self.diagnostics.encode(w)?;
+        Ok(())
+    }
+
+    fn decode(&mut self, r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError> {
+        if r.read_u64()? != self.identity() {
+            return Err(SnapshotError::CorruptPayload);
+        }
+        self.rosin.decode(r)?;
+        self.strings.decode(r)?;
+        self.bridge.decode(r)?;
+        self.decimator.decode(r)?;
+        self.corpus.decode(r)?;
+        self.performer.decode(r)?;
+        self.hands.decode(r)?;
+        self.drives.decode(r)?;
+        self.targets.decode(r)?;
+        self.rates.decode(r)?;
+        for ((at, drive), rate) in self.pace.iter_mut().zip(&self.drives).zip(&self.rates) {
+            *at = pace(drive, rate);
+        }
+        self.diagnostics.decode(r)?;
+        self.bridge.restore(1e-3 * self.performer.mute_grams);
+        Ok(())
+    }
+}
+
+impl SnapshotBlob for PlayerInstrument {
+    fn snapshot_byte_len(&self) -> usize {
+        10 + self.bytes()
+    }
+
+    fn write_snapshot(&self, sample_rate: u32, dst: &mut [u8]) -> Result<usize, SnapshotError> {
+        let mut w = SnapshotWriter::new(dst);
+        w.write_header(SNAPSHOT_MAGIC, SNAPSHOT_VERSION, sample_rate)?;
+        self.encode(&mut w)?;
+        Ok(w.position())
+    }
+
+    fn read_snapshot(&mut self, sample_rate: u32, src: &[u8]) -> Result<(), SnapshotError> {
+        let mut r = SnapshotReader::new(src);
+        r.read_header(SNAPSHOT_MAGIC, SNAPSHOT_VERSION, sample_rate)?;
+        if src.len() != self.snapshot_byte_len() {
+            return Err(SnapshotError::CorruptPayload);
+        }
+        self.decode(&mut r)
+    }
+}
+
+impl PlayerInstrument {
+    /// What a snapshot must have been taken from to be restored here.
+    fn identity(&self) -> u64 {
+        let c = &self.config;
+        let mut stream = SeedStream::new(
+            c.instrument_seed ^ c.player_seed.rotate_left(17),
+            u64::from(c.sample_rate)
+                ^ (u64::from(c.tier.index()) << 32)
+                ^ (u64::from(c.friction.index()) << 36)
+                ^ ((self.strings.len() as u64) << 40)
+                ^ ((self.calibration.in_loop.len() as u64) << 44)
+                ^ ((c.family as u64) << 52),
+        );
+        stream.next_u64()
+    }
+}
+
+/// A section: up to sixteen players, each with an instrument and hands of
+/// their own, summed. A player of a section is the same player alone: with
+/// the others silent the section's output is that player's, bit for bit.
+#[derive(Clone, Debug)]
+pub struct StringInstrumentBank {
+    players: Vec<PlayerInstrument>,
+    playing: Vec<bool>,
+    scratch: [Vec<f32>; 2],
+}
+
+const BANK_BLOCK: usize = 256;
+
+impl StringInstrumentBank {
+    /// The configuration of player `index` of the section `base` describes.
+    /// Player 0 keeps the base's seeds.
+    pub fn player_config(base: PlayerConfig, index: usize) -> PlayerConfig {
+        if index == 0 {
+            return base;
+        }
+        PlayerConfig {
+            instrument_seed: SeedStream::new(base.instrument_seed, 100 + index as u64).next_u64() | 1,
+            player_seed: SeedStream::new(base.player_seed, 200 + index as u64).next_u64() | 1,
+            ..base
+        }
+    }
+
+    /// A section of `players` (1 to 16) around `base`.
+    pub fn new(base: PlayerConfig, players: usize) -> Self {
+        let players = players.clamp(1, 16);
+        Self {
+            players: (0..players)
+                .map(|k| PlayerInstrument::new(Self::player_config(base, k)))
+                .collect(),
+            playing: vec![true; players],
+            scratch: [vec![0.0; BANK_BLOCK], vec![0.0; BANK_BLOCK]],
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.players.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.players.is_empty()
+    }
+
+    pub fn player(&mut self, index: usize) -> &mut PlayerInstrument {
+        &mut self.players[index]
+    }
+
+    pub fn players(&mut self) -> &mut [PlayerInstrument] {
+        &mut self.players
+    }
+
+    pub fn players_slice(&self) -> &[PlayerInstrument] {
+        &self.players
+    }
+
+    pub fn reset(&mut self) {
+        for player in &mut self.players {
+            player.reset();
+        }
+        self.playing.fill(true);
+    }
+
+    /// Seats (`true`) or sends out a player. A player who is out is not
+    /// rendered and keeps their state.
+    pub fn set_playing(&mut self, index: usize, playing: bool) {
+        self.playing[index] = playing;
+    }
+
+    pub fn diagnostics(&self) -> Diagnostics {
+        let mut total = Diagnostics::default();
+        for player in &self.players {
+            let d = player.diagnostics();
+            total.residual_violations += d.residual_violations;
+            total.fallback_activations += d.fallback_activations;
+            total.non_finite_resets += d.non_finite_resets;
+        }
+        total
+    }
+
+    /// Renders the sum of the seated players.
+    pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let [scratch_l, scratch_r] = &mut self.scratch;
+        for (left, right) in left.chunks_mut(BANK_BLOCK).zip(right.chunks_mut(BANK_BLOCK)) {
+            let mut first = true;
+            for (player, _) in self.players.iter_mut().zip(&self.playing).filter(|(_, on)| **on) {
+                if first {
+                    player.process(left, right);
+                    first = false;
+                } else {
+                    let n = left.len();
+                    player.process(&mut scratch_l[..n], &mut scratch_r[..n]);
+                    for (out, x) in left.iter_mut().zip(&scratch_l[..n]) {
+                        *out += x;
+                    }
+                    for (out, x) in right.iter_mut().zip(&scratch_r[..n]) {
+                        *out += x;
+                    }
+                }
+            }
+            if first {
+                left.fill(0.0);
+                right.fill(0.0);
+            }
+        }
+    }
+}

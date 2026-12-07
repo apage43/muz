@@ -4,7 +4,9 @@
 use crate::check_report::MetricRow;
 use crate::errors::compile_failed;
 use anyhow::Result;
-use muz_perform::{PerformedPart, PerformedTone, lower_part_performed};
+use muz_perform::{
+    PerformedPart, PerformedTone, lower_part_performed_for, string_target_for_device,
+};
 use muz_score::{
     CompiledWorkspace, PartPerformanceData, PartScore,
     perf_meta::{ExpressCurve, TonePerformanceMeta, VocalNoteMeta},
@@ -209,11 +211,21 @@ pub(crate) fn perform_parts(ws: &CompiledWorkspace) -> Result<BTreeMap<String, P
     ws.parts
         .iter()
         .map(|(part_id, part)| {
-            let performed =
-                lower_part_performed(part, ws.part_performance.get(part_id), &ws.topology.spine)
-                    .map_err(|e| {
-                        compile_failed(format!("failed to perform part `{part_id}`: {e}"))
-                    })?;
+            let string_target = ws
+                .topology
+                .tracks
+                .iter()
+                .find(|tr| tr.part_id.as_deref() == Some(part_id.as_str()))
+                .and_then(|tr| tr.instrument_node)
+                .and_then(|nid| ws.topology.devices.iter().find(|d| d.node_id == nid))
+                .and_then(string_target_for_device);
+            let performed = lower_part_performed_for(
+                part,
+                ws.part_performance.get(part_id),
+                &ws.topology.spine,
+                string_target,
+            )
+            .map_err(|e| compile_failed(format!("failed to perform part `{part_id}`: {e}")))?;
             Ok((part_id.clone(), performed))
         })
         .collect()

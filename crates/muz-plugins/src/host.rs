@@ -2277,6 +2277,12 @@ impl Translator {
                 voice_slot,
                 param,
                 value,
+            }
+            | GestureKind::VoiceExpressionRamp {
+                voice_slot,
+                param,
+                target: value,
+                ..
             } => {
                 let voice = self.voices[index(voice_slot)];
                 if !voice.active || !value.is_finite() {
@@ -2340,6 +2346,7 @@ impl Translator {
             GestureKind::ControlChange { cc, value } => self.control_change(offset, cc, value),
             GestureKind::PitchBend { semitones } => self.pitch_bend(offset, semitones),
             GestureKind::Keyswitch { key } => self.keyswitch(offset, key),
+            GestureKind::StringTechniqueSet { .. } | GestureKind::StringLaneRamp { .. } => {}
         }
     }
 }

@@ -1,0 +1,64 @@
+// Benchmark Étude 6: Solo Contrabass — Scherzo & Deep Extension
+// Exercises low-register transient speaking, snap collisions, harmonics, and C1 extension:
+//   1. Nimble low `E1..G2` *spiccato* across heavy wound strings
+//   2. Ordinary `@pizz` and *Bartók* `@snap` fingerboard-slap grooves
+//   3. Thumb-position natural harmonics (`@harm(2..4)`) on G2 and D2 strings
+//   4. Sustained deep *arco* descending to the 5th-string low `C1` extension
+
+piece etude_06_contrabass_scherzo
+
+use "std/strings.mz" as strings
+
+tail 3.2s
+meter 6/8
+tempo 108bpm, thumb_harmonics#1: 84bpm, deep_arco_finale#1: 72bpm
+key E minor
+form low_spiccato:4 snap_pizz_grooves:4 thumb_harmonics:4 deep_arco_finale:4
+
+part bass in low_spiccato : Poly {
+  score {
+    | e1:e@down@spiccato@mf g1:e@up@spiccato b1:e@down@spiccato e2:e@up@spiccato b1:e@down@spiccato g1:e@up@spiccato |
+    | a1:e@down@spiccato@mf c2:e@up@spiccato e2:e@down@spiccato g2:e@up@spiccato e2:e@down@spiccato c2:e@up@spiccato |
+    | d2:e@down@spiccato@f b1:e@up@spiccato g1:e@down@spiccato a1:e@up@spiccato f#1:e@down@spiccato g1:e@up@spiccato |
+    | e1:q@down@staccato@f r:e b1:q@up@staccato@mf r:e |
+  }
+}
+
+part bass in snap_pizz_grooves : Poly {
+  score {
+    | e1:q@pizz@f r:e e1:e@snap@ff g1:e@pizz@mf b1:e@pizz |
+    | a1:q@pizz@f r:e a1:e@snap@ff d2:e@pizz@mf c2:e@pizz |
+    | b1:e@pizz@mf g1:e@pizz e1:e@snap@ff d2:e@pizz@f b1:e@pizz a1:e@pizz |
+    | e1:q.@snap@ff r:q. |
+  }
+}
+
+part bass in thumb_harmonics : Poly {
+  score {
+    | g3:q.@down@harm(2)@sul_g@p d4:q.@up@harm(3)@sul_g@mp |
+    | g4:q.@down@harm(4)@sul_g@p d3:q.@up@harm(2)@sul_d@pp |
+    | a3:q.@down@harm(3)@sul_d@mp g3:q.@up@harm(2)@sul_g@p |
+    | g4:h.@down@harm(4)@sul_g@pp |
+  }
+}
+
+part bass in deep_arco_finale : Poly {
+  score {
+    | e1:h.@down@open@f |
+    | d1:q.@up@sul_c@f c1:q.@down@sul_c@ff |
+    | (b1:q.@up@mf a1:q.@mf) |
+    | e1:h.@down@open@ff |
+  }
+}
+
+bus hall = [strings.scoring_hall(rt60_s = 2.0, room_size = 1.0)] -> master @ -15dB
+
+track bass_trk = bass -> strings.solo_bass(
+  profile = strings.profiles.solo_virtuoso,
+  tier = "standard"
+)
+  -> [strings.scoring_stage("solo_bass", spot_mix = 0.68, tree_mix = 0.34, early_mix = 0.26)]
+  -> master @ -2.0dB, sends = { hall: -11dB }
+
+check bass_trk: range(C1..G4)
+check master: true_peak(< -1.0dBTP)

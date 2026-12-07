@@ -1,0 +1,69 @@
+// Benchmark Étude 4: Solo Cello — Polyphony, Bariolage & Pluck/Catch
+// Exercises multi-string persistent polyphony and unilateral fingerboard collision:
+//   1. *Bariolage* oscillating between open and stopped unisons under one bow
+//   2. Sustained unequal double stops sharing one player's single bow
+//   3. Rolled triple and quadruple stops across curved bridge geometry
+//   4. Ordinary `@pizz`, left-hand `@lh_pizz`, *Bartók* `@snap`, and immediate arco catch
+
+piece etude_04_cello_polyphony_and_pluck
+
+use "std/strings.mz" as strings
+
+tail 2.8s
+meter 4/4
+tempo 78bpm
+key C major
+form bariolage:4 double_stops:4 triple_quad_chords:4 pluck_and_catch:4
+
+part cello in bariolage : Poly {
+  score {
+    | (a3:s@down@open@mf a3:s@sul_d d3:s@open a3:s@sul_d a3:s@open a3:s@sul_d d3:s@open a3:s@sul_d) (a3:s@up@open a3:s@sul_d e3:s@sul_d a3:s@sul_d a3:s@open a3:s@sul_d f3:s@sul_d a3:s@sul_d) |
+    | (a3:s@down@open@f g3:s@sul_d d3:s@open g3:s@sul_d a3:s@open f3:s@sul_d d3:s@open f3:s@sul_d) (a3:s@up@open e3:s@sul_d d3:s@open e3:s@sul_d a3:s@open d3:s@open g2:s@open d3:s@open) |
+    | (d3:s@down@open@mp d3:s@sul_g g2:s@open d3:s@sul_g d3:s@open d3:s@sul_g a2:s@sul_g d3:s@sul_g) (d3:s@up@open b2:s@sul_g g2:s@open b2:s@sul_g d3:s@open c3:s@sul_g d3:s@open e3:s@sul_d) |
+    | (d3:q@down@open@mf g3:q@sul_d) a3:h@up@open@mf |
+  }
+}
+
+let ds_low = score {
+  | c2:w@down@open@mf |
+  | g2:w@up@open@mf |
+  | c2:h@down@open@mp g2:h@up@open@mp |
+  | c2:w@down@open@mf |
+}
+
+let ds_high = score {
+  | (g2:h@mf a2:q b2:q) |
+  | (d3:h@mf e3:q f3:q) |
+  | (e3:q@mp d3:q c3:q b2:q) |
+  | e3:w@mf |
+}
+
+part cello in double_stops : Poly = stack(ds_low, ds_high)
+
+part cello in triple_quad_chords : Poly {
+  score {
+    | [c2 g2 e3]:h@down@f r:q [g2 d3 b3]:q@up@mf |
+    | [c2 g2 e3 c4]:h@down@ff [f2 c3 a3]:h@up@f |
+    | [d2 a2 f3]:h@down@f [g2 d3 b3]:h@up@f |
+    | [c2 g2 e3 c4]:h.@down@ff r:q |
+  }
+  with strum(up 22ms)
+}
+
+part cello in pluck_and_catch : Poly {
+  score {
+    | c2:q@pizz@mf g2:q@pizz d3:q@pizz a3:q@lh_pizz@mp |
+    | g2:q@pizz@f c3:q@lh_pizz@mf g2:q@snap@ff r:q |
+    | c2:q@snap@ff g2:q@pizz@f d3:h@down@detache@f |
+    | d3:q@pizz@f d3:h.@down@marcato@ff |
+  }
+}
+
+bus hall = [strings.scoring_hall(rt60_s = 1.9, room_size = 0.95)] -> master @ -14dB
+
+track cello_trk = cello -> strings.solo_cello(profile = strings.profiles.solo_virtuoso, tier = "standard")
+  -> [strings.scoring_stage("solo_cello", spot_mix = 0.65, tree_mix = 0.35, early_mix = 0.28)]
+  -> master @ -2.0dB, sends = { hall: -10dB }
+
+check cello_trk: range(C2..C4)
+check master: true_peak(< -1.0dBTP)

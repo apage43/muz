@@ -26,10 +26,11 @@ fn context(type_id: &str, param: &str) -> Vec<(&'static str, f32)> {
         ("fx.morph_filter", "stereo_offset") => vec![("preset", 0.), ("morph", 0.5)],
         ("fx.stereo", "mono_below_hz") => vec![("width", 2.)],
         ("fx.envelope_filter", "attack_ms" | "release_ms") => vec![("sensitivity", 4.)],
-        ("synth.bowed_string", "ensemble_spread" | "ensemble_detune" | "ensemble_timing_ms") => {
-            vec![("ensemble_size", 4.)]
-        }
-        ("synth.bowed_string", "seed") => vec![("ensemble_size", 4.)],
+        (
+            "synth.string_instrument",
+            "ensemble_spread" | "ensemble_detune" | "ensemble_timing_ms",
+        ) => vec![("players", 4.)],
+        ("synth.string_instrument", "reflex_assist") => vec![("color", 0.0)],
         // A zero-depth vibrato has no rate to hear.
         ("sampler.clean_strat", "vibrato_hz") => vec![("vibrato_semitones", 0.5)],
         // The hall tail is muted by default.
@@ -66,7 +67,7 @@ fn events(type_id: &str, param: &str) -> Vec<GestureEvent> {
             },
         )],
         // `glide_ms` times a glide that does not give its own length.
-        ("synth.bowed_string", "glide_ms") => vec![at(
+        ("synth.string_instrument", "glide_ms") => vec![at(
             3_000,
             GestureKind::NoteGlide {
                 voice_slot: 0,

@@ -6,7 +6,9 @@ use crate::vocals::{CANONICAL_VOCAL_SAMPLE_RATE, build_vocal_synth_requests, voc
 use crate::{PluginFailure, RenderError, RenderWarning, asset_source_digest, total_piece_frames};
 use muz_graph::{AuditionCache, GraphExecutor};
 use muz_kernels::{GainKernel, UnansweredNotes, instantiate_kernel_with_report};
-use muz_perform::{GestureSchedule, PerformedPart, lower_part_performed};
+use muz_perform::{
+    GestureSchedule, PerformedPart, lower_part_performed_for, string_target_for_device,
+};
 use muz_plugins::vocal_runner::{
     VocalFallbackPolicy, VocalRenderOutput, mix_vocal_renders, synthesize_vocals_builtin,
     synthesize_vocals_cached_or_preview_for_piece, synthesize_vocals_for_piece,
@@ -372,8 +374,17 @@ impl PreparedRender {
             if let (Some(part_id), Some(node)) = (&tr.part_id, tr.instrument_node)
                 && let Some(part) = ws.parts.get(part_id)
             {
-                match lower_part_performed(part, ws.part_performance.get(part_id), &topology.spine)
-                {
+                let string_target = topology
+                    .devices
+                    .iter()
+                    .find(|d| d.node_id == node)
+                    .and_then(string_target_for_device);
+                match lower_part_performed_for(
+                    part,
+                    ws.part_performance.get(part_id),
+                    &topology.spine,
+                    string_target,
+                ) {
                     Ok(part_performed) => {
                         performed.insert(node, part_performed);
                     }

@@ -235,7 +235,7 @@ fn keyswitches_on_instruments_without_that_articulation() {
              track t = p -> {device} -> master\n"
         )
     };
-    let bowed = |key| coverage(&compile(dir.path(), &src("synth.bowed_string()", key)));
+    let bowed = |key| coverage(&compile(dir.path(), &src("synth.string_instrument()", key)));
     assert_eq!(bowed(28), []);
     let issues = bowed(40);
     assert_eq!(issues.len(), 1, "{issues:#?}");

@@ -1,7 +1,10 @@
 //! Deterministic static and acoustic verification gates (`muz-gates`):
 //! embedded CMUdict prosody/slur alignment, variable-speed `sample.overrun`
 //! pitch-integral checks, sampler zone coverage, BS.1770 LUFS/LRA, 4x true-peak,
-//! 1/3-octave LTAS, M/S correlation, and stem-null verification.
+//! 1/3-octave LTAS, M/S correlation, and stem-null verification. [`strings`]
+//! measures bowed and plucked string renders against solo-grade targets, and
+//! [`string_oracle`] is the offline stiff-string reference they are checked
+//! with.
 //!
 //! Every declared rule yields a metric: a measurement judged against the bound
 //! that was written, or a record of why it could not be measured. Nothing is
@@ -11,9 +14,12 @@
 //! in `muz-cli` and `docs/`.
 
 pub mod acoustic;
+pub mod phys_lint;
 pub mod presentation;
 pub mod prosody;
 mod samples;
+pub mod string_oracle;
+pub mod strings;
 mod zones;
 
 pub use acoustic::{AudioMeasurements, DB_FLOOR, FrameCountMismatch, stem_null_diff_db};

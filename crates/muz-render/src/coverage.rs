@@ -6,7 +6,9 @@
 //! render can name the keyswitch behind notes that went silent.
 
 use muz_kernels::{EXPRESSION_LANES, InstrumentProfile, instrument_profile};
-use muz_perform::{PerformedPart, lower_part_performed, lower_performed_to_gestures};
+use muz_perform::{
+    PerformedPart, lower_part_performed_for, lower_performed_to_gestures, string_target_for_device,
+};
 use muz_score::CompiledWorkspace;
 use muz_types::DiagCode;
 use muz_types::{FormSpine, GestureKind, NodeId, SessionTopology};
@@ -188,13 +190,20 @@ pub fn instrument_coverage(
         .iter()
         .filter_map(|track| {
             let part = ws.parts.get(track.part_id.as_deref()?)?;
-            let performed = lower_part_performed(
+            let node = track.instrument_node?;
+            let string_target = topology
+                .devices
+                .iter()
+                .find(|d| d.node_id == node)
+                .and_then(string_target_for_device);
+            let performed = lower_part_performed_for(
                 part,
                 ws.part_performance.get(&part.part_id),
                 &topology.spine,
+                string_target,
             )
             .ok()?;
-            Some((track.instrument_node?, performed))
+            Some((node, performed))
         })
         .collect();
     coverage(ws, topology, &performed).issues

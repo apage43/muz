@@ -7189,7 +7189,7 @@ impl Evaluator {
 
         let mut bar_number = 0usize;
         // Grace notes waiting for the note or chord they lead into.
-        let mut graces: Vec<(&[GlidingPitch], EvalNoteAnn, bool)> = Vec::new();
+        let mut graces: Vec<(&[GlidingPitch], Vec<EvalNoteAnn>, bool)> = Vec::new();
         // An open `@<` / `@>`: where it starts, its starting level, and the first
         // note it reaches.
         let mut hairpin: Option<(i64, f32, usize)> = None;
@@ -7266,10 +7266,23 @@ impl Evaluator {
                                     locals,
                                     frame,
                                 )?;
+                                let mut tone_anns = Vec::with_capacity(pitches.len());
+                                for gp in pitches {
+                                    let mut per = ann.clone();
+                                    if !gp.annotations.is_empty() {
+                                        self.apply_note_annotations(
+                                            &mut per,
+                                            &gp.annotations,
+                                            locals,
+                                            frame,
+                                        )?;
+                                    }
+                                    tone_anns.push(per);
+                                }
                                 if grace {
                                     // A grace note takes no time and leaves the
                                     // running duration and level alone.
-                                    graces.push((pitches, ann, in_slur || slur_start));
+                                    graces.push((pitches, tone_anns, in_slur || slur_start));
                                     if slur_start {
                                         in_slur = true;
                                     }
@@ -7301,7 +7314,7 @@ impl Evaluator {
                                     pitches,
                                     cursor + stolen,
                                     current_dur - stolen,
-                                    &ann,
+                                    &tone_anns,
                                     in_slur,
                                     &mut notes,
                                 );
@@ -7423,7 +7436,7 @@ impl Evaluator {
     /// take at most half of that note.
     fn flush_graces(
         &mut self,
-        graces: &mut Vec<(&[GlidingPitch], EvalNoteAnn, bool)>,
+        graces: &mut Vec<(&[GlidingPitch], Vec<EvalNoteAnn>, bool)>,
         at: i64,
         room: Option<i64>,
         notes: &mut Vec<PatternNote>,
@@ -7436,9 +7449,16 @@ impl Evaluator {
             Some(room) => GRACE_TICKS.min(room / (2 * k)).max(1),
             None => GRACE_TICKS,
         };
-        for (i, (pitches, ann, slur)) in graces.drain(..).enumerate() {
+        for (i, (pitches, tone_anns, slur)) in graces.drain(..).enumerate() {
             let first = notes.len();
-            self.push_gliding_pattern_notes(pitches, at + i as i64 * each, each, &ann, slur, notes);
+            self.push_gliding_pattern_notes(
+                pitches,
+                at + i as i64 * each,
+                each,
+                &tone_anns,
+                slur,
+                notes,
+            );
             for n in &mut notes[first..] {
                 n.tags.push(GRACE_TAG.to_owned());
             }
@@ -7850,6 +7870,17 @@ impl Evaluator {
             level_set: false,
             hairpin: None,
         };
+        self.apply_note_annotations(&mut out, anns, locals, frame)?;
+        Ok(out)
+    }
+
+    fn apply_note_annotations(
+        &mut self,
+        out: &mut EvalNoteAnn,
+        anns: &[NoteAnnotation],
+        locals: &BTreeMap<String, Value>,
+        frame: &mut ScoreFrame,
+    ) -> Result<(), String> {
         let wrong = |annotation: &'static str, expected: &'static str, found: &'static str| {
             BindIssue::AnnotationType {
                 annotation,
@@ -7974,21 +8005,81 @@ impl Evaluator {
                         }
                     }
                     other if is_articulation(other) => {
-                        let (gscale, vscale, _) = articulation_effect(other);
+                        let lower = other.to_ascii_lowercase();
+                        let (gscale, vscale, _) = articulation_effect(&lower);
                         out.gate_scale *= gscale;
                         out.vel = (out.vel * vscale).clamp(0.0, 1.0);
-                        if matches!(other.to_ascii_lowercase().as_str(), "slur" | "legato") {
+                        if matches!(lower.as_str(), "slur" | "legato") {
                             out.slur = true;
                         }
-                        if !out.articulations.iter().any(|a| a == other) {
-                            out.articulations.push(other.to_owned());
+                        let token = if let Some(a) = args.first() {
+                            let Some(v) = self.annotation_arg(&a.value, locals, frame)? else {
+                                continue;
+                            };
+                            match (lower.as_str(), &v) {
+                                ("harm" | "harmonic", Value::Num { value, dim: DimHint::Semitones })
+                                    if value.is_finite() =>
+                                {
+                                    format!("harm({}st)", value.round() as i32)
+                                }
+                                ("harm" | "harmonic", Value::Num { value, dim: DimHint::None })
+                                    if value.is_finite() =>
+                                {
+                                    format!("harm({})", value.round() as i32)
+                                }
+                                ("ricochet", Value::Num { value, .. }) if value.is_finite() => {
+                                    format!("ricochet({})", value.round() as i32)
+                                }
+                                ("tremolo", Value::Num { value, .. }) if value.is_finite() => {
+                                    format!("tremolo({})", value.round() as i32)
+                                }
+                                ("sordino" | "con_sordino", Value::Num { value, .. })
+                                    if value.is_finite() =>
+                                {
+                                    if value.fract() == 0.0 {
+                                        format!("sordino({})", *value as i32)
+                                    } else {
+                                        format!("sordino({value})")
+                                    }
+                                }
+                                (_, Value::Num { value, dim: DimHint::Semitones })
+                                    if value.is_finite() =>
+                                {
+                                    format!("{lower}({}st)", value.round() as i32)
+                                }
+                                (_, Value::Num { value, .. }) if value.is_finite() => {
+                                    if value.fract() == 0.0 {
+                                        format!("{lower}({})", *value as i32)
+                                    } else {
+                                        format!("{lower}({value})")
+                                    }
+                                }
+                                (_, Value::Str(s)) => format!("{lower}({s})"),
+                                _ => {
+                                    let canon = crate::score_lower::ARTICULATIONS
+                                        .iter()
+                                        .copied()
+                                        .find(|a| a.eq_ignore_ascii_case(other))
+                                        .unwrap_or("articulation");
+                                    frame.bind(
+                                        a.value.span,
+                                        wrong(canon, "a numeric or string argument", value_kind(&v)),
+                                    )?;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            other.to_owned()
+                        };
+                        if !out.articulations.iter().any(|a| a == &token) {
+                            out.articulations.push(token);
                         }
                     }
                     other => frame.bind(*span, unknown_annotation(other))?,
                 },
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Evaluates a note annotation argument; `None` when the failure was collected.
@@ -8041,7 +8132,7 @@ impl Evaluator {
         pitches: &[GlidingPitch],
         at: i64,
         dur: i64,
-        ann: &EvalNoteAnn,
+        tone_anns: &[EvalNoteAnn],
         in_slur: bool,
         out: &mut Vec<PatternNote>,
     ) {
@@ -8060,17 +8151,15 @@ impl Evaluator {
                 shift_st: 0.0,
             },
         };
-        let articulation = ann.articulations.join("+");
-        let gate = (DEFAULT_GATE * ann.gate_scale).clamp(0.05, 1.0);
-        let note = |pitch: PitchSpec, at: i64, dur: i64, vg: u64| PatternNote {
+        let note = |pitch: PitchSpec, at: i64, dur: i64, vg: u64, ann: &EvalNoteAnn| PatternNote {
             at_ticks: at,
             dur_ticks: dur,
             pitch,
             velocity: ann.vel,
-            gate,
+            gate: (DEFAULT_GATE * ann.gate_scale).clamp(0.05, 1.0),
             vocal: VocalNoteMeta::default(),
             tags: Vec::new(),
-            articulation: articulation.clone(),
+            articulation: ann.articulations.join("+"),
             glide_s: ann.glide_s,
             slur: in_slur || ann.slur,
             tie: false,
@@ -8085,20 +8174,20 @@ impl Evaluator {
             let half = (dur / 2).max(1);
             let first_vg = self.alloc_group();
             let second_vg = self.alloc_group();
-            let glide = if ann.glide_s > 0.0 {
-                ann.glide_s
-            } else {
-                0.035
-            };
-            for gp in pitches {
+            for (gp, ann) in pitches.iter().zip(tone_anns) {
                 out.push(PatternNote {
                     gate: 1.0,
                     tie: true,
-                    ..note(spec(&gp.from), at, half, first_vg)
+                    ..note(spec(&gp.from), at, half, first_vg, ann)
                 });
             }
-            for gp in pitches {
+            for (gp, ann) in pitches.iter().zip(tone_anns) {
                 let target = gp.to.as_ref().unwrap_or(&gp.from);
+                let glide = if ann.glide_s > 0.0 {
+                    ann.glide_s
+                } else {
+                    0.035
+                };
                 out.push(PatternNote {
                     glide_s: glide,
                     slur: true,
@@ -8106,15 +8195,15 @@ impl Evaluator {
                     cc: Vec::new(),
                     bend: None,
                     ks: None,
-                    ..note(spec(target), at + half, (dur - half).max(1), second_vg)
+                    ..note(spec(target), at + half, (dur - half).max(1), second_vg, ann)
                 });
             }
             return;
         }
         let vg = self.alloc_group();
         let is_mute = pitches.len() == 1 && matches!(pitches[0].from, PitchAtom::Mute(_));
-        for gp in pitches {
-            let mut n = note(spec(&gp.from), at, dur, vg);
+        for (gp, ann) in pitches.iter().zip(tone_anns) {
+            let mut n = note(spec(&gp.from), at, dur, vg, ann);
             n.tie = gp.tie_next;
             if is_mute {
                 n.velocity *= 0.3;
@@ -8148,6 +8237,7 @@ impl Evaluator {
     }
 }
 
+#[derive(Clone)]
 struct EvalNoteAnn {
     vel: f32,
     glide_s: f64,

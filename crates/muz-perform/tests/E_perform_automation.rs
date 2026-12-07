@@ -255,6 +255,7 @@ fn chase_part() -> PerformedPart {
                 GestureKind::ControlChange { cc: 64, value: 0.0 },
             ),
         ],
+        extra_string_ramps: Vec::new(),
         warnings: Vec::new(),
     }
 }
@@ -387,4 +388,118 @@ fn the_chase_fits_the_reserved_block_capacity_and_reaches_a_render_from_mid_piec
             .iter()
             .any(|e| matches!(e.kind, GestureKind::NoteOn { .. }))
     );
+}
+
+#[test]
+fn chase_interpolates_first_ramps_from_defaults_and_tracks_per_string_techniques() {
+    use muz_types::{
+        BowDirection, StringConstraint, StringLaneTarget, StringStroke, StringTechnique,
+        devices::param::synth_string_instrument as sp,
+    };
+    let spine = compile("").topology.spine;
+    let node = NodeId(4);
+    let mut schedule = GestureSchedule::new(&[], &spine, RATE);
+
+    let bowed_tech = StringTechnique {
+        stroke: Some(StringStroke::Detache),
+        bow_dir: BowDirection::Down,
+        bow_span_id: 1,
+        string_constraint: StringConstraint::Required(1),
+        ..Default::default()
+    };
+    let pizz_tech = StringTechnique {
+        stroke: Some(StringStroke::LeftHandPizzicato),
+        bow_dir: BowDirection::Auto,
+        bow_span_id: 0,
+        string_constraint: StringConstraint::Required(2),
+        ..Default::default()
+    };
+    let part = PerformedPart {
+        tones: vec![tone(1, 0.0, 2.0, 62.0), tone(2, 0.0, 2.0, 69.0)],
+        allocations: vec![(0, false), (1, false)],
+        extra_gestures: vec![
+            (
+                Seconds(0.0),
+                GestureKind::StringTechniqueSet {
+                    player_id: u16::MAX,
+                    string_idx: Some(1),
+                    technique: bowed_tech,
+                },
+            ),
+            (
+                Seconds(0.0),
+                GestureKind::StringTechniqueSet {
+                    player_id: u16::MAX,
+                    string_idx: Some(2),
+                    technique: pizz_tech,
+                },
+            ),
+            // First StringLaneRamp on DYNAMIC (catalogue default 0.62 -> 1.0 over 1000 frames)
+            (
+                Seconds(0.0),
+                GestureKind::StringLaneRamp {
+                    target: StringLaneTarget::AllPlayers,
+                    param: ParamIdx(sp::DYNAMIC as u16),
+                    value: 1.0,
+                    duration_frames: 1000,
+                },
+            ),
+            // First VoiceExpressionRamp on volume (default 1.0 -> 0.0 over 1000 frames)
+            (
+                Seconds(0.0),
+                GestureKind::VoiceExpressionRamp {
+                    voice_slot: 0,
+                    param: ParamIdx(0),
+                    target: 0.0,
+                    duration_frames: 1000,
+                },
+            ),
+        ],
+        ..Default::default()
+    };
+    schedule.add_part(node, &part);
+
+    let at_500 = schedule.initial_state_at(node, 500);
+    // Both per-string techniques must be restored.
+    let techs: Vec<_> = at_500
+        .iter()
+        .filter_map(|e| match e.kind {
+            GestureKind::StringTechniqueSet {
+                string_idx,
+                technique,
+                ..
+            } => Some((string_idx, technique)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(techs, vec![(Some(1), bowed_tech), (Some(2), pizz_tech)]);
+
+    // Halfway through the first DYNAMIC ramp: 0.62 + 0.5 * (1.0 - 0.62) = 0.81 (NOT 1.0!)
+    let dyn_now = at_500
+        .iter()
+        .find_map(|e| match e.kind {
+            GestureKind::StringLaneRamp {
+                param,
+                value,
+                duration_frames: 0,
+                ..
+            } if param == ParamIdx(sp::DYNAMIC as u16) => Some(value),
+            _ => None,
+        })
+        .expect("dynamic chase point");
+    assert!((dyn_now - 0.81).abs() < 1e-4, "expected 0.81, got {dyn_now}");
+
+    // Halfway through the first volume ramp: 1.0 + 0.5 * (0.0 - 1.0) = 0.5 (NOT 0.0!)
+    let vol_now = at_500
+        .iter()
+        .find_map(|e| match e.kind {
+            GestureKind::VoiceExpression {
+                voice_slot: 0,
+                param: ParamIdx(0),
+                value,
+            } => Some(value),
+            _ => None,
+        })
+        .expect("volume chase point");
+    assert!((vol_now - 0.5).abs() < 1e-4, "expected 0.5, got {vol_now}");
 }

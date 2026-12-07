@@ -3054,7 +3054,23 @@ impl<'a> Parser<'a> {
             if self.glued_mute() {
                 continue;
             }
-            if let Some(gp) = self.parse_gliding_pitch() {
+            if let Some(mut gp) = self.parse_gliding_pitch() {
+                while self.remaining().starts_with('@') {
+                    if let Some(ann) = self.parse_note_annotation() {
+                        gp.annotations.push(ann);
+                    }
+                }
+                if !gp.tie_next
+                    && gp.to.is_none()
+                    && self.remaining().starts_with('~')
+                    && !self.remaining().starts_with("~>")
+                {
+                    let ts = self.pos;
+                    self.pos += 1;
+                    self.push_token(SyntaxKind::Tilde, ts, self.pos);
+                    gp.tie_next = true;
+                }
+                gp.span.end = self.pos as u32;
                 pitches.push(gp);
             } else {
                 let tok = self.consume_error_run();
@@ -3286,6 +3302,7 @@ impl<'a> Parser<'a> {
             from,
             to,
             tie_next,
+            annotations: Vec::new(),
             span: ByteSpan { start, end },
         })
     }

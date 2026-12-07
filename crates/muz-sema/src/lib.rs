@@ -320,7 +320,7 @@ fn pure_scale(x: Freq) : Freq { x * 2 }
         assert_eq!(specs.len(), 42, "expected exact 42 canonical device specs");
         let ids: Vec<&str> = specs.iter().map(|s| s.type_id.as_str()).collect();
         for expected in [
-            "synth.bowed_string",
+            "synth.string_instrument",
             "fx.stage",
             "fx.gain",
             "fx.comp",

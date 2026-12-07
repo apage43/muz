@@ -540,9 +540,9 @@ fn build_kernel(instance: &DeviceInstanceSpec, sample_rate: u32) -> Result<Built
             }
             "synth.drums" => configured(DrumSynthKernel::new(id, sample_rate), device, instance),
             "synth.waveguide" => setup(WaveguideKernel::new(id, sample_rate), device, instance),
-            "synth.bowed_string" => {
+            "synth.string_instrument" => {
                 let vals = values(device, instance);
-                let mut k = BowedStringKernel::new(id, sample_rate);
+                let mut k = StringInstrumentKernel::new(id, sample_rate);
                 for (idx, &v) in vals.iter().enumerate() {
                     k.configure(ParamIdx(idx as u16), v);
                 }

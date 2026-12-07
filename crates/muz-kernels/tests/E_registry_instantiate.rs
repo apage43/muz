@@ -321,8 +321,8 @@ fn kernel_constructor_defaults_equal_catalogue_defaults() {
         ("fx.reverb", Box::new(ReverbKernel::new(id, RATE))),
         ("fx.stage", Box::new(StageKernel::new(id, RATE))),
         (
-            "synth.bowed_string",
-            Box::new(BowedStringKernel::new(id, RATE)),
+            "synth.string_instrument",
+            Box::new(StringInstrumentKernel::new(id, RATE)),
         ),
     ];
     for (type_id, mut direct) in cases {

@@ -39,7 +39,7 @@ part cello in theme : MonoLegato {
 
 track gtr_trk = guitar -> plucked_nylon(damping = 40%, body_tone = 2.6kHz)
   -> [hp(85Hz)] -> chamber_bus @ -4.0dB
-track cello_trk = cello -> solo_cello(brightness = 1.9kHz, warmth = 44%)
+track cello_trk = cello -> solo_cello()
   -> [hp(55Hz)] -> chamber_bus @ -3.5dB
 
 bus chamber_bus = [hp(28Hz), comp(thresh = -16dB, ratio = 1.8)] -> master @ -1.0dB

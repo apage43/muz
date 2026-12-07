@@ -130,11 +130,24 @@ pub fn lower_part_performed(
     perf: Option<&muz_score::PartPerformanceData>,
     spine: &FormSpine,
 ) -> Result<PerformedPart, PerformError> {
+    lower_part_performed_for(part, perf, spine, None)
+}
+
+/// Lowers a `PartScore` together with its [`muz_score::PartPerformanceData`], running
+/// the phrase-bounded string performance planner when `string_target` is `Some(...)`
+/// (i.e. when the track targets `synth.string_instrument`).
+pub fn lower_part_performed_for(
+    part: &PartScore,
+    perf: Option<&muz_score::PartPerformanceData>,
+    spine: &FormSpine,
+    string_target: Option<StringPlanTarget>,
+) -> Result<PerformedPart, PerformError> {
     let mut tones = lower_part(part, spine)?;
+    let suppress_pb_vib = string_target.is_some();
     let (tone_meta, outcome) = match perf {
         Some(p) => (
             p.tone_meta.clone(),
-            apply_part_performance(&mut tones, p, &part.part_id, spine)?,
+            apply_part_performance_with(&mut tones, p, &part.part_id, spine, suppress_pb_vib)?,
         ),
         None => Default::default(),
     };
@@ -153,13 +166,18 @@ pub fn lower_part_performed(
                 at_s: s.at.0,
             }),
     );
-    Ok(PerformedPart {
+    let mut performed = PerformedPart {
         tones,
         allocations: voices.allocations,
         tone_meta,
         extra_gestures: outcome.extra_gestures,
+        extra_string_ramps: Vec::new(),
         warnings,
-    })
+    };
+    if let Some(target) = string_target {
+        let _report = string_plan::plan_string_performance(&mut performed, perf, target);
+    }
+    Ok(performed)
 }
 
 /// The notes of `tones` (in onset order) that start where the render of the piece has
@@ -513,8 +531,13 @@ pub mod builtin;
 mod clock;
 mod gestures;
 pub mod program;
+pub mod string_plan;
 mod table;
 pub use clock::*;
 pub use gestures::*;
 pub use program::*;
+pub use string_plan::{
+    ParsedStringArticulation, PlannedStringNote, StringFamilyId, StringPlanReport,
+    StringPlanTarget, parse_string_technique, plan_string_performance, string_target_for_device,
+};
 pub use table::*;

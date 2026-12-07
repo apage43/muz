@@ -296,12 +296,14 @@ const SILENT_VOICE: Voice = Voice {
 /// releases, attacks, then per-note expression.
 fn gesture_priority(kind: &GestureKind) -> u8 {
     match kind {
-        GestureKind::Keyswitch { .. } => 0,
-        GestureKind::ControlChange { .. } | GestureKind::PitchBend { .. } => 1,
+        GestureKind::Keyswitch { .. } | GestureKind::StringTechniqueSet { .. } => 0,
+        GestureKind::ControlChange { .. }
+        | GestureKind::PitchBend { .. }
+        | GestureKind::StringLaneRamp { .. } => 1,
         GestureKind::ParamSet { .. } | GestureKind::ParamLinearRamp { .. } => 2,
         GestureKind::NoteOff { .. } => 3,
         GestureKind::NoteOn { .. } | GestureKind::NoteGlide { .. } => 4,
-        GestureKind::VoiceExpression { .. } => 5,
+        GestureKind::VoiceExpression { .. } | GestureKind::VoiceExpressionRamp { .. } => 5,
     }
 }
 
@@ -310,7 +312,8 @@ fn voice_slot(kind: &GestureKind) -> Option<u16> {
         GestureKind::NoteOn { voice_slot, .. }
         | GestureKind::NoteGlide { voice_slot, .. }
         | GestureKind::NoteOff { voice_slot, .. }
-        | GestureKind::VoiceExpression { voice_slot, .. } => Some(voice_slot),
+        | GestureKind::VoiceExpression { voice_slot, .. }
+        | GestureKind::VoiceExpressionRamp { voice_slot, .. } => Some(voice_slot),
         _ => None,
     }
 }

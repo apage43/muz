@@ -99,11 +99,6 @@ Record language, type-system, standard-library, or engine friction encountered w
   - *Workaround:* Hand-code beat offsets or sampled `curve(...)` tempo maps, manually adjust pre-glide note lengths, and split overflowing phrases into the following section's declaration.
   - *Expected:* Add an anchor/phase option to `swing`, an onset-aligned glide form, a curve-law option on `tempo ramp(...)`, and an explicit section-spill or pickup-to-next construct.
 
-- **`std/strings.mz` articulation helpers always emit fixed keyswitches:**
-  - *Shape:* String parts wanting the articulation marks and gate/expression shaping of `std/strings.mz` (`legato`, `spiccato`, `marcato`, `tremolo`, `pizz`, `detache`) without fixed `ks: 24..29` keyswitches.
-  - *Workaround:* Re-implement all six articulation helpers locally without the `ks:` field.
-  - *Expected:* Provide a keyswitch flag or keyswitch-free variants in `std/strings.mz`.
-
 ### Devices, Samplers, & Automation
 
 - **`sampler.zones` lacks per-zone `pan`, and sampler `attack_ms` is capped at `500ms`:**

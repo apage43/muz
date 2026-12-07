@@ -80,7 +80,9 @@ impl ParamUnit {
 const UNIT_OVERRIDES: &[(&str, &str, ParamUnit)] = &[
     // The morph filter's pre-drive is a gain in dB.
     ("fx.morph_filter", "drive", ParamUnit::Db),
-    ("synth.bowed_string", "vibrato_rate", ParamUnit::Hz),
+    ("synth.string_instrument", "vibrato_rate", ParamUnit::Hz),
+    ("synth.string_instrument", "vibrato_depth", ParamUnit::Cents),
+    ("synth.string_instrument", "ensemble_detune", ParamUnit::Cents),
 ];
 
 /// The unit of a catalogue parameter, or of a patch parameter when its
@@ -164,9 +166,23 @@ pub fn param_names(type_id: &str, param: &str) -> &'static [(&'static str, f32)]
         ("band_sculpt", 5.0),
         ("svf", 6.0),
     ];
+    const STRING_FAMILY: &[(&str, f32)] = &[
+        ("violin", 0.0),
+        ("viola", 1.0),
+        ("cello", 2.0),
+        ("contrabass", 3.0),
+        ("bass", 3.0),
+    ];
+    const STRING_TIER: &[(&str, f32)] = &[
+        ("monitor", 0.0),
+        ("standard", 1.0),
+        ("hq", 2.0),
+    ];
     match (type_id, param) {
         ("synth.studio" | "sampler.clean_strat" | "vocal.synth", "waveform") => WAVEFORM,
         ("synth.studio" | "sampler.clean_strat" | "vocal.synth", "filter_mode") => FILTER,
+        ("synth.string_instrument", "family") => STRING_FAMILY,
+        ("synth.string_instrument", "tier") => STRING_TIER,
         ("fx.envelope_filter", "mode") => FILTER,
         ("fx.eq", "mode") => EQ,
         // The dynamic EQ has no notch.

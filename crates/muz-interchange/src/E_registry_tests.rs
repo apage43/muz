@@ -118,7 +118,7 @@ part p in a : Poly {
   }
 }
 
-track t = p -> synth.bowed_string() -> [fx.stage(), fx.reverb()] -> master
+track t = p -> synth.string_instrument() -> [fx.stage(), fx.reverb()] -> master
 "#;
     let ws = compile_source_str("catalogue_export.mz", src).expect("fixture compiles");
     let dir = tempfile::tempdir().unwrap();

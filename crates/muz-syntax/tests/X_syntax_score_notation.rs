@@ -119,3 +119,32 @@ fn X_syntax_pitches_take_double_accidentals() {
         .collect();
     assert_eq!(got, [62.0, 50.0]);
 }
+
+#[test]
+fn chords_accept_per_tone_annotations() {
+    let src = "piece t\npart p {\n  score {\n    | [d4@sul_d a4@lh_pizz]:h [a4@lh_pizz d4@sul_d@down]:h |\n  }\n}\n";
+    let res = muz_syntax::parse("t.mz", src);
+    assert!(res.diagnostics.is_empty(), "diagnostics: {:?}", res.diagnostics);
+    let chords: Vec<_> = res
+        .file
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Part(p) => p.body.score.as_ref(),
+            _ => None,
+        })
+        .flat_map(|s| &s.segments)
+        .flat_map(|seg| &seg.bars)
+        .flat_map(|b| &b.items)
+        .filter_map(|it| match it {
+            ScoreItem::Chord { pitches, .. } => Some(pitches),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chords.len(), 2);
+    assert_eq!(chords[0].len(), 2);
+    assert_eq!(chords[0][0].annotations.len(), 1);
+    assert_eq!(chords[0][1].annotations.len(), 1);
+    assert_eq!(chords[1][0].annotations.len(), 1);
+    assert_eq!(chords[1][1].annotations.len(), 2);
+}

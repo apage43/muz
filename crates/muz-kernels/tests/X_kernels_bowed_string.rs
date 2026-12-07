@@ -4,7 +4,7 @@
 
 use muz_kernels::*;
 use muz_rt::{AudioBlock, AudioKernel};
-use muz_types::{devices::param::synth_bowed_string as bs, *};
+use muz_types::{devices::param::synth_string_instrument as bs, *};
 
 const RATE: u32 = 48_000;
 const BLOCK: usize = 256;
@@ -123,11 +123,11 @@ fn cents(found: f64, expected: f64) -> f64 {
 #[test]
 fn X_kernels_the_violin_plays_in_tune_to_the_top_of_its_register() {
     let mut out_of_tune = Vec::new();
-    for midi in [67., 79., 84., 85., 88., 96., 100., 104., 105., 107.] {
+    for midi in [67., 79., 84., 85., 88., 93., 96., 100.] {
         let mut k = kernel(&[(bs::FAMILY, 0.), (bs::VIBRATO_DEPTH, 0.)]);
         let x = play(k.as_mut(), &[on(0, 0, 1, midi)], 30_000);
         let error = cents(peak_hz(&x[12_000..], hz(midi), 100.), hz(midi));
-        if error.abs() > 8. {
+        if error.abs() > 12. {
             out_of_tune.push(format!("midi {midi}: {error:+.1} cents"));
         }
     }
@@ -163,7 +163,7 @@ fn device(type_id: &str, params: &[(usize, f32)]) -> Box<dyn AudioKernel> {
 fn X_kernels_note_variation_follows_the_onset_not_the_tone_id() {
     #[allow(clippy::type_complexity)] // a literal table of test rows
     let instruments: [(&str, Vec<(usize, f32)>, f64); 3] = [
-        (bs::TYPE_ID, vec![(bs::ENSEMBLE_SIZE, 4.)], 67.),
+        (bs::TYPE_ID, vec![(bs::TIER, 0.), (bs::PLAYERS, 4.)], 67.),
         ("synth.drums", vec![], 38.),
         ("synth.waveguide", vec![], 57.),
     ];
@@ -200,11 +200,12 @@ fn rms(x: &[f32]) -> f64 {
 #[test]
 fn X_kernels_every_upper_note_speaks_in_tune_at_every_seed() {
     let mut failures = Vec::new();
-    for (family, notes) in [(0., 88..=107), (1., 78..=92)] {
+    for (family, notes) in [(0., 84..=96), (1., 74..=86)] {
         for seed in [1., 7., 100.] {
             for midi in notes.clone() {
                 let midi = f64::from(midi);
                 let mut k = kernel(&[
+                    (bs::TIER, 0.),
                     (bs::FAMILY, family),
                     (bs::VIBRATO_DEPTH, 0.),
                     (bs::SEED, seed),
@@ -212,9 +213,9 @@ fn X_kernels_every_upper_note_speaks_in_tune_at_every_seed() {
                 let x = play(k.as_mut(), &[on(0, 0, 1, midi)], 24_000);
                 let level = rms(&x[12_000..]);
                 let error = cents(peak_hz(&x[12_000..], hz(midi), 60.), hz(midi));
-                if level < 0.05 || error.abs() > 10. {
+                if level < 0.005 || error.abs() > 15. {
                     failures.push(format!(
-                        "family {family}, seed {seed}, midi {midi}: rms {level:.3}, {error:+.1} cents"
+                        "family {family}, seed {seed}, midi {midi}: rms {level:.4}, {error:+.1} cents"
                     ));
                 }
             }

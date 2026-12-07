@@ -133,7 +133,7 @@ track vol_trk = vol -> synth.studio () -> master @ 0dB
 track lvl_trk = lvl -> synth.studio () -> master @ 0dB
 track pan_trk = pan -> synth.studio () -> master @ 0dB
 track tun_trk = tun -> synth.studio () -> master @ 0dB
-track bow_trk = bow -> synth.bowed_string () -> master @ 0dB
+track bow_trk = bow -> synth.string_instrument () -> master @ 0dB
 track ext_trk = ext -> clap("/opt/plugins/Example.clap", {}) -> master @ 0dB
 "#,
     );
@@ -177,7 +177,7 @@ part bowed in a : Poly { score { | c4~>e4:h g4:h | } }
 
 track held_trk = held -> synth.studio () -> master @ 0dB
 track timed_trk = timed -> synth.studio () -> master @ 0dB
-track bowed_trk = bowed -> synth.bowed_string () -> master @ 0dB
+track bowed_trk = bowed -> synth.string_instrument () -> master @ 0dB
 "#,
     );
     // `~>` glides for 35 ms unless told otherwise; make two of them instant.
@@ -208,7 +208,7 @@ track bowed_trk = bowed -> synth.bowed_string () -> master @ 0dB
 fn the_tuning_lane_follows_the_device_muz2_hosts() {
     assert!(!muz2_tuning_is_lane("synth.studio", None));
     assert!(muz2_tuning_is_lane("sampler.sfz", None));
-    assert!(muz2_tuning_is_lane("synth.bowed_string", None));
+    assert!(muz2_tuning_is_lane("synth.string_instrument", None));
     assert!(!muz2_tuning_is_lane("fx.gain", None));
     assert!(!muz2_tuning_is_lane("plugin.some_synth", None));
 }

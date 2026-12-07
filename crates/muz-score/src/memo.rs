@@ -390,8 +390,17 @@ impl InertWalk {
             for bar in &seg.bars {
                 for item in &bar.items {
                     match item {
-                        ScoreItem::Note { annotations, .. }
-                        | ScoreItem::Chord { annotations, .. } => self.annotations(annotations),
+                        ScoreItem::Note { annotations, .. } => self.annotations(annotations),
+                        ScoreItem::Chord {
+                            pitches,
+                            annotations,
+                            ..
+                        } => {
+                            for gp in pitches {
+                                self.annotations(&gp.annotations);
+                            }
+                            self.annotations(annotations);
+                        }
                         ScoreItem::Rest { .. } => {}
                         ScoreItem::Interpolation { expr, .. } => self.expr(expr, false),
                     }

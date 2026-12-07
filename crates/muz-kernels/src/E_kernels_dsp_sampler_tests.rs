@@ -415,7 +415,7 @@ fn E_kernels_dsp_expression_lane_data_matches_synth_behaviour() {
         "synth.studio",
         "synth.waveguide",
         "synth.drums",
-        "synth.bowed_string",
+        "synth.string_instrument",
         "vocal.synth",
         "sampler.clean_strat",
     ] {
