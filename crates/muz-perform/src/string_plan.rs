@@ -519,6 +519,7 @@ pub fn plan_string_performance(
     perf: Option<&PartPerformanceData>,
     target: StringPlanTarget,
 ) -> StringPlanReport {
+    performed.supports_voice_expression_ramps = true;
     let mut report = StringPlanReport::default();
     let n = performed.tones.len();
     if n == 0 {
@@ -884,8 +885,7 @@ mod tests {
                 (DefId(2), TonePerformanceMeta { articulation: Some("stopped".into()), ..Default::default() }),
             ]),
             extra_gestures: Vec::new(),
-            extra_string_ramps: Vec::new(),
-            warnings: Vec::new(),
+            ..Default::default()
         };
         let report = plan_string_performance(
             &mut part,
@@ -918,8 +918,7 @@ mod tests {
                 (DefId(5), TonePerformanceMeta { articulation: Some("down".into()), ..Default::default() }),
             ]),
             extra_gestures: Vec::new(),
-            extra_string_ramps: Vec::new(),
-            warnings: Vec::new(),
+            ..Default::default()
         };
         let report = plan_string_performance(
             &mut part,
@@ -955,8 +954,7 @@ mod tests {
                     (DefId(2), TonePerformanceMeta { articulation: Some(upper_art.into()), ..Default::default() }),
                 ]),
                 extra_gestures: Vec::new(),
-                extra_string_ramps: Vec::new(),
-                warnings: Vec::new(),
+                ..Default::default()
             };
             let report = plan_string_performance(
                 &mut part,
@@ -981,8 +979,7 @@ mod tests {
             allocations: vec![(0, false)],
             tone_meta: BTreeMap::new(),
             extra_gestures: Vec::new(),
-            extra_string_ramps: Vec::new(),
-            warnings: Vec::new(),
+            ..Default::default()
         };
         let perf = PartPerformanceData {
             modifiers: vec![PerformModifier::Vibrato {

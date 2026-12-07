@@ -548,6 +548,21 @@ fn emit_performed(
                         },
                     );
                 }
+                ExpressCurve::Piecewise(_) if !performed.supports_voice_expression_ramps => {
+                    let steps = ((dur_s / 0.015).ceil() as usize).clamp(2, 64);
+                    for s in 0..=steps {
+                        let u = s as f32 / steps as f32;
+                        let at_s = Seconds(t.onset.0 + dur_s * u as f64);
+                        emit_lane(
+                            frame(at_s),
+                            GestureKind::VoiceExpression {
+                                voice_slot,
+                                param: ParamIdx(slot),
+                                value: curve.sample(u),
+                            },
+                        );
+                    }
+                }
                 ExpressCurve::Piecewise(pts) => {
                     let onset_frame = frame(t.onset);
                     let start_val = curve.sample(0.0);

@@ -255,8 +255,7 @@ fn chase_part() -> PerformedPart {
                 GestureKind::ControlChange { cc: 64, value: 0.0 },
             ),
         ],
-        extra_string_ramps: Vec::new(),
-        warnings: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -502,4 +501,66 @@ fn chase_interpolates_first_ramps_from_defaults_and_tracks_per_string_techniques
         })
         .expect("volume chase point");
     assert!((vol_now - 0.5).abs() < 1e-4, "expected 0.5, got {vol_now}");
+}
+
+#[test]
+fn tuning_curve_reaches_target_on_point_and_ramp_instruments() {
+    use muz_perform::{StringPlanTarget, lower_part_performed_for, lower_performed_to_gestures};
+
+    let ws = compile_source_str(
+        "bend.mz",
+        r#"piece bend
+meter 4/4
+tempo 120bpm
+form a:1
+part lead : Poly = note(E4, 2beats).express({ tuning: [[0, -2], [0.5, 0], [1, 0]] })
+track t = lead -> synth.studio() -> master
+"#,
+    )
+    .unwrap();
+    let topo = &ws.topology;
+    let score = &ws.parts["lead"];
+    for target in [None, Some(StringPlanTarget::default())] {
+        let part =
+            lower_part_performed_for(score, ws.part_performance.get("lead"), &topo.spine, target)
+                .unwrap();
+        let events = lower_performed_to_gestures(&part, &[], None, &topo.spine, RATE, 0, RATE + 1);
+        let tone = &part.tones[0];
+        let midpoint = ((tone.release.0 - tone.onset.0) * 0.5 * f64::from(RATE)).round() as u32;
+        let points: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e.kind {
+                GestureKind::VoiceExpression {
+                    param: ParamIdx(3),
+                    value,
+                    ..
+                } => Some((e.sample_offset, value)),
+                _ => None,
+            })
+            .collect();
+        let ramps: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e.kind {
+                GestureKind::VoiceExpressionRamp {
+                    param: ParamIdx(3),
+                    target,
+                    duration_frames,
+                    ..
+                } => Some((e.sample_offset, target, duration_frames)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(points.first(), Some(&(0, -2.0)));
+        if target.is_some() {
+            assert!(ramps.contains(&(0, 0.0, midpoint)), "{ramps:?}");
+        } else {
+            assert!(ramps.is_empty());
+            assert!(
+                points
+                    .iter()
+                    .any(|&(f, v)| f > 0 && f < midpoint && v > -2.0 && v < 0.0)
+            );
+            assert!(points.iter().any(|&(f, v)| f >= midpoint && v == 0.0));
+        }
+    }
 }

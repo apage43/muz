@@ -171,8 +171,8 @@ pub fn lower_part_performed_for(
         allocations: voices.allocations,
         tone_meta,
         extra_gestures: outcome.extra_gestures,
-        extra_string_ramps: Vec::new(),
         warnings,
+        ..Default::default()
     };
     if let Some(target) = string_target {
         let _report = string_plan::plan_string_performance(&mut performed, perf, target);

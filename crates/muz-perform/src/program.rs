@@ -1651,6 +1651,8 @@ pub struct PerformedPart {
     pub tone_meta: BTreeMap<DefId, TonePerformanceMeta>,
     pub extra_gestures: Vec<(Seconds, GestureKind)>,
     pub extra_string_ramps: Vec<TimedStringLaneRamp>,
+    /// The target interpolates per-voice expression ramps between breakpoints.
+    pub supports_voice_expression_ramps: bool,
     /// Changes the performance layer made that the score did not ask for.
     pub warnings: Vec<PerformWarning>,
 }
