@@ -21,6 +21,7 @@ muz-render = { workspace = true }
 muz-rt = { workspace = true }
 muz-score = { workspace = true }
 muz-sketch = { workspace = true }
+muz-syntax = { workspace = true }
 muz-types = { workspace = true }
 muz-workspace = { workspace = true }
 notify = { workspace = true }

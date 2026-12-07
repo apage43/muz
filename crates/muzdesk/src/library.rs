@@ -4,10 +4,192 @@
 
 use rune::TextEdit;
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
+
+/// Lightweight syntax-only summary of one `.mz` file used to discover playable
+/// Library targets without running full score evaluation, `check` rules, or
+/// audio/sample loading across hundreds of files at startup.
+#[derive(Clone, Debug)]
+struct AstFileSummary {
+    has_form: bool,
+    parts: Vec<String>,
+    tracks: Vec<(String, Option<String>, String)>,
+    buses: Vec<String>,
+    local_uses: Vec<PathBuf>,
+    missing_local_use: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetProbe {
+    Playable,
+    FormOnly,
+    Invalid,
+}
+
+fn summarize_mz_file(
+    path: &Path,
+    cache: &mut HashMap<PathBuf, Option<AstFileSummary>>,
+) -> Option<AstFileSummary> {
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if let Some(cached) = cache.get(&key) {
+        return cached.clone();
+    }
+    let summary = std::fs::read_to_string(&key).ok().and_then(|src| {
+        let parsed = muz_syntax::parse(&key.to_string_lossy(), &src);
+        if parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == muz_types::DiagnosticSeverity::Error)
+        {
+            return None;
+        }
+        let parent = key.parent().unwrap_or_else(|| Path::new(""));
+        let mut has_form = false;
+        let mut parts = Vec::new();
+        let mut tracks = Vec::new();
+        let mut buses = Vec::new();
+        let mut local_uses = Vec::new();
+        let mut missing_local_use = false;
+        for item in &parsed.file.items {
+            match item {
+                muz_syntax::Item::Form(_) => has_form = true,
+                muz_syntax::Item::Part(p) => parts.push(p.name.name.clone()),
+                muz_syntax::Item::Track(t) => tracks.push((
+                    t.name.name.clone(),
+                    t.part.as_ref().map(|id| id.name.clone()),
+                    t.output_bus.name.clone(),
+                )),
+                muz_syntax::Item::Bus(b) => buses.push(b.name.name.clone()),
+                muz_syntax::Item::Use(u) => {
+                    let raw = u.path.trim();
+                    let is_relative = raw.starts_with("./") || raw.starts_with("../");
+                    let is_stdlib = raw.starts_with("std/") || raw.starts_with("packs/");
+                    if is_relative || (!is_stdlib && raw.ends_with(".mz")) {
+                        let candidate = parent.join(raw);
+                        if candidate.is_file() {
+                            local_uses.push(candidate.canonicalize().unwrap_or(candidate));
+                        } else if is_relative {
+                            missing_local_use = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(AstFileSummary {
+            has_form,
+            parts,
+            tracks,
+            buses,
+            local_uses,
+            missing_local_use,
+        })
+    });
+    cache.insert(key, summary.clone());
+    summary
+}
+
+fn probe_target_ast(
+    target: &Path,
+    dir: &Path,
+    dir_files: &[PathBuf],
+    cache: &mut HashMap<PathBuf, Option<AstFileSummary>>,
+) -> TargetProbe {
+    let spine = dir.join("spine.mz");
+    let canonical_spine = spine.is_file().then(|| spine.canonicalize().unwrap_or(spine));
+    let mut queue: Vec<(PathBuf, bool)> = Vec::new();
+    if target == dir {
+        queue.extend(dir_files.iter().cloned().map(|p| (p, true)));
+    } else {
+        let canonical_target = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
+        queue.push((canonical_target.clone(), true));
+        if let Some(sp) = &canonical_spine
+            && sp != &canonical_target
+        {
+            queue.push((sp.clone(), false));
+        }
+    }
+
+    let mut visited: HashMap<PathBuf, bool> = HashMap::new();
+    let mut has_form = false;
+    let mut part_names = HashSet::new();
+    let mut track_names = HashSet::new();
+    let mut bus_names = HashSet::new();
+    let mut track_refs: Vec<(Option<String>, String)> = Vec::new();
+    let mut has_explicit_musical_decl = false;
+
+    while let Some((file, explicit)) = queue.pop() {
+        let canonical = file.canonicalize().unwrap_or(file);
+        if let Some(&prev_explicit) = visited.get(&canonical) {
+            if prev_explicit || !explicit {
+                continue;
+            }
+            // Re-visited via an explicit `use` after implicit spine load.
+            visited.insert(canonical.clone(), true);
+            if let Some(summary) = summarize_mz_file(&canonical, cache) {
+                if !summary.parts.is_empty() || !summary.tracks.is_empty() {
+                    has_explicit_musical_decl = true;
+                }
+                for dep in summary.local_uses {
+                    queue.push((dep, true));
+                }
+            }
+            continue;
+        }
+        visited.insert(canonical.clone(), explicit);
+        let Some(summary) = summarize_mz_file(&canonical, cache) else {
+            return TargetProbe::Invalid;
+        };
+        if summary.missing_local_use {
+            return TargetProbe::Invalid;
+        }
+        has_form |= summary.has_form;
+        if explicit && (!summary.parts.is_empty() || !summary.tracks.is_empty()) {
+            has_explicit_musical_decl = true;
+        }
+        for part in summary.parts {
+            part_names.insert(part);
+        }
+        for (name, part_ref, out_bus) in summary.tracks {
+            if !track_names.insert(name) {
+                return TargetProbe::Invalid;
+            }
+            track_refs.push((part_ref, out_bus));
+        }
+        for bus in summary.buses {
+            if !bus_names.insert(bus) {
+                return TargetProbe::Invalid;
+            }
+        }
+        for dep in summary.local_uses {
+            queue.push((dep, explicit));
+        }
+    }
+
+    if !has_form {
+        return TargetProbe::Invalid;
+    }
+    if track_names.is_empty() && part_names.is_empty() {
+        return TargetProbe::FormOnly;
+    }
+    if !has_explicit_musical_decl {
+        return TargetProbe::Invalid;
+    }
+    for (part_ref, out_bus) in &track_refs {
+        if let Some(p) = part_ref
+            && !part_names.contains(p)
+        {
+            return TargetProbe::Invalid;
+        }
+        if out_bus != "master" && !bus_names.contains(out_bus) {
+            return TargetProbe::Invalid;
+        }
+    }
+    TargetProbe::Playable
+}
 
 /// Directories skipped during recursive library discovery.
 pub const SKIP_DIRS: &[&str] = &[
@@ -442,6 +624,7 @@ impl LibraryIndex {
         let mut notify_direct = Some(on_direct_piece);
         let mut index = Self::default();
         let mut seen = BTreeSet::new();
+        let mut ast_cache: HashMap<PathBuf, Option<AstFileSummary>> = HashMap::new();
         for root in roots {
             let Ok(root) = root.canonicalize() else {
                 continue;
@@ -478,8 +661,6 @@ impl LibraryIndex {
                 }
                 files.sort();
 
-                // Reuse analysis of the local spine and shared imports across sibling mixes.
-                let mut compiler = muz_score::CompileSession::new();
                 let latest = files
                     .iter()
                     .map(|p| modified(p))
@@ -489,19 +670,21 @@ impl LibraryIndex {
                     if cancel.load(Ordering::Relaxed) {
                         return None;
                     }
-                    let Ok(ws) = compiler.compile_target(path) else {
-                        continue;
-                    };
-                    if ws.topology.tracks.is_empty() && ws.parts.is_empty() {
-                        if path == &dir && is_piece_dir(&dir) {
-                            index.folders.push((root.clone(), dir.clone()));
+                    match probe_target_ast(path, &dir, &files, &mut ast_cache) {
+                        TargetProbe::Playable => {}
+                        TargetProbe::FormOnly => {
+                            if path == &dir && is_piece_dir(&dir) {
+                                index.folders.push((root.clone(), dir.clone()));
+                            }
+                            continue;
                         }
-                        continue;
+                        TargetProbe::Invalid => continue,
                     }
                     // Start the explicitly requested piece as soon as it validates, even
                     // when its revisions or other configured libraries take longer to scan.
                     if Some(path.as_path()) == direct_piece
                         && let Some(notify) = notify_direct.take()
+                        && let Ok(ws) = muz_score::compile_target(path)
                     {
                         notify(path, ws);
                     }
