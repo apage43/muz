@@ -230,11 +230,14 @@ pub fn token_color(kind: MzTokenKind) -> Color {
 }
 
 /// Deterministic `virtual_rows` cache version hashing the FULL active file path
-/// (never `.len()`!), line count, revision, focused line, and active playback line.
+/// (never `.len()`!), line count, revision, source generation, rendered content width,
+/// focused line, and active playback line.
 pub fn source_view_version(
     active_path: Option<&Path>,
     lines_count: usize,
     revision: u64,
+    source_generation: u64,
+    content_w: f32,
     focus_line: Option<usize>,
     playback_line: Option<usize>,
 ) -> u64 {
@@ -242,6 +245,8 @@ pub fn source_view_version(
     active_path.map(|p| p.to_string_lossy()).hash(&mut h);
     lines_count.hash(&mut h);
     revision.hash(&mut h);
+    source_generation.hash(&mut h);
+    content_w.to_bits().hash(&mut h);
     focus_line.hash(&mut h);
     playback_line.hash(&mut h);
     h.finish()
@@ -341,14 +346,15 @@ pub fn reveal_source_line(tx: &mut Tx, line: usize) {
 }
 
 pub fn source_stage_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
-    let map_h = 56.0_f32;
-    let gap = 8.0_f32;
-    let main_h = (h - map_h - gap).max(200.0);
+    let map_h = 56.0_f32.min((h * 0.25).floor());
+    let gap = if compact { 6.0 } else { 8.0 };
+    let main_h = (h - map_h - gap).max(120.0);
 
     let pad = 8.0_f32;
     let header_h = 30.0_f32;
-    let inner_w = (w - pad * 2.0).max(260.0);
-    let body_h = (main_h - pad * 2.0 - header_h - 6.0).max(150.0);
+    let inner_w = (w - pad * 2.0).max(160.0);
+    let body_h = (main_h - pad * 2.0 - header_h - 6.0).max(60.0);
+    let tight = inner_w < 660.0;
 
     let active_rel = s.active_source_rel_path();
     let active_lines = s
@@ -364,8 +370,10 @@ pub fn source_stage_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .child(
             row()
                 .items_center()
-                .gap(10.0)
+                .gap(8.0)
+                .grow(1.0)
                 .min_w(0.0)
+                .clip_rounded(0.0)
                 .child(heading_text("Source"))
                 .child(
                     body_bold(&active_rel, theme::dim())
@@ -373,37 +381,42 @@ pub fn source_stage_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         .truncate()
                         .help_when_truncated(&active_rel),
                 )
-                .child(meta_mono(format!("{active_lines} lines"), theme::faint())),
+                .children(
+                    (!tight).then(|| meta_mono(format!("{active_lines} lines"), theme::faint())),
+                ),
         )
         .child(
             row()
                 .items_center()
-                .gap(6.0)
+                .gap(if tight { 4.0 } else { 6.0 })
                 .child(
                     compact_toggle(
                         "src-mode-files",
-                        ".mz files",
+                        if tight { "Files" } else { ".mz files" },
                         s.shell.source_tab == SourceTab::Source,
                         "Browse piece and library .mz source files",
                     )
+                    .px(if tight { 6.0 } else { 9.0 })
                     .on_press(|st: &mut DeskState| st.shell.source_tab = SourceTab::Source),
                 )
                 .child(
                     compact_toggle(
                         "src-mode-changes",
-                        "Source changes",
+                        if tight { "Changes" } else { "Source changes" },
                         s.shell.source_tab == SourceTab::Changes,
                         "Preview pending source changes and diffs",
                     )
+                    .px(if tight { 6.0 } else { 9.0 })
                     .on_press(|st: &mut DeskState| st.shell.source_tab = SourceTab::Changes),
                 )
                 .child(
                     compact_toggle(
                         "src-follow-playhead",
-                        "Follow playback",
+                        if tight { "Follow" } else { "Follow playback" },
                         s.shell.source_follow_playhead,
                         "Highlight active section during playback",
                     )
+                    .px(if tight { 6.0 } else { 9.0 })
                     .on_press(|st: &mut DeskState| {
                         st.shell.source_follow_playhead = !st.shell.source_follow_playhead;
                     }),
@@ -416,8 +429,14 @@ pub fn source_stage_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
 
     let main_content = match s.shell.source_tab {
         SourceTab::Source => {
-            let tree_w = if compact { 200.0 } else { 260.0 };
-            let code_w = (inner_w - tree_w - 8.0).max(200.0);
+            let tree_w = if inner_w < 540.0 {
+                156.0
+            } else if compact {
+                200.0
+            } else {
+                260.0
+            };
+            let code_w = (inner_w - tree_w - 8.0).max(140.0);
             row()
                 .size(inner_w, body_h)
                 .gap(8.0)
@@ -612,6 +631,8 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
         active_path.as_deref(),
         lines_count,
         s.revision,
+        s.source_generation,
+        content_w,
         focus_line,
         playback_line,
     );

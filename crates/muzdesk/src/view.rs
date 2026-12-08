@@ -16,17 +16,17 @@ use crate::lanes_view::arrangement_panel;
 use crate::mixer_view::{device_inspector_rail, flow_dock_panel, mixer_dock_panel};
 use crate::sketch_view::sketch_panel;
 use crate::source_view::source_stage_view;
-use crate::state::{AbxSide, DeskLayout, DeskState, Dock, Rail, Stage};
+use crate::state::{AbxSide, BgJobKind, DeskLayout, DeskState, Dock, Rail, Stage};
 use crate::switcher_view::{library_drawer, switcher_overlay};
 use crate::theme;
 use crate::widgets::{
     self, body_bold, body_text, button, button_cta, button_disabled, close_button, compact_button,
-    compact_toggle, control_mono, dot, heading_text, link, meta_mono, meta_text, readout_well,
-    status_label, styled_text, tab, toggle,
+    compact_toggle, control_mono, dot, heading_text, link, meta_bold, meta_mono, meta_text,
+    readout_well, status_label, styled_text, tab, tag, toggle,
 };
 use muz_kb::ui::{StripBindings, StripOptions, view_strip};
 use muz_types::{CANONICAL_PPQ, ScoreTick};
-use rune::{Cursor, Cx, Drag, El, Phase, PointerEvent, Tx, col, el, row, text};
+use rune::{Cursor, Cx, Drag, El, Phase, PointerEvent, ScrollSpec, Tx, col, el, row, text};
 use std::sync::atomic::Ordering;
 
 /// Top-level `rune` view for `mz desk`.
@@ -47,73 +47,8 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
                 .clip_rounded(0.0)
                 .child(arrangement_panel(s, &l));
 
-            if let Some((target_name, phase_msg)) = s.piece_loading_summary() {
-                let compiling_new = s.loading_piece_label.is_some();
-                let (prev_label, _) = s
-                    .library
-                    .target_display(s.compile_target_path.as_deref(), &s.topology.piece_name);
-                let show_old_note = compiling_new
-                    && !prev_label.is_empty()
-                    && prev_label != target_name
-                    && !s.topology.tracks.is_empty();
-                let subtitle = if show_old_note {
-                    format!(
-                        "{phase_msg} · Previous piece ({prev_label}) is paused until {target_name} is ready"
-                    )
-                } else {
-                    phase_msg.to_owned()
-                };
-
-                let mut card = row()
-                    .key("piece-loading-banner")
-                    .px(14.0)
-                    .py(10.0)
-                    .gap(10.0)
-                    .items_center()
-                    .radius(8.0)
-                    .fill(theme::panel())
-                    .border(1.5, theme::accent())
-                    .child(dot(8.0, theme::accent()))
-                    .child(
-                        col()
-                            .gap(2.0)
-                            .child(heading_text(format!("Switching to {target_name}")))
-                            .child(meta_text(subtitle, theme::dim())),
-                    );
-
-                if s.play_when_ready {
-                    card = card.child(
-                        row()
-                            .px(8.0)
-                            .py(3.0)
-                            .radius(4.0)
-                            .fill(theme::ok())
-                            .child(meta_mono("▶ Will play when ready", theme::well())),
-                    );
-                } else {
-                    card = card.child(
-                        compact_button(
-                            "loading-queue-play",
-                            "Play when ready",
-                            "Queue playback to start automatically as soon as loading finishes",
-                        )
-                        .on_press(|st: &mut DeskState| st.play()),
-                    );
-                }
-
-                // Dim the old arrangement clearly while compiling a new piece so it's unmistakable
-                // that the old piece is inactive and we're waiting on the switch.
-                let overlay = el()
-                    .key("piece-loading-overlay")
-                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .fill(if compiling_new {
-                        theme::shade(0.45)
-                    } else {
-                        theme::shade(0.22)
-                    })
-                    .center()
-                    .child(card);
-                arr_box = arr_box.child(overlay);
+            if let Some(loading_el) = piece_loading_chrome(s, l.center_w) {
+                arr_box = arr_box.child(loading_el);
             }
 
             center_col = center_col.child(arr_box);
@@ -151,7 +86,7 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
                 );
 
                 let dock_el = match dock {
-                    Dock::Mix => mixer_dock_panel(s, l.center_w, l.dock_h, l.fader_h, l.compact),
+                    Dock::Mix => mixer_dock_panel(s, l.center_w, l.dock_h, l.mixer, l.compact),
                     Dock::Flow => flow_dock_panel(s, l.center_w, l.dock_h, l.compact),
                     Dock::Sketch => sketch_panel(s, l.center_w, l.dock_h, l.compact),
                 };
@@ -159,7 +94,17 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
             }
         }
         Stage::Source => {
-            center_col = center_col.child(source_stage_view(s, l.center_w, l.stage_h, l.compact));
+            let mut src_box = el()
+                .key("source-stage-wrap")
+                .size(l.center_w, l.stage_h)
+                .clip_rounded(0.0)
+                .child(source_stage_view(s, l.center_w, l.stage_h, l.compact));
+
+            if let Some(loading_el) = piece_loading_chrome(s, l.center_w) {
+                src_box = src_box.child(loading_el);
+            }
+
+            center_col = center_col.child(src_box);
         }
     }
 
@@ -220,10 +165,161 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
     if let Some(modal) = switcher_overlay(s) {
         root = root.child(modal);
     }
+    if s.shell.show_engine_popover {
+        root = root.child(engine_popover(s, &l));
+    }
+    if s.shell.show_diagnostics_popover {
+        root = root.child(diagnostics_popover(s, &l));
+    }
     if s.shell.show_shortcuts_popup {
         root = root.child(shortcuts_overlay());
     }
     root
+}
+
+/// Unified loading chrome shared across `Stage::Timeline` and `Stage::Source`.
+///
+/// - For compatible gapless A/B switches (`is_compatible_switch`), renders a non-blocking
+///   top-of-stage pill WITHOUT dimming the stage so audio and arrangement stay unobstructed.
+/// - For incompatible or initial piece loads, renders a width-capped loading card (`<= 480px`)
+///   with a working `Cancel` button.
+fn piece_loading_chrome(s: &DeskState, stage_w: f32) -> Option<El> {
+    let (target_name, phase_msg) = s.piece_loading_summary()?;
+    let compiling_new = s.loading_piece_label.is_some();
+    let (prev_label, _) = s
+        .library
+        .target_display(s.compile_target_path.as_deref(), &s.topology.piece_name);
+
+    // Compatible gapless A/B switch: crisp non-blocking top pill, NO dimming scrim!
+    if s.is_compatible_switch && s.pending_switch_target.is_some() {
+        let msg = if !prev_label.is_empty() && prev_label != target_name {
+            format!("Hearing {prev_label} · loading {target_name}…")
+        } else {
+            format!("Loading {target_name}…")
+        };
+        let pill_max_w = (stage_w - 24.0).clamp(220.0, 480.0);
+        return Some(
+            row()
+                .key("piece-gapless-wrap")
+                .pin(Some(0.0), Some(0.0), None, Some(8.0))
+                .justify_center()
+                .child(
+                    row()
+                        .key("piece-gapless-pill")
+                        .max_w(pill_max_w)
+                        .px(12.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .items_center()
+                        .radius(999.0)
+                        .fill(theme::panel())
+                        .border(1.5, theme::accent())
+                        .child(dot(7.0, theme::ok()))
+                        .child(
+                            meta_bold(&msg, theme::text())
+                                .min_w(0.0)
+                                .truncate()
+                                .help_when_truncated(&msg),
+                        )
+                        .child(
+                            compact_button(
+                                "loading-cancel-btn",
+                                "Cancel",
+                                "Cancel this switch and stay on the current piece",
+                            )
+                            .h(22.0)
+                            .px(7.0)
+                            .on_press(|st: &mut DeskState| st.cancel_piece_switch()),
+                        ),
+                ),
+        );
+    }
+
+    // Incompatible or initial piece load: width-capped loading card + Cancel + Play when ready
+    let show_old_note = compiling_new
+        && !prev_label.is_empty()
+        && prev_label != target_name
+        && !s.topology.tracks.is_empty();
+    let subtitle = if show_old_note {
+        format!("{phase_msg} · Previous piece ({prev_label}) is paused until ready")
+    } else {
+        phase_msg.to_owned()
+    };
+    let card_max_w = (stage_w - 32.0).clamp(240.0, 480.0);
+
+    let mut actions = row().items_center().gap(6.0);
+    if s.play_when_ready {
+        actions = actions.child(
+            row()
+                .px(8.0)
+                .py(3.0)
+                .radius(4.0)
+                .fill(theme::ok())
+                .child(meta_mono("▶ Will play when ready", theme::well())),
+        );
+    } else {
+        actions = actions.child(
+            compact_button(
+                "loading-queue-play",
+                "Play when ready",
+                "Queue playback to start automatically as soon as loading finishes",
+            )
+            .on_press(|st: &mut DeskState| st.play()),
+        );
+    }
+    actions = actions.child(
+        compact_button(
+            "loading-cancel-btn",
+            "Cancel",
+            "Cancel this piece switch and restore the previous piece",
+        )
+        .on_press(|st: &mut DeskState| st.cancel_piece_switch()),
+    );
+
+    let card = col()
+        .key("piece-loading-banner")
+        .max_w(card_max_w)
+        .px(14.0)
+        .py(11.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(theme::panel())
+        .border(1.5, theme::accent())
+        .clip_rounded(8.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(dot(8.0, theme::accent()))
+                .child(
+                    heading_text(format!("Switching to {target_name}"))
+                        .min_w(0.0)
+                        .truncate()
+                        .help_when_truncated(format!("Switching to {target_name}")),
+                ),
+        )
+        .child(
+            text(subtitle)
+                .font(theme::type_meta())
+                .color(theme::dim())
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(row().w_full().justify_end().child(actions));
+
+    Some(
+        el().key("piece-loading-overlay")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(if compiling_new {
+                theme::shade(0.45)
+            } else {
+                theme::shade(0.22)
+            })
+            .center()
+            .child(card),
+    )
 }
 
 // ============================================================================
@@ -232,6 +328,9 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
 
 fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
     let compact = l.compact;
+    let vw = l.vw;
+    let narrow = vw < 1100.0;
+    let ultra_narrow = vw < 940.0;
     let meter = s.active_meter();
     let tempo_lbl = s.active_tempo_label();
     let active_sec = s
@@ -245,44 +344,95 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         active_chord_raw
     };
 
+    let missing_vocals = s.vocals.missing_phrases();
+    let has_vocal_chip = s.synthesizing_vocals || missing_vocals > 0;
+    let has_update_chip = s.pending_workspace.is_some();
+    let has_abx_chip = s.abx.compare_active;
+    let transient_count =
+        usize::from(has_vocal_chip) + usize::from(has_update_chip) + usize::from(has_abx_chip);
+    let has_transient_chips = transient_count > 0;
+
+    // Width-tiered progressive shedding so workspace tabs NEVER clip at 800..=1920px:
+    // 1. Shed `top-live-lyric` below 1640px (or when transient chips are visible)
+    // 2. Shed meter/BPM context pill below 1480px (or when transient chips are visible)
+    // 3. Shed seconds readout below 1360px (or when transient chips are visible)
+    // 4. Shed section/chord context below 1160px (or below 1380px with transient chips)
+    // 5. Condense transient chips below 1520px; shed master mini below 1000px / Follow below 920px
+    let show_lyric = s.vocals.has_lyrics()
+        && vw >= 1640.0
+        && ((!has_abx_chip && transient_count <= 1) || vw >= 1920.0);
+    let show_meter_bpm = vw >= 1480.0 && !has_transient_chips;
+    let show_secs = vw >= 1360.0 && !has_transient_chips;
+    let show_context = vw >= 1160.0
+        && match transient_count {
+            0 => true,
+            1 => vw >= 1380.0,
+            _ => vw >= 1600.0,
+        };
+    let show_master_mini = vw >= 1000.0
+        && match transient_count {
+            0 => true,
+            1 => vw >= 1140.0,
+            _ => vw >= 1220.0,
+        };
+    let show_follow = vw >= 920.0;
+    let compact_chips = if transient_count >= 2 {
+        vw < 1780.0
+    } else {
+        vw < 1520.0
+    };
+
     // ---- Left Zone: Library toggle + Piece Switcher ----
     let library_btn = toggle(
         "toggle-library",
-        "Library",
+        if ultra_narrow { "Lib" } else { "Library" },
         s.library.drawer_open,
         theme::accent(),
         theme::well(),
         "Toggle piece library sidebar",
     )
+    .px(if ultra_narrow { 7.0 } else { 10.0 })
     .help_keys(["Ctrl", "B"])
     .on_press(|st: &mut DeskState| st.toggle_library_drawer());
 
     let loading_summary = s.piece_loading_summary();
     let is_loading_piece = loading_summary.is_some();
+    let is_initial_scan =
+        !is_loading_piece && s.library_scanning && s.compile_target_path.is_none();
     let (active_label, active_help) = s
         .library
         .target_display(s.compile_target_path.as_deref(), &s.topology.piece_name);
     let piece_label = match &loading_summary {
         Some((lbl, _)) if s.loading_piece_label.is_some() => format!("Compiling {lbl}…"),
         Some((lbl, _)) => format!("Loading {lbl}…"),
+        None if is_initial_scan => "Scanning library…".to_owned(),
         None => active_label,
+    };
+    let piece_max_w = if ultra_narrow {
+        92.0
+    } else if narrow {
+        124.0
+    } else if compact {
+        164.0
+    } else {
+        228.0
     };
     let piece_btn = row()
         .key("piece-switcher-btn")
         .items_center()
-        .gap(6.0)
-        .px(10.0)
+        .gap(5.0)
+        .px(if narrow { 7.0 } else { 10.0 })
         .h(28.0)
-        .max_w(if compact { 176.0 } else { 244.0 })
+        .max_w(piece_max_w)
         .radius(6.0)
-        .fill(if is_loading_piece {
+        .fill(if is_loading_piece || is_initial_scan {
             theme::accent_fill()
         } else {
             theme::raised()
         })
         .border(
             1.0,
-            if is_loading_piece {
+            if is_loading_piece || is_initial_scan {
                 theme::accent()
             } else {
                 theme::line_strong()
@@ -293,11 +443,12 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         .cursor(Cursor::Default)
         .help(match &loading_summary {
             Some((lbl, phase)) => format!("Switching to {lbl}: {phase}"),
+            None if is_initial_scan => "Scanning library folders for .mz pieces…".to_owned(),
             None => active_help,
         })
         .help_keys(["Ctrl", "K"])
         .on_press(|st: &mut DeskState| st.library.toggle_picker())
-        .children(is_loading_piece.then(|| dot(6.0, theme::accent())))
+        .children((is_loading_piece || is_initial_scan).then(|| dot(6.0, theme::accent())))
         .child(
             styled_text(&piece_label, theme::type_heading(), theme::text())
                 .min_w(0.0)
@@ -308,18 +459,20 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
 
     let left_group = row()
         .items_center()
-        .gap(if compact { 6.0 } else { 8.0 })
+        .gap(if narrow { 4.0 } else if compact { 6.0 } else { 8.0 })
         .child(library_btn)
         .child(piece_btn);
 
     // ---- Center Zone: Rewind, Play/Pause, Loop, Big Clock, Readout, Master Meter ----
     let home_btn = compact_button("transport-home", "|<", "Jump to bar 1")
         .h(28.0)
-        .px(8.0)
+        .px(if ultra_narrow { 6.0 } else { 8.0 })
         .help_keys(["Home"])
         .on_press(|st: &mut DeskState| st.jump_home());
 
-    let play_btn = if let Some((target, phase)) = &loading_summary {
+    let play_btn = if let Some((target, phase)) = &loading_summary
+        && !s.is_compatible_switch
+    {
         let lbl = if s.play_when_ready {
             "Queued"
         } else {
@@ -340,6 +493,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
             theme::well(),
             tip,
         )
+        .px(if ultra_narrow { 7.0 } else { 10.0 })
         .border(
             1.0,
             if s.play_when_ready {
@@ -363,6 +517,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
                 "Start playback"
             },
         )
+        .px(if ultra_narrow { 7.0 } else { 10.0 })
         .help_keys(["Space"])
         .on_press(|st: &mut DeskState| st.toggle_play())
     };
@@ -379,23 +534,27 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
             "Loop active selection or section"
         },
     )
+    .px(if ultra_narrow { 7.0 } else { 10.0 })
     .help_keys(["L"])
     .on_press(|st: &mut DeskState| st.toggle_loop());
 
-    let follow_btn = toggle(
-        "transport-follow",
-        "Follow",
-        s.follow_playhead,
-        theme::accent(),
-        theme::well(),
-        "Follow playhead during playback (F)",
-    )
-    .help_keys(["F"])
-    .on_press(|st: &mut DeskState| st.toggle_follow_playhead());
+    let follow_btn = show_follow.then(|| {
+        toggle(
+            "transport-follow",
+            "Follow",
+            s.follow_playhead,
+            theme::accent(),
+            theme::well(),
+            "Follow playhead during playback (F)",
+        )
+        .px(if narrow { 7.0 } else { 10.0 })
+        .help_keys(["F"])
+        .on_press(|st: &mut DeskState| st.toggle_follow_playhead())
+    });
 
     let clock_box = readout_well()
         .h(32.0)
-        .px(10.0)
+        .px(if ultra_narrow { 7.0 } else { 10.0 })
         .help("Current bar, beat, and elapsed time")
         .child(
             text("000:0.0")
@@ -403,71 +562,57 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
                 .color(theme::playhead())
                 .live_text(&s.live.clock_text),
         )
-        .children((!compact).then(|| el().size(1.0, 14.0).fill(theme::line())))
-        .children((!compact).then(|| {
+        .children(show_secs.then(|| el().size(1.0, 14.0).fill(theme::line())))
+        .children(show_secs.then(|| {
             text("000.00s")
                 .font(theme::type_meta_mono())
                 .color(theme::dim())
                 .live_text(&s.live.secs_text)
         }));
 
-    // Plain borderless musical readout (NOT a button!)
-    let context_readout = row()
-        .items_center()
-        .gap(6.0)
-        .px(4.0)
-        .cursor(Cursor::Default)
-        .help("Current section, chord, time signature, and tempo")
-        .child(
-            body_bold(&active_sec, theme::text())
-                .max_w(if compact { 100.0 } else { 150.0 })
-                .truncate()
-                .help_when_truncated(&active_sec),
-        )
-        .child(meta_text("·", theme::faint()))
-        .child(body_bold(&active_chord, theme::dim()))
-        .children((!compact).then(|| meta_text("·", theme::faint())))
-        .children((!compact).then(|| {
-            meta_mono(
-                format!("{}/{} {tempo_lbl}", meter.beats, meter.unit),
-                theme::dim(),
-            )
-        }));
-
-    let master_mini = col()
-        .key("top-master-meter")
-        .px(6.0)
-        .h(28.0)
-        .justify_center()
-        .gap(2.0)
-        .radius(6.0)
-        .fill(theme::well())
-        .border(1.0, theme::line())
-        .cursor(Cursor::Default)
-        .help("Live stereo master output meter")
-        .child(
-            s.live
-                .master_bar_l
-                .horizontal_el(l.top_master_w, 4.0, theme::bg()),
-        )
-        .child(
-            s.live
-                .master_bar_r
-                .horizontal_el(l.top_master_w, 4.0, theme::bg()),
-        );
-
     let mut center_group = row()
         .items_center()
-        .gap(if compact { 5.0 } else { 7.0 })
+        .gap(if narrow { 4.0 } else if compact { 5.0 } else { 7.0 })
+        .min_w(0.0)
+        .clip_rounded(0.0)
         .child(home_btn)
         .child(play_btn)
         .child(loop_btn)
-        .child(follow_btn)
-        .child(clock_box)
-        .child(context_readout);
+        .children(follow_btn)
+        .child(clock_box);
 
-    if !compact && s.vocals.has_lyrics() {
-        let lyric_w = if l.vw >= 1560.0 { 208.0 } else { 148.0 };
+    if show_context {
+        // Plain borderless musical readout (NOT a button!)
+        let context_readout = row()
+            .items_center()
+            .gap(5.0)
+            .px(3.0)
+            .cursor(Cursor::Default)
+            .help("Current section, chord, time signature, and tempo")
+            .child(
+                body_bold(&active_sec, theme::text())
+                    .max_w(if compact { 88.0 } else { 144.0 })
+                    .truncate()
+                    .help_when_truncated(&active_sec),
+            )
+            .child(meta_text("·", theme::faint()))
+            .child(body_bold(&active_chord, theme::dim()))
+            .children(show_meter_bpm.then(|| meta_text("·", theme::faint())))
+            .children(show_meter_bpm.then(|| {
+                meta_mono(
+                    format!("{}/{} {tempo_lbl}", meter.beats, meter.unit),
+                    theme::dim(),
+                )
+            }));
+        center_group = center_group.child(context_readout);
+    }
+
+    if show_lyric {
+        let lyric_w = if vw >= 1760.0 && !has_transient_chips {
+            208.0
+        } else {
+            156.0
+        };
         center_group = center_group.child(
             row()
                 .key("top-live-lyric")
@@ -489,12 +634,40 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         );
     }
 
-    center_group = center_group.child(master_mini);
+    if show_master_mini {
+        let master_mini = col()
+            .key("top-master-meter")
+            .px(6.0)
+            .h(28.0)
+            .justify_center()
+            .gap(2.0)
+            .radius(6.0)
+            .fill(theme::well())
+            .border(1.0, theme::line())
+            .cursor(Cursor::Default)
+            .help("Live stereo master output meter")
+            .child(
+                s.live
+                    .master_bar_l
+                    .horizontal_el(l.top_master_w, 4.0, theme::bg()),
+            )
+            .child(
+                s.live
+                    .master_bar_r
+                    .horizontal_el(l.top_master_w, 4.0, theme::bg()),
+            );
+        center_group = center_group.child(master_mini);
+    }
 
-    let missing_vocals = s.vocals.missing_phrases();
-    if s.synthesizing_vocals || missing_vocals > 0 {
+    if has_vocal_chip {
         let lbl = if s.synthesizing_vocals {
-            "♪ Synthesizing…".to_owned()
+            if compact_chips {
+                "♪…".to_owned()
+            } else {
+                "♪ Synthesizing…".to_owned()
+            }
+        } else if compact_chips {
+            format!("♪ {missing_vocals}")
         } else {
             format!("♪ Synthesize {missing_vocals}")
         };
@@ -509,25 +682,30 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         center_group = center_group.child(
             compact_button("top-vocal-synth", lbl, tip)
                 .h(28.0)
-                .px(9.0)
+                .px(if compact_chips { 6.0 } else { 9.0 })
                 .fill(theme::warn_fill())
                 .border(1.0, theme::warn())
                 .on_press(|st: &mut DeskState| st.synthesize_vocals(false)),
         );
     }
 
-    if s.pending_workspace.is_some() {
+    if has_update_chip {
         center_group = center_group.child(
             button_cta(
                 "rev-ready-switch",
-                "Update available",
+                if compact_chips {
+                    "Update"
+                } else {
+                    "Update available"
+                },
                 "Switch to newly compiled source changes",
             )
+            .px(if compact_chips { 7.0 } else { 10.0 })
             .on_press(|st: &mut DeskState| st.apply_pending_workspace()),
         );
     }
 
-    if s.abx.compare_active {
+    if has_abx_chip && vw >= 940.0 {
         let abx_mini = |side: AbxSide| {
             let active = s.abx.active == side;
             compact_toggle(
@@ -536,40 +714,59 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
                 active,
                 format!("Listen to candidate {}", side.label()),
             )
-            .px(7.0)
+            .px(if compact_chips { 5.0 } else { 7.0 })
             .on_press(move |st: &mut DeskState| st.switch_abx(side))
         };
-        center_group = center_group.child(
-            row()
-                .key("top-abx-pill")
-                .items_center()
-                .gap(3.0)
-                .px(6.0)
-                .h(28.0)
-                .radius(6.0)
-                .fill(theme::ok_fill())
-                .border(1.0, theme::ok())
-                .child(meta_mono("Render", theme::ok()))
+        let mut abx_pill = row()
+            .key("top-abx-pill")
+            .items_center()
+            .gap(3.0)
+            .px(if compact_chips { 5.0 } else { 6.0 })
+            .h(28.0)
+            .radius(6.0)
+            .fill(theme::ok_fill())
+            .border(1.0, theme::ok());
+
+        if !compact_chips {
+            abx_pill = abx_pill.child(meta_mono("Render", theme::ok()));
+        }
+        if vw >= 1060.0 {
+            abx_pill = abx_pill
                 .child(abx_mini(AbxSide::A))
                 .child(abx_mini(AbxSide::B))
-                .child(abx_mini(AbxSide::X))
-                .child(
-                    link(
-                        "top-abx-back",
-                        "Back to live",
-                        "Exit A/B render and return to live engine",
-                    )
-                    .on_press(|st: &mut DeskState| st.stop_abx_compare()),
-                ),
+                .child(abx_mini(AbxSide::X));
+        } else {
+            abx_pill = abx_pill.child(meta_mono(
+                format!("A/B:{}", s.abx.active.label()),
+                theme::ok(),
+            ));
+        }
+        abx_pill = abx_pill.child(
+            link(
+                "top-abx-back",
+                if compact_chips { "Live" } else { "Back to live" },
+                "Exit A/B render and return to live engine",
+            )
+            .on_press(|st: &mut DeskState| st.stop_abx_compare()),
         );
+        center_group = center_group.child(abx_pill);
     }
 
-    // ---- Right Zone: Explicit Studio Workspace Tabs ----
+    // ---- Right Zone: Explicit Studio Workspace Tabs (NEVER clips!) ----
     let open_reqs = s.review_badge_count();
     let review_label = if open_reqs > 0 {
         format!("Review ({open_reqs})")
     } else {
         "Review".into()
+    };
+    let tab_px = if ultra_narrow {
+        5.0
+    } else if narrow {
+        6.0
+    } else if compact {
+        7.0
+    } else {
+        8.0
     };
 
     let right_group = row()
@@ -583,6 +780,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
                 false,
                 "Open channel strip mixer",
             )
+            .px(tab_px)
             .help_keys(["2"])
             .on_press(|st: &mut DeskState| st.toggle_mix()),
         )
@@ -594,6 +792,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
                 false,
                 "Open signal flow, live CPU, and track freeze",
             )
+            .px(tab_px)
             .help_keys(["3"])
             .on_press(|st: &mut DeskState| st.toggle_flow()),
         )
@@ -605,6 +804,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
                 false,
                 "Open note sketch workbench",
             )
+            .px(tab_px)
             .help_keys(["4"])
             .on_press(|st: &mut DeskState| st.toggle_sketch()),
         )
@@ -616,6 +816,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
                 false,
                 "Open playable keyboard strip",
             )
+            .px(tab_px)
             .help_keys(["K"])
             .on_press(|st: &mut DeskState| st.toggle_keys()),
         )
@@ -627,6 +828,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
                 false,
                 "Inspect piece source files",
             )
+            .px(tab_px)
             .help_keys(["5"])
             .on_press(|st: &mut DeskState| st.toggle_source()),
         )
@@ -642,14 +844,16 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
                     "Open listening notes, requests, and pending edits".into()
                 },
             )
+            .px(tab_px)
             .help_keys(["6"])
             .on_press(|st: &mut DeskState| st.toggle_review()),
         );
 
     row()
         .key("top-bar")
-        .size(l.vw, l.bar_h)
-        .px(if compact { 8.0 } else { 12.0 })
+        .size(vw, l.bar_h)
+        .px(if narrow { 6.0 } else if compact { 8.0 } else { 12.0 })
+        .gap(if narrow { 4.0 } else { 8.0 })
         .items_center()
         .justify_between()
         .fill(theme::panel())
@@ -661,19 +865,24 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
 }
 
 // ============================================================================
-// 2. Persistent 28px Status Bar (visible in ALL views, never hides errors!)
+// 2. Persistent 28px Status Bar + Engine & Diagnostics Popovers
 // ============================================================================
 
 fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
+    let compact_cpu = l.vw < 1200.0;
+    let narrow = l.vw < 1040.0;
+
     let left_status = if let Some(err) = &s.error_banner {
         row()
+            .grow(1.0)
+            .min_w(0.0)
             .items_center()
             .gap(8.0)
-            .min_w(0.0)
+            .clip_rounded(0.0)
             .child(dot(6.0, theme::bad()))
             .child(
                 meta_text(err, theme::bad())
-                    .max_w(l.vw * 0.44)
+                    .min_w(0.0)
                     .truncate()
                     .help_when_truncated(err),
             )
@@ -681,39 +890,69 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                 link("status-dismiss-err", "Dismiss", "Dismiss this notice")
                     .on_press(|st: &mut DeskState| st.dismiss_error()),
             )
-    } else if let Some(lbl) = &s.loading_piece_label {
+    } else if let Some((lbl, _)) = s.piece_loading_summary() {
+        let msg = if s.is_compatible_switch {
+            format!("Loading {lbl} in background…")
+        } else {
+            format!("Loading {lbl}…")
+        };
         row()
+            .grow(1.0)
+            .min_w(0.0)
             .items_center()
             .gap(8.0)
-            .min_w(0.0)
+            .clip_rounded(0.0)
             .child(dot(6.0, theme::accent()))
             .child(
-                meta_text(format!("Loading {lbl}…"), theme::accent())
-                    .max_w(l.vw * 0.36)
+                meta_text(&msg, theme::accent())
+                    .min_w(0.0)
+                    .truncate()
+                    .help_when_truncated(&msg),
+            )
+    } else if s.library_scanning && (s.compile_target_path.is_none() || s.last_status.is_empty()) {
+        row()
+            .grow(1.0)
+            .min_w(0.0)
+            .items_center()
+            .gap(8.0)
+            .clip_rounded(0.0)
+            .child(dot(6.0, theme::accent()))
+            .child(
+                meta_text("Scanning library…", theme::accent())
+                    .min_w(0.0)
                     .truncate(),
             )
     } else if let Some(progress) = &s.services.desk_progress {
         row()
+            .grow(1.0)
+            .min_w(0.0)
             .items_center()
             .gap(8.0)
-            .min_w(0.0)
+            .clip_rounded(0.0)
             .child(dot(6.0, theme::accent()))
             .child(
                 meta_text(progress, theme::accent())
-                    .max_w(l.vw * 0.36)
+                    .min_w(0.0)
                     .truncate()
                     .help_when_truncated(progress),
             )
     } else if s.render_play_active {
         let rev = s.render_play_revision.unwrap_or(s.revision);
         row()
+            .grow(1.0)
+            .min_w(0.0)
             .items_center()
             .gap(8.0)
+            .clip_rounded(0.0)
             .child(dot(6.0, theme::ok()))
-            .child(meta_text(
-                format!("Playing rendered copy of Revision {rev}"),
-                theme::ok(),
-            ))
+            .child(
+                meta_text(
+                    format!("Playing rendered copy of Revision {rev}"),
+                    theme::ok(),
+                )
+                .min_w(0.0)
+                .truncate(),
+            )
             .child(
                 link(
                     "status-back-live",
@@ -724,12 +963,14 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
             )
     } else {
         row()
+            .grow(1.0)
+            .min_w(0.0)
             .items_center()
             .gap(8.0)
-            .min_w(0.0)
+            .clip_rounded(0.0)
             .child(
                 meta_text(&s.last_status, theme::dim())
-                    .max_w(l.vw * 0.36)
+                    .min_w(0.0)
                     .truncate()
                     .help_when_truncated(&s.last_status),
             )
@@ -750,59 +991,31 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
             }))
     };
 
-    let rev_label = status_label(
-        None,
-        format!("Revision {}", s.revision),
-        theme::dim(),
-        Some("Current compiled revision of this piece".into()),
-    );
-
-    let auto_reload_toggle = compact_toggle(
-        "status-auto-reload",
-        "Auto-reload",
-        s.auto_follow,
-        "Reload automatically when .mz files change on disk",
-    )
-    .h(22.0)
-    .px(7.0)
-    .on_press(|st: &mut DeskState| {
-        st.auto_follow = !st.auto_follow;
-        st.set_status(if st.auto_follow {
-            "Auto-reload on"
-        } else {
-            "Auto-reload off"
-        });
-    });
-
-    let perfect_seek_toggle = compact_toggle(
-        "status-perfect-seek",
-        "Perfect seek",
-        s.perfect_seek,
-        "Sample-identical seeks by saving checkpoints while playing (slower far seeks); \
-         off uses a fast 4 s pre-roll that sounds the same without being bit-identical",
-    )
-    .h(22.0)
-    .px(7.0)
-    .on_press(|st: &mut DeskState| {
-        st.set_perfect_seek(!st.perfect_seek);
-        st.set_status(if st.perfect_seek {
-            "Perfect seek on (exact)"
-        } else {
-            "Perfect seek off (4 s pre-roll)"
-        });
-    });
-
     let silent_status = s.silent.then(|| {
         status_label(
             Some(theme::silent_ink()),
-            "No audio output",
+            if narrow { "Silent" } else { "No audio output" },
             theme::silent_ink(),
             Some("Running in silent mode without opening an audio device".into()),
         )
     });
 
+    let rev_label = (!narrow).then(|| {
+        status_label(
+            None,
+            format!("Rev {}", s.revision),
+            theme::dim(),
+            Some(format!("Current compiled revision ({}) of this piece", s.revision)),
+        )
+    });
+
     let cpu_color = crate::clock::cpu_load_color(&s.telemetry);
     let cpu_dot = crate::clock::cpu_dot_color(&s.telemetry, s.playing);
+    let cpu_placeholder = if compact_cpu {
+        "CPU 99.9% · 48k · 0 xr"
+    } else {
+        "CPU 99.9% (peak 99.9%) · 48000Hz · 0 xruns"
+    };
     let cpu_readout = row()
         .key("status-cpu-readout")
         .items_center()
@@ -814,22 +1027,200 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
         )
         .child(dot(6.0, cpu_dot).live_fill(&s.live.cpu_dot_color))
         .child(
-            text("CPU 100.0% (peak 999.9%) · 48000Hz · 00 xruns")
+            text(cpu_placeholder)
                 .font(theme::type_meta_mono())
                 .color(cpu_color)
                 .live_text_color(&s.live.cpu_color)
                 .live_text(&s.live.cpu_text),
         );
 
-    let daemon_restart = s.can_restart_daemon().then(|| {
-        if s.daemon_restarting() {
+    let engine_btn = compact_toggle(
+        "status-engine-btn",
+        "Engine ▾",
+        s.shell.show_engine_popover,
+        "Engine options: Auto-reload, Perfect seek, and daemon controls",
+    )
+    .h(20.0)
+    .px(7.0)
+    .on_press(|st: &mut DeskState| {
+        st.shell.show_engine_popover = !st.shell.show_engine_popover;
+        if st.shell.show_engine_popover {
+            st.shell.show_diagnostics_popover = false;
+        }
+    });
+
+    let diag_count = s.compile_diagnostics.len();
+    let job_err_count = s.bg_job_errors.len();
+    let diag_badge = (diag_count > 0 || job_err_count > 0).then(|| {
+        let is_compile_err = diag_count > 0;
+        let lbl = match (diag_count, job_err_count) {
+            (c, 0) if c == 1 => "1 error".to_owned(),
+            (c, 0) => format!("{c} errors"),
+            (0, 1) => "1 job issue".to_owned(),
+            (0, j) => format!("{j} job issues"),
+            (c, j) => format!("{c} err · {j} job"),
+        };
+        let fg = if is_compile_err {
+            theme::bad()
+        } else {
+            theme::warn()
+        };
+        let bg = if is_compile_err {
+            theme::bad_fill()
+        } else {
+            theme::warn_fill()
+        };
+        row()
+            .key("status-diagnostics-btn")
+            .h(20.0)
+            .px(7.0)
+            .gap(5.0)
+            .items_center()
+            .radius(5.0)
+            .fill(if s.shell.show_diagnostics_popover {
+                fg
+            } else {
+                bg
+            })
+            .border(1.0, fg)
+            .hover(theme::hover())
+            .press(theme::press())
+            .cursor(Cursor::Default)
+            .help("Inspect compile diagnostics and background job issues")
+            .on_press(|st: &mut DeskState| {
+                st.shell.show_diagnostics_popover = !st.shell.show_diagnostics_popover;
+                if st.shell.show_diagnostics_popover {
+                    st.shell.show_engine_popover = false;
+                }
+            })
+            .child(dot(
+                5.0,
+                if s.shell.show_diagnostics_popover {
+                    theme::well()
+                } else {
+                    fg
+                },
+            ))
+            .child(meta_bold(
+                lbl,
+                if s.shell.show_diagnostics_popover {
+                    theme::well()
+                } else {
+                    fg
+                },
+            ))
+    });
+
+    let shortcuts_link = link(
+        "status-shortcuts",
+        if narrow { "?" } else { "Keys ?" },
+        "Show keyboard shortcuts",
+    )
+    .on_press(|st: &mut DeskState| st.shell.show_shortcuts_popup = !st.shell.show_shortcuts_popup);
+
+    row()
+        .key("status-bar")
+        .size(l.vw, l.status_h)
+        .px(if narrow { 8.0 } else { 12.0 })
+        .gap(if narrow { 8.0 } else { 10.0 })
+        .items_center()
+        .justify_between()
+        .fill(theme::panel())
+        .border(1.0, theme::line())
+        .clip_rounded(0.0)
+        .child(left_status)
+        .child(
+            row()
+                .items_center()
+                .gap(if narrow { 7.0 } else { 10.0 })
+                .children(silent_status)
+                .children(rev_label)
+                .child(cpu_readout)
+                .child(engine_btn)
+                .children(diag_badge)
+                .child(shortcuts_link),
+        )
+}
+
+/// Anchored popover from the status bar's `Engine ▾` button holding engine options
+/// (`Auto-reload`, `Perfect seek`, and `Restart daemon`).
+fn engine_popover(s: &DeskState, l: &DeskLayout) -> El {
+    let auto_reload_row = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            col()
+                .min_w(0.0)
+                .grow(1.0)
+                .gap(1.0)
+                .child(body_bold("Auto-reload", theme::text()))
+                .child(meta_text(
+                    "Reload automatically when .mz files change",
+                    theme::dim(),
+                )),
+        )
+        .child(
+            compact_toggle(
+                "status-auto-reload",
+                if s.auto_follow { "On" } else { "Off" },
+                s.auto_follow,
+                "Reload automatically when .mz files change on disk",
+            )
+            .on_press(|st: &mut DeskState| {
+                st.auto_follow = !st.auto_follow;
+                st.set_status(if st.auto_follow {
+                    "Auto-reload on"
+                } else {
+                    "Auto-reload off"
+                });
+            }),
+        );
+
+    let perfect_seek_row = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            col()
+                .min_w(0.0)
+                .grow(1.0)
+                .gap(1.0)
+                .child(body_bold("Perfect seek", theme::text()))
+                .child(meta_text(
+                    "Exact seek checkpoints (off = fast 4 s pre-roll)",
+                    theme::dim(),
+                )),
+        )
+        .child(
+            compact_toggle(
+                "status-perfect-seek",
+                if s.perfect_seek { "On" } else { "Off" },
+                s.perfect_seek,
+                "Sample-identical seeks by saving checkpoints while playing (slower far seeks); \
+                 off uses a fast 4 s pre-roll that sounds the same without being bit-identical",
+            )
+            .on_press(|st: &mut DeskState| {
+                st.set_perfect_seek(!st.perfect_seek);
+                st.set_status(if st.perfect_seek {
+                    "Perfect seek on (exact)"
+                } else {
+                    "Perfect seek off (4 s pre-roll)"
+                });
+            }),
+        );
+
+    let daemon_row = s.can_restart_daemon().then(|| {
+        let btn = if s.daemon_restarting() {
             button_disabled(
                 "status-restart-daemon",
                 "Restarting daemon…",
                 "Stopping mz-daemon and starting a fresh one for this project",
             )
-            .h(22.0)
-            .px(7.0)
+            .h(24.0)
+            .px(8.0)
             .radius(5.0)
         } else {
             let tip = if s.services.daemon.is_some() {
@@ -840,39 +1231,248 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                  project (cancels any active daemon jobs)"
             };
             compact_button("status-restart-daemon", "Restart daemon", tip)
-                .h(22.0)
-                .px(7.0)
-                .fill(theme::surface())
-                .border(1.0, theme::line())
+                .h(24.0)
+                .px(8.0)
                 .on_press(|st: &mut DeskState| st.restart_daemon())
-        }
+        };
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(10.0)
+            .pt(6.0)
+            .child(meta_text(
+                if s.services.daemon.is_some() {
+                    "Daemon connected"
+                } else {
+                    "Daemon disconnected"
+                },
+                theme::dim(),
+            ))
+            .child(btn)
     });
 
-    let shortcuts_link = link("status-shortcuts", "Keys ?", "Show keyboard shortcuts").on_press(
-        |st: &mut DeskState| st.shell.show_shortcuts_popup = !st.shell.show_shortcuts_popup,
-    );
-
-    row()
-        .key("status-bar")
-        .size(l.vw, l.status_h)
-        .px(12.0)
-        .items_center()
-        .justify_between()
-        .fill(theme::panel())
-        .border(1.0, theme::line())
-        .clip_rounded(0.0)
-        .child(left_status)
+    el().key("engine-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(theme::shade(0.12))
+        .on_background_press(|st: &mut DeskState| st.shell.show_engine_popover = false)
         .child(
-            row()
-                .items_center()
+            col()
+                .key("engine-popover")
+                .modal(true, |st: &mut DeskState| {
+                    st.shell.show_engine_popover = false
+                })
+                .pin(None, Some(12.0), Some(l.status_h + 6.0), None)
+                .w(316.0)
+                .padding(12.0)
                 .gap(10.0)
-                .children(silent_status)
-                .child(rev_label)
-                .child(auto_reload_toggle)
-                .child(perfect_seek_toggle)
-                .child(cpu_readout)
-                .children(daemon_restart)
-                .child(shortcuts_link),
+                .radius(8.0)
+                .fill(theme::panel())
+                .border(1.0, theme::line_strong())
+                .clip_rounded(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(heading_text("Engine options"))
+                        .child(
+                            close_button("engine-popover-close", "Close engine options")
+                                .on_press(|st: &mut DeskState| {
+                                    st.shell.show_engine_popover = false
+                                }),
+                        ),
+                )
+                .child(auto_reload_row)
+                .child(perfect_seek_row)
+                .children(daemon_row)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .pt(4.0)
+                        .child(meta_mono(format!("Revision {}", s.revision), theme::faint()))
+                        .child(meta_text(
+                            if s.silent {
+                                "Silent mode"
+                            } else {
+                                "Live audio output"
+                            },
+                            theme::faint(),
+                        )),
+                ),
+        )
+}
+
+/// Anchored Diagnostics popover listing structured compile diagnostics (click to jump
+/// straight to `Stage::Source` at that file and line) and dismissible background job errors.
+fn diagnostics_popover(s: &DeskState, l: &DeskLayout) -> El {
+    let pop_w = (l.vw - 24.0).clamp(300.0, 560.0);
+    let pop_max_h = (l.vh - l.bar_h - l.status_h - 36.0).clamp(180.0, 420.0);
+    let scroll_max_h = (pop_max_h - 56.0).max(100.0);
+
+    let mut list = col().w_full().gap(6.0);
+
+    if s.compile_diagnostics.is_empty() && s.bg_job_errors.is_empty() {
+        list = list.child(body_text("No active diagnostics or job issues.", theme::dim()));
+    }
+
+    for (di, diag) in s.compile_diagnostics.iter().enumerate() {
+        let loc = s.diagnostic_location_label(diag);
+        let code_str = diag.code.as_str().to_owned();
+        let msg = diag.message.clone();
+        list = list.child(
+            col()
+                .key(format!("diag-item-{di}"))
+                .w_full()
+                .padding(8.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(theme::bg())
+                .border(1.0, theme::bad())
+                .hover(theme::hover())
+                .press(theme::press())
+                .cursor(Cursor::Default)
+                .help(format!("Jump to {loc} in Source ({code_str})"))
+                .on_press_tx(move |st: &mut DeskState, tx: &mut Tx| {
+                    st.jump_to_diagnostic(di, tx);
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(6.0)
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(6.0)
+                                .min_w(0.0)
+                                .grow(1.0)
+                                .child(tag(code_str, theme::bad_fill(), theme::bad()))
+                                .child(
+                                    meta_mono(&loc, theme::text())
+                                        .min_w(0.0)
+                                        .truncate()
+                                        .help_when_truncated(&loc),
+                                ),
+                        )
+                        .child(meta_text("↗ Source", theme::accent())),
+                )
+                .child(
+                    text(msg)
+                        .font(theme::type_meta())
+                        .color(theme::dim())
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    for (ei, job_err) in s.bg_job_errors.iter().enumerate() {
+        let kind_lbl = match &job_err.kind {
+            BgJobKind::Freeze(track) => format!("Freeze · {track}"),
+            BgJobKind::RenderPlay => "Render & Play".to_owned(),
+            BgJobKind::MeasureCpu => "Measure CPU".to_owned(),
+            BgJobKind::Abx => "A/B/X".to_owned(),
+            BgJobKind::Vocals => "Vocals".to_owned(),
+            BgJobKind::Engine => "Engine".to_owned(),
+        };
+        list = list.child(
+            col()
+                .key(format!("bg-err-item-{ei}"))
+                .w_full()
+                .padding(8.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(theme::bg())
+                .border(1.0, theme::warn())
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(6.0)
+                        .child(tag(kind_lbl, theme::warn_fill(), theme::warn()))
+                        .child(
+                            link(
+                                format!("bg-err-dismiss-{ei}"),
+                                "Dismiss",
+                                "Dismiss this background job error",
+                            )
+                            .on_press(move |st: &mut DeskState| st.dismiss_bg_job_error(ei)),
+                        ),
+                )
+                .child(
+                    text(job_err.message.clone())
+                        .font(theme::type_meta())
+                        .color(theme::dim())
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    let summary = match (s.compile_diagnostics.len(), s.bg_job_errors.len()) {
+        (c, 0) => format!("{c} compile diagnostic(s)"),
+        (0, j) => format!("{j} background job issue(s)"),
+        (c, j) => format!("{c} diagnostic(s) · {j} job issue(s)"),
+    };
+
+    el().key("diagnostics-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(theme::shade(0.18))
+        .on_background_press(|st: &mut DeskState| st.shell.show_diagnostics_popover = false)
+        .child(
+            col()
+                .key("diagnostics-popover")
+                .modal(true, |st: &mut DeskState| {
+                    st.shell.show_diagnostics_popover = false
+                })
+                .pin(None, Some(12.0), Some(l.status_h + 6.0), None)
+                .w(pop_w)
+                .max_h(pop_max_h)
+                .padding(12.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(theme::panel())
+                .border(1.0, theme::line_strong())
+                .clip_rounded(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(8.0)
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(8.0)
+                                .min_w(0.0)
+                                .child(heading_text("Diagnostics"))
+                                .child(meta_text(summary, theme::dim()).truncate()),
+                        )
+                        .child(
+                            close_button("diagnostics-close-btn", "Close diagnostics")
+                                .on_press(|st: &mut DeskState| {
+                                    st.shell.show_diagnostics_popover = false
+                                }),
+                        ),
+                )
+                .child(
+                    col()
+                        .key("diagnostics-scroll")
+                        .w_full()
+                        .max_h(scroll_max_h)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .clip_rounded(4.0)
+                        .child(list),
+                ),
         )
 }
 
@@ -881,17 +1481,31 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
 // ============================================================================
 
 fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
-    let pad = 8.0;
-    let inner_w = (w - pad * 2.0).max(260.0);
-    let inner_h = (h - pad * 2.0).max(110.0);
+    let pad = if h < 140.0 { 6.0 } else { 8.0 };
+    let v_gap = if h < 140.0 { 3.0 } else { 5.0 };
+    let inner_w = (w - pad * 2.0).max(160.0);
+    let inner_h = (h - pad * 2.0).max(88.0);
     let replay_hdr_h = 24.0;
-    let replay_roll_h = if compact { 38.0 } else { 44.0 };
-    let replay_section_h = replay_hdr_h + 4.0 + replay_roll_h;
-    let kb_row_h = (inner_h - replay_section_h - 6.0).max(58.0);
+    let replay_roll_h = if h < 140.0 {
+        26.0
+    } else if compact {
+        34.0
+    } else {
+        42.0
+    };
+    let kb_row_h = (inner_h - replay_hdr_h - replay_roll_h - v_gap * 2.0).max(46.0);
+    let tight = inner_w < 740.0;
+    let very_tight = inner_w < 580.0;
 
-    let action_w = if compact { 210.0 } else { 236.0 };
-    let strip_w = (inner_w - action_w - 10.0).max(240.0);
-    let key_h = (kb_row_h - 24.0).clamp(40.0, 68.0);
+    let action_w = if inner_w < 520.0 {
+        156.0
+    } else if compact {
+        196.0
+    } else {
+        232.0
+    };
+    let strip_w = (inner_w - action_w - 8.0).max(120.0);
+    let key_h = (kb_row_h - 18.0).clamp(30.0, 68.0);
     let mut opts = StripOptions::compact_dark(strip_w);
     opts.key_height = key_h;
     opts.show_note_names = true;
@@ -911,9 +1525,13 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
 
     // ---- Top Row: Replay Buffer Controls ----
     let buf_summary = if captured_count == 0 {
-        "Replay buffer · empty".into()
+        if very_tight {
+            "Replay".into()
+        } else {
+            "Replay buffer · empty".into()
+        }
     } else if selected_count > 0 {
-        format!("Replay · {captured_count} notes ({selected_count} sel)")
+        format!("Replay · {captured_count} ({selected_count} sel)")
     } else {
         format!("Replay · {captured_count} notes")
     };
@@ -921,21 +1539,31 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let replay_btn = if captured_count > 0 {
         compact_toggle(
             "kb-replay-play-btn",
-            if replaying { "■ Stop" } else { "▶ Replay" },
+            if replaying {
+                if very_tight { "■" } else { "■ Stop" }
+            } else if very_tight {
+                "▶"
+            } else {
+                "▶ Replay"
+            },
             replaying,
             "Audition captured replay notes through the selected track's live instrument & FX",
         )
+        .px(if very_tight { 6.0 } else { 9.0 })
         .on_press(|st: &mut DeskState| st.toggle_play_noodle_replay())
     } else {
         button_disabled(
             "kb-replay-play-btn",
-            "▶ Replay",
+            if very_tight { "▶" } else { "▶ Replay" },
             "Play notes first to audition the replay buffer",
         )
+        .px(if very_tight { 6.0 } else { 10.0 })
         .h(22.0)
     };
 
-    let send_label = if selected_count > 0 {
+    let send_label = if very_tight {
+        "Send to Sketch".into()
+    } else if selected_count > 0 {
         format!("Send {selected_count} to Sketch")
     } else if captured_count > 0 {
         format!("Send {captured_count} to Sketch")
@@ -949,6 +1577,7 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             send_label,
             "Insert captured replay notes (or selected subset) into Sketch and open Sketch",
         )
+        .px(if very_tight { 7.0 } else { 10.0 })
         .h(22.0)
         .on_press(|st: &mut DeskState| {
             st.capture_noodle_into_sketch();
@@ -960,43 +1589,49 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             "Send to Sketch",
             "Play notes on Keys first before sending them to Sketch",
         )
+        .px(if very_tight { 7.0 } else { 10.0 })
         .h(22.0)
     };
 
-    let mut replay_controls = row().items_center().gap(4.0).child(replay_btn);
+    let mut replay_controls = row()
+        .items_center()
+        .gap(if very_tight { 3.0 } else { 4.0 })
+        .child(replay_btn);
 
     if captured_count > 0 {
-        replay_controls = replay_controls
-            .child(
-                compact_button(
-                    "kb-replay-quantize",
-                    "Quantize",
-                    format!(
-                        "Snap replay buffer notes (or selection) to {}",
-                        s.sketch.grid.label()
-                    ),
-                )
-                .px(6.0)
-                .on_press(|st: &mut DeskState| st.quantize_noodle_buffer()),
+        replay_controls = replay_controls.child(
+            compact_button(
+                "kb-replay-quantize",
+                if tight { "Snap" } else { "Quantize" },
+                format!(
+                    "Snap replay buffer notes (or selection) to {}",
+                    s.sketch.grid.label()
+                ),
             )
-            .child(
-                compact_button(
-                    "kb-replay-oct-dn",
-                    "−8va",
-                    "Transpose replay buffer down one octave",
+            .px(5.0)
+            .on_press(|st: &mut DeskState| st.quantize_noodle_buffer()),
+        );
+        if !very_tight {
+            replay_controls = replay_controls
+                .child(
+                    compact_button(
+                        "kb-replay-oct-dn",
+                        "−8va",
+                        "Transpose replay buffer down one octave",
+                    )
+                    .px(5.0)
+                    .on_press(|st: &mut DeskState| st.transpose_noodle_buffer(-12)),
                 )
-                .px(6.0)
-                .on_press(|st: &mut DeskState| st.transpose_noodle_buffer(-12)),
-            )
-            .child(
-                compact_button(
-                    "kb-replay-oct-up",
-                    "+8va",
-                    "Transpose replay buffer up one octave",
-                )
-                .px(6.0)
-                .on_press(|st: &mut DeskState| st.transpose_noodle_buffer(12)),
-            );
+                .child(
+                    compact_button(
+                        "kb-replay-oct-up",
+                        "+8va",
+                        "Transpose replay buffer up one octave",
+                    )
+                    .px(5.0)
+                    .on_press(|st: &mut DeskState| st.transpose_noodle_buffer(12)),
+                );
+        }
 
         if selected_count > 0 {
             replay_controls = replay_controls
@@ -1006,7 +1641,7 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         "Trim",
                         "Keep only the selected notes in the replay buffer",
                     )
-                    .px(6.0)
+                    .px(5.0)
                     .on_press(|st: &mut DeskState| st.trim_noodle_to_selected()),
                 )
                 .child(
@@ -1015,17 +1650,17 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         "Del",
                         "Delete selected notes from the replay buffer",
                     )
-                    .px(6.0)
+                    .px(5.0)
                     .on_press(|st: &mut DeskState| st.delete_noodle_selected()),
                 );
-        } else {
+        } else if !very_tight {
             replay_controls = replay_controls.child(
                 compact_button(
                     "kb-replay-drop-last",
-                    "Undo last",
+                    if tight { "Undo" } else { "Undo last" },
                     "Remove the most recently played note from the replay buffer",
                 )
-                .px(6.0)
+                .px(5.0)
                 .on_press(|st: &mut DeskState| st.drop_last_noodle_note()),
             );
         }
@@ -1036,7 +1671,7 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 "Clear",
                 "Clear all notes from the replay buffer",
             )
-            .px(6.0)
+            .px(5.0)
             .on_press(|st: &mut DeskState| st.clear_noodle_buffer()),
         );
     }
@@ -1048,18 +1683,23 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .h(replay_hdr_h)
         .items_center()
         .justify_between()
-        .gap(8.0)
+        .gap(6.0)
+        .clip_rounded(0.0)
         .child(
             row()
                 .items_center()
-                .gap(8.0)
+                .gap(6.0)
+                .grow(1.0)
                 .min_w(0.0)
-                .child(body_bold(buf_summary, theme::text()).truncate())
+                .clip_rounded(0.0)
+                .child(body_bold(buf_summary, theme::text()).min_w(0.0).truncate())
                 .child(
                     compact_toggle(
                         "kb-mute-score-btn",
                         if score_muted {
-                            "Score muted"
+                            if tight { "Muted" } else { "Score muted" }
+                        } else if tight {
+                            "Mute"
                         } else {
                             "Mute score"
                         },
@@ -1068,7 +1708,7 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                             "Silence {track_name}'s written score while keeping its instrument & FX live so you can noodle over the band"
                         ),
                     )
-                    .px(7.0)
+                    .px(if tight { 5.0 } else { 7.0 })
                     .on_press(|st: &mut DeskState| st.toggle_selected_track_score_mute()),
                 ),
         )
@@ -1401,7 +2041,7 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .key("kb-panel")
         .size(w, h)
         .padding(pad)
-        .gap(5.0)
+        .gap(v_gap)
         .radius(8.0)
         .fill(theme::panel())
         .border(1.0, theme::line())
@@ -1411,7 +2051,7 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .child(
             row()
                 .size(inner_w, kb_row_h)
-                .gap(10.0)
+                .gap(8.0)
                 .items_center()
                 .child(view_strip(&s.keyboard, &opts, bindings))
                 .child(actions),

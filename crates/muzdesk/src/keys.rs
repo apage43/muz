@@ -25,7 +25,12 @@ use rune::{Key, KeyEvent, PhysicalKeyCode as Code, Tx};
 /// for Play/Pause and leaves text shortcuts (`1`–`6`, `L`, `F`, `K`, etc.) and
 /// modifier chords (`Ctrl+K`, `Ctrl+B`) untouched so global shortcuts still work.
 pub fn on_library_tree_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
-    if !s.library.drawer_open || s.library.picker.is_some() || s.shell.show_shortcuts_popup {
+    if !s.library.drawer_open
+        || s.library.picker.is_some()
+        || s.shell.show_shortcuts_popup
+        || s.shell.show_engine_popover
+        || s.shell.show_diagnostics_popover
+    {
         return false;
     }
     if e.mods.ctrl || e.mods.cmd || e.mods.alt {

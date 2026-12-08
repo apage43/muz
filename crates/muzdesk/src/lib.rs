@@ -80,6 +80,7 @@ pub fn run_desk(opts: DeskLaunchOptions) -> Result<Option<RenderReport>> {
     let (w, h) = opts.viewport;
     let init_state = state;
     let spec = rune::AppSpec::<DeskState> {
+        min_size: Some((800.0, 560.0)),
         setup: Some(state::setup),
         poll: Some(state::poll),
         on_key: Some(keys::on_key),
@@ -655,6 +656,43 @@ part lead_part in chorus : Poly {
                     }
                 }
 
+                // Verify UNCLIPPED element bounds against parent clip rects for non-scrolling chrome
+                // (never masked by pre-intersecting with clip!).
+                let elems = rt.elements();
+                for key in [
+                    "top-bar",
+                    "status-bar",
+                    "toggle-mix",
+                    "toggle-flow",
+                    "toggle-sketch",
+                    "toggle-keys",
+                    "toggle-source",
+                    "toggle-review",
+                    "status-cpu-readout",
+                    "status-engine-btn",
+                    "status-shortcuts",
+                ] {
+                    let el = elems
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap_or_else(|| {
+                            panic!("chrome control `{key}` missing in `{scene_name}` at {w}x{h}")
+                        });
+                    let r = el.rect;
+                    let v = el.visible;
+                    assert!(
+                        r[0] >= -1.0
+                            && r[1] >= -1.0
+                            && r[0] + r[2] <= w as f32 + 1.0
+                            && r[1] + r[3] <= h as f32 + 1.0,
+                        "unclipped chrome `{key}` overflowed viewport in `{scene_name}` at {w}x{h}: rect={r:?}"
+                    );
+                    assert!(
+                        (v[2] - r[2]).abs() <= 1.5 && (v[3] - r[3]).abs() <= 1.5,
+                        "chrome `{key}` was clipped by parent in `{scene_name}` at {w}x{h}: rect={r:?} visible={v:?}"
+                    );
+                }
+
                 // Persistent status bar must be present in EVERY scene at bottom of viewport!
                 let (status_rect, _) = rt
                     .presented("status-bar")
@@ -668,7 +706,6 @@ part lead_part in chorus : Poly {
                     (status_rect[1] + status_rect[3] - h as f32).abs() < 2.0,
                     "status-bar must sit at bottom of viewport in `{scene_name}`"
                 );
-                let elems = rt.elements();
                 let help_count = elems.iter().filter(|e| e.help.is_some()).count();
                 assert!(
                     help_count >= 12,
@@ -1900,19 +1937,78 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         assert!(t4.contains(&("|", MzTokenKind::Operator)));
         assert!(t4.contains(&("=>", MzTokenKind::Operator)));
 
-        // 2. Cache version key MUST NOT collide on same-length filenames (`bass.mz` vs `song.mz`)!
-        let v_bass = source_view_version(Some(Path::new("/proj/bass.mz")), 40, 1, None, None);
-        let v_song = source_view_version(Some(Path::new("/proj/song.mz")), 40, 1, None, None);
+        // 2. Cache version key MUST NOT collide on same-length filenames (`bass.mz` vs `song.mz`),
+        //    and MUST bust on source_generation and content_w changes!
+        let v_bass = source_view_version(
+            Some(Path::new("/proj/bass.mz")),
+            40,
+            1,
+            1,
+            800.0,
+            None,
+            None,
+        );
+        let v_song = source_view_version(
+            Some(Path::new("/proj/song.mz")),
+            40,
+            1,
+            1,
+            800.0,
+            None,
+            None,
+        );
         assert_ne!(
             v_bass, v_song,
             "same-length paths must hash to distinct versions"
         );
-        let v_focus = source_view_version(Some(Path::new("/proj/song.mz")), 40, 1, Some(5), None);
+        let v_gen = source_view_version(
+            Some(Path::new("/proj/song.mz")),
+            40,
+            1,
+            2,
+            800.0,
+            None,
+            None,
+        );
+        assert_ne!(
+            v_song, v_gen,
+            "bumping source_generation must bust virtual_rows version"
+        );
+        let v_width = source_view_version(
+            Some(Path::new("/proj/song.mz")),
+            40,
+            1,
+            1,
+            1024.0,
+            None,
+            None,
+        );
+        assert_ne!(
+            v_song, v_width,
+            "resizing content_w must bust virtual_rows version"
+        );
+        let v_focus = source_view_version(
+            Some(Path::new("/proj/song.mz")),
+            40,
+            1,
+            1,
+            800.0,
+            Some(5),
+            None,
+        );
         assert_ne!(
             v_song, v_focus,
             "changing focus_line must bust virtual_rows version"
         );
-        let v_play = source_view_version(Some(Path::new("/proj/song.mz")), 40, 1, None, Some(12));
+        let v_play = source_view_version(
+            Some(Path::new("/proj/song.mz")),
+            40,
+            1,
+            1,
+            800.0,
+            None,
+            Some(12),
+        );
         assert_ne!(
             v_song, v_play,
             "changing playback_line must bust virtual_rows version"
@@ -2751,6 +2847,637 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         assert!(
             demo.vocals.has_vocals() && demo.vocals.has_lyrics(),
             "embedded centrifuge_band.mz should surface its vocal track and lyrics"
+        );
+    }
+
+    /// Assert that element `key` is mounted, sits inside `(vw, vh)`, and its unclipped `rect`
+    /// is not clipped by any ancestor (`visible` matches `rect` within `1.5px`).
+    fn assert_unclipped_control(
+        elems: &[rune::runtime::ElementInfo],
+        key: &str,
+        vw: f32,
+        vh: f32,
+        ctx: &str,
+    ) {
+        let el = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("control `{key}` missing ({ctx})"));
+        let r = el.rect;
+        let v = el.visible;
+        assert!(
+            r[2] > 1.0 && r[3] > 1.0,
+            "control `{key}` collapsed to zero size ({ctx}): rect={r:?}"
+        );
+        assert!(
+            r[0] >= -1.0 && r[1] >= -1.0 && r[0] + r[2] <= vw + 1.0 && r[1] + r[3] <= vh + 1.0,
+            "control `{key}` overflowed viewport {vw}x{vh} ({ctx}): rect={r:?}"
+        );
+        assert!(
+            (v[0] - r[0]).abs() <= 1.5
+                && (v[1] - r[1]).abs() <= 1.5
+                && (v[2] - r[2]).abs() <= 1.5
+                && (v[3] - r[3]).abs() <= 1.5,
+            "control `{key}` clipped by parent ({ctx}): rect={r:?} visible={v:?}"
+        );
+    }
+
+    #[test]
+    fn phase2_zero_clipping_and_exact_layout_budget_across_viewports() {
+        // 1. Verify exact mathematical containment invariants of `DeskLayout::compute`
+        //    across all viewport sizes (including 640x480 headless floor) and panel combos.
+        for &(vw, vh) in &[
+            (640.0f32, 480.0f32),
+            (800.0, 560.0),
+            (800.0, 600.0),
+            (1024.0, 720.0),
+            (1280.0, 800.0),
+            (1420.0, 860.0),
+            (1440.0, 900.0),
+            (1920.0, 1080.0),
+        ] {
+            for drawer in [false, true] {
+                for dock in [None, Some(Dock::Mix), Some(Dock::Flow), Some(Dock::Sketch)] {
+                    for rail in [None, Some(Rail::Review), Some(Rail::Inspector)] {
+                        for keys_open in [false, true] {
+                            let l = DeskLayout::compute(
+                                (vw, vh),
+                                drawer,
+                                Stage::Timeline,
+                                dock,
+                                rail,
+                                keys_open,
+                                0.46,
+                                false,
+                            );
+                            let h_gaps = f32::from(l.drawer_w > 0.0) + f32::from(l.right_w > 0.0);
+                            let h_total =
+                                l.drawer_w + l.center_w + l.right_w + 2.0 * l.pad + h_gaps * l.gap;
+                            assert!(
+                                h_total <= l.vw + 0.5,
+                                "horizontal budget exceeded at {vw}x{vh} (drawer={drawer}, rail={rail:?}): {h_total} > {}",
+                                l.vw
+                            );
+                            let keys_gap = if keys_open { l.gap } else { 0.0 };
+                            let v_total = l.stage_h + l.splitter_h + l.dock_h + keys_gap + l.keys_h;
+                            assert!(
+                                v_total <= l.body_h + 0.5,
+                                "vertical budget exceeded at {vw}x{vh} (dock={dock:?}, keys={keys_open}): {v_total} > {}",
+                                l.body_h
+                            );
+                            assert!(
+                                l.bar_h + l.status_h + 2.0 * l.pad + l.body_h <= l.vh + 0.5,
+                                "window vertical budget exceeded at {vw}x{vh}"
+                            );
+                            if vw < 860.0 && drawer && rail.is_some() {
+                                assert_eq!(
+                                    l.drawer_w, 0.0,
+                                    "below 860px with both Library and rail open, Library must yield"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Worst-case UI state across 800x600, 1024x720, 1280x800, 1440x900, 1920x1080:
+        //    Library + Review (A/B/X active) + Mix (unsaved edits) + Keys (captured replay notes)
+        //    + vocal lyrics + compile diagnostics + pending update!
+        let mut base = DeskState::demo_session(true);
+        scenes::apply_scene(&mut base, "review-abx");
+        base.library.drawer_open = true;
+        base.shell.dock = Some(Dock::Mix);
+        base.shell.keys_open = true;
+        // Stage an unsaved mix edit so inline Save/Reset actions appear in Mix header
+        if !base.strips.is_empty() {
+            base.set_strip_gain_db(0, -4.5, false);
+        }
+        // Populate captured replay notes in Keys so replay controls & Send to Sketch are active
+        let nid = base
+            .strips
+            .first()
+            .map(|s| s.node_id)
+            .unwrap_or(muz_types::NodeId(0));
+        base.noodle.note_on(None, nid, 60, 108, ScoreTick(0));
+        base.noodle.note_off(None, nid, 60, ScoreTick(CANONICAL_PPQ));
+        base.noodle
+            .note_on(None, nid, 64, 108, ScoreTick(CANONICAL_PPQ));
+        base.noodle
+            .note_off(None, nid, 64, ScoreTick(CANONICAL_PPQ * 2));
+        // Add a compile diagnostic AND pending workspace update + vocal synth chip simultaneously
+        base.compile_diagnostics.push(muz_types::Diagnostic::new(
+            muz_types::DiagCode::E0102,
+            "piece.mz",
+            muz_types::ByteSpan { start: 0, end: 5 },
+            "unexpected token",
+        ));
+        base.synthesizing_vocals = true;
+        base.pending_workspace = Some(Box::new(state::PreparedSource::prepare(
+            base.workspace.clone(),
+        )));
+
+        base.topology.piece_name = "extended_orchestral_chamber_sketch_revision_12".into();
+
+        for &(vw, vh) in &[
+            (800.0f32, 600.0f32),
+            (1024.0, 720.0),
+            (1280.0, 800.0),
+            (1420.0, 860.0),
+            (1440.0, 900.0),
+            (1520.0, 900.0),
+            (1640.0, 920.0),
+            (1920.0, 1080.0),
+        ] {
+            let ctx = format!("worst-case Mix+Keys+Review+Library @ {vw}x{vh}");
+            let mut st = base.clone();
+            st.viewport = (vw, vh);
+            st.sync_live_bindings();
+            let mut rt = Runtime::new(st, view::desk_view, (vw, vh), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.frame(0.016);
+            let elems = rt.elements();
+
+            for key in [
+                "toggle-mix",
+                "toggle-flow",
+                "toggle-sketch",
+                "toggle-keys",
+                "toggle-source",
+                "toggle-review",
+                "status-bar",
+                "status-cpu-readout",
+                "status-engine-btn",
+                "status-diagnostics-btn",
+                "status-shortcuts",
+                "abx-A",
+                "abx-B",
+                "abx-X",
+                "abx-reveal",
+                "abx-back-live",
+                "mix-apply-all",
+                "mix-discard-all",
+                "mixer-close-btn",
+                "strip-M-0",
+                "strip-S-0",
+                "kb-capture-btn",
+                "kb-close-btn",
+            ] {
+                assert_unclipped_control(&elems, key, vw, vh, &ctx);
+            }
+
+            // Switch dock to Sketch at the same viewport (with Review + Library + Keys open!)
+            let sketch_ctx = format!("worst-case Sketch+Keys+Review+Library @ {vw}x{vh}");
+            rt.state.shell.dock = Some(Dock::Sketch);
+            rt.state.reload_sketch_for_target(false);
+            rt.state.sync_live_bindings();
+            rt.invalidate();
+            rt.frame(0.016);
+            let sketch_elems = rt.elements();
+            for key in [
+                "toggle-source",
+                "toggle-review",
+                "sketch-stage",
+                "sketch-zoom-in",
+                "sketch-close-btn",
+                "abx-back-live",
+                "kb-close-btn",
+            ] {
+                assert_unclipped_control(&sketch_elems, key, vw, vh, &sketch_ctx);
+            }
+
+            // Verify Arrangement header zoom controls never clip when Arrangement is visible
+            let arr_ctx = format!("Arrangement+Review+Library @ {vw}x{vh}");
+            rt.state.shell.dock = None;
+            rt.state.shell.keys_open = false;
+            rt.state.sync_live_bindings();
+            rt.invalidate();
+            rt.frame(0.016);
+            let arr_elems = rt.elements();
+            for key in ["arr-zoom-out", "arr-zoom-reset", "arr-zoom-in", "abx-back-live"] {
+                assert_unclipped_control(&arr_elems, key, vw, vh, &arr_ctx);
+            }
+
+            // Verify Flow dock header & Source stage header never clip their close buttons
+            let flow_ctx = format!("Flow+Review+Library @ {vw}x{vh}");
+            rt.state.shell.dock = Some(Dock::Flow);
+            rt.state.sync_live_bindings();
+            rt.invalidate();
+            rt.frame(0.016);
+            assert_unclipped_control(&rt.elements(), "flow-close-btn", vw, vh, &flow_ctx);
+
+            let src_ctx = format!("Source+Review+Library @ {vw}x{vh}");
+            rt.state.shell.stage = Stage::Source;
+            rt.state.sync_live_bindings();
+            rt.invalidate();
+            rt.frame(0.016);
+            assert_unclipped_control(&rt.elements(), "source-close-btn", vw, vh, &src_ctx);
+        }
+    }
+
+    #[test]
+    fn phase2_virtual_rows_repaint_on_flow_mutations_and_same_line_source_edit() {
+        // 1. FlowMode::List must repaint mounted rows immediately on M/S, selection, Freeze, and CPU changes!
+        let mut st = DeskState::demo_session(true);
+        scenes::apply_scene(&mut st, "signal-flow");
+        st.viewport = (1440.0, 900.0);
+        let track0_id = st.strips[0].id.clone();
+        let track0_nid = st.strips[0].node_id;
+        let track0_chain = st.strips[0].chain_nodes[0];
+
+        let mut rt = Runtime::new(st, view::desk_view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        let mute_fill_before = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("fl-M-0"))
+            .expect("fl-M-0 mounted")
+            .fill;
+        let solo_fill_before = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("fl-S-0"))
+            .expect("fl-S-0 mounted")
+            .fill;
+
+        // Toggle Mute -> fill must repaint immediately
+        rt.state.toggle_mute(0);
+        rt.invalidate();
+        rt.frame(0.016);
+        let mute_fill_after = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("fl-M-0"))
+            .expect("fl-M-0 mounted after mute")
+            .fill;
+        assert_ne!(
+            mute_fill_before, mute_fill_after,
+            "Flow List M toggle must repaint immediately"
+        );
+
+        // Toggle Solo -> fill must repaint immediately
+        rt.state.toggle_solo(0);
+        rt.invalidate();
+        rt.frame(0.016);
+        let solo_fill_after = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("fl-S-0"))
+            .expect("fl-S-0 mounted after solo")
+            .fill;
+        assert_ne!(
+            solo_fill_before, solo_fill_after,
+            "Flow List S toggle must repaint immediately"
+        );
+
+        // Change Freeze state to Freezing(42) -> Frozen -> OutOfDate -> Failed and verify text repaints!
+        for (status, expected_txt) in [
+            (FreezeStatus::Freezing(42), "Freezing 42%"),
+            (FreezeStatus::Frozen, "Frozen"),
+            (FreezeStatus::OutOfDate, "Out of date"),
+            (FreezeStatus::Failed("err".into()), "Failed"),
+        ] {
+            rt.state.freeze_states.insert(track0_id.clone(), status);
+            rt.invalidate();
+            rt.frame(0.016);
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some(expected_txt)),
+                "Flow List must repaint Freeze state `{expected_txt}` immediately"
+            );
+        }
+
+        // Update CPU measurement -> rendered CPU % text must repaint immediately
+        rt.state.node_cpu_pct.insert(track0_chain, 27.4);
+        rt.state.selected_flow_node = Some(track0_nid);
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains("27.4%"))),
+            "Flow List must repaint CPU percentage immediately"
+        );
+
+        // 2. Stage::Source must repaint mounted lines on a same-line-count edit that bumps source_generation!
+        rt.state.shell.stage = Stage::Source;
+        rt.state.shell.source_tab = SourceTab::Source;
+        let active_path = rt
+            .state
+            .active_source_entry()
+            .map(|(p, _)| p.clone())
+            .expect("active source file");
+        let original = rt.state.workspace.sources[&active_path].clone();
+        let line_count = original.lines().count();
+        rt.invalidate();
+        rt.frame(0.016);
+
+        let edited = format!("// PHASE2_UNIQUE_MARKER_777\n{}", original.lines().skip(1).collect::<Vec<_>>().join("\n"));
+        assert_eq!(
+            edited.lines().count(),
+            line_count,
+            "test requires same line count"
+        );
+        rt.state.workspace.sources.insert(active_path, edited);
+        rt.state.source_generation = rt.state.source_generation.wrapping_add(1);
+        rt.invalidate();
+        rt.frame(0.016);
+
+        assert!(
+            rt.elements().iter().any(|e| {
+                e.text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("PHASE2_UNIQUE_MARKER_777"))
+            }),
+            "Stage::Source must repaint mounted virtual rows on same-line-count source_generation bump"
+        );
+    }
+
+    #[test]
+    fn phase2_livebar_meters_stay_inside_wells_at_full_scale() {
+        for &(vw, vh) in &[(1280.0f32, 800.0f32), (1680.0, 980.0)] {
+            let mut st = DeskState::demo_session(true);
+            scenes::apply_scene(&mut st, "mix-view");
+            st.viewport = (vw, vh);
+            // Drive peak = 1.0 (and hot 1.4) across master and every strip!
+            st.telemetry.master_peak_l = 1.0;
+            st.telemetry.master_peak_r = 1.4;
+            for i in 0..st.telemetry.strip_peak_l.len() {
+                st.telemetry.strip_peak_l[i] = 1.0;
+                st.telemetry.strip_peak_r[i] = 1.4;
+            }
+            st.sync_live_bindings();
+            let l = st.layout();
+
+            // Exact alignment between LiveBar live rect values and DeskLayout dimensions
+            assert!(
+                (st.live.lane_l[0].rect.get()[2] - l.lane_meter_w).abs() < 0.01,
+                "lane meter fill width ({}) must exactly match DeskLayout.lane_meter_w ({})",
+                st.live.lane_l[0].rect.get()[2],
+                l.lane_meter_w
+            );
+            assert!(
+                (st.live.strip_l[0].rect.get()[3] - l.fader_h).abs() < 0.01,
+                "strip meter fill height ({}) must exactly match DeskLayout.fader_h ({})",
+                st.live.strip_l[0].rect.get()[3],
+                l.fader_h
+            );
+            assert!(
+                (st.live.master_l.rect.get()[3] - l.fader_h).abs() < 0.01,
+                "master meter fill height ({}) must exactly match DeskLayout.fader_h ({})",
+                st.live.master_l.rect.get()[3],
+                l.fader_h
+            );
+            assert!(
+                (st.live.master_bar_l.rect.get()[2] - l.top_master_w).abs() < 0.01,
+                "top master meter fill width must match DeskLayout.top_master_w"
+            );
+
+            // Render in headless Rune and verify rendered meter fills sit strictly inside their parent wells
+            let mut rt = Runtime::new(st, view::desk_view, (vw, vh), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.frame(0.016);
+            let elems = rt.elements();
+
+            // Every element inside a strip-fader / meter well must have rect <= parent rect
+            for (idx, el) in elems.iter().enumerate() {
+                if let Some(pidx) = el.parent
+                    && let Some(parent) = elems.get(pidx)
+                {
+                    let is_h_well = (parent.rect[2] - l.lane_meter_w).abs() < 0.5
+                        && (parent.rect[3] - 4.0).abs() < 0.5;
+                    let is_v_well = (parent.rect[2] - 6.0).abs() < 0.5
+                        && (parent.rect[3] - l.fader_h).abs() < 0.5;
+                    if is_h_well || is_v_well {
+                        assert!(
+                            el.rect[0] >= parent.rect[0] - 0.5
+                                && el.rect[1] >= parent.rect[1] - 0.5
+                                && el.rect[0] + el.rect[2] <= parent.rect[0] + parent.rect[2] + 0.5
+                                && el.rect[1] + el.rect[3] <= parent.rect[1] + parent.rect[3] + 0.5,
+                            "meter fill #{idx} overflowed well at {vw}x{vh}: child={:?} parent={:?}",
+                            el.rect,
+                            parent.rect
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase2_gapless_cue_diagnostics_popover_broken_rows_sketch_draft_and_no_arg_scan() {
+        // 1. No-arg launch (`load_shell_for_interactive(None, true)`) must render "Scanning library…"
+        //    and NEVER blank "Switching to " or "Compiling …".
+        let mut no_arg = DeskState::load_shell_for_interactive(None, true);
+        no_arg.library.drawer_open = true;
+        no_arg.viewport = (1280.0, 800.0);
+        no_arg.sync_live_bindings();
+        let mut rt_scan = Runtime::new(
+            no_arg,
+            view::desk_view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt_scan.frame(0.0);
+        rt_scan.frame(0.016);
+        let scan_elems = rt_scan.elements();
+        assert!(
+            scan_elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Scanning library…")),
+            "no-arg launch must show `Scanning library…`"
+        );
+        for e in &scan_elems {
+            if let Some(txt) = &e.text {
+                assert!(
+                    txt != "Switching to " && txt != "Compiling …" && txt != "No .mz pieces discovered.",
+                    "no-arg scanning launch rendered forbidden placeholder `{txt}`"
+                );
+            }
+        }
+
+        // 2. Diagnostics popover: multiple diagnostics with code + file:line, plus bg_job_errors,
+        //    and clicking jumps Stage::Source straight to the diagnostic's line.
+        let mut st = DeskState::demo_session(true);
+        st.viewport = (1280.0, 800.0);
+        let active_path = st
+            .active_source_entry()
+            .map(|(p, _)| p.clone())
+            .expect("active source path");
+        let src_text = st.workspace.sources[&active_path].clone();
+        // Find byte offset of line 3 (0-based line 2)
+        let line3_offset = src_text
+            .match_indices('\n')
+            .nth(1)
+            .map(|(i, _)| (i + 1) as u32)
+            .unwrap_or(0);
+        st.compile_diagnostics = vec![
+            muz_types::Diagnostic::new(
+                muz_types::DiagCode::E0102,
+                active_path.to_string_lossy(),
+                muz_types::ByteSpan { start: 0, end: 4 },
+                "first syntax error",
+            ),
+            muz_types::Diagnostic::new(
+                muz_types::DiagCode::E0201,
+                active_path.to_string_lossy(),
+                muz_types::ByteSpan {
+                    start: line3_offset,
+                    end: line3_offset + 4,
+                },
+                "second semantic error on line 3",
+            ),
+        ];
+        st.bg_job_errors.push(state::BgJobError {
+            job: None,
+            kind: state::BgJobKind::RenderPlay,
+            message: "render pass cancelled".into(),
+        });
+        st.shell.show_diagnostics_popover = true;
+        st.sync_live_bindings();
+
+        let mut rt = Runtime::new(st, view::desk_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        let diag_elems = rt.elements();
+        assert!(rt.presented("status-diagnostics-btn").is_some());
+        assert!(rt.presented("diagnostics-popover").is_some());
+        assert!(rt.presented("diag-item-0").is_some());
+        assert!(rt.presented("diag-item-1").is_some());
+        assert!(rt.presented("bg-err-item-0").is_some());
+        assert!(diag_elems.iter().any(|e| e.text.as_deref() == Some("E0102")));
+        assert!(diag_elems.iter().any(|e| e.text.as_deref() == Some("E0201")));
+        assert!(
+            diag_elems
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.ends_with(":3"))),
+            "diagnostic location must display file:3"
+        );
+        assert!(
+            diag_elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some("second semantic error on line 3"))
+        );
+
+        // Clicking diag-item-1 jumps Stage::Source to line 3 (0-based 2) and closes popover
+        let (cx, cy) = rt.find("diag-item-1").expect("diag-item-1 clickable");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.016);
+        assert_eq!(rt.state.shell.stage, Stage::Source);
+        assert_eq!(rt.state.shell.source_focus_line, Some(2));
+        assert!(!rt.state.shell.show_diagnostics_popover);
+
+        // Dismiss background job error
+        rt.state.dismiss_bg_job_error(0);
+        assert!(rt.state.bg_job_errors.is_empty());
+
+        // 3. Engine popover opens from status bar and dismisses cleanly on Escape
+        rt.state.shell.show_engine_popover = true;
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(rt.presented("engine-popover").is_some());
+        assert!(rt.presented("status-auto-reload").is_some());
+        assert!(rt.presented("status-perfect-seek").is_some());
+        assert!(rt.state.handle_escape_step());
+        assert!(!rt.state.shell.show_engine_popover);
+
+        // 4. Gapless compatible switch shows non-blocking pill (NO dimming overlay!) in both
+        //    Stage::Source and Stage::Timeline, and Cancel clears it cleanly.
+        rt.state.pending_switch_target = Some(std::path::PathBuf::from("/tmp/alt_mix.mz"));
+        rt.state.loading_piece_label = Some("alt_mix.mz".into());
+        rt.state.is_compatible_switch = true;
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(
+            rt.presented("piece-gapless-pill").is_some(),
+            "gapless switch must show non-blocking pill in Stage::Source"
+        );
+        assert!(
+            rt.presented("piece-loading-overlay").is_none(),
+            "gapless switch must NOT dim Stage::Source"
+        );
+        rt.state.shell.stage = Stage::Timeline;
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(rt.presented("piece-gapless-pill").is_some());
+        assert!(rt.presented("piece-loading-overlay").is_none());
+        assert!(rt.presented("loading-cancel-btn").is_some());
+
+        // Incompatible switch shows width-capped card (<= 480px) + Cancel in BOTH stages
+        rt.state.is_compatible_switch = false;
+        rt.invalidate();
+        rt.frame(0.016);
+        let (card_rect, _) = rt
+            .presented("piece-loading-banner")
+            .expect("full switch card in Timeline");
+        assert!(
+            card_rect[2] <= 482.0,
+            "loading card must be width-capped <= 480px, got {}",
+            card_rect[2]
+        );
+        rt.state.shell.stage = Stage::Source;
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(
+            rt.presented("piece-loading-overlay").is_some(),
+            "unified loading overlay must render in Stage::Source too"
+        );
+        rt.state.cancel_piece_switch();
+        assert!(!rt.state.is_piece_loading());
+        assert!(rt.state.pending_switch_target.is_none());
+
+        // 5. Sketch kept-draft notice surfaces kept_draft_target cleanly
+        rt.state.shell.stage = Stage::Timeline;
+        rt.state.shell.dock = Some(Dock::Sketch);
+        rt.state.sketch_view.pinned_notice = None;
+        rt.state.sketch_view.kept_draft_target = Some(std::path::PathBuf::from("/proj/draft_take.mz"));
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(rt.presented("sketch-kept-draft-banner").is_some());
+        assert!(rt.presented("sketch-jump-kept-draft").is_some());
+        assert!(rt.presented("sketch-dismiss-kept-draft").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Unsaved draft kept on draft_take.mz"))
+        );
+
+        // 6. Broken library rows render error badge & tooltip cleanly
+        let broken_path = std::path::PathBuf::from("/proj/broken_etude.mz");
+        let broken_entry = library::LibraryEntry {
+            name: "broken_etude.mz".into(),
+            path: broken_path.clone(),
+            root: std::path::PathBuf::from("/proj"),
+            category: "proj".into(),
+            is_dir: false,
+            archived: false,
+            open_requests: 0,
+            modified: std::time::UNIX_EPOCH,
+            health: library::EntryHealth::Broken("unexpected token at line 4".into()),
+        };
+        let index = library::LibraryIndex {
+            entries: vec![broken_entry],
+            folders: Vec::new(),
+            watched_dirs: std::collections::BTreeMap::new(),
+        };
+        rt.state.library.install(index, Some(Path::new("/proj")));
+        rt.state.library.drawer_open = true;
+        rt.invalidate();
+        rt.frame(0.016);
+        let lib_elems = rt.elements();
+        assert!(
+            lib_elems
+                .iter()
+                .any(|e| e.help.as_deref().is_some_and(|h| h.contains("Broken:") && h.contains("unexpected token"))),
+            "broken library row must surface error tooltip"
+        );
+        assert!(
+            lib_elems.iter().any(|e| e.text.as_deref() == Some("err")),
+            "broken library row must show red error indicator tag"
         );
     }
 }

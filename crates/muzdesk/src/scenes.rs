@@ -52,6 +52,8 @@ pub fn scene_default(s: &mut DeskState) {
     s.library.close_picker();
     s.library.drawer_open = false;
     s.shell.show_shortcuts_popup = false;
+    s.shell.show_engine_popover = false;
+    s.shell.show_diagnostics_popover = false;
     s.sketch_view.track_picker_open = false;
     if let Some(sec) = s
         .topology

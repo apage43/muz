@@ -51,10 +51,12 @@ pub fn collab_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .on_press(|st: &mut DeskState| st.close_rail()),
         );
 
+    let narrow = inner_w < 310.0;
+    let tab_px = if narrow { 5.0 } else { 8.0 };
     let tabs_row = row()
         .w(inner_w)
         .h(30.0)
-        .gap(4.0)
+        .gap(if narrow { 2.0 } else { 4.0 })
         .items_center()
         .border(1.0, theme::line())
         .radius(6.0)
@@ -68,6 +70,7 @@ pub fn collab_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 open_reqs > 0,
                 "Listening requests waiting for your answer",
             )
+            .px(tab_px)
             .on_press(|st: &mut DeskState| st.shell.review_tab = ReviewTab::ToAnswer),
         )
         .child(
@@ -78,6 +81,7 @@ pub fn collab_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 false,
                 "Timestamped and scoped listening notes",
             )
+            .px(tab_px)
             .on_press(|st: &mut DeskState| st.shell.review_tab = ReviewTab::Notes),
         )
         .child(
@@ -88,6 +92,7 @@ pub fn collab_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 false,
                 "Pending mix and sketch edits to compare or apply to source",
             )
+            .px(tab_px)
             .on_press(|st: &mut DeskState| st.shell.review_tab = ReviewTab::PendingEdits),
         );
 
@@ -199,57 +204,62 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                         .w_full()
                         .justify_between()
                         .items_center()
-                        .child(meta_bold(
-                            if s.abx.rendering {
-                                "Rendering A/B/X in background…".into()
-                            } else if s.abx.compare_active {
-                                format!("Listening to {}, a render", s.abx.active.label())
-                            } else {
-                                "A/B/X ready (live engine active)".into()
-                            },
-                            if s.abx.compare_active {
-                                theme::ok()
-                            } else {
-                                theme::dim()
-                            },
-                        ))
+                        .gap(6.0)
+                        .child(
+                            meta_bold(
+                                if s.abx.rendering {
+                                    "Rendering A/B/X in background…".into()
+                                } else if s.abx.compare_active {
+                                    format!("Listening to {}, a render", s.abx.active.label())
+                                } else {
+                                    "A/B/X ready (live engine active)".into()
+                                },
+                                if s.abx.compare_active {
+                                    theme::ok()
+                                } else {
+                                    theme::dim()
+                                },
+                            )
+                            .min_w(0.0)
+                            .truncate(),
+                        )
                         .children(lufs_chip),
                 )
                 .child(
                     row()
                         .w_full()
-                        .justify_between()
                         .items_center()
-                        .gap(6.0)
+                        .gap(4.0)
+                        .child(abx_btn(AbxSide::A))
+                        .child(abx_btn(AbxSide::B))
+                        .child(abx_btn(AbxSide::X))
                         .child(
-                            row()
-                                .items_center()
-                                .gap(4.0)
-                                .child(abx_btn(AbxSide::A))
-                                .child(abx_btn(AbxSide::B))
-                                .child(abx_btn(AbxSide::X))
-                                .child(
-                                    compact_toggle(
-                                        "abx-reveal",
-                                        if s.abx.revealed {
-                                            s.abx.status_text()
-                                        } else {
-                                            "Reveal X".into()
-                                        },
-                                        s.abx.revealed,
-                                        "Reveal whether blind X is A or B",
-                                    )
-                                    .h(28.0)
-                                    .on_press(|st: &mut DeskState| st.toggle_abx_reveal()),
-                                ),
-                        )
-                        .child(if s.abx.compare_active {
+                            compact_toggle(
+                                "abx-reveal",
+                                if s.abx.revealed {
+                                    s.abx.status_text()
+                                } else {
+                                    "Reveal X".into()
+                                },
+                                s.abx.revealed,
+                                "Reveal whether blind X is A or B",
+                            )
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .h(28.0)
+                            .on_press(|st: &mut DeskState| st.toggle_abx_reveal()),
+                        ),
+                )
+                .child(
+                    row().w_full().items_center().child(
+                        if s.abx.compare_active {
                             compact_button(
                                 "abx-back-live",
                                 "Back to live",
                                 "Stop rendered comparison and return to live synthesis",
                             )
-                            .h(28.0)
+                            .grow(1.0)
+                            .h(26.0)
                             .on_press(|st: &mut DeskState| st.stop_abx_compare())
                         } else {
                             compact_button(
@@ -257,9 +267,11 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                                 "Play render",
                                 "Switch back to rendered A/B/X comparison",
                             )
-                            .h(28.0)
+                            .grow(1.0)
+                            .h(26.0)
                             .on_press(|st: &mut DeskState| st.toggle_abx_compare())
-                        }),
+                        },
+                    ),
                 ),
         );
     }
@@ -694,6 +706,7 @@ fn notes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
 // ============================================================================
 
 fn changes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
+    let tight_changes = inner_w < 360.0;
     let mut c = col()
         .key("changes-card")
         .w(inner_w)
@@ -708,10 +721,11 @@ fn changes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                 .items_center()
                 .justify_between()
                 .gap(6.0)
-                .child(body_bold(
-                    format!("Pending edits ({})", s.changes.len()),
-                    theme::text(),
-                ))
+                .child(
+                    body_bold(format!("Pending edits ({})", s.changes.len()), theme::text())
+                        .min_w(0.0)
+                        .truncate(),
+                )
                 .child(
                     row()
                         .gap(5.0)
@@ -722,14 +736,20 @@ fn changes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                                 "Compare",
                                 "Render A/B comparison of current source vs pending edits",
                             )
+                            .px(if tight_changes { 6.0 } else { 8.0 })
                             .on_press(|st: &mut DeskState| st.prepare_live_vs_staged_abx())
                         }))
                         .child(
                             compact_button(
                                 "rebase-all-btn",
-                                "Update to current source",
+                                if tight_changes {
+                                    "Re-base"
+                                } else {
+                                    "Update to current source"
+                                },
                                 "Re-base pending edits onto the latest saved revision",
                             )
+                            .px(if tight_changes { 6.0 } else { 8.0 })
                             .on_press(|st: &mut DeskState| st.rebase_all_changes()),
                         ),
                 ),

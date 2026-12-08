@@ -220,7 +220,7 @@ impl ArrangementFrame {
         let compact = l.compact;
         let listen_mode = s.is_listen_mode();
         let inner_pad = l.arr_inner_pad;
-        let content_w = (w - inner_pad * 2.0).max(260.0);
+        let content_w = (w - inner_pad * 2.0).max(160.0);
 
         let lane_hdr_w = l.lane_hdr_w;
         let timeline_w = l.timeline_w;
@@ -245,7 +245,8 @@ impl ArrangementFrame {
             v_gap_count += 1.0;
         }
         let v_gaps = row_gap * v_gap_count;
-        let lane_meter_w = (l.lane_meter_w - 8.0).max(20.0);
+        // Exact single source of truth shared with `DeskLayout` and `LiveBindings` (zero drift).
+        let lane_meter_w = l.lane_meter_w;
         let group_h = if listen_mode {
             s.lane_group_height()
         } else {
@@ -330,26 +331,43 @@ fn arrangement_header(
     let first_sound = s.first_sound_tick();
     let bar1_silent = first_sound.0 > 0 && s.playhead_tick().0 == 0;
 
+    let tight = content_w < 760.0;
+    let very_tight = content_w < 600.0;
+    let has_sel = s.selection.bars.is_some();
+
     // ---- 1. Clean Arrangement Header (Sentence case, NO ALL-CAPS) ----
+    let meta_summary = format!(
+        "{} bars · {} · {} tracks",
+        s.total_bars(),
+        s.total_duration_label(),
+        s.topology.tracks.len()
+    );
     let mut header_left = row()
         .items_center()
-        .gap(10.0)
-        .child(heading_text("Arrangement"))
-        .child(meta_text(
-            format!(
-                "{} bars · {} · {} tracks",
-                s.total_bars(),
-                s.total_duration_label(),
-                s.topology.tracks.len()
-            ),
-            theme::dim(),
-        ));
+        .gap(if tight { 6.0 } else { 10.0 })
+        .grow(1.0)
+        .min_w(0.0)
+        .clip_rounded(0.0)
+        .child(heading_text("Arrangement"));
 
-    if bar1_silent {
+    if (!very_tight && !has_sel) || content_w >= 860.0 {
+        header_left = header_left.child(
+            meta_text(&meta_summary, theme::dim())
+                .min_w(0.0)
+                .truncate()
+                .help_when_truncated(&meta_summary),
+        );
+    }
+
+    if bar1_silent && content_w >= 620.0 {
         header_left = header_left.child(
             link(
                 "arr-skip-first-sound",
-                "Skip to first sound",
+                if tight {
+                    "First sound"
+                } else {
+                    "Skip to first sound"
+                },
                 "Jump playhead to the first sounding bar of the piece",
             )
             .on_press(|st: &mut DeskState| st.skip_to_first_sound()),
@@ -359,27 +377,33 @@ fn arrangement_header(
     if let Some(sel_span) = s.selection.bars {
         header_left = header_left
             .child(tag(
-                format!("Selected bars {}", s.format_span_bars(sel_span)),
+                if tight {
+                    format!("Bars {}", s.format_span_bars(sel_span))
+                } else {
+                    format!("Selected bars {}", s.format_span_bars(sel_span))
+                },
                 theme::accent_fill(),
                 theme::text(),
             ))
             .child(
                 link(
                     "arr-sketch-selection",
-                    "Sketch these bars",
+                    if tight { "Sketch" } else { "Sketch these bars" },
                     "Open Sketch workbench on the selected bar range",
                 )
                 .on_press(|st: &mut DeskState| st.open_sketch_on_selection()),
             )
             .child(
                 compact_button("arr-clear-sel", "Clear", "Clear bar selection")
+                    .px(if tight { 5.0 } else { 8.0 })
                     .on_press(|st: &mut DeskState| st.clear_selection()),
             );
     }
 
-    let mut header_right = row().items_center().gap(6.0);
+    let mut header_right = row().items_center().gap(if very_tight { 4.0 } else { 6.0 });
     if let Some(loop_sp) = s.loop_span
         && s.looping
+        && content_w >= 540.0
     {
         header_right = header_right.child(
             compact_button(
@@ -387,6 +411,7 @@ fn arrangement_header(
                 format!("Loop {} ×", s.format_span_bars(loop_sp)),
                 "Clear loop range and turn loop off",
             )
+            .px(if tight { 5.0 } else { 8.0 })
             .on_press(|st: &mut DeskState| {
                 st.looping = false;
                 st.set_loop_span(None);
@@ -408,7 +433,9 @@ fn arrangement_header(
             compact_button(
                 "arr-toggle-groups",
                 if all_collapsed {
-                    "Expand all"
+                    if tight { "Expand" } else { "Expand all" }
+                } else if tight {
+                    "Collapse"
                 } else {
                     "Collapse all"
                 },
@@ -418,6 +445,7 @@ fn arrangement_header(
                     "Collapse multi-track buses into group rows"
                 },
             )
+            .px(if tight { 6.0 } else { 8.0 })
             .on_press(move |st: &mut DeskState| {
                 if all_collapsed {
                     st.collapsed_buses.clear();
@@ -443,73 +471,77 @@ fn arrangement_header(
                     s.automation_lanes.len()
                 ),
             )
-            .px(7.0)
+            .px(if tight { 5.0 } else { 7.0 })
             .help_keys(["A"])
             .on_press(|st: &mut DeskState| st.toggle_all_automation()),
         );
     }
 
     let has_custom_heights = !s.lane_heights.is_empty();
-    header_right = header_right
-        .child(
-            row()
-                .items_center()
-                .gap(2.0)
-                .child(
-                    compact_button("arr-hzoom-out", "H−", "Shorter lane height (Alt+Wheel)")
-                        .px(6.0)
-                        .on_press(|st: &mut DeskState| st.step_lane_zoom(-1)),
-                )
-                .child(
-                    compact_button(
-                        "arr-hzoom-cycle",
-                        s.lane_zoom_label(),
-                        if has_custom_heights {
-                            "Reset individual lane heights"
-                        } else {
-                            "Cycle lane height: Compact (34px), Medium (52px), Tall (80px)"
-                        },
-                    )
-                    .px(7.0)
-                    .on_press(|st: &mut DeskState| st.cycle_lane_zoom()),
-                )
-                .child(
-                    compact_button("arr-hzoom-in", "H+", "Taller lane height (Alt+Wheel)")
-                        .px(6.0)
-                        .on_press(|st: &mut DeskState| st.step_lane_zoom(1)),
-                ),
-        )
-        .child(
-            row()
-                .items_center()
-                .gap(2.0)
-                .child(
-                    compact_button("arr-zoom-out", "−", "Zoom timeline out (−)")
-                        .px(7.0)
-                        .help_keys(["-"])
-                        .on_press(|st: &mut DeskState| st.zoom_arrangement_keyboard(0.8)),
-                )
-                .child(
-                    compact_button(
-                        "arr-zoom-reset",
-                        zoom_label,
-                        "Reset timeline zoom to fit entire piece (0)",
-                    )
-                    .help_keys(["0"])
-                    .on_press(|st: &mut DeskState| st.reset_arrangement_zoom()),
-                )
-                .child(
-                    compact_button("arr-zoom-in", "+", "Zoom timeline in (+)")
-                        .px(7.0)
-                        .help_keys(["+"])
-                        .on_press(|st: &mut DeskState| st.zoom_arrangement_keyboard(1.25)),
-                ),
+    let mut hzoom_group = row().items_center().gap(2.0);
+    if !very_tight {
+        hzoom_group = hzoom_group.child(
+            compact_button("arr-hzoom-out", "H−", "Shorter lane height (Alt+Wheel)")
+                .px(5.0)
+                .on_press(|st: &mut DeskState| st.step_lane_zoom(-1)),
         );
+    }
+    hzoom_group = hzoom_group.child(
+        compact_button(
+            "arr-hzoom-cycle",
+            s.lane_zoom_label(),
+            if has_custom_heights {
+                "Reset individual lane heights"
+            } else {
+                "Cycle lane height: Compact (34px), Medium (52px), Tall (80px)"
+            },
+        )
+        .px(if very_tight { 5.0 } else { 7.0 })
+        .on_press(|st: &mut DeskState| st.cycle_lane_zoom()),
+    );
+    if !very_tight {
+        hzoom_group = hzoom_group.child(
+            compact_button("arr-hzoom-in", "H+", "Taller lane height (Alt+Wheel)")
+                .px(5.0)
+                .on_press(|st: &mut DeskState| st.step_lane_zoom(1)),
+        );
+    }
+    header_right = header_right.child(hzoom_group);
+
+    header_right = header_right.child(
+        row()
+            .items_center()
+            .gap(2.0)
+            .child(
+                compact_button("arr-zoom-out", "−", "Zoom timeline out (−)")
+                    .px(if very_tight { 5.0 } else { 7.0 })
+                    .help_keys(["-"])
+                    .on_press(|st: &mut DeskState| st.zoom_arrangement_keyboard(0.8)),
+            )
+            .child(
+                compact_button(
+                    "arr-zoom-reset",
+                    zoom_label,
+                    "Reset timeline zoom to fit entire piece (0)",
+                )
+                .px(if very_tight { 5.0 } else { 8.0 })
+                .help_keys(["0"])
+                .on_press(|st: &mut DeskState| st.reset_arrangement_zoom()),
+            )
+            .child(
+                compact_button("arr-zoom-in", "+", "Zoom timeline in (+)")
+                    .px(if very_tight { 5.0 } else { 7.0 })
+                    .help_keys(["+"])
+                    .on_press(|st: &mut DeskState| st.zoom_arrangement_keyboard(1.25)),
+            ),
+    );
 
     row()
         .size(content_w, header_h)
+        .gap(6.0)
         .items_center()
         .justify_between()
+        .clip_rounded(0.0)
         .child(header_left)
         .child(header_right)
 }

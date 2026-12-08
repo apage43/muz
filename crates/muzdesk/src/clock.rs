@@ -104,24 +104,32 @@ impl LiveBar {
 
     /// Build a horizontal `El` bound to this `LiveBar`.
     pub fn horizontal_el(&self, w: f32, h: f32, bg: Color) -> El {
-        el().size(w, h).radius(1.5).fill(bg).child(
-            el().absolute(0.0, 0.0)
-                .size(0.0, h)
-                .radius(1.5)
-                .live_rect(&self.rect)
-                .live_fill(&self.color),
-        )
+        el().size(w, h)
+            .radius(1.5)
+            .fill(bg)
+            .clip_rounded(1.5)
+            .child(
+                el().absolute(0.0, 0.0)
+                    .size(0.0, h)
+                    .radius(1.5)
+                    .live_rect(&self.rect)
+                    .live_fill(&self.color),
+            )
     }
 
     /// Build a vertical `El` bound to this `LiveBar`.
     pub fn vertical_el(&self, w: f32, h: f32, bg: Color) -> El {
-        el().size(w, h).radius(2.0).fill(bg).child(
-            el().absolute(0.0, 0.0)
-                .size(w, 0.0)
-                .radius(2.0)
-                .live_rect(&self.rect)
-                .live_fill(&self.color),
-        )
+        el().size(w, h)
+            .radius(2.0)
+            .fill(bg)
+            .clip_rounded(2.0)
+            .child(
+                el().absolute(0.0, 0.0)
+                    .size(w, 0.0)
+                    .radius(2.0)
+                    .live_rect(&self.rect)
+                    .live_fill(&self.color),
+            )
     }
 }
 
@@ -210,6 +218,7 @@ impl LiveBindings {
         lane_meter_w: f32,
         fader_h: f32,
         top_master_w: f32,
+        compact_cpu: bool,
     ) {
         self.arr_playhead.set([arr_playhead_x, 0.0]);
         self.overview_playhead.set([overview_playhead_x, 0.0]);
@@ -224,11 +233,23 @@ impl LiveBindings {
 
         let cpu_pct = snap.cpu_load_permille as f32 / 10.0;
         let peak_pct = snap.peak_load_permille.max(snap.cpu_load_permille) as f32 / 10.0;
-        self.cpu_text.set(format!(
-            "CPU {cpu_pct:.1}% (peak {peak_pct:.1}%) · {}Hz · {} xruns",
-            snap.sample_rate.max(48_000),
-            snap.underrun_count
-        ));
+        let sr = snap.sample_rate.max(48_000);
+        if compact_cpu {
+            let sr_k = if sr % 1000 == 0 {
+                format!("{}k", sr / 1000)
+            } else {
+                format!("{:.1}k", sr as f32 / 1000.0)
+            };
+            self.cpu_text.set(format!(
+                "CPU {cpu_pct:.1}% · {sr_k} · {} xr",
+                snap.underrun_count
+            ));
+        } else {
+            self.cpu_text.set(format!(
+                "CPU {cpu_pct:.1}% (peak {peak_pct:.1}%) · {sr}Hz · {} xruns",
+                snap.underrun_count
+            ));
+        }
         self.cpu_color.set(cpu_load_color(snap));
         self.cpu_dot_color
             .set(cpu_dot_color(snap, snap.playing != 0));
@@ -244,9 +265,9 @@ impl LiveBindings {
         self.master_l.set_vertical(snap.master_peak_l, 6.0, fader_h);
         self.master_r.set_vertical(snap.master_peak_r, 6.0, fader_h);
         self.master_bar_l
-            .set_horizontal(snap.master_peak_l, top_master_w, 3.5);
+            .set_horizontal(snap.master_peak_l, top_master_w, 4.0);
         self.master_bar_r
-            .set_horizontal(snap.master_peak_r, top_master_w, 3.5);
+            .set_horizontal(snap.master_peak_r, top_master_w, 4.0);
 
         let n = self.strip_l.len().min(snap.strip_peak_l.len());
         for i in 0..n {
@@ -254,8 +275,8 @@ impl LiveBindings {
             let pr = snap.strip_peak_r[i];
             self.strip_l[i].set_vertical(pl, 6.0, fader_h);
             self.strip_r[i].set_vertical(pr, 6.0, fader_h);
-            self.lane_l[i].set_horizontal(pl, lane_meter_w, 3.5);
-            self.lane_r[i].set_horizontal(pr, lane_meter_w, 3.5);
+            self.lane_l[i].set_horizontal(pl, lane_meter_w, 4.0);
+            self.lane_r[i].set_horizontal(pr, lane_meter_w, 4.0);
         }
     }
 }

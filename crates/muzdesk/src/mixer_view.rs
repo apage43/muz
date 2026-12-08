@@ -14,8 +14,8 @@
 
 use crate::mix::param_to_norm;
 use crate::state::{
-    DeskState, FlowDrill, FlowMode, FlowSort, FreezeStatus, MixFilter, Rail, StripInfo,
-    format_pan_short,
+    DeskState, FlowDrill, FlowMode, FlowSort, FreezeStatus, MixFilter, MixerStripMetrics, Rail,
+    StripInfo, format_pan_short,
 };
 use crate::theme;
 use crate::widgets::{
@@ -27,7 +27,10 @@ use rune::{
     Color, Cursor, Drag, El, GrowthSpec, LineCap, Path, Phase, ScrollSpec, Shape, Tx, canvas, col,
     el, row, text,
 };
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// What clicking a drillable node does to the desk.
 type DrillAction = Box<dyn Fn(&mut DeskState)>;
@@ -36,15 +39,20 @@ type DrillAction = Box<dyn Fn(&mut DeskState)>;
 // 1. Mix Dock: Horizontal Bus-Grouped Strips + Pinned Master
 // ============================================================================
 
-pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bool) -> El {
-    let pad = 8.0;
-    let body_w = (w - pad * 2.0).max(260.0);
-    let header_h = 30.0;
+pub fn mixer_dock_panel(
+    s: &DeskState,
+    w: f32,
+    h: f32,
+    metrics: MixerStripMetrics,
+    compact: bool,
+) -> El {
+    let pad = metrics.pad;
+    let body_w = (w - pad * 2.0).max(160.0);
+    let header_h = metrics.header_h;
+    let body_h = metrics.body_h;
     let unsaved_count = s.unsaved_mix_change_count();
-    let unsaved_h = if unsaved_count > 0 { 30.0 } else { 0.0 };
-    let body_h =
-        (h - pad * 2.0 - header_h - unsaved_h - if unsaved_count > 0 { 12.0 } else { 6.0 })
-            .max(140.0);
+    let tight = body_w < 640.0;
+    let very_tight = body_w < 540.0;
 
     let filter_btn = |f: MixFilter, lbl: &str, tip: &str| {
         compact_toggle(
@@ -53,18 +61,80 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
             s.shell.mix_filter == f,
             tip,
         )
+        .px(if very_tight { 5.0 } else if tight { 6.0 } else { 9.0 })
         .on_press(move |st: &mut DeskState| st.shell.mix_filter = f)
     };
+
+    // Inline compact unsaved-changes actions directly inside the Mix header bar
+    // (saves 36px of vertical dock height so channel strips & M/S toggles never clip!).
+    let inline_unsaved = (unsaved_count > 0).then(|| {
+        let mut pill = row()
+            .key("mix-unsaved-bar")
+            .h(24.0)
+            .px(if tight { 4.0 } else { 6.0 })
+            .gap(if tight { 4.0 } else { 6.0 })
+            .items_center()
+            .radius(5.0)
+            .fill(theme::accent_fill())
+            .border(1.0, theme::accent());
+
+        if !tight {
+            pill = pill.child(meta_bold(format!("{unsaved_count} unsaved"), theme::text()));
+        }
+        if body_w >= 760.0 {
+            pill = pill.child(
+                compact_button(
+                    "mix-compare-btn",
+                    "Compare",
+                    "Render A/B comparison between current source and pending mix edits",
+                )
+                .h(20.0)
+                .px(6.0)
+                .on_press(|st: &mut DeskState| {
+                    st.shell.rail = Some(Rail::Review);
+                    st.shell.review_tab = crate::state::ReviewTab::PendingEdits;
+                    st.prepare_live_vs_staged_abx();
+                }),
+            );
+        }
+        pill.child(
+            button_ok(
+                "mix-apply-all",
+                if tight {
+                    format!("Save {unsaved_count}")
+                } else {
+                    "Apply".to_owned()
+                },
+                format!("Write {unsaved_count} pending mix edit(s) to the piece source"),
+            )
+            .h(20.0)
+            .px(if tight { 6.0 } else { 8.0 })
+            .on_press(|st: &mut DeskState| st.apply_all_mix_changes()),
+        )
+        .child(
+            compact_button(
+                "mix-discard-all",
+                "Reset",
+                format!("Revert {unsaved_count} unsaved mix edit(s) back to source values"),
+            )
+            .h(20.0)
+            .px(if tight { 5.0 } else { 7.0 })
+            .on_press(|st: &mut DeskState| st.discard_all_mix_changes()),
+        )
+    });
 
     let header = row()
         .size(body_w, header_h)
         .items_center()
         .justify_between()
-        .gap(8.0)
+        .gap(6.0)
         .child(
             row()
                 .items_center()
-                .gap(8.0)
+                .gap(if very_tight { 4.0 } else { 6.0 })
+                .grow(1.0)
+                .min_w(0.0)
+                .clip_rounded(0.0)
                 .child(heading_text("Mix"))
                 .child(filter_btn(
                     MixFilter::All,
@@ -80,17 +150,20 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
                     MixFilter::Buses,
                     "Buses",
                     "Show bus strips only",
-                )),
+                ))
+                .children(inline_unsaved),
         )
         .child(
             row()
                 .items_center()
-                .gap(6.0)
+                .gap(if very_tight { 4.0 } else { 6.0 })
                 .child(
                     compact_toggle(
                         "mix-render-play",
                         if s.render_play_active {
-                            "Back to live"
+                            if tight { "Live" } else { "Back to live" }
+                        } else if tight {
+                            "Render"
                         } else {
                             "Render & Play"
                         },
@@ -101,6 +174,7 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
                             "Render an offline copy in the background for glitch-free listening"
                         },
                     )
+                    .px(if tight { 6.0 } else { 9.0 })
                     .on_press(|st: &mut DeskState| st.start_render_and_play()),
                 )
                 .child(
@@ -114,6 +188,7 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
                         s.shell.dock_maximized,
                         "Toggle full-height Mixer view",
                     )
+                    .px(if tight { 6.0 } else { 9.0 })
                     .on_press(|st: &mut DeskState| {
                         st.shell.dock_maximized = !st.shell.dock_maximized;
                         st.sync_live_bindings();
@@ -125,57 +200,6 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
                 ),
         );
 
-    let unsaved_bar = (unsaved_count > 0).then(|| {
-        row()
-            .key("mix-unsaved-bar")
-            .size(body_w, unsaved_h)
-            .px(10.0)
-            .gap(10.0)
-            .items_center()
-            .justify_between()
-            .radius(6.0)
-            .fill(theme::accent_fill())
-            .border(1.0, theme::accent())
-            .child(meta_bold(
-                format!("{unsaved_count} unsaved mix change(s)"),
-                theme::text(),
-            ))
-            .child(
-                row()
-                    .items_center()
-                    .gap(6.0)
-                    .child(
-                        compact_button(
-                            "mix-compare-btn",
-                            "Compare",
-                            "Render A/B comparison between current source and pending mix edits",
-                        )
-                        .on_press(|st: &mut DeskState| {
-                            st.shell.rail = Some(Rail::Review);
-                            st.shell.review_tab = crate::state::ReviewTab::PendingEdits;
-                            st.prepare_live_vs_staged_abx();
-                        }),
-                    )
-                    .child(
-                        button_ok(
-                            "mix-apply-all",
-                            "Apply to source",
-                            "Write all pending mix edits to the piece source",
-                        )
-                        .h(24.0)
-                        .on_press(|st: &mut DeskState| st.apply_all_mix_changes()),
-                    )
-                    .child(
-                        compact_button(
-                            "mix-discard-all",
-                            "Discard",
-                            "Revert all unsaved mix edits back to source values",
-                        )
-                        .on_press(|st: &mut DeskState| st.discard_all_mix_changes()),
-                    ),
-            )
-    });
-
     let strip_w = if compact { 96.0 } else { 112.0 };
     let master_w = if compact { 104.0 } else { 118.0 };
     let master_entry = s
@@ -184,10 +208,11 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
         .enumerate()
         .find(|(_, st)| st.is_bus && st.id == "master");
 
-    let scroll_area_w = (body_w - master_w - 8.0).max(160.0);
+    let scroll_area_w = (body_w - master_w - 8.0).max(100.0);
     let strip_gap = 6.0;
-    let grp_hdr_h = 22.0;
-    let strip_card_h = (body_h - grp_hdr_h - 4.0).max(120.0);
+    let grp_hdr_h = metrics.grp_hdr_h;
+    let grp_gap = metrics.grp_gap;
+    let strip_card_h = metrics.strip_card_h;
 
     // Build bus-grouped horizontal strip row inside `.scroll_x().scroll_edge_fade(16.0)`
     let mut strips_row = row().h(body_h).gap(10.0).items_end();
@@ -209,8 +234,7 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
                         st,
                         ti,
                         strip_w,
-                        strip_card_h,
-                        fader_h,
+                        metrics,
                         hue,
                         compact,
                     ));
@@ -220,7 +244,7 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
                 .key(format!("mix-grp-{}", grp.bus_id))
                 .w(grp_w)
                 .h(body_h)
-                .gap(4.0)
+                .gap(grp_gap)
                 .child(
                     row()
                         .w(grp_w)
@@ -260,8 +284,7 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
                     st,
                     idx,
                     strip_w,
-                    strip_card_h,
-                    fader_h,
+                    metrics,
                     theme::accent(),
                     compact,
                 ));
@@ -271,7 +294,7 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
                     .key("mix-grp-buses")
                     .w(buses_w)
                     .h(body_h)
-                    .gap(4.0)
+                    .gap(grp_gap)
                     .child(
                         row()
                             .w(buses_w)
@@ -302,7 +325,7 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
             .key("mix-pinned-master")
             .w(master_w)
             .h(body_h)
-            .gap(4.0)
+            .gap(grp_gap)
             .child(
                 row()
                     .w(master_w)
@@ -320,8 +343,7 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
                 mstrip,
                 mi,
                 master_w,
-                strip_card_h,
-                fader_h,
+                metrics,
                 theme::ok(),
                 compact,
             ))
@@ -346,7 +368,6 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
         .border(1.0, theme::line())
         .clip_rounded(8.0)
         .child(header)
-        .children(unsaved_bar)
         .child(strips_deck)
 }
 
@@ -356,19 +377,23 @@ fn channel_strip_card(
     strip: &StripInfo,
     idx: usize,
     w: f32,
-    h: f32,
-    fader_h: f32,
+    metrics: MixerStripMetrics,
     accent: Color,
     _compact: bool,
 ) -> El {
-    let inner_w = (w - 14.0).max(74.0);
+    let h = metrics.strip_card_h;
+    let card_px = 7.0;
+    let card_py = metrics.card_py;
+    let row_gap = metrics.row_gap;
+    let inner_w = (w - card_px * 2.0).max(74.0);
     let inspected =
         s.selected_flow_node == Some(strip.node_id) && s.shell.rail == Some(Rail::Inspector);
     let strip_nid = strip.node_id;
     let frozen = !strip.is_bus && s.freeze_status_for(&strip.id) == FreezeStatus::Frozen;
 
     let fader_norm = ((strip.gain_db + 60.0) / 66.0).clamp(0.0, 1.0);
-    let eff_fader_h = (h - 178.0).clamp(44.0, fader_h.max(64.0));
+    // Exact single-source-of-truth fader height matching `LiveBindings::sync_from_telemetry`!
+    let eff_fader_h = metrics.fader_h;
     let gain_dirty = (strip.gain_db - strip.default_gain_db).abs() > 0.05;
     let pan_dirty = (strip.pan - strip.default_pan).abs() > 0.02;
 
@@ -397,13 +422,14 @@ fn channel_strip_card(
     // RELATIVE DRAG Fader — clicking NEVER jumps! Shift = fine; double-click = reset!
     let init_gain = strip.gain_db;
     let default_gain = strip.default_gain_db;
-    let fill_h = (eff_fader_h * fader_norm).max(4.0);
+    let fill_h = (eff_fader_h * fader_norm).max(4.0).min(eff_fader_h);
     let fader_bar = el()
         .key(format!("strip-fader-{idx}"))
         .size(20.0, eff_fader_h)
         .radius(4.0)
         .fill(theme::well())
         .border(1.0, theme::line_strong())
+        .clip_rounded(4.0)
         .cursor(Cursor::ResizeRow)
         .help(format!(
             "Gain {:+.1} dB (source {:+.1} dB) · drag vertically, Shift for fine, double-click to reset",
@@ -440,7 +466,10 @@ fn channel_strip_card(
             el().size(20.0, 5.0)
                 .radius(2.0)
                 .fill(theme::text())
-                .absolute(0.0, (eff_fader_h - fill_h).clamp(0.0, eff_fader_h - 5.0)),
+                .absolute(
+                    0.0,
+                    (eff_fader_h - fill_h).clamp(0.0, (eff_fader_h - 5.0).max(0.0)),
+                ),
         );
 
     // RELATIVE DRAG Pan — clicking NEVER jumps! Shift = fine; double-click = reset!
@@ -450,7 +479,7 @@ fn channel_strip_card(
     let pan_ctrl = row()
         .key(format!("strip-pan-{idx}"))
         .w(inner_w)
-        .h(22.0)
+        .h(metrics.pan_h)
         .px(6.0)
         .items_center()
         .justify_between()
@@ -493,25 +522,29 @@ fn channel_strip_card(
         .child(meta_mono(&pan_str, theme::dim()));
 
     // Strip name header button -> opens headed Inspector rail (sibling, not wrapping M/S!)
-    let name_btn = col()
+    let mut name_btn = col()
         .key(format!("strip-name-{idx}"))
         .w(inner_w)
         .px(4.0)
-        .py(3.0)
-        .gap(2.0)
+        .py(if metrics.show_device_sublabel { 2.0 } else { 1.0 })
+        .gap(1.0)
         .radius(4.0)
         .hover(theme::hover())
         .press(theme::press())
         .cursor(Cursor::Default)
-        .help(format!("Inspect {} devices and parameters", strip.id))
+        .help(format!(
+            "Inspect {} ({}) devices and parameters",
+            strip.id, strip.device_label
+        ))
         .on_press(move |st: &mut DeskState| st.open_inspector_for_node(strip_nid))
         .child(
             control_text(&strip.id, theme::text())
                 .min_w(0.0)
                 .truncate()
                 .help_when_truncated(&strip.id),
-        )
-        .child(if frozen {
+        );
+    if metrics.show_device_sublabel {
+        name_btn = name_btn.child(if frozen {
             meta_bold("Frozen", theme::frozen())
         } else {
             meta_text(&strip.device_label, theme::faint())
@@ -519,29 +552,33 @@ fn channel_strip_card(
                 .truncate()
                 .help_when_truncated(&strip.device_label)
         });
+    }
 
     let out_target = strip.output_target.clone();
-    let bus_link = if strip.id == "master" {
-        meta_text("→ Stereo out", theme::faint())
-    } else {
-        let out_clone = out_target.clone();
-        link(
-            format!("strip-out-{idx}"),
-            format!("→ {out_target}"),
-            format!("Inspect output bus {out_target}"),
-        )
-        .on_press(move |st: &mut DeskState| {
-            if let Some(bus_strip) = st.strips.iter().find(|s| s.is_bus && s.id == out_clone) {
-                let nid = bus_strip.node_id;
-                st.open_inspector_for_node(nid);
-            }
-        })
-    };
+    let bus_link = metrics.show_bus_footer.then(|| {
+        if strip.id == "master" {
+            meta_text("→ Stereo out", theme::faint())
+        } else {
+            let out_clone = out_target.clone();
+            link(
+                format!("strip-out-{idx}"),
+                format!("→ {out_target}"),
+                format!("Inspect output bus {out_target}"),
+            )
+            .on_press(move |st: &mut DeskState| {
+                if let Some(bus_strip) = st.strips.iter().find(|s| s.is_bus && s.id == out_clone) {
+                    let nid = bus_strip.node_id;
+                    st.open_inspector_for_node(nid);
+                }
+            })
+        }
+    });
 
     col()
         .key(format!("strip-card-{idx}"))
         .size(w, h)
-        .padding(7.0)
+        .px(card_px)
+        .py(card_py)
         .justify_between()
         .radius(6.0)
         .fill(if inspected {
@@ -563,7 +600,7 @@ fn channel_strip_card(
         .child(
             col()
                 .w(inner_w)
-                .gap(4.0)
+                .gap(2.0)
                 .child(el().size(inner_w, 3.0).radius(1.5).fill(accent))
                 .child(name_btn),
         )
@@ -580,7 +617,7 @@ fn channel_strip_card(
         .child(
             col()
                 .w(inner_w)
-                .gap(4.0)
+                .gap(row_gap)
                 .items_center()
                 .child(
                     row()
@@ -600,14 +637,16 @@ fn channel_strip_card(
                         .justify_center()
                         .child(
                             ms_toggle(format!("strip-M-{idx}"), true, strip.mute, &strip.id)
+                                .h(metrics.ms_h)
                                 .on_press(move |st: &mut DeskState| st.toggle_mute(idx)),
                         )
                         .child(
                             ms_toggle(format!("strip-S-{idx}"), false, strip.solo, &strip.id)
+                                .h(metrics.ms_h)
                                 .on_press(move |st: &mut DeskState| st.toggle_solo(idx)),
                         ),
                 )
-                .child(bus_link),
+                .children(bus_link),
         )
 }
 
@@ -617,9 +656,10 @@ fn channel_strip_card(
 
 pub fn flow_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let pad = 8.0;
-    let body_w = (w - pad * 2.0).max(260.0);
+    let body_w = (w - pad * 2.0).max(160.0);
     let header_h = 30.0;
-    let body_h = (h - pad * 2.0 - header_h - 6.0).max(140.0);
+    let body_h = (h - pad * 2.0 - header_h - 6.0).max(96.0);
+    let tight = body_w < 680.0;
 
     let mode_btn = |mode: FlowMode, lbl: &str, tip: &str| {
         compact_toggle(
@@ -628,6 +668,7 @@ pub fn flow_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             s.shell.flow_mode == mode,
             tip,
         )
+        .px(if tight { 6.0 } else { 9.0 })
         .on_press(move |st: &mut DeskState| st.shell.flow_mode = mode)
     };
 
@@ -635,11 +676,24 @@ pub fn flow_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         compact_button(
             "flow-sort-btn",
             match s.shell.flow_sort {
-                FlowSort::Routing => "Sort: Routing ▾",
-                FlowSort::Cpu => "Sort: CPU ▾",
+                FlowSort::Routing => {
+                    if tight {
+                        "Routing ▾"
+                    } else {
+                        "Sort: Routing ▾"
+                    }
+                }
+                FlowSort::Cpu => {
+                    if tight {
+                        "CPU ▾"
+                    } else {
+                        "Sort: CPU ▾"
+                    }
+                }
             },
             "Switch Signal flow list sort order",
         )
+        .px(if tight { 6.0 } else { 8.0 })
         .on_press(|st: &mut DeskState| {
             st.shell.flow_sort = match st.shell.flow_sort {
                 FlowSort::Routing => FlowSort::Cpu,
@@ -652,12 +706,15 @@ pub fn flow_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .size(body_w, header_h)
         .items_center()
         .justify_between()
-        .gap(8.0)
+        .gap(6.0)
         .child(
             row()
                 .items_center()
-                .gap(8.0)
-                .child(heading_text("Signal flow"))
+                .gap(if tight { 5.0 } else { 8.0 })
+                .grow(1.0)
+                .min_w(0.0)
+                .clip_rounded(0.0)
+                .child(heading_text(if tight { "Flow" } else { "Signal flow" }))
                 .child(mode_btn(
                     FlowMode::List,
                     "List",
@@ -673,26 +730,30 @@ pub fn flow_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .child(
             row()
                 .items_center()
-                .gap(6.0)
+                .gap(if tight { 4.0 } else { 6.0 })
                 .child(
                     compact_button(
                         "flow-measure-cpu",
-                        "Measure CPU",
+                        if tight { "CPU" } else { "Measure CPU" },
                         "Run a quick background offline pass to measure per-track CPU cost",
                     )
+                    .px(if tight { 6.0 } else { 8.0 })
                     .on_press(|st: &mut DeskState| st.start_measure_cpu()),
                 )
                 .child(
                     compact_toggle(
                         "flow-render-play",
                         if s.render_play_active {
-                            "Back to live"
+                            if tight { "Live" } else { "Back to live" }
+                        } else if tight {
+                            "Render"
                         } else {
                             "Render & Play"
                         },
                         s.render_play_active,
                         "Render the piece in the background for glitch-free audition playback",
                     )
+                    .px(if tight { 6.0 } else { 9.0 })
                     .on_press(|st: &mut DeskState| st.start_render_and_play()),
                 )
                 .child(
@@ -706,6 +767,7 @@ pub fn flow_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         s.shell.dock_maximized,
                         "Toggle full-height Signal flow view",
                     )
+                    .px(if tight { 6.0 } else { 9.0 })
                     .on_press(|st: &mut DeskState| {
                         st.shell.dock_maximized = !st.shell.dock_maximized;
                         st.sync_live_bindings();
@@ -741,7 +803,7 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let master_h = 38.0_f32;
     let list_h = (h - col_hdr_h - master_h - 8.0).max(72.0);
 
-    // Build ordered non-master row indices (respecting Routing vs CPU sort)
+    // Precompute ordered non-master row indices ONCE per build outside `virtual_rows`.
     let mut row_indices: Vec<usize> = s
         .strips
         .iter()
@@ -757,6 +819,7 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             cb.partial_cmp(&ca).unwrap_or(std::cmp::Ordering::Equal)
         });
     }
+    let row_indices: Arc<[usize]> = Arc::from(row_indices);
     let row_count = row_indices.len();
     let sort_ver = match s.shell.flow_sort {
         FlowSort::Routing => 1u64,
@@ -781,11 +844,44 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .child(meta_bold("State", theme::dim()).w(state_w))
         .child(meta_bold("Controls", theme::dim()).w(actions_w));
 
-    let rows_version = (row_count as u64)
-        .wrapping_mul(31)
-        .wrapping_add(sort_ver)
-        .wrapping_add(s.revision.wrapping_mul(17));
+    // Hash all mutable row inputs so M/S toggles, selection, Freeze transitions, CPU updates,
+    // source edits, and resizes ALWAYS repaint mounted virtual rows immediately.
+    let mut ver_hasher = DefaultHasher::new();
+    s.source_generation.hash(&mut ver_hasher);
+    s.revision.hash(&mut ver_hasher);
+    row_count.hash(&mut ver_hasher);
+    sort_ver.hash(&mut ver_hasher);
+    s.selected_flow_node.hash(&mut ver_hasher);
+    compact.hash(&mut ver_hasher);
+    w.to_bits().hash(&mut ver_hasher);
+    for &strip_idx in row_indices.iter() {
+        strip_idx.hash(&mut ver_hasher);
+        if let Some(strip) = s.strips.get(strip_idx) {
+            strip.mute.hash(&mut ver_hasher);
+            strip.solo.hash(&mut ver_hasher);
+            ((s.strip_cpu_pct(strip) * 10.0).round() as i32).hash(&mut ver_hasher);
+            if !strip.is_bus {
+                match s.freeze_status_for(&strip.id) {
+                    FreezeStatus::Live => 0u8.hash(&mut ver_hasher),
+                    FreezeStatus::Queued => 1u8.hash(&mut ver_hasher),
+                    FreezeStatus::Freezing(p) => {
+                        2u8.hash(&mut ver_hasher);
+                        p.hash(&mut ver_hasher);
+                    }
+                    FreezeStatus::Frozen => 3u8.hash(&mut ver_hasher),
+                    FreezeStatus::OutOfDate => 4u8.hash(&mut ver_hasher),
+                    FreezeStatus::Failed(msg) => {
+                        5u8.hash(&mut ver_hasher);
+                        msg.hash(&mut ver_hasher);
+                    }
+                }
+            }
+        }
+    }
+    let rows_version = ver_hasher.finish();
 
+    let key_indices = Arc::clone(&row_indices);
+    let build_indices = Arc::clone(&row_indices);
     let list_el = col()
         .key("flow-list-rows")
         .w(w)
@@ -794,27 +890,17 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .virtual_rows(
             row_count,
             row_h,
-            move |_st: &DeskState, ri| format!("flow-row-{ri}").into(),
+            move |_st: &DeskState, ri| {
+                let id = key_indices.get(ri).copied().unwrap_or(ri);
+                format!("flow-row-{id}").into()
+            },
             move |st: &DeskState, ri| {
-                // Recompute the matching index dynamically against current `st`
-                let mut indices: Vec<usize> = st
-                    .strips
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, strip)| !(strip.is_bus && strip.id == "master"))
-                    .map(|(i, _)| i)
-                    .collect();
-                if st.shell.flow_sort == FlowSort::Cpu {
-                    indices.sort_by(|&a, &b| {
-                        let ca = st.strip_cpu_pct(&st.strips[a]);
-                        let cb = st.strip_cpu_pct(&st.strips[b]);
-                        cb.partial_cmp(&ca).unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                }
-                let Some(&strip_idx) = indices.get(ri) else {
+                let Some(&strip_idx) = build_indices.get(ri) else {
                     return el().size(w, row_h);
                 };
-                let strip = &st.strips[strip_idx];
+                let Some(strip) = st.strips.get(strip_idx) else {
+                    return el().size(w, row_h);
+                };
                 let selected = st.selected_flow_node == Some(strip.node_id);
                 let cpu = st.strip_cpu_pct(strip);
                 let cpu_bar_w = ((cpu / 35.0).clamp(0.0, 1.0) * 44.0).round();

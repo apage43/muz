@@ -75,14 +75,17 @@ impl SketchFrame {
     fn new(s: &DeskState, w: f32, h: f32, compact: bool) -> Self {
         let pad = SKETCH_PAD;
 
-        let inner_w = (w - pad * 2.0).max(260.0);
+        let inner_w = (w - pad * 2.0).max(160.0);
         let header_h = 58.0;
-        let has_notice = s.sketch_view.notice.is_some() || s.sketch_view.pinned_notice.is_some();
+        let has_notice = s.sketch_view.notice.is_some()
+            || s.sketch_view.pinned_notice.is_some()
+            || s.sketch_view.kept_draft_target.is_some();
         let notice_h = if has_notice { 28.0 } else { 0.0 };
-        let gutter_w = if compact { 82.0 } else { 96.0 };
-        let base_grid_w = (inner_w - gutter_w).max(200.0);
+        let gutter_w =
+            (if compact { 82.0_f32 } else { 96.0_f32 }).min((inner_w * 0.28).floor().max(64.0));
+        let base_grid_w = (inner_w - gutter_w).max(120.0);
         let viewport_h =
-            (h - pad * 2.0 - header_h - notice_h - if has_notice { 10.0 } else { 6.0 }).max(96.0);
+            (h - pad * 2.0 - header_h - notice_h - if has_notice { 10.0 } else { 6.0 }).max(72.0);
         Self {
             inner_w,
             header_h,
@@ -183,20 +186,47 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
         format!("{:.0}%", sketch_geom_preview.zoom_ratio() * 100.0)
     };
 
-    let track_picker_btn = compact_button(
-        "sketch-track-picker-btn",
-        format!("{track_name} ▾"),
-        "Choose which track to inspect in Sketch",
-    )
-    .on_press(|st: &mut DeskState| {
-        st.sketch_view.track_picker_open = !st.sketch_view.track_picker_open;
-    });
+    let tight = inner_w < 760.0;
+    let very_tight = inner_w < 580.0;
+
+    let track_picker_btn = row()
+        .key("sketch-track-picker-btn")
+        .h(24.0)
+        .px(if very_tight { 6.0 } else { 8.0 })
+        .gap(4.0)
+        .max_w(if very_tight {
+            88.0
+        } else if tight {
+            116.0
+        } else {
+            160.0
+        })
+        .items_center()
+        .radius(5.0)
+        .fill(theme::raised())
+        .border(1.0, theme::line_strong())
+        .hover(theme::hover())
+        .press(theme::press())
+        .cursor(Cursor::Default)
+        .help(format!("Choose which track to inspect in Sketch ({track_name})"))
+        .on_press(|st: &mut DeskState| {
+            st.sketch_view.track_picker_open = !st.sketch_view.track_picker_open;
+        })
+        .child(
+            control_text(track_name, theme::text())
+                .min_w(0.0)
+                .truncate()
+                .help_when_truncated(track_name),
+        )
+        .child(meta_text("▾", theme::dim()));
 
     let score_muted = s.is_selected_track_score_muted();
     let score_mute_btn = compact_toggle(
         "sketch-mute-score-btn",
         if score_muted {
-            "Score muted"
+            if tight { "Muted" } else { "Score muted" }
+        } else if tight {
+            "Mute"
         } else {
             "Mute score"
         },
@@ -205,29 +235,37 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
             "Silence {track_name}'s written score while keeping its instrument & FX live for noodling"
         ),
     )
-    .px(7.0)
+    .px(if very_tight { 5.0 } else { 7.0 })
     .on_press(|st: &mut DeskState| st.toggle_selected_track_score_mute());
 
     let mut row1_left = row()
         .items_center()
-        .gap(5.0)
-        .child(heading_text("Sketch"))
+        .gap(if very_tight { 3.0 } else { 5.0 })
+        .grow(1.0)
+        .min_w(0.0)
+        .clip_rounded(0.0);
+
+    if !very_tight {
+        row1_left = row1_left.child(heading_text("Sketch"));
+    }
+
+    row1_left = row1_left
         .child(track_picker_btn)
         .child(score_mute_btn)
-        .child(meta_text("Bars", theme::dim()))
+        .children((!tight).then(|| meta_text("Bars", theme::dim())))
         .child(
             row()
                 .items_center()
                 .gap(2.0)
                 .child(
                     compact_button("sketch-start-dec", "‹", "Earlier start bar (−1 bar)")
-                        .px(6.0)
+                        .px(if very_tight { 4.0 } else { 6.0 })
                         .on_press(|st: &mut DeskState| st.sketch_nudge_start_bar(-1)),
                 )
                 .child(control_mono(format!("{start_bar}"), theme::text()))
                 .child(
                     compact_button("sketch-start-inc", "›", "Later start bar (+1 bar)")
-                        .px(6.0)
+                        .px(if very_tight { 4.0 } else { 6.0 })
                         .on_press(|st: &mut DeskState| st.sketch_nudge_start_bar(1)),
                 ),
         )
@@ -238,27 +276,27 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
                 .gap(2.0)
                 .child(
                     compact_button("sketch-end-dec", "‹", "Earlier end bar (−1 bar)")
-                        .px(6.0)
+                        .px(if very_tight { 4.0 } else { 6.0 })
                         .on_press(|st: &mut DeskState| st.sketch_nudge_end_bar(-1)),
                 )
                 .child(control_mono(format!("{end_bar}"), theme::text()))
                 .child(
                     compact_button("sketch-end-inc", "›", "Later end bar (+1 bar)")
-                        .px(6.0)
+                        .px(if very_tight { 4.0 } else { 6.0 })
                         .on_press(|st: &mut DeskState| st.sketch_nudge_end_bar(1)),
                 ),
         )
         .child(
             compact_toggle(
                 "sketch-scope-section",
-                "Section",
+                if very_tight { "Sec" } else { "Section" },
                 is_section_scope,
                 format!(
                     "Load entire active section (bars {}) into Sketch",
                     s.format_span_bars(section_span)
                 ),
             )
-            .px(7.0)
+            .px(if very_tight { 5.0 } else { 7.0 })
             .on_press(|st: &mut DeskState| st.sketch_load_active_section()),
         )
         .child(
@@ -268,27 +306,31 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
                 is_all_scope,
                 format!("Load entire piece (bars 1–{total_bars}) into Sketch"),
             )
-            .px(7.0)
+            .px(if very_tight { 5.0 } else { 7.0 })
             .on_press(|st: &mut DeskState| st.sketch_load_full_piece()),
         );
 
-    if has_different_sel {
+    if has_different_sel && !very_tight {
         row1_left = row1_left.child(
             compact_button(
                 "sketch-from-selection",
-                "From selection",
+                if tight { "Sel" } else { "From selection" },
                 "Pull the current Arrangement bar selection into Sketch",
             )
-            .px(7.0)
+            .px(6.0)
             .on_press(|st: &mut DeskState| st.sketch_load_selection()),
         );
-    } else if !compact {
-        row1_left = row1_left.child(meta_text(&summary_text, theme::dim()));
+    } else if !compact && inner_w >= 860.0 {
+        row1_left = row1_left.child(
+            meta_text(&summary_text, theme::dim())
+                .min_w(0.0)
+                .truncate(),
+        );
     }
 
     let row1_right = row()
         .items_center()
-        .gap(5.0)
+        .gap(if very_tight { 3.0 } else { 5.0 })
         .child(
             row()
                 .items_center()
@@ -299,7 +341,7 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
                         "−",
                         "Zoom Sketch horizontally out (Ctrl+Wheel)",
                     )
-                    .px(6.0)
+                    .px(if very_tight { 5.0 } else { 6.0 })
                     .on_press(|st: &mut DeskState| st.zoom_sketch_center(0.8)),
                 )
                 .child(
@@ -308,7 +350,7 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
                         sketch_zoom_label,
                         "Fit entire Sketch bar range horizontally",
                     )
-                    .px(7.0)
+                    .px(if very_tight { 5.0 } else { 7.0 })
                     .on_press(|st: &mut DeskState| st.reset_sketch_zoom()),
                 )
                 .child(
@@ -317,7 +359,7 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
                         "+",
                         "Zoom Sketch horizontally in (Ctrl+Wheel)",
                     )
-                    .px(6.0)
+                    .px(if very_tight { 5.0 } else { 6.0 })
                     .on_press(|st: &mut DeskState| st.zoom_sketch_center(1.25)),
                 ),
         )
@@ -332,6 +374,7 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
                 s.shell.dock_maximized,
                 "Toggle full-height Sketch view",
             )
+            .px(if very_tight { 5.0 } else { 9.0 })
             .on_press(|st: &mut DeskState| {
                 st.shell.dock_maximized = !st.shell.dock_maximized;
                 st.sync_live_bindings();
@@ -347,7 +390,8 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
         .h(26.0)
         .items_center()
         .justify_between()
-        .gap(8.0)
+        .gap(6.0)
+        .clip_rounded(0.0)
         .child(row1_left)
         .child(row1_right)
 }
@@ -356,6 +400,8 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
 /// discard and attach.
 fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
     let inner_w = f.inner_w;
+    let tight = inner_w < 740.0;
+    let very_tight = inner_w < 580.0;
 
     let hl_btn = |hl: SketchHighlight, lbl: &str, tip: &str| {
         compact_toggle(
@@ -364,24 +410,32 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
             s.sketch_view.highlight == hl,
             tip,
         )
+        .px(if very_tight { 5.0 } else if tight { 6.0 } else { 9.0 })
         .on_press(move |st: &mut DeskState| st.set_sketch_highlight(hl))
     };
 
     let sustain_count = s.sketch.incoming_sustains.len();
-    let sustain_chip = (sustain_count > 0).then(|| {
+    let sustain_chip = (sustain_count > 0 && inner_w >= 540.0).then(|| {
         let trimmed = matches!(
             s.sketch.boundary_policy,
             BoundaryPolicy::ClipIncomingSustainsAtStart
         );
         compact_button(
             "sketch-policy-btn",
-            if trimmed {
+            if inner_w < 840.0 {
+                format!("{sustain_count} held")
+            } else if trimmed {
                 format!("{sustain_count} held note(s) will be trimmed")
             } else {
                 format!("{sustain_count} held note(s) protected")
             },
-            "Click to toggle whether notes sustaining into this bar window are trimmed",
+            if trimmed {
+                format!("{sustain_count} held note(s) will be trimmed — click to protect")
+            } else {
+                format!("{sustain_count} held note(s) protected — click to trim")
+            },
         )
+        .px(if tight { 5.0 } else { 8.0 })
         .fill(theme::warn_fill())
         .border(1.0, theme::warn())
         .on_press(|st: &mut DeskState| st.toggle_boundary_policy())
@@ -392,12 +446,16 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
         .h(26.0)
         .items_center()
         .justify_between()
-        .gap(8.0)
+        .gap(6.0)
+        .clip_rounded(0.0)
         .child(
             row()
                 .items_center()
-                .gap(5.0)
-                .child(meta_text("Highlight:", theme::dim()))
+                .gap(if very_tight { 3.0 } else { 5.0 })
+                .grow(1.0)
+                .min_w(0.0)
+                .clip_rounded(0.0)
+                .children((!tight).then(|| meta_text("Highlight:", theme::dim())))
                 .child(hl_btn(
                     SketchHighlight::Off,
                     "Off",
@@ -416,9 +474,14 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
                 .child(
                     compact_button(
                         "sketch-snap-btn",
-                        format!("Snap {} ▾", s.sketch.grid.label()),
+                        if tight {
+                            format!("{} ▾", s.sketch.grid.label())
+                        } else {
+                            format!("Snap {} ▾", s.sketch.grid.label())
+                        },
                         "Cycle note grid quantization snap",
                     )
+                    .px(if very_tight { 5.0 } else { 8.0 })
                     .on_press(|st: &mut DeskState| st.cycle_sketch_grid()),
                 )
                 .child(
@@ -432,6 +495,7 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
                         s.sketch_view.draw_mode,
                         "Toggle click-to-draw mode",
                     )
+                    .px(if very_tight { 5.0 } else { 9.0 })
                     .help_keys(["D"])
                     .on_press(|st: &mut DeskState| {
                         st.sketch_view.draw_mode = !st.sketch_view.draw_mode;
@@ -442,31 +506,42 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
         .child(
             row()
                 .items_center()
-                .gap(5.0)
+                .gap(if very_tight { 3.0 } else { 5.0 })
                 .child(
-                    compact_button("sketch-undo", "Undo", "Undo last sketch edit")
-                        .help_keys(["Ctrl", "Z"])
-                        .on_press(|st: &mut DeskState| {
-                            if st.sketch.undo() {
-                                st.set_status("Sketch undo");
-                            }
-                        }),
+                    compact_button(
+                        "sketch-undo",
+                        if very_tight { "↶" } else { "Undo" },
+                        "Undo last sketch edit",
+                    )
+                    .px(if very_tight { 5.0 } else { 8.0 })
+                    .help_keys(["Ctrl", "Z"])
+                    .on_press(|st: &mut DeskState| {
+                        if st.sketch.undo() {
+                            st.set_status("Sketch undo");
+                        }
+                    }),
                 )
                 .child(
-                    compact_button("sketch-redo", "Redo", "Redo sketch edit")
-                        .help_keys(["Ctrl", "Shift", "Z"])
-                        .on_press(|st: &mut DeskState| {
-                            if st.sketch.redo() {
-                                st.set_status("Sketch redo");
-                            }
-                        }),
+                    compact_button(
+                        "sketch-redo",
+                        if very_tight { "↷" } else { "Redo" },
+                        "Redo sketch edit",
+                    )
+                    .px(if very_tight { 5.0 } else { 8.0 })
+                    .help_keys(["Ctrl", "Shift", "Z"])
+                    .on_press(|st: &mut DeskState| {
+                        if st.sketch.redo() {
+                            st.set_status("Sketch redo");
+                        }
+                    }),
                 )
                 .child(
                     compact_button(
                         "sketch-discard",
-                        "Discard",
+                        if very_tight { "Clear" } else { "Discard" },
                         "Discard unsaved edits in this bar window",
                     )
+                    .px(if very_tight { 5.0 } else { 8.0 })
                     .on_press(|st: &mut DeskState| st.discard_sketch_draft()),
                 )
                 .child(
@@ -476,6 +551,7 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
                         "Stage this sketch as a proposal and open Review",
                     )
                     .h(24.0)
+                    .px(if very_tight { 7.0 } else { 10.0 })
                     .on_press(|st: &mut DeskState| {
                         if st.stage_sketch_override().is_ok() {
                             st.shell.rail = Some(crate::state::Rail::Review);
@@ -487,7 +563,7 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
         )
 }
 
-/// The inline notice banner: a pinned dirty draft, or where Sketch auto-located.
+/// The inline notice banner: a pinned dirty draft, a kept draft on another target, or where Sketch auto-located.
 fn sketch_notice(s: &DeskState, f: &SketchFrame) -> Option<El> {
     let (inner_w, notice_h) = (f.inner_w, f.notice_h);
 
@@ -503,7 +579,7 @@ fn sketch_notice(s: &DeskState, f: &SketchFrame) -> Option<El> {
                 .radius(5.0)
                 .fill(theme::warn_fill())
                 .border(1.0, theme::warn())
-                .child(meta_bold(pin_msg, theme::text()).truncate())
+                .child(meta_bold(pin_msg, theme::text()).min_w(0.0).truncate())
                 .child(
                     row()
                         .items_center()
@@ -529,6 +605,60 @@ fn sketch_notice(s: &DeskState, f: &SketchFrame) -> Option<El> {
                         ),
                 ),
         )
+    } else if let Some(target_path) = &s.sketch_view.kept_draft_target {
+        let target_label = crate::library_tree::active_target_display(
+            &s.library.entries,
+            None,
+            Some(target_path),
+            "previous piece",
+        )
+        .0;
+        let msg = format!("Unsaved draft kept on {target_label}");
+        let jump_path = target_path.clone();
+        Some(
+            row()
+                .key("sketch-kept-draft-banner")
+                .size(inner_w, notice_h)
+                .px(10.0)
+                .gap(10.0)
+                .items_center()
+                .justify_between()
+                .radius(5.0)
+                .fill(theme::warn_fill())
+                .border(1.0, theme::warn())
+                .child(
+                    meta_bold(&msg, theme::text())
+                        .min_w(0.0)
+                        .truncate()
+                        .help_when_truncated(&msg),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            link(
+                                "sketch-jump-kept-draft",
+                                format!("Open {target_label}"),
+                                format!("Switch back to {target_label} to resume your unsaved sketch draft"),
+                            )
+                            .on_press(move |st: &mut DeskState| {
+                                st.sketch_view.kept_draft_target = None;
+                                st.open_piece_path(&jump_path);
+                            }),
+                        )
+                        .child(
+                            link(
+                                "sketch-dismiss-kept-draft",
+                                "Dismiss",
+                                "Dismiss this notice (your draft stays saved when you return)",
+                            )
+                            .on_press(|st: &mut DeskState| {
+                                st.sketch_view.kept_draft_target = None;
+                            }),
+                        ),
+                ),
+        )
     } else if let Some(msg) = &s.sketch_view.notice {
         let req_label = s
             .sketch_view
@@ -545,7 +675,7 @@ fn sketch_notice(s: &DeskState, f: &SketchFrame) -> Option<El> {
                 .radius(5.0)
                 .fill(theme::accent_fill())
                 .border(1.0, theme::accent())
-                .child(meta_bold(msg, theme::text()).truncate())
+                .child(meta_bold(msg, theme::text()).min_w(0.0).truncate())
                 .children(req_label.map(|lbl| {
                     link(
                         "sketch-show-requested",

@@ -747,6 +747,92 @@ impl BgJobChannel {
     }
 }
 
+/// Single source of truth for Mix dock vertical strip geometry shared by
+/// `DeskLayout::compute`, `mixer_view`, and `DeskState::sync_live_bindings`.
+#[derive(Clone, Copy, Debug)]
+pub struct MixerStripMetrics {
+    pub pad: f32,
+    pub header_h: f32,
+    pub body_h: f32,
+    pub grp_hdr_h: f32,
+    pub grp_gap: f32,
+    pub strip_card_h: f32,
+    pub card_py: f32,
+    pub row_gap: f32,
+    pub pan_h: f32,
+    pub ms_h: f32,
+    pub show_device_sublabel: bool,
+    pub show_bus_footer: bool,
+    pub fader_h: f32,
+}
+
+impl MixerStripMetrics {
+    pub fn from_dock_h(dock_h: f32, compact: bool) -> Self {
+        let pad = 8.0_f32;
+        let header_h = if compact { 28.0 } else { 30.0 };
+        let body_h = (dock_h - pad * 2.0 - header_h - 6.0).max(96.0);
+        let grp_hdr_h = if body_h < 200.0 { 18.0 } else { 22.0 };
+        let grp_gap = if body_h < 200.0 { 2.0 } else { 4.0 };
+        let strip_card_h = (body_h - grp_hdr_h - grp_gap).max(76.0);
+        let dense = strip_card_h < 216.0;
+        let very_dense = strip_card_h < 182.0;
+        let card_py = if very_dense {
+            4.0
+        } else if dense {
+            5.0
+        } else {
+            7.0
+        };
+        let row_gap = if very_dense {
+            2.0
+        } else if dense {
+            3.0
+        } else {
+            4.0
+        };
+        let pan_h = if dense { 18.0 } else { 22.0 };
+        let ms_h = if very_dense {
+            20.0
+        } else if dense {
+            22.0
+        } else {
+            24.0
+        };
+        let show_device_sublabel = !very_dense;
+        let show_bus_footer = !very_dense;
+
+        // Exact vertical overhead inside `channel_strip_card`:
+        // padding + top (3px bar + 2px gap + name_btn) + bottom (dB + pan + M/S + optional bus link)
+        // + inter-block breathing room so M/S toggles NEVER clip at any dock height.
+        let top_h = 3.0 + 2.0 + if show_device_sublabel { 36.0 } else { 20.0 };
+        let bottom_h = 15.0
+            + row_gap
+            + pan_h
+            + row_gap
+            + ms_h
+            + if show_bus_footer { row_gap + 15.0 } else { 0.0 };
+        let overhead = card_py * 2.0 + top_h + bottom_h + row_gap * 2.0 + 4.0;
+        let fader_h = (strip_card_h - overhead).floor().clamp(20.0, 148.0);
+        let fader_h = fader_h.min((strip_card_h - overhead).floor().max(16.0));
+
+        Self {
+            pad,
+            header_h,
+            body_h,
+            grp_hdr_h,
+            grp_gap,
+            strip_card_h,
+            card_py,
+            row_gap,
+            pan_h,
+            ms_h,
+            show_device_sublabel,
+            show_bus_footer,
+            fader_h,
+        }
+    }
+}
+
 /// Single source of truth for responsive panel geometry shared by `view.rs`,
 /// individual views, and `DeskState::sync_live_bindings`.
 #[derive(Clone, Copy, Debug)]
@@ -774,6 +860,7 @@ pub struct DeskLayout {
     pub lane_meter_w: f32,
     pub fader_h: f32,
     pub top_master_w: f32,
+    pub mixer: MixerStripMetrics,
 }
 
 impl DeskLayout {
@@ -792,15 +879,29 @@ impl DeskLayout {
         let compact = vw < 1420.0 || vh < 860.0;
         let bar_h = if compact { 48.0 } else { 54.0 };
         let status_h = 28.0;
-        let pad = if compact { 8.0 } else { 10.0 };
-        let gap = if compact { 6.0 } else { 8.0 };
+        let pad = if vw < 900.0 {
+            6.0
+        } else if compact {
+            8.0
+        } else {
+            10.0
+        };
+        let gap = if vw < 900.0 {
+            4.0
+        } else if compact {
+            6.0
+        } else {
+            8.0
+        };
 
-        let drawer_w = if drawer_open {
+        // ---- Horizontal exact containment budget ----
+        // Invariant: drawer_w + center_w + right_w + 2*pad + h_gaps*gap <= vw
+        let mut drawer_w = if drawer_open {
             if compact { 224.0 } else { 256.0 }
         } else {
             0.0
         };
-        let right_w = match rail {
+        let mut right_w = match rail {
             Some(Rail::Review) => {
                 if compact {
                     340.0
@@ -817,26 +918,71 @@ impl DeskLayout {
             }
             None => 0.0,
         };
-        let h_gaps =
-            (if drawer_open { 1.0 } else { 0.0 }) + (if right_w > 0.0 { 1.0 } else { 0.0 });
-        let body_h = (vh - bar_h - status_h - pad * 2.0).max(260.0);
-        let center_w = (vw - drawer_w - right_w - pad * 2.0 - gap * h_gaps).max(360.0);
 
-        let keys_h = if keys_open {
-            if compact { 164.0 } else { 184.0 }
-        } else {
-            0.0
-        };
+        // Below 860px when both Library and a right rail are open, collapse Library cleanly so
+        // the right rail and center stage remain unobstructed without clipping off-screen.
+        if vw < 860.0 && drawer_w > 0.0 && right_w > 0.0 {
+            drawer_w = 0.0;
+        }
+
+        // Below 1100px, scale side rails proportionally to preserve generous center workspace.
+        if vw < 1100.0 {
+            let scale = ((vw - 760.0) / 340.0).clamp(0.76, 1.0);
+            if drawer_w > 0.0 {
+                drawer_w = (drawer_w * scale).floor().max(176.0);
+            }
+            if right_w > 0.0 {
+                let min_r = match rail {
+                    Some(Rail::Review) => 272.0,
+                    _ => 248.0,
+                };
+                right_w = (right_w * scale).floor().max(min_r);
+            }
+        }
+
+        let h_gaps =
+            (if drawer_w > 0.0 { 1.0 } else { 0.0 }) + (if right_w > 0.0 { 1.0 } else { 0.0 });
+        let inner_vw = (vw - pad * 2.0 - gap * h_gaps).max(0.0);
+        let min_center = (inner_vw * 0.44).clamp(240.0, 380.0).min(inner_vw);
+        let max_side = (inner_vw - min_center).max(0.0);
+        let side_sum = drawer_w + right_w;
+        if side_sum > max_side && side_sum > 0.0 {
+            let ratio = max_side / side_sum;
+            drawer_w = (drawer_w * ratio).floor();
+            right_w = (right_w * ratio).floor();
+        }
+        let center_w = (inner_vw - drawer_w - right_w).max(0.0);
+
+        // ---- Vertical exact containment budget ----
+        // Invariant: stage_h + splitter_h + dock_h + keys_gap + keys_h <= body_h
+        let body_h = (vh - bar_h - status_h - pad * 2.0).max(120.0);
         let has_dock = dock.is_some() && stage == Stage::Timeline;
         let splitter_h = if has_dock { 6.0 } else { 0.0 };
         let keys_gap = if keys_open { gap } else { 0.0 };
-        let avail = (body_h - keys_h - keys_gap - splitter_h).max(160.0);
+
+        let keys_h = if keys_open {
+            let desired: f32 = if compact { 160.0 } else { 184.0 };
+            let cap_for_dock = if has_dock {
+                (body_h - keys_gap - splitter_h - 200.0).max(112.0)
+            } else {
+                (body_h - keys_gap - 120.0).max(112.0)
+            };
+            desired
+                .min((body_h * 0.34).floor().max(112.0))
+                .min(cap_for_dock)
+                .min((body_h - keys_gap - splitter_h).max(0.0))
+                .max(0.0)
+        } else {
+            0.0
+        };
+
+        let avail = (body_h - keys_h - keys_gap - splitter_h).max(0.0);
 
         let (stage_h, dock_h) = if !has_dock {
             (avail, 0.0)
         } else if dock_maximized {
-            let map_h = 68.0;
-            (map_h, (avail - map_h).max(180.0))
+            let map_h = 68.0_f32.min((avail * 0.28).floor());
+            (map_h, (avail - map_h).max(0.0))
         } else {
             let default_frac = match dock {
                 Some(Dock::Flow) => dock_ratio.max(0.55),
@@ -845,12 +991,13 @@ impl DeskLayout {
                 None => 0.0,
             }
             .clamp(0.32, 0.72);
-            let dh = (avail * default_frac).round().max(220.0);
+            let min_dock = 216.0_f32.min((avail * 0.74).floor());
+            let dh = (avail * default_frac).round().max(min_dock).min(avail);
             let sh = avail - dh;
-            if sh < 160.0 {
+            if sh < 156.0 {
                 // Below usable arrangement minimum: dock takes main space, stage becomes 68px song map
-                let map_h = 68.0;
-                (map_h, (avail - map_h).max(180.0))
+                let map_h = 68.0_f32.min((avail * 0.28).floor());
+                (map_h, (avail - map_h).max(0.0))
             } else {
                 (sh, dh)
             }
@@ -861,16 +1008,26 @@ impl DeskLayout {
         } else {
             12.0
         };
-        let lane_hdr_w = if compact { 216.0 } else { 244.0 };
-        let timeline_w = (center_w - arr_inner_pad * 2.0 - lane_hdr_w).max(180.0);
-        let sketch_gutter_w = if compact { 82.0 } else { 96.0 };
-        let sketch_grid_w = (center_w - 16.0 - sketch_gutter_w).max(200.0);
-        let lane_meter_w = if compact { 26.0 } else { 36.0 };
-        let fader_h = if dock == Some(Dock::Mix) && dock_h > 0.0 {
-            (dock_h - 218.0).round().clamp(52.0, 148.0)
-        } else {
-            84.0
-        };
+        let arr_content_w = (center_w - arr_inner_pad * 2.0).max(160.0);
+        let lane_hdr_w = (if compact { 216.0_f32 } else { 244.0_f32 })
+            .min((arr_content_w * 0.42).floor().max(132.0));
+        let timeline_w = (arr_content_w - lane_hdr_w).max(120.0);
+        let sketch_inner_w = (center_w - 16.0).max(160.0);
+        let sketch_gutter_w = (if compact { 82.0_f32 } else { 96.0_f32 })
+            .min((sketch_inner_w * 0.28).floor().max(64.0));
+        let sketch_grid_w = (sketch_inner_w - sketch_gutter_w).max(120.0);
+        // Single source of truth for rendered Arrangement horizontal lane meters
+        // (zero drift between `lanes_view` and `LiveBindings::sync_from_telemetry`).
+        let lane_meter_w = if compact { 20.0 } else { 28.0 };
+        let mixer = MixerStripMetrics::from_dock_h(
+            if dock == Some(Dock::Mix) && dock_h > 0.0 {
+                dock_h
+            } else {
+                260.0
+            },
+            compact,
+        );
+        let fader_h = mixer.fader_h;
         let top_master_w = if compact { 44.0 } else { 54.0 };
 
         Self {
@@ -897,6 +1054,7 @@ impl DeskLayout {
             lane_meter_w,
             fader_h,
             top_master_w,
+            mixer,
         }
     }
 }
@@ -1426,6 +1584,8 @@ pub struct ShellView {
     pub dock_maximized: bool,
     pub show_key_hints: bool,
     pub show_shortcuts_popup: bool,
+    pub show_engine_popover: bool,
+    pub show_diagnostics_popover: bool,
     pub flow_mode: FlowMode,
     pub flow_sort: FlowSort,
     pub flow_drill: FlowDrill,
@@ -2004,6 +2164,8 @@ impl DeskState {
                 dock_maximized: false,
                 show_key_hints: true,
                 show_shortcuts_popup: false,
+                show_engine_popover: false,
+                show_diagnostics_popover: false,
                 flow_mode: FlowMode::List,
                 flow_sort: FlowSort::Routing,
                 flow_drill: FlowDrill::Piece,
@@ -2647,15 +2809,21 @@ impl DeskState {
     /// `(target_piece_name, stage_description)` when a piece switch or initial load is in flight.
     pub fn piece_loading_summary(&self) -> Option<(String, &'static str)> {
         if let Some(lbl) = &self.loading_piece_label {
-            Some((lbl.clone(), "Compiling source…"))
-        } else if let Some(lbl) = &self.engine_loading_piece {
-            Some((lbl.clone(), "Loading instruments & audio…"))
-        } else {
-            None
+            let trimmed = lbl.trim();
+            if !trimmed.is_empty() {
+                return Some((trimmed.to_owned(), "Compiling source…"));
+            }
         }
+        if let Some(lbl) = &self.engine_loading_piece {
+            let trimmed = lbl.trim();
+            if !trimmed.is_empty() {
+                return Some((trimmed.to_owned(), "Loading instruments & audio…"));
+            }
+        }
+        None
     }
 
-    fn target_label(&self, path: Option<&Path>) -> String {
+    pub fn target_label(&self, path: Option<&Path>) -> String {
         crate::library_tree::active_target_display(
             &self.library.entries,
             None,
@@ -2663,6 +2831,37 @@ impl DeskState {
             &self.topology.piece_name,
         )
         .0
+    }
+
+    /// Cancel an in-flight piece switch, ignoring its pending compile result and restoring
+    /// the previous piece's transport state.
+    pub fn cancel_piece_switch(&mut self) {
+        if self.loading_piece_label.is_some() {
+            self.pending_compile_seq = self.pending_compile_seq.wrapping_add(1);
+            self.loading_piece_label = None;
+            self.pending_switch_target = None;
+            self.is_compatible_switch = false;
+            self.play_when_ready = false;
+            let resume = self
+                .switch_origin
+                .take()
+                .is_some_and(|origin| origin.playing);
+            if resume && !self.playing {
+                self.play();
+            }
+            self.set_status("Cancelled piece switch");
+        } else if self.engine_loading_piece.is_some() {
+            self.engine_loading_piece = None;
+            self.pending_switch_target = None;
+            self.is_compatible_switch = false;
+            self.play_when_ready = false;
+            self.switch_origin = None;
+            if let Some(prev) = self.previous_target_path.clone() {
+                self.open_piece_path(&prev);
+            } else {
+                self.set_status("Cancelled piece load");
+            }
+        }
     }
 
     fn begin_piece_switch(&mut self, path: &Path) {
@@ -6332,6 +6531,140 @@ impl DeskState {
             .to_owned()
     }
 
+    pub fn dismiss_bg_job_error(&mut self, idx: usize) {
+        if idx < self.bg_job_errors.len() {
+            self.bg_job_errors.remove(idx);
+        }
+        if self.compile_diagnostics.is_empty() && self.bg_job_errors.is_empty() {
+            self.shell.show_diagnostics_popover = false;
+        }
+    }
+
+    fn resolve_diagnostic_source_path(&self, file: &str) -> Option<PathBuf> {
+        if file.is_empty() {
+            return None;
+        }
+        let target = Path::new(file);
+        if self.workspace.sources.contains_key(target) {
+            return Some(target.to_path_buf());
+        }
+        if let Ok(canon) = std::fs::canonicalize(target)
+            && self.workspace.sources.contains_key(&canon)
+        {
+            return Some(canon);
+        }
+        if let Some(root) = &self.project_root {
+            let joined = root.join(target);
+            if self.workspace.sources.contains_key(&joined) {
+                return Some(joined);
+            }
+            if let Ok(canon) = std::fs::canonicalize(&joined)
+                && self.workspace.sources.contains_key(&canon)
+            {
+                return Some(canon);
+            }
+        }
+        let norm = file.replace('\\', "/");
+        if let Some(found) = self.workspace.sources.keys().find(|p| {
+            let ps = p.to_string_lossy().replace('\\', "/");
+            ps == norm || ps.ends_with(&format!("/{norm}")) || norm.ends_with(&format!("/{ps}"))
+        }) {
+            return Some(found.clone());
+        }
+        if target.is_file() {
+            return Some(target.to_path_buf());
+        }
+        if let Some(root) = &self.project_root {
+            let joined = root.join(target);
+            if joined.is_file() {
+                return Some(joined);
+            }
+        }
+        None
+    }
+
+    /// Resolve a `Diagnostic`'s `ByteSpan` to 1-based `(line, col)` using active workspace
+    /// sources or on-disk file text.
+    pub fn diagnostic_line_col(&self, diag: &Diagnostic) -> (usize, usize) {
+        let offset = diag.span.start as usize;
+        let path = self.resolve_diagnostic_source_path(&diag.file);
+        let owned_text;
+        let src: Option<&str> = match path.as_ref() {
+            Some(p) => {
+                if let Some(text) = self.workspace.sources.get(p) {
+                    Some(text.as_str())
+                } else if let Ok(text) = std::fs::read_to_string(p) {
+                    owned_text = text;
+                    Some(owned_text.as_str())
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let Some(src) = src else {
+            return (1, 1);
+        };
+        let clamped = offset.min(src.len());
+        let prefix = &src[..src.floor_char_boundary(clamped)];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+        let col = prefix
+            .rsplit('\n')
+            .next()
+            .map_or(1, |tail| tail.chars().count() + 1);
+        (line, col)
+    }
+
+    /// Format a concise `file:line` location label for a diagnostic row.
+    pub fn diagnostic_location_label(&self, diag: &Diagnostic) -> String {
+        let (line, _) = self.diagnostic_line_col(diag);
+        if diag.file.is_empty() {
+            return format!("line {line}");
+        }
+        let p = Path::new(&diag.file);
+        let display = if let Some(root) = &self.project_root
+            && let Ok(rel) = p.strip_prefix(root)
+        {
+            rel.to_string_lossy().replace('\\', "/")
+        } else {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&diag.file)
+                .to_owned()
+        };
+        format!("{display}:{line}")
+    }
+
+    /// Open `Stage::Source` at the file and line of `self.compile_diagnostics[diag_idx]`,
+    /// scroll to center that line, and close the Diagnostics popover.
+    pub fn jump_to_diagnostic(&mut self, diag_idx: usize, tx: &mut Tx) {
+        let Some(diag) = self.compile_diagnostics.get(diag_idx).cloned() else {
+            return;
+        };
+        let (line_1based, _) = self.diagnostic_line_col(&diag);
+        let line_0based = line_1based.saturating_sub(1);
+        if let Some(path) = self.resolve_diagnostic_source_path(&diag.file) {
+            if !self.workspace.sources.contains_key(&path)
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                self.workspace.sources.insert(path.clone(), text);
+                self.source_generation = self.source_generation.wrapping_add(1);
+            }
+            self.shell.source_file_path = Some(path);
+        }
+        self.shell.source_focus_line = Some(line_0based);
+        self.shell.stage = Stage::Source;
+        self.shell.source_tab = SourceTab::Source;
+        self.shell.show_diagnostics_popover = false;
+        self.set_status(format!(
+            "Opened {} ({})",
+            self.diagnostic_location_label(&diag),
+            diag.code.as_str()
+        ));
+        self.sync_live_bindings();
+        crate::source_view::reveal_source_line(tx, line_0based);
+    }
+
     pub fn select_source_file(&mut self, path: PathBuf) {
         self.shell.source_file_path = Some(path);
         self.shell.source_focus_line = None;
@@ -6431,6 +6764,8 @@ impl DeskState {
         self.selected_flow_node = None;
         self.sketch_view.track_picker_open = false;
         self.shell.show_shortcuts_popup = false;
+        self.shell.show_engine_popover = false;
+        self.shell.show_diagnostics_popover = false;
         if self.qwerty_armed {
             self.qwerty_armed = false;
             self.panic_audition();
@@ -6592,6 +6927,14 @@ impl DeskState {
     pub fn handle_escape_step(&mut self) -> bool {
         if self.library.picker.is_some() {
             self.library.close_picker();
+            return true;
+        }
+        if self.shell.show_diagnostics_popover {
+            self.shell.show_diagnostics_popover = false;
+            return true;
+        }
+        if self.shell.show_engine_popover {
+            self.shell.show_engine_popover = false;
             return true;
         }
         if self.shell.show_shortcuts_popup {
@@ -6940,6 +7283,7 @@ impl DeskState {
             l.lane_meter_w,
             l.fader_h,
             l.top_master_w,
+            l.vw < 1200.0,
         );
     }
 }
