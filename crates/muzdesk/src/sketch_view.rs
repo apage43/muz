@@ -105,7 +105,7 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         Some(reason) => sketch_empty_state(reason, &f),
         None => sketch_roll(s, &f),
     };
-    let mut panel = col()
+    col()
         .key("sketch-panel")
         .size(w, h)
         .padding(SKETCH_PAD)
@@ -116,11 +116,7 @@ pub fn sketch_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .clip_rounded(8.0)
         .child(sketch_header(s, &f, compact))
         .children(sketch_notice(s, &f))
-        .child(body);
-    if s.sketch_view.track_picker_open {
-        panel = panel.child(sketch_track_picker(s));
-    }
-    panel
+        .child(body)
 }
 
 /// Note count, selection and draft changes, for the header.
@@ -771,7 +767,7 @@ impl RollLayout {
         let max_scroll_y = (total_grid_h - roll_h).max(0.0);
         let needs_vscroll = max_scroll_y > 1.0;
         let vscroll_w = if needs_vscroll { 10.0 } else { 0.0 };
-        let grid_w = (inner_w - gutter_w - vscroll_w).max(180.0);
+        let grid_w = (inner_w - gutter_w - vscroll_w).max(120.0);
         let geom = s.sketch_geometry_for(grid_w);
         let scroll_y = s.effective_sketch_scroll_y(&rows, row_h, roll_h);
         let row_midis: Vec<f64> = rows.iter().map(|r| r.midi_hint).collect();
@@ -1435,7 +1431,7 @@ fn sketch_contour_ribbons(mut canvas: El, s: &DeskState, r: &RollLayout) -> El {
             continue;
         }
         let note_col = if note.selected {
-            theme::playhead()
+            theme::accent()
         } else {
             theme::track(s.selected_track)
         };
@@ -1499,7 +1495,7 @@ fn sketch_note(
         .note_contour_for_sketch_note(s.selected_track, note.atom.at, midi)
         .is_some();
     let note_col = if note.selected {
-        theme::playhead()
+        theme::accent()
     } else {
         theme::track(s.selected_track)
     };
@@ -1527,13 +1523,17 @@ fn sketch_note(
             match d.phase {
                 Phase::Down => {
                     let _ = st.sketch.select_only(note_id);
-                    d.data = orig_dur as f32;
+                    st.drag_origin_tick = Some(orig_dur);
                 }
                 Phase::Up if !d.cancelled() => {
+                    let origin = st.drag_origin_tick.take().unwrap_or(orig_dur);
                     let dt = ((d.dx as f64 / g.px_per_beat.max(1e-6)) * CANONICAL_PPQ as f64)
                         .round() as i64;
-                    let new_dur = ScoreTick((d.data as i64 + dt).max(CANONICAL_PPQ / 8));
+                    let new_dur = ScoreTick((origin + dt).max(CANONICAL_PPQ / 8));
                     let _ = st.sketch.resize_note(note_id, new_dur, !tx.mods().alt);
+                }
+                Phase::Up => {
+                    st.drag_origin_tick = None;
                 }
                 _ => {}
             }
@@ -1760,8 +1760,12 @@ fn sketch_hscroll(f: &SketchFrame, r: &RollLayout) -> Option<El> {
     })
 }
 
-/// The track picker popover, anchored under its header button.
-fn sketch_track_picker(s: &DeskState) -> El {
+/// Track picker overlay hoisted to `desk-root` so it never clips when `dock_h < 300px`,
+/// with backdrop click dismissal (`on_background_press`) and `Esc` dismissal.
+pub fn sketch_track_picker_overlay(s: &DeskState) -> Option<El> {
+    if !s.sketch_view.track_picker_open || s.shell.dock != Some(crate::state::Dock::Sketch) {
+        return None;
+    }
     let mut list = col().w(232.0).gap(2.0);
     for (ti, tr) in s.topology.tracks.iter().enumerate() {
         let note_count = tr
@@ -1812,17 +1816,28 @@ fn sketch_track_picker(s: &DeskState) -> El {
                 )),
         );
     }
-    col()
-        .key("sketch-track-popover")
-        .anchored_fit("sketch-track-picker-btn", Side::Bottom, Align::Start, 4.0)
-        .w(248.0)
-        .max_h(260.0)
-        .padding(6.0)
-        .radius(8.0)
-        .fill(theme::raised())
-        .border(1.0, theme::line_strong())
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(list)
+    Some(
+        el().key("sketch-track-scrim")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(theme::shade(0.12))
+            .on_background_press(|st: &mut DeskState| st.sketch_view.track_picker_open = false)
+            .child(
+                col()
+                    .key("sketch-track-popover")
+                    .modal(true, |st: &mut DeskState| {
+                        st.sketch_view.track_picker_open = false
+                    })
+                    .anchored_fit("sketch-track-picker-btn", Side::Bottom, Align::Start, 4.0)
+                    .w(248.0)
+                    .max_h(260.0)
+                    .padding(6.0)
+                    .radius(8.0)
+                    .fill(theme::raised())
+                    .border(1.0, theme::line_strong())
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(list),
+            ),
+    )
 }

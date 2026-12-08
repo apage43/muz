@@ -14,7 +14,7 @@ use crate::collab_view::collab_rail;
 use crate::keys;
 use crate::lanes_view::arrangement_panel;
 use crate::mixer_view::{device_inspector_rail, flow_dock_panel, mixer_dock_panel};
-use crate::sketch_view::sketch_panel;
+use crate::sketch_view::{sketch_panel, sketch_track_picker_overlay};
 use crate::source_view::source_stage_view;
 use crate::state::{AbxSide, BgJobKind, DeskLayout, DeskState, Dock, Rail, Stage};
 use crate::switcher_view::{library_drawer, switcher_overlay};
@@ -147,13 +147,31 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
         .cursor(Cursor::Default)
         .clip_rounded(0.0)
         .on_layout_tx(|st: &mut DeskState, r: [f32; 4], tx: &mut Tx| {
+            let mut changed = false;
+            let tree_focused = tx.focused() == Some(crate::library_tree::LIBRARY_TREE_KEY);
+            if st.library.tree_focused != tree_focused {
+                st.library.tree_focused = tree_focused;
+                changed = true;
+            }
+            if let Some(row_key) = st.library.pending_scroll_row_key.take() {
+                tx.scroll_into_view_in(crate::library_tree::LIBRARY_TREE_KEY, row_key);
+            }
+            if std::mem::take(&mut st.library.pending_blur_after_open)
+                && tx.focused() == Some(crate::library_tree::LIBRARY_TREE_KEY)
+            {
+                tx.blur();
+                st.library.tree_focused = false;
+                changed = true;
+            }
             if r[2] > 100.0
                 && r[3] > 100.0
                 && ((st.viewport.0 - r[2]).abs() > 0.5 || (st.viewport.1 - r[3]).abs() > 0.5)
             {
                 st.viewport = (r[2], r[3]);
                 st.sync_live_bindings();
-            } else {
+                changed = true;
+            }
+            if !changed {
                 tx.live_only();
             }
         })
@@ -164,6 +182,9 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
 
     if let Some(modal) = switcher_overlay(s) {
         root = root.child(modal);
+    }
+    if let Some(track_picker) = sketch_track_picker_overlay(s) {
+        root = root.child(track_picker);
     }
     if s.shell.show_engine_popover {
         root = root.child(engine_popover(s, &l));
@@ -348,8 +369,11 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
     let has_vocal_chip = s.synthesizing_vocals || missing_vocals > 0;
     let has_update_chip = s.pending_workspace.is_some();
     let has_abx_chip = s.abx.compare_active;
-    let transient_count =
-        usize::from(has_vocal_chip) + usize::from(has_update_chip) + usize::from(has_abx_chip);
+    let has_qwerty_chip = s.qwerty_armed && vw >= 1060.0;
+    let transient_count = usize::from(has_vocal_chip)
+        + usize::from(has_update_chip)
+        + usize::from(has_abx_chip)
+        + usize::from(has_qwerty_chip);
     let has_transient_chips = transient_count > 0;
 
     // Width-tiered progressive shedding so workspace tabs NEVER clip at 800..=1920px:
@@ -657,6 +681,29 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
                     .horizontal_el(l.top_master_w, 4.0, theme::bg()),
             );
         center_group = center_group.child(master_mini);
+    }
+
+    if has_qwerty_chip {
+        center_group = center_group.child(
+            compact_button(
+                "top-qwerty-armed",
+                if compact_chips {
+                    "Keys (Esc)"
+                } else {
+                    "Keys armed (Esc)"
+                },
+                "Computer keyboard note audition is armed — press Esc or click to disarm",
+            )
+            .h(28.0)
+            .px(if compact_chips { 6.0 } else { 9.0 })
+            .fill(theme::accent_fill())
+            .border(1.0, theme::accent())
+            .on_press(|st: &mut DeskState| {
+                st.qwerty_armed = false;
+                st.panic_audition();
+                st.set_status("Computer keyboard disarmed · all notes off");
+            }),
+        );
     }
 
     if has_vocal_chip {
@@ -1693,6 +1740,18 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .min_w(0.0)
                 .clip_rounded(0.0)
                 .child(body_bold(buf_summary, theme::text()).min_w(0.0).truncate())
+                .children((s.qwerty_armed && !very_tight).then(|| {
+                    tag(
+                        if tight {
+                            "Keys (Esc)"
+                        } else {
+                            "Keys armed (Esc)"
+                        },
+                        theme::accent_fill(),
+                        theme::text(),
+                    )
+                    .key("kb-hdr-qwerty-armed")
+                }))
                 .child(
                     compact_toggle(
                         "kb-mute-score-btn",
@@ -1851,7 +1910,7 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .size(nw, bar_h)
                 .radius(2.0)
                 .fill(if cn.selected {
-                    theme::playhead()
+                    theme::accent()
                 } else {
                     track_col
                 })
@@ -1995,7 +2054,7 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         .child(
                             meta_text(
                                 if s.qwerty_armed {
-                                    "Keyboard active · Esc"
+                                    "Keys armed (Esc)"
                                 } else {
                                     "Keyboard off"
                                 },
@@ -2063,36 +2122,16 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
 // ============================================================================
 
 fn shortcuts_overlay() -> El {
-    let entries: &[(&str, &str)] = &[
-        ("Space", "Play / Pause"),
-        ("L", "Toggle loop on selection or section"),
-        ("F", "Toggle Follow playhead during playback"),
-        ("A", "Toggle automation & expression curves"),
-        ("1", "Return to calm Listen view"),
-        ("2 / 3 / 4", "Open Mix / Signal flow / Sketch"),
-        ("K", "Toggle playable Keys strip"),
-        ("5 / 6", "Open Source / Review"),
-        ("G", "Jump to selected track in Source"),
-        ("[ / ]", "Previous / Next section"),
-        ("← / → / Home", "Step bars / Jump to bar 1"),
-        ("+ / − / 0", "Zoom timeline in / out / fit"),
-        ("Ctrl+K / Ctrl+B", "Switch piece / Toggle Library"),
-        ("↑ / ↓ / ← / → / Enter", "Navigate focused Library tree"),
-        (
-            "Esc",
-            "Close popup -> disarm Keys -> clear selection -> close panels",
-        ),
-    ];
-
     let mut list = col().w_full().gap(6.0);
-    for (k, desc) in entries {
+    for &(k, desc) in keys::SHORTCUT_ENTRIES {
         list = list.child(
             row()
                 .w_full()
                 .justify_between()
                 .items_center()
-                .child(control_mono(*k, theme::accent()))
-                .child(body_text(*desc, theme::dim())),
+                .gap(12.0)
+                .child(control_mono(k, theme::accent()))
+                .child(body_text(desc, theme::dim()).min_w(0.0).truncate()),
         );
     }
 
@@ -2107,12 +2146,14 @@ fn shortcuts_overlay() -> El {
                 .modal(true, |st: &mut DeskState| {
                     st.shell.show_shortcuts_popup = false
                 })
-                .w(460.0)
+                .w(540.0)
+                .max_h(520.0)
                 .padding(16.0)
                 .gap(12.0)
                 .radius(10.0)
                 .fill(theme::panel())
                 .border(1.0, theme::line_strong())
+                .clip_rounded(10.0)
                 .child(
                     row()
                         .w_full()
@@ -2125,7 +2166,17 @@ fn shortcuts_overlay() -> El {
                             ),
                         ),
                 )
-                .child(list)
+                .child(
+                    col()
+                        .key("shortcuts-scroll")
+                        .w_full()
+                        .max_h(390.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .clip_rounded(4.0)
+                        .child(list),
+                )
                 .child(
                     row().w_full().justify_end().child(
                         button("shortcuts-done", "Done", "Close shortcuts")

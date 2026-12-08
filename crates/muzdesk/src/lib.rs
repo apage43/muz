@@ -1217,10 +1217,11 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         press_text(&mut st, "1", &mut tx);
         assert!(st.is_listen_mode());
 
-        // Esc ladder: Keys armed -> Selection -> Rail -> Dock
+        // Esc ladder capped cleanly at clearing selection (never closes rail, dock, or Library)
         press_text(&mut st, "4", &mut tx);
         press_text(&mut st, "6", &mut tx);
         press_text(&mut st, "k", &mut tx);
+        st.library.drawer_open = true;
         st.set_bar_selection(Some(TickSpan {
             start: ScoreTick::ZERO,
             end: ScoreTick(CANONICAL_PPQ * 4),
@@ -1233,10 +1234,11 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         assert!(!st.qwerty_armed);
         assert!(keys::on_key(&mut st, &esc, &mut tx)); // clears selection
         assert!(st.selection.bars.is_none());
-        assert!(keys::on_key(&mut st, &esc, &mut tx)); // closes rail
-        assert_eq!(st.shell.rail, None);
-        assert!(keys::on_key(&mut st, &esc, &mut tx)); // closes dock
-        assert_eq!(st.shell.dock, None);
+        // Repeated Esc stops here and keeps rail, dock, and Library drawer intact
+        assert!(keys::on_key(&mut st, &esc, &mut tx));
+        assert_eq!(st.shell.rail, Some(state::Rail::Review));
+        assert_eq!(st.shell.dock, Some(state::Dock::Sketch));
+        assert!(st.library.drawer_open);
     }
 
     #[test]
@@ -2903,6 +2905,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
                             let l = DeskLayout::compute(
                                 (vw, vh),
                                 drawer,
+                                None,
                                 Stage::Timeline,
                                 dock,
                                 rail,
@@ -3478,6 +3481,529 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         assert!(
             lib_elems.iter().any(|e| e.text.as_deref() == Some("err")),
             "broken library row must show red error indicator tag"
+        );
+    }
+
+    #[test]
+    fn phase3_keyboard_consistency_abx_gate_esc_cap_ctrl_backtick_and_qwerty_toggle() {
+        let mut st = DeskState::demo_session(true);
+        let mut tx = rune::Tx::default();
+
+        // 1. With Rail::Review open on Notes/Edits and NO ABX clips loaded, `A` must toggle
+        //    automation curves rather than hijacking into ABX switching!
+        st.shell.rail = Some(Rail::Review);
+        st.shell.review_tab = state::ReviewTab::Notes;
+        st.abx.compare_active = false;
+        st.abx.clips_loaded = false;
+        st.abx.active = AbxSide::B;
+        assert!(!st.show_all_automation);
+        let a_ev = rune::KeyEvent {
+            key: rune::Key::Text("a".into()),
+            mods: rune::Mods::default(),
+        };
+        assert!(keys::on_key(&mut st, &a_ev, &mut tx));
+        assert!(
+            st.show_all_automation,
+            "`A` must toggle automation when Review is open without ABX clips"
+        );
+        assert_eq!(
+            st.abx.active,
+            AbxSide::B,
+            "`A` must NOT switch ABX side when no ABX clips are loaded"
+        );
+
+        // Once ABX clips are loaded, `A`/`B`/`X` switch ABX candidates cleanly
+        st.abx.clips_loaded = true;
+        assert!(keys::on_key(&mut st, &a_ev, &mut tx));
+        assert_eq!(st.abx.active, AbxSide::A);
+        assert!(
+            st.show_all_automation,
+            "automation toggle must stay untouched while ABX clips are loaded"
+        );
+
+        // 2. Repeated Esc caps at clearing selection (NEVER closing Library drawer, dock, or rail)
+        st.library.drawer_open = true;
+        st.shell.dock = Some(Dock::Mix);
+        st.shell.rail = Some(Rail::Review);
+        st.shell.show_shortcuts_popup = true;
+        st.qwerty_armed = true;
+        st.set_bar_selection(Some(TickSpan {
+            start: ScoreTick::ZERO,
+            end: ScoreTick(CANONICAL_PPQ * 4),
+        }));
+        assert!(st.handle_escape_step()); // closes shortcuts popup
+        assert!(!st.shell.show_shortcuts_popup);
+        assert!(st.handle_escape_step()); // disarms QWERTY
+        assert!(!st.qwerty_armed);
+        assert!(st.handle_escape_step()); // clears bar selection
+        assert!(st.selection.bars.is_none());
+        assert!(!st.handle_escape_step()); // stops cleanly!
+        assert!(st.library.drawer_open, "Esc must never close Library drawer");
+        assert_eq!(st.shell.dock, Some(Dock::Mix), "Esc must never close dock");
+        assert_eq!(st.shell.rail, Some(Rail::Review), "Esc must never close rail");
+
+        // 3. Ctrl+4 and Shift+K toggle Keys strip reliably even while QWERTY is armed
+        st.shell.keys_open = true;
+        st.qwerty_armed = true;
+        let ctrl_4 = rune::KeyEvent {
+            key: rune::Key::Command('4'),
+            mods: rune::Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+        };
+        assert!(keys::on_key(&mut st, &ctrl_4, &mut tx));
+        assert!(!st.shell.keys_open, "Ctrl+4 must close Keys even when QWERTY armed");
+        assert!(!st.qwerty_armed);
+        assert!(keys::on_key(&mut st, &ctrl_4, &mut tx));
+        assert!(st.shell.keys_open && st.qwerty_armed, "Ctrl+4 must reopen Keys");
+
+        let shift_k = rune::KeyEvent {
+            key: rune::Key::Text("K".into()),
+            mods: rune::Mods {
+                shift: true,
+                ..Default::default()
+            },
+        };
+        assert!(keys::on_key(&mut st, &shift_k, &mut tx));
+        assert!(!st.shell.keys_open, "Shift+K must toggle Keys off even when QWERTY armed");
+
+        // 4. Ctrl+` switches back to previous_target_path
+        let tmp = tempfile::tempdir().unwrap();
+        let piece_a = tmp.path().join("mix_a.mz");
+        let piece_b = tmp.path().join("mix_b.mz");
+        std::fs::write(&piece_a, minimal_piece_src("mix_a")).unwrap();
+        std::fs::write(&piece_b, minimal_piece_src("mix_b")).unwrap();
+        st.open_piece_path_sync(&piece_a);
+        st.open_piece_path_sync(&piece_b);
+        assert_eq!(
+            st.previous_target_path.as_deref(),
+            Some(library::canonical_target(&piece_a).as_path())
+        );
+        let seq_before = st.pending_compile_seq;
+        let ctrl_backtick = rune::KeyEvent {
+            key: rune::Key::Command('`'),
+            mods: rune::Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+        };
+        assert!(keys::on_key(&mut st, &ctrl_backtick, &mut tx));
+        assert_eq!(st.pending_compile_seq, seq_before + 1);
+        assert_eq!(
+            st.pending_switch_target.as_deref(),
+            Some(library::canonical_target(&piece_a).as_path())
+        );
+        st.cancel_piece_switch();
+
+        // 5. `?` shortcuts overlay is driven directly by shared `keys::SHORTCUT_ENTRIES`
+        st.shell.show_shortcuts_popup = true;
+        st.qwerty_armed = true;
+        st.shell.keys_open = true;
+        let mut rt = Runtime::new(st, view::desk_view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        let elems = rt.elements();
+        assert!(
+            elems.iter().any(|e| e.text.as_deref() == Some("Ctrl+`")),
+            "shortcuts modal must list Ctrl+` from SHORTCUT_ENTRIES"
+        );
+        assert!(
+            elems.iter().any(|e| e.text.as_deref() == Some("Ctrl+1..6")),
+            "shortcuts modal must list Ctrl+1..6 from SHORTCUT_ENTRIES"
+        );
+        assert!(
+            elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Keys armed (Esc)")),
+            "armed QWERTY audition must show explicit `Keys armed (Esc)` indicator"
+        );
+    }
+
+    #[test]
+    fn phase3_arrangement_audibility_songmap_zorder_sketch_alignment_and_i64_drag() {
+        // 1. Indirect mute dimming (parent bus mute + other-track solo)
+        let mut st = DeskState::demo_session(true);
+        assert!(st.topology.tracks.len() >= 2);
+        assert!(st.is_track_audible(0));
+        assert!(st.is_track_audible(1));
+
+        // Solo track 0 -> track 1 becomes inaudible and visually dims in Arrangement
+        st.toggle_solo(0);
+        assert!(st.is_track_audible(0));
+        assert!(
+            !st.is_track_audible(1),
+            "non-soloed track must report inaudible when another track is soloed"
+        );
+        {
+            let mut rt = Runtime::new(
+                st.clone(),
+                view::desk_view,
+                (1280.0, 800.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt.frame(0.016);
+            let elems = rt.elements();
+            let bar1 = elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some("lane-bar-1"))
+                .expect("lane-bar-1 rendered");
+            let name1 = elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some("lane-name-1"))
+                .expect("lane-name-1 rendered");
+            assert_eq!(
+                name1.text_color,
+                Some(theme::faint()),
+                "indirectly silenced track name must dim to faint()"
+            );
+            assert_ne!(
+                bar1.fill,
+                theme::track(1),
+                "indirectly silenced track bar must use dimmed hue"
+            );
+            // Score mute button bumped to >= 24x24
+            let (sm_rect, _) = rt
+                .presented("lane-score-mute-0")
+                .expect("lane-score-mute-0 present");
+            assert!(
+                sm_rect[2] >= 24.0 && sm_rect[3] >= 24.0,
+                "lane score-mute button must be >= 24x24, got {sm_rect:?}"
+            );
+            // Track name budget >= 96px at 1280px compact width even with Frozen + automation + vocal
+            let (sel_rect, _) = rt.presented("lane-sel-0").expect("lane-sel-0 present");
+            assert!(
+                sel_rect[2] >= 96.0,
+                "track name area must preserve >= 96px at 1280px compact, got {}",
+                sel_rect[2]
+            );
+        }
+        st.toggle_solo(0); // unsolo
+
+        // Mute a non-master parent bus -> child tracks become inaudible
+        if let Some(bus_idx) = st
+            .strips
+            .iter()
+            .position(|s| s.is_bus && s.id != "master")
+        {
+            let bus_id = st.strips[bus_idx].id.clone();
+            if let Some(child_ti) = st
+                .topology
+                .tracks
+                .iter()
+                .position(|t| t.output_bus == bus_id)
+            {
+                st.toggle_mute(bus_idx);
+                assert!(
+                    !st.is_track_audible(child_ti),
+                    "track on muted parent bus `{bus_id}` must report inaudible"
+                );
+                st.toggle_mute(bus_idx);
+            }
+        }
+
+        // 2. Song Map z-order: sel-handle-left & sel-handle-right painted ABOVE viewport bracket,
+        //    and dragging > 4px on sec-0 starts a bar-range selection.
+        st.viewport = (1280.0, 800.0);
+        st.zoom_arrangement_keyboard(2.0);
+        st.looping = true;
+        st.set_loop_span(Some(TickSpan {
+            start: ScoreTick::ZERO,
+            end: ScoreTick(CANONICAL_PPQ * 16),
+        }));
+        {
+            let mut rt = Runtime::new(
+                st.clone(),
+                view::desk_view,
+                (1280.0, 800.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt.frame(0.016);
+            let elems = rt.elements();
+            let bracket_pos = elems
+                .iter()
+                .position(|e| e.key.as_deref() == Some("arr-songmap-viewport-bracket"))
+                .expect("viewport bracket mounted when zoomed in");
+            let left_pos = elems
+                .iter()
+                .position(|e| e.key.as_deref() == Some("sel-handle-left"))
+                .expect("sel-handle-left mounted");
+            let right_pos = elems
+                .iter()
+                .position(|e| e.key.as_deref() == Some("sel-handle-right"))
+                .expect("sel-handle-right mounted");
+            assert!(
+                left_pos > bracket_pos && right_pos > bracket_pos,
+                "loop handles ({left_pos}, {right_pos}) must paint ABOVE viewport bracket ({bracket_pos})"
+            );
+
+            // Drag > 4px across sec-0 -> sets bar-range selection
+            let (sec_rect, _) = rt.presented("sec-0").expect("sec-0 mounted");
+            let y = sec_rect[1] + sec_rect[3] * 0.4;
+            let x0 = sec_rect[0] + 12.0;
+            let x1 = sec_rect[0] + (sec_rect[2] * 0.75).max(36.0);
+            rt.pointer_move(x0, y);
+            rt.pointer_down(x0, y);
+            rt.pointer_move(x1, y);
+            rt.pointer_up(x1, y);
+            rt.frame(0.016);
+            assert!(
+                rt.state.selection.bars.is_some(),
+                "dragging > 4px on sec-0 must start a bar-range selection"
+            );
+        }
+
+        // 3. Sketch playhead alignment with vertical scroll active + hoisted track picker popover
+        //    + selected note color uses accent() (never amber playhead()).
+        let mut sk = DeskState::demo_session(true);
+        sk.viewport = (1280.0, 720.0);
+        sk.shell.dock = Some(Dock::Sketch);
+        sk.shell.dock_ratio = 0.36; // dock_h < 260px
+        sk.reload_sketch_for_target(false);
+        // Span a wide pitch range (> 4 octaves) so vertical scroll is guaranteed active,
+        // and place our selected target note at the exact median pitch so it sits centered in roll_h.
+        let span_start = sk.sketch.span.start;
+        let note_at = ScoreTick(span_start.0 + CANONICAL_PPQ * 2);
+        let _ = sk
+            .sketch
+            .add_note_midi(36.0, span_start, ScoreTick(CANONICAL_PPQ), 0.8, false);
+        let _ = sk
+            .sketch
+            .add_note_midi(84.0, span_start, ScoreTick(CANONICAL_PPQ), 0.8, false);
+        let center_midi = sk.sketch.median_midi().unwrap_or(60.0).round();
+        let target_id = sk
+            .sketch
+            .add_note_midi(center_midi, note_at, ScoreTick(CANONICAL_PPQ), 0.8, false)
+            .expect("add centered target note");
+        let _ = sk.sketch.select_only(target_id);
+        sk.seek_to_tick(note_at);
+        sk.sketch_view.track_picker_open = true;
+        sk.sync_live_bindings();
+
+        {
+            let mut rt = Runtime::new(sk, view::desk_view, (1280.0, 720.0), Env::new(true, 1.0));
+            rt.on_key = Some(keys::on_key);
+            rt.frame(0.0);
+            rt.frame(0.016);
+            assert!(
+                rt.presented("sketch-vscroll-track").is_some(),
+                "wide pitch span should activate sketch vertical scrollbar"
+            );
+            let (canvas_rect, _) = rt.presented("sketch-canvas").expect("sketch-canvas");
+            let (note_rect, _) = rt
+                .presented(&format!("snote-{target_id}"))
+                .expect("target sketch note mounted");
+            let note_local_x = note_rect[0] - canvas_rect[0];
+            let ph_local_x = rt.state.live.sketch_playhead.get()[0];
+            assert!(
+                (ph_local_x - note_local_x).abs() <= 0.5,
+                "sketch_playhead ({ph_local_x:.3}) must align within +-0.5px of note onset ({note_local_x:.3}) with vscroll active"
+            );
+            // Selected note uses accent(), NOT amber playhead()
+            let note_el = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(&format!("snote-{target_id}")))
+                .expect("target sketch note el");
+            assert_eq!(
+                note_el.fill,
+                theme::accent(),
+                "selected sketch note must use theme::accent(), never amber playhead()"
+            );
+            // Hoisted track picker popover is unclipped even when dock_h < 300px, and Esc dismisses it
+            let sk_elems = rt.elements();
+            assert_unclipped_control(
+                &sk_elems,
+                "sketch-track-popover",
+                1280.0,
+                720.0,
+                "hoisted sketch-track-popover at dock_h < 300px",
+            );
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: rune::Mods::default(),
+            });
+            rt.frame(0.016);
+            assert!(
+                !rt.state.sketch_view.track_picker_open,
+                "Esc must dismiss hoisted sketch-track-popover"
+            );
+        }
+
+        // 4. Exact i64 tick precision at bar 64 (tick > 240_000_000, far past f32's 2^24 exact limit)
+        let mut long_st = DeskState::demo_session(true);
+        let bar_ticks = CANONICAL_PPQ * 4;
+        let bar_64_tick = ScoreTick(bar_ticks * 63 + 123_457); // odd tick past bar 64!
+        let end_tick = ScoreTick(bar_ticks * 80);
+        // Stretch section end so bar 64 is inside the piece
+        if let Some(last) = long_st.topology.spine.sections.last_mut() {
+            last.span.end = end_tick;
+        }
+        long_st.looping = true;
+        long_st.set_loop_span(Some(TickSpan {
+            start: bar_64_tick,
+            end: ScoreTick(bar_64_tick.0 + bar_ticks * 4),
+        }));
+        long_st.viewport = (1280.0, 800.0);
+        {
+            let mut rt = Runtime::new(
+                long_st,
+                view::desk_view,
+                (1280.0, 800.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt.frame(0.016);
+            // Verify f32 would have lost precision at bar_64_tick!
+            assert_ne!(
+                (bar_64_tick.0 as f32) as i64,
+                bar_64_tick.0,
+                "sanity check: bar 64 tick exceeds f32 exact integer range"
+            );
+            // Perform a 0-dx unsnapped Alt drag on sel-handle-left -> exact 0-tick drift!
+            let (hl_rect, _) = rt.presented("sel-handle-left").expect("sel-handle-left");
+            let cx = hl_rect[0] + hl_rect[2] * 0.5;
+            let cy = hl_rect[1] + hl_rect[3] * 0.5;
+            rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods {
+                alt: true,
+                ..Default::default()
+            }));
+            rt.pointer_move(cx, cy);
+            rt.pointer_down(cx, cy);
+            rt.pointer_move(cx, cy);
+            rt.pointer_up(cx, cy);
+            rt.frame(0.016);
+            let after_start = rt.state.loop_span.expect("loop span").start;
+            assert_eq!(
+                after_start, bar_64_tick,
+                "Alt drag at bar 64 must have 0-tick quantization error (got {:?}, expected {:?})",
+                after_start, bar_64_tick
+            );
+        }
+    }
+
+    #[test]
+    fn phase3_library_tree_and_switcher_polish() {
+        let root = std::path::PathBuf::from("/virtual/studio");
+        let deep_rel = "a_dir/b_dir/c_dir/d_dir/e_dir/symphony_strings_mix_b.mz";
+        let deep_path = root.join(deep_rel);
+        let alt_path = root.join("a_dir/b_dir/c_dir/d_dir/e_dir/symphony_strings_mix_a.mz");
+        let make = |rel: &str, reqs: usize| library::LibraryEntry {
+            name: Path::new(rel)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            category: format!(
+                "studio/{}",
+                Path::new(rel).parent().unwrap().to_string_lossy()
+            ),
+            path: root.join(rel),
+            root: root.clone(),
+            is_dir: false,
+            archived: false,
+            modified: std::time::UNIX_EPOCH,
+            open_requests: reqs,
+            health: library::EntryHealth::Playable,
+        };
+        let entries = vec![make(deep_rel, 2), make("a_dir/b_dir/c_dir/d_dir/e_dir/symphony_strings_mix_a.mz", 0)];
+
+        // 1. Middle-truncation preserves trailing variant suffix `_mix_b.mz`
+        let truncated = library_tree::middle_truncate_filename("symphony_strings_mix_b.mz", 18);
+        assert!(
+            truncated.ends_with("_b.mz") || truncated.ends_with("_mix_b.mz"),
+            "middle truncation must preserve variant suffix, got `{truncated}`"
+        );
+        assert!(truncated.contains('…'));
+
+        // 2. Consistent path-ordered matcher between tree filter and Ctrl+K picker
+        assert!(library::matches_path_query(
+            "studio/a_dir/b_dir/symphony_strings_mix_b.mz",
+            "a_dir/b_dir/mix_b"
+        ));
+        assert!(!library::matches_path_query(
+            "studio/a_dir/b_dir/symphony_strings_mix_b.mz",
+            "b_dir/a_dir/mix_b"
+        ));
+
+        // 3. Picker resets selected index to 0 whenever query changes
+        let mut picker = library::PickerState::new(&entries);
+        picker.step(true);
+        assert_eq!(picker.selected, 1);
+        picker.query = rune::TextEdit::new("mix");
+        picker.refilter(&entries);
+        assert_eq!(
+            picker.selected, 0,
+            "picker selection must reset to 0 whenever query changes"
+        );
+
+        // 4. `known_folders` + manual collapse survives a transient parse break
+        let mut tree = library_tree::LibraryTree::default();
+        tree.rebuild(&entries, &[], None);
+        let folder_a = root.join("a_dir");
+        assert!(tree.is_expanded(&folder_a));
+        assert!(tree.collapse(&folder_a));
+        assert!(!tree.is_expanded(&folder_a));
+        // Transient parse break: folder temporarily disappears during an edit
+        tree.rebuild(&[], &[], None);
+        // Folder reappears on next scan -> user's manual collapse MUST still be remembered!
+        tree.rebuild(&entries, &[], None);
+        assert!(
+            !tree.is_expanded(&folder_a),
+            "known_folders/expanded must survive transient parse break without re-expanding"
+        );
+
+        // 5. Headless render: Ctrl+K depth-5 filename keeps >= 16 visible chars (~>= 120px),
+        //    Library focus bar only paints when focused, pending switch target shows pending badge,
+        //    and drawer width override clamps within horizontal containment budget!
+        let mut st = DeskState::demo_session(true);
+        st.viewport = (1280.0, 800.0);
+        st.library.entries = entries.clone();
+        st.library.active_path = Some(alt_path.clone());
+        st.pending_switch_target = Some(deep_path.clone());
+        st.library.tree.rebuild(&st.library.entries, &[], Some(&alt_path));
+        st.library.drawer_open = true;
+        st.library.tree_focused = false;
+        st.shell.drawer_width_override = Some(320.0);
+        let l = st.layout();
+        assert_eq!(l.drawer_w, 320.0);
+        assert!(l.drawer_w + l.center_w + l.right_w + 2.0 * l.pad + l.gap <= l.vw + 0.5);
+
+        st.library.open_picker();
+        let mut rt = Runtime::new(st, view::desk_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        let (name_rect, _) = rt
+            .presented("switcher-name-0")
+            .expect("depth-5 Ctrl+K filename mounted");
+        assert!(
+            name_rect[2] >= 120.0,
+            "depth-5 Ctrl+K filename must keep >= 16 chars visible (>= 120px), got {}",
+            name_rect[2]
+        );
+
+        // Close picker; verify tree focus bar is hidden while unfocused, and chevron >= 24x24
+        rt.state.library.close_picker();
+        rt.invalidate();
+        rt.frame(0.016);
+        let deep_row_key = library_tree::row_key_for_path(&deep_path);
+        let alt_row_key = library_tree::row_key_for_path(&alt_path);
+        assert!(
+            rt.presented(&format!("{alt_row_key}-focus-bar")).is_none(),
+            "focus accent bar must NOT paint when LIBRARY_TREE_KEY is unfocused"
+        );
+        assert!(
+            rt.presented(&format!("{deep_row_key}-pending-badge"))
+                .is_some(),
+            "pending switch target must display pending badge"
+        );
+        let root_chev_key = format!("{}-chev", library_tree::row_key_for_path(&root));
+        let (chev_rect, _) = rt.presented(&root_chev_key).expect("root chevron mounted");
+        assert!(
+            chev_rect[2] >= 24.0 && chev_rect[3] >= 24.0,
+            "tree chevron hit target must be >= 24x24, got {chev_rect:?}"
         );
     }
 }

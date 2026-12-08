@@ -4,10 +4,10 @@
 //! All typography strictly adheres to the `11.0px` floor via `theme::type_*()`.
 
 use crate::keys::{on_library_filter_key, on_library_tree_key, submit_library_filter};
-use crate::library::EntryHealth;
+use crate::library::{EntryHealth, PickerState, root_category_label};
 use crate::library_tree::{
     LIBRARY_FILTER_KEY, LIBRARY_ROWS_KEY, LIBRARY_TREE_KEY, TREE_ROW_H, TreeNodeKind,
-    open_library_target,
+    middle_truncate_filename, open_library_target, row_key_for_path,
 };
 use crate::state::DeskState;
 use crate::theme;
@@ -15,7 +15,7 @@ use crate::widgets::{
     body_bold, body_text, close_button, compact_button, control_text, dot, heading_text, link,
     meta_bold, meta_mono, meta_text, tag,
 };
-use rune::{Cursor, El, GrowthSpec, ScrollSpec, col, el, row, text_input};
+use rune::{Cursor, Drag, El, GrowthSpec, Phase, ScrollSpec, Tx, col, el, row, text_input};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -151,8 +151,8 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let filter_bar = row()
         .key("lib-filter-bar")
         .w(inner_w)
-        .h(28.0)
-        .px(8.0)
+        .h(30.0)
+        .px(6.0)
         .gap(4.0)
         .items_center()
         .radius(6.0)
@@ -164,7 +164,7 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .child(filter_input)
         .children(s.library.tree.is_filtering().then(|| {
             el().key("lib-filter-clear")
-                .size(20.0, 20.0)
+                .size(24.0, 24.0)
                 .radius(4.0)
                 .center()
                 .hover(theme::hover())
@@ -214,6 +214,9 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             .virtual_rows_version((
                 s.library.tree.version(),
                 s.library.active_path.as_deref(),
+                s.pending_switch_target.as_deref(),
+                s.library.tree_focused,
+                s.playing,
                 compact,
                 inner_w.to_bits(),
                 s.library_scanning,
@@ -268,37 +271,71 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .child(control_text("Search pieces…", theme::dim()))
         .child(meta_mono("Ctrl+K", theme::faint()));
 
-    col()
-        .key("library-drawer")
+    let inner_col = col()
         .size(w, h)
         .padding(pad)
         .gap(7.0)
+        .child(title_row)
+        .child(filter_bar)
+        .child(tree_scroll)
+        .child(quick_switch);
+
+    let right_splitter = el()
+        .key("library-drawer-splitter")
+        .size(6.0, h)
+        .fill(theme::shade(0.0))
+        .hover(theme::accent().alpha(0.45))
+        .hover_alone()
+        .cursor(Cursor::ResizeColumn)
+        .help("Drag edge to resize Library (200–360px) · double-click to reset")
+        .absolute((w - 6.0).max(0.0), 0.0)
+        .on_double_press(|st: &mut DeskState| {
+            st.shell.drawer_width_override = None;
+            st.sync_live_bindings();
+        })
+        .on_drag(move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| match d.phase {
+            Phase::Down => d.data = w,
+            Phase::Move => {
+                let next = (d.data + d.dx).clamp(200.0, 360.0);
+                st.shell.drawer_width_override = Some(next);
+                st.sync_live_bindings();
+            }
+            Phase::Up if d.cancelled() => {
+                st.shell.drawer_width_override = Some(d.data.clamp(200.0, 360.0));
+                st.sync_live_bindings();
+            }
+            Phase::Up => {}
+        });
+
+    el().key("library-drawer")
+        .size(w, h)
         .radius(8.0)
         .fill(theme::panel())
         .border(1.0, theme::line())
         .clip_rounded(8.0)
-        .child(title_row)
-        .child(filter_bar)
-        .child(tree_scroll)
-        .child(quick_switch)
+        .child(inner_col)
+        .child(right_splitter)
 }
 
 /// Build one virtualized Library tree row with sibling chevron and body pressables
-/// (zero nested pressables, bounded indentation, and full filename display).
+/// (zero nested pressables, bounded indentation, depth guides, and middle-truncated filenames).
 fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El {
     let Some(item) = st.library.tree.visible_rows().get(row_i) else {
         return el().size(row_w, TREE_ROW_H);
     };
 
     let is_active = st.library.active_path.as_deref() == Some(item.path.as_path());
-    let is_focused = st.library.tree.focused_path() == Some(item.path.as_path());
+    let is_pending = st.pending_switch_target.as_deref() == Some(item.path.as_path());
+    let is_focused =
+        st.library.tree_focused && st.library.tree.focused_path() == Some(item.path.as_path());
     let is_playable = item.entry_index.is_some();
     let has_children = item.has_children;
     let broken_reason = broken_reason_for(st, &item.path, item.health.as_ref());
     let is_broken = broken_reason.is_some();
 
+    let indent_levels = item.depth.min(6);
     let indent_step = if compact { 10.0 } else { 12.0 };
-    let indent_w = (item.depth.min(6) as f32) * indent_step;
+    let indent_w = (indent_levels as f32) * indent_step;
 
     let chev_el = if has_children {
         let path_chev = item.path.clone();
@@ -309,7 +346,7 @@ fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El
             format!("Expand {}", item.label)
         };
         el().key(format!("{}-chev", item.row_key))
-            .size(18.0, 24.0)
+            .size(24.0, 24.0)
             .radius(4.0)
             .center()
             .hover(theme::hover())
@@ -319,7 +356,11 @@ fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El
             .help(tip)
             .on_press_tx(move |state: &mut DeskState, tx| {
                 state.library.tree.set_focused_path(&path_chev);
+                if state.is_piece_loading() {
+                    state.library.cursor_moved_during_switch = true;
+                }
                 state.library.tree.toggle_expand(&path_chev);
+                state.library.tree_focused = true;
                 tx.focus(LIBRARY_TREE_KEY, false);
             })
             .child(meta_bold(
@@ -333,8 +374,17 @@ fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El
     } else {
         let marker = if is_broken {
             dot(6.0, theme::bad())
+        } else if is_pending && !is_active {
+            dot(6.0, theme::warn()).key(format!("{}-pending-dot", item.row_key))
         } else if is_active {
-            dot(6.0, theme::accent())
+            dot(
+                6.0,
+                if st.playing {
+                    theme::ok()
+                } else {
+                    theme::accent()
+                },
+            )
         } else if item.form_only {
             meta_text("○", theme::faint())
         } else {
@@ -347,12 +397,80 @@ fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El
                 },
             )
         };
-        el().size(18.0, 24.0).center().child(marker)
+        el().size(24.0, 24.0).center().child(marker)
+    };
+
+    let trailing_badge = if is_broken {
+        Some(tag("err", theme::bad_fill(), theme::bad()))
+    } else if is_pending && !is_active {
+        Some(
+            row()
+                .key(format!("{}-pending-badge", item.row_key))
+                .px(5.0)
+                .py(2.0)
+                .gap(4.0)
+                .radius(999.0)
+                .items_center()
+                .fill(theme::accent_fill())
+                .child(dot(5.0, theme::warn()))
+                .child(meta_mono("…", theme::text())),
+        )
+    } else if is_active && st.playing {
+        Some(
+            row()
+                .key(format!("{}-playing-badge", item.row_key))
+                .px(5.0)
+                .py(2.0)
+                .gap(3.0)
+                .radius(999.0)
+                .items_center()
+                .fill(theme::ok_fill())
+                .child(dot(5.0, theme::ok()))
+                .child(meta_bold("▶", theme::ok())),
+        )
+    } else if item.open_requests > 0 {
+        Some(
+            row()
+                .px(6.0)
+                .py(2.0)
+                .gap(4.0)
+                .radius(999.0)
+                .items_center()
+                .fill(theme::cta_fill())
+                .child(dot(5.0, theme::cta()))
+                .child(meta_bold(format!("{} req", item.open_requests), theme::cta())),
+        )
+    } else if item.form_only && !has_children {
+        Some(meta_text("form", theme::faint()))
+    } else if matches!(item.kind, TreeNodeKind::Root | TreeNodeKind::Folder)
+        && !item.expanded
+        && !is_playable
+        && item.playable_count > 0
+    {
+        Some(
+            el().px(5.0)
+                .py(1.0)
+                .radius(3.0)
+                .fill(theme::well())
+                .border(1.0, theme::line())
+                .child(meta_mono(format!("{}♪", item.playable_count), theme::faint())),
+        )
+    } else {
+        None
+    };
+
+    let badge_reserve = if trailing_badge.is_some() { 44.0 } else { 0.0 };
+    let avail_label_w = (row_w - indent_w - 24.0 - badge_reserve - 20.0).max(60.0);
+    let max_file_chars = (avail_label_w / 7.2).floor() as usize;
+    let display_label = if item.kind == TreeNodeKind::File {
+        middle_truncate_filename(&item.label, max_file_chars.max(12))
+    } else {
+        item.label.clone()
     };
 
     let label_el = match item.kind {
         TreeNodeKind::Root => meta_bold(
-            &item.label,
+            &display_label,
             if is_broken {
                 theme::faint()
             } else if is_active {
@@ -366,7 +484,7 @@ fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El
         TreeNodeKind::Folder => {
             if is_playable {
                 control_text(
-                    &item.label,
+                    &display_label,
                     if is_broken {
                         theme::faint()
                     } else if is_active {
@@ -379,7 +497,7 @@ fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El
                 )
             } else {
                 meta_bold(
-                    &item.label,
+                    &display_label,
                     if item.archived || item.form_only {
                         theme::faint()
                     } else {
@@ -390,12 +508,12 @@ fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El
         }
         TreeNodeKind::File => {
             if is_broken {
-                body_text(&item.label, theme::faint())
+                body_text(&display_label, theme::faint())
             } else if is_active {
-                body_bold(&item.label, theme::text())
+                body_bold(&display_label, theme::text())
             } else {
                 body_text(
-                    &item.label,
+                    &display_label,
                     if item.archived {
                         theme::faint()
                     } else {
@@ -411,6 +529,8 @@ fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El
 
     let body_tip = if let Some(reason) = &broken_reason {
         format!("Broken: {} — {reason}", item.label)
+    } else if is_pending && !is_active {
+        format!("Loading {}…", item.label)
     } else if is_playable {
         let where_str = if item.rel_path.is_empty() {
             item.label.clone()
@@ -436,29 +556,6 @@ fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El
         item.label.clone()
     };
 
-    let trailing_badge = if is_broken {
-        Some(tag("err", theme::bad_fill(), theme::bad()))
-    } else if item.open_requests > 0 {
-        Some(tag(
-            format!("{}", item.open_requests),
-            theme::cta_fill(),
-            theme::cta(),
-        ))
-    } else if item.form_only && !has_children {
-        Some(meta_text("form", theme::faint()))
-    } else if matches!(item.kind, TreeNodeKind::Root | TreeNodeKind::Folder)
-        && !item.expanded
-        && !is_playable
-        && item.playable_count > 0
-    {
-        Some(meta_mono(
-            format!("{}", item.playable_count),
-            theme::faint(),
-        ))
-    } else {
-        None
-    };
-
     let path_body = item.path.clone();
     let body_el = row()
         .key(format!("{}-body", item.row_key))
@@ -477,10 +574,16 @@ fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El
         .help(body_tip)
         .on_press_tx(move |state: &mut DeskState, tx| {
             state.library.tree.set_focused_path(&path_body);
-            tx.focus(LIBRARY_TREE_KEY, false);
             if is_playable {
                 open_library_target(state, &path_body);
+                state.library.tree_focused = false;
+                tx.blur();
             } else if has_children {
+                if state.is_piece_loading() {
+                    state.library.cursor_moved_during_switch = true;
+                }
+                state.library.tree_focused = true;
+                tx.focus(LIBRARY_TREE_KEY, false);
                 state.library.tree.toggle_expand(&path_body);
             }
         })
@@ -492,8 +595,19 @@ fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El
                 .gap(5.0)
                 .children((is_broken && has_children).then(|| dot(6.0, theme::bad())))
                 .children(
-                    (!is_broken && is_active && has_children).then(|| dot(6.0, theme::accent())),
+                    (!is_broken && is_pending && !is_active && has_children)
+                        .then(|| dot(6.0, theme::warn()).key(format!("{}-pending-dot", item.row_key))),
                 )
+                .children((!is_broken && is_active && has_children).then(|| {
+                    dot(
+                        6.0,
+                        if st.playing {
+                            theme::ok()
+                        } else {
+                            theme::accent()
+                        },
+                    )
+                }))
                 .child(label_el),
         )
         .children(trailing_badge);
@@ -507,18 +621,50 @@ fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El
         .clip_rounded(5.0);
 
     if is_active {
-        line = line.fill(theme::focus_card()).border(1.0, theme::accent());
+        line = line.fill(theme::focus_card()).border(
+            1.0,
+            if st.playing {
+                theme::ok()
+            } else {
+                theme::accent()
+            },
+        );
+    } else if is_pending {
+        line = line
+            .fill(theme::accent_fill().alpha(0.35))
+            .border(1.0, theme::accent());
     } else if is_focused {
         line = line
             .fill(theme::surface())
             .border(1.0, theme::line_strong());
     }
 
-    if indent_w > 0.0 {
-        line = line.child(el().size(indent_w, 1.0));
+    if indent_levels > 0 {
+        let mut guides = el().size(indent_w, TREE_ROW_H);
+        for d in 0..indent_levels {
+            let gx = (d as f32) * indent_step + (indent_step * 0.5).floor();
+            guides = guides.child(
+                el().size(1.0, TREE_ROW_H)
+                    .fill(theme::line())
+                    .absolute(gx, 0.0),
+            );
+        }
+        line = line.child(guides);
     }
 
-    line.child(chev_el).child(body_el)
+    line = line.child(chev_el).child(body_el);
+
+    if is_focused {
+        line = line.child(
+            el().key(format!("{}-focus-bar", item.row_key))
+                .size(2.5, (TREE_ROW_H - 8.0).max(8.0))
+                .radius(1.5)
+                .fill(theme::accent())
+                .absolute(1.0, 4.0),
+        );
+    }
+
+    line
 }
 
 /// Modal `Ctrl+K` searchable Piece Switcher overlay.
@@ -556,12 +702,18 @@ pub fn switcher_overlay(s: &DeskState) -> Option<El> {
                     hits_len,
                     SWITCHER_ROW_H,
                     |st: &DeskState, row_i| {
-                        let p = st.library.picker.as_ref().unwrap();
-                        let entry_idx = p.filtered.get(row_i).copied().unwrap_or(0);
+                        let entry_idx = st
+                            .library
+                            .picker
+                            .as_ref()
+                            .and_then(|p| p.filtered.get(row_i).copied())
+                            .unwrap_or(row_i);
                         format!("switcher-row-{entry_idx}").into()
                     },
                     |st: &DeskState, row_i| {
-                        let p = st.library.picker.as_ref().unwrap();
+                        let Some(p) = st.library.picker.as_ref() else {
+                            return el().h(SWITCHER_ROW_H);
+                        };
                         let Some(&entry_idx) = p.filtered.get(row_i) else {
                             return el().h(SWITCHER_ROW_H);
                         };
@@ -582,6 +734,7 @@ pub fn switcher_overlay(s: &DeskState) -> Option<El> {
                             .map(|r| r.to_string_lossy().replace('\\', "/"))
                             .filter(|r| !r.is_empty())
                             .unwrap_or_else(|| entry.name.clone());
+                        let root_tag = root_category_label(&entry.root);
 
                         row()
                             .w_full()
@@ -611,8 +764,11 @@ pub fn switcher_overlay(s: &DeskState) -> Option<El> {
                                 Some(reason) => format!("Broken: {} — {reason}", entry.name),
                                 None => format!("Open {} ({display_sub})", entry.name),
                             })
-                            .on_press(move |state: &mut DeskState| {
+                            .on_press_tx(move |state: &mut DeskState, tx: &mut Tx| {
                                 state.library.close_picker();
+                                state.library.tree_focused = false;
+                                tx.blur();
+                                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row_key_for_path(&path));
                                 open_library_target(state, &path);
                             })
                             .child(
@@ -635,12 +791,15 @@ pub fn switcher_overlay(s: &DeskState) -> Option<El> {
                                                         theme::text()
                                                     },
                                                 )
+                                                .key(format!("switcher-name-{entry_idx}"))
+                                                .min_w(0.0)
                                                 .truncate()
                                                 .help_when_truncated(&entry.name),
                                             ),
                                     )
                                     .child(
                                         meta_text(&display_sub, theme::faint())
+                                            .min_w(0.0)
                                             .truncate()
                                             .help_when_truncated(&display_sub),
                                     ),
@@ -648,7 +807,7 @@ pub fn switcher_overlay(s: &DeskState) -> Option<El> {
                             .child(
                                 row()
                                     .items_center()
-                                    .gap(6.0)
+                                    .gap(5.0)
                                     .children(is_broken.then(|| {
                                         tag("Error", theme::bad_fill(), theme::bad())
                                     }))
@@ -667,7 +826,21 @@ pub fn switcher_overlay(s: &DeskState) -> Option<El> {
                                             theme::cta(),
                                         )
                                     }))
-                                    .child(tag(&entry.category, theme::surface(), theme::dim())),
+                                    .child(
+                                        el().px(6.0)
+                                            .py(2.0)
+                                            .radius(4.0)
+                                            .max_w(84.0)
+                                            .fill(theme::surface())
+                                            .clip_rounded(4.0)
+                                            .cursor(Cursor::Default)
+                                            .child(
+                                                meta_bold(&root_tag, theme::dim())
+                                                    .min_w(0.0)
+                                                    .truncate()
+                                                    .help_when_truncated(&root_tag),
+                                            ),
+                                    ),
                             )
                     },
                 )
@@ -682,14 +855,17 @@ pub fn switcher_overlay(s: &DeskState) -> Option<El> {
         .min_w(0.0)
         .placeholder("Search pieces by filename or folder…", theme::faint())
         .color(theme::text())
-        .on_edit(|st: &mut DeskState| &mut st.library.picker.as_mut().unwrap().query)
-        .on_input_change(|st: &mut DeskState, _| {
-            let entries = st.library.entries.clone();
-            if let Some(p) = st.library.picker.as_mut() {
-                p.refilter(&entries);
-            }
+        .on_edit(|st: &mut DeskState| {
+            &mut st
+                .library
+                .picker
+                .get_or_insert_with(PickerState::empty)
+                .query
         })
-        .on_submit(|st: &mut DeskState, _| {
+        .on_input_change(|st: &mut DeskState, _| {
+            st.library.refilter_picker();
+        })
+        .on_submit(|st: &mut DeskState, tx: &mut Tx| {
             if let Some(idx) = st
                 .library
                 .picker
@@ -698,6 +874,9 @@ pub fn switcher_overlay(s: &DeskState) -> Option<El> {
                 && let Some(entry) = st.library.entries.get(idx).cloned()
             {
                 st.library.close_picker();
+                st.library.tree_focused = false;
+                tx.blur();
+                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row_key_for_path(&entry.path));
                 open_library_target(st, &entry.path);
             }
         });

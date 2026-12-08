@@ -110,6 +110,7 @@ pub fn compact_button(
 }
 
 /// Positive / confirm action button (e.g. Apply to source, Send answer).
+/// Uses high-contrast `theme::text()` ink (`>= 7:1`, consistent with `button_cta`).
 pub fn button_ok(key: impl Into<String>, label: impl Into<String>, help: impl Into<String>) -> El {
     row()
         .key(key)
@@ -125,7 +126,7 @@ pub fn button_ok(key: impl Into<String>, label: impl Into<String>, help: impl In
         .press(theme::press())
         .cursor(Cursor::Default)
         .help(help)
-        .child(control_text(label, theme::ok()))
+        .child(control_text(label, theme::text()))
 }
 
 /// Attention / CTA action button (e.g. Switch to ready revision).

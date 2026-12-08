@@ -868,6 +868,7 @@ impl DeskLayout {
     pub fn compute(
         viewport: (f32, f32),
         drawer_open: bool,
+        drawer_width_override: Option<f32>,
         stage: Stage,
         dock: Option<Dock>,
         rail: Option<Rail>,
@@ -897,7 +898,16 @@ impl DeskLayout {
         // ---- Horizontal exact containment budget ----
         // Invariant: drawer_w + center_w + right_w + 2*pad + h_gaps*gap <= vw
         let mut drawer_w = if drawer_open {
-            if compact { 224.0 } else { 256.0 }
+            match drawer_width_override {
+                Some(w) if w.is_finite() => w.clamp(200.0, 360.0).round(),
+                _ => {
+                    if compact {
+                        224.0
+                    } else {
+                        256.0
+                    }
+                }
+            }
         } else {
             0.0
         };
@@ -1009,7 +1019,7 @@ impl DeskLayout {
             12.0
         };
         let arr_content_w = (center_w - arr_inner_pad * 2.0).max(160.0);
-        let lane_hdr_w = (if compact { 216.0_f32 } else { 244.0_f32 })
+        let lane_hdr_w = (if compact { 224.0_f32 } else { 248.0_f32 })
             .min((arr_content_w * 0.42).floor().max(132.0));
         let timeline_w = (arr_content_w - lane_hdr_w).max(120.0);
         let sketch_inner_w = (center_w - 16.0).max(160.0);
@@ -1018,7 +1028,7 @@ impl DeskLayout {
         let sketch_grid_w = (sketch_inner_w - sketch_gutter_w).max(120.0);
         // Single source of truth for rendered Arrangement horizontal lane meters
         // (zero drift between `lanes_view` and `LiveBindings::sync_from_telemetry`).
-        let lane_meter_w = if compact { 20.0 } else { 28.0 };
+        let lane_meter_w = if compact { 24.0 } else { 32.0 };
         let mixer = MixerStripMetrics::from_dock_h(
             if dock == Some(Dock::Mix) && dock_h > 0.0 {
                 dock_h
@@ -1582,6 +1592,7 @@ pub struct ShellView {
     pub keys_open: bool,
     pub dock_ratio: f32,
     pub dock_maximized: bool,
+    pub drawer_width_override: Option<f32>,
     pub show_key_hints: bool,
     pub show_shortcuts_popup: bool,
     pub show_engine_popover: bool,
@@ -1758,6 +1769,11 @@ pub struct DeskState {
     pub last_telemetry_seq: u64,
     pub last_chord_sync: String,
     pub last_section_sync: String,
+    pub last_auto_readout_hash: u64,
+    pub last_inspector_vocal_phrase: Option<usize>,
+    /// Exact `i64` tick drag origin for loop handles, Sketch brackets, and note resizes
+    /// (prevents `f32` precision loss past bar 5 at `960_000` PPQ).
+    pub drag_origin_tick: Option<i64>,
     pub sketch_view: SketchView,
     pub review: ReviewDrafts,
     pub services: DeskServices,
@@ -2106,6 +2122,9 @@ impl DeskState {
             last_telemetry_seq: 0,
             last_chord_sync: last_chord,
             last_section_sync: last_section,
+            last_auto_readout_hash: 0,
+            last_inspector_vocal_phrase: None,
+            drag_origin_tick: None,
             sketch_view: SketchView {
                 section_id: sketch_build.section_id,
                 window_bars: 4,
@@ -2162,6 +2181,7 @@ impl DeskState {
                 keys_open: false,
                 dock_ratio: 0.46,
                 dock_maximized: false,
+                drawer_width_override: None,
                 show_key_hints: true,
                 show_shortcuts_popup: false,
                 show_engine_popover: false,
@@ -2866,6 +2886,7 @@ impl DeskState {
 
     fn begin_piece_switch(&mut self, path: &Path) {
         self.awaiting_library_target = false;
+        self.library.cursor_moved_during_switch = false;
         let same_spine = self
             .active_spine
             .as_ref()
@@ -3849,6 +3870,16 @@ impl DeskState {
         self.set_status("Jumped to bar 1");
     }
 
+    pub fn jump_end(&mut self) {
+        let end = self.total_ticks();
+        self.seek_to_tick(end);
+        if self.follow_playhead {
+            self.ensure_playhead_visible(true);
+        }
+        self.on_selection_or_playhead_changed();
+        self.set_status("Jumped to end of piece");
+    }
+
     pub fn jump_section(&mut self, delta: isize) {
         let len = self.topology.spine.sections.len();
         if len == 0 {
@@ -4255,6 +4286,49 @@ impl DeskState {
         self.clip_contours.get(idx).map(Vec::as_slice)
     }
 
+    /// Compute true per-track audibility matching console-grade `compute_live_mix` semantics
+    /// (accounts for direct mute, parent bus chain mute, and global solo `any_solo`).
+    pub fn track_audibilities(&self) -> Vec<bool> {
+        let mix = crate::mix::compute_live_mix_state(&self.topology, &self.strips);
+        let any_solo = self.strips.iter().any(|st| st.solo);
+        self.topology
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(ti, tr)| {
+                if let Some(out_node) = tr.insert_nodes.last().copied().or(tr.instrument_node)
+                    && let Some(ov) = mix.overrides.get(&out_node)
+                {
+                    return ov.audible;
+                }
+                let strip_muted = self.strips.get(ti).is_some_and(|st| st.mute);
+                let strip_solo = self.strips.get(ti).is_some_and(|st| st.solo);
+                let bus_muted = self
+                    .strips
+                    .iter()
+                    .find(|st| st.is_bus && st.id == tr.output_bus)
+                    .is_some_and(|b| b.mute);
+                let bus_solo = self
+                    .strips
+                    .iter()
+                    .find(|st| st.is_bus && st.id == tr.output_bus)
+                    .is_some_and(|b| b.solo);
+                if any_solo {
+                    strip_solo || (bus_solo && !strip_muted && !bus_muted)
+                } else {
+                    !strip_muted && !bus_muted
+                }
+            })
+            .collect()
+    }
+
+    pub fn is_track_audible(&self, track_idx: usize) -> bool {
+        self.track_audibilities()
+            .get(track_idx)
+            .copied()
+            .unwrap_or(true)
+    }
+
     pub fn toggle_bus_group_mute(&mut self, bus_id: &str) {
         if let Some(bi) = self
             .strips
@@ -4658,9 +4732,61 @@ impl DeskState {
             .geometry(self.sketch_total_beats(), 0.0, grid_w)
     }
 
-    pub fn sketch_geometry(&self) -> TimelineGeometry {
+    /// Compute the exact Sketch piano-roll grid width, subtracting the `10.0px` vertical
+    /// scrollbar width whenever the fitted pitch rows overflow the available roll height.
+    /// Shared by `sketch_view.rs` and `DeskState::sync_live_bindings` so `sketch_playhead`
+    /// stays pixel-locked to note onsets (`<= 0.5px` error).
+    pub fn effective_sketch_grid_w_for(&self, l: &DeskLayout) -> f32 {
+        let pad = 8.0_f32;
+        let inner_w = (l.center_w - pad * 2.0).max(160.0);
+        let gutter_w = l.sketch_gutter_w;
+        let base_grid_w = (inner_w - gutter_w).max(120.0);
+        let dock_h = if l.dock_h > 0.0 { l.dock_h } else { 260.0 };
+        let header_h = 58.0_f32;
+        let has_notice = self.sketch_view.notice.is_some()
+            || self.sketch_view.pinned_notice.is_some()
+            || self.sketch_view.kept_draft_target.is_some();
+        let notice_h = if has_notice { 28.0_f32 } else { 0.0 };
+        let viewport_h = (dock_h
+            - pad * 2.0
+            - header_h
+            - notice_h
+            - if has_notice { 10.0 } else { 6.0 })
+        .max(72.0);
+        let show_hscroll = !self.sketch_geometry_for(base_grid_w).is_fit();
+        let bar_ruler_h = 20.0_f32;
+        let hscroll_h = if show_hscroll { 12.0 } else { 0.0 };
+        let hscroll_gap = if show_hscroll { 4.0 } else { 0.0 };
+        let roll_h = (viewport_h - bar_ruler_h - hscroll_h - hscroll_gap).max(72.0);
+        let needed_rows = if let Some((n_lo, n_hi)) = self.sketch.pitch_range_midi() {
+            ((n_hi - n_lo + 1) + 6).max(8) as usize
+        } else {
+            14
+        };
+        let (row_h, min_rows) = if (needed_rows as f32 * 22.0) <= roll_h {
+            (22.0_f32, (roll_h / 22.0).floor().max(8.0) as usize)
+        } else if (needed_rows as f32 * 16.0) <= roll_h {
+            ((roll_h / needed_rows as f32).clamp(16.0, 22.0), needed_rows)
+        } else {
+            (18.0_f32, (roll_h / 18.0).ceil().max(10.0) as usize)
+        };
+        let row_count = self
+            .sketch
+            .describe_chromatic_rows_fitted(self.sketch.span.start, 3, min_rows)
+            .len();
+        let total_grid_h = (row_count as f32 * row_h).max(roll_h);
+        let needs_vscroll = (total_grid_h - roll_h) > 1.0;
+        let vscroll_w = if needs_vscroll { 10.0 } else { 0.0 };
+        (inner_w - gutter_w - vscroll_w).max(120.0)
+    }
+
+    pub fn effective_sketch_grid_w(&self) -> f32 {
         let l = self.layout();
-        self.sketch_geometry_for(l.sketch_grid_w)
+        self.effective_sketch_grid_w_for(&l)
+    }
+
+    pub fn sketch_geometry(&self) -> TimelineGeometry {
+        self.sketch_geometry_for(self.effective_sketch_grid_w())
     }
 
     /// Apply a Sketch canvas-local marquee rectangle `(x0, y0) .. (x1, y1)` to `self.sketch`,
@@ -4709,7 +4835,7 @@ impl DeskState {
     }
 
     pub fn auto_fit_sketch_camera(&mut self) {
-        let grid_w = self.layout().sketch_grid_w.max(200.0);
+        let grid_w = self.effective_sketch_grid_w().max(200.0);
         let total_beats = self.sketch_total_beats().max(1.0);
         let fit_ppb = (grid_w as f64) / total_beats;
         if fit_ppb < 22.0 {
@@ -4735,7 +4861,7 @@ impl DeskState {
     }
 
     pub fn zoom_sketch_center(&mut self, factor: f32) {
-        let grid_w = self.layout().sketch_grid_w.max(200.0);
+        let grid_w = self.effective_sketch_grid_w().max(200.0);
         self.zoom_sketch_at_x(factor, grid_w * 0.5, 0.0, grid_w);
     }
 
@@ -4756,7 +4882,7 @@ impl DeskState {
     }
 
     pub fn set_sketch_scroll_beat(&mut self, scroll_beat: f64) {
-        let grid_w = self.layout().sketch_grid_w.max(200.0);
+        let grid_w = self.effective_sketch_grid_w().max(200.0);
         let total_beats = self.sketch_total_beats();
         if self
             .sketch_view
@@ -6816,12 +6942,17 @@ impl DeskState {
 
     pub fn toggle_keys(&mut self) {
         self.shell.keys_open = !self.shell.keys_open;
-        self.qwerty_armed = self.shell.keys_open;
+        // Do not auto-arm QWERTY note entry when a hardware MIDI input is already connected.
+        self.qwerty_armed = self.shell.keys_open && self.services.midi_input.is_none();
         if !self.shell.keys_open {
             self.panic_audition();
         }
         self.set_status(if self.shell.keys_open {
-            "Keys opened · computer keyboard plays notes"
+            if self.qwerty_armed {
+                "Keys opened · computer keyboard armed (Esc to disarm)"
+            } else {
+                "Keys opened · MIDI input active"
+            }
         } else {
             "Keys closed"
         });
@@ -6921,9 +7052,9 @@ impl DeskState {
         }
     }
 
-    /// Esc ladder — one clean step per press:
-    /// 1. close popup/popover -> 2. disarm Keys & stop notes -> 3. clear selection ->
-    /// 4. close rail -> 5. close dock / exit Source stage.
+    /// Esc ladder — one clean step per press, capped at clearing selection so repeated
+    /// `Esc` presses never unexpectedly close the Library drawer, docks, or side rails:
+    /// 1. close popup/popover -> 2. disarm Keys & stop notes -> 3. clear Sketch/Arrangement selection.
     pub fn handle_escape_step(&mut self) -> bool {
         if self.library.picker.is_some() {
             self.library.close_picker();
@@ -6963,29 +7094,6 @@ impl DeskState {
         if self.selection.bars.is_some() {
             self.clear_selection();
             self.set_status("Selection cleared");
-            return true;
-        }
-        if self.shell.rail.is_some() {
-            self.close_rail();
-            self.set_status("Closed side panel");
-            return true;
-        }
-        if self.shell.dock.is_some() {
-            self.shell.dock = None;
-            self.shell.dock_maximized = false;
-            self.sync_live_bindings();
-            self.set_status("Closed dock");
-            return true;
-        }
-        if self.shell.stage == Stage::Source {
-            self.shell.stage = Stage::Timeline;
-            self.sync_live_bindings();
-            self.set_status("Returned to arrangement");
-            return true;
-        }
-        if self.library.drawer_open {
-            self.library.drawer_open = false;
-            self.sync_live_bindings();
             return true;
         }
         self.panic_audition();
@@ -7233,6 +7341,7 @@ impl DeskState {
         DeskLayout::compute(
             self.viewport,
             self.library.drawer_open,
+            self.shell.drawer_width_override,
             self.shell.stage,
             self.shell.dock,
             self.shell.rail,
@@ -7240,6 +7349,47 @@ impl DeskState {
             self.shell.dock_ratio,
             self.shell.dock_maximized,
         )
+    }
+
+    /// Lightweight fingerprint of formatted values on currently visible automation sub-lanes,
+    /// used during playback to repaint only when a displayed readout actually changes.
+    pub fn visible_automation_readout_hash(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        if self.automation_lanes.is_empty()
+            || (!self.show_all_automation && self.expanded_auto_owners.is_empty())
+        {
+            return 0;
+        }
+        let tick = self.playhead_tick();
+        let mut h = DefaultHasher::new();
+        for lane in &self.automation_lanes {
+            if self.show_all_automation || self.expanded_auto_owners.contains(&lane.owner) {
+                lane.format_value(lane.evaluate(tick)).hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
+    /// Active vocal phrase index in the currently inspected vocal track (if Inspector is open).
+    pub fn active_inspector_vocal_phrase(&self) -> Option<usize> {
+        if self.shell.rail != Some(Rail::Inspector) {
+            return None;
+        }
+        let si = self
+            .selected_flow_node
+            .and_then(|nid| self.strips.iter().position(|st| st.node_id == nid))
+            .unwrap_or(self.selected_track);
+        let st = self.strips.get(si)?;
+        let vt = (!st.is_bus)
+            .then(|| self.vocals.track_by_index(si))
+            .flatten()
+            .or_else(|| self.vocals.track_by_node(st.node_id))?;
+        let ph_tick = self.playhead_tick();
+        vt.phrases
+            .iter()
+            .position(|ph| ph_tick >= ph.start_tick && ph_tick < ph.end_tick)
     }
 
     pub fn sync_live_bindings(&self) {
@@ -7258,11 +7408,12 @@ impl DeskState {
             .tick_to_x(self.playhead_tick())
             .clamp(0.0, map_w);
         let ph = self.playhead_tick().0;
+        let sketch_grid_w = self.effective_sketch_grid_w_for(&l);
         let sketch_x = if ph >= self.sketch.span.start.0 && ph <= self.sketch.span.end.0 {
-            let sg = self.sketch_geometry_for(l.sketch_grid_w);
+            let sg = self.sketch_geometry_for(sketch_grid_w);
             let rel_beat = (ph - self.sketch.span.start.0) as f64 / CANONICAL_PPQ as f64;
             let sx = sg.beat_to_x(rel_beat);
-            (sx >= -2.0 && sx <= l.sketch_grid_w + 2.0).then_some(sx)
+            (sx >= -2.0 && sx <= sketch_grid_w + 2.0).then_some(sx)
         } else {
             None
         };
@@ -7297,6 +7448,23 @@ pub fn setup(s: &mut DeskState, waker: Waker) {
 /// `.muzdesk/` rescan, and 60fps audio telemetry.
 pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
     let mut structural_change = false;
+
+    // 0a. Keep Library tree focus visual state & pending scroll/blur actions synced with Rune focus
+    let tree_focused = tx.focused() == Some(crate::library_tree::LIBRARY_TREE_KEY);
+    if s.library.tree_focused != tree_focused {
+        s.library.tree_focused = tree_focused;
+        structural_change = true;
+    }
+    if let Some(row_key) = s.library.pending_scroll_row_key.take() {
+        tx.scroll_into_view_in(crate::library_tree::LIBRARY_TREE_KEY, row_key);
+    }
+    if std::mem::take(&mut s.library.pending_blur_after_open)
+        && tx.focused() == Some(crate::library_tree::LIBRARY_TREE_KEY)
+    {
+        tx.blur();
+        s.library.tree_focused = false;
+        structural_change = true;
+    }
 
     // 0. Route hardware MIDI input onto the keyboard path
     if s.poll_midi_input() {
@@ -7418,6 +7586,16 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
                 .unwrap_or_default();
             if cur_chord != s.last_chord_sync || cur_sec != s.last_section_sync {
                 s.sync_keyboard_to_playhead();
+                structural_change = true;
+            }
+            let auto_hash = s.visible_automation_readout_hash();
+            if auto_hash != s.last_auto_readout_hash {
+                s.last_auto_readout_hash = auto_hash;
+                structural_change = true;
+            }
+            let active_phrase = s.active_inspector_vocal_phrase();
+            if active_phrase != s.last_inspector_vocal_phrase {
+                s.last_inspector_vocal_phrase = active_phrase;
                 structural_change = true;
             }
         }

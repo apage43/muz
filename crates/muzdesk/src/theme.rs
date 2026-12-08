@@ -44,10 +44,10 @@ pub fn text() -> Color {
     oklch(0.94, 0.005, 260.0)
 }
 pub fn dim() -> Color {
-    oklch(0.79, 0.012, 260.0)
+    oklch(0.81, 0.012, 260.0)
 }
 pub fn faint() -> Color {
-    oklch(0.65, 0.014, 260.0)
+    oklch(0.71, 0.014, 260.0)
 }
 
 // ---- Semantic Roles ----
@@ -57,7 +57,7 @@ pub fn accent() -> Color {
     oklch(0.72, 0.14, 250.0)
 }
 pub fn accent_fill() -> Color {
-    oklch(0.35, 0.10, 250.0)
+    oklch(0.295, 0.09, 250.0)
 }
 /// Playhead and loop indicator (amber — reserved for playhead/loop).
 pub fn playhead() -> Color {
@@ -68,21 +68,21 @@ pub fn ok() -> Color {
     oklch(0.75, 0.14, 152.0)
 }
 pub fn ok_fill() -> Color {
-    oklch(0.31, 0.08, 152.0)
+    oklch(0.285, 0.075, 152.0)
 }
 /// Solo indicator (distinct yellow).
 pub fn solo() -> Color {
     oklch(0.84, 0.16, 92.0)
 }
 pub fn solo_fill() -> Color {
-    oklch(0.35, 0.09, 92.0)
+    oklch(0.295, 0.08, 92.0)
 }
 /// Warning / attention / needs user answer (orange CTA).
 pub fn warn() -> Color {
     oklch(0.78, 0.16, 55.0)
 }
 pub fn warn_fill() -> Color {
-    oklch(0.34, 0.09, 55.0)
+    oklch(0.295, 0.085, 55.0)
 }
 /// Alias for CTA orange (unanswered requests / pending revision).
 pub fn cta() -> Color {
@@ -96,14 +96,14 @@ pub fn bad() -> Color {
     oklch(0.66, 0.19, 25.0)
 }
 pub fn bad_fill() -> Color {
-    oklch(0.34, 0.10, 25.0)
+    oklch(0.295, 0.095, 25.0)
 }
 /// Frozen / cached neutral-cool tint.
 pub fn frozen() -> Color {
     oklch(0.78, 0.10, 215.0)
 }
 pub fn frozen_fill() -> Color {
-    oklch(0.30, 0.07, 215.0)
+    oklch(0.285, 0.065, 215.0)
 }
 pub fn silent_pill() -> Color {
     oklch(0.31, 0.07, 205.0)
@@ -193,17 +193,18 @@ pub fn help_look() -> HelpLook {
         .delay(0.32)
 }
 
-/// Golden-angle distributed bus/group hues so bus groups and their member lanes share a visual family.
+/// Track/bus identity hues with restrained studio chroma (`0.095`) and clear OKLCH
+/// separation from reserved status roles (`ok`, `bad`, `warn`, `frozen`, `solo`, `playhead`).
 pub fn bus_hue(index: usize) -> Color {
-    const HUES: [f32; 8] = [215.0, 152.0, 38.0, 290.0, 14.0, 185.0, 102.0, 330.0];
+    const HUES: [f32; 8] = [262.0, 176.0, 310.0, 125.0, 345.0, 232.0, 285.0, 196.0];
     let hue = HUES[index % HUES.len()];
-    oklch(0.74, 0.13, hue)
+    oklch(0.66, 0.095, hue)
 }
 
 pub fn bus_hue_dim(index: usize) -> Color {
-    const HUES: [f32; 8] = [215.0, 152.0, 38.0, 290.0, 14.0, 185.0, 102.0, 330.0];
+    const HUES: [f32; 8] = [262.0, 176.0, 310.0, 125.0, 345.0, 232.0, 285.0, 196.0];
     let hue = HUES[index % HUES.len()];
-    oklch(0.32, 0.07, hue)
+    oklch(0.32, 0.055, hue)
 }
 
 /// Track bar/note hue: tracks share the bus palette.
@@ -362,24 +363,78 @@ mod tests {
         (x.max(z) + 0.05) / (x.min(z) + 0.05)
     }
 
+    fn oklab_distance(a: Color, b: Color) -> f32 {
+        let [l1, a1, b1, _] = a.to_oklab();
+        let [l2, a2, b2, _] = b.to_oklab();
+        ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2)).sqrt()
+    }
+
     #[test]
-    fn text_tiers_meet_wcag_contrast_on_dark_surfaces() {
-        for (surface_col, name) in [(bg(), "bg"), (panel(), "panel"), (surface(), "surface")] {
+    fn text_tiers_meet_wcag_aa_contrast_on_all_surfaces_and_semantic_fills() {
+        let surfaces = [
+            (bg(), "bg"),
+            (panel(), "panel"),
+            (surface(), "surface"),
+            (raised(), "raised"),
+            (well(), "well"),
+            (focus_card(), "focus_card"),
+            (ok_fill(), "ok_fill"),
+            (warn_fill(), "warn_fill"),
+            (bad_fill(), "bad_fill"),
+            (accent_fill(), "accent_fill"),
+            (frozen_fill(), "frozen_fill"),
+            (solo_fill(), "solo_fill"),
+        ];
+        for (surface_col, name) in surfaces {
+            let c_faint = contrast(faint(), surface_col);
+            let c_dim = contrast(dim(), surface_col);
+            let c_text = contrast(text(), surface_col);
             assert!(
-                contrast(faint(), surface_col) >= 4.0,
-                "faint on {name}: {:.2}",
-                contrast(faint(), surface_col)
+                c_faint >= 4.5,
+                "faint on {name} must meet WCAG AA >= 4.5:1, got {c_faint:.2}"
             );
             assert!(
-                contrast(dim(), surface_col) >= 7.0,
-                "dim on {name}: {:.2}",
-                contrast(dim(), surface_col)
+                c_dim >= 4.5,
+                "dim on {name} must meet WCAG AA >= 4.5:1, got {c_dim:.2}"
             );
             assert!(
-                contrast(text(), surface_col) >= 12.0,
-                "text on {name}: {:.2}",
-                contrast(text(), surface_col)
+                c_text >= 7.0,
+                "text on {name} must meet WCAG AAA >= 7.0:1, got {c_text:.2}"
             );
+        }
+
+        // High-contrast confirmation/CTA buttons (`button_ok` and `button_cta`)
+        assert!(
+            contrast(text(), ok_fill()) >= 7.0,
+            "button_ok text on ok_fill must be >= 7.0:1, got {:.2}",
+            contrast(text(), ok_fill())
+        );
+        assert!(
+            contrast(text(), cta_fill()) >= 7.0,
+            "button_cta text on cta_fill must be >= 7.0:1, got {:.2}",
+            contrast(text(), cta_fill())
+        );
+    }
+
+    #[test]
+    fn bus_hues_maintain_oklch_perceptual_separation_from_status_roles() {
+        let status_roles = [
+            (ok(), "ok"),
+            (bad(), "bad"),
+            (warn(), "warn"),
+            (frozen(), "frozen"),
+            (solo(), "solo"),
+            (playhead(), "playhead"),
+        ];
+        for i in 0..8 {
+            let bh = bus_hue(i);
+            for (sc, name) in status_roles {
+                let d = oklab_distance(bh, sc);
+                assert!(
+                    d >= 0.10,
+                    "bus_hue({i}) too close to reserved status `{name}` in Oklab: {d:.4} < 0.10"
+                );
+            }
         }
     }
 

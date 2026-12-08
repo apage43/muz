@@ -344,25 +344,67 @@ pub struct LibraryEntry {
     pub health: EntryHealth,
 }
 
+/// Return `true` when `haystack_lower` matches all whitespace-separated terms,
+/// with slash-delimited components inside each term occurring in path order.
+pub fn matches_path_query_lower(haystack_lower: &str, terms: &[&str]) -> bool {
+    terms.iter().all(|term| {
+        let mut rest = haystack_lower;
+        term.split('/').filter(|part| !part.is_empty()).all(|part| {
+            if let Some((_, suffix)) = rest.split_once(part) {
+                rest = suffix;
+                true
+            } else {
+                false
+            }
+        })
+    })
+}
+
+/// Shared case-insensitive path-ordered matcher used by both the Library tree filter
+/// and the `Ctrl+K` Piece Switcher.
+pub fn matches_path_query(searchable_path: &str, query: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let terms: Vec<&str> = q.split_whitespace().collect();
+    matches_path_query_lower(&searchable_path.to_ascii_lowercase(), &terms)
+}
+
 #[derive(Clone, Debug)]
 pub struct PickerState {
     pub query: TextEdit,
     pub filtered: Vec<usize>,
     pub selected: usize,
+    last_query: String,
 }
 
 impl PickerState {
+    pub fn empty() -> Self {
+        Self {
+            query: TextEdit::new(""),
+            filtered: Vec::new(),
+            selected: 0,
+            last_query: String::new(),
+        }
+    }
+
     pub fn new(entries: &[LibraryEntry]) -> Self {
         let mut p = Self {
             query: TextEdit::new(""),
             filtered: (0..entries.len()).collect(),
             selected: 0,
+            last_query: String::new(),
         };
         p.refilter(entries);
         p
     }
 
     pub fn refilter(&mut self, entries: &[LibraryEntry]) {
+        if self.query.text != self.last_query {
+            self.last_query = self.query.text.clone();
+            self.selected = 0;
+        }
         let q = self.query.text.trim().to_ascii_lowercase();
         let terms: Vec<_> = q.split_whitespace().collect();
         let mut ranked: Vec<(u8, usize)> = Vec::new();
@@ -371,17 +413,7 @@ impl PickerState {
             let cat = e.category.to_ascii_lowercase();
             let path = format!("{cat}/{name}");
             // Within a slash-delimited term the components must occur in path order.
-            if terms.iter().all(|term| {
-                let mut rest = path.as_str();
-                term.split('/').filter(|part| !part.is_empty()).all(|part| {
-                    if let Some((_, suffix)) = rest.split_once(part) {
-                        rest = suffix;
-                        true
-                    } else {
-                        false
-                    }
-                })
-            }) {
+            if matches_path_query_lower(&path, &terms) {
                 let rank = if q.is_empty() {
                     2
                 } else if name == q {
@@ -544,6 +576,10 @@ pub struct LibraryState {
     active_label: Option<(String, String)>,
     pub primary_root_label: Option<String>,
     pub drawer_open: bool,
+    pub tree_focused: bool,
+    pub pending_scroll_row_key: Option<String>,
+    pub pending_blur_after_open: bool,
+    pub cursor_moved_during_switch: bool,
     pub picker: Option<PickerState>,
 }
 
@@ -564,9 +600,24 @@ impl LibraryState {
 
     pub fn activate(&mut self, path: &Path) {
         let path = canonical_target(path);
-        self.tree.reveal(&path);
+        let move_focus = !self.cursor_moved_during_switch;
+        if let Some(row_key) = self.tree.reveal_entry(&path, move_focus)
+            && move_focus
+        {
+            self.pending_scroll_row_key = Some(row_key);
+        }
+        if move_focus {
+            self.pending_blur_after_open = true;
+        }
+        self.cursor_moved_during_switch = false;
         self.active_path = Some(path);
         self.update_active_label();
+    }
+
+    pub fn refilter_picker(&mut self) {
+        if let Some(picker) = &mut self.picker {
+            picker.refilter(&self.entries);
+        }
     }
 
     fn update_active_label(&mut self) {

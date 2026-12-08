@@ -1,23 +1,57 @@
 //! Global keyboard routing (`AppSpec::on_key` + root `on_key_up`) for `mz desk`.
 //!
 //! Routing priority:
-//! 1. `Ctrl+K` toggles Piece Switcher modal; `Ctrl+B` toggles Library sidebar.
+//! 1. `Ctrl+K` toggles Piece Switcher; `Ctrl+B` toggles Library sidebar; `Ctrl+\`` switches
+//!    to the previous piece/sibling mix.
 //! 2. When a `TextEdit` is focused (`tx.focused().is_some()`), let text editing run (`Esc` blurs).
-//! 3. `Esc` follows the Esc ladder (one step per press): close popup -> disarm Keys ->
-//!    clear selection -> close rail -> close dock / exit Source.
-//! 4. `Space` always toggles Play/Pause (even when QWERTY keyboard is armed).
+//! 3. `Esc` follows the capped Esc ladder (one step per press): close popup -> disarm Keys ->
+//!    clear Sketch/Arrangement selection (never closing Library, docks, or side rails).
+//! 4. `Space` always toggles Play/Pause; `Ctrl+1`..`6` and `Shift+K` always toggle panels/Keys
+//!    even when QWERTY keyboard audition is armed.
 //! 5. When QWERTY noodling (`s.qwerty_armed`) is enabled, physical keys drive `muz_kb`.
 //! 6. Studio shortcuts: `1` Listen, `2` Mix, `3` Flow, `4` Sketch, `K` Keys, `5` Source,
-//!    `6` Review, `G` Go to source, `L` Loop, `F` Follow playhead, `D` Sketch draw mode,
-//!    `Backspace` Flow drill up, `[`/`]` sections, `Home` bar 1, `+`/`-`/`0` zoom,
-//!    `a`/`b`/`x` A/B/X, `?` shortcuts.
+//!    `6` Review, `G` Go to source, `L` Loop, `F` Follow playhead, `A` Automation (or `A`/`B`/`X`
+//!    strictly when A/B/X clips are loaded/active), `D` Sketch draw mode, `Delete`/`Backspace`,
+//!    `[`/`]` sections, `Home`/`End`, `←`/`→`, `Shift+←`/`→`, `+`/`-`/`0` zoom, `?` shortcuts.
 
 use crate::library_tree::{
-    LIBRARY_FILTER_KEY, LIBRARY_TREE_KEY, TreeActivate, open_library_target,
+    LIBRARY_FILTER_KEY, LIBRARY_TREE_KEY, TreeActivate, open_library_target, row_key_for_path,
 };
-use crate::state::{AbxSide, DeskState, Dock, FlowDrill, FlowMode, Rail};
+use crate::state::{AbxSide, DeskState, Dock, FlowDrill, FlowMode};
 use muz_kb::handle_code;
 use rune::{Key, KeyEvent, PhysicalKeyCode as Code, Tx};
+
+/// Single source of truth for active keyboard shortcuts rendered in the `?` reference modal.
+pub const SHORTCUT_ENTRIES: &[(&str, &str)] = &[
+    ("Space", "Play / Pause"),
+    ("Home / End", "Jump to bar 1 / End of piece"),
+    ("← / →", "Step 1 bar back / forward"),
+    ("Shift+← / →", "Step 4 bars back / forward"),
+    ("[ / ]", "Previous / Next section"),
+    ("+ / − / 0", "Zoom timeline in / out / fit"),
+    ("L", "Toggle loop on selection or section"),
+    ("F", "Toggle Follow playhead during playback"),
+    ("A", "Toggle automation & expression curves"),
+    ("A / B / X", "Switch A/B/X candidate (when A/B/X loaded)"),
+    ("D", "Toggle Sketch draw / select mode"),
+    (
+        "Delete / Backspace",
+        "Delete selected Sketch notes (Backspace drills up in Flow)",
+    ),
+    ("Ctrl+Z / Ctrl+Shift+Z", "Undo / Redo Sketch edit"),
+    ("Ctrl+A", "Select all notes in Sketch"),
+    ("Ctrl+B", "Toggle Library sidebar"),
+    ("Ctrl+K", "Open Piece Switcher"),
+    ("Ctrl+`", "Toggle previous piece / sibling mix"),
+    ("Ctrl+1..6", "Toggle Mix, Flow, Sketch, Keys, Source, Review"),
+    ("1 / 2..6 / K / Shift+K", "Listen / panels / toggle Keys (Shift+K when armed)"),
+    ("G", "Jump to selected track in Source"),
+    ("↑ / ↓ / ← / → / Enter", "Navigate focused Library tree"),
+    ("Shift + drag", "Fine drag on faders, pans, and knobs"),
+    ("Alt + drag", "Unsnapped drag on timeline, loop handles, and Sketch"),
+    ("?", "Show or hide keyboard shortcuts"),
+    ("Esc", "Close popup -> disarm Keys -> clear selection"),
+];
 
 /// Keyboard handler for the focused Library tree (`LIBRARY_TREE_KEY`).
 ///
@@ -46,47 +80,70 @@ pub fn on_library_tree_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool
         return true;
     }
 
+    let loading = s.is_piece_loading();
     match &e.key {
         Key::Down => {
-            if let Some(row) = s.library.tree.move_focus(1) {
-                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
+            if let Some(row_key) = s.library.tree.move_focus(1).map(|r| r.row_key.clone()) {
+                if loading {
+                    s.library.cursor_moved_during_switch = true;
+                }
+                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row_key);
             }
             true
         }
         Key::Up => {
-            if let Some(row) = s.library.tree.move_focus(-1) {
-                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
+            if let Some(row_key) = s.library.tree.move_focus(-1).map(|r| r.row_key.clone()) {
+                if loading {
+                    s.library.cursor_moved_during_switch = true;
+                }
+                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row_key);
             }
             true
         }
         Key::Right => {
-            if let Some(row) = s.library.tree.handle_right() {
-                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
+            if let Some(row_key) = s.library.tree.handle_right().map(|r| r.row_key.clone()) {
+                if loading {
+                    s.library.cursor_moved_during_switch = true;
+                }
+                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row_key);
             }
             true
         }
         Key::Left => {
-            if let Some(row) = s.library.tree.handle_left() {
-                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
+            if let Some(row_key) = s.library.tree.handle_left().map(|r| r.row_key.clone()) {
+                if loading {
+                    s.library.cursor_moved_during_switch = true;
+                }
+                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row_key);
             }
             true
         }
         Key::Home => {
-            if let Some(row) = s.library.tree.focus_first() {
-                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
+            if let Some(row_key) = s.library.tree.focus_first().map(|r| r.row_key.clone()) {
+                if loading {
+                    s.library.cursor_moved_during_switch = true;
+                }
+                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row_key);
             }
             true
         }
         Key::End => {
-            if let Some(row) = s.library.tree.focus_last() {
-                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
+            if let Some(row_key) = s.library.tree.focus_last().map(|r| r.row_key.clone()) {
+                if loading {
+                    s.library.cursor_moved_during_switch = true;
+                }
+                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row_key);
             }
             true
         }
         Key::Enter => {
             if !repeat {
                 match s.library.tree.activate_focused() {
-                    TreeActivate::Open(path) => open_library_target(s, &path),
+                    TreeActivate::Open(path) => {
+                        tx.blur();
+                        s.library.tree_focused = false;
+                        open_library_target(s, &path);
+                    }
                     TreeActivate::Toggled(_, _) | TreeActivate::None => {}
                 }
             }
@@ -95,6 +152,7 @@ pub fn on_library_tree_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool
         Key::Escape => {
             if !repeat {
                 tx.blur();
+                s.library.tree_focused = false;
             }
             true
         }
@@ -117,6 +175,7 @@ pub fn on_library_filter_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bo
                 if let Some(row) = s.library.tree.focused_row() {
                     tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
                 }
+                s.library.tree_focused = true;
                 tx.focus(LIBRARY_TREE_KEY, true);
                 return true;
             }
@@ -128,6 +187,7 @@ pub fn on_library_filter_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bo
                     s.library.tree.clear_filter();
                 } else {
                     tx.blur();
+                    s.library.tree_focused = false;
                 }
             }
             true
@@ -141,12 +201,15 @@ pub fn submit_library_filter(s: &mut DeskState, tx: &mut Tx) {
     match s.library.tree.activate_focused() {
         TreeActivate::Open(path) => {
             tx.blur();
+            s.library.tree_focused = false;
+            tx.scroll_into_view_in(LIBRARY_TREE_KEY, row_key_for_path(&path));
             open_library_target(s, &path);
         }
         TreeActivate::Toggled(_, _) => {
             if let Some(row) = s.library.tree.focused_row() {
                 tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
             }
+            s.library.tree_focused = true;
             tx.focus(LIBRARY_TREE_KEY, true);
         }
         TreeActivate::None => {}
@@ -156,8 +219,9 @@ pub fn submit_library_filter(s: &mut DeskState, tx: &mut Tx) {
 /// Main `AppSpec::on_key` handler. Returns `true` when the key was consumed.
 pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
     let repeat = tx.key_repeat();
+    s.library.tree_focused = tx.focused() == Some(LIBRARY_TREE_KEY);
 
-    // 1. Ctrl+K toggles Piece Switcher modal globally; Ctrl+B toggles Library drawer
+    // 1. Global Ctrl/Cmd chords: Ctrl+K switcher, Ctrl+B Library drawer, Ctrl+` previous target
     if matches!(e.key, Key::Command('k' | 'K')) && (e.mods.ctrl || e.mods.cmd) && !e.mods.alt {
         if !repeat {
             s.library.toggle_picker();
@@ -167,6 +231,31 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(e.key, Key::Command('b' | 'B')) && (e.mods.ctrl || e.mods.cmd) && !e.mods.alt {
         if !repeat {
             s.toggle_library_drawer();
+            if s.library.drawer_open {
+                s.library.tree_focused = true;
+                tx.focus_when_shown(LIBRARY_TREE_KEY, true);
+                if let Some(row) = s.library.tree.focused_row() {
+                    tx.scroll_into_view_in(LIBRARY_TREE_KEY, row.row_key.clone());
+                }
+            } else {
+                if matches!(tx.focused(), Some(LIBRARY_TREE_KEY | LIBRARY_FILTER_KEY)) {
+                    tx.blur();
+                }
+                s.library.tree_focused = false;
+            }
+        }
+        return true;
+    }
+    if (matches!(e.key, Key::Command('`' | '~'))
+        || matches!(&e.key, Key::Text(t) if t == "`" || t == "~"))
+        && (e.mods.ctrl || e.mods.cmd)
+        && !e.mods.alt
+    {
+        if !repeat {
+            s.switch_to_previous_target();
+            if let Some(target) = s.pending_switch_target.clone() {
+                tx.scroll_into_view_in(LIBRARY_TREE_KEY, row_key_for_path(&target));
+            }
         }
         return true;
     }
@@ -208,6 +297,9 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
                     && let Some(entry) = s.library.entries.get(idx).cloned()
                 {
                     s.library.close_picker();
+                    s.library.tree_focused = false;
+                    tx.blur();
+                    tx.scroll_into_view_in(LIBRARY_TREE_KEY, row_key_for_path(&entry.path));
                     open_library_target(s, &entry.path);
                 }
                 return true;
@@ -236,7 +328,7 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
-    // 3. Esc ladder (one step per press)
+    // 3. Esc ladder (one step per press, capped at clearing selection)
     if matches!(e.key, Key::Escape) {
         if !repeat {
             s.handle_escape_step();
@@ -248,6 +340,43 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(&e.key, Key::Text(t) if t == " ") && !e.mods.ctrl && !e.mods.alt && !e.mods.cmd {
         if !repeat {
             s.toggle_play();
+        }
+        return true;
+    }
+
+    // Global Ctrl+1..6 panel toggles (always work even when QWERTY audition is armed!)
+    if (e.mods.ctrl || e.mods.cmd) && !e.mods.alt {
+        let cmd_digit = match &e.key {
+            Key::Command(c @ '1'..='6') => Some(*c),
+            Key::Text(t) if t.len() == 1 => t.chars().next().filter(|c| ('1'..='6').contains(c)),
+            _ => None,
+        };
+        if let Some(digit) = cmd_digit {
+            if !repeat {
+                match digit {
+                    '1' => s.toggle_mix(),
+                    '2' => s.toggle_flow(),
+                    '3' => s.toggle_sketch(),
+                    '4' => s.toggle_keys(),
+                    '5' => s.toggle_source(),
+                    '6' => s.toggle_review(),
+                    _ => {}
+                }
+            }
+            return true;
+        }
+    }
+
+    // Shift+K always toggles Keys reliably even when QWERTY audition is armed!
+    if e.mods.shift
+        && !e.mods.ctrl
+        && !e.mods.cmd
+        && !e.mods.alt
+        && (matches!(&e.key, Key::Text(t) if t.eq_ignore_ascii_case("k"))
+            || tx.physical_key() == Some(Code::KeyK))
+    {
+        if !repeat {
+            s.toggle_keys();
         }
         return true;
     }
@@ -301,12 +430,18 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             true
         }
+        Key::End => {
+            if !repeat {
+                s.jump_end();
+            }
+            true
+        }
         Key::Left => {
-            s.step_bars(-1);
+            s.step_bars(if e.mods.shift { -4 } else { -1 });
             true
         }
         Key::Right => {
-            s.step_bars(1);
+            s.step_bars(if e.mods.shift { 4 } else { 1 });
             true
         }
         Key::Backspace
@@ -413,7 +548,7 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 true
             }
-            "a" | "A" if s.abx.compare_active || s.shell.rail == Some(Rail::Review) => {
+            "a" | "A" if s.abx.compare_active || s.abx.clips_loaded => {
                 if !repeat {
                     s.switch_abx(AbxSide::A);
                 }
@@ -425,13 +560,13 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 true
             }
-            "b" | "B" if s.abx.compare_active || s.shell.rail == Some(Rail::Review) => {
+            "b" | "B" if s.abx.compare_active || s.abx.clips_loaded => {
                 if !repeat {
                     s.switch_abx(AbxSide::B);
                 }
                 true
             }
-            "x" | "X" if s.abx.compare_active || s.shell.rail == Some(Rail::Review) => {
+            "x" | "X" if s.abx.compare_active || s.abx.clips_loaded => {
                 if !repeat {
                     s.switch_abx(AbxSide::X);
                 }

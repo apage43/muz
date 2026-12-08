@@ -255,7 +255,7 @@ impl ArrangementFrame {
         let track_h = if listen_mode {
             s.lane_track_height()
         } else {
-            (s.lane_track_height() * 0.82).max(32.0).round()
+            (s.lane_track_height() * 0.82).max(34.0).round()
         };
         Self {
             w,
@@ -616,6 +616,7 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
             "{display} · bars {bars_str} ({}) · click seeks, double-click loops",
             sec.id
         );
+        let sec_x = x0 + 1.0;
         sec_strip = sec_strip.child(
             row()
                 .key(format!("sec-{idx}"))
@@ -640,9 +641,39 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                 .press(theme::press())
                 .cursor(Cursor::Default)
                 .help(tip)
-                .on_press(move |st: &mut DeskState| st.seek_to_section(idx))
                 .on_double_press(move |st: &mut DeskState| st.loop_section(idx))
-                .absolute(x0 + 1.0, 2.0)
+                .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
+                    let ov = st.overview_geometry_for(timeline_w);
+                    let snap = !tx.mods().alt;
+                    let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
+                    let snap_tick = |t: ScoreTick| -> ScoreTick {
+                        if snap {
+                            ScoreTick(((t.0 + bar / 2) / bar) * bar)
+                        } else {
+                            t
+                        }
+                    };
+                    match d.phase {
+                        Phase::Down => {}
+                        Phase::Move => {
+                            if (d.x - d.start_x).abs() > 4.0 {
+                                let t0 = snap_tick(ov.x_to_tick(sec_x + d.start_x));
+                                let t1 = snap_tick(ov.x_to_tick(sec_x + d.x));
+                                let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+                                if hi.0 - lo.0 >= CANONICAL_PPQ {
+                                    st.set_bar_selection(Some(TickSpan { start: lo, end: hi }));
+                                }
+                            }
+                        }
+                        Phase::Up if !d.cancelled() => {
+                            if (d.x - d.start_x).abs() <= 4.0 {
+                                st.seek_to_section(idx);
+                            }
+                        }
+                        Phase::Up => {}
+                    }
+                })
+                .absolute(sec_x, 2.0)
                 .child(
                     control_text(
                         &display,
@@ -659,7 +690,55 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
         );
     }
 
-    // Loop range overlay + left/right resize handles when loop is active
+    // Visible Viewport Bracket on Song Map whenever zoomed in (`zoom > 1.0`), painted BELOW
+    // loop resize handles so handles stay draggable; only the bottom grip bar captures drag
+    // so clicks and drags on section pills underneath are never swallowed.
+    if !geom.is_fit() {
+        let bx0 = overview_geom
+            .beat_to_x(geom.scroll_beat)
+            .clamp(0.0, (timeline_w - 18.0).max(0.0));
+        let bx1 = overview_geom
+            .beat_to_x(geom.scroll_beat + geom.visible_beats())
+            .clamp(bx0 + 18.0, timeline_w);
+        let bw = (bx1 - bx0).max(18.0);
+        let init_scroll = geom.scroll_beat;
+        sec_strip = sec_strip
+            .child(
+                el().key("arr-songmap-viewport-bracket")
+                    .size(bw, sec_h - 2.0)
+                    .radius(5.0)
+                    .fill(theme::accent_fill().alpha(0.18))
+                    .border(2.0, theme::accent())
+                    .absolute(bx0, 1.0),
+            )
+            .child(
+                el().key("arr-songmap-viewport-grab")
+                    .size(bw, 8.0)
+                    .radius(3.0)
+                    .fill(theme::accent().alpha(0.45))
+                    .hover(theme::accent().alpha(0.75))
+                    .hover_alone()
+                    .cursor(Cursor::Grab)
+                    .help("Drag bar to pan zoomed timeline viewport")
+                    .absolute(bx0, (sec_h - 9.0).max(0.0))
+                    .on_drag(move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| {
+                        let ov = st.overview_geometry_for(timeline_w);
+                        match d.phase {
+                            Phase::Down => {
+                                d.data = init_scroll as f32;
+                            }
+                            Phase::Move => {
+                                let delta_beats = (d.dx as f64) / ov.px_per_beat.max(1e-6);
+                                st.set_arrangement_scroll_beat(d.data as f64 + delta_beats, true);
+                            }
+                            Phase::Up => {}
+                        }
+                    }),
+            );
+    }
+
+    // Loop range overlay + left/right resize handles painted ABOVE the viewport bracket so
+    // loop handles stay draggable even inside the zoomed viewport bracket.
     if let Some(span) = s.loop_span
         && s.looping
     {
@@ -679,7 +758,7 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                     .radius(2.0)
                     .fill(theme::playhead())
                     .cursor(Cursor::ResizeColumn)
-                    .help("Drag to adjust loop start")
+                    .help("Drag to adjust loop start (Alt for unsnapped)")
                     .absolute((lx0 - 3.0).max(0.0), 0.0)
                     .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
                         if let Some(cur) = st.loop_span {
@@ -687,23 +766,35 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                             let dx_ticks = ((d.dx as f64 / ov.px_per_beat.max(1e-6))
                                 * CANONICAL_PPQ as f64)
                                 .round() as i64;
-                            if d.phase == Phase::Down {
-                                d.data = cur.start.0 as f32;
-                            } else if !d.cancelled() {
-                                let raw =
-                                    (d.data as i64 + dx_ticks).clamp(0, cur.end.0 - CANONICAL_PPQ);
-                                let snapped = if tx.mods().alt {
-                                    ScoreTick(raw)
-                                } else {
-                                    let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
-                                    ScoreTick(((raw + bar / 2) / bar) * bar)
-                                };
-                                if snapped < cur.end {
-                                    st.set_loop_span(Some(TickSpan {
-                                        start: snapped,
-                                        end: cur.end,
-                                    }));
+                            match d.phase {
+                                Phase::Down => {
+                                    st.drag_origin_tick = Some(cur.start.0);
                                 }
+                                Phase::Move | Phase::Up if !d.cancelled() => {
+                                    let origin = if d.phase == Phase::Up {
+                                        st.drag_origin_tick.take().unwrap_or(cur.start.0)
+                                    } else {
+                                        st.drag_origin_tick.unwrap_or(cur.start.0)
+                                    };
+                                    let raw = (origin + dx_ticks)
+                                        .clamp(0, cur.end.0 - CANONICAL_PPQ);
+                                    let snapped = if tx.mods().alt {
+                                        ScoreTick(raw)
+                                    } else {
+                                        let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
+                                        ScoreTick(((raw + bar / 2) / bar) * bar)
+                                    };
+                                    if snapped < cur.end {
+                                        st.set_loop_span(Some(TickSpan {
+                                            start: snapped,
+                                            end: cur.end,
+                                        }));
+                                    }
+                                }
+                                Phase::Up => {
+                                    st.drag_origin_tick = None;
+                                }
+                                Phase::Move => {}
                             }
                         }
                     }),
@@ -714,7 +805,7 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                     .radius(2.0)
                     .fill(theme::playhead())
                     .cursor(Cursor::ResizeColumn)
-                    .help("Drag to adjust loop end")
+                    .help("Drag to adjust loop end (Alt for unsnapped)")
                     .absolute((lx1 - 4.0).clamp(0.0, timeline_w - 8.0), 0.0)
                     .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
                         if let Some(cur) = st.loop_span {
@@ -722,62 +813,39 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                             let dx_ticks = ((d.dx as f64 / ov.px_per_beat.max(1e-6))
                                 * CANONICAL_PPQ as f64)
                                 .round() as i64;
-                            if d.phase == Phase::Down {
-                                d.data = cur.end.0 as f32;
-                            } else if !d.cancelled() {
-                                let raw = (d.data as i64 + dx_ticks)
-                                    .clamp(cur.start.0 + CANONICAL_PPQ, st.total_ticks().0);
-                                let snapped = if tx.mods().alt {
-                                    ScoreTick(raw)
-                                } else {
-                                    let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
-                                    ScoreTick(((raw + bar / 2) / bar) * bar)
-                                };
-                                if snapped > cur.start {
-                                    st.set_loop_span(Some(TickSpan {
-                                        start: cur.start,
-                                        end: snapped,
-                                    }));
+                            match d.phase {
+                                Phase::Down => {
+                                    st.drag_origin_tick = Some(cur.end.0);
                                 }
+                                Phase::Move | Phase::Up if !d.cancelled() => {
+                                    let origin = if d.phase == Phase::Up {
+                                        st.drag_origin_tick.take().unwrap_or(cur.end.0)
+                                    } else {
+                                        st.drag_origin_tick.unwrap_or(cur.end.0)
+                                    };
+                                    let raw = (origin + dx_ticks)
+                                        .clamp(cur.start.0 + CANONICAL_PPQ, st.total_ticks().0);
+                                    let snapped = if tx.mods().alt {
+                                        ScoreTick(raw)
+                                    } else {
+                                        let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
+                                        ScoreTick(((raw + bar / 2) / bar) * bar)
+                                    };
+                                    if snapped > cur.start {
+                                        st.set_loop_span(Some(TickSpan {
+                                            start: cur.start,
+                                            end: snapped,
+                                        }));
+                                    }
+                                }
+                                Phase::Up => {
+                                    st.drag_origin_tick = None;
+                                }
+                                Phase::Move => {}
                             }
                         }
                     }),
             );
-    }
-
-    // Visible draggable Viewport Bracket on Song Map whenever zoomed in (`zoom > 1.0`)!
-    if !geom.is_fit() {
-        let bx0 = overview_geom
-            .beat_to_x(geom.scroll_beat)
-            .clamp(0.0, (timeline_w - 18.0).max(0.0));
-        let bx1 = overview_geom
-            .beat_to_x(geom.scroll_beat + geom.visible_beats())
-            .clamp(bx0 + 18.0, timeline_w);
-        let bw = (bx1 - bx0).max(18.0);
-        let init_scroll = geom.scroll_beat;
-        sec_strip = sec_strip.child(
-            el().key("arr-songmap-viewport-bracket")
-                .size(bw, sec_h - 2.0)
-                .radius(5.0)
-                .fill(theme::accent_fill().alpha(0.24))
-                .border(2.0, theme::accent())
-                .cursor(Cursor::Grab)
-                .help("Drag to pan zoomed timeline viewport")
-                .absolute(bx0, 1.0)
-                .on_drag(move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| {
-                    let ov = st.overview_geometry_for(timeline_w);
-                    match d.phase {
-                        Phase::Down => {
-                            d.data = init_scroll as f32;
-                        }
-                        Phase::Move => {
-                            let delta_beats = (d.dx as f64) / ov.px_per_beat.max(1e-6);
-                            st.set_arrangement_scroll_beat(d.data as f64 + delta_beats, true);
-                        }
-                        Phase::Up => {}
-                    }
-                }),
-        );
     }
 
     sec_strip = sec_strip.child(
@@ -1021,17 +1089,21 @@ fn arrangement_lanes(s: &DeskState, f: &ArrangementFrame, groups: &[crate::state
             handle_timeline_magnify(st, e, lane_hdr_w)
         });
 
+    let audibilities = s.track_audibilities();
+    let any_solo = s.strips.iter().any(|st| st.solo);
     for group in groups {
         // Rules A & B: Only non-`master` buses with 2+ tracks form collapsible folder groups!
         // Single-track buses and direct-to-`master` tracks render directly at top level.
         let is_folder = group.is_collapsible_folder();
         let collapsed = is_folder && s.collapsed_buses.contains(&group.bus_id);
         if is_folder {
-            lanes_col = folder_group_rows(lanes_col, s, f, group, collapsed);
+            lanes_col =
+                folder_group_rows(lanes_col, s, f, group, collapsed, &audibilities, any_solo);
         }
         if !collapsed {
             for &ti in &group.track_indices {
-                lanes_col = track_lane_rows(lanes_col, s, f, group, is_folder, ti);
+                let is_audible = audibilities.get(ti).copied().unwrap_or(true);
+                lanes_col = track_lane_rows(lanes_col, s, f, group, is_folder, ti, is_audible);
             }
         }
     }
@@ -1055,6 +1127,8 @@ fn folder_group_rows(
     f: &ArrangementFrame,
     group: &crate::state::BusGroup,
     collapsed: bool,
+    audibilities: &[bool],
+    any_solo: bool,
 ) -> El {
     let ArrangementFrame {
         content_w,
@@ -1067,6 +1141,11 @@ fn folder_group_rows(
 
     let group_color = theme::bus_hue(group.color_idx);
     let group_dim = theme::bus_hue_dim(group.color_idx);
+    let grp_audible = group
+        .track_indices
+        .iter()
+        .any(|&ti| audibilities.get(ti).copied().unwrap_or(true));
+    let grp_dimmed = group.mute || (any_solo && !grp_audible);
 
     let bus_id_toggle = group.bus_id.clone();
     let bus_id_mute = group.bus_id.clone();
@@ -1107,17 +1186,24 @@ fn folder_group_rows(
         .child(
             el().size(4.0, (row_h - 12.0).max(12.0))
                 .radius(2.0)
-                .fill(if group.mute { group_dim } else { group_color }),
+                .fill(if grp_dimmed { group_dim } else { group_color }),
         )
         .child(control_text(
             if collapsed { "▸" } else { "▾" },
             theme::dim(),
         ))
         .child(
-            body_bold(&group_label, theme::text())
-                .min_w(0.0)
-                .truncate()
-                .help_when_truncated(&group_label),
+            body_bold(
+                &group_label,
+                if grp_dimmed {
+                    theme::faint()
+                } else {
+                    theme::text()
+                },
+            )
+            .min_w(0.0)
+            .truncate()
+            .help_when_truncated(&group_label),
         );
 
     let group_meter = if let Some(bi) = group.bus_strip_idx
@@ -1215,7 +1301,7 @@ fn folder_group_rows(
             row_h,
             group_color,
             group_dim,
-            group.mute,
+            grp_dimmed,
             false,
             true,
             grp_is_drum,
@@ -1229,7 +1315,7 @@ fn folder_group_rows(
             row_h,
             group_color,
             group_dim,
-            group.mute,
+            grp_dimmed,
         )
     };
 
@@ -1271,6 +1357,7 @@ fn track_lane_rows(
     group: &crate::state::BusGroup,
     is_folder: bool,
     ti: usize,
+    is_audible: bool,
 ) -> El {
     let ArrangementFrame {
         content_w,
@@ -1290,6 +1377,8 @@ fn track_lane_rows(
     let selected = s.selected_track == ti;
     // Strips list the tracks first, in topology order.
     let strip_muted = s.strips.get(ti).is_some_and(|strip| strip.mute);
+    let score_muted = s.is_track_score_muted(ti);
+    let dimmed = !is_audible || strip_muted || score_muted;
     let frozen = s.freeze_status_for(&tr.track_id) == FreezeStatus::Frozen;
     let track_col = if is_folder {
         group_color
@@ -1301,9 +1390,15 @@ fn track_lane_rows(
     } else {
         theme::track_dim(ti)
     };
-    let indent = if is_folder { 12.0 } else { 0.0 };
+    let indent = if is_folder { 8.0 } else { 0.0 };
     let this_h = s.lane_height_for(&tr.track_id, track_h);
-    let track_tip = if !is_folder && tr.output_bus != "master" {
+    let two_row = this_h >= 40.0;
+    let track_tip = if !is_audible && !strip_muted {
+        format!(
+            "{} (silenced by bus mute or another track's solo · double-click to open in Sketch)",
+            tr.track_id
+        )
+    } else if !is_folder && tr.output_bus != "master" {
         format!(
             "Select {} (bus: {} · double-click to open in Sketch)",
             tr.track_id, group.display_name
@@ -1328,15 +1423,16 @@ fn track_lane_rows(
         )
     });
 
-    // Siblings: [name select button] [~N auto pill] [meter] [M] [S] — zero nested pressables!
+    // Row 1: [name select button (guaranteed >= 96px at 1280px)] [score mute 24x24] [M] [S]
+    // Zero nested pressables!
     let name_btn = row()
         .key(format!("lane-sel-{ti}"))
         .grow(1.0)
         .min_w(0.0)
-        .h((this_h - 6.0).max(20.0))
-        .pl(6.0 + indent)
-        .pr(4.0)
-        .gap(6.0)
+        .h(24.0)
+        .pl(4.0 + indent)
+        .pr(2.0)
+        .gap(5.0)
         .items_center()
         .radius(5.0)
         .hover(theme::hover())
@@ -1349,40 +1445,44 @@ fn track_lane_rows(
             st.open_sketch_on_selection();
         })
         .child(
-            el().size(3.5, (this_h - 14.0).max(12.0))
+            el().key(format!("lane-bar-{ti}"))
+                .size(3.5, 16.0)
                 .radius(2.0)
-                .fill(if strip_muted { track_dim } else { track_col }),
+                .fill(if dimmed { track_dim } else { track_col }),
         )
         .child(
             body_bold(
                 &tr.track_id,
-                if selected {
+                if dimmed {
+                    theme::faint()
+                } else if selected {
                     theme::text()
                 } else {
                     theme::dim()
                 },
             )
+            .key(format!("lane-name-{ti}"))
             .min_w(0.0)
             .truncate()
             .help_when_truncated(&tr.track_id),
-        )
-        .children(frozen.then(|| tag("Frozen", theme::frozen_fill(), theme::frozen())));
+        );
 
+    let meter_gap = if two_row { 2.0 } else { 1.0 };
+    let meter_h = 8.0 + meter_gap;
     let stereo_meter = if let (Some(bl), Some(br)) = (s.live.lane_l.get(ti), s.live.lane_r.get(ti))
     {
         col()
-            .size(lane_meter_w, 10.0)
-            .gap(2.0)
+            .size(lane_meter_w, meter_h)
+            .gap(meter_gap)
             .child(bl.horizontal_el(lane_meter_w, 4.0, theme::well()))
             .child(br.horizontal_el(lane_meter_w, 4.0, theme::well()))
     } else {
-        el().size(lane_meter_w, 10.0)
+        el().size(lane_meter_w, meter_h)
     };
 
-    let score_muted = s.is_track_score_muted(ti);
     let score_mute_btn = el()
         .key(format!("lane-score-mute-{ti}"))
-        .size(20.0, 20.0)
+        .size(24.0, 24.0)
         .center()
         .radius(4.0)
         .fill(if score_muted {
@@ -1400,6 +1500,7 @@ fn track_lane_rows(
         )
         .hover(theme::hover())
         .press(theme::press())
+        .hover_alone()
         .cursor(Cursor::Default)
         .help(if score_muted {
             format!(
@@ -1453,7 +1554,7 @@ fn track_lane_rows(
             )
         };
         el().key(format!("lane-vocal-badge-{ti}"))
-            .h(20.0)
+            .h(18.0)
             .px(5.0)
             .center()
             .radius(4.0)
@@ -1468,6 +1569,7 @@ fn track_lane_rows(
             )
             .hover(theme::hover())
             .press(theme::press())
+            .hover_alone()
             .cursor(Cursor::Default)
             .help(tip)
             .on_press(move |st: &mut DeskState| {
@@ -1480,6 +1582,55 @@ fn track_lane_rows(
             })
             .child(meta_bold(if missing > 0 { "♪!" } else { "♪" }, badge_fg))
     });
+
+    let top_controls = row()
+        .items_center()
+        .gap(3.0)
+        .child(score_mute_btn)
+        .child(
+            ms_toggle(format!("lane-M-{ti}"), true, strip_muted, &tr.track_id)
+                .on_press(move |st: &mut DeskState| st.toggle_mute(ti)),
+        )
+        .child(
+            ms_toggle(format!("lane-S-{ti}"), false, tr.solo, &tr.track_id)
+                .on_press(move |st: &mut DeskState| st.toggle_solo(ti)),
+        );
+
+    let top_row = row()
+        .w((lane_hdr_w - 10.0).max(80.0))
+        .h(24.0)
+        .gap(4.0)
+        .items_center()
+        .justify_between()
+        .child(name_btn)
+        .child(top_controls);
+
+    let sub_strip = if two_row {
+        let badges = row()
+            .items_center()
+            .gap(4.0)
+            .min_w(0.0)
+            .children(frozen.then(|| tag("Frozen", theme::frozen_fill(), theme::frozen())))
+            .children(vocal_pill)
+            .children(tr_auto_pill);
+        row()
+            .w((lane_hdr_w - 10.0).max(80.0))
+            .h((this_h - 28.0).clamp(12.0, 20.0))
+            .pl(4.0 + indent)
+            .gap(4.0)
+            .items_center()
+            .justify_between()
+            .child(badges)
+            .child(stereo_meter)
+    } else {
+        row()
+            .w((lane_hdr_w - 10.0).max(80.0))
+            .h(meter_h)
+            .pl(4.0 + indent)
+            .items_center()
+            .justify_end()
+            .child(stereo_meter)
+    };
 
     let lane_header = el()
         .key(format!("lane-hdr-{ti}"))
@@ -1498,31 +1649,15 @@ fn track_lane_rows(
             },
         )
         .radius(5.0)
+        .clip_rounded(5.0)
         .child(
-            row()
+            col()
                 .size(lane_hdr_w, this_h)
-                .px(6.0)
-                .gap(4.0)
-                .items_center()
+                .px(5.0)
+                .py(if two_row { 3.0 } else { 1.0 })
                 .justify_between()
-                .child(name_btn)
-                .children(vocal_pill)
-                .children(tr_auto_pill)
-                .child(
-                    row()
-                        .items_center()
-                        .gap(4.0)
-                        .child(stereo_meter)
-                        .child(score_mute_btn)
-                        .child(
-                            ms_toggle(format!("lane-M-{ti}"), true, strip_muted, &tr.track_id)
-                                .on_press(move |st: &mut DeskState| st.toggle_mute(ti)),
-                        )
-                        .child(
-                            ms_toggle(format!("lane-S-{ti}"), false, tr.solo, &tr.track_id)
-                                .on_press(move |st: &mut DeskState| st.toggle_solo(ti)),
-                        ),
-                ),
+                .child(top_row)
+                .child(sub_strip),
         )
         .child(lane_bottom_resize_handle(
             format!("lane-resize-{ti}"),
@@ -1541,7 +1676,7 @@ fn track_lane_rows(
         this_h,
         track_col,
         track_dim,
-        strip_muted || score_muted,
+        dimmed,
         selected,
         false,
         lane_is_drum,
@@ -1636,8 +1771,6 @@ fn arrangement_hscroll(s: &DeskState, f: &ArrangementFrame) -> Option<El> {
         let max_thumb_x = (timeline_w - thumb_w).max(0.0);
         let thumb_x =
             ((geom.scroll_beat / max_scroll) as f32 * max_thumb_x).clamp(0.0, max_thumb_x);
-        let ph_overview_x = ((s.playhead_beat() / total_b) as f32 * timeline_w)
-            .clamp(0.0, (timeline_w - 2.0).max(0.0));
         let init_scroll_beat = geom.scroll_beat;
 
         let track = el()
@@ -1693,7 +1826,8 @@ fn arrangement_hscroll(s: &DeskState, f: &ArrangementFrame) -> Option<El> {
                 el().key("arr-hscroll-ph")
                     .size(2.0, hscroll_h)
                     .fill(theme::playhead())
-                    .absolute(ph_overview_x, 0.0),
+                    .absolute(0.0, 0.0)
+                    .live_offset(&s.live.overview_playhead),
             );
 
         row()
@@ -2049,16 +2183,21 @@ fn lane_timeline_body(
                         .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
                             let g = st.timeline_geometry_for(0.0, timeline_w);
                             match d.phase {
-                                Phase::Down => d.data = init_start as f32,
+                                Phase::Down => st.drag_origin_tick = Some(init_start),
                                 Phase::Move | Phase::Up if !d.cancelled() => {
                                     let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
                                     let dx_ticks = ((d.dx as f64 / g.px_per_beat.max(1e-6))
                                         * CANONICAL_PPQ as f64)
                                         .round()
                                         as i64;
+                                    let origin = if d.phase == Phase::Up {
+                                        st.drag_origin_tick.take().unwrap_or(init_start)
+                                    } else {
+                                        st.drag_origin_tick.unwrap_or(init_start)
+                                    };
                                     let cur_end = st.sketch.span.end.0;
                                     let raw =
-                                        (d.data as i64 + dx_ticks).clamp(0, (cur_end - bar).max(0));
+                                        (origin + dx_ticks).clamp(0, (cur_end - bar).max(0));
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
                                     } else {
@@ -2070,6 +2209,9 @@ fn lane_timeline_body(
                                             end: ScoreTick(cur_end),
                                         });
                                     }
+                                }
+                                Phase::Up => {
+                                    st.drag_origin_tick = None;
                                 }
                                 _ => {}
                             }
@@ -2089,16 +2231,21 @@ fn lane_timeline_body(
                         .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
                             let g = st.timeline_geometry_for(0.0, timeline_w);
                             match d.phase {
-                                Phase::Down => d.data = init_end as f32,
+                                Phase::Down => st.drag_origin_tick = Some(init_end),
                                 Phase::Move | Phase::Up if !d.cancelled() => {
                                     let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
                                     let dx_ticks = ((d.dx as f64 / g.px_per_beat.max(1e-6))
                                         * CANONICAL_PPQ as f64)
                                         .round()
                                         as i64;
+                                    let origin = if d.phase == Phase::Up {
+                                        st.drag_origin_tick.take().unwrap_or(init_end)
+                                    } else {
+                                        st.drag_origin_tick.unwrap_or(init_end)
+                                    };
                                     let cur_start = st.sketch.span.start.0;
                                     let total_t = st.total_ticks().0;
-                                    let raw = (d.data as i64 + dx_ticks)
+                                    let raw = (origin + dx_ticks)
                                         .clamp((cur_start + bar).min(total_t), total_t);
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
@@ -2111,6 +2258,9 @@ fn lane_timeline_body(
                                             end: snapped,
                                         });
                                     }
+                                }
+                                Phase::Up => {
+                                    st.drag_origin_tick = None;
                                 }
                                 _ => {}
                             }

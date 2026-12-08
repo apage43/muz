@@ -1,7 +1,9 @@
 //! Hierarchical Library tree state, inline filtering, virtualized row flattening,
 //! focused keyboard navigation model, and distinct active target display helpers.
 
-use crate::library::{EntryHealth, LibraryEntry, is_archive_folder, root_category_label};
+use crate::library::{
+    EntryHealth, LibraryEntry, is_archive_folder, matches_path_query_lower, root_category_label,
+};
 use rune::TextEdit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -208,9 +210,8 @@ impl LibraryTree {
                 self.expanded.insert(node.path.clone());
             }
         }
-        // Prune stale paths no longer present in the tree.
-        self.expanded.retain(|p| self.by_path.contains_key(p));
-        self.known_folders.retain(|p| self.by_path.contains_key(p));
+        // Keep `known_folders` and `expanded` intact across transient parse breaks so
+        // user expansion choices survive temporary edits; only prune transient filter collapses.
         self.filter_collapsed
             .retain(|p| self.by_path.contains_key(p));
 
@@ -227,10 +228,12 @@ impl LibraryTree {
         self.bump_version();
     }
 
-    /// Expand all ancestors of `path` so the newly active piece is visible, and focus it.
-    pub fn reveal(&mut self, path: &Path) {
+    /// Expand all ancestors of `path` so the target is visible, optionally moving keyboard focus
+    /// (skipped when the user moved their tree cursor during an async compile).
+    /// Returns the row key to scroll into view when present in the tree.
+    pub fn reveal_entry(&mut self, path: &Path, move_focus: bool) -> Option<String> {
         if !self.by_path.contains_key(path) {
-            return;
+            return None;
         }
         self.last_revealed_active = Some(path.to_path_buf());
         self.expand_ancestors_of(path);
@@ -238,8 +241,16 @@ impl LibraryTree {
         if self.is_filtering() && !self.visible.iter().any(|r| r.path == path) {
             self.clear_filter();
         }
-        self.focused_path = Some(path.to_path_buf());
+        if move_focus || self.focused_path.is_none() {
+            self.focused_path = Some(path.to_path_buf());
+        }
         self.bump_version();
+        Some(row_key_for_path(path))
+    }
+
+    /// Expand all ancestors of `path` so the newly active piece is visible, and focus it.
+    pub fn reveal(&mut self, path: &Path) {
+        let _ = self.reveal_entry(path, true);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -295,15 +306,10 @@ impl LibraryTree {
     pub fn refilter(&mut self) {
         self.filter_collapsed.clear();
         self.recompute_visible();
-        let query = self.filter.text.to_ascii_lowercase();
-        let terms: Vec<_> = query
-            .split(|c: char| c.is_whitespace() || c == '/')
-            .filter(|term| !term.is_empty())
-            .collect();
+        let query = self.filter.text.trim().to_ascii_lowercase();
+        let terms: Vec<&str> = query.split_whitespace().collect();
         let matches = |row: &VisibleTreeRow| {
-            terms
-                .iter()
-                .all(|term| self.nodes[row.node_idx].search_text.contains(term))
+            matches_path_query_lower(&self.nodes[row.node_idx].search_text, &terms)
         };
         self.focused_path = self
             .visible
@@ -604,16 +610,13 @@ impl LibraryTree {
         }
 
         let q = self.filter.text.trim().to_ascii_lowercase();
-        let terms: Vec<&str> = q
-            .split(|c: char| c.is_whitespace() || c == '/')
-            .filter(|t| !t.is_empty())
-            .collect();
+        let terms: Vec<&str> = q.split_whitespace().collect();
 
         let mut include = vec![terms.is_empty(); self.nodes.len()];
         if !terms.is_empty() {
             for idx in (0..self.nodes.len()).rev() {
                 let node = &self.nodes[idx];
-                include[idx] |= terms.iter().all(|t| node.search_text.contains(t));
+                include[idx] |= matches_path_query_lower(&node.search_text, &terms);
                 if include[idx]
                     && let Some(parent) = node.parent
                 {
@@ -789,6 +792,27 @@ fn append_search_term(dst: &mut String, extra: &str) {
         }
         dst.push_str(&lower);
     }
+}
+
+/// Middle-truncate long `.mz` filenames so trailing variant suffixes (e.g. `_v3.mz`,
+/// `_mix_b.mz`) remain legible in narrow Library drawer widths.
+pub fn middle_truncate_filename(name: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= max_chars || max_chars < 8 {
+        return name.to_owned();
+    }
+    // Prefer preserving from the last `_` or `-` variant separator when it fits cleanly.
+    let max_tail = ((max_chars * 2) / 3).min(max_chars.saturating_sub(4));
+    let tail_len = chars
+        .iter()
+        .rposition(|&c| c == '_' || c == '-')
+        .map(|pos| chars.len() - pos)
+        .filter(|&len| len >= 5 && len <= max_tail)
+        .unwrap_or_else(|| (max_chars / 2).clamp(6, 10).min(max_tail));
+    let head_len = max_chars.saturating_sub(tail_len + 1).max(2);
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    format!("{head}…{tail}")
 }
 
 /// Open `path` unless it is already the active target and no piece switch is currently loading.
