@@ -410,6 +410,55 @@ pub enum SourceTab {
     Changes,
 }
 
+/// Active tab inside the Diagnostics & Gates popover.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiagnosticsTab {
+    #[default]
+    Diagnostics,
+    Gates,
+}
+
+/// Active tab inside the left Library drawer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LibraryTab {
+    #[default]
+    Pieces,
+    Renders,
+}
+
+/// Plain-English musician explanation for why a track or bus cannot be frozen.
+pub fn freeze_reject_reason_text(reason: &FreezeRejectReason) -> String {
+    match reason {
+        FreezeRejectReason::UnknownStrip => {
+            "This strip is no longer in the active mix.".to_owned()
+        }
+        FreezeRejectReason::MasterNotFreezable => {
+            "Master cannot be frozen — switch to Bounce for a full-piece cached render.".to_owned()
+        }
+        FreezeRejectReason::EmptyBus => {
+            "Cannot freeze an empty bus with no routed inputs.".to_owned()
+        }
+        FreezeRejectReason::NoFreezeCut => {
+            "This strip has no audio output stage to freeze.".to_owned()
+        }
+        FreezeRejectReason::ExternalSidechainTap {
+            source_track,
+            target_strip,
+        } => format!(
+            "Cannot freeze this bus because {source_track} feeds a sidechain on {target_strip} outside the bus."
+        ),
+        FreezeRejectReason::ExternalSendTap {
+            source_track,
+            target_bus,
+        } => format!(
+            "Cannot freeze this bus because {source_track} has a pre-fader send to {target_bus} outside the bus."
+        ),
+        FreezeRejectReason::CapturedByBus { bus_id } => format!(
+            "Already captured inside frozen bus {bus_id}. Unfreeze {bus_id} to freeze or edit this strip independently."
+        ),
+    }
+}
+
 /// Shared musical selection driving Sketch, Review note anchoring, Flow, and Source jump.
 /// Explicitly separated from `loop_span` / `looping`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1611,6 +1660,8 @@ pub struct ShellView {
     pub show_shortcuts_popup: bool,
     pub show_engine_popover: bool,
     pub show_diagnostics_popover: bool,
+    pub diagnostics_tab: DiagnosticsTab,
+    pub library_tab: LibraryTab,
     pub flow_mode: FlowMode,
     pub flow_sort: FlowSort,
     pub flow_drill: FlowDrill,
@@ -2222,6 +2273,8 @@ impl DeskState {
                 show_shortcuts_popup: false,
                 show_engine_popover: false,
                 show_diagnostics_popover: false,
+                diagnostics_tab: DiagnosticsTab::Diagnostics,
+                library_tab: LibraryTab::Pieces,
                 flow_mode: FlowMode::List,
                 flow_sort: FlowSort::Routing,
                 flow_drill: FlowDrill::Piece,
@@ -5403,6 +5456,24 @@ impl DeskState {
         self.bg_jobs.last_key_value().map(|(_, job)| job)
     }
 
+    pub fn active_bg_job_of_kind(&self, kind: &BgJobKind) -> Option<&BgJobEntry> {
+        self.bg_jobs.values().find(|job| &job.kind == kind)
+    }
+
+    pub fn cancel_bg_job_of_kind(&mut self, kind: &BgJobKind) {
+        self.cancel_bg_job_kind(kind);
+    }
+
+    pub fn toggle_diagnostics_tab(&mut self, tab: DiagnosticsTab) {
+        if self.shell.show_diagnostics_popover && self.shell.diagnostics_tab == tab {
+            self.shell.show_diagnostics_popover = false;
+        } else {
+            self.shell.diagnostics_tab = tab;
+            self.shell.show_diagnostics_popover = true;
+            self.shell.show_engine_popover = false;
+        }
+    }
+
     pub(crate) fn register_bg_job(&mut self, kind: BgJobKind, label: String) -> BgJobEntry {
         self.cancel_bg_job_kind(&kind);
         self.next_bg_job_id += 1;
@@ -6786,6 +6857,55 @@ impl DeskState {
         crate::source_view::reveal_source_line(tx, line_0based);
     }
 
+    /// Open `Stage::Source` at the source location of `self.gates_report.metrics[metric_idx]`,
+    /// scroll to center that line, and close the Diagnostics & Gates popover.
+    pub fn jump_to_gate_metric(&mut self, metric_idx: usize, tx: &mut Tx) {
+        let Some(metric) = self
+            .gates_report
+            .as_ref()
+            .and_then(|r| r.metrics.get(metric_idx))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(raw_file) = metric.source_file.as_ref() else {
+            return;
+        };
+        let line_1based = metric.source_line.unwrap_or(1).max(1);
+        let line_0based = line_1based.saturating_sub(1);
+        let resolved = if self.workspace.sources.contains_key(raw_file) {
+            Some(raw_file.clone())
+        } else {
+            self.resolve_diagnostic_source_path(&raw_file.to_string_lossy())
+        };
+        let display_name = resolved
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .or_else(|| raw_file.file_name().and_then(|n| n.to_str()))
+            .unwrap_or("source")
+            .to_owned();
+        if let Some(path) = resolved {
+            if !self.workspace.sources.contains_key(&path)
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                self.workspace.sources.insert(path.clone(), text);
+                self.source_generation = self.source_generation.wrapping_add(1);
+            }
+            self.shell.source_file_path = Some(path);
+        }
+        self.shell.source_focus_line = Some(line_0based);
+        self.shell.stage = Stage::Source;
+        self.shell.source_tab = SourceTab::Source;
+        self.shell.show_diagnostics_popover = false;
+        self.set_status(format!(
+            "Opened gate {} ({display_name}:{line_1based})",
+            metric.id
+        ));
+        self.sync_live_bindings();
+        crate::source_view::reveal_source_line(tx, line_0based);
+    }
+
     pub fn select_source_file(&mut self, path: PathBuf) {
         self.shell.source_file_path = Some(path);
         self.shell.source_focus_line = None;
@@ -6855,14 +6975,23 @@ impl DeskState {
         self.sync_live_bindings();
     }
 
-    /// Return the active section's matching source line in the currently open `.mz` file
-    /// when `Follow playback` (`source_follow_playhead`) is enabled.
+    /// Return the active sounding provenance line (when playing) or active section's
+    /// matching source line in the currently open `.mz` file when `Follow playback`
+    /// (`source_follow_playhead`) is enabled.
     pub fn active_source_playback_line(&self) -> Option<usize> {
         if !self.shell.source_follow_playhead {
             return None;
         }
+        let (path, src) = self.active_source_entry()?;
+        if self.playing
+            && let Some(line_1based) = self
+                .active_provenance_lines
+                .get(path)
+                .and_then(|lines| lines.first().copied())
+        {
+            return Some(line_1based.saturating_sub(1));
+        }
         let sec = self.active_section()?;
-        let (_, src) = self.active_source_entry()?;
         crate::source_view::find_section_line_in_source(src, &sec.id)
     }
 

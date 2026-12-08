@@ -99,6 +99,38 @@ impl DeskState {
         self.request_bounce(scope, false);
     }
 
+    pub fn active_loop_bounce_scope(&self) -> Option<BounceScope> {
+        self.loop_span
+            .or(self.selection.bars)
+            .map(BounceScope::Loop)
+    }
+
+    pub fn play_bounce_record(&mut self, record_id: u64) {
+        let Some(record) = self
+            .bounce_history
+            .iter()
+            .find(|rec| rec.id == record_id)
+            .cloned()
+        else {
+            return;
+        };
+        if matches!(record.status, BounceStatus::Ready(_))
+            && self.render_play_active
+            && !self.bounce_mix_stale
+            && self
+                .audio_backend
+                .bounce
+                .as_ref()
+                .is_some_and(|active| active.scope == record.scope)
+        {
+            self.play();
+            return;
+        }
+        self.playback_source_mode = PlaybackSourceMode::Bounce;
+        self.dismiss_bounce_prompt();
+        self.request_bounce(record.scope, true);
+    }
+
     fn current_bounce_scope(&self) -> BounceScope {
         if self.looping
             && let Some(span) = self.loop_span

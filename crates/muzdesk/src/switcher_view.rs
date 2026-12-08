@@ -9,17 +9,29 @@ use crate::library_tree::{
     LIBRARY_FILTER_KEY, LIBRARY_ROWS_KEY, LIBRARY_TREE_KEY, TREE_ROW_H, TreeNodeKind,
     middle_truncate_filename, open_library_target, row_key_for_path,
 };
-use crate::state::DeskState;
+use crate::state::{BounceScope, BounceStatus, DeskState, LibraryTab};
 use crate::theme;
 use crate::widgets::{
-    body_bold, body_text, close_button, compact_button, control_text, dot, heading_text, link,
-    meta_bold, meta_mono, meta_text, tag,
+    body_bold, body_text, button_disabled, close_button, compact_button, compact_toggle,
+    control_text, dot, heading_text, link, meta_bold, meta_mono, meta_text, tag,
 };
 use rune::{Cursor, Drag, El, GrowthSpec, Phase, ScrollSpec, Tx, col, el, row, text_input};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 const SWITCHER_ROW_H: f32 = 48.0;
+
+fn format_bounce_duration(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "—".to_owned();
+    }
+    if secs >= 60.0 {
+        let total = secs.round() as u64;
+        format!("{}:{:02}", total / 60, total % 60)
+    } else {
+        format!("{secs:.1}s")
+    }
+}
 
 fn failed_targets_version(s: &DeskState) -> u64 {
     let mut keys: Vec<_> = s.failed_library_targets.iter().collect();
@@ -134,151 +146,376 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 ),
         );
 
-    let filter_input = text_input(&s.library.tree.filter, theme::type_control())
-        .key(LIBRARY_FILTER_KEY)
-        .label("Filter library")
-        .single_line()
-        .w_full()
-        .min_w(0.0)
-        .grow(1.0)
-        .placeholder("Filter pieces & folders…", theme::faint())
-        .color(theme::text())
-        .on_edit(|st: &mut DeskState| &mut st.library.tree.filter)
-        .on_input_change(|st: &mut DeskState, _| st.library.tree.refilter())
-        .on_input_key(on_library_filter_key)
-        .on_submit(submit_library_filter);
-
-    let filter_bar = row()
-        .key("lib-filter-bar")
+    let renders_count = s.bounce_history.len();
+    let renders_tab_lbl = if renders_count > 0 {
+        format!("Renders ({renders_count})")
+    } else {
+        "Renders".to_owned()
+    };
+    let drawer_tabs = row()
+        .key("lib-drawer-tabs")
         .w(inner_w)
-        .h(30.0)
-        .px(6.0)
         .gap(4.0)
         .items_center()
-        .radius(6.0)
-        .fill(theme::well())
-        .border(1.0, theme::line_strong())
-        .focus_visible_within_ring(1.5, 0.5, theme::accent())
-        .cursor(Cursor::Text)
-        .help("Filter Library tree by filename or folder (↓ to navigate tree, Esc to clear)")
-        .child(filter_input)
-        .children(s.library.tree.is_filtering().then(|| {
-            el().key("lib-filter-clear")
-                .size(24.0, 24.0)
-                .radius(4.0)
-                .center()
+        .child(
+            compact_toggle(
+                "lib-tab-pieces",
+                "Pieces",
+                s.shell.library_tab == LibraryTab::Pieces,
+                "Browse .mz pieces and project folders",
+            )
+            .grow(1.0)
+            .on_press(|st: &mut DeskState| st.shell.library_tab = LibraryTab::Pieces),
+        )
+        .child(
+            compact_toggle(
+                "lib-tab-renders",
+                renders_tab_lbl,
+                s.shell.library_tab == LibraryTab::Renders,
+                "View bounce render history and start piece or loop bounces",
+            )
+            .grow(1.0)
+            .on_press(|st: &mut DeskState| st.shell.library_tab = LibraryTab::Renders),
+        );
+
+    let inner_col = match s.shell.library_tab {
+        LibraryTab::Pieces => {
+            let filter_input = text_input(&s.library.tree.filter, theme::type_control())
+                .key(LIBRARY_FILTER_KEY)
+                .label("Filter library")
+                .single_line()
+                .w_full()
+                .min_w(0.0)
+                .grow(1.0)
+                .placeholder("Filter pieces & folders…", theme::faint())
+                .color(theme::text())
+                .on_edit(|st: &mut DeskState| &mut st.library.tree.filter)
+                .on_input_change(|st: &mut DeskState, _| st.library.tree.refilter())
+                .on_input_key(on_library_filter_key)
+                .on_submit(submit_library_filter);
+
+            let filter_bar = row()
+                .key("lib-filter-bar")
+                .w(inner_w)
+                .h(30.0)
+                .px(6.0)
+                .gap(4.0)
+                .items_center()
+                .radius(6.0)
+                .fill(theme::well())
+                .border(1.0, theme::line_strong())
+                .focus_visible_within_ring(1.5, 0.5, theme::accent())
+                .cursor(Cursor::Text)
+                .help("Filter Library tree by filename or folder (↓ to navigate tree, Esc to clear)")
+                .child(filter_input)
+                .children(s.library.tree.is_filtering().then(|| {
+                    el().key("lib-filter-clear")
+                        .size(24.0, 24.0)
+                        .radius(4.0)
+                        .center()
+                        .hover(theme::hover())
+                        .press(theme::press())
+                        .hover_alone()
+                        .cursor(Cursor::Default)
+                        .help("Clear library filter")
+                        .on_press(|st: &mut DeskState| st.library.tree.clear_filter())
+                        .child(meta_bold("×", theme::dim()))
+                }));
+
+            let visible_len = s.library.tree.visible_rows().len();
+            let failed_ver = failed_targets_version(s);
+            let tree_content = if s.library.tree.is_empty() {
+                if s.library_scanning {
+                    row()
+                        .key("lib-scanning-notice")
+                        .w(inner_w)
+                        .px(6.0)
+                        .py(8.0)
+                        .gap(6.0)
+                        .items_center()
+                        .child(dot(6.0, theme::accent()))
+                        .child(body_text("Scanning library…", theme::accent()))
+                } else {
+                    el().w(inner_w)
+                        .px(6.0)
+                        .py(8.0)
+                        .child(body_text("No .mz pieces discovered.", theme::faint()))
+                }
+            } else if visible_len == 0 {
+                col()
+                    .w(inner_w)
+                    .px(6.0)
+                    .py(8.0)
+                    .gap(6.0)
+                    .child(body_text("No matching items.", theme::dim()))
+                    .child(
+                        link("lib-filter-reset", "Clear filter", "Show all library items")
+                            .on_press(|st: &mut DeskState| st.library.tree.clear_filter()),
+                    )
+            } else {
+                col()
+                    .key(LIBRARY_ROWS_KEY)
+                    .w(inner_w)
+                    .growth(GrowthSpec::default())
+                    .virtual_rows_version((
+                        s.library.tree.version(),
+                        s.library.active_path.as_deref(),
+                        s.pending_switch_target.as_deref(),
+                        s.library.tree_focused,
+                        s.playing,
+                        compact,
+                        inner_w.to_bits(),
+                        s.library_scanning,
+                        failed_ver,
+                    ))
+                    .virtual_rows(
+                        visible_len,
+                        TREE_ROW_H,
+                        |st: &DeskState, row_i| {
+                            st.library
+                                .tree
+                                .visible_rows()
+                                .get(row_i)
+                                .map(|r| r.row_key.as_str())
+                                .unwrap_or("")
+                                .into()
+                        },
+                        move |st: &DeskState, row_i| build_tree_row(st, row_i, inner_w, compact),
+                    )
+            };
+
+            let tree_scroll = col()
+                .key(LIBRARY_TREE_KEY)
+                .w(inner_w)
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .clip_rounded(4.0)
+                .focusable(true)
+                .focus_ring(1.5, -1.0, theme::accent())
+                .on_key(on_library_tree_key)
+                .child(tree_content);
+
+            let quick_switch = row()
+                .key("lib-open-switcher")
+                .w(inner_w)
+                .h(28.0)
+                .px(10.0)
+                .radius(6.0)
+                .justify_between()
+                .items_center()
+                .fill(theme::raised())
+                .border(1.0, theme::line_strong())
                 .hover(theme::hover())
                 .press(theme::press())
-                .hover_alone()
                 .cursor(Cursor::Default)
-                .help("Clear library filter")
-                .on_press(|st: &mut DeskState| st.library.tree.clear_filter())
-                .child(meta_bold("×", theme::dim()))
-        }));
+                .help("Search and switch pieces")
+                .help_keys(["Ctrl", "K"])
+                .on_press(|st: &mut DeskState| st.library.open_picker())
+                .child(control_text("Search pieces…", theme::dim()))
+                .child(meta_mono("Ctrl+K", theme::faint()));
 
-    let visible_len = s.library.tree.visible_rows().len();
-    let failed_ver = failed_targets_version(s);
-    let tree_content = if s.library.tree.is_empty() {
-        if s.library_scanning {
-            row()
-                .key("lib-scanning-notice")
-                .w(inner_w)
-                .px(6.0)
-                .py(8.0)
-                .gap(6.0)
-                .items_center()
-                .child(dot(6.0, theme::accent()))
-                .child(body_text("Scanning library…", theme::accent()))
-        } else {
-            el().w(inner_w)
-                .px(6.0)
-                .py(8.0)
-                .child(body_text("No .mz pieces discovered.", theme::faint()))
+            col()
+                .size(w, h)
+                .padding(pad)
+                .gap(7.0)
+                .child(title_row)
+                .child(drawer_tabs)
+                .child(filter_bar)
+                .child(tree_scroll)
+                .child(quick_switch)
         }
-    } else if visible_len == 0 {
-        col()
-            .w(inner_w)
-            .px(6.0)
-            .py(8.0)
-            .gap(6.0)
-            .child(body_text("No matching items.", theme::dim()))
-            .child(
-                link("lib-filter-reset", "Clear filter", "Show all library items")
-                    .on_press(|st: &mut DeskState| st.library.tree.clear_filter()),
-            )
-    } else {
-        col()
-            .key(LIBRARY_ROWS_KEY)
-            .w(inner_w)
-            .growth(GrowthSpec::default())
-            .virtual_rows_version((
-                s.library.tree.version(),
-                s.library.active_path.as_deref(),
-                s.pending_switch_target.as_deref(),
-                s.library.tree_focused,
-                s.playing,
-                compact,
-                inner_w.to_bits(),
-                s.library_scanning,
-                failed_ver,
-            ))
-            .virtual_rows(
-                visible_len,
-                TREE_ROW_H,
-                |st: &DeskState, row_i| {
-                    st.library
-                        .tree
-                        .visible_rows()
-                        .get(row_i)
-                        .map(|r| r.row_key.as_str())
-                        .unwrap_or("")
-                        .into()
-                },
-                move |st: &DeskState, row_i| build_tree_row(st, row_i, inner_w, compact),
-            )
+        LibraryTab::Renders => {
+            let loop_scope = s.active_loop_bounce_scope();
+            let bounce_loop_btn = if let Some(scope) = loop_scope {
+                compact_button(
+                    "renders-bounce-loop",
+                    if compact { "Loop" } else { "Bounce loop" },
+                    "Render an offline cached bounce of the active loop or bar selection",
+                )
+                .grow(1.0)
+                .on_press(move |st: &mut DeskState| st.start_bounce(scope))
+            } else {
+                button_disabled(
+                    "renders-bounce-loop",
+                    if compact { "Loop" } else { "Bounce loop" },
+                    "Set a loop or select bars on the timeline to bounce a loop",
+                )
+                .h(24.0)
+                .px(6.0)
+                .radius(5.0)
+                .grow(1.0)
+            };
+
+            let actions_row = row()
+                .key("renders-actions")
+                .w(inner_w)
+                .gap(4.0)
+                .items_center()
+                .child(
+                    compact_button(
+                        "renders-bounce-piece",
+                        if compact { "Piece" } else { "Bounce piece" },
+                        "Render an offline cached bounce of the whole piece",
+                    )
+                    .grow(1.0)
+                    .on_press(|st: &mut DeskState| st.start_bounce(BounceScope::WholePiece)),
+                )
+                .child(bounce_loop_btn);
+
+            let mut list = col().w(inner_w).gap(6.0);
+            if s.bounce_history.is_empty() {
+                list = list.child(
+                    col()
+                        .w(inner_w)
+                        .padding(8.0)
+                        .gap(4.0)
+                        .radius(6.0)
+                        .fill(theme::bg())
+                        .border(1.0, theme::line())
+                        .child(body_text("No bounces yet.", theme::dim()))
+                        .child(meta_text(
+                            "Bounce the whole piece or a loop for glitch-free cached playback.",
+                            theme::faint(),
+                        )),
+                );
+            } else {
+                for rec in &s.bounce_history {
+                    let rec_id = rec.id;
+                    let rec_scope = rec.scope;
+                    let scope_lbl = match rec.scope {
+                        BounceScope::WholePiece => "Whole piece".to_owned(),
+                        BounceScope::Loop(span) => {
+                            format!("Loop bars {}", s.format_span_bars(span))
+                        }
+                    };
+                    let dur_lbl = format_bounce_duration(rec.duration_secs);
+                    let (status_tag, action_btn) = match &rec.status {
+                        BounceStatus::Rendering(progress) => {
+                            let pct = (progress * 100.0).clamp(0.0, 100.0).round() as u8;
+                            (
+                                tag(
+                                    format!("Rendering {pct}%"),
+                                    theme::accent_fill(),
+                                    theme::accent(),
+                                ),
+                                compact_button(
+                                    format!("render-cancel-{rec_id}"),
+                                    "Cancel",
+                                    "Cancel this bounce render",
+                                )
+                                .h(22.0)
+                                .px(6.0)
+                                .on_press(move |st: &mut DeskState| st.cancel_bg_job(rec_id)),
+                            )
+                        }
+                        BounceStatus::Ready(_) => (
+                            tag("Ready", theme::ok_fill(), theme::ok()),
+                            compact_button(
+                                format!("render-play-{rec_id}"),
+                                "Play",
+                                "Switch to this cached bounce and start playback",
+                            )
+                            .h(22.0)
+                            .px(7.0)
+                            .on_press(move |st: &mut DeskState| st.play_bounce_record(rec_id)),
+                        ),
+                        BounceStatus::Stale => (
+                            tag("Stale", theme::warn_fill(), theme::warn()),
+                            compact_button(
+                                format!("render-rerun-{rec_id}"),
+                                "Re-render",
+                                "Render a fresh bounce matching the current source and mix",
+                            )
+                            .h(22.0)
+                            .px(6.0)
+                            .on_press(move |st: &mut DeskState| st.start_bounce(rec_scope)),
+                        ),
+                        BounceStatus::Failed(err) => (
+                            tag("Failed", theme::bad_fill(), theme::bad()).help(err.clone()),
+                            compact_button(
+                                format!("render-retry-{rec_id}"),
+                                "Retry",
+                                format!("Retry bounce ({err})"),
+                            )
+                            .h(22.0)
+                            .px(6.0)
+                            .on_press(move |st: &mut DeskState| st.start_bounce(rec_scope)),
+                        ),
+                    };
+
+                    list = list.child(
+                        col()
+                            .key(format!("render-rec-{rec_id}"))
+                            .w(inner_w)
+                            .padding(8.0)
+                            .gap(5.0)
+                            .radius(6.0)
+                            .fill(theme::bg())
+                            .border(1.0, theme::line())
+                            .child(
+                                row()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(4.0)
+                                    .child(
+                                        body_bold(&scope_lbl, theme::text())
+                                            .min_w(0.0)
+                                            .truncate()
+                                            .help_when_truncated(&scope_lbl),
+                                    )
+                                    .child(meta_mono(dur_lbl, theme::faint())),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(4.0)
+                                    .child(
+                                        row()
+                                            .items_center()
+                                            .gap(4.0)
+                                            .min_w(0.0)
+                                            .child(status_tag)
+                                            .children(rec.cached_hit.then(|| {
+                                                tag(
+                                                    "Cached",
+                                                    theme::frozen_fill(),
+                                                    theme::frozen(),
+                                                )
+                                            })),
+                                    )
+                                    .child(action_btn),
+                            ),
+                    );
+                }
+            }
+
+            let renders_scroll = col()
+                .key("renders-history-scroll")
+                .w(inner_w)
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .clip_rounded(4.0)
+                .child(list);
+
+            col()
+                .size(w, h)
+                .padding(pad)
+                .gap(7.0)
+                .child(title_row)
+                .child(drawer_tabs)
+                .child(actions_row)
+                .child(renders_scroll)
+        }
     };
-
-    let tree_scroll = col()
-        .key(LIBRARY_TREE_KEY)
-        .w(inner_w)
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .clip_rounded(4.0)
-        .focusable(true)
-        .focus_ring(1.5, -1.0, theme::accent())
-        .on_key(on_library_tree_key)
-        .child(tree_content);
-
-    let quick_switch = row()
-        .key("lib-open-switcher")
-        .w(inner_w)
-        .h(28.0)
-        .px(10.0)
-        .radius(6.0)
-        .justify_between()
-        .items_center()
-        .fill(theme::raised())
-        .border(1.0, theme::line_strong())
-        .hover(theme::hover())
-        .press(theme::press())
-        .cursor(Cursor::Default)
-        .help("Search and switch pieces")
-        .help_keys(["Ctrl", "K"])
-        .on_press(|st: &mut DeskState| st.library.open_picker())
-        .child(control_text("Search pieces…", theme::dim()))
-        .child(meta_mono("Ctrl+K", theme::faint()));
-
-    let inner_col = col()
-        .size(w, h)
-        .padding(pad)
-        .gap(7.0)
-        .child(title_row)
-        .child(filter_bar)
-        .child(tree_scroll)
-        .child(quick_switch);
 
     let right_splitter = el()
         .key("library-drawer-splitter")

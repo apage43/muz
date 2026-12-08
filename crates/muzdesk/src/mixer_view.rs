@@ -14,13 +14,14 @@
 
 use crate::mix::param_to_norm;
 use crate::state::{
-    DeskState, FlowDrill, FlowMode, FlowSort, FreezeStatus, MixFilter, MixerStripMetrics, Rail,
-    StripInfo, format_pan_short,
+    DeskState, FlowDrill, FlowMode, FlowSort, FreezeRejectReason, FreezeStatus, FreezeTarget,
+    MixFilter, MixerStripMetrics, Rail, StripInfo, format_pan_short, freeze_reject_reason_text,
 };
 use crate::theme;
+use crate::view::playback_source_selector;
 use crate::widgets::{
-    body_bold, body_text, button_ok, close_button, compact_button, compact_toggle, control_text,
-    dot, heading_text, link, meta_bold, meta_mono, meta_text, ms_toggle, tag,
+    body_bold, body_text, button_disabled, button_ok, close_button, compact_button, compact_toggle,
+    control_text, dot, heading_text, link, meta_bold, meta_mono, meta_text, ms_toggle, tag,
 };
 use muz_types::NodeId;
 use rune::{
@@ -157,26 +158,7 @@ pub fn mixer_dock_panel(
             row()
                 .items_center()
                 .gap(if very_tight { 4.0 } else { 6.0 })
-                .child(
-                    compact_toggle(
-                        "mix-render-play",
-                        if s.render_play_active {
-                            if tight { "Live" } else { "Back to live" }
-                        } else if tight {
-                            "Render"
-                        } else {
-                            "Render & Play"
-                        },
-                        s.render_play_active,
-                        if s.render_play_active {
-                            "Stop rendered playback and return to live engine"
-                        } else {
-                            "Render an offline copy in the background for glitch-free listening"
-                        },
-                    )
-                    .px(if tight { 6.0 } else { 9.0 })
-                    .on_press(|st: &mut DeskState| st.start_render_and_play()),
-                )
+                .child(playback_source_selector(s, "mix-src", tight))
                 .child(
                     compact_toggle(
                         "mix-max-btn",
@@ -188,7 +170,7 @@ pub fn mixer_dock_panel(
                         s.shell.dock_maximized,
                         "Toggle full-height Mixer view",
                     )
-                    .px(if tight { 6.0 } else { 9.0 })
+                    .px(if very_tight { 5.0 } else if tight { 6.0 } else { 9.0 })
                     .on_press(|st: &mut DeskState| {
                         st.shell.dock_maximized = !st.shell.dock_maximized;
                         st.sync_live_bindings();
@@ -389,7 +371,8 @@ fn channel_strip_card(
     let inspected =
         s.selected_flow_node == Some(strip.node_id) && s.shell.rail == Some(Rail::Inspector);
     let strip_nid = strip.node_id;
-    let frozen = !strip.is_bus && s.freeze_status_for(&strip.id) == FreezeStatus::Frozen;
+    let frozen = strip.id != "master" && s.freeze_status_for(&strip.id) == FreezeStatus::Frozen;
+    let captured_by = s.frozen_bus_capturing_strip(&strip.id).map(str::to_owned);
 
     let fader_norm = ((strip.gain_db + 60.0) / 66.0).clamp(0.0, 1.0);
     // Exact single-source-of-truth fader height matching `LiveBindings::sync_from_telemetry`!
@@ -431,10 +414,17 @@ fn channel_strip_card(
         .border(1.0, theme::line_strong())
         .clip_rounded(4.0)
         .cursor(Cursor::ResizeRow)
-        .help(format!(
-            "Gain {:+.1} dB (source {:+.1} dB) · drag vertically, Shift for fine, double-click to reset",
-            strip.gain_db, default_gain
-        ))
+        .help(if let Some(bus_id) = &captured_by {
+            format!(
+                "Gain {:+.1} dB — captured by frozen bus {bus_id} (open Inspector to unfreeze & edit)",
+                strip.gain_db
+            )
+        } else {
+            format!(
+                "Gain {:+.1} dB (source {:+.1} dB) · drag vertically, Shift for fine, double-click to reset",
+                strip.gain_db, default_gain
+            )
+        })
         .on_double_press(move |st: &mut DeskState| st.set_strip_gain_db(idx, default_gain, true))
         .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| match d.phase {
             Phase::Down => {
@@ -494,10 +484,16 @@ fn channel_strip_card(
             },
         )
         .cursor(Cursor::ResizeColumn)
-        .help(format!(
-            "Pan {pan_str} (source {}) · drag left/right, Shift for fine, double-click to reset",
-            format_pan_short(default_pan)
-        ))
+        .help(if let Some(bus_id) = &captured_by {
+            format!(
+                "Pan {pan_str} — captured by frozen bus {bus_id} (open Inspector to unfreeze & edit)"
+            )
+        } else {
+            format!(
+                "Pan {pan_str} (source {}) · drag left/right, Shift for fine, double-click to reset",
+                format_pan_short(default_pan)
+            )
+        })
         .on_double_press(move |st: &mut DeskState| st.set_strip_pan(idx, default_pan, true))
         .on_drag(
             move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| match d.phase {
@@ -546,6 +542,12 @@ fn channel_strip_card(
     if metrics.show_device_sublabel {
         name_btn = name_btn.child(if frozen {
             meta_bold("Frozen", theme::frozen())
+        } else if let Some(bus_id) = &captured_by {
+            let lbl = format!("In {bus_id}");
+            meta_bold(&lbl, theme::frozen())
+                .min_w(0.0)
+                .truncate()
+                .help_when_truncated(format!("Captured by frozen bus {bus_id}"))
         } else {
             meta_text(&strip.device_label, theme::faint())
                 .min_w(0.0)
@@ -797,6 +799,35 @@ pub fn flow_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .child(body)
 }
 
+fn hash_freeze_reject(reason: &FreezeRejectReason, h: &mut DefaultHasher) {
+    match reason {
+        FreezeRejectReason::UnknownStrip => 0u8.hash(h),
+        FreezeRejectReason::MasterNotFreezable => 1u8.hash(h),
+        FreezeRejectReason::EmptyBus => 2u8.hash(h),
+        FreezeRejectReason::NoFreezeCut => 3u8.hash(h),
+        FreezeRejectReason::ExternalSidechainTap {
+            source_track,
+            target_strip,
+        } => {
+            4u8.hash(h);
+            source_track.hash(h);
+            target_strip.hash(h);
+        }
+        FreezeRejectReason::ExternalSendTap {
+            source_track,
+            target_bus,
+        } => {
+            5u8.hash(h);
+            source_track.hash(h);
+            target_bus.hash(h);
+        }
+        FreezeRejectReason::CapturedByBus { bus_id } => {
+            6u8.hash(h);
+            bus_id.hash(h);
+        }
+    }
+}
+
 fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let row_h = 36.0_f32;
     let col_hdr_h = 26.0_f32;
@@ -860,20 +891,34 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             strip.mute.hash(&mut ver_hasher);
             strip.solo.hash(&mut ver_hasher);
             ((s.strip_cpu_pct(strip) * 10.0).round() as i32).hash(&mut ver_hasher);
-            if !strip.is_bus {
-                match s.freeze_status_for(&strip.id) {
-                    FreezeStatus::Live => 0u8.hash(&mut ver_hasher),
-                    FreezeStatus::Queued => 1u8.hash(&mut ver_hasher),
-                    FreezeStatus::Freezing(p) => {
-                        2u8.hash(&mut ver_hasher);
-                        p.hash(&mut ver_hasher);
-                    }
-                    FreezeStatus::Frozen => 3u8.hash(&mut ver_hasher),
-                    FreezeStatus::OutOfDate => 4u8.hash(&mut ver_hasher),
-                    FreezeStatus::Failed(msg) => {
-                        5u8.hash(&mut ver_hasher);
-                        msg.hash(&mut ver_hasher);
-                    }
+            s.frozen_bus_capturing_strip(&strip.id).hash(&mut ver_hasher);
+            match s.freeze_status_for(&strip.id) {
+                FreezeStatus::Live => 0u8.hash(&mut ver_hasher),
+                FreezeStatus::Queued => 1u8.hash(&mut ver_hasher),
+                FreezeStatus::Freezing(p) => {
+                    2u8.hash(&mut ver_hasher);
+                    p.hash(&mut ver_hasher);
+                }
+                FreezeStatus::Frozen => 3u8.hash(&mut ver_hasher),
+                FreezeStatus::OutOfDate => 4u8.hash(&mut ver_hasher),
+                FreezeStatus::Failed(msg) => {
+                    5u8.hash(&mut ver_hasher);
+                    msg.hash(&mut ver_hasher);
+                }
+            }
+            let target = if strip.is_bus {
+                FreezeTarget::Bus(strip.id.clone())
+            } else {
+                FreezeTarget::Track(strip.id.clone())
+            };
+            match s.freeze_eligibility(target) {
+                Ok(inputs) => {
+                    0u8.hash(&mut ver_hasher);
+                    inputs.hash(&mut ver_hasher);
+                }
+                Err(reason) => {
+                    1u8.hash(&mut ver_hasher);
+                    hash_freeze_reject(&reason, &mut ver_hasher);
                 }
             }
         }
@@ -911,22 +956,58 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 } else {
                     theme::ok()
                 };
-                let freeze_st = if strip.is_bus {
-                    FreezeStatus::Live
+                let freeze_st = st.freeze_status_for(&strip.id);
+                let captured_by = st.frozen_bus_capturing_strip(&strip.id).map(str::to_owned);
+                let freeze_target = if strip.is_bus {
+                    FreezeTarget::Bus(strip.id.clone())
                 } else {
-                    st.freeze_status_for(&strip.id)
+                    FreezeTarget::Track(strip.id.clone())
                 };
-                let (state_lbl, state_bg, state_fg) = match &freeze_st {
-                    FreezeStatus::Live => ("Live".to_owned(), theme::surface(), theme::dim()),
-                    FreezeStatus::Queued => ("Queued".to_owned(), theme::accent_fill(), theme::text()),
-                    FreezeStatus::Freezing(p) => {
-                        (format!("Freezing {p}%"), theme::accent_fill(), theme::text())
+                let eligibility = st.freeze_eligibility(freeze_target);
+                let (state_lbl, state_bg, state_fg, state_tip) = if let Some(bus_id) = &captured_by
+                {
+                    (
+                        "Captured".to_owned(),
+                        theme::frozen_fill(),
+                        theme::frozen(),
+                        Some(format!("Captured by frozen bus {bus_id}")),
+                    )
+                } else {
+                    match &freeze_st {
+                        FreezeStatus::Live => {
+                            ("Live".to_owned(), theme::surface(), theme::dim(), None)
+                        }
+                        FreezeStatus::Queued => (
+                            "Queued".to_owned(),
+                            theme::accent_fill(),
+                            theme::text(),
+                            None,
+                        ),
+                        FreezeStatus::Freezing(p) => (
+                            format!("Freezing {p}%"),
+                            theme::accent_fill(),
+                            theme::text(),
+                            None,
+                        ),
+                        FreezeStatus::Frozen => (
+                            "Frozen".to_owned(),
+                            theme::frozen_fill(),
+                            theme::frozen(),
+                            None,
+                        ),
+                        FreezeStatus::OutOfDate => (
+                            "Out of date".to_owned(),
+                            theme::warn_fill(),
+                            theme::warn(),
+                            None,
+                        ),
+                        FreezeStatus::Failed(err) => (
+                            "Failed".to_owned(),
+                            theme::bad_fill(),
+                            theme::bad(),
+                            Some(err.clone()),
+                        ),
                     }
-                    FreezeStatus::Frozen => ("Frozen".to_owned(), theme::frozen_fill(), theme::frozen()),
-                    FreezeStatus::OutOfDate => {
-                        ("Out of date".to_owned(), theme::warn_fill(), theme::warn())
-                    }
-                    FreezeStatus::Failed(_) => ("Failed".to_owned(), theme::bad_fill(), theme::bad()),
                 };
 
                 let nid = strip.node_id;
@@ -960,32 +1041,88 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     )
                     .children(strip.is_bus.then(|| tag("Bus", theme::surface(), theme::accent())));
 
-                let freeze_btn = if strip.is_bus {
-                    el().w(78.0)
-                } else {
-                    let (btn_lbl, tip) = match &freeze_st {
-                        FreezeStatus::Frozen => (
-                            "Unfreeze",
-                            "Return this track to live synthesis",
-                        ),
-                        FreezeStatus::Freezing(_) | FreezeStatus::Queued => (
-                            "Cancel",
-                            "Cancel freezing this track",
-                        ),
-                        FreezeStatus::OutOfDate => (
+                let freeze_btn = match &freeze_st {
+                    FreezeStatus::Frozen => compact_button(
+                        format!("fl-freeze-{strip_idx}"),
+                        "Unfreeze",
+                        if strip.is_bus {
+                            "Unfreeze bus and return its captured inputs to live synthesis"
+                        } else {
+                            "Return this track to live synthesis"
+                        },
+                    )
+                    .w(78.0)
+                    .hover_alone()
+                    .on_press(move |state: &mut DeskState| state.toggle_freeze_track(strip_idx)),
+                    FreezeStatus::Freezing(_) | FreezeStatus::Queued => compact_button(
+                        format!("fl-freeze-{strip_idx}"),
+                        "Cancel",
+                        if strip.is_bus {
+                            "Cancel freezing this bus"
+                        } else {
+                            "Cancel freezing this track"
+                        },
+                    )
+                    .w(78.0)
+                    .hover_alone()
+                    .on_press(move |state: &mut DeskState| state.toggle_freeze_track(strip_idx)),
+                    FreezeStatus::OutOfDate => match &eligibility {
+                        Ok(_) => compact_button(
+                            format!("fl-freeze-{strip_idx}"),
                             "Refreeze",
                             "Re-render cached stem to match updated source",
-                        ),
-                        _ => (
-                            "Freeze",
-                            "Render track to cached audio in background (fader, pan, M/S stay live)",
-                        ),
-                    };
-                    compact_button(format!("fl-freeze-{strip_idx}"), btn_lbl, tip)
+                        )
                         .w(78.0)
                         .hover_alone()
-                        .on_press(move |state: &mut DeskState| state.toggle_freeze_track(strip_idx))
+                        .on_press(move |state: &mut DeskState| state.toggle_freeze_track(strip_idx)),
+                        Err(reason) => button_disabled(
+                            format!("fl-freeze-{strip_idx}"),
+                            "Freeze",
+                            freeze_reject_reason_text(reason),
+                        )
+                        .h(24.0)
+                        .w(78.0)
+                        .px(6.0)
+                        .radius(5.0),
+                    },
+                    FreezeStatus::Live | FreezeStatus::Failed(_) => match &eligibility {
+                        Ok(inputs) => {
+                            let tip = if strip.is_bus {
+                                if inputs.is_empty() {
+                                    "Render bus to cached audio in background (fader, pan, M/S stay live)".to_owned()
+                                } else {
+                                    format!(
+                                        "Freeze bus to cached audio, capturing {} input(s): {}",
+                                        inputs.len(),
+                                        inputs.join(", ")
+                                    )
+                                }
+                            } else {
+                                "Render track to cached audio in background (fader, pan, M/S stay live)".to_owned()
+                            };
+                            compact_button(format!("fl-freeze-{strip_idx}"), "Freeze", tip)
+                                .w(78.0)
+                                .hover_alone()
+                                .on_press(move |state: &mut DeskState| {
+                                    state.toggle_freeze_track(strip_idx)
+                                })
+                        }
+                        Err(reason) => button_disabled(
+                            format!("fl-freeze-{strip_idx}"),
+                            "Freeze",
+                            freeze_reject_reason_text(reason),
+                        )
+                        .h(24.0)
+                        .w(78.0)
+                        .px(6.0)
+                        .radius(5.0),
+                    },
                 };
+
+                let mut state_tag = tag(state_lbl, state_bg, state_fg);
+                if let Some(tip) = state_tip {
+                    state_tag = state_tag.help(tip);
+                }
 
                 row()
                     .size(w, row_h)
@@ -1024,7 +1161,7 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         row()
                             .w(state_w)
                             .items_center()
-                            .child(tag(state_lbl, state_bg, state_fg)),
+                            .child(state_tag),
                     )
                     .child(
                         row()
@@ -2646,6 +2783,286 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
 
     let slider_w = (inner_w - 20.0).max(120.0);
     let mut groups_col = col().w(inner_w).gap(10.0);
+
+    // Inline banner when this upstream strip is captured by a frozen bus.
+    if let Some(bus_id) = s.frozen_bus_capturing_strip(&st.id).map(str::to_owned) {
+        let strip_id_unfreeze = st.id.clone();
+        let strip_id_status = st.id.clone();
+        let bus_id_status = bus_id.clone();
+        let bus_id_inspect = bus_id.clone();
+        groups_col = groups_col.child(
+            col()
+                .key(format!("insp-captured-banner-{si}"))
+                .w(inner_w)
+                .padding(10.0)
+                .gap(6.0)
+                .radius(6.0)
+                .fill(theme::frozen_fill())
+                .border(1.0, theme::frozen())
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(6.0)
+                        .child(dot(6.0, theme::frozen()))
+                        .child(
+                            body_bold(format!("Captured by frozen bus {bus_id}"), theme::text())
+                                .min_w(0.0)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    text("Fader, pan, mute, solo, and device edits are locked while this bus is frozen.")
+                        .font(theme::type_meta())
+                        .color(theme::dim())
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(6.0)
+                        .child(
+                            compact_button(
+                                format!("insp-unfreeze-bus-{si}"),
+                                "Unfreeze bus & edit",
+                                format!(
+                                    "Unfreeze {bus_id} so {strip_id_unfreeze} returns to live editing"
+                                ),
+                            )
+                            .on_press(move |state: &mut DeskState| {
+                                if let Err(err) = state.unfreeze_and_apply_upstream_edit(
+                                    &strip_id_unfreeze,
+                                    |st| {
+                                        st.set_status(format!(
+                                            "Unfroze {bus_id_status} — {strip_id_status} is live for editing"
+                                        ));
+                                    },
+                                ) {
+                                    state.set_error(format!(
+                                        "Could not unfreeze {bus_id_status}: {err}"
+                                    ));
+                                }
+                            }),
+                        )
+                        .child(
+                            link(
+                                format!("insp-goto-bus-{si}"),
+                                format!("Inspect {bus_id}"),
+                                format!("Open frozen bus {bus_id} in Inspector"),
+                            )
+                            .on_press(move |state: &mut DeskState| {
+                                if let Some(bus_strip) = state
+                                    .strips
+                                    .iter()
+                                    .find(|s| s.is_bus && s.id == bus_id_inspect)
+                                {
+                                    let nid = bus_strip.node_id;
+                                    state.open_inspector_for_node(nid);
+                                }
+                            }),
+                        ),
+                ),
+        );
+    }
+
+    // Track / Bus Freeze control card + Captured Inputs list (for frozen buses).
+    if st.id != "master" {
+        let freeze_st = s.freeze_status_for(&st.id);
+        let freeze_target = if st.is_bus {
+            FreezeTarget::Bus(st.id.clone())
+        } else {
+            FreezeTarget::Track(st.id.clone())
+        };
+        let eligibility = s.freeze_eligibility(freeze_target);
+        let captured_by_other = s.frozen_bus_capturing_strip(&st.id).is_some();
+
+        let (status_lbl, status_bg, status_fg) = if captured_by_other {
+            ("Captured".to_owned(), theme::frozen_fill(), theme::frozen())
+        } else {
+            match &freeze_st {
+                FreezeStatus::Live => ("Live".to_owned(), theme::surface(), theme::dim()),
+                FreezeStatus::Queued => ("Queued".to_owned(), theme::accent_fill(), theme::text()),
+                FreezeStatus::Freezing(p) => {
+                    (format!("Freezing {p}%"), theme::accent_fill(), theme::text())
+                }
+                FreezeStatus::Frozen => ("Frozen".to_owned(), theme::frozen_fill(), theme::frozen()),
+                FreezeStatus::OutOfDate => {
+                    ("Out of date".to_owned(), theme::warn_fill(), theme::warn())
+                }
+                FreezeStatus::Failed(_) => ("Failed".to_owned(), theme::bad_fill(), theme::bad()),
+            }
+        };
+
+        let freeze_action = match &freeze_st {
+            FreezeStatus::Frozen => compact_button(
+                format!("insp-freeze-btn-{si}"),
+                "Unfreeze",
+                if st.is_bus {
+                    "Unfreeze bus and return its captured inputs to live synthesis"
+                } else {
+                    "Return this track to live synthesis"
+                },
+            )
+            .on_press(move |state: &mut DeskState| state.toggle_freeze_track(si)),
+            FreezeStatus::Freezing(_) | FreezeStatus::Queued => compact_button(
+                format!("insp-freeze-btn-{si}"),
+                "Cancel",
+                "Cancel freezing this strip",
+            )
+            .on_press(move |state: &mut DeskState| state.toggle_freeze_track(si)),
+            FreezeStatus::OutOfDate => match &eligibility {
+                Ok(_) => compact_button(
+                    format!("insp-freeze-btn-{si}"),
+                    "Refreeze",
+                    "Re-render cached stem to match updated source",
+                )
+                .on_press(move |state: &mut DeskState| state.toggle_freeze_track(si)),
+                Err(reason) => button_disabled(
+                    format!("insp-freeze-btn-{si}"),
+                    "Freeze",
+                    freeze_reject_reason_text(reason),
+                )
+                .h(24.0)
+                .px(8.0)
+                .radius(5.0),
+            },
+            FreezeStatus::Live | FreezeStatus::Failed(_) => match &eligibility {
+                Ok(_) => compact_button(
+                    format!("insp-freeze-btn-{si}"),
+                    "Freeze",
+                    if st.is_bus {
+                        "Freeze this bus and all of its upstream inputs to cached audio"
+                    } else {
+                        "Freeze this track to cached audio (fader, pan, M/S stay live)"
+                    },
+                )
+                .on_press(move |state: &mut DeskState| state.toggle_freeze_track(si)),
+                Err(reason) => button_disabled(
+                    format!("insp-freeze-btn-{si}"),
+                    "Freeze",
+                    freeze_reject_reason_text(reason),
+                )
+                .h(24.0)
+                .px(8.0)
+                .radius(5.0),
+            },
+        };
+
+        let mut freeze_card = col()
+            .key(format!("insp-freeze-card-{si}"))
+            .w(inner_w)
+            .padding(10.0)
+            .gap(6.0)
+            .radius(6.0)
+            .fill(theme::bg())
+            .border(
+                1.0,
+                if freeze_st == FreezeStatus::Frozen {
+                    theme::frozen()
+                } else {
+                    theme::line()
+                },
+            )
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(6.0)
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(6.0)
+                            .child(body_bold(
+                                if st.is_bus { "Bus freeze" } else { "Track freeze" },
+                                theme::text(),
+                            ))
+                            .child(tag(status_lbl, status_bg, status_fg)),
+                    )
+                    .child(freeze_action),
+            );
+
+        if st.is_bus {
+            if let Some(frozen_strip) = s.frozen_strips.get(&st.id) {
+                let mut inputs_col = col()
+                    .key(format!("insp-captured-inputs-{si}"))
+                    .w_full()
+                    .gap(4.0)
+                    .child(meta_bold(
+                        format!("Captured inputs ({})", frozen_strip.captured_inputs.len()),
+                        theme::dim(),
+                    ));
+                for (ci, input_id) in frozen_strip.captured_inputs.iter().enumerate() {
+                    let target_id = input_id.clone();
+                    inputs_col = inputs_col.child(
+                        row()
+                            .key(format!("insp-captured-input-{si}-{ci}"))
+                            .w_full()
+                            .px(6.0)
+                            .py(3.0)
+                            .gap(6.0)
+                            .items_center()
+                            .justify_between()
+                            .radius(4.0)
+                            .fill(theme::well())
+                            .border(1.0, theme::line())
+                            .hover(theme::hover())
+                            .press(theme::press())
+                            .cursor(Cursor::Default)
+                            .help(format!("Inspect captured input {input_id}"))
+                            .on_press(move |state: &mut DeskState| {
+                                if let Some(found) =
+                                    state.strips.iter().find(|strip| strip.id == target_id)
+                                {
+                                    let nid = found.node_id;
+                                    state.open_inspector_for_node(nid);
+                                }
+                            })
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(5.0)
+                                    .min_w(0.0)
+                                    .child(dot(5.0, theme::frozen()))
+                                    .child(meta_bold(input_id, theme::text()).truncate()),
+                            )
+                            .child(meta_text("Frozen in bus", theme::faint())),
+                    );
+                }
+                freeze_card = freeze_card.child(inputs_col);
+            } else if !captured_by_other {
+                match &eligibility {
+                    Ok(inputs) if !inputs.is_empty() => {
+                        freeze_card = freeze_card.child(
+                            text(format!("Captures: {}", inputs.join(", ")))
+                                .font(theme::type_meta())
+                                .color(theme::faint())
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        );
+                    }
+                    Err(reason) => {
+                        freeze_card = freeze_card.child(
+                            text(freeze_reject_reason_text(reason))
+                                .font(theme::type_meta())
+                                .color(theme::faint())
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        groups_col = groups_col.child(freeze_card);
+    }
 
     // Vocal & Lyrics section (v1 parity): voice/mode/backend facts, synthesize trigger,
     // and clickable breath-delimited Phrases (N) list that seeks the playhead on click.

@@ -16,7 +16,10 @@ use crate::lanes_view::arrangement_panel;
 use crate::mixer_view::{device_inspector_rail, flow_dock_panel, mixer_dock_panel};
 use crate::sketch_view::{sketch_panel, sketch_track_picker_overlay};
 use crate::source_view::source_stage_view;
-use crate::state::{AbxSide, BgJobKind, DeskLayout, DeskState, Dock, Rail, Stage};
+use crate::state::{
+    AbxSide, BgJobKind, DeskLayout, DeskState, DiagnosticsTab, Dock, PlaybackSourceMode, Rail,
+    Stage,
+};
 use crate::switcher_view::{library_drawer, switcher_overlay};
 use crate::theme;
 use crate::widgets::{
@@ -49,6 +52,8 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
 
             if let Some(loading_el) = piece_loading_chrome(s, l.center_w) {
                 arr_box = arr_box.child(loading_el);
+            } else if let Some(notice_el) = playback_notice_chrome(s, l.center_w) {
+                arr_box = arr_box.child(notice_el);
             }
 
             center_col = center_col.child(arr_box);
@@ -102,6 +107,8 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
 
             if let Some(loading_el) = piece_loading_chrome(s, l.center_w) {
                 src_box = src_box.child(loading_el);
+            } else if let Some(notice_el) = playback_notice_chrome(s, l.center_w) {
+                src_box = src_box.child(notice_el);
             }
 
             center_col = center_col.child(src_box);
@@ -196,6 +203,172 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
         root = root.child(shortcuts_overlay());
     }
     root
+}
+
+/// Shared `Auto | Live | Bounce` segmented control used in the `Mix` dock header
+/// and the status-bar `Engine ▾` popover.
+pub fn playback_source_selector(s: &DeskState, key_prefix: &str, tight: bool) -> El {
+    let seg = |mode: PlaybackSourceMode, id_suffix: &str, lbl: &str, tip: &str| {
+        let active = s.playback_source_mode == mode;
+        let active_fill = if mode == PlaybackSourceMode::Bounce {
+            theme::frozen()
+        } else {
+            theme::accent()
+        };
+        row()
+            .key(format!("{key_prefix}-{id_suffix}"))
+            .h(24.0)
+            .px(if tight { 5.0 } else { 8.0 })
+            .items_center()
+            .justify_center()
+            .radius(4.0)
+            .fill(if active { active_fill } else { theme::raised() })
+            .border(
+                1.0,
+                if active {
+                    active_fill
+                } else {
+                    theme::line_strong()
+                },
+            )
+            .hover(theme::hover())
+            .press(theme::press())
+            .cursor(Cursor::Default)
+            .help(tip)
+            .on_press(move |st: &mut DeskState| st.set_playback_source_mode(mode))
+            .child(widgets::control_text(
+                lbl,
+                if active { theme::well() } else { theme::dim() },
+            ))
+    };
+
+    row()
+        .key(format!("{key_prefix}-group"))
+        .items_center()
+        .gap(2.0)
+        .child(seg(
+            PlaybackSourceMode::Auto,
+            "auto",
+            "Auto",
+            "Auto: play live synthesis and switch to cached bounces when requested",
+        ))
+        .child(seg(
+            PlaybackSourceMode::Live,
+            "live",
+            "Live",
+            "Live: always play real-time synthesis directly",
+        ))
+        .child(seg(
+            PlaybackSourceMode::Bounce,
+            "bounce",
+            "Bounce",
+            "Bounce: play an offline cached audio bounce for glitch-free listening",
+        ))
+}
+
+/// Non-blocking top-of-stage inline prompts for audio underruns (`Use Bounce | Dismiss`)
+/// and mix edits while hearing a cached bounce (`Update bounce | Back to live`).
+fn playback_notice_chrome(s: &DeskState, stage_w: f32) -> Option<El> {
+    let pill_max_w = (stage_w - 24.0).clamp(220.0, 480.0);
+    let compact = pill_max_w < 340.0;
+
+    if s.bounce_mix_stale {
+        return Some(
+            row()
+                .key("bounce-stale-wrap")
+                .pin(Some(0.0), Some(0.0), None, Some(8.0))
+                .justify_center()
+                .child(
+                    row()
+                        .key("bounce-stale-prompt")
+                        .max_w(pill_max_w)
+                        .px(if compact { 8.0 } else { 12.0 })
+                        .py(5.0)
+                        .gap(if compact { 6.0 } else { 8.0 })
+                        .items_center()
+                        .radius(999.0)
+                        .fill(theme::panel())
+                        .border(1.5, theme::frozen())
+                        .child(dot(6.0, theme::frozen()))
+                        .child(
+                            meta_bold("Mix edited", theme::text())
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(
+                            compact_button(
+                                "bounce-refresh-btn",
+                                if compact { "Update" } else { "Update bounce" },
+                                "Re-render the cached bounce to include your latest mix edits",
+                            )
+                            .h(22.0)
+                            .px(7.0)
+                            .fill(theme::frozen_fill())
+                            .border(1.0, theme::frozen())
+                            .on_press(|st: &mut DeskState| st.refresh_bounce_for_mix()),
+                        )
+                        .child(
+                            link(
+                                "bounce-back-live",
+                                if compact { "Live" } else { "Back to live" },
+                                "Switch back to real-time live playback",
+                            )
+                            .on_press(|st: &mut DeskState| st.return_to_live_playback()),
+                        ),
+                ),
+        );
+    }
+
+    if s.suggest_bounce_prompt {
+        return Some(
+            row()
+                .key("underrun-prompt-wrap")
+                .pin(Some(0.0), Some(0.0), None, Some(8.0))
+                .justify_center()
+                .child(
+                    row()
+                        .key("underrun-bounce-prompt")
+                        .max_w(pill_max_w)
+                        .px(if compact { 8.0 } else { 12.0 })
+                        .py(5.0)
+                        .gap(if compact { 6.0 } else { 8.0 })
+                        .items_center()
+                        .radius(999.0)
+                        .fill(theme::panel())
+                        .border(1.5, theme::warn())
+                        .child(dot(6.0, theme::warn()))
+                        .child(
+                            meta_bold("Audio dropouts", theme::text())
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(
+                            compact_button(
+                                "underrun-use-bounce",
+                                "Use Bounce",
+                                "Render and play a cached offline bounce for dropout-free listening",
+                            )
+                            .h(22.0)
+                            .px(7.0)
+                            .fill(theme::frozen_fill())
+                            .border(1.0, theme::frozen())
+                            .on_press(|st: &mut DeskState| {
+                                st.set_playback_source_mode(PlaybackSourceMode::Bounce);
+                            }),
+                        )
+                        .child(
+                            link(
+                                "underrun-dismiss",
+                                "Dismiss",
+                                "Keep live playback and dismiss this notice",
+                            )
+                            .on_press(|st: &mut DeskState| st.dismiss_bounce_prompt()),
+                        ),
+                ),
+        );
+    }
+
+    None
 }
 
 /// Unified loading chrome shared across `Stage::Timeline` and `Stage::Source`.
@@ -991,11 +1164,26 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
             .items_center()
             .gap(8.0)
             .clip_rounded(0.0)
-            .child(dot(6.0, theme::ok()))
+            .child(dot(
+                6.0,
+                if s.bounce_mix_stale {
+                    theme::warn()
+                } else {
+                    theme::frozen()
+                },
+            ))
             .child(
                 meta_text(
-                    format!("Playing rendered copy of Revision {rev}"),
-                    theme::ok(),
+                    if s.bounce_mix_stale {
+                        format!("Bounce out of date (Rev {rev})")
+                    } else {
+                        format!("Playing cached bounce (Rev {rev})")
+                    },
+                    if s.bounce_mix_stale {
+                        theme::warn()
+                    } else {
+                        theme::frozen()
+                    },
                 )
                 .min_w(0.0)
                 .truncate(),
@@ -1004,9 +1192,9 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                 link(
                     "status-back-live",
                     "Back to live",
-                    "Stop rendered copy and return to live synthesis",
+                    "Stop cached bounce and return to live synthesis",
                 )
-                .on_press(|st: &mut DeskState| st.stop_render_and_play()),
+                .on_press(|st: &mut DeskState| st.return_to_live_playback()),
             )
     } else {
         row()
@@ -1081,11 +1269,71 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                 .live_text(&s.live.cpu_text),
         );
 
+    let bounce_job_pct = s
+        .active_bg_job_of_kind(&BgJobKind::Bounce)
+        .map(|job| job.progress_pct.load(Ordering::Relaxed));
+    let bounce_badge = if let Some(pct) = bounce_job_pct {
+        Some(
+            row()
+                .key("status-bounce-badge")
+                .h(20.0)
+                .px(6.0)
+                .gap(5.0)
+                .items_center()
+                .radius(5.0)
+                .fill(theme::frozen_fill())
+                .border(1.0, theme::frozen())
+                .child(dot(5.0, theme::frozen()))
+                .child(meta_mono(
+                    if narrow {
+                        format!("Bounce {pct}%")
+                    } else {
+                        format!("Rendering bounce {pct}%")
+                    },
+                    theme::frozen(),
+                ))
+                .child(
+                    link(
+                        "status-bounce-cancel",
+                        if narrow { "×" } else { "Cancel" },
+                        "Cancel active bounce render",
+                    )
+                    .on_press(|st: &mut DeskState| st.cancel_bg_job_of_kind(&BgJobKind::Bounce)),
+                ),
+        )
+    } else if s.playback_source_mode == PlaybackSourceMode::Bounce || s.render_play_active {
+        Some(
+            row()
+                .key("status-bounce-badge")
+                .h(20.0)
+                .px(7.0)
+                .gap(5.0)
+                .items_center()
+                .radius(5.0)
+                .fill(theme::frozen_fill())
+                .border(1.0, theme::frozen())
+                .hover(theme::hover())
+                .press(theme::press())
+                .cursor(Cursor::Default)
+                .help("Bounce playback active — click to open Engine playback options")
+                .on_press(|st: &mut DeskState| {
+                    st.shell.show_engine_popover = !st.shell.show_engine_popover;
+                    if st.shell.show_engine_popover {
+                        st.shell.show_diagnostics_popover = false;
+                    }
+                })
+                .child(dot(5.0, theme::frozen()))
+                .child(meta_bold("Bounce", theme::frozen())),
+        )
+    } else {
+        None
+    };
+
     let engine_btn = compact_toggle(
         "status-engine-btn",
         "Engine ▾",
         s.shell.show_engine_popover,
-        "Engine options: Auto-reload, Perfect seek, and daemon controls",
+        "Engine options: Playback source (Auto / Live / Bounce), Auto-reload, Perfect seek, and daemon controls",
     )
     .h(20.0)
     .px(7.0)
@@ -1096,8 +1344,108 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
         }
     });
 
+    let gates_job_pct = s
+        .active_bg_job_of_kind(&BgJobKind::Gates)
+        .map(|job| job.progress_pct.load(Ordering::Relaxed));
+    let gates_active =
+        s.shell.show_diagnostics_popover && s.shell.diagnostics_tab == DiagnosticsTab::Gates;
+    let (gates_lbl, gates_fg, gates_bg, gates_tip) = if let Some(pct) = gates_job_pct {
+        (
+            if narrow {
+                "Gates…".to_owned()
+            } else {
+                format!("Gates {pct}%")
+            },
+            theme::accent(),
+            theme::accent_fill(),
+            "Evaluating score and audio gates… click to inspect".to_owned(),
+        )
+    } else if let Some(report) = &s.gates_report {
+        if report.failed > 0 {
+            (
+                if narrow {
+                    format!("Gates: {}", report.failed)
+                } else {
+                    format!("Gates: {} fail", report.failed)
+                },
+                theme::bad(),
+                theme::bad_fill(),
+                format!(
+                    "{} passed, {} failed, {} warnings — click to inspect gates",
+                    report.passed, report.failed, report.warnings
+                ),
+            )
+        } else if report.warnings > 0 {
+            (
+                if narrow {
+                    format!("Gates !{}", report.warnings)
+                } else {
+                    format!("Gates: {} warn", report.warnings)
+                },
+                theme::warn(),
+                theme::warn_fill(),
+                format!(
+                    "{} passed, {} warnings — click to inspect gates",
+                    report.passed, report.warnings
+                ),
+            )
+        } else if s.gates_stale {
+            (
+                "Gates*".to_owned(),
+                theme::warn(),
+                theme::warn_fill(),
+                "Gates report is out of date with current edits — click to re-run".to_owned(),
+            )
+        } else {
+            (
+                "Gates ✓".to_owned(),
+                theme::ok(),
+                theme::ok_fill(),
+                format!("All {} gate(s) passed — click to inspect", report.passed),
+            )
+        }
+    } else {
+        (
+            "Gates".to_owned(),
+            theme::dim(),
+            theme::raised(),
+            "Open Gates inspector to check score and audio rules".to_owned(),
+        )
+    };
+    let gates_badge = row()
+        .key("status-gates-btn")
+        .h(20.0)
+        .px(7.0)
+        .gap(4.0)
+        .items_center()
+        .radius(5.0)
+        .fill(if gates_active { gates_fg } else { gates_bg })
+        .border(
+            1.0,
+            if s.gates_report.is_some() || gates_job_pct.is_some() || gates_active {
+                gates_fg
+            } else {
+                theme::line_strong()
+            },
+        )
+        .hover(theme::hover())
+        .press(theme::press())
+        .cursor(Cursor::Default)
+        .help(gates_tip)
+        .on_press(|st: &mut DeskState| st.toggle_diagnostics_tab(DiagnosticsTab::Gates))
+        .child(meta_bold(
+            gates_lbl,
+            if gates_active {
+                theme::well()
+            } else {
+                gates_fg
+            },
+        ));
+
     let diag_count = s.compile_diagnostics.len();
     let job_err_count = s.bg_job_errors.len();
+    let diag_active = s.shell.show_diagnostics_popover
+        && s.shell.diagnostics_tab == DiagnosticsTab::Diagnostics;
     let diag_badge = (diag_count > 0 || job_err_count > 0).then(|| {
         let is_compile_err = diag_count > 0;
         let lbl = match (diag_count, job_err_count) {
@@ -1124,38 +1472,15 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
             .gap(5.0)
             .items_center()
             .radius(5.0)
-            .fill(if s.shell.show_diagnostics_popover {
-                fg
-            } else {
-                bg
-            })
+            .fill(if diag_active { fg } else { bg })
             .border(1.0, fg)
             .hover(theme::hover())
             .press(theme::press())
             .cursor(Cursor::Default)
             .help("Inspect compile diagnostics and background job issues")
-            .on_press(|st: &mut DeskState| {
-                st.shell.show_diagnostics_popover = !st.shell.show_diagnostics_popover;
-                if st.shell.show_diagnostics_popover {
-                    st.shell.show_engine_popover = false;
-                }
-            })
-            .child(dot(
-                5.0,
-                if s.shell.show_diagnostics_popover {
-                    theme::well()
-                } else {
-                    fg
-                },
-            ))
-            .child(meta_bold(
-                lbl,
-                if s.shell.show_diagnostics_popover {
-                    theme::well()
-                } else {
-                    fg
-                },
-            ))
+            .on_press(|st: &mut DeskState| st.toggle_diagnostics_tab(DiagnosticsTab::Diagnostics))
+            .child(dot(5.0, if diag_active { theme::well() } else { fg }))
+            .child(meta_bold(lbl, if diag_active { theme::well() } else { fg }))
     });
 
     let shortcuts_link = link(
@@ -1169,7 +1494,7 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
         .key("status-bar")
         .size(l.vw, l.status_h)
         .px(if narrow { 8.0 } else { 12.0 })
-        .gap(if narrow { 8.0 } else { 10.0 })
+        .gap(if narrow { 6.0 } else { 10.0 })
         .items_center()
         .justify_between()
         .fill(theme::panel())
@@ -1179,19 +1504,46 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
         .child(
             row()
                 .items_center()
-                .gap(if narrow { 7.0 } else { 10.0 })
+                .gap(if narrow { 6.0 } else { 9.0 })
                 .children(silent_status)
                 .children(rev_label)
                 .child(cpu_readout)
+                .children(bounce_badge)
                 .child(engine_btn)
+                .child(gates_badge)
                 .children(diag_badge)
                 .child(shortcuts_link),
         )
 }
 
-/// Anchored popover from the status bar's `Engine ▾` button holding engine options
-/// (`Auto-reload`, `Perfect seek`, and `Restart daemon`).
+/// Anchored popover from the status bar's `Engine ▾` button holding playback source
+/// (`Auto | Live | Bounce`), `Auto-reload`, `Perfect seek`, and `Restart daemon`.
 fn engine_popover(s: &DeskState, l: &DeskLayout) -> El {
+    let source_row = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(body_bold("Playback source", theme::text()))
+                .child(playback_source_selector(s, "engine-src", false)),
+        )
+        .child(meta_text(
+            match s.playback_source_mode {
+                PlaybackSourceMode::Auto => {
+                    "Auto plays live synthesis and switches to cached bounces when requested"
+                }
+                PlaybackSourceMode::Live => "Live always plays real-time synthesis directly",
+                PlaybackSourceMode::Bounce => {
+                    "Bounce plays a cached offline render for glitch-free listening"
+                }
+            },
+            theme::dim(),
+        ));
+
     let auto_reload_row = row()
         .w_full()
         .items_center()
@@ -1310,7 +1662,7 @@ fn engine_popover(s: &DeskState, l: &DeskLayout) -> El {
                     st.shell.show_engine_popover = false
                 })
                 .pin(None, Some(12.0), Some(l.status_h + 6.0), None)
-                .w(316.0)
+                .w(340.0)
                 .padding(12.0)
                 .gap(10.0)
                 .radius(8.0)
@@ -1330,6 +1682,8 @@ fn engine_popover(s: &DeskState, l: &DeskLayout) -> El {
                                 }),
                         ),
                 )
+                .child(source_row)
+                .child(el().w_full().h(1.0).fill(theme::line()))
                 .child(auto_reload_row)
                 .child(perfect_seek_row)
                 .children(daemon_row)
@@ -1352,122 +1706,411 @@ fn engine_popover(s: &DeskState, l: &DeskLayout) -> El {
         )
 }
 
-/// Anchored Diagnostics popover listing structured compile diagnostics (click to jump
-/// straight to `Stage::Source` at that file and line) and dismissible background job errors.
+/// Anchored Diagnostics & Gates popover with a `Diagnostics | Gates` tab toggle:
+/// - Diagnostics tab: structured compile diagnostics (click to jump to `Stage::Source`)
+///   and dismissible background job errors.
+/// - Gates tab: run/cancel score & audio gates, stale notice, pass/fail/warn summary,
+///   and scrollable gate metrics with click-to-source navigation.
 fn diagnostics_popover(s: &DeskState, l: &DeskLayout) -> El {
-    let pop_w = (l.vw - 24.0).clamp(300.0, 560.0);
-    let pop_max_h = (l.vh - l.bar_h - l.status_h - 36.0).clamp(180.0, 420.0);
-    let scroll_max_h = (pop_max_h - 56.0).max(100.0);
+    let pop_w = (l.vw - 24.0).clamp(320.0, 580.0);
+    let pop_max_h = (l.vh - l.bar_h - l.status_h - 36.0).clamp(200.0, 460.0);
+    let scroll_max_h = (pop_max_h - 92.0).max(100.0);
 
-    let mut list = col().w_full().gap(6.0);
+    let diag_total = s.compile_diagnostics.len() + s.bg_job_errors.len();
+    let diag_tab_lbl = if diag_total > 0 {
+        format!("Diagnostics ({diag_total})")
+    } else {
+        "Diagnostics".to_owned()
+    };
+    let gates_tab_lbl = match &s.gates_report {
+        Some(r) if r.failed > 0 => format!("Gates ({} fail)", r.failed),
+        Some(r) if r.warnings > 0 => format!("Gates ({} warn)", r.warnings),
+        Some(r) => format!("Gates ({})", r.metrics.len()),
+        None => "Gates".to_owned(),
+    };
 
-    if s.compile_diagnostics.is_empty() && s.bg_job_errors.is_empty() {
-        list = list.child(body_text("No active diagnostics or job issues.", theme::dim()));
-    }
-
-    for (di, diag) in s.compile_diagnostics.iter().enumerate() {
-        let loc = s.diagnostic_location_label(diag);
-        let code_str = diag.code.as_str().to_owned();
-        let msg = diag.message.clone();
-        list = list.child(
-            col()
-                .key(format!("diag-item-{di}"))
-                .w_full()
-                .padding(8.0)
+    let tab_bar = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            row()
+                .items_center()
                 .gap(4.0)
-                .radius(6.0)
-                .fill(theme::bg())
-                .border(1.0, theme::bad())
-                .hover(theme::hover())
-                .press(theme::press())
-                .cursor(Cursor::Default)
-                .help(format!("Jump to {loc} in Source ({code_str})"))
-                .on_press_tx(move |st: &mut DeskState, tx: &mut Tx| {
-                    st.jump_to_diagnostic(di, tx);
-                })
+                .min_w(0.0)
                 .child(
-                    row()
+                    compact_toggle(
+                        "diag-tab-diagnostics",
+                        diag_tab_lbl,
+                        s.shell.diagnostics_tab == DiagnosticsTab::Diagnostics,
+                        "View compile diagnostics and background job issues",
+                    )
+                    .on_press(|st: &mut DeskState| {
+                        st.shell.diagnostics_tab = DiagnosticsTab::Diagnostics;
+                    }),
+                )
+                .child(
+                    compact_toggle(
+                        "diag-tab-gates",
+                        gates_tab_lbl,
+                        s.shell.diagnostics_tab == DiagnosticsTab::Gates,
+                        "Run and inspect score and audio gate checks",
+                    )
+                    .on_press(|st: &mut DeskState| {
+                        st.shell.diagnostics_tab = DiagnosticsTab::Gates;
+                    }),
+                ),
+        )
+        .child(
+            close_button("diagnostics-close-btn", "Close diagnostics and gates")
+                .on_press(|st: &mut DeskState| st.shell.show_diagnostics_popover = false),
+        );
+
+    let body = match s.shell.diagnostics_tab {
+        DiagnosticsTab::Diagnostics => {
+            let mut list = col().w_full().gap(6.0);
+
+            if s.compile_diagnostics.is_empty() && s.bg_job_errors.is_empty() {
+                list = list.child(body_text(
+                    "No active diagnostics or job issues.",
+                    theme::dim(),
+                ));
+            }
+
+            for (di, diag) in s.compile_diagnostics.iter().enumerate() {
+                let loc = s.diagnostic_location_label(diag);
+                let code_str = diag.code.as_str().to_owned();
+                let msg = diag.message.clone();
+                list = list.child(
+                    col()
+                        .key(format!("diag-item-{di}"))
                         .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(6.0)
+                        .padding(8.0)
+                        .gap(4.0)
+                        .radius(6.0)
+                        .fill(theme::bg())
+                        .border(1.0, theme::bad())
+                        .hover(theme::hover())
+                        .press(theme::press())
+                        .cursor(Cursor::Default)
+                        .help(format!("Jump to {loc} in Source ({code_str})"))
+                        .on_press_tx(move |st: &mut DeskState, tx: &mut Tx| {
+                            st.jump_to_diagnostic(di, tx);
+                        })
                         .child(
                             row()
+                                .w_full()
                                 .items_center()
+                                .justify_between()
                                 .gap(6.0)
-                                .min_w(0.0)
-                                .grow(1.0)
-                                .child(tag(code_str, theme::bad_fill(), theme::bad()))
                                 .child(
-                                    meta_mono(&loc, theme::text())
+                                    row()
+                                        .items_center()
+                                        .gap(6.0)
                                         .min_w(0.0)
-                                        .truncate()
-                                        .help_when_truncated(&loc),
+                                        .grow(1.0)
+                                        .child(tag(code_str, theme::bad_fill(), theme::bad()))
+                                        .child(
+                                            meta_mono(&loc, theme::text())
+                                                .min_w(0.0)
+                                                .truncate()
+                                                .help_when_truncated(&loc),
+                                        ),
+                                )
+                                .child(meta_text("↗ Source", theme::accent())),
+                        )
+                        .child(
+                            text(msg)
+                                .font(theme::type_meta())
+                                .color(theme::dim())
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        ),
+                );
+            }
+
+            for (ei, job_err) in s.bg_job_errors.iter().enumerate() {
+                let kind_lbl = match &job_err.kind {
+                    BgJobKind::Freeze(track) => format!("Freeze · {track}"),
+                    BgJobKind::Gates => "Gates".to_owned(),
+                    BgJobKind::Bounce => "Bounce".to_owned(),
+                    BgJobKind::MeasureCpu => "Measure CPU".to_owned(),
+                    BgJobKind::Abx => "A/B/X".to_owned(),
+                    BgJobKind::Vocals => "Vocals".to_owned(),
+                    BgJobKind::Engine => "Engine".to_owned(),
+                };
+                list = list.child(
+                    col()
+                        .key(format!("bg-err-item-{ei}"))
+                        .w_full()
+                        .padding(8.0)
+                        .gap(4.0)
+                        .radius(6.0)
+                        .fill(theme::bg())
+                        .border(1.0, theme::warn())
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap(6.0)
+                                .child(tag(kind_lbl, theme::warn_fill(), theme::warn()))
+                                .child(
+                                    link(
+                                        format!("bg-err-dismiss-{ei}"),
+                                        "Dismiss",
+                                        "Dismiss this background job error",
+                                    )
+                                    .on_press(move |st: &mut DeskState| {
+                                        st.dismiss_bg_job_error(ei)
+                                    }),
                                 ),
                         )
-                        .child(meta_text("↗ Source", theme::accent())),
-                )
-                .child(
-                    text(msg)
-                        .font(theme::type_meta())
-                        .color(theme::dim())
-                        .wrap()
-                        .w_full()
-                        .min_w(0.0),
-                ),
-        );
-    }
+                        .child(
+                            text(job_err.message.clone())
+                                .font(theme::type_meta())
+                                .color(theme::dim())
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        ),
+                );
+            }
 
-    for (ei, job_err) in s.bg_job_errors.iter().enumerate() {
-        let kind_lbl = match &job_err.kind {
-            BgJobKind::Freeze(track) => format!("Freeze · {track}"),
-            BgJobKind::Gates => format!("{:?}", job_err.kind),
-            BgJobKind::Bounce => "Render & Play".to_owned(),
-            BgJobKind::MeasureCpu => "Measure CPU".to_owned(),
-            BgJobKind::Abx => "A/B/X".to_owned(),
-            BgJobKind::Vocals => "Vocals".to_owned(),
-            BgJobKind::Engine => "Engine".to_owned(),
-        };
-        list = list.child(
+            let summary = match (s.compile_diagnostics.len(), s.bg_job_errors.len()) {
+                (c, 0) => format!("{c} compile diagnostic(s)"),
+                (0, j) => format!("{j} background job issue(s)"),
+                (c, j) => format!("{c} diagnostic(s) · {j} job issue(s)"),
+            };
+
             col()
-                .key(format!("bg-err-item-{ei}"))
                 .w_full()
-                .padding(8.0)
-                .gap(4.0)
-                .radius(6.0)
-                .fill(theme::bg())
-                .border(1.0, theme::warn())
+                .gap(8.0)
+                .child(meta_text(summary, theme::dim()))
+                .child(
+                    col()
+                        .key("diagnostics-scroll")
+                        .w_full()
+                        .max_h(scroll_max_h)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .clip_rounded(4.0)
+                        .child(list),
+                )
+        }
+        DiagnosticsTab::Gates => {
+            let running_pct = s
+                .active_bg_job_of_kind(&BgJobKind::Gates)
+                .map(|job| job.progress_pct.load(Ordering::Relaxed));
+
+            let summary_el = if let Some(report) = &s.gates_report {
+                row()
+                    .items_center()
+                    .gap(6.0)
+                    .min_w(0.0)
+                    .child(tag(
+                        format!("{} passed", report.passed),
+                        theme::ok_fill(),
+                        theme::ok(),
+                    ))
+                    .children((report.failed > 0).then(|| {
+                        tag(
+                            format!("{} failed", report.failed),
+                            theme::bad_fill(),
+                            theme::bad(),
+                        )
+                    }))
+                    .children((report.warnings > 0).then(|| {
+                        tag(
+                            format!("{} warnings", report.warnings),
+                            theme::warn_fill(),
+                            theme::warn(),
+                        )
+                    }))
+                    .children(
+                        s.gates_stale
+                            .then(|| tag("Stale", theme::warn_fill(), theme::warn()).key("gates-stale-pill")),
+                    )
+            } else {
+                row()
+                    .items_center()
+                    .gap(6.0)
+                    .min_w(0.0)
+                    .child(meta_text(
+                        "Check score and acoustic gates for this piece",
+                        theme::dim(),
+                    ))
+            };
+
+            let action_el = if let Some(pct) = running_pct {
+                row()
+                    .items_center()
+                    .gap(6.0)
+                    .child(meta_mono(format!("Checking {pct}%"), theme::accent()))
+                    .child(
+                        compact_button(
+                            "gates-cancel-btn",
+                            "Cancel",
+                            "Cancel running gate checks",
+                        )
+                        .on_press(|st: &mut DeskState| {
+                            st.cancel_bg_job_of_kind(&BgJobKind::Gates);
+                        }),
+                    )
+            } else {
+                compact_button(
+                    "gates-run-btn",
+                    if s.gates_report.is_some() {
+                        "Re-run gates"
+                    } else {
+                        "Run gates"
+                    },
+                    "Evaluate all score and acoustic gate checks for the current piece",
+                )
+                .on_press(|st: &mut DeskState| st.run_gates())
+            };
+
+            let mut list = col().w_full().gap(6.0);
+            match &s.gates_report {
+                None => {
+                    list = list.child(body_text(
+                        "No gate results yet. Click Run gates to check range, loudness, peak, and acoustic assertions.",
+                        theme::dim(),
+                    ));
+                }
+                Some(report) if report.metrics.is_empty() => {
+                    list = list.child(body_text(
+                        "No check or gate rules declared in this piece.",
+                        theme::dim(),
+                    ));
+                }
+                Some(report) => {
+                    for (mi, metric) in report.metrics.iter().enumerate() {
+                        let (badge_lbl, badge_bg, badge_fg, border_col) = if metric.passed {
+                            ("Pass", theme::ok_fill(), theme::ok(), theme::line())
+                        } else if metric.is_warning {
+                            ("Warn", theme::warn_fill(), theme::warn(), theme::warn())
+                        } else {
+                            ("Fail", theme::bad_fill(), theme::bad(), theme::bad())
+                        };
+                        let target_lbl = match &metric.section {
+                            Some(sec) => format!("{} · {}", metric.target, sec),
+                            None => metric.target.clone(),
+                        };
+                        let value_lbl = if metric.threshold.is_empty() {
+                            metric.measured.clone()
+                        } else {
+                            format!("{} (target {})", metric.measured, metric.threshold)
+                        };
+                        let has_source = metric.source_file.is_some();
+                        let src_tip = metric.source_file.as_ref().map(|file| {
+                            let name = file
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("source");
+                            match metric.source_line {
+                                Some(line) => format!("Jump to {name}:{line} in Source"),
+                                None => format!("Jump to {name} in Source"),
+                            }
+                        });
+
+                        let mut card = col()
+                            .key(format!("gate-metric-{mi}"))
+                            .w_full()
+                            .padding(8.0)
+                            .gap(4.0)
+                            .radius(6.0)
+                            .fill(theme::bg())
+                            .border(1.0, border_col)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(6.0)
+                                    .child(
+                                        row()
+                                            .items_center()
+                                            .gap(6.0)
+                                            .min_w(0.0)
+                                            .grow(1.0)
+                                            .child(tag(badge_lbl, badge_bg, badge_fg))
+                                            .child(
+                                                body_bold(&metric.id, theme::text())
+                                                    .min_w(0.0)
+                                                    .truncate(),
+                                            )
+                                            .child(
+                                                meta_text(&target_lbl, theme::dim())
+                                                    .min_w(0.0)
+                                                    .truncate()
+                                                    .help_when_truncated(&target_lbl),
+                                            ),
+                                    )
+                                    .children(
+                                        has_source
+                                            .then(|| meta_text("↗ Source", theme::accent())),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(8.0)
+                                    .child(
+                                        meta_mono(&value_lbl, theme::text())
+                                            .min_w(0.0)
+                                            .truncate()
+                                            .help_when_truncated(&value_lbl),
+                                    )
+                                    .children(metric.source_line.map(|line| {
+                                        meta_mono(format!("line {line}"), theme::faint())
+                                    })),
+                            );
+
+                        if let Some(tip) = src_tip {
+                            card = card
+                                .hover(theme::hover())
+                                .press(theme::press())
+                                .cursor(Cursor::Default)
+                                .help(tip)
+                                .on_press_tx(move |st: &mut DeskState, tx: &mut Tx| {
+                                    st.jump_to_gate_metric(mi, tx);
+                                });
+                        }
+                        list = list.child(card);
+                    }
+                }
+            }
+
+            col()
+                .w_full()
+                .gap(8.0)
                 .child(
                     row()
                         .w_full()
                         .items_center()
                         .justify_between()
-                        .gap(6.0)
-                        .child(tag(kind_lbl, theme::warn_fill(), theme::warn()))
-                        .child(
-                            link(
-                                format!("bg-err-dismiss-{ei}"),
-                                "Dismiss",
-                                "Dismiss this background job error",
-                            )
-                            .on_press(move |st: &mut DeskState| st.dismiss_bg_job_error(ei)),
-                        ),
+                        .gap(8.0)
+                        .child(summary_el)
+                        .child(action_el),
                 )
                 .child(
-                    text(job_err.message.clone())
-                        .font(theme::type_meta())
-                        .color(theme::dim())
-                        .wrap()
+                    col()
+                        .key("gates-scroll")
                         .w_full()
-                        .min_w(0.0),
-                ),
-        );
-    }
-
-    let summary = match (s.compile_diagnostics.len(), s.bg_job_errors.len()) {
-        (c, 0) => format!("{c} compile diagnostic(s)"),
-        (0, j) => format!("{j} background job issue(s)"),
-        (c, j) => format!("{c} diagnostic(s) · {j} job issue(s)"),
+                        .max_h(scroll_max_h)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .clip_rounded(4.0)
+                        .child(list),
+                )
+        }
     };
 
     el().key("diagnostics-scrim")
@@ -1489,38 +2132,8 @@ fn diagnostics_popover(s: &DeskState, l: &DeskLayout) -> El {
                 .fill(theme::panel())
                 .border(1.0, theme::line_strong())
                 .clip_rounded(8.0)
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(8.0)
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(8.0)
-                                .min_w(0.0)
-                                .child(heading_text("Diagnostics"))
-                                .child(meta_text(summary, theme::dim()).truncate()),
-                        )
-                        .child(
-                            close_button("diagnostics-close-btn", "Close diagnostics")
-                                .on_press(|st: &mut DeskState| {
-                                    st.shell.show_diagnostics_popover = false
-                                }),
-                        ),
-                )
-                .child(
-                    col()
-                        .key("diagnostics-scroll")
-                        .w_full()
-                        .max_h(scroll_max_h)
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
-                        .clip_rounded(4.0)
-                        .child(list),
-                ),
+                .child(tab_bar)
+                .child(body),
         )
 }
 

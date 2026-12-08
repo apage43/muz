@@ -54,6 +54,8 @@ pub fn scene_default(s: &mut DeskState) {
     s.shell.show_shortcuts_popup = false;
     s.shell.show_engine_popover = false;
     s.shell.show_diagnostics_popover = false;
+    s.shell.diagnostics_tab = crate::state::DiagnosticsTab::Diagnostics;
+    s.shell.library_tab = crate::state::LibraryTab::Pieces;
     s.sketch_view.track_picker_open = false;
     if let Some(sec) = s
         .topology

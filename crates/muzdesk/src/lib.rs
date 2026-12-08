@@ -1952,6 +1952,7 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
             800.0,
             None,
             None,
+            0,
         );
         let v_song = source_view_version(
             Some(Path::new("/proj/song.mz")),
@@ -1961,6 +1962,7 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
             800.0,
             None,
             None,
+            0,
         );
         assert_ne!(
             v_bass, v_song,
@@ -1974,6 +1976,7 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
             800.0,
             None,
             None,
+            0,
         );
         assert_ne!(
             v_song, v_gen,
@@ -1987,6 +1990,7 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
             1024.0,
             None,
             None,
+            0,
         );
         assert_ne!(
             v_song, v_width,
@@ -2000,6 +2004,7 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
             800.0,
             Some(5),
             None,
+            0,
         );
         assert_ne!(
             v_song, v_focus,
@@ -2013,10 +2018,25 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
             800.0,
             None,
             Some(12),
+            0,
         );
         assert_ne!(
             v_song, v_play,
             "changing playback_line must bust virtual_rows version"
+        );
+        let v_prov = source_view_version(
+            Some(Path::new("/proj/song.mz")),
+            40,
+            1,
+            1,
+            800.0,
+            None,
+            None,
+            1,
+        );
+        assert_ne!(
+            v_song, v_prov,
+            "bumping provenance_version must bust virtual_rows version"
         );
 
         // 3. jump_to_source resolves exact file & line for tracks, buses, and patches (word-boundary safe!)
@@ -2982,6 +3002,15 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         base.pending_workspace = Some(Box::new(state::PreparedSource::prepare(
             base.workspace.clone(),
         )));
+        base.playback_source_mode = state::PlaybackSourceMode::Bounce;
+        base.gates_report = Some(state::DeskGatesReport {
+            source_generation: base.source_generation,
+            passed: 2,
+            failed: 1,
+            warnings: 0,
+            metrics: vec![],
+        });
+        base.suggest_bounce_prompt = true;
 
         base.topology.piece_name = "extended_orchestral_chamber_sketch_revision_12".into();
 
@@ -3013,14 +3042,22 @@ track harm_vox = harm_vox -> vocal.synth() -> master
                 "toggle-review",
                 "status-bar",
                 "status-cpu-readout",
+                "status-bounce-badge",
                 "status-engine-btn",
+                "status-gates-btn",
                 "status-diagnostics-btn",
                 "status-shortcuts",
+                "underrun-bounce-prompt",
+                "underrun-use-bounce",
+                "underrun-dismiss",
                 "abx-A",
                 "abx-B",
                 "abx-X",
                 "abx-reveal",
                 "abx-back-live",
+                "mix-src-auto",
+                "mix-src-live",
+                "mix-src-bounce",
                 "mix-apply-all",
                 "mix-discard-all",
                 "mixer-close-btn",
@@ -4008,5 +4045,448 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             chev_rect[2] >= 24.0 && chev_rect[3] >= 24.0,
             "tree chevron hit target must be >= 24x24, got {chev_rect:?}"
         );
+    }
+
+    #[test]
+    fn phase4b_gates_popover_metrics_stale_and_click_to_source() {
+        let mut st = DeskState::demo_session(true);
+        let entry_path = st
+            .active_source_entry()
+            .map(|(p, _)| p.clone())
+            .expect("entry source file");
+        st.gates_report = Some(state::DeskGatesReport {
+            source_generation: st.source_generation,
+            passed: 1,
+            failed: 1,
+            warnings: 1,
+            metrics: vec![
+                state::DeskGateMetric {
+                    id: "range".into(),
+                    target: "lead".into(),
+                    section: None,
+                    passed: true,
+                    is_warning: false,
+                    measured: "C4..G5".into(),
+                    threshold: "C3..C6".into(),
+                    track_id: Some("lead".into()),
+                    source_file: Some(entry_path.clone()),
+                    source_line: Some(4),
+                },
+                state::DeskGateMetric {
+                    id: "true_peak".into(),
+                    target: "master".into(),
+                    section: Some("chorus#1".into()),
+                    passed: false,
+                    is_warning: false,
+                    measured: "+0.8 dBTP".into(),
+                    threshold: "< 0.0 dBTP".into(),
+                    track_id: None,
+                    source_file: Some(entry_path.clone()),
+                    source_line: Some(7),
+                },
+                state::DeskGateMetric {
+                    id: "lufs".into(),
+                    target: "master".into(),
+                    section: None,
+                    passed: false,
+                    is_warning: true,
+                    measured: "-11.4 LUFS".into(),
+                    threshold: "-15.0 .. -13.0 LUFS".into(),
+                    track_id: None,
+                    source_file: None,
+                    source_line: None,
+                },
+            ],
+        });
+        st.gates_stale = true;
+        st.viewport = (1280.0, 800.0);
+        st.sync_live_bindings();
+
+        let mut rt = Runtime::new(st, view::desk_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        // Status bar shows Gates failure badge; clicking opens Gates tab
+        assert!(rt.presented("status-gates-btn").is_some());
+        let (gx, gy) = rt.find("status-gates-btn").expect("gates status pill");
+        rt.pointer_down(gx, gy);
+        rt.pointer_up(gx, gy);
+        rt.frame(0.016);
+
+        assert!(rt.state.shell.show_diagnostics_popover);
+        assert_eq!(rt.state.shell.diagnostics_tab, state::DiagnosticsTab::Gates);
+        assert!(rt.presented("diagnostics-popover").is_some());
+        assert!(rt.presented("gates-stale-pill").is_some());
+        assert!(rt.presented("gates-run-btn").is_some());
+        assert!(rt.presented("gate-metric-0").is_some());
+        assert!(rt.presented("gate-metric-1").is_some());
+        assert!(rt.presented("gate-metric-2").is_some());
+
+        let elems = rt.elements();
+        assert!(elems.iter().any(|e| e.text.as_deref() == Some("1 passed")));
+        assert!(elems.iter().any(|e| e.text.as_deref() == Some("1 failed")));
+        assert!(elems.iter().any(|e| e.text.as_deref() == Some("1 warnings")));
+        assert!(elems.iter().any(|e| e.text.as_deref() == Some("true_peak")));
+
+        // Clicking gate-metric-1 jumps to Stage::Source line 7 (0-based 6) and closes popover
+        let (mx, my) = rt.find("gate-metric-1").expect("gate-metric-1 clickable");
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.016);
+
+        assert_eq!(rt.state.shell.stage, Stage::Source);
+        assert_eq!(rt.state.shell.source_focus_line, Some(6));
+        assert!(!rt.state.shell.show_diagnostics_popover);
+    }
+
+    #[test]
+    fn phase4b_bounce_selector_prompts_and_library_renders_tab() {
+        let mut st = DeskState::demo_session(true);
+        st.viewport = (1280.0, 800.0);
+        st.library.drawer_open = true;
+        st.shell.dock = Some(Dock::Mix);
+        st.shell.library_tab = state::LibraryTab::Renders;
+        st.suggest_bounce_prompt = true;
+        st.bounce_history = vec![
+            state::BounceRecord {
+                id: 101,
+                target: st.compile_target_path.clone(),
+                scope: state::BounceScope::WholePiece,
+                source_generation: st.source_generation,
+                status: state::BounceStatus::Ready(std::path::PathBuf::from(
+                    "/tmp/cached_piece.toml",
+                )),
+                duration_secs: 74.0,
+                cached_hit: true,
+            },
+            state::BounceRecord {
+                id: 102,
+                target: st.compile_target_path.clone(),
+                scope: state::BounceScope::Loop(TickSpan {
+                    start: ScoreTick::ZERO,
+                    end: ScoreTick(CANONICAL_PPQ * 4),
+                }),
+                source_generation: st.source_generation,
+                status: state::BounceStatus::Failed("render cancelled".into()),
+                duration_secs: 0.0,
+                cached_hit: false,
+            },
+            state::BounceRecord {
+                id: 103,
+                target: st.compile_target_path.clone(),
+                scope: state::BounceScope::WholePiece,
+                source_generation: st.source_generation,
+                status: state::BounceStatus::Stale,
+                duration_secs: 18.5,
+                cached_hit: false,
+            },
+        ];
+        st.sync_live_bindings();
+
+        let mut rt = Runtime::new(st, view::desk_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        let elems = rt.elements();
+        for key in [
+            "mix-src-auto",
+            "mix-src-live",
+            "mix-src-bounce",
+            "underrun-bounce-prompt",
+            "underrun-use-bounce",
+            "underrun-dismiss",
+            "lib-tab-pieces",
+            "lib-tab-renders",
+            "renders-bounce-piece",
+            "renders-bounce-loop",
+            "render-rec-101",
+            "render-play-101",
+            "render-rec-102",
+            "render-retry-102",
+            "render-rec-103",
+            "render-rerun-103",
+        ] {
+            assert_unclipped_control(&elems, key, 1280.0, 800.0, "Phase 4B Renders + Mix");
+        }
+        assert!(elems.iter().any(|e| e.text.as_deref() == Some("Cached")));
+        assert!(elems.iter().any(|e| e.text.as_deref() == Some("1:14")));
+
+        // Dismiss underrun prompt
+        let (dx, dy) = rt.find("underrun-dismiss").expect("underrun-dismiss");
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(0.016);
+        assert!(!rt.state.suggest_bounce_prompt);
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.key.as_deref() == Some("underrun-bounce-prompt"))
+        );
+        rt.frame(0.5);
+        assert!(rt.presented("underrun-bounce-prompt").is_none());
+
+        // Mix-stale bounce prompt renders and Back to live switches mode cleanly
+        rt.state.playback_source_mode = state::PlaybackSourceMode::Bounce;
+        rt.state.render_play_active = true;
+        rt.state.bounce_mix_stale = true;
+        rt.invalidate();
+        rt.frame(0.016);
+        let stale_elems = rt.elements();
+        assert_unclipped_control(
+            &stale_elems,
+            "bounce-stale-prompt",
+            1280.0,
+            800.0,
+            "bounce mix stale prompt",
+        );
+        assert_unclipped_control(
+            &stale_elems,
+            "bounce-refresh-btn",
+            1280.0,
+            800.0,
+            "bounce refresh btn",
+        );
+        assert_unclipped_control(
+            &stale_elems,
+            "bounce-back-live",
+            1280.0,
+            800.0,
+            "bounce back live",
+        );
+        let (lx, ly) = rt.find("bounce-back-live").expect("bounce-back-live");
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        rt.frame(0.016);
+        assert_eq!(rt.state.playback_source_mode, state::PlaybackSourceMode::Live);
+        assert!(!rt.state.bounce_mix_stale);
+
+        // Engine popover also exposes Auto / Live / Bounce selector
+        rt.state.shell.show_engine_popover = true;
+        rt.invalidate();
+        rt.frame(0.016);
+        for key in ["engine-src-auto", "engine-src-live", "engine-src-bounce"] {
+            assert_unclipped_control(&rt.elements(), key, 1280.0, 800.0, "engine popover source");
+        }
+    }
+
+    #[test]
+    fn phase4b_bus_freeze_reject_tooltip_captured_inputs_and_upstream_banner() {
+        // 1. Plain-English FreezeRejectReason formatting has zero internal engine jargon
+        for reason in [
+            state::FreezeRejectReason::MasterNotFreezable,
+            state::FreezeRejectReason::EmptyBus,
+            state::FreezeRejectReason::ExternalSidechainTap {
+                source_track: "kick".into(),
+                target_strip: "bass".into(),
+            },
+            state::FreezeRejectReason::ExternalSendTap {
+                source_track: "lead".into(),
+                target_bus: "reverb".into(),
+            },
+            state::FreezeRejectReason::CapturedByBus {
+                bus_id: "band".into(),
+            },
+        ] {
+            let msg = state::freeze_reject_reason_text(&reason);
+            assert!(!msg.is_empty());
+            assert!(!msg.contains("NodeId"));
+            assert!(!msg.contains("FreezeCut"));
+            assert!(!msg.contains("AudioEdge"));
+        }
+
+        // 2. Real piece with bus `band` capturing `lead` & `pad`
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("piece.mz");
+        std::fs::write(
+            &target,
+            r#"piece bus_probe
+meter 4/4
+tempo 120bpm
+form main:2
+tail 0.1s
+part lead in main : Mono {
+  score {
+    | c4:w |
+    | e4:w |
+  }
+}
+part pad in main : Mono {
+  score {
+    | c3:w |
+    | e3:w |
+  }
+}
+track lead = lead -> synth.studio() -> band @ -6dB
+track pad = pad -> synth.studio() -> band @ -9dB
+bus band = [] -> master @ -3dB
+"#,
+        )
+        .unwrap();
+        let ws = muz_score::compile_target(&target).unwrap();
+        let mut st = DeskState::from_compiled_workspace(
+            ws,
+            Some(dir.path().to_path_buf()),
+            Some(target),
+            true,
+            String::new(),
+        );
+        st.viewport = (1440.0, 900.0);
+        st.shell.dock = Some(Dock::Flow);
+        st.shell.flow_mode = FlowMode::List;
+
+        let band_idx = st
+            .strips
+            .iter()
+            .position(|s| s.is_bus && s.id == "band")
+            .expect("band bus strip");
+        let band_nid = st.strips[band_idx].node_id;
+        let lead_idx = st
+            .strips
+            .iter()
+            .position(|s| !s.is_bus && s.id == "lead")
+            .expect("lead strip");
+        let lead_nid = st.strips[lead_idx].node_id;
+
+        // Freeze `band` bus and wait for completion
+        st.start_freeze(state::FreezeTarget::Bus("band".into()))
+            .expect("band bus is eligible to freeze");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while st
+            .bg_jobs
+            .values()
+            .any(|j| j.kind == state::BgJobKind::Freeze("band".into()))
+        {
+            st.poll_background_jobs();
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(st.freeze_status_for("band"), state::FreezeStatus::Frozen);
+        assert_eq!(st.frozen_bus_capturing_strip("lead"), Some("band"));
+
+        // Inspect frozen bus `band` -> Captured inputs list renders in Inspector, and Flow list has bus Unfreeze button
+        st.open_inspector_for_node(band_nid);
+        st.sync_live_bindings();
+        let mut rt = Runtime::new(st, view::desk_view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!(rt.presented(&format!("fl-freeze-{band_idx}")).is_some());
+        assert!(rt.presented(&format!("insp-freeze-btn-{band_idx}")).is_some());
+        assert!(
+            rt.presented(&format!("insp-captured-inputs-{band_idx}"))
+                .is_some()
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Captured inputs (2)"))
+        );
+
+        // Inspect captured upstream track `lead` -> Captured banner + one-click Unfreeze bus & edit
+        rt.state.open_inspector_for_node(lead_nid);
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(
+            rt.presented(&format!("insp-captured-banner-{lead_idx}"))
+                .is_some()
+        );
+        let unfreeze_key = format!("insp-unfreeze-bus-{lead_idx}");
+        assert!(rt.presented(&unfreeze_key).is_some());
+        let (ux, uy) = rt.find(&unfreeze_key).expect("unfreeze bus & edit clickable");
+        rt.pointer_down(ux, uy);
+        rt.pointer_up(ux, uy);
+        rt.frame(0.016);
+        assert_eq!(
+            rt.state.freeze_status_for("band"),
+            state::FreezeStatus::Live
+        );
+        assert_eq!(rt.state.frozen_bus_capturing_strip("lead"), None);
+        let banner_key = format!("insp-captured-banner-{lead_idx}");
+        let after_elems = rt.elements();
+        assert!(
+            !after_elems
+                .iter()
+                .any(|e| !e.exiting && e.key.as_deref() == Some(banner_key.as_str()))
+        );
+        rt.frame(0.5);
+        assert!(rt.presented(&banner_key).is_none());
+    }
+
+    #[test]
+    fn phase4b_source_now_playing_provenance_gutter_updates_and_clears_on_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("piece.mz");
+        std::fs::write(
+            &target,
+            r#"piece prov_probe
+meter 4/4
+tempo 120bpm
+form main:2
+tail 0.1s
+part lead in main : Mono {
+  score {
+    | c4:w |
+    | e4:w |
+  }
+}
+track lead = lead -> synth.studio() -> master @ -6dB
+"#,
+        )
+        .unwrap();
+        let ws = muz_score::compile_target(&target).unwrap();
+        let mut st = DeskState::from_compiled_workspace(
+            ws,
+            Some(dir.path().to_path_buf()),
+            Some(target.clone()),
+            true,
+            String::new(),
+        );
+        st.viewport = (1280.0, 800.0);
+        st.shell.stage = Stage::Source;
+        st.select_source_file(target.clone());
+        st.seek_to_tick(ScoreTick::ZERO);
+        st.play();
+        assert!(st.provenance_exact);
+        let active_lines = st
+            .active_provenance_lines
+            .get(&target)
+            .cloned()
+            .expect("active provenance lines while playing");
+        let first_line_0based = active_lines[0].saturating_sub(1);
+
+        let mut rt = Runtime::new(st, view::desk_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        assert!(rt.presented("src-provenance-badge").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Live notes"))
+        );
+        let marker_key = format!("src-now-playing-{first_line_0based}");
+        assert!(
+            rt.presented(&marker_key).is_some(),
+            "expected Now playing gutter marker `{marker_key}` while playing"
+        );
+
+        // Pausing clears active provenance lines, hides header badge, and removes gutter marker via provenance_version
+        rt.state.pause();
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(rt.state.active_provenance_lines.is_empty());
+        let stopped_elems = rt.elements();
+        assert!(
+            !stopped_elems
+                .iter()
+                .any(|e| !e.exiting && e.key.as_deref() == Some("src-provenance-badge"))
+        );
+        assert!(
+            !stopped_elems
+                .iter()
+                .any(|e| !e.exiting && e.key.as_deref() == Some(marker_key.as_str()))
+        );
+        rt.frame(0.5);
+        assert!(rt.presented("src-provenance-badge").is_none());
+        assert!(rt.presented(&marker_key).is_none());
     }
 }

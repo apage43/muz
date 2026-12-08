@@ -231,7 +231,8 @@ pub fn token_color(kind: MzTokenKind) -> Color {
 
 /// Deterministic `virtual_rows` cache version hashing the FULL active file path
 /// (never `.len()`!), line count, revision, source generation, rendered content width,
-/// focused line, and active playback line.
+/// focused line, active playback line, and active source provenance version.
+#[allow(clippy::too_many_arguments)]
 pub fn source_view_version(
     active_path: Option<&Path>,
     lines_count: usize,
@@ -240,6 +241,7 @@ pub fn source_view_version(
     content_w: f32,
     focus_line: Option<usize>,
     playback_line: Option<usize>,
+    provenance_version: u64,
 ) -> u64 {
     let mut h = DefaultHasher::new();
     active_path.map(|p| p.to_string_lossy()).hash(&mut h);
@@ -249,6 +251,7 @@ pub fn source_view_version(
     content_w.to_bits().hash(&mut h);
     focus_line.hash(&mut h);
     playback_line.hash(&mut h);
+    provenance_version.hash(&mut h);
     h.finish()
 }
 
@@ -361,6 +364,31 @@ pub fn source_stage_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .active_source_entry()
         .map(|(_, src)| src.lines().count())
         .unwrap_or(0);
+    let provenance_badge = (s.playing && !s.active_provenance_lines.is_empty()).then(|| {
+        let lbl = if s.provenance_exact {
+            "Live notes"
+        } else {
+            "Live declaration"
+        };
+        let tip = if s.provenance_exact {
+            "Highlighting exact sounding note lines at the playhead"
+        } else {
+            "Highlighting active part declarations at the playhead"
+        };
+        row()
+            .key("src-provenance-badge")
+            .h(22.0)
+            .px(7.0)
+            .gap(5.0)
+            .items_center()
+            .radius(5.0)
+            .fill(theme::well())
+            .border(1.0, theme::playhead().alpha(0.65))
+            .cursor(Cursor::Default)
+            .help(tip)
+            .child(dot(6.0, theme::playhead()))
+            .child(meta_bold(lbl, theme::playhead()))
+    });
 
     let header = row()
         .size(inner_w, header_h)
@@ -383,7 +411,8 @@ pub fn source_stage_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 )
                 .children(
                     (!tight).then(|| meta_mono(format!("{active_lines} lines"), theme::faint())),
-                ),
+                )
+                .children(provenance_badge),
         )
         .child(
             row()
@@ -635,6 +664,7 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
         content_w,
         focus_line,
         playback_line,
+        s.provenance_version,
     );
 
     let code_view = col()
@@ -652,36 +682,60 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
                     .and_then(|p| st.workspace.sources.get(p))
                     .and_then(|src| src.lines().nth(row_i))
                     .unwrap_or("");
+                let line_1based = row_i + 1;
+                let is_now_playing = active_path
+                    .as_ref()
+                    .and_then(|p| st.active_provenance_lines.get(p))
+                    .is_some_and(|lines| lines.binary_search(&line_1based).is_ok());
                 let is_focused = focus_line == Some(row_i);
                 let is_playback = playback_line == Some(row_i);
-                let bar_col = if is_focused {
+                let bar_col = if is_now_playing {
+                    theme::playhead()
+                } else if is_focused {
                     theme::accent()
                 } else if is_playback {
-                    theme::playhead()
+                    theme::playhead().alpha(0.65)
                 } else {
                     theme::shade(0.0)
                 };
                 let row_bg = if is_focused {
                     theme::focus_card()
-                } else if is_playback {
+                } else if is_now_playing {
                     theme::playhead().alpha(0.11)
+                } else if is_playback {
+                    theme::playhead().alpha(0.07)
                 } else {
                     theme::shade(0.0)
                 };
-                let gutter_bg = if is_focused {
+                let gutter_bg = if is_now_playing {
+                    theme::playhead().alpha(0.20)
+                } else if is_focused {
                     theme::focus_card()
                 } else if is_playback {
-                    theme::playhead().alpha(0.16)
+                    theme::playhead().alpha(0.12)
                 } else {
                     theme::surface().alpha(0.55)
                 };
-                let ln_color = if is_focused {
+                let ln_color = if is_now_playing {
+                    theme::playhead()
+                } else if is_focused {
                     theme::text()
                 } else if is_playback {
                     theme::playhead()
                 } else {
                     theme::faint()
                 };
+
+                let mut gutter_bar = el().size(3.0, row_h).fill(bar_col);
+                if is_now_playing {
+                    gutter_bar = gutter_bar
+                        .key(format!("src-now-playing-{row_i}"))
+                        .help(if st.provenance_exact {
+                            "Now playing (exact note)"
+                        } else {
+                            "Now playing (part declaration)"
+                        });
+                }
 
                 row()
                     .w(content_w)
@@ -699,7 +753,7 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
                             .items_center()
                             .justify_between()
                             .fill(gutter_bg)
-                            .child(el().size(3.0, row_h).fill(bar_col))
+                            .child(gutter_bar)
                             .child(
                                 row()
                                     .grow(1.0)
