@@ -2424,8 +2424,13 @@ impl EngineWorker {
                 self.set_seek_position(tick, self.topo.spine.ticks_to_seconds(tick).0);
             }
             SwapMode::Gapless => {
-                self.current_frame = new_frame;
-                self.seek_position = Some((new_frame, mapped_tick));
+                let frame = if self.cached_bounce.is_some() && !self.bounce_player.enabled {
+                    old_frame
+                } else {
+                    new_frame
+                };
+                self.current_frame = frame;
+                self.seek_position = Some((frame, mapped_tick));
             }
             _ => {}
         }
@@ -3717,7 +3722,7 @@ impl EngineWorker {
             .as_ref()
             .filter(|_| !self.bounce_player.enabled)
         {
-            self.current_frame.min(self.total_frames.max(bounce.start))
+            self.current_frame.min(bounce.end())
         } else {
             self.current_frame.min(self.total_frames)
         };

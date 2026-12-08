@@ -413,11 +413,9 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(e.key, Key::Command('z' | 'Z')) && (e.mods.ctrl || e.mods.cmd) && !e.mods.alt {
         if !repeat {
             if e.mods.shift {
-                if s.sketch.redo() {
-                    s.set_status("Sketch redo");
-                }
-            } else if s.sketch.undo() {
-                s.set_status("Sketch undo");
+                s.redo_sketch_edit();
+            } else {
+                s.undo_sketch_edit();
             }
         }
         return true;
@@ -470,6 +468,7 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
             if !repeat {
                 let removed = s.sketch.delete_selected();
                 if removed > 0 {
+                    s.sync_sketch_draft();
                     s.set_status(format!("Deleted {removed} sketch note(s)"));
                 }
             }

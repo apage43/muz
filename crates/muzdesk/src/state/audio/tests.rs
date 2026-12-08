@@ -525,6 +525,60 @@ fn sketch_stage_acknowledges_only_the_submitted_edit_version() {
     assert!(desk.sketch_drafts.is_empty());
 }
 
+fn undo_sketch_before_stage_reply(fail_write: bool) {
+    let piece = Piece::new(PIECE);
+    let mut desk = piece.open();
+    if fail_write {
+        let store = piece.dir.path().join(".muzdesk");
+        std::fs::remove_dir_all(&store).ok();
+        std::fs::write(store, "").unwrap();
+    }
+    desk.rebuild_desk_worker(true);
+    let baseline = desk.sketch.notes.clone();
+    let lead = desk.selected_track;
+    let pad = desk
+        .topology
+        .tracks
+        .iter()
+        .position(|track| track.track_id == "pad")
+        .unwrap();
+    desk.sketch.delete_note(baseline[0].id).unwrap();
+    let staged = desk.stage_sketch_override().unwrap();
+    assert!(desk.pending_stage_drafts.contains_key(&staged));
+
+    desk.undo_sketch_edit();
+    assert!(!desk.is_sketch_dirty());
+    assert!(desk.sketch_drafts.is_empty());
+    assert!(desk.wait_for_desk_worker(Duration::from_secs(5)));
+    assert!(desk.pending_stage_drafts.is_empty());
+    if fail_write {
+        assert!(desk.changes.is_empty());
+        assert!(
+            desk.error_banner
+                .as_deref()
+                .is_some_and(|message| message.contains("Save edit failed"))
+        );
+    } else {
+        assert_eq!(desk.changes[0].record.ulid, staged);
+    }
+
+    desk.sketch_pick_track(pad);
+    assert_eq!(desk.sketch.part_id, "pad");
+    desk.sketch_pick_track(lead);
+    assert!(!desk.is_sketch_dirty());
+    assert_eq!(desk.sketch.notes, baseline);
+}
+
+#[test]
+fn sketch_undo_survives_a_failed_stage() {
+    undo_sketch_before_stage_reply(true);
+}
+
+#[test]
+fn sketch_undo_survives_a_successful_stage() {
+    undo_sketch_before_stage_reply(false);
+}
+
 #[test]
 fn bus_freeze_rejects_outside_taps_without_changing_the_route() {
     let piece = Piece::new(PIECE);

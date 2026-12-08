@@ -511,11 +511,7 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
                     )
                     .px(if very_tight { 5.0 } else { 8.0 })
                     .help_keys(["Ctrl", "Z"])
-                    .on_press(|st: &mut DeskState| {
-                        if st.sketch.undo() {
-                            st.set_status("Sketch undo");
-                        }
-                    }),
+                    .on_press(|st: &mut DeskState| st.undo_sketch_edit()),
                 )
                 .child(
                     compact_button(
@@ -525,11 +521,7 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
                     )
                     .px(if very_tight { 5.0 } else { 8.0 })
                     .help_keys(["Ctrl", "Shift", "Z"])
-                    .on_press(|st: &mut DeskState| {
-                        if st.sketch.redo() {
-                            st.set_status("Sketch redo");
-                        }
-                    }),
+                    .on_press(|st: &mut DeskState| st.redo_sketch_edit()),
                 )
                 .child(
                     compact_button(
@@ -1168,6 +1160,7 @@ fn sketch_canvas(s: &DeskState, r: &RollLayout) -> El {
                     let snap = !tx.mods().alt;
                     if let Ok(id) = st.sketch.add_note_midi(midi, at, dur, 0.82, snap) {
                         let _ = st.sketch.select_only(id);
+                        st.sync_sketch_draft();
                         st.audition_sketch_pitch(midi, 0.82);
                         d.data = midi as f32;
                         st.set_status(format!(
@@ -1530,7 +1523,13 @@ fn sketch_note(
                     let dt = ((d.dx as f64 / g.px_per_beat.max(1e-6)) * CANONICAL_PPQ as f64)
                         .round() as i64;
                     let new_dur = ScoreTick((origin + dt).max(CANONICAL_PPQ / 8));
-                    let _ = st.sketch.resize_note(note_id, new_dur, !tx.mods().alt);
+                    if st
+                        .sketch
+                        .resize_note(note_id, new_dur, !tx.mods().alt)
+                        .is_ok()
+                    {
+                        st.sync_sketch_draft();
+                    }
                 }
                 Phase::Up => {
                     st.drag_origin_tick = None;
@@ -1578,6 +1577,7 @@ fn sketch_note(
         })
         .on_secondary_press_local(move |st: &mut DeskState, _e: PointerEvent, _tx: &mut Tx| {
             if st.sketch.delete_note(note_id).is_ok() {
+                st.sync_sketch_draft();
                 st.set_status("Deleted note");
             }
         })
@@ -1599,7 +1599,9 @@ fn sketch_note(
                         let dt = ((d.dx as f64 / g.px_per_beat.max(1e-6)) * CANONICAL_PPQ as f64)
                             .round() as i64;
                         let dsteps = (-(d.dy / row_h).round()) as i16;
-                        st.sketch.drag_selected(dt, dsteps, !tx.mods().alt);
+                        if st.sketch.drag_selected(dt, dsteps, !tx.mods().alt) > 0 {
+                            st.sync_sketch_draft();
+                        }
                     } else if !d.cancelled() && !tx.mods().shift && st.sketch.selected_count() > 1 {
                         let _ = st.sketch.select_only(note_id);
                     }

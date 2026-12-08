@@ -131,6 +131,42 @@ fn loaded(ws: &CompiledWorkspace) -> Harness {
     h
 }
 
+impl Harness {
+    fn connect_desk(
+        &self,
+        ws: &CompiledWorkspace,
+    ) -> (crate::DeskState, mpsc::Receiver<EngineCmd>) {
+        let mut desk =
+            crate::DeskState::from_compiled_workspace(ws.clone(), None, None, true, String::new());
+        let (cmd_tx, commands) = mpsc::channel();
+        self.worker
+            .requested_load_seq
+            .store(self.worker.telemetry.loaded_seq(), Ordering::Release);
+        desk.services.engine = Some(EngineHandle {
+            inner: Arc::new(EngineInner {
+                sample_rate: self.worker.sample_rate,
+                cmd_tx,
+                loader_tx: self.worker.loader_tx.clone(),
+                load_seq: self.worker.requested_load_seq.clone(),
+                telemetry: self.worker.telemetry.clone(),
+                cursors: self.worker.cursors.clone(),
+                silent: true,
+                stop_flag: Arc::new(AtomicBool::new(false)),
+                worker: Mutex::new(None),
+                loader: Mutex::new(None),
+                sink: Mutex::new(None),
+            }),
+        });
+        (desk, commands)
+    }
+
+    fn drain_commands(&mut self, commands: &mpsc::Receiver<EngineCmd>) {
+        for command in commands.try_iter() {
+            self.worker.handle_cmd(command);
+        }
+    }
+}
+
 /// Renders until `frames` frames were pushed and returns their left channel.
 fn take(h: &mut Harness, frames: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(frames);
@@ -804,6 +840,11 @@ fn cached_bounce_swaps_at_the_current_frame_and_seeks_and_loops_on_its_tempo_map
     h.worker.handle_cmd(EngineCmd::SeekTick(beat_two));
     assert_eq!(h.worker.current_frame, start * 2);
     assert_eq!(h.worker.tick_at_playhead(), beat_two);
+
+    let next = prepared(&h, &workspace, 2);
+    h.worker.swap_prepared(Box::new(next));
+    assert_eq!(h.worker.current_frame, start * 2);
+    assert_eq!(h.worker.tick_at_playhead(), beat_two);
     let two_frames = ScoreTick(CANONICAL_PPQ * 2 / i64::from(rate));
     let span = TickSpan {
         start: beat_two,
@@ -820,6 +861,160 @@ fn cached_bounce_swaps_at_the_current_frame_and_seeks_and_loops_on_its_tempo_map
     assert_eq!(h.consumer.pop().unwrap(), [1.0; 2]);
     assert_eq!(h.worker.current_frame, start * 2);
     assert_eq!(h.worker.tick_at_playhead(), beat_two);
+}
+
+fn audition_returns_to_source_after_an_overlapping_load(poll_while_pending: bool) {
+    use crate::audition::{AuditionKey, ChangeEvaluation};
+
+    let ws = compile("audition", HELD_PIECE);
+    let edited = compile("audition", &HELD_PIECE.replace("c4:16", "d4:16"));
+    let mut h = loaded(&ws);
+    let (mut desk, _) = h.connect_desk(&ws);
+    desk.set_strip_gain_db(0, -12.0, true);
+    let key = AuditionKey {
+        source_generation: desk.source_generation,
+        ulids: vec![desk.changes[0].record.ulid.clone()],
+    };
+    desk.audition.requested = Some(key.clone());
+    desk.install_audition(
+        key,
+        Ok(Box::new(ChangeEvaluation {
+            workspace: edited.clone(),
+            failures: Vec::new(),
+        })),
+    );
+    let edit_seq = h.worker.requested_load_seq.load(Ordering::Acquire);
+    h.worker
+        .swap_prepared(Box::new(prepared(&h, &edited, edit_seq)));
+    assert_eq!(h.worker.telemetry.loaded_seq(), edit_seq);
+    assert_eq!(desk.audible_workspace().sources, ws.sources);
+
+    desk.revert_change_card(0);
+    assert!(desk.changes.is_empty());
+    desk.sync_audition();
+    let source_seq = h.worker.requested_load_seq.load(Ordering::Acquire);
+    assert!(source_seq > edit_seq);
+    if poll_while_pending {
+        assert!(desk.poll_audition_load());
+        assert_eq!(desk.audible_workspace().sources, edited.sources);
+        assert!(desk.audition.has_pending_loads());
+    }
+
+    let mut failed = prepared(&h, &ws, source_seq);
+    failed.executor = None;
+    h.worker.swap_prepared(Box::new(failed));
+    assert!(desk.poll_audition_load());
+    assert!(!desk.audition.has_pending_loads());
+    assert_eq!(desk.audible_workspace().sources, edited.sources);
+    assert_eq!(h.worker.telemetry.loaded_seq(), edit_seq);
+
+    desk.audition.requested = None;
+    desk.sync_audition();
+    let retry_seq = h.worker.requested_load_seq.load(Ordering::Acquire);
+    h.worker
+        .swap_prepared(Box::new(prepared(&h, &ws, retry_seq)));
+    assert!(desk.poll_audition_load());
+    assert_eq!(desk.audible_workspace().sources, ws.sources);
+}
+
+#[test]
+fn audition_keeps_the_installed_edit_while_returning_to_source() {
+    audition_returns_to_source_after_an_overlapping_load(true);
+}
+
+#[test]
+fn audition_acknowledges_the_installed_edit_after_a_newer_load_fails() {
+    audition_returns_to_source_after_an_overlapping_load(false);
+}
+
+fn play_bounce_across_source_refresh(fail_load: bool) {
+    use crate::state::{BgJobKind, BounceScope, BounceStatus};
+
+    let ws = compile("bounce-refresh", &gain_step_piece("probe", ""));
+    let updated = compile(
+        "bounce-refresh",
+        &gain_step_piece("probe", "").replace("120bpm", "180bpm"),
+    );
+    let mut h = loaded(&ws);
+    let (mut desk, commands) = h.connect_desk(&ws);
+    let dir = tempfile::tempdir().unwrap();
+    desk.set_bounce_cache_dir_for_test(dir.path().to_path_buf());
+    let span = TickSpan {
+        start: ScoreTick(CANONICAL_PPQ * 2),
+        end: ScoreTick(CANONICAL_PPQ * 2 + CANONICAL_PPQ / 8),
+    };
+    let wait_for_bounce = |desk: &mut crate::DeskState| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while desk.active_bg_job_of_kind(&BgJobKind::Bounce).is_some() {
+            desk.poll_background_jobs();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    desk.start_bounce(BounceScope::Loop(span));
+    wait_for_bounce(&mut desk);
+    h.drain_commands(&commands);
+    let original = h.worker.cached_bounce.clone().unwrap();
+    let id = desk.bounce_history[0].id;
+    desk.return_to_live_playback();
+    h.drain_commands(&commands);
+    assert!(h.worker.cached_bounce.is_none());
+
+    desk.apply_workspace_hot(updated.clone(), false, false, String::new());
+    let seq = desk.loading_seq.unwrap();
+    desk.play_bounce_record(id);
+    let mut refresh = prepared(&h, &updated, seq);
+    if fail_load {
+        wait_for_bounce(&mut desk);
+        h.drain_commands(&commands);
+        assert_eq!(desk.loading_seq, Some(seq));
+        assert_eq!(desk.active_bounce_record_id(), Some(id));
+        assert_eq!(
+            h.worker.cached_bounce.as_ref().unwrap().pcm(),
+            original.pcm()
+        );
+        assert!(h.worker.playing);
+        refresh.executor = None;
+    } else {
+        assert_eq!(desk.loading_bounce_record_id(), Some(id));
+    }
+    h.worker.swap_prepared(Box::new(refresh));
+    desk.poll_background_jobs();
+    wait_for_bounce(&mut desk);
+    let mut sent_pcm = false;
+    for command in commands.try_iter() {
+        if let EngineCmd::SetCachedBounce(Some(bounce)) = &command {
+            assert_eq!(bounce.pcm(), original.pcm());
+            sent_pcm = true;
+        }
+        h.worker.handle_cmd(command);
+    }
+    assert!(sent_pcm);
+    assert_eq!(desk.loading_seq, None);
+    assert_eq!(desk.active_bounce_record_id(), Some(id));
+    assert!(matches!(
+        desk.bounce_history[0].status,
+        BounceStatus::Ready(_)
+    ));
+    assert!(desk.playing && h.worker.playing);
+    assert_eq!(h.worker.current_frame, original.start_frame());
+    assert_eq!(h.worker.loop_span, Some(span));
+    assert!(h.worker.looping);
+    assert_eq!(
+        h.worker.cached_bounce.as_ref().unwrap().pcm(),
+        original.pcm()
+    );
+    assert_eq!(take(&mut h, 64), original.pcm().0[..64]);
+}
+
+#[test]
+fn render_history_plays_through_a_failed_source_refresh() {
+    play_bounce_across_source_refresh(true);
+}
+
+#[test]
+fn render_history_plays_through_a_successful_source_refresh() {
+    play_bounce_across_source_refresh(false);
 }
 
 #[test]

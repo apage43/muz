@@ -145,9 +145,18 @@ impl DeskState {
 impl DeskState {
     pub(super) fn reset_audio_source(&mut self, source: PreparedAudioSource, switching: bool) {
         self.audio_backend.source = source;
-        self.clear_active_bounce();
+        if switching {
+            self.clear_active_bounce();
+        } else if self.audio_backend.bounce.is_some() {
+            self.bounce_mix_stale = true;
+        }
+        let active = self.active_bounce_record_id();
+        let loading = self.loading_bounce_record_id();
         for record in &mut self.bounce_history {
-            if record.target == self.compile_target_path {
+            if record.target == self.compile_target_path
+                && Some(record.id) != active
+                && Some(record.id) != loading
+            {
                 record.status = BounceStatus::Stale;
             }
         }

@@ -130,6 +130,10 @@ impl DeskState {
         self.bg_jobs.contains_key(&job_id).then_some(record_id)
     }
 
+    pub(in crate::state) fn bounce_artifact_job_id(&self) -> Option<BgJobId> {
+        self.audio_backend.loading_bounce.map(|(job_id, _)| job_id)
+    }
+
     pub fn play_bounce_record(&mut self, record_id: u64) {
         let Some(record) = self
             .bounce_history
@@ -212,15 +216,13 @@ impl DeskState {
         rate: u32,
         result: Result<CachedAudio, String>,
     ) {
-        if self
-            .audio_backend
-            .loading_bounce
-            .is_some_and(|(job_id, _)| job_id == stamp.job_id)
+        if self.audio_backend.loading_bounce != Some((stamp.job_id, record_id))
+            || self.finish_bg_job(&stamp).is_none()
         {
-            self.audio_backend.loading_bounce = None;
+            return;
         }
-        if self.finish_bg_job(&stamp).is_none()
-            || self.pending_switch_target.is_some()
+        self.audio_backend.loading_bounce = None;
+        if self.pending_switch_target.is_some()
             || self.playback_source_mode != PlaybackSourceMode::Bounce
             || rate != self.audio_sample_rate()
         {
@@ -437,6 +439,7 @@ impl DeskState {
         self.render_play_active = true;
         self.render_play_revision = Some(self.revision);
         self.bounce_mix_stale = record.target != self.compile_target_path
+            || record.source_generation != self.source_generation
             || self
                 .offline_mix(self.mix_reference_topology(), None)
                 .signature()
@@ -451,9 +454,7 @@ impl DeskState {
     }
 
     pub(in crate::state) fn push_bounce_playback(&self) {
-        if self.loading_seq.is_none()
-            && let Some(engine) = &self.services.engine
-        {
+        if let Some(engine) = &self.services.engine {
             engine.send(EngineCmd::SetCachedBounce(
                 self.audio_backend
                     .bounce

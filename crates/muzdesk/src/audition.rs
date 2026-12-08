@@ -23,6 +23,8 @@ use muz_workspace::CollaborationStore;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+const MAX_PENDING_LOADS: usize = 2;
+
 /// The source plus every pending record that applied, compiled, and the records that did not.
 #[derive(Debug)]
 pub struct ChangeEvaluation {
@@ -102,16 +104,19 @@ pub struct LiveAudition {
     pub in_flight: Option<AuditionKey>,
     /// Graph the engine plays; live mix overrides are relative to its topology.
     pub playing: AuditionGraph,
-    /// Graph sent to the engine and not yet swapped in.
-    pub loading: Option<AuditionGraph>,
-    pub loading_seq: Option<u64>,
+    pending_loads: BTreeMap<u64, PendingAuditionLoad>,
     playing_source: Option<AuditionSource>,
-    loading_source: Option<AuditionSource>,
     /// Records of the current evaluation that do not sound as staged, with the reason.
     pub failures: BTreeMap<String, String>,
     /// Compile failure of the current evaluation, when the edits could not be built at all.
     pub error: Option<String>,
     banner: Option<(String, Option<String>)>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingAuditionLoad {
+    graph: AuditionGraph,
+    source: Option<AuditionSource>,
 }
 
 #[derive(Clone, Debug)]
@@ -123,15 +128,17 @@ struct AuditionSource {
 impl LiveAudition {
     /// `true` while an evaluation is requested but not yet playing.
     pub fn is_settling(&self) -> bool {
-        self.in_flight.is_some() || self.loading.is_some()
+        self.in_flight.is_some() || self.has_pending_loads()
+    }
+
+    pub(crate) fn has_pending_loads(&self) -> bool {
+        !self.pending_loads.is_empty()
     }
 
     pub(crate) fn use_written_source(&mut self) {
         self.playing = AuditionGraph::Source;
         self.playing_source = None;
-        self.loading = None;
-        self.loading_source = None;
-        self.loading_seq = None;
+        self.pending_loads.clear();
     }
 }
 
@@ -173,7 +180,10 @@ impl DeskState {
     /// do when it already matches, back to the source when nothing is pending, otherwise an
     /// evaluation on a worker thread (one at a time; a newer request waits for it).
     pub fn sync_audition(&mut self) {
-        if self.loading_seq.is_some() || self.desk_worker_busy() {
+        if self.loading_seq.is_some()
+            || self.desk_worker_busy()
+            || self.audition.pending_loads.len() >= MAX_PENDING_LOADS
+        {
             return;
         }
         let key = AuditionKey {
@@ -188,8 +198,12 @@ impl DeskState {
         if key.ulids.is_empty() {
             self.audition.failures.clear();
             self.audition.error = None;
-            let on_source = matches!(self.audition.playing, AuditionGraph::Source)
-                && self.audition.loading.is_none();
+            let latest_graph = self
+                .audition
+                .pending_loads
+                .last_key_value()
+                .map_or(&self.audition.playing, |(_, load)| &load.graph);
+            let on_source = matches!(latest_graph, AuditionGraph::Source);
             if !on_source {
                 self.load_audition_graph(self.workspace.clone(), AuditionGraph::Source);
             }
@@ -232,6 +246,7 @@ impl DeskState {
         if self.loading_seq.is_some()
             || self.desk_worker_busy()
             || key.source_generation != self.source_generation
+            || self.audition.pending_loads.len() >= MAX_PENDING_LOADS
         {
             self.audition.requested = None;
             self.sync_audition();
@@ -380,14 +395,17 @@ impl DeskState {
         match &self.services.engine {
             Some(eng) => {
                 let mix = crate::mix::compute_live_mix_state(&topology, &self.strips);
-                self.audition.loading_seq =
-                    Some(eng.load_workspace_with_mix(Box::new(ws), SwapMode::Gapless, Some(mix)));
-                self.audition.loading = Some(graph);
-                self.audition.loading_source = audition_source;
+                let seq = eng.load_workspace_with_mix(Box::new(ws), SwapMode::Gapless, Some(mix));
+                self.audition.pending_loads.insert(
+                    seq,
+                    PendingAuditionLoad {
+                        graph,
+                        source: audition_source,
+                    },
+                );
             }
             None => {
-                self.audition.loading = None;
-                self.audition.loading_seq = None;
+                self.audition.pending_loads.clear();
                 self.install_audible_graph(graph, audition_source);
             }
         }
@@ -408,30 +426,26 @@ impl DeskState {
         self.push_live_mix();
     }
 
-    /// Switch the mix reference once the engine has swapped in the graph sent last.
-    /// Returns `true` when it did.
     pub fn poll_audition_load(&mut self) -> bool {
-        let Some(seq) = self.audition.loading_seq else {
+        let Some(engine) = &self.services.engine else {
             return false;
         };
-        if let Some(engine) = &self.services.engine {
-            if engine.loaded_seq() != seq
-                && (engine.failed_load_seq() == seq || engine.latest_load_seq() > seq)
-            {
-                self.audition.loading = None;
-                self.audition.loading_source = None;
-                self.audition.loading_seq = None;
-                return true;
-            }
-            if engine.loaded_seq() < seq {
-                return false;
-            }
+        if !self.audition.has_pending_loads() {
+            return false;
         }
-        self.audition.loading_seq = None;
-        if let Some(graph) = self.audition.loading.take() {
-            let source = self.audition.loading_source.take();
-            self.install_audible_graph(graph, source);
+        let latest = engine.latest_load_seq();
+        let pending = engine.is_load_pending();
+        let failed = engine.failed_load_seq();
+        let completed = engine.loaded_seq();
+        let loads = &mut self.audition.pending_loads;
+        let before = loads.len();
+        let installed = loads.remove(&completed);
+        // A superseded request may already have passed the engine's swap fence.
+        loads.retain(|&seq, _| seq > completed && seq != failed && (pending || seq >= latest));
+        let changed = loads.len() != before;
+        if let Some(load) = installed {
+            self.install_audible_graph(load.graph, load.source);
         }
-        true
+        changed
     }
 }

@@ -2482,7 +2482,7 @@ impl DeskState {
             }
             Err(e) => {
                 if let Some(ulid) = staged_ulid {
-                    self.pending_stage_drafts.remove(&ulid);
+                    self.fail_sketch_stage(&ulid);
                 }
                 self.set_error(format!("Edit not saved: {e}"));
             }
@@ -2531,7 +2531,7 @@ impl DeskState {
                                 staged_ulid: Some(ulid),
                                 ..
                             } => {
-                                self.pending_stage_drafts.remove(&ulid);
+                                self.fail_sketch_stage(&ulid);
                             }
                             _ => {}
                         }
@@ -2613,7 +2613,7 @@ impl DeskState {
                 staged_ulid,
             } => {
                 if let Some(ulid) = staged_ulid {
-                    self.pending_stage_drafts.remove(&ulid);
+                    self.fail_sketch_stage(&ulid);
                 }
                 // Show what is really pending rather than what we assumed, then say what failed.
                 if let Some(snap) = snapshot {
@@ -2814,7 +2814,7 @@ impl DeskState {
         if let Some(cancel) = self.library_scan_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
-        self.cancel_all_bg_jobs();
+        self.cancel_bg_jobs_except(None);
         let _ = self.services.midi_router.release_all();
         self.services.midi_input = None;
         if let Some(eng) = self.services.engine.take() {
@@ -3231,7 +3231,7 @@ impl DeskState {
                     eng.send(EngineCmd::SetAbxCompareActive(false));
                 }
             }
-            self.save_current_sketch_draft_if_dirty();
+            self.sync_sketch_draft();
             self.sketch_view.kept_draft_target =
                 self.is_sketch_dirty().then(|| old_target.clone()).flatten();
             // The old roll remains installed until the new topology is ready.
@@ -3241,7 +3241,7 @@ impl DeskState {
             self.lane_heights_memory
                 .insert(old_target.clone(), self.lane_heights.clone());
             self.previous_target_path = old_target;
-            self.cancel_all_bg_jobs();
+            self.cancel_bg_jobs_except(None);
             self.render_play_active = false;
             self.render_play_revision = None;
             self.abx = AbxState::default();
@@ -3296,6 +3296,7 @@ impl DeskState {
         let pending = self.pending_source_load.take();
         let label = self.engine_loading_piece.take();
         if !installed {
+            self.push_bounce_playback();
             if self.loading_piece_label.is_none() && label.is_some() {
                 self.pending_switch_target = None;
                 self.is_compatible_switch = false;
@@ -3571,7 +3572,7 @@ impl DeskState {
             }
         }
         if self.loading_seq.is_none()
-            && self.audition.loading_seq.is_none()
+            && !self.audition.has_pending_loads()
             && let (Some(engine), Some(workspace)) =
                 (&self.services.engine, self.pending_vocal_audio.take())
         {
@@ -3854,7 +3855,7 @@ impl DeskState {
                     }
                 })
                 .collect();
-            self.cancel_all_bg_jobs();
+            self.cancel_bg_jobs_except(self.bounce_artifact_job_id());
             for track in unfinished_freezes {
                 self.freeze_states.insert(track, FreezeStatus::OutOfDate);
             }
@@ -3994,10 +3995,13 @@ impl DeskState {
             .max(0.0) as u64;
 
         // Reload sketch cleanly, NEVER dropping dirty drafts on reload!
-        if switching_piece || !self.is_sketch_dirty() {
+        if switching_piece {
+            self.load_sketch_for_target(false);
+        } else if !self.is_sketch_dirty() {
             self.reload_sketch_for_target(false);
         } else {
             self.sketch.spine = self.topology.spine.clone();
+            self.sync_sketch_draft();
             self.sketch_view.pinned_notice = Some(format!(
                 "Source updated — keeping your unsaved draft on bars {}",
                 self.format_span_bars(self.sketch.span)
@@ -4803,10 +4807,36 @@ impl DeskState {
         }
     }
 
-    fn save_current_sketch_draft_if_dirty(&mut self) {
-        if self.is_sketch_dirty() && self.sketch_view.empty_reason.is_none() {
+    pub(crate) fn sync_sketch_draft(&mut self) {
+        if self.sketch_view.empty_reason.is_none() {
             let key = self.sketch_draft_key(&self.sketch);
+            if !self.is_sketch_dirty() {
+                self.sketch_drafts.remove(&key);
+                return;
+            }
             self.sketch_drafts.insert(key, self.sketch.clone());
+        }
+    }
+
+    pub(crate) fn undo_sketch_edit(&mut self) {
+        if self.sketch.undo() {
+            self.sync_sketch_draft();
+            self.set_status("Sketch undo");
+        }
+    }
+
+    pub(crate) fn redo_sketch_edit(&mut self) {
+        if self.sketch.redo() {
+            self.sync_sketch_draft();
+            self.set_status("Sketch redo");
+        }
+    }
+
+    fn fail_sketch_stage(&mut self, ulid: &str) {
+        if let Some((key, _)) = self.pending_stage_drafts.remove(ulid)
+            && key == self.sketch_draft_key(&self.sketch)
+        {
+            self.sync_sketch_draft();
         }
     }
 
@@ -4826,11 +4856,9 @@ impl DeskState {
         if key == self.sketch_draft_key(&self.sketch) {
             if matches(&self.sketch) {
                 self.sketch_baseline_notes.clone_from(&self.sketch.notes);
-                self.sketch_drafts.remove(&key);
                 self.sketch_view.pinned_notice = None;
-            } else {
-                self.save_current_sketch_draft_if_dirty();
             }
+            self.sync_sketch_draft();
         } else if self.sketch_drafts.get(&key).is_some_and(matches) {
             self.sketch_drafts.remove(&key);
         }
@@ -4839,7 +4867,7 @@ impl DeskState {
     fn on_selection_or_playhead_changed(&mut self) {
         if self.is_sketch_dirty() {
             // NEVER silently discard a dirty draft! Pin it with an inline banner instead.
-            self.save_current_sketch_draft_if_dirty();
+            self.sync_sketch_draft();
             self.sketch_view.pinned_notice = Some(format!(
                 "Draft pinned to {} · bars {}",
                 self.sketch.part_id,
@@ -4853,7 +4881,11 @@ impl DeskState {
     /// Explicitly load Sketch for the current selected track + selection/playhead,
     /// preserving any saved draft in `sketch_drafts` for that `(part_id, span)`.
     pub fn reload_sketch_for_target(&mut self, force_requested_span: bool) {
-        self.save_current_sketch_draft_if_dirty();
+        self.sync_sketch_draft();
+        self.load_sketch_for_target(force_requested_span);
+    }
+
+    fn load_sketch_for_target(&mut self, force_requested_span: bool) {
         self.sketch_view.pinned_notice = None;
         let requested_span = if force_requested_span {
             self.sketch_view.requested_span.or(self.selection.bars)
@@ -4906,7 +4938,6 @@ impl DeskState {
 
     /// Explicit switch to another track from Sketch's `[Track ▾]` picker (saves dirty draft first!).
     pub fn sketch_pick_track(&mut self, track_idx: usize) {
-        self.save_current_sketch_draft_if_dirty();
         self.sketch_view.track_picker_open = false;
         self.selected_track = track_idx.min(self.topology.tracks.len().saturating_sub(1));
         self.selection.tracks = vec![self.selected_track];
@@ -4973,7 +5004,7 @@ impl DeskState {
         if exact == self.sketch.span && self.sketch_view.empty_reason.is_none() {
             return;
         }
-        self.save_current_sketch_draft_if_dirty();
+        self.sync_sketch_draft();
         let built =
             build_sketch_exact_span(&self.workspace, &self.topology, self.selected_track, exact);
         let key = self.sketch_draft_key(&built.roll);
@@ -5667,7 +5698,7 @@ impl DeskState {
                 e.to_string()
             })?;
         let key = self.sketch_draft_key(&self.sketch);
-        self.sketch_drafts.insert(key.clone(), self.sketch.clone());
+        self.sync_sketch_draft();
         self.pending_stage_drafts
             .insert(record.ulid.clone(), (key, self.sketch.edit_version()));
         self.send_desk_command(
@@ -5815,7 +5846,8 @@ impl DeskState {
             return None;
         }
         if self.compile_target_path != stamp.target
-            || self.source_generation != stamp.source_generation
+            || (self.source_generation != stamp.source_generation
+                && self.bounce_artifact_job_id() != Some(stamp.job_id))
         {
             self.cancel_bg_job(stamp.job_id);
             return None;
@@ -5853,8 +5885,14 @@ impl DeskState {
         }
     }
 
-    fn cancel_all_bg_jobs(&mut self) {
-        while let Some((&id, _)) = self.bg_jobs.first_key_value() {
+    fn cancel_bg_jobs_except(&mut self, keep: Option<BgJobId>) {
+        let ids: Vec<_> = self
+            .bg_jobs
+            .keys()
+            .copied()
+            .filter(|id| Some(*id) != keep)
+            .collect();
+        for id in ids {
             self.cancel_bg_job(id);
         }
     }
@@ -6537,6 +6575,7 @@ impl DeskState {
     pub fn capture_noodle_into_sketch(&mut self) {
         let added = self.noodle.capture_into_sketch(&mut self.sketch);
         if added > 0 {
+            self.sync_sketch_draft();
             self.set_status(format!("Sent {added} note(s) to Sketch"));
         } else {
             self.set_status("Play notes on Keys first to send to Sketch");
@@ -6810,6 +6849,7 @@ impl DeskState {
 
     pub fn switch_sketch_space(&mut self, space: SketchCoordinateSpace) {
         if self.sketch.switch_space(space).is_ok() {
+            self.sync_sketch_draft();
             self.set_status(format!("Sketch notation: {space:?}"));
         }
     }
@@ -7870,10 +7910,10 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
     }
 
     // 0b. Keep the engine playing the pending records' evaluation (see `crate::audition`)
-    s.sync_audition();
     if s.poll_audition_load() {
         structural_change = true;
     }
+    s.sync_audition();
     if s.audition.is_settling() {
         tx.wake_after(Duration::from_millis(40));
     }
