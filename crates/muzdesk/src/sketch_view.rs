@@ -1641,7 +1641,8 @@ fn sketch_vscroll(r: &RollLayout) -> Option<El> {
     } = *r;
 
     needs_vscroll.then(|| {
-        let thumb_h = ((roll_h / total_grid_h.max(1.0)) * roll_h).clamp(24.0, roll_h);
+        let thumb_h = ((roll_h / total_grid_h.max(1.0)) * roll_h)
+            .clamp(24.0_f32.min(roll_h.max(0.0)), roll_h.max(0.0));
         let avail_y = (roll_h - thumb_h).max(1.0);
         let thumb_y = ((scroll_y / max_scroll_y.max(1e-6)) * avail_y).clamp(0.0, avail_y);
         let init_sy = scroll_y;
@@ -1697,7 +1698,8 @@ fn sketch_hscroll(f: &SketchFrame, r: &RollLayout) -> Option<El> {
     show_hscroll.then(|| {
         let total_b = geom.total_beats.max(1.0);
         let vis_b = geom.visible_beats().min(total_b);
-        let thumb_w = ((vis_b / total_b) as f32 * grid_w).clamp(28.0, grid_w);
+        let thumb_w = ((vis_b / total_b) as f32 * grid_w)
+            .clamp(28.0_f32.min(grid_w.max(0.0)), grid_w.max(0.0));
         let max_sb = geom.max_scroll_beat().max(1e-6);
         let avail_px = (grid_w - thumb_w).max(1.0);
         let thumb_x = ((geom.scroll_beat / max_sb) as f32 * avail_px).clamp(0.0, avail_px);
@@ -1719,7 +1721,7 @@ fn sketch_hscroll(f: &SketchFrame, r: &RollLayout) -> Option<El> {
                 }
                 let max_s = g.max_scroll_beat().max(1e-6);
                 let tw = ((g.visible_beats() / g.total_beats.max(1.0)) as f32 * grid_w)
-                    .clamp(28.0, grid_w);
+                    .clamp(28.0_f32.min(grid_w.max(0.0)), grid_w.max(0.0));
                 let av = (grid_w - tw).max(1.0);
                 match d.phase {
                     Phase::Down => {

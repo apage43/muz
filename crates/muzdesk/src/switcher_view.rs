@@ -9,7 +9,7 @@ use crate::library_tree::{
     LIBRARY_FILTER_KEY, LIBRARY_ROWS_KEY, LIBRARY_TREE_KEY, TREE_ROW_H, TreeNodeKind,
     middle_truncate_filename, open_library_target, row_key_for_path,
 };
-use crate::state::{BounceScope, BounceStatus, DeskState, LibraryTab};
+use crate::state::{BgJobKind, BounceScope, BounceStatus, DeskState, LibraryTab};
 use crate::theme;
 use crate::widgets::{
     body_bold, body_text, button_disabled, close_button, compact_button, compact_toggle,
@@ -382,9 +382,13 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         )),
                 );
             } else {
+                let active_bounce_id = s.active_bounce_record_id();
+                let loading_bounce_id = s.loading_bounce_record_id();
                 for rec in &s.bounce_history {
                     let rec_id = rec.id;
                     let rec_scope = rec.scope;
+                    let is_active = active_bounce_id == Some(rec_id);
+                    let is_loading = loading_bounce_id == Some(rec_id);
                     let scope_lbl = match rec.scope {
                         BounceScope::WholePiece => "Whole piece".to_owned(),
                         BounceScope::Loop(span) => {
@@ -395,12 +399,13 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     let (status_tag, action_btn) = match &rec.status {
                         BounceStatus::Rendering(progress) => {
                             let pct = (progress * 100.0).clamp(0.0, 100.0).round() as u8;
+                            let status_lbl = if pct == 0 {
+                                "Queued".to_owned()
+                            } else {
+                                format!("Rendering {pct}%")
+                            };
                             (
-                                tag(
-                                    format!("Rendering {pct}%"),
-                                    theme::accent_fill(),
-                                    theme::accent(),
-                                ),
+                                tag(status_lbl, theme::accent_fill(), theme::accent()),
                                 compact_button(
                                     format!("render-cancel-{rec_id}"),
                                     "Cancel",
@@ -411,8 +416,29 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                                 .on_press(move |st: &mut DeskState| st.cancel_bg_job(rec_id)),
                             )
                         }
+                        BounceStatus::Ready(_) if is_loading => (
+                            tag("Loading…", theme::accent_fill(), theme::accent()),
+                            compact_button(
+                                format!("render-cancel-{rec_id}"),
+                                "Cancel",
+                                "Cancel loading this cached bounce",
+                            )
+                            .h(22.0)
+                            .px(6.0)
+                            .on_press(|st: &mut DeskState| {
+                                st.cancel_bg_job_of_kind(&BgJobKind::Bounce)
+                            }),
+                        ),
                         BounceStatus::Ready(_) => (
-                            tag("Ready", theme::ok_fill(), theme::ok()),
+                            if is_active {
+                                tag(
+                                    if s.playing { "Playing" } else { "Active" },
+                                    theme::accent_fill(),
+                                    theme::accent(),
+                                )
+                            } else {
+                                tag("Ready", theme::ok_fill(), theme::ok())
+                            },
                             compact_button(
                                 format!("render-play-{rec_id}"),
                                 "Play",
@@ -446,6 +472,14 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         ),
                     };
 
+                    let (card_fill, card_border) = if is_active {
+                        (theme::accent_fill().alpha(0.35), theme::accent())
+                    } else if is_loading {
+                        (theme::surface(), theme::accent())
+                    } else {
+                        (theme::bg(), theme::line())
+                    };
+
                     list = list.child(
                         col()
                             .key(format!("render-rec-{rec_id}"))
@@ -453,8 +487,8 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                             .padding(8.0)
                             .gap(5.0)
                             .radius(6.0)
-                            .fill(theme::bg())
-                            .border(1.0, theme::line())
+                            .fill(card_fill)
+                            .border(1.0, card_border)
                             .child(
                                 row()
                                     .w_full()

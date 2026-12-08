@@ -3175,8 +3175,9 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             "Flow List S toggle must repaint immediately"
         );
 
-        // Change Freeze state to Freezing(42) -> Frozen -> OutOfDate -> Failed and verify text repaints!
+        // Change Freeze state to Queued -> Freezing(42) -> Frozen -> OutOfDate -> Failed and verify text repaints!
         for (status, expected_txt) in [
+            (FreezeStatus::Queued, "Queued"),
             (FreezeStatus::Freezing(42), "Freezing 42%"),
             (FreezeStatus::Frozen, "Frozen"),
             (FreezeStatus::OutOfDate, "Out of date"),
@@ -4491,5 +4492,326 @@ track lead = lead -> synth.studio() -> master @ -6dB
         rt.frame(0.5);
         assert!(rt.presented("src-provenance-badge").is_none());
         assert!(rt.presented(&marker_key).is_none());
+    }
+
+    #[test]
+    fn phase5b2_sub_beat_pickup_and_coda_loop_handle_drags_never_panic() {
+        let half_beat = CANONICAL_PPQ / 2;
+        let total = CANONICAL_PPQ * 9;
+
+        // 1. Direct clamp helper invariants on sub-beat pickup at tick 0, sub-beat coda at piece end,
+        //    sub-beat whole piece, and normal multi-bar spans.
+        for dx in [-CANONICAL_PPQ * 4, 0, half_beat, CANONICAL_PPQ * 4] {
+            let l_pickup =
+                lanes_view::clamp_span_left_drag(0, dx, 0, half_beat, CANONICAL_PPQ);
+            assert!(l_pickup >= 0 && l_pickup < half_beat);
+
+            let r_pickup = lanes_view::clamp_span_right_drag(
+                half_beat,
+                dx,
+                0,
+                half_beat,
+                total,
+                CANONICAL_PPQ,
+            );
+            assert!(r_pickup >= half_beat && r_pickup <= total);
+
+            let coda_start = total - half_beat;
+            let l_coda = lanes_view::clamp_span_left_drag(
+                coda_start,
+                dx,
+                coda_start,
+                total,
+                CANONICAL_PPQ,
+            );
+            assert!(l_coda >= 0 && l_coda <= coda_start);
+
+            let r_coda = lanes_view::clamp_span_right_drag(
+                total,
+                dx,
+                coda_start,
+                total,
+                total,
+                CANONICAL_PPQ,
+            );
+            assert_eq!(r_coda, total);
+
+            let l_tiny =
+                lanes_view::clamp_span_left_drag(0, dx, 0, half_beat, CANONICAL_PPQ);
+            let r_tiny = lanes_view::clamp_span_right_drag(
+                half_beat,
+                dx,
+                0,
+                half_beat,
+                half_beat,
+                CANONICAL_PPQ,
+            );
+            assert_eq!(l_tiny, 0);
+            assert_eq!(r_tiny, half_beat);
+        }
+
+        // 2. Headless UI pointer-drag regression on sel-handle-left & sel-handle-right for BOTH
+        //    a sub-beat pickup at tick 0 and a sub-beat coda at the end of the piece.
+        let mut st = DeskState::demo_session(true);
+        let meter = st.active_meter();
+        let make_sec = |id: &str, start: i64, end: i64| muz_types::SectionSpine {
+            id: id.into(),
+            span: TickSpan {
+                start: ScoreTick(start),
+                end: ScoreTick(end),
+            },
+            meter,
+            tempo: muz_types::TempoCurve::ConstantBpm(120.0),
+            harmony: Vec::new(),
+            meter_changes: Vec::new(),
+        };
+        st.topology.spine.sections = vec![
+            make_sec("pickup", 0, half_beat),
+            make_sec("main", half_beat, total - half_beat),
+            make_sec("coda", total - half_beat, total),
+        ];
+        st.viewport = (1280.0, 800.0);
+        st.sync_live_bindings();
+
+        let mut rt = Runtime::new(st, view::desk_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        let drag_handle = |rt: &mut Runtime<DeskState>, key: &str, dx: f32, alt: bool| {
+            rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods {
+                alt,
+                ..Default::default()
+            }));
+            rt.frame(0.016);
+            let (rect, _) = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("expected `{key}` to be presented"));
+            let cx = rect[0] + rect[2] * 0.5;
+            let cy = rect[1] + rect[3] * 0.5;
+            rt.pointer_move(cx, cy);
+            rt.pointer_down(cx, cy);
+            rt.pointer_move(cx + dx, cy);
+            rt.pointer_up(cx + dx, cy);
+            rt.frame(0.016);
+        };
+
+        // Case A: Sub-beat pickup at tick 0 (0..half_beat)
+        rt.state.loop_section(0);
+        rt.invalidate();
+        rt.frame(0.016);
+        for (alt, dx) in [(false, 40.0), (true, 40.0), (true, -30.0)] {
+            rt.state.loop_section(0);
+            rt.invalidate();
+            rt.frame(0.016);
+            drag_handle(&mut rt, "sel-handle-left", dx, alt);
+            let sp = rt.state.loop_span.expect("pickup loop span after left drag");
+            assert!(
+                sp.start >= ScoreTick::ZERO && sp.start < sp.end && sp.end <= ScoreTick(total),
+                "invalid pickup span after left drag (alt={alt}, dx={dx}): {sp:?}"
+            );
+
+            rt.state.loop_section(0);
+            rt.invalidate();
+            rt.frame(0.016);
+            drag_handle(&mut rt, "sel-handle-right", dx, alt);
+            let sp = rt.state.loop_span.expect("pickup loop span after right drag");
+            assert!(
+                sp.start >= ScoreTick::ZERO && sp.start < sp.end && sp.end <= ScoreTick(total),
+                "invalid pickup span after right drag (alt={alt}, dx={dx}): {sp:?}"
+            );
+        }
+
+        // Case B: Sub-beat coda at the end of the piece (total - half_beat .. total)
+        for (alt, dx) in [(false, 40.0), (true, 40.0), (true, -40.0)] {
+            rt.state.loop_section(2);
+            rt.invalidate();
+            rt.frame(0.016);
+            drag_handle(&mut rt, "sel-handle-right", dx, alt);
+            let sp = rt.state.loop_span.expect("coda loop span after right drag");
+            assert!(
+                sp.start >= ScoreTick::ZERO && sp.start < sp.end && sp.end <= ScoreTick(total),
+                "invalid coda span after right drag (alt={alt}, dx={dx}): {sp:?}"
+            );
+
+            rt.state.loop_section(2);
+            rt.invalidate();
+            rt.frame(0.016);
+            drag_handle(&mut rt, "sel-handle-left", dx, alt);
+            let sp = rt.state.loop_span.expect("coda loop span after left drag");
+            assert!(
+                sp.start >= ScoreTick::ZERO && sp.start < sp.end && sp.end <= ScoreTick(total),
+                "invalid coda span after left drag (alt={alt}, dx={dx}): {sp:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase5b2_renders_active_loading_and_queued_ui_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("piece.mz");
+        std::fs::write(
+            &target,
+            r#"piece renders_ui_probe
+meter 4/4
+tempo 120bpm
+form main:1
+tail 0.05s
+part lead in main : Mono {
+  score {
+    | c4:w |
+  }
+}
+track lead = lead -> synth.studio() -> master @ -6dB
+"#,
+        )
+        .unwrap();
+        let ws = muz_score::compile_target(&target).unwrap();
+        let mut st = DeskState::from_compiled_workspace(
+            ws,
+            Some(dir.path().to_path_buf()),
+            Some(target.clone()),
+            true,
+            String::new(),
+        );
+        st.set_bounce_cache_dir_for_test(dir.path().join("bounces"));
+        st.viewport = (1280.0, 800.0);
+        st.library.drawer_open = true;
+        st.shell.library_tab = state::LibraryTab::Renders;
+
+        let wait_bounce = |desk: &mut DeskState| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while desk.active_bg_job_of_kind(&state::BgJobKind::Bounce).is_some() {
+                desk.poll_background_jobs();
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for bounce job"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            desk.poll_background_jobs();
+        };
+
+        // Render two distinct whole-piece bounces so both sit in bounce_history.
+        st.start_bounce(state::BounceScope::WholePiece);
+        wait_bounce(&mut st);
+        let first_id = st.bounce_history[0].id;
+        assert_eq!(st.active_bounce_record_id(), Some(first_id));
+
+        let lead_idx = st
+            .strips
+            .iter()
+            .position(|strip| strip.id == "lead")
+            .expect("lead strip");
+        st.toggle_mute(lead_idx);
+        st.start_bounce(state::BounceScope::WholePiece);
+        wait_bounce(&mut st);
+        let second_id = st.bounce_history[0].id;
+        assert_ne!(first_id, second_id);
+        assert_eq!(st.active_bounce_record_id(), Some(second_id));
+        st.sync_live_bindings();
+
+        let mut rt = Runtime::new(st, view::desk_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+
+        // Second record is active (highlighted), first record is Ready (unhighlighted).
+        let elems = rt.elements();
+        let rec1_key = format!("render-rec-{first_id}");
+        let rec2_key = format!("render-rec-{second_id}");
+        let rec1_fill = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some(rec1_key.as_str()))
+            .expect("first bounce card")
+            .fill;
+        let rec2_fill = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some(rec2_key.as_str()))
+            .expect("second bounce card")
+            .fill;
+        assert_ne!(
+            rec1_fill, rec2_fill,
+            "active bounce card must have distinct highlight fill from inactive card"
+        );
+        assert!(elems.iter().any(|e| e.text.as_deref() == Some("Active")));
+        assert!(elems.iter().any(|e| e.text.as_deref() == Some("Ready")));
+
+        // Click Play on the older bounce record -> invokes play_bounce_record(first_id) and enters Loading…
+        let play1_key = format!("render-play-{first_id}");
+        let (px, py) = rt.find(&play1_key).expect("render-play for first bounce");
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.016);
+        assert_eq!(rt.state.loading_bounce_record_id(), Some(first_id));
+
+        let loading_elems = rt.elements();
+        assert!(
+            loading_elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Loading…")),
+            "Renders card must show Loading… while off-thread cache load is in flight"
+        );
+        assert!(
+            loading_elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Loading bounce…")),
+            "Status bar bounce badge must show Loading bounce… while loading"
+        );
+        assert!(
+            rt.presented(&format!("render-cancel-{first_id}")).is_some(),
+            "Cancel button must appear while loading cached bounce"
+        );
+
+        // Complete the async load -> first_id becomes active & Playing!
+        wait_bounce(&mut rt.state);
+        assert_eq!(rt.state.loading_bounce_record_id(), None);
+        assert_eq!(rt.state.active_bounce_record_id(), Some(first_id));
+        assert!(rt.state.playing);
+        rt.invalidate();
+        rt.frame(0.016);
+        rt.frame(0.5);
+
+        let playing_elems = rt.elements();
+        let rec1_fill_after = playing_elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some(rec1_key.as_str()))
+            .expect("first bounce card after play")
+            .fill;
+        let rec2_fill_after = playing_elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some(rec2_key.as_str()))
+            .expect("second bounce card after play")
+            .fill;
+        assert_eq!(rec1_fill_after, rec2_fill);
+        assert_eq!(rec2_fill_after, rec1_fill);
+        assert!(
+            playing_elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Playing")),
+            "Active bounce card must display Playing when transport is running"
+        );
+
+        // A 0% Rendering bounce record displays Queued cleanly.
+        rt.state.bounce_history.insert(
+            0,
+            state::BounceRecord {
+                id: 9999,
+                target: rt.state.compile_target_path.clone(),
+                scope: state::BounceScope::WholePiece,
+                source_generation: rt.state.source_generation,
+                status: state::BounceStatus::Rendering(0.0),
+                duration_secs: 0.0,
+                cached_hit: false,
+                artifact: None,
+            },
+        );
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Queued")),
+            "Renders card must show Queued at 0% bounce render progress"
+        );
+        rt.state.shutdown();
     }
 }

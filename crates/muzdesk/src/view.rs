@@ -1269,10 +1269,28 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                 .live_text(&s.live.cpu_text),
         );
 
+    let loading_bounce = s.loading_bounce_record_id().is_some();
     let bounce_job_pct = s
         .active_bg_job_of_kind(&BgJobKind::Bounce)
         .map(|job| job.progress_pct.load(Ordering::Relaxed));
     let bounce_badge = if let Some(pct) = bounce_job_pct {
+        let label = if loading_bounce {
+            if narrow {
+                "Loading…".to_owned()
+            } else {
+                "Loading bounce…".to_owned()
+            }
+        } else if pct == 0 {
+            if narrow {
+                "Queued".to_owned()
+            } else {
+                "Bounce queued".to_owned()
+            }
+        } else if narrow {
+            format!("Bounce {pct}%")
+        } else {
+            format!("Rendering bounce {pct}%")
+        };
         Some(
             row()
                 .key("status-bounce-badge")
@@ -1284,19 +1302,16 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                 .fill(theme::frozen_fill())
                 .border(1.0, theme::frozen())
                 .child(dot(5.0, theme::frozen()))
-                .child(meta_mono(
-                    if narrow {
-                        format!("Bounce {pct}%")
-                    } else {
-                        format!("Rendering bounce {pct}%")
-                    },
-                    theme::frozen(),
-                ))
+                .child(meta_mono(label, theme::frozen()))
                 .child(
                     link(
                         "status-bounce-cancel",
                         if narrow { "×" } else { "Cancel" },
-                        "Cancel active bounce render",
+                        if loading_bounce {
+                            "Cancel loading cached bounce"
+                        } else {
+                            "Cancel active bounce render"
+                        },
                     )
                     .on_press(|st: &mut DeskState| st.cancel_bg_job_of_kind(&BgJobKind::Bounce)),
                 ),

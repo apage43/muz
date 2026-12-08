@@ -118,6 +118,18 @@ impl DeskState {
             .map(BounceScope::Loop)
     }
 
+    pub fn active_bounce_record_id(&self) -> Option<u64> {
+        self.audio_backend
+            .bounce
+            .as_ref()
+            .map(|active| active.record_id)
+    }
+
+    pub fn loading_bounce_record_id(&self) -> Option<u64> {
+        let (job_id, record_id) = self.audio_backend.loading_bounce?;
+        self.bg_jobs.contains_key(&job_id).then_some(record_id)
+    }
+
     pub fn play_bounce_record(&mut self, record_id: u64) {
         let Some(record) = self
             .bounce_history
@@ -153,6 +165,7 @@ impl DeskState {
             ..
         } = artifact;
         let job = self.register_bg_job(BgJobKind::Bounce, "Bounce".into());
+        self.audio_backend.loading_bounce = Some((job.stamp.job_id, record_id));
         self.spawn_bg_job(
             job,
             "mz-bounce-load",
@@ -199,6 +212,13 @@ impl DeskState {
         rate: u32,
         result: Result<CachedAudio, String>,
     ) {
+        if self
+            .audio_backend
+            .loading_bounce
+            .is_some_and(|(job_id, _)| job_id == stamp.job_id)
+        {
+            self.audio_backend.loading_bounce = None;
+        }
         if self.finish_bg_job(&stamp).is_none()
             || self.pending_switch_target.is_some()
             || self.playback_source_mode != PlaybackSourceMode::Bounce
@@ -477,6 +497,14 @@ impl DeskState {
     }
 
     pub(in crate::state) fn mark_bounce_cancelled(&mut self, id: u64) {
+        if self
+            .audio_backend
+            .loading_bounce
+            .is_some_and(|(job_id, _)| job_id == id)
+        {
+            self.audio_backend.loading_bounce = None;
+            return;
+        }
         if let Some(record) = self
             .bounce_history
             .iter_mut()

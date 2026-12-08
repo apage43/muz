@@ -546,6 +546,38 @@ fn arrangement_header(
         .child(header_right)
 }
 
+/// Clamp a left-edge drag on a tick span so `0 <= lo <= hi` ALWAYS holds, even for
+/// sub-beat pickups at tick 0 or spans shorter than `preferred_min_len`.
+pub(crate) fn clamp_span_left_drag(
+    origin: i64,
+    dx_ticks: i64,
+    cur_start: i64,
+    cur_end: i64,
+    preferred_min_len: i64,
+) -> i64 {
+    let current_len = (cur_end - cur_start).max(1);
+    let min_len = preferred_min_len.max(1).min(current_len);
+    let max_start = (cur_end - min_len).max(0);
+    origin.saturating_add(dx_ticks).clamp(0, max_start)
+}
+
+/// Clamp a right-edge drag on a tick span so `0 <= lo <= hi` ALWAYS holds, even for
+/// sub-beat tail/coda sections at the end of a piece or spans shorter than `preferred_min_len`.
+pub(crate) fn clamp_span_right_drag(
+    origin: i64,
+    dx_ticks: i64,
+    cur_start: i64,
+    cur_end: i64,
+    total_ticks: i64,
+    preferred_min_len: i64,
+) -> i64 {
+    let max_end = total_ticks.max(0);
+    let current_len = (cur_end - cur_start).max(1);
+    let min_len = preferred_min_len.max(1).min(current_len);
+    let min_end = cur_start.saturating_add(min_len).clamp(0, max_end);
+    origin.saturating_add(dx_ticks).clamp(min_end, max_end)
+}
+
 /// The song map overview: sections, loop range and the viewport bracket when zoomed in.
 fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
     let ArrangementFrame {
@@ -699,8 +731,8 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
             .clamp(0.0, (timeline_w - 18.0).max(0.0));
         let bx1 = overview_geom
             .beat_to_x(geom.scroll_beat + geom.visible_beats())
-            .clamp(bx0 + 18.0, timeline_w);
-        let bw = (bx1 - bx0).max(18.0);
+            .clamp((bx0 + 18.0).min(timeline_w.max(0.0)), timeline_w.max(0.0));
+        let bw = (bx1 - bx0).max(18.0).min(timeline_w.max(18.0));
         let init_scroll = geom.scroll_beat;
         sec_strip = sec_strip
             .child(
@@ -759,7 +791,7 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                     .fill(theme::playhead())
                     .cursor(Cursor::ResizeColumn)
                     .help("Drag to adjust loop start (Alt for unsnapped)")
-                    .absolute((lx0 - 3.0).max(0.0), 0.0)
+                    .absolute((lx0 - 3.0).clamp(0.0, (timeline_w - 8.0).max(0.0)), 0.0)
                     .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
                         if let Some(cur) = st.loop_span {
                             let ov = st.overview_geometry_for(timeline_w);
@@ -776,8 +808,13 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                                     } else {
                                         st.drag_origin_tick.unwrap_or(cur.start.0)
                                     };
-                                    let raw = (origin + dx_ticks)
-                                        .clamp(0, cur.end.0 - CANONICAL_PPQ);
+                                    let raw = clamp_span_left_drag(
+                                        origin,
+                                        dx_ticks,
+                                        cur.start.0,
+                                        cur.end.0,
+                                        CANONICAL_PPQ,
+                                    );
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
                                     } else {
@@ -806,7 +843,7 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                     .fill(theme::playhead())
                     .cursor(Cursor::ResizeColumn)
                     .help("Drag to adjust loop end (Alt for unsnapped)")
-                    .absolute((lx1 - 4.0).clamp(0.0, timeline_w - 8.0), 0.0)
+                    .absolute((lx1 - 4.0).clamp(0.0, (timeline_w - 8.0).max(0.0)), 0.0)
                     .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
                         if let Some(cur) = st.loop_span {
                             let ov = st.overview_geometry_for(timeline_w);
@@ -823,13 +860,20 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                                     } else {
                                         st.drag_origin_tick.unwrap_or(cur.end.0)
                                     };
-                                    let raw = (origin + dx_ticks)
-                                        .clamp(cur.start.0 + CANONICAL_PPQ, st.total_ticks().0);
+                                    let total_t = st.total_ticks().0.max(0);
+                                    let raw = clamp_span_right_drag(
+                                        origin,
+                                        dx_ticks,
+                                        cur.start.0,
+                                        cur.end.0,
+                                        total_t,
+                                        CANONICAL_PPQ,
+                                    );
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
                                     } else {
                                         let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
-                                        ScoreTick(((raw + bar / 2) / bar) * bar)
+                                        ScoreTick((((raw + bar / 2) / bar) * bar).min(total_t))
                                     };
                                     if snapped > cur.start {
                                         st.set_loop_span(Some(TickSpan {
@@ -1766,7 +1810,8 @@ fn arrangement_hscroll(s: &DeskState, f: &ArrangementFrame) -> Option<El> {
     show_hscroll.then(|| {
         let total_b = geom.total_beats.max(1.0);
         let vis_b = geom.visible_beats().min(total_b);
-        let thumb_w = ((vis_b / total_b) as f32 * timeline_w).clamp(28.0, timeline_w);
+        let thumb_w =
+            ((vis_b / total_b) as f32 * timeline_w).clamp(28.0_f32.min(timeline_w.max(0.0)), timeline_w.max(0.0));
         let max_scroll = geom.max_scroll_beat().max(1e-6);
         let max_thumb_x = (timeline_w - thumb_w).max(0.0);
         let thumb_x =
@@ -1789,7 +1834,7 @@ fn arrangement_hscroll(s: &DeskState, f: &ArrangementFrame) -> Option<El> {
                 }
                 let max_sb = g.max_scroll_beat().max(1e-6);
                 let tw = ((g.visible_beats() / g.total_beats.max(1.0)) as f32 * timeline_w)
-                    .clamp(28.0, timeline_w);
+                    .clamp(28.0_f32.min(timeline_w.max(0.0)), timeline_w.max(0.0));
                 let avail_px = (timeline_w - tw).max(1.0);
                 match d.phase {
                     Phase::Down => {
@@ -2157,7 +2202,7 @@ fn lane_timeline_body(
                         .radius(3.0)
                         .fill(theme::cta())
                         .help(format!("Note: {}", note.body))
-                        .absolute(px.clamp(0.0, timeline_w - 6.0), 3.0),
+                        .absolute(px.clamp(0.0, (timeline_w - 6.0).max(0.0)), 3.0),
                 );
             }
         }
@@ -2195,9 +2240,16 @@ fn lane_timeline_body(
                                     } else {
                                         st.drag_origin_tick.unwrap_or(init_start)
                                     };
+                                    let cur_start = st.sketch.span.start.0;
                                     let cur_end = st.sketch.span.end.0;
-                                    let raw =
-                                        (origin + dx_ticks).clamp(0, (cur_end - bar).max(0));
+                                    let min_len = if tx.mods().alt { CANONICAL_PPQ } else { bar };
+                                    let raw = clamp_span_left_drag(
+                                        origin,
+                                        dx_ticks,
+                                        cur_start,
+                                        cur_end,
+                                        min_len,
+                                    );
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
                                     } else {
@@ -2244,9 +2296,17 @@ fn lane_timeline_body(
                                         st.drag_origin_tick.unwrap_or(init_end)
                                     };
                                     let cur_start = st.sketch.span.start.0;
-                                    let total_t = st.total_ticks().0;
-                                    let raw = (origin + dx_ticks)
-                                        .clamp((cur_start + bar).min(total_t), total_t);
+                                    let cur_end = st.sketch.span.end.0;
+                                    let total_t = st.total_ticks().0.max(0);
+                                    let min_len = if tx.mods().alt { CANONICAL_PPQ } else { bar };
+                                    let raw = clamp_span_right_drag(
+                                        origin,
+                                        dx_ticks,
+                                        cur_start,
+                                        cur_end,
+                                        total_t,
+                                        min_len,
+                                    );
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
                                     } else {

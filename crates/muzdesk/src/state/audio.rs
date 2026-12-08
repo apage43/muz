@@ -25,6 +25,7 @@ pub(super) struct AudioBackend {
     source: PreparedAudioSource,
     bounce_cache_dir: Option<PathBuf>,
     bounce: Option<ActiveBounce>,
+    loading_bounce: Option<(BgJobId, u64)>,
     underruns_since: Option<Instant>,
     provenance_at: Option<Instant>,
 }
@@ -165,6 +166,11 @@ impl DeskState {
             muz_workspace::xdg_cache_dir().map(|dir| dir.join("bounces"));
         self.audio_backend.source = PreparedAudioSource::new(&self.workspace, &self.topology);
         self.restore_freeze_cache();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bounce_cache_dir_for_test(&mut self, dir: PathBuf) {
+        self.audio_backend.bounce_cache_dir = Some(dir);
     }
 }
 
