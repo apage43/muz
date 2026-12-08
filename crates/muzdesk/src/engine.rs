@@ -15,6 +15,7 @@ pub use live_chase::{
 pub use profile::{DeskBlockProfile, profile_workspace};
 
 use crate::daemon_link::{ShmPublisher, TelemetryRegion};
+use crate::mix::LiveMixState;
 use crate::player::{BounceClip, BouncePlayer};
 use crate::rt_sched::{RealtimeScheduling, promote_current_thread};
 use crate::state::AbxSide;
@@ -263,12 +264,14 @@ pub fn synthesize_workspace_vocals_offline(
     ws: &CompiledWorkspace,
     _sample_rate: u32,
     fresh: bool,
+    cancel: &AtomicBool,
 ) -> Result<usize> {
     let topo = ensure_renderable_topology(ws);
     let dev_by_id: BTreeMap<NodeId, _> = topo.devices.iter().map(|d| (d.node_id, d)).collect();
     let total_frames = vocal_piece_frames(&topo, CANONICAL_VOCAL_SAMPLE_RATE);
     let mut synthesized_tracks = 0usize;
     for tr in &topo.tracks {
+        ensure_render_running(cancel)?;
         let Some(nid) = tr.instrument_node else {
             continue;
         };
@@ -356,6 +359,13 @@ fn prepare_offline(ws: &CompiledWorkspace, sample_rate: u32) -> Result<PreparedR
     Ok(prepared)
 }
 
+fn ensure_render_running(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(render_error(RenderError::Cancelled));
+    }
+    Ok(())
+}
+
 /// A progress monitor for a cancellable background render: stores the percentage
 /// done (2..=99) in `progress_pct` and stops when `cancel` is set.
 fn background_monitor<'a>(
@@ -424,9 +434,30 @@ pub fn render_workspace_span_clip(
     span: TickSpan,
     sample_rate: u32,
 ) -> Result<BounceClip> {
+    render_workspace_span_monitored(
+        label,
+        ws,
+        span,
+        sample_rate,
+        &AtomicBool::new(false),
+        &AtomicU8::new(0),
+    )
+}
+
+pub(crate) fn render_workspace_span_monitored(
+    label: impl Into<String>,
+    ws: &CompiledWorkspace,
+    span: TickSpan,
+    sample_rate: u32,
+    cancel: &AtomicBool,
+    progress_pct: &AtomicU8,
+) -> Result<BounceClip> {
+    ensure_render_running(cancel)?;
     let mut prepared = prepare_offline(ws, sample_rate)?;
     let request = span_clip_request(&prepared.topology.spine, span, sample_rate);
-    let output = prepared.render(&request).map_err(render_error)?;
+    let output = prepared
+        .render_monitored(&request, &background_monitor(cancel, progress_pct))
+        .map_err(render_error)?;
     report_warnings(&output.warnings);
     let (l, r) = output.master;
     Ok(BounceClip::from_planar(label, &l, &r, sample_rate))
@@ -442,6 +473,7 @@ pub fn render_track_stem_offline(
     cancel: &AtomicBool,
     progress_pct: &AtomicU8,
 ) -> Result<FrozenStem> {
+    ensure_render_running(cancel)?;
     progress_pct.store(2, Ordering::Relaxed);
     let mut prepared = prepare_offline(ws, sample_rate)?;
     let request = RenderRequest::full().stems(Selection::Only([track_id.to_owned()].into()));
@@ -463,6 +495,7 @@ pub fn render_piece_bounce_offline(
     cancel: &AtomicBool,
     progress_pct: &AtomicU8,
 ) -> Result<BounceClip> {
+    ensure_render_running(cancel)?;
     progress_pct.store(2, Ordering::Relaxed);
     let mut prepared = prepare_offline(ws, sample_rate)?;
     let output = prepared
@@ -483,6 +516,16 @@ pub fn measure_piece_cpu_offline(
     ws: &CompiledWorkspace,
     sample_rate: u32,
 ) -> Result<BTreeMap<NodeId, f32>> {
+    measure_piece_cpu_monitored(ws, sample_rate, &AtomicBool::new(false), &AtomicU8::new(0))
+}
+
+pub(crate) fn measure_piece_cpu_monitored(
+    ws: &CompiledWorkspace,
+    sample_rate: u32,
+    cancel: &AtomicBool,
+    progress_pct: &AtomicU8,
+) -> Result<BTreeMap<NodeId, f32>> {
+    ensure_render_running(cancel)?;
     let mut prepared = prepare_offline(ws, sample_rate)?;
     prepared.executor.set_node_profiling(true);
     let start_tick = first_sounding_tick(ws);
@@ -492,6 +535,8 @@ pub fn measure_piece_cpu_offline(
     let block_budget_us = (ENGINE_BLOCK_FRAMES as f64 / sample_rate as f64) * 1_000_000.0;
     let mut totals: BTreeMap<NodeId, f64> = BTreeMap::new();
     for b in 0..blocks {
+        ensure_render_running(cancel)?;
+        progress_pct.store((b * 100 / blocks) as u8, Ordering::Relaxed);
         prepared
             .executor
             .try_render_scheduled(
@@ -520,11 +565,18 @@ pub fn measure_piece_cpu_offline(
 /// seamlessly hot-swapping a freshly built revision during active playback.
 const REVISION_CROSSFADE_FRAMES: usize = ENGINE_BLOCK_FRAMES * 2;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapMode {
+    Seek(ScoreTick),
+    Gapless,
+}
+
 /// Background-prepared workspace ready for zero-stall swap onto the audio producer thread.
 pub struct PreparedRevision {
     seq: u64,
     is_initial: bool,
-    seek_to: Option<ScoreTick>,
+    mode: SwapMode,
+    mix: Option<LiveMixState>,
     topo: SessionTopology,
     executor: Option<GraphExecutor>,
     /// The loader's plugin session for this revision, if it hosts plugins.
@@ -556,6 +608,8 @@ struct FadingRevision {
     plugins: Option<u64>,
     schedule: GestureSchedule,
     audition_cache: AuditionCache,
+    frame: u64,
+    mix: Option<BTreeMap<NodeId, LiveMixOverride>>,
     xfade_pos: usize,
     xfade_len: usize,
 }
@@ -570,7 +624,8 @@ enum LoaderMsg {
         seq: u64,
         ws: Box<CompiledWorkspace>,
         is_initial: bool,
-        seek_to: Option<ScoreTick>,
+        mode: SwapMode,
+        mix: Option<LiveMixState>,
     },
     Retire {
         executor: Option<GraphExecutor>,
@@ -662,7 +717,7 @@ pub enum EngineCmd {
     },
     /// Stop any active noodle replay audition immediately.
     StopNoodleReplay,
-    LoadWorkspace(Box<CompiledWorkspace>, Option<ScoreTick>),
+    LoadWorkspace(Box<CompiledWorkspace>, SwapMode),
     #[doc(hidden)]
     SwapPrepared(Box<PreparedRevision>),
     #[doc(hidden)]
@@ -693,7 +748,8 @@ pub struct SharedTelemetry {
     live_auditioning: AtomicBool,
     /// `0` = inactive; `1..=10001` = noodle replay progress in `[0.0, 1.0]`.
     noodle_replay_progress: AtomicU32,
-    audio_error: Mutex<Option<String>>,
+    audio_error_tx: mpsc::SyncSender<String>,
+    audio_error_rx: Mutex<mpsc::Receiver<String>>,
     output_label: Mutex<String>,
     /// Largest frame count one output callback has asked for (`0` until the first one).
     sink_callback_frames: AtomicU32,
@@ -709,6 +765,7 @@ pub struct SharedTelemetry {
 
 impl SharedTelemetry {
     fn new(initial: ShmTelemetrySnapshot, output_label: String) -> Self {
+        let (audio_error_tx, audio_error_rx) = mpsc::sync_channel(8);
         Self {
             snapshot: Mutex::new(initial),
             node_cpu_pct: Mutex::new(BTreeMap::new()),
@@ -718,7 +775,8 @@ impl SharedTelemetry {
             active_playing: AtomicBool::new(initial.playing != 0),
             live_auditioning: AtomicBool::new(false),
             noodle_replay_progress: AtomicU32::new(0),
-            audio_error: Mutex::new(None),
+            audio_error_tx,
+            audio_error_rx: Mutex::new(audio_error_rx),
             output_label: Mutex::new(output_label),
             sink_callback_frames: AtomicU32::new(0),
             realtime: Mutex::new(RealtimeScheduling::NotRequested),
@@ -807,7 +865,7 @@ impl SharedTelemetry {
     }
 
     pub fn take_error(&self) -> Option<String> {
-        self.audio_error.lock().unwrap().take()
+        self.audio_error_rx.lock().unwrap().try_recv().ok()
     }
 
     fn set_realtime(&self, sched: RealtimeScheduling) {
@@ -838,7 +896,7 @@ impl SharedTelemetry {
 
     /// Reports a live engine failure in the status line.
     fn report(&self, message: String) {
-        *self.audio_error.lock().unwrap() = Some(message);
+        let _ = self.audio_error_tx.try_send(message);
     }
 
     fn publish(&self, snap: ShmTelemetrySnapshot, auditioning: bool) {
@@ -1050,7 +1108,7 @@ impl EngineHandle {
                     (OutputSink::Cpal(stream), sr)
                 }
                 Err(err) => {
-                    *telemetry.audio_error.lock().unwrap() = Some(format!(
+                    telemetry.report(format!(
                         "Audio device unavailable ({err}); falling back to silent sink"
                     ));
                     *telemetry.output_label.lock().unwrap() = "silent (fallback)".into();
@@ -1106,7 +1164,8 @@ impl EngineHandle {
             seq: 1,
             ws: Box::new(ws),
             is_initial: true,
-            seek_to: Some(initial_tick),
+            mode: SwapMode::Seek(initial_tick),
+            mix: None,
         });
 
         let worker_loader_tx = loader_tx.clone();
@@ -1149,31 +1208,44 @@ impl EngineHandle {
     /// The audio producer keeps rendering the previous revision smoothly until the new
     /// revision is ready, then crossfades seamlessly (~10.67 ms) and retires the old
     /// revision off-thread.
-    pub fn load_workspace(&self, ws: CompiledWorkspace) {
+    pub fn load_workspace(&self, ws: Box<CompiledWorkspace>, mode: SwapMode) -> u64 {
+        self.load_workspace_with_mix(ws, mode, None)
+    }
+
+    pub fn load_workspace_with_mix(
+        &self,
+        ws: Box<CompiledWorkspace>,
+        mode: SwapMode,
+        mix: Option<LiveMixState>,
+    ) -> u64 {
         let seq = self.inner.load_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.inner.loader_tx.send(LoaderMsg::Prepare {
             seq,
-            ws: Box::new(ws),
+            ws,
             is_initial: false,
-            seek_to: None,
+            mode,
+            mix,
         });
+        seq
     }
 
     pub fn send(&self, cmd: EngineCmd) {
         match cmd {
-            EngineCmd::LoadWorkspace(ws, seek_to) => {
-                let seq = self.inner.load_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                let _ = self.inner.loader_tx.send(LoaderMsg::Prepare {
-                    seq,
-                    ws,
-                    is_initial: false,
-                    seek_to,
-                });
+            EngineCmd::LoadWorkspace(ws, mode) => {
+                self.load_workspace(ws, mode);
             }
             other => {
                 let _ = self.inner.cmd_tx.send(other);
             }
         }
+    }
+
+    pub fn loaded_seq(&self) -> u64 {
+        self.inner.telemetry.loaded_seq()
+    }
+
+    pub fn latest_load_seq(&self) -> u64 {
+        self.inner.load_seq.load(Ordering::Acquire)
     }
 
     pub fn telemetry(&self) -> ShmTelemetrySnapshot {
@@ -1324,7 +1396,7 @@ fn open_cpal_sink(
             if !cpal_error_is_fatal(err.kind()) {
                 return;
             }
-            *err_tel.audio_error.lock().unwrap() = Some(format!("Audio stream error: {err}"));
+            err_tel.report(format!("Audio stream error: {err}"));
         },
         None,
     )?;
@@ -1508,7 +1580,8 @@ fn run_loader_reaper_thread(
                 seq,
                 ws,
                 is_initial,
-                seek_to,
+                mode,
+                mix,
             } => {
                 // Latest-wins: skip superseded builds before doing expensive work
                 if !is_initial
@@ -1550,7 +1623,8 @@ fn run_loader_reaper_thread(
                 let prep = Box::new(PreparedRevision {
                     seq,
                     is_initial,
-                    seek_to,
+                    mode,
+                    mix,
                     topo,
                     executor,
                     plugins: session,
@@ -1851,14 +1925,14 @@ impl EngineWorker {
                     exec.refresh_latency();
                 }
                 Err(err) => {
-                    let mut error = self.telemetry.audio_error.lock().unwrap();
-                    *error = Some(format!("restarting plugin node {} failed: {err:?}", node.0));
+                    self.telemetry
+                        .report(format!("restarting plugin node {} failed: {err:?}", node.0));
                 }
             },
             (Ok(kernel), ..) => leftover = Some(kernel),
             // The passthrough stays in place; the error goes to the status line.
             (Err(message), ..) => {
-                *self.telemetry.audio_error.lock().unwrap() = Some(message);
+                self.telemetry.report(message);
             }
         }
         let _ = self
@@ -1870,7 +1944,7 @@ impl EngineWorker {
     /// the active revision keeps playing while the new one renders its score up to the
     /// playhead in spare time, then [`Self::install_prepared`] crossfades it in. Otherwise
     /// it is installed at once and catches up before it is heard.
-    fn swap_prepared(&mut self, prep: PreparedRevision) {
+    fn swap_prepared(&mut self, mut prep: PreparedRevision) {
         if prep.seq < self.active_load_seq {
             self.retire_off_thread(prep.executor, prep.plugins);
             return;
@@ -1879,17 +1953,16 @@ impl EngineWorker {
         if let Some((superseded, _)) = self.staged.take() {
             self.retire_off_thread(superseded.executor, superseded.plugins);
         }
-        let same_piece = !prep.is_initial
-            && !self.topo.piece_name.is_empty()
-            && self.topo.piece_name == prep.topo.piece_name;
         if self.playing
-            && same_piece
-            && prep.seek_to.is_none()
+            && prep.mode == SwapMode::Gapless
             && self.executor.is_some()
             && prep.executor.is_some()
             && !self.bounce_player.enabled
             && !self.render_player.enabled
         {
+            if let (Some(mix), Some(exec)) = (&prep.mix, &mut prep.executor) {
+                exec.set_muted_edges(&mix.muted_edges);
+            }
             self.staged = Some((
                 Box::new(prep),
                 LiveChase::new(self.sample_rate, self.live.mode()),
@@ -1902,27 +1975,28 @@ impl EngineWorker {
     /// Installs a revision, crossfading from the active one (~10.67 ms, equal power) when
     /// playing the same piece. `live` describes the new executor's state.
     fn install_prepared(&mut self, prep: PreparedRevision, live: LiveChase) {
-        if let Some(first_warn) = prep.warnings.first() {
-            let mut slot = self.telemetry.audio_error.lock().unwrap();
-            if slot.is_none() {
-                *slot = Some(first_warn.clone());
-            }
-        }
-
         // Flush any already-fading previous revision off-thread before starting a new crossfade
         if let Some(old_fade) = self.fading_out.take() {
             self.retire_off_thread(old_fade.executor, old_fade.plugins);
         }
 
-        let same_piece = !prep.is_initial
-            && !self.topo.piece_name.is_empty()
-            && self.topo.piece_name == prep.topo.piece_name;
         let should_crossfade = self.playing
-            && same_piece
+            && prep.mode == SwapMode::Gapless
             && self.executor.is_some()
+            && prep.executor.is_some()
             && !self.bounce_player.enabled
             && !self.render_player.enabled;
 
+        let old_frame = self.current_frame;
+        let mapped_tick = self.tick_at_playhead();
+        let new_frame = self.frame_in_revision(&prep);
+        if let Some(first_warn) = prep.warnings.into_iter().next() {
+            self.telemetry.report(first_warn);
+        }
+        let old_mix = prep.mix.map(|mix| {
+            self.muted_edges = mix.muted_edges;
+            std::mem::replace(&mut self.mix_overrides, mix.overrides)
+        });
         let old_executor = self.executor.take();
         let old_plugins = self.plugins.take();
         let old_schedule = std::mem::replace(&mut self.schedule, prep.schedule);
@@ -1935,6 +2009,8 @@ impl EngineWorker {
                 plugins: old_plugins,
                 schedule: old_schedule,
                 audition_cache: old_cache,
+                frame: old_frame,
+                mix: old_mix,
                 xfade_pos: 0,
                 xfade_len: REVISION_CROSSFADE_FRAMES,
             });
@@ -1963,20 +2039,16 @@ impl EngineWorker {
             .map(|&(id, _)| (id, 0.))
             .collect();
         *self.telemetry.node_cpu_pct.lock().unwrap() = self.smooth_node_cpu.clone();
-        if !same_piece {
-            self.render_player.clear();
-        }
-
-        if let Some(t) = prep.seek_to
-            && (!prep.is_initial || !self.user_seeked)
-        {
-            let secs = self.topo.spine.ticks_to_seconds(t).0;
-            self.set_seek_position(t, secs);
-        } else {
-            if !prep.is_initial {
-                self.seek_position = None;
+        match prep.mode {
+            SwapMode::Seek(tick) if !prep.is_initial || !self.user_seeked => {
+                self.render_player.clear();
+                self.set_seek_position(tick, self.topo.spine.ticks_to_seconds(tick).0);
             }
-            self.current_frame = self.current_frame.min(self.total_frames.saturating_sub(1));
+            SwapMode::Gapless => {
+                self.current_frame = new_frame;
+                self.seek_position = Some((new_frame, mapped_tick));
+            }
+            _ => {}
         }
         self.warm_completed = None;
         self.warm_next = None;
@@ -2117,10 +2189,11 @@ impl EngineWorker {
     /// Spare-time catch-up of a staged revision to the playhead; crossfades it in once it
     /// stands there. Returns whether work was done.
     fn staged_step(&mut self, budget: Duration) -> bool {
-        let Some((prep, live)) = self.staged.as_mut() else {
+        let Some((prep, _)) = self.staged.as_ref() else {
             return false;
         };
-        let target = self.current_frame;
+        let target = self.frame_in_revision(prep);
+        let (prep, live) = self.staged.as_mut().unwrap();
         let result = match prep.executor.as_mut() {
             Some(exec) => {
                 prep.audition_cache.set_transport_active(true);
@@ -2128,7 +2201,10 @@ impl EngineWorker {
                 let cx = ChaseContext {
                     schedule: &prep.schedule,
                     score_muted: &self.score_muted_nodes,
-                    mix: &self.mix_overrides,
+                    mix: prep
+                        .mix
+                        .as_ref()
+                        .map_or(&self.mix_overrides, |mix| &mix.overrides),
                     live_params: &BTreeMap::new(),
                     sample_rate: self.sample_rate,
                 };
@@ -2147,6 +2223,7 @@ impl EngineWorker {
                 if let Some((prep, _)) = self.staged.take() {
                     self.telemetry
                         .report(live_fault_message(&error, &prep.topo));
+                    self.telemetry.loaded_seq.store(prep.seq, Ordering::Release);
                     self.retire_off_thread(prep.executor, prep.plugins);
                 }
             }
@@ -2651,14 +2728,15 @@ impl EngineWorker {
                 }
                 self.telemetry.set_noodle_replay_progress(None);
             }
-            EngineCmd::LoadWorkspace(ws, seek_to) => {
+            EngineCmd::LoadWorkspace(ws, mode) => {
                 // Fallback if sent directly on channel: dispatch onto background loader thread
                 let next_seq = self.active_load_seq.saturating_add(1);
                 let _ = self.loader_tx.send(LoaderMsg::Prepare {
                     seq: next_seq,
                     ws,
                     is_initial: false,
-                    seek_to,
+                    mode,
+                    mix: None,
                 });
             }
             EngineCmd::SwapPrepared(prep) => {
@@ -2934,7 +3012,7 @@ impl EngineWorker {
                     let faded = old_exec.try_render_block_live(
                         &old_sched.tempo,
                         sample_rate,
-                        frame_pos,
+                        old.frame,
                         n,
                         |node_id, slice, out_events| {
                             if playing {
@@ -2946,13 +3024,14 @@ impl EngineWorker {
                                 );
                             }
                         },
-                        &self.mix_overrides,
+                        old.mix.as_ref().unwrap_or(&self.mix_overrides),
                         &[],
                         &mut self.xfade_l[..n],
                         &mut self.xfade_r[..n],
                         &mut [],
                         &mut [],
                     );
+                    old.frame += n as u64;
                     match faded {
                         Ok(_) => {
                             let mut peak_l = 0.0_f32;
@@ -3154,15 +3233,25 @@ impl EngineWorker {
         }
     }
 
-    fn publish_snapshot(&mut self, cpu_permille: u32) {
-        self.seq = self.seq.wrapping_add(1);
+    fn frame_in_revision(&self, prep: &PreparedRevision) -> u64 {
+        let tick = self.tick_at_playhead();
+        let seconds = prep.topo.spine.ticks_to_seconds(tick).0;
+        let frame = (seconds * self.sample_rate as f64).round() as u64;
+        frame.min(prep.total_frames.saturating_sub(1))
+    }
+
+    fn tick_at_playhead(&self) -> ScoreTick {
         let tick_frame = self.current_frame.min(self.total_frames);
         let secs = Seconds(tick_frame as f64 / self.sample_rate as f64);
-        let tick = self
-            .seek_position
+        self.seek_position
             .filter(|(frame, _)| *frame == tick_frame)
             .map(|(_, tick)| tick)
-            .unwrap_or_else(|| self.schedule.tempo.seconds_to_tick(secs));
+            .unwrap_or_else(|| self.schedule.tempo.seconds_to_tick(secs))
+    }
+
+    fn publish_snapshot(&mut self, cpu_permille: u32) {
+        self.seq = self.seq.wrapping_add(1);
+        let tick = self.tick_at_playhead();
         let mut snap = ShmTelemetrySnapshot {
             sequence: self.seq,
             playing: u32::from(self.playing),
@@ -3462,7 +3551,9 @@ part pad in main : Poly {
 
 track pad = pad -> synth.studio() -> master @ -4.0dB
 "#;
-        let src_v2 = src_v1.replace("@ -4.0dB", "@ -1.0dB");
+        let src_v2 = src_v1
+            .replace("seamless_reload_test", "seamless_variant")
+            .replace("@ -4.0dB", "@ -1.0dB");
         let ws1 = compile_source_str("seamless_reload_test.mz", src_v1).expect("compile v1");
         let ws2 = compile_source_str("seamless_reload_test.mz", &src_v2).expect("compile v2");
 
@@ -3498,7 +3589,7 @@ track pad = pad -> synth.studio() -> master @ -4.0dB
         let underruns_before = engine.underrun_count();
 
         // Trigger off-thread hot-reload mid-playback!
-        engine.load_workspace(ws2);
+        engine.load_workspace(Box::new(ws2), SwapMode::Gapless);
 
         let swap_deadline = Instant::now() + Duration::from_secs(5);
         let mut min_peak_during_swap = f32::MAX;

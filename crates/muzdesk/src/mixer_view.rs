@@ -194,7 +194,7 @@ pub fn mixer_dock_panel(s: &DeskState, w: f32, h: f32, fader_h: f32, compact: bo
 
     if s.shell.mix_filter != MixFilter::Buses {
         let groups = s.bus_groups();
-        for grp in &groups {
+        for grp in groups {
             if grp.track_indices.is_empty() {
                 continue;
             }

@@ -20,7 +20,10 @@ pub mod score_lower;
 mod topology;
 
 pub use binding::{BindIssue, PartRole};
-pub use compiler::{CompiledWorkspace, compile_source_str, compile_target, target_source_files};
+pub use compiler::{
+    CompiledWorkspace, compile_source_str, compile_target, resolve_source_import,
+    target_source_files,
+};
 pub use lens::{
     LensEditError, LensPutResult, OverrideWindow, apply_change_to_source,
     apply_change_to_workspace, apply_change_to_workspace_checked, apply_mutation_checked,

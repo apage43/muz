@@ -2,7 +2,9 @@
 //! `.muzdesk/{notes,requests,answers,changes}` for auto-follow hot-reload or
 //! `● rev ready · Switch` badge updates.
 
-use crate::daemon_link::{SharedCompileSession, compile_with, new_compile_session};
+#[cfg(test)]
+use crate::daemon_link::new_compile_session;
+use crate::daemon_link::{SharedCompileSession, compile_with};
 use crate::state::PreparedSource;
 #[cfg(test)]
 use muz_score::compile_target;
@@ -10,11 +12,10 @@ use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use rune::Waker;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Return `true` only for filesystem events that represent actual mutations.
@@ -54,7 +55,7 @@ fn collect_mz_paths(
         );
     }
     for p in tracked_files {
-        if p.is_file() && p.extension().is_some_and(|e| e == "mz") {
+        if p.is_file() {
             paths.insert(p.canonicalize().unwrap_or_else(|_| p.clone()));
         }
     }
@@ -90,7 +91,7 @@ fn fingerprint_mz_sources(
 pub enum WatchEvent {
     /// The source changed and recompiled; prepared for display on the watcher thread.
     Compiled(Box<PreparedSource>),
-    CompileError(String),
+    CompileError(Vec<muz_types::Diagnostic>),
     CollabChanged,
 }
 
@@ -117,6 +118,8 @@ struct WatchLoop {
     watch_dir: PathBuf,
     compile_path: PathBuf,
     tracked_files: BTreeSet<PathBuf>,
+    watched_dirs: BTreeSet<PathBuf>,
+    watcher: RecommendedWatcher,
     last_mz_fingerprint: [u8; 32],
     pending_mz: Option<Instant>,
     pending_collab: Option<Instant>,
@@ -135,7 +138,7 @@ impl WatchLoop {
             return;
         }
         for p in &ev.paths {
-            if p.extension().is_some_and(|e| e == "mz") {
+            if p.extension().is_some_and(|e| e == "mz") || self.tracked_files.contains(p) {
                 self.pending_mz = Some(Instant::now());
             } else if p.components().any(|c| c.as_os_str() == ".muzdesk") {
                 self.pending_collab = Some(Instant::now());
@@ -165,6 +168,51 @@ impl WatchLoop {
         }
     }
 
+    fn update_tracked_files(&mut self, files: impl IntoIterator<Item = PathBuf>) {
+        let mut tracked = BTreeSet::new();
+        for file in files {
+            let canonical = file.canonicalize().unwrap_or_else(|_| file.clone());
+            if !file.starts_with(&self.watch_dir)
+                && file
+                    .components()
+                    .chain(canonical.components())
+                    .any(|component| {
+                        matches!(component.as_os_str().to_str(), Some("std" | "packs"))
+                    })
+            {
+                continue;
+            }
+            tracked.insert(file);
+            tracked.insert(canonical);
+        }
+        let dirs: BTreeSet<_> = tracked
+            .iter()
+            .filter_map(|file| file.parent())
+            .map(|parent| {
+                parent
+                    .canonicalize()
+                    .unwrap_or_else(|_| parent.to_path_buf())
+            })
+            .filter(|parent| *parent != self.watch_dir)
+            .collect();
+        for removed in self.watched_dirs.difference(&dirs) {
+            let _ = self.watcher.unwatch(removed);
+        }
+        let mut watched = BTreeSet::new();
+        for dir in dirs {
+            if self.watched_dirs.contains(&dir)
+                || self
+                    .watcher
+                    .watch(&dir, RecursiveMode::NonRecursive)
+                    .is_ok()
+            {
+                watched.insert(dir);
+            }
+        }
+        self.tracked_files = tracked;
+        self.watched_dirs = watched;
+    }
+
     fn recompile(&mut self) {
         let current_fp =
             fingerprint_mz_sources(&self.watch_dir, &self.compile_path, &self.tracked_files);
@@ -172,37 +220,46 @@ impl WatchLoop {
             return;
         }
         self.last_mz_fingerprint = current_fp;
+        self.compile();
+    }
+
+    fn compile(&mut self) {
         match compile_with(&self.session, &self.compile_path) {
             Ok(ws) => {
-                let mut added_tracked = false;
-                for f in &ws.loaded_files {
-                    if f.extension().is_some_and(|e| e == "mz") {
-                        let canon = f.canonicalize().unwrap_or_else(|_| f.clone());
-                        if self.tracked_files.insert(canon) {
-                            added_tracked = true;
-                        }
-                    }
-                }
-                if added_tracked {
-                    self.last_mz_fingerprint = fingerprint_mz_sources(
-                        &self.watch_dir,
-                        &self.compile_path,
-                        &self.tracked_files,
-                    );
+                self.update_tracked_files(ws.loaded_files.iter().cloned());
+                self.last_mz_fingerprint = fingerprint_mz_sources(
+                    &self.watch_dir,
+                    &self.compile_path,
+                    &self.tracked_files,
+                );
+                // An edit during compilation must still be picked up even when it
+                // changed an import whose directory was registered just now.
+                if self.sources_changed(&ws.sources) {
+                    self.pending_mz = Some(Instant::now());
+                    self.last_mz_fingerprint = [0; 32];
                 }
                 let _ = self
                     .out_tx
                     .send(WatchEvent::Compiled(Box::new(PreparedSource::prepare(ws))));
             }
             Err(diags) => {
-                let msg = diags
-                    .first()
-                    .map(|d| d.message.clone())
-                    .unwrap_or_else(|| "recompile failed".into());
-                let _ = self.out_tx.send(WatchEvent::CompileError(msg));
+                let _ = self.out_tx.send(WatchEvent::CompileError(diags));
             }
         }
         self.wake();
+    }
+
+    fn sources_changed(&self, sources: &BTreeMap<PathBuf, String>) -> bool {
+        sources
+            .iter()
+            .filter(|(path, _)| self.tracked_files.contains(*path))
+            .any(|(path, expected)| {
+                std::fs::read(path).ok().as_deref() != Some(expected.as_bytes())
+            })
+            || (self.compile_path.is_dir()
+                && collect_mz_paths(&self.watch_dir, &self.compile_path, &BTreeSet::new())
+                    .iter()
+                    .any(|file| !self.tracked_files.contains(file)))
     }
 }
 
@@ -211,53 +268,36 @@ struct WatcherInner {
     barriers: Mutex<mpsc::Sender<Barrier>>,
     watch_dir: PathBuf,
     stop: Arc<AtomicBool>,
-    _watcher: Mutex<Option<RecommendedWatcher>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for WatcherInner {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        *self._watcher.lock().unwrap() = None;
-        if let Some(t) = self.thread.lock().unwrap().take() {
-            let _ = t.join();
-        }
     }
 }
 
 impl WorkspaceWatcher {
     /// Start watching `watch_dir` (and compiling `compile_path` on `.mz` modifications)
     /// with a 150ms debounce window.
+    #[cfg(test)]
     pub fn start(
         watch_dir: PathBuf,
         compile_path: PathBuf,
         waker: Option<Waker>,
     ) -> anyhow::Result<Self> {
-        Self::start_with_tracked_files(watch_dir, compile_path, Vec::new(), waker)
-    }
-
-    /// Start watching `watch_dir` while seeding the `.mz` content-change fingerprint
-    /// (and subdirectory watches inside `watch_dir`) with `initial_files`.
-    pub fn start_with_tracked_files(
-        watch_dir: PathBuf,
-        compile_path: PathBuf,
-        initial_files: Vec<PathBuf>,
-        waker: Option<Waker>,
-    ) -> anyhow::Result<Self> {
         Self::start_with_session(
             watch_dir,
             compile_path,
-            initial_files,
+            BTreeMap::new(),
             waker,
             new_compile_session(),
         )
     }
 
-    /// [`Self::start_with_tracked_files`], recompiling through `session`.
     pub fn start_with_session(
         watch_dir: PathBuf,
         compile_path: PathBuf,
-        initial_files: Vec<PathBuf>,
+        initial_sources: BTreeMap<PathBuf, String>,
         waker: Option<Waker>,
         session: SharedCompileSession,
     ) -> anyhow::Result<Self> {
@@ -275,45 +315,33 @@ impl WorkspaceWatcher {
             let _ = watcher.watch(&desk_dir, RecursiveMode::Recursive);
         }
 
-        let canonical_watch_dir = watch_dir
-            .canonicalize()
-            .unwrap_or_else(|_| watch_dir.clone());
-        let mut tracked_files: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut watched_extra_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-        for f in initial_files {
-            if f.extension().is_some_and(|e| e == "mz") {
-                let canon = f.canonicalize().unwrap_or(f);
-                if let Some(parent) = canon.parent()
-                    && parent != canonical_watch_dir
-                    && parent.starts_with(&canonical_watch_dir)
-                    && watched_extra_dirs.insert(parent.to_path_buf())
-                {
-                    let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
-                }
-                tracked_files.insert(canon);
-            }
-        }
-
-        // Snapshot initial `.mz` contents synchronously after registering watches so
-        // edits arriving right after `start()` always differ from this baseline.
         let barrier_dir = watch_dir.clone();
-        let last_mz_fingerprint = fingerprint_mz_sources(&watch_dir, &compile_path, &tracked_files);
-
         let (ctl_tx, ctl_rx) = mpsc::channel::<Barrier>();
         let mut state = WatchLoop {
             watch_dir,
             compile_path,
-            tracked_files,
-            last_mz_fingerprint,
+            tracked_files: BTreeSet::new(),
+            watched_dirs: BTreeSet::new(),
+            watcher,
+            last_mz_fingerprint: [0; 32],
             pending_mz: None,
             pending_collab: None,
             out_tx,
             waker,
             session,
         };
-        let thread = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("mz-desk-watcher".into())
             .spawn(move || {
+                state.update_tracked_files(initial_sources.keys().cloned());
+                state.last_mz_fingerprint = fingerprint_mz_sources(
+                    &state.watch_dir,
+                    &state.compile_path,
+                    &state.tracked_files,
+                );
+                if !initial_sources.is_empty() && state.sources_changed(&initial_sources) {
+                    state.compile();
+                }
                 let mut barriers: Vec<Barrier> = Vec::new();
                 while !stop_bg.load(Ordering::Relaxed) {
                     let received = raw_rx.recv_timeout(Duration::from_millis(50));
@@ -352,8 +380,6 @@ impl WorkspaceWatcher {
                 barriers: Mutex::new(ctl_tx),
                 watch_dir: barrier_dir,
                 stop,
-                _watcher: Mutex::new(Some(watcher)),
-                thread: Mutex::new(Some(thread)),
             }),
         })
     }
@@ -392,6 +418,89 @@ impl WorkspaceWatcher {
         let _ = std::fs::remove_file(&path);
         seen
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct LibraryWatcher(Arc<LibraryWatchFlags>);
+
+#[derive(Debug, Default)]
+struct LibraryWatchFlags {
+    changed: AtomicBool,
+}
+
+impl LibraryWatcher {
+    pub fn start(
+        dirs: BTreeMap<PathBuf, std::time::SystemTime>,
+        waker: Option<Waker>,
+    ) -> anyhow::Result<Self> {
+        let (send, receive) = mpsc::channel::<notify::Result<Event>>();
+        let mut watcher = notify::recommended_watcher(move |event| {
+            let _ = send.send(event);
+        })?;
+        let flags = Arc::new(LibraryWatchFlags::default());
+        for (dir, scanned_at) in &dirs {
+            let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
+            if dir
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .as_ref()
+                != Some(scanned_at)
+            {
+                flags.changed.store(true, Ordering::Relaxed);
+            }
+        }
+        let weak = Arc::downgrade(&flags);
+        std::thread::Builder::new()
+            .name("mz-library-watcher".into())
+            .spawn(move || {
+                let _watcher = watcher;
+                let mut changed = None;
+                while weak.strong_count() > 0 {
+                    if let Ok(Ok(event)) = receive.recv_timeout(Duration::from_millis(50))
+                        && library_mutation(&event, &dirs)
+                    {
+                        changed = Some(Instant::now());
+                    }
+                    if changed.is_some_and(|at| at.elapsed() >= WatchLoop::DEBOUNCE) {
+                        changed = None;
+                        let Some(flags) = weak.upgrade() else { break };
+                        flags.changed.store(true, Ordering::Release);
+                        if let Some(wake) = &waker {
+                            wake();
+                        }
+                    }
+                }
+            })?;
+        Ok(Self(flags))
+    }
+
+    pub fn take_changed(&self) -> bool {
+        self.0.changed.swap(false, Ordering::AcqRel)
+    }
+}
+
+fn library_mutation(event: &Event, dirs: &BTreeMap<PathBuf, std::time::SystemTime>) -> bool {
+    use notify::event::{CreateKind, RemoveKind};
+    if !is_mutation_event(&event.kind) {
+        return false;
+    }
+    event.paths.iter().any(|path| {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        !name.starts_with('.')
+            && !crate::library::SKIP_DIRS.contains(&name)
+            && (path.extension().is_some_and(|ext| ext == "mz")
+                || matches!(
+                    event.kind,
+                    EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
+                )
+                || (matches!(
+                    event.kind,
+                    EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+                ) && (path.is_dir() || dirs.contains_key(path))))
+    })
 }
 
 #[cfg(test)]
@@ -551,6 +660,52 @@ track bass_trk = bass -> synth.studio(cutoff = 900Hz) -> master @ -3.0dB
         assert!(
             evs.is_empty(),
             "reading .muzdesk/ after CollabChanged must not self-trigger another CollabChanged: {evs:?}"
+        );
+    }
+    #[test]
+    fn watcher_grows_to_cover_imports_outside_the_piece() {
+        let temp = tempfile::tempdir().unwrap();
+        let piece = temp.path().join("piece");
+        let shared = temp.path().join("shared");
+        let extra = temp.path().join("extra");
+        for dir in [&piece, &shared, &extra] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let main = piece.join("piece.mz");
+        let first = shared.join("first.mz");
+        let second = extra.join("second.mz");
+        let source = "piece probe\nmeter 4/4\ntempo 120bpm\nform main:1\nuse \"../shared/first\"\n";
+        std::fs::write(&main, source).unwrap();
+        std::fs::write(&first, "let first = 1\n").unwrap();
+        std::fs::write(&second, "let second = 1\n").unwrap();
+        let initial = compile_target(&main).unwrap();
+        let watch = WorkspaceWatcher::start_with_session(
+            piece,
+            main,
+            initial.sources,
+            None,
+            new_compile_session(),
+        )
+        .unwrap();
+        let barrier = || assert!(watch.barrier(Duration::from_secs(10)));
+        barrier();
+        assert!(watch.drain().is_empty());
+        std::fs::write(&first, "use \"../extra/second\"\nlet first = 2\n").unwrap();
+        barrier();
+        assert!(
+            watch
+                .drain()
+                .iter()
+                .any(|event| matches!(event, WatchEvent::Compiled(_)))
+        );
+        std::fs::write(&second, "let second = 2\n").unwrap();
+        barrier();
+        assert!(
+            watch
+                .drain()
+                .iter()
+                .any(|event| matches!(event, WatchEvent::Compiled(source)
+            if source.workspace.sources.values().any(|src| src.contains("second = 2"))))
         );
     }
 }

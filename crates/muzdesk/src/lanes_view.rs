@@ -298,10 +298,10 @@ pub fn arrangement_panel(s: &DeskState, l: &DeskLayout) -> El {
         .fill(theme::panel())
         .border(1.0, theme::line())
         .clip_rounded(8.0)
-        .child(arrangement_header(s, &f, &groups))
+        .child(arrangement_header(s, &f, groups))
         .child(song_map_row(s, &f))
         .child(harmony_row(s, &f))
-        .child(arrangement_lanes(s, &f, &groups))
+        .child(arrangement_lanes(s, &f, groups))
         .children(arrangement_hscroll(s, &f));
     if f.hint_h > 0.0 {
         panel = panel.child(arrangement_hint_line(&f));
@@ -427,7 +427,7 @@ fn arrangement_header(
                     }
                 }
                 st.bus_collapse_memory
-                    .insert(st.topology.piece_name.clone(), st.collapsed_buses.clone());
+                    .insert(st.compile_target_path.clone(), st.collapsed_buses.clone());
             }),
         );
     }
@@ -2191,8 +2191,7 @@ fn expanded_folder_divider_body(
 
     // Quiet thin activity ribbon coalesced into 4px bins across child tracks
     let shape = build_folder_activity_ribbon_shape(
-        &s.timeline_clips,
-        track_indices,
+        s.timeline_clips_for_tracks(track_indices),
         geom,
         row_h,
         if muted { dim_color } else { color },
@@ -2209,9 +2208,8 @@ fn expanded_folder_divider_body(
     )
 }
 
-fn build_folder_activity_ribbon_shape(
-    clips: &[crate::state::TimelineClip],
-    track_indices: &[usize],
+fn build_folder_activity_ribbon_shape<'a>(
+    clips: impl Iterator<Item = &'a crate::state::TimelineClip>,
     geom: TimelineGeometry,
     row_h: f32,
     color: Color,
@@ -2222,9 +2220,6 @@ fn build_folder_activity_ribbon_shape(
     let num_bins = ((timeline_w / bin_px).ceil() as usize).clamp(1, 1000);
     let mut active = vec![false; num_bins];
     for clip in clips {
-        if !track_indices.contains(&clip.track_index) {
-            continue;
-        }
         let cx0 = geom.tick_to_x(clip.start);
         let cx1 = geom.tick_to_x(ScoreTick(clip.start.0 + clip.dur.0));
         if cx1 < 0.0 || cx0 > timeline_w {
@@ -2292,11 +2287,7 @@ fn build_drum_lane_shape(
         vec![None; bucket_count],
     ];
 
-    for clip in s
-        .timeline_clips
-        .iter()
-        .filter(|c| track_indices.contains(&c.track_index))
-    {
+    for clip in s.timeline_clips_for_tracks(track_indices) {
         let x0 = geom.tick_to_x(clip.start);
         if x0 < -4.0 || x0 > timeline_w + 4.0 {
             continue;
@@ -2390,9 +2381,9 @@ pub struct MelodicBar {
 /// - `<= 500` visible clips: renders every individual note bar directly.
 /// - `> 500` visible clips: pixel-buckets by `(2px X column, pitch row)` and coalesces
 ///   adjacent occupied cells into crisp continuous horizontal spans across 100% of bars!
-pub fn collect_melodic_lane_bars(
-    clips: &[crate::state::TimelineClip],
-    track_indices: &[usize],
+pub fn collect_melodic_lane_bars<'a>(
+    clips: impl Iterator<Item = &'a crate::state::TimelineClip> + Clone,
+    track_count: usize,
     geom: TimelineGeometry,
     lane_h: f32,
 ) -> Vec<MelodicBar> {
@@ -2403,11 +2394,11 @@ pub fn collect_melodic_lane_bars(
 
     // Collapsed multi-track groups normalize against the combined MIDI range of all child tracks
     // so relative registers across grouped tracks stay truthful while filling the lane cleanly.
-    let group_pitch_range = if track_indices.len() > 1 {
+    let group_pitch_range = if track_count > 1 {
         let mut min_m = f32::INFINITY;
         let mut max_m = f32::NEG_INFINITY;
-        for clip in clips {
-            if track_indices.contains(&clip.track_index) && clip.drum_band.is_none() {
+        for clip in clips.clone() {
+            if clip.drum_band.is_none() {
                 min_m = min_m.min(clip.midi);
                 max_m = max_m.max(clip.midi);
             }
@@ -2419,9 +2410,6 @@ pub fn collect_melodic_lane_bars(
 
     let mut visible: Vec<(f32, f32, f32, f32)> = Vec::new();
     for clip in clips {
-        if !track_indices.contains(&clip.track_index) {
-            continue;
-        }
         let cx0 = geom.tick_to_x(clip.start);
         let cx1 = geom.tick_to_x(ScoreTick(clip.start.0 + clip.dur.0));
         if cx1 < 0.0 || cx0 > timeline_w {
@@ -2575,7 +2563,7 @@ fn build_melodic_lane_shape(
     dim_color: Color,
     muted: bool,
 ) -> Shape {
-    let clips = &s.timeline_clips;
+    let clips = s.timeline_clips_for_tracks(track_indices);
     let base = if muted { dim_color } else { color };
     let mut shape = Shape::new();
 
@@ -2584,12 +2572,10 @@ fn build_melodic_lane_shape(
     let note_h = (lane_h * 0.11).clamp(2.4, 5.2);
     let pad_y = 4.0_f32;
     let usable_h = (lane_h - note_h - pad_y * 2.0).max(2.0);
-    let has_any_contour = clips
-        .iter()
-        .any(|c| c.contour_idx.is_some() && track_indices.contains(&c.track_index));
+    let has_any_contour = clips.clone().any(|c| c.contour_idx.is_some());
 
     if !has_any_contour {
-        let bars = collect_melodic_lane_bars(clips, track_indices, geom, lane_h);
+        let bars = collect_melodic_lane_bars(clips, track_indices.len(), geom, lane_h);
         for bar in bars {
             let alpha = (0.45 + 0.52 * bar.velocity) * if muted { 0.55 } else { 1.0 };
             let col = base.alpha(alpha);
@@ -2610,8 +2596,8 @@ fn build_melodic_lane_shape(
     let group_pitch_range = if track_indices.len() > 1 {
         let mut min_m = f32::INFINITY;
         let mut max_m = f32::NEG_INFINITY;
-        for clip in clips {
-            if track_indices.contains(&clip.track_index) && clip.drum_band.is_none() {
+        for clip in clips.clone() {
+            if clip.drum_band.is_none() {
                 min_m = min_m.min(clip.midi);
                 max_m = max_m.max(clip.midi);
             }
@@ -2622,9 +2608,6 @@ fn build_melodic_lane_shape(
     };
 
     for clip in clips {
-        if !track_indices.contains(&clip.track_index) {
-            continue;
-        }
         let cx0 = geom.tick_to_x(clip.start);
         let cx1 = geom.tick_to_x(ScoreTick(clip.start.0 + clip.dur.0));
         if cx1 < 0.0 || cx0 > timeline_w {

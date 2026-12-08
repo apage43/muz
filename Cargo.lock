@@ -2525,6 +2525,7 @@ dependencies = [
  "muz-rt",
  "muz-score",
  "muz-sketch",
+ "muz-syntax",
  "muz-types",
  "muz-workspace",
  "notify",

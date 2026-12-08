@@ -372,7 +372,10 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
     );
     let recompiled = muz_score::compile_target(&piece_file)
         .map_err(|d| anyhow::anyhow!("recompiling after CAS apply failed: {d:?}"))?;
-    engine.send(EngineCmd::LoadWorkspace(Box::new(recompiled), None));
+    engine.send(EngineCmd::LoadWorkspace(
+        Box::new(recompiled),
+        crate::engine::SwapMode::Gapless,
+    ));
 
     // 5. A/B/X BouncePlayer switch on NullSink
     let ab_span = TickSpan {

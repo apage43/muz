@@ -10,7 +10,6 @@ use rune::Waker;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Why a snapshot could not read the store-owned part of `.muzdesk/`.
@@ -153,7 +152,6 @@ struct ScannerInner {
     kick: Mutex<mpsc::Sender<()>>,
     stop: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
-    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for ScannerInner {
@@ -161,9 +159,6 @@ impl Drop for ScannerInner {
         self.stop.store(true, Ordering::Relaxed);
         if let Ok(kick) = self.kick.lock() {
             let _ = kick.send(());
-        }
-        if let Some(t) = self.thread.lock().unwrap().take() {
-            let _ = t.join();
         }
     }
 }
@@ -175,7 +170,7 @@ impl CollabScanner {
         let stop = Arc::new(AtomicBool::new(false));
         let epoch = Arc::new(AtomicU64::new(0));
         let (stop_bg, epoch_bg) = (stop.clone(), epoch.clone());
-        let thread = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("mz-desk-collab".into())
             .spawn(move || {
                 let mut last: Option<CollabSnapshot> = None;
@@ -221,7 +216,6 @@ impl CollabScanner {
                 kick: Mutex::new(kick_tx),
                 stop,
                 epoch,
-                thread: Mutex::new(Some(thread)),
             }),
         })
     }

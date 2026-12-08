@@ -1,7 +1,7 @@
 //! Hierarchical Library tree state, inline filtering, virtualized row flattening,
 //! focused keyboard navigation model, and distinct active target display helpers.
 
-use crate::library::{LibraryEntry, is_archive_folder, root_category_label};
+use crate::library::{EntryHealth, LibraryEntry, is_archive_folder, root_category_label};
 use rune::TextEdit;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ pub enum TreeNodeKind {
     Root,
     /// Directory node (either directly playable when `entry_index.is_some()` or grouping-only).
     Folder,
-    /// Standalone or nested `.mz` file target (always playable).
+    /// Standalone or nested `.mz` file target.
     File,
 }
 
@@ -46,6 +46,7 @@ pub struct TreeNode {
     pub kind: TreeNodeKind,
     /// Index into `LibraryState::entries` when this node is directly openable/playable.
     pub entry_index: Option<usize>,
+    pub health: Option<EntryHealth>,
     /// Child node indices in deterministic display order.
     pub children: Vec<usize>,
     /// True when this node or an ancestor under `root` is an archive/revisions folder.
@@ -70,6 +71,7 @@ pub struct VisibleTreeRow {
     pub rel_path: String,
     pub kind: TreeNodeKind,
     pub entry_index: Option<usize>,
+    pub health: Option<EntryHealth>,
     pub has_children: bool,
     pub expanded: bool,
     pub archived: bool,
@@ -154,6 +156,7 @@ impl LibraryTree {
                 rel_path: String::new(),
                 kind: TreeNodeKind::Root,
                 entry_index: None,
+                health: None,
                 children: Vec::new(),
                 archived,
                 form_only: false,
@@ -177,6 +180,7 @@ impl LibraryTree {
             };
             let idx = self.ensure_node(&entry.root, &entry.path, kind);
             let node = &mut self.nodes[idx];
+            node.health = Some(entry.health.clone());
             node.entry_index = Some(entry_idx);
             node.form_only = false;
             node.archived |= entry.archived;
@@ -188,7 +192,7 @@ impl LibraryTree {
         // Every child was inserted after its parent, including for overlapping scan roots.
         for idx in (0..self.nodes.len()).rev() {
             let node = &mut self.nodes[idx];
-            node.playable_count += usize::from(node.entry_index.is_some());
+            node.playable_count += usize::from(node.health == Some(EntryHealth::Playable));
             let playable = node.playable_count;
             let requests = node.descendant_open_requests + node.open_requests;
             if let Some(parent) = node.parent {
@@ -532,6 +536,7 @@ impl LibraryTree {
             rel_path,
             kind,
             entry_index: None,
+            health: None,
             children: Vec::new(),
             archived: self.nodes[parent].archived || is_archive_folder(path),
             form_only: false,
@@ -640,6 +645,7 @@ impl LibraryTree {
             rel_path: node.rel_path.clone(),
             kind: node.kind,
             entry_index: node.entry_index,
+            health: node.health.clone(),
             has_children,
             expanded,
             archived: node.archived,
@@ -922,6 +928,7 @@ mod tests {
             archived,
             modified: SystemTime::UNIX_EPOCH,
             open_requests,
+            health: EntryHealth::Playable,
         }
     }
 

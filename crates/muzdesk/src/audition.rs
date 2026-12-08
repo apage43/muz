@@ -12,7 +12,7 @@
 //! one staged, is reported on its card and in the error banner, and its control returns to
 //! the value the engine actually plays.
 
-use crate::engine::{EngineCmd, ensure_renderable_topology};
+use crate::engine::{EngineCmd, SwapMode, ensure_renderable_topology};
 use crate::state::{
     BgCompletion, DeskState, build_strips_from_topology, compile_mutated_workspace,
 };
@@ -105,10 +105,12 @@ pub struct LiveAudition {
     pub playing: AuditionGraph,
     /// Graph sent to the engine and not yet swapped in.
     pub loading: Option<AuditionGraph>,
+    pub loading_seq: Option<u64>,
     /// Records of the current evaluation that do not sound as staged, with the reason.
     pub failures: BTreeMap<String, String>,
     /// Compile failure of the current evaluation, when the edits could not be built at all.
     pub error: Option<String>,
+    banner: Option<(String, Option<String>)>,
 }
 
 impl LiveAudition {
@@ -142,6 +144,9 @@ impl DeskState {
     /// do when it already matches, back to the source when nothing is pending, otherwise an
     /// evaluation on a worker thread (one at a time; a newer request waits for it).
     pub fn sync_audition(&mut self) {
+        if self.loading_seq.is_some() || self.desk_worker_busy() {
+            return;
+        }
         let key = AuditionKey {
             source_generation: self.source_generation,
             ulids: self.changes.iter().map(|c| c.record.ulid.clone()).collect(),
@@ -149,6 +154,7 @@ impl DeskState {
         if self.audition.requested.as_ref() == Some(&key) {
             return;
         }
+        self.clear_audition_banner();
         self.audition.requested = Some(key.clone());
         if key.ulids.is_empty() {
             self.audition.failures.clear();
@@ -186,7 +192,7 @@ impl DeskState {
             });
         if let Err(e) = spawned {
             self.audition.in_flight = None;
-            self.set_error(format!("Could not evaluate pending edits: {e}"));
+            self.set_audition_banner(format!("Could not evaluate pending edits: {e}"));
         }
     }
 
@@ -197,6 +203,14 @@ impl DeskState {
         result: Result<Box<ChangeEvaluation>, String>,
     ) {
         self.audition.in_flight = None;
+        if self.loading_seq.is_some()
+            || self.desk_worker_busy()
+            || key.source_generation != self.source_generation
+        {
+            self.audition.requested = None;
+            self.sync_audition();
+            return;
+        }
         if self.audition.requested.as_ref() != Some(&key) {
             if let Some(next) = self.audition.requested.clone()
                 && !next.ulids.is_empty()
@@ -225,7 +239,7 @@ impl DeskState {
         self.reconcile_controls_with(&engine_topo);
         self.load_audition_graph(ws, graph);
         if let Some(e) = &self.audition.error {
-            self.set_error(format!(
+            self.set_audition_banner(format!(
                 "Pending edits do not compile, playing the source: {e}"
             ));
         } else if let Some((ulid, why)) = self.audition.failures.iter().next() {
@@ -234,10 +248,27 @@ impl DeskState {
                 .iter()
                 .find(|c| &c.record.ulid == ulid)
                 .map_or(ulid.as_str(), |c| c.record.summary.as_str());
-            self.set_error(format!(
+            self.set_audition_banner(format!(
                 "{} pending edit(s) do not sound as staged; {summary}: {why}",
                 self.audition.failures.len()
             ));
+        }
+    }
+
+    fn set_audition_banner(&mut self, message: String) {
+        self.clear_audition_banner();
+        let previous = self.error_banner.clone();
+        self.set_error(message);
+        if let Some(shown) = self.error_banner.clone() {
+            self.audition.banner = Some((shown, previous));
+        }
+    }
+
+    pub(crate) fn clear_audition_banner(&mut self) {
+        if let Some((banner, previous)) = self.audition.banner.take()
+            && self.error_banner.as_ref() == Some(&banner)
+        {
+            self.error_banner = previous;
         }
     }
 
@@ -317,11 +348,18 @@ impl DeskState {
     fn load_audition_graph(&mut self, ws: CompiledWorkspace, graph: AuditionGraph) {
         match &self.services.engine {
             Some(eng) => {
-                eng.send(EngineCmd::LoadWorkspace(Box::new(ws), None));
+                let topology = match &graph {
+                    AuditionGraph::Source => &self.topology,
+                    AuditionGraph::Edits(topology) => topology,
+                };
+                let mix = crate::mix::compute_live_mix_state(topology, &self.strips);
+                self.audition.loading_seq =
+                    Some(eng.load_workspace_with_mix(Box::new(ws), SwapMode::Gapless, Some(mix)));
                 self.audition.loading = Some(graph);
             }
             None => {
                 self.audition.loading = None;
+                self.audition.loading_seq = None;
                 self.audition.playing = graph;
                 self.push_live_mix();
             }
@@ -331,17 +369,20 @@ impl DeskState {
     /// Switch the mix reference once the engine has swapped in the graph sent last.
     /// Returns `true` when it did.
     pub fn poll_audition_load(&mut self) -> bool {
-        if self.audition.loading.is_none() {
+        let Some(seq) = self.audition.loading_seq else {
             return false;
+        };
+        if let Some(engine) = &self.services.engine {
+            if engine.latest_load_seq() > seq {
+                self.audition.loading = None;
+                self.audition.loading_seq = None;
+                return true;
+            }
+            if engine.loaded_seq() < seq {
+                return false;
+            }
         }
-        if self
-            .services
-            .engine
-            .as_ref()
-            .is_some_and(|e| e.is_load_pending())
-        {
-            return false;
-        }
+        self.audition.loading_seq = None;
         if let Some(graph) = self.audition.loading.take() {
             self.audition.playing = graph;
             self.push_live_mix();

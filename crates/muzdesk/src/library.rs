@@ -1,4 +1,4 @@
-//! Recursive piece library scanner (`desk.toml`, `$MZ_LIBRARY`, `../muz2-projects`,
+//! Recursive piece library scanner (`desk.toml`, `$MZ_LIBRARY`,
 //! CWD, `examples/`, `revisions/v*`), multi-piece library launch resolver, and
 //! searchable `Ctrl+K` piece switcher modal state.
 
@@ -9,164 +9,181 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-/// Lightweight syntax-only summary of one `.mz` file used to discover playable
-/// Library targets without running full score evaluation, `check` rules, or
-/// audio/sample loading across hundreds of files at startup.
-#[derive(Clone, Debug)]
-struct AstFileSummary {
-    has_form: bool,
-    parts: Vec<String>,
-    tracks: Vec<(String, Option<String>, String)>,
-    buses: Vec<String>,
-    local_uses: Vec<PathBuf>,
-    missing_local_use: bool,
+/// Syntax-only health of a target. Full compile diagnostics are produced on open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntryHealth {
+    Playable,
+    Broken(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TargetProbe {
-    Playable,
+    Entry(EntryHealth),
     FormOnly,
     Invalid,
 }
 
-fn summarize_mz_file(
-    path: &Path,
-    cache: &mut HashMap<PathBuf, Option<AstFileSummary>>,
-) -> Option<AstFileSummary> {
-    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if let Some(cached) = cache.get(&key) {
-        return cached.clone();
+#[derive(Default)]
+struct AstCache {
+    canonical: HashMap<PathBuf, PathBuf>,
+    files: HashMap<PathBuf, Result<std::sync::Arc<muz_syntax::SourceFile>, String>>,
+    imports: HashMap<(PathBuf, PathBuf, String), Result<PathBuf, String>>,
+}
+
+impl AstCache {
+    fn identity(&mut self, path: &Path) -> PathBuf {
+        self.canonical
+            .entry(path.to_path_buf())
+            .or_insert_with(|| path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+            .clone()
     }
-    let summary = std::fs::read_to_string(&key).ok().and_then(|src| {
-        let parsed = muz_syntax::parse(&key.to_string_lossy(), &src);
-        if parsed
-            .diagnostics
-            .iter()
-            .any(|d| d.severity == muz_types::DiagnosticSeverity::Error)
-        {
-            return None;
-        }
-        let parent = key.parent().unwrap_or_else(|| Path::new(""));
-        let mut has_form = false;
-        let mut parts = Vec::new();
-        let mut tracks = Vec::new();
-        let mut buses = Vec::new();
-        let mut local_uses = Vec::new();
-        let mut missing_local_use = false;
-        for item in &parsed.file.items {
-            match item {
-                muz_syntax::Item::Form(_) => has_form = true,
-                muz_syntax::Item::Part(p) => parts.push(p.name.name.clone()),
-                muz_syntax::Item::Track(t) => tracks.push((
-                    t.name.name.clone(),
-                    t.part.as_ref().map(|id| id.name.clone()),
-                    t.output_bus.name.clone(),
-                )),
-                muz_syntax::Item::Bus(b) => buses.push(b.name.name.clone()),
-                muz_syntax::Item::Use(u) => {
-                    let raw = u.path.trim();
-                    let is_relative = raw.starts_with("./") || raw.starts_with("../");
-                    let is_stdlib = raw.starts_with("std/") || raw.starts_with("packs/");
-                    if is_relative || (!is_stdlib && raw.ends_with(".mz")) {
-                        let candidate = parent.join(raw);
-                        if candidate.is_file() {
-                            local_uses.push(candidate.canonicalize().unwrap_or(candidate));
-                        } else if is_relative {
-                            missing_local_use = true;
-                        }
-                    }
+
+    fn file(&mut self, identity: &Path) -> Result<std::sync::Arc<muz_syntax::SourceFile>, String> {
+        self.files
+            .entry(identity.to_path_buf())
+            .or_insert_with(|| {
+                let src = std::fs::read_to_string(identity).map_err(|err| err.to_string())?;
+                let parsed = muz_syntax::parse(&identity.to_string_lossy(), &src);
+                match parsed
+                    .diagnostics
+                    .into_iter()
+                    .find(|d| d.severity == muz_types::DiagnosticSeverity::Error)
+                {
+                    Some(diag) => Err(diag.message),
+                    None => Ok(std::sync::Arc::new(parsed.file)),
                 }
-                _ => {}
-            }
-        }
-        Some(AstFileSummary {
-            has_form,
-            parts,
-            tracks,
-            buses,
-            local_uses,
-            missing_local_use,
-        })
-    });
-    cache.insert(key, summary.clone());
-    summary
+            })
+            .clone()
+    }
+
+    fn import(
+        &mut self,
+        importer: &Path,
+        root: &Path,
+        import: &muz_syntax::UseDecl,
+    ) -> Result<PathBuf, String> {
+        let parent = importer.parent().unwrap_or(root);
+        self.imports
+            .entry((
+                root.to_path_buf(),
+                parent.to_path_buf(),
+                import.path.clone(),
+            ))
+            .or_insert_with(|| {
+                muz_score::resolve_source_import(import, importer, root)
+                    .map_err(|diagnostic| diagnostic.message)
+            })
+            .clone()
+    }
 }
 
 fn probe_target_ast(
     target: &Path,
     dir: &Path,
     dir_files: &[PathBuf],
-    cache: &mut HashMap<PathBuf, Option<AstFileSummary>>,
+    cache: &mut AstCache,
 ) -> TargetProbe {
+    use muz_syntax::Item;
+
     let spine = dir.join("spine.mz");
-    let canonical_spine = spine.is_file().then(|| spine.canonicalize().unwrap_or(spine));
-    let mut queue: Vec<(PathBuf, bool)> = Vec::new();
+    let mut queue = Vec::new();
     if target == dir {
-        queue.extend(dir_files.iter().cloned().map(|p| (p, true)));
-    } else {
-        let canonical_target = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
-        queue.push((canonical_target.clone(), true));
-        if let Some(sp) = &canonical_spine
-            && sp != &canonical_target
-        {
-            queue.push((sp.clone(), false));
+        let piece = dir.join("piece.mz");
+        queue.extend(
+            dir_files
+                .iter()
+                .rev()
+                .filter(|path| **path != spine && **path != piece)
+                .cloned()
+                .map(|path| (path, true)),
+        );
+        if dir_files.contains(&piece) {
+            queue.push((piece, true));
         }
+    } else {
+        let identity = cache.identity(target);
+        let ast = match cache.file(&identity) {
+            Ok(ast) => ast,
+            Err(reason) => return TargetProbe::Entry(EntryHealth::Broken(reason)),
+        };
+        if !ast.items.iter().any(|item| {
+            matches!(
+                item,
+                Item::Form(_)
+                    | Item::Use(_)
+                    | Item::Part(_)
+                    | Item::Track(_)
+                    | Item::Override(_)
+                    | Item::Automate(_)
+                    | Item::Mute(_)
+                    | Item::Bus(_)
+            )
+        }) {
+            return TargetProbe::Invalid;
+        }
+        queue.push((target.to_path_buf(), true));
+    }
+    if target != spine && dir_files.contains(&spine) {
+        queue.push((spine, target == dir));
     }
 
-    let mut visited: HashMap<PathBuf, bool> = HashMap::new();
+    let mut visited = HashMap::new();
     let mut has_form = false;
     let mut part_names = HashSet::new();
     let mut track_names = HashSet::new();
     let mut bus_names = HashSet::new();
-    let mut track_refs: Vec<(Option<String>, String)> = Vec::new();
-    let mut has_explicit_musical_decl = false;
+    let mut track_refs = Vec::new();
+    let mut has_explicit_music = false;
+    let mut has_target_music = false;
 
-    while let Some((file, explicit)) = queue.pop() {
-        let canonical = file.canonicalize().unwrap_or(file);
-        if let Some(&prev_explicit) = visited.get(&canonical) {
-            if prev_explicit || !explicit {
-                continue;
-            }
-            // Re-visited via an explicit `use` after implicit spine load.
-            visited.insert(canonical.clone(), true);
-            if let Some(summary) = summarize_mz_file(&canonical, cache) {
-                if !summary.parts.is_empty() || !summary.tracks.is_empty() {
-                    has_explicit_musical_decl = true;
-                }
-                for dep in summary.local_uses {
-                    queue.push((dep, true));
-                }
-            }
+    while let Some((path, explicit)) = queue.pop() {
+        let identity = cache.identity(&path);
+        let previous = visited.get(&identity).copied();
+        if previous == Some(true) || (previous.is_some() && !explicit) {
             continue;
         }
-        visited.insert(canonical.clone(), explicit);
-        let Some(summary) = summarize_mz_file(&canonical, cache) else {
-            return TargetProbe::Invalid;
+        visited.insert(identity.clone(), explicit);
+        let ast = match cache.file(&identity) {
+            Ok(ast) => ast,
+            Err(reason) => return TargetProbe::Entry(EntryHealth::Broken(reason)),
         };
-        if summary.missing_local_use {
-            return TargetProbe::Invalid;
-        }
-        has_form |= summary.has_form;
-        if explicit && (!summary.parts.is_empty() || !summary.tracks.is_empty()) {
-            has_explicit_musical_decl = true;
-        }
-        for part in summary.parts {
-            part_names.insert(part);
-        }
-        for (name, part_ref, out_bus) in summary.tracks {
-            if !track_names.insert(name) {
-                return TargetProbe::Invalid;
+        let mut imports = Vec::new();
+        for item in &ast.items {
+            has_explicit_music |= explicit && matches!(item, Item::Part(_) | Item::Track(_));
+            has_target_music |= path == target
+                && matches!(
+                    item,
+                    Item::Override(_) | Item::Automate(_) | Item::Mute(_) | Item::Bus(_)
+                );
+            if let Item::Use(import) = item {
+                match cache.import(&path, dir, import) {
+                    Ok(dep) => imports.push((dep, explicit)),
+                    Err(reason) => return TargetProbe::Entry(EntryHealth::Broken(reason)),
+                }
             }
-            track_refs.push((part_ref, out_bus));
-        }
-        for bus in summary.buses {
-            if !bus_names.insert(bus) {
-                return TargetProbe::Invalid;
+            if previous.is_some() {
+                continue;
+            }
+            match item {
+                Item::Form(_) => has_form = true,
+                Item::Part(part) => {
+                    part_names.insert(part.name.name.clone());
+                }
+                Item::Track(track) => {
+                    if !track_names.insert(track.name.name.clone()) {
+                        return TargetProbe::Invalid;
+                    }
+                    track_refs.push((
+                        track.part.as_ref().map(|id| id.name.clone()),
+                        track.output_bus.name.clone(),
+                    ));
+                }
+                Item::Bus(bus) if !bus_names.insert(bus.name.name.clone()) => {
+                    return TargetProbe::Invalid;
+                }
+                _ => {}
             }
         }
-        for dep in summary.local_uses {
-            queue.push((dep, explicit));
-        }
+        queue.extend(imports.into_iter().rev());
     }
 
     if !has_form {
@@ -175,20 +192,34 @@ fn probe_target_ast(
     if track_names.is_empty() && part_names.is_empty() {
         return TargetProbe::FormOnly;
     }
-    if !has_explicit_musical_decl {
+    if !(has_explicit_music || has_target_music) {
         return TargetProbe::Invalid;
     }
-    for (part_ref, out_bus) in &track_refs {
-        if let Some(p) = part_ref
-            && !part_names.contains(p)
-        {
-            return TargetProbe::Invalid;
-        }
-        if out_bus != "master" && !bus_names.contains(out_bus) {
-            return TargetProbe::Invalid;
-        }
+    if track_refs.iter().any(|(part, bus)| {
+        part.as_ref().is_some_and(|p| !part_names.contains(p))
+            || (bus != "master" && !bus_names.contains(bus))
+    }) {
+        return TargetProbe::Invalid;
     }
-    TargetProbe::Playable
+    TargetProbe::Entry(EntryHealth::Playable)
+}
+
+/// Canonicalize the containing directory of a file target. The final component is
+/// retained because the compiler resolves a file's implicit spine and relative uses
+/// at the link's location.
+pub fn canonical_target(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        return path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    }
+    path.file_name()
+        .and_then(|name| {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            Some(parent.canonicalize().ok()?.join(name))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// Directories skipped during recursive library discovery.
@@ -285,13 +316,13 @@ pub fn dir_has_direct_mz(dir: &Path) -> bool {
     })
 }
 
-/// Clean root category prefix for a library directory (e.g. `muz2-projects` -> `projects`).
+/// Clean root category prefix for a library directory.
 pub fn root_category_label(root: &Path) -> String {
     let base = root
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("library");
-    if base == "muz2-projects" || base.ends_with("-projects") || base == "projects" {
+    if base.ends_with("-projects") || base == "projects" {
         "projects".to_owned()
     } else if base == "examples" {
         "examples".to_owned()
@@ -310,6 +341,7 @@ pub struct LibraryEntry {
     pub archived: bool,
     pub modified: SystemTime,
     pub open_requests: usize,
+    pub health: EntryHealth,
 }
 
 #[derive(Clone, Debug)]
@@ -416,15 +448,11 @@ impl LibraryQuery {
     }
 
     pub fn scan(&self) -> (LibraryIndex, ResolvedLaunch) {
-        self.scan_until(&AtomicBool::new(false), |_, _| {})
+        self.scan_until(&AtomicBool::new(false))
             .expect("synchronous library scan completes")
     }
 
-    pub fn scan_until(
-        &self,
-        cancel: &AtomicBool,
-        on_direct_piece: impl FnOnce(&Path, muz_score::CompiledWorkspace),
-    ) -> Option<(LibraryIndex, ResolvedLaunch)> {
+    pub fn scan_until(&self, cancel: &AtomicBool) -> Option<(LibraryIndex, ResolvedLaunch)> {
         let explicit = self.explicit.as_deref();
         let base = self.cwd.as_deref().unwrap_or_else(|| Path::new("."));
         let primary = explicit.filter(|p| p.is_dir());
@@ -439,32 +467,31 @@ impl LibraryQuery {
             .map(expand_tilde)
             .collect();
         let mut roots = Vec::new();
-        if let Some(p) = primary {
-            roots.push(p.to_owned());
-        }
-        roots.extend(default.iter().cloned());
-        roots.extend(self.config.extra_library_paths());
-        roots.extend(env_roots.iter().cloned());
-        roots.push(base.join("../muz2-projects"));
+        roots.extend(primary.map(|path| (path.to_owned(), true)));
+        roots.extend(default.iter().cloned().map(|path| (path, true)));
+        roots.extend(
+            self.config
+                .extra_library_paths()
+                .into_iter()
+                .map(|path| (path, true)),
+        );
+        roots.extend(env_roots.iter().cloned().map(|path| (path, true)));
         if dir_has_direct_mz(base) {
-            roots.push(base.to_owned());
+            roots.push((base.to_owned(), false));
         }
-        roots.push(base.join("examples"));
+        roots.push((base.join("examples"), false));
         if let Some(dir) = explicit.filter(|p| p.is_file()).and_then(Path::parent) {
-            roots.push(
+            roots.push((
                 if dir.as_os_str().is_empty() {
                     base
                 } else {
                     dir
                 }
                 .to_owned(),
-            );
+                false,
+            ));
         }
-        let direct_piece = explicit
-            .filter(|dir| is_piece_dir(dir))
-            .and_then(|dir| dir.canonicalize().ok());
-        let index =
-            LibraryIndex::discover(roots, cancel, direct_piece.as_deref(), on_direct_piece)?;
+        let index = LibraryIndex::discover(roots, cancel)?;
         let mut launch = ResolvedLaunch {
             compile_target: explicit.map(Path::to_owned),
             primary_library_root: None,
@@ -536,7 +563,7 @@ impl LibraryState {
     }
 
     pub fn activate(&mut self, path: &Path) {
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let path = canonical_target(path);
         self.tree.reveal(&path);
         self.active_path = Some(path);
         self.update_active_label();
@@ -585,12 +612,16 @@ impl LibraryState {
 pub struct LibraryIndex {
     pub entries: Vec<LibraryEntry>,
     pub folders: Vec<(PathBuf, PathBuf)>,
+    pub watched_dirs: std::collections::BTreeMap<PathBuf, SystemTime>,
 }
 
 impl LibraryIndex {
     fn directory_launch(&self, path: &Path) -> ResolvedLaunch {
         let dir = path.canonicalize().unwrap_or_else(|_| path.to_owned());
-        let valid = self.entries.iter().any(|e| e.path == dir);
+        let valid = self
+            .entries
+            .iter()
+            .any(|e| e.path == dir && e.health == EntryHealth::Playable);
         let descendants = || {
             self.entries
                 .iter()
@@ -615,42 +646,63 @@ impl LibraryIndex {
         }
     }
 
-    fn discover(
-        roots: Vec<PathBuf>,
-        cancel: &AtomicBool,
-        direct_piece: Option<&Path>,
-        on_direct_piece: impl FnOnce(&Path, muz_score::CompiledWorkspace),
-    ) -> Option<Self> {
-        let mut notify_direct = Some(on_direct_piece);
+    fn discover(roots: Vec<(PathBuf, bool)>, cancel: &AtomicBool) -> Option<Self> {
+        const IMPLICIT_DEPTH_LIMIT: usize = 10;
+        const IMPLICIT_ENTRY_LIMIT: usize = 10_000;
+
         let mut index = Self::default();
         let mut seen = BTreeSet::new();
-        let mut ast_cache: HashMap<PathBuf, Option<AstFileSummary>> = HashMap::new();
-        for root in roots {
+        let mut ast_cache = AstCache::default();
+        for (root, explicit) in roots {
             let Ok(root) = root.canonicalize() else {
                 continue;
             };
-            let mut pending = vec![root.clone()];
-            while let Some(dir) = pending.pop() {
+            let archived = root.ancestors().any(is_archive_folder);
+            let mut pending = vec![(root.clone(), 0, archived)];
+            let mut remaining = if explicit {
+                usize::MAX
+            } else {
+                IMPLICIT_ENTRY_LIMIT
+            };
+            while let Some((dir, depth, archived)) = pending.pop() {
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
-                if !seen.insert(dir.clone()) {
+                if remaining == 0 {
+                    break;
+                }
+                let identity = if depth == 0 {
+                    dir.clone()
+                } else {
+                    ast_cache.identity(&dir)
+                };
+                if !seen.insert(identity.clone()) {
                     continue;
                 }
+                let scanned_at = modified(&dir);
                 let Ok(children) = std::fs::read_dir(&dir) else {
                     continue;
                 };
+                index.watched_dirs.insert(identity, scanned_at);
                 let mut files = Vec::new();
                 for child in children.flatten() {
-                    let Ok(kind) = child.file_type() else {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    if remaining == 0 {
+                        break;
+                    }
+                    remaining -= 1;
+                    let path = child.path();
+                    let Ok(kind) = std::fs::metadata(&path) else {
                         continue;
                     };
-                    let path = child.path();
-                    if kind.is_dir() {
+                    if kind.is_dir() && (explicit || depth < IMPLICIT_DEPTH_LIMIT) {
                         let name = child.file_name();
                         let name = name.to_string_lossy();
                         if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_ref()) {
-                            pending.push(path);
+                            let archived = archived || is_archive_folder(&path);
+                            pending.push((path, depth + 1, archived));
                         }
                     } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "mz") {
                         files.push(path);
@@ -660,7 +712,6 @@ impl LibraryIndex {
                     continue;
                 }
                 files.sort();
-
                 let latest = files
                     .iter()
                     .map(|p| modified(p))
@@ -670,8 +721,8 @@ impl LibraryIndex {
                     if cancel.load(Ordering::Relaxed) {
                         return None;
                     }
-                    match probe_target_ast(path, &dir, &files, &mut ast_cache) {
-                        TargetProbe::Playable => {}
+                    let health = match probe_target_ast(path, &dir, &files, &mut ast_cache) {
+                        TargetProbe::Entry(health) => health,
                         TargetProbe::FormOnly => {
                             if path == &dir && is_piece_dir(&dir) {
                                 index.folders.push((root.clone(), dir.clone()));
@@ -679,15 +730,7 @@ impl LibraryIndex {
                             continue;
                         }
                         TargetProbe::Invalid => continue,
-                    }
-                    // Start the explicitly requested piece as soon as it validates, even
-                    // when its revisions or other configured libraries take longer to scan.
-                    if Some(path.as_path()) == direct_piece
-                        && let Some(notify) = notify_direct.take()
-                        && let Ok(ws) = muz_score::compile_target(path)
-                    {
-                        notify(path, ws);
-                    }
+                    };
                     let is_dir = path == &dir;
                     let relative = path.strip_prefix(&root).unwrap_or(path);
                     let parent = relative.parent().unwrap_or(Path::new(""));
@@ -696,10 +739,6 @@ impl LibraryIndex {
                         category.push('/');
                         category.push_str(&parent.to_string_lossy().replace('\\', "/"));
                     }
-                    let archived = relative
-                        .components()
-                        .any(|c| is_archive_folder(Path::new(c.as_os_str())))
-                        || is_archive_folder(&root);
                     index.entries.push(LibraryEntry {
                         name: path
                             .file_name()
@@ -712,7 +751,12 @@ impl LibraryIndex {
                         archived,
                         is_dir,
                         modified: if is_dir { latest } else { modified(path) },
-                        open_requests: if is_dir { count_open_requests(&dir) } else { 0 },
+                        open_requests: if is_dir && !archived {
+                            count_open_requests(&dir)
+                        } else {
+                            0
+                        },
+                        health,
                     });
                 }
             }
@@ -745,13 +789,15 @@ fn modified(path: &Path) -> SystemTime {
 }
 
 fn most_recent<'a>(entries: impl Iterator<Item = &'a LibraryEntry>) -> Option<&'a LibraryEntry> {
-    entries.max_by(|a, b| {
-        b.archived
-            .cmp(&a.archived)
-            .then(a.modified.cmp(&b.modified))
-            .then(a.is_dir.cmp(&b.is_dir))
-            .then_with(|| b.path.cmp(&a.path))
-    })
+    entries
+        .filter(|entry| entry.health == EntryHealth::Playable)
+        .max_by(|a, b| {
+            b.archived
+                .cmp(&a.archived)
+                .then(a.modified.cmp(&b.modified))
+                .then(a.is_dir.cmp(&b.is_dir))
+                .then_with(|| b.path.cmp(&a.path))
+        })
 }
 
 /// Count unanswered `.muzdesk/requests/*.toml` files in a piece directory.
@@ -821,6 +867,144 @@ mod tests {
             write(path, &format!("{PART}{TRACK}").replace("tone", part));
         }
         (a, b)
+    }
+
+    #[test]
+    fn probe_uses_compiler_resolution_for_extensionless_project_and_ancestor_imports() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("project");
+        let target = dir.join("piece.mz");
+        write(&root.join("ancestor_helper.mz"), "let external = 2\n");
+        write(&dir.join("project_helper.mz"), "let local = 3\n");
+        write(&dir.join("sub/helpers.mz"), "let nearby = 4\n");
+        write(
+            &dir.join("sub/nested.mz"),
+            r#"
+use "./helpers"
+use "project_helper"
+use "ancestor_helper"
+"#,
+        );
+        write(
+            &target,
+            &format!("use \"./sub/nested\"\n{SPINE}{PART}{TRACK}"),
+        );
+        assert!(muz_score::compile_target(&target).is_ok());
+        let (index, _) = library_query(root).scan();
+        assert!(
+            index
+                .entries
+                .iter()
+                .any(|row| row.path == target && row.health == EntryHealth::Playable)
+        );
+        assert!(!index.entries.iter().any(|row| row.name == "helpers.mz"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovered_symlink_targets_keep_their_spine_and_cycles_terminate() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("library");
+        let actual = temp.path().join("external");
+        let target = root.join("variant.mz");
+        write(&actual.join("form.mz"), SPINE);
+        write(&actual.join("music.mz"), &format!("{PART}{TRACK}"));
+        fs::create_dir_all(&root).unwrap();
+        symlink(actual.join("form.mz"), root.join("spine.mz")).unwrap();
+        symlink(actual.join("music.mz"), &target).unwrap();
+        symlink(&root, root.join("cycle")).unwrap();
+        let (index, _) = library_query(&root).scan();
+        assert_eq!(index.watched_dirs.len(), 1);
+        assert!(
+            index
+                .entries
+                .iter()
+                .any(|row| row.path == target && row.health == EntryHealth::Playable)
+        );
+        let mut state = DeskState::load_project_dir(&target, true);
+        assert_eq!(state.compile_target_path.as_ref(), Some(&target));
+        assert!(state.workspace.parts.contains_key("tone"));
+        state.shutdown();
+    }
+
+    #[test]
+    fn probe_exposes_variant_only_and_broken_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        write(&dir.join("spine.mz"), &format!("{SPINE}{PART}{TRACK}"));
+        for (name, source) in [
+            (
+                "override.mz",
+                "override main#1 / tone [bars 1..2] { score { | D4:w | } }\n",
+            ),
+            (
+                "automation.mz",
+                "automate lead.gain_db in main [bars 1..2]: -8dB -> -4dB\n",
+            ),
+            ("bus.mz", "bus parallel = [hp(80Hz)] -> master\n"),
+        ] {
+            write(&dir.join(name), source);
+            muz_score::compile_target(&dir.join(name)).unwrap();
+        }
+        write(&dir.join("helper.mz"), "let helper = 2\n");
+        write(&dir.join("broken.mz"), "part }\n");
+        let (index, _) = library_query(dir).scan();
+        let mut library = LibraryState::default();
+        library.install(index, None);
+        let health = |name: &str| {
+            library
+                .entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .map(|entry| &entry.health)
+        };
+        for name in ["override.mz", "automation.mz", "bus.mz"] {
+            assert_eq!(health(name), Some(&EntryHealth::Playable), "{name}");
+        }
+        assert_eq!(health("helper.mz"), None);
+        assert!(
+            matches!(health("broken.mz"), Some(EntryHealth::Broken(reason)) if !reason.is_empty())
+        );
+        assert!(
+            library
+                .tree
+                .visible_rows()
+                .iter()
+                .any(|row| row.label == "broken.mz"
+                    && matches!(row.health, Some(EntryHealth::Broken(_))))
+        );
+    }
+
+    #[test]
+    fn broken_direct_launch_attempts_one_compile_and_preserves_all_diagnostics() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        write(&dir.join("spine.mz"), SPINE);
+        write(
+            &dir.join("piece.mz"),
+            "use \"./missing_a\"\nuse \"./missing_b\"\n",
+        );
+        let mut state = DeskState::load_shell_for_interactive(Some(dir), true);
+        assert!(state.library_scanning);
+        state.start_runtime(None, false);
+        assert_eq!(state.pending_compile_seq, 1);
+        assert_eq!(state.pending_switch_target.as_deref(), Some(dir));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while state.is_piece_loading() || state.library_scanning {
+            assert!(Instant::now() < deadline);
+            state.poll_background_jobs();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(state.pending_compile_seq, 1);
+        assert_eq!(state.compile_diagnostics.len(), 2);
+        assert_eq!(
+            state.failed_library_targets.get(dir),
+            Some(&state.compile_diagnostics)
+        );
+        assert!(state.pending_switch_target.is_none());
+        state.shutdown();
     }
 
     #[test]
@@ -1115,6 +1299,171 @@ mod tests {
             0
         );
         assert!(!state.playing);
+        state.shutdown();
+    }
+    #[test]
+    fn sibling_sketch_drafts_and_layout_memory_are_target_local() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        write(&dir.join("spine.mz"), SPINE);
+        let a = dir.join("a.mz");
+        let b = dir.join("b.mz");
+        write(&a, &format!("{PART}{TRACK}"));
+        write(&b, &format!("{PART}{TRACK}").replace("C4:w", "E4:w"));
+        let baseline = DeskState::load_project_dir(&b, true).sketch.notes;
+        let mut state = DeskState::load_project_dir(&a, true);
+        assert_ne!(state.sketch.notes, baseline);
+        state.sketch.notes.pop().unwrap();
+        let draft = state.sketch.notes.clone();
+        state.set_lane_height("lead", 92.0);
+        state.toggle_bus_collapsed("master");
+        assert!(state.is_sketch_dirty());
+        state.open_piece_path_sync(&b);
+        wait_for_load(&mut state);
+        assert!(!state.is_sketch_dirty());
+        assert_eq!(state.sketch.notes, baseline);
+        assert_eq!(state.sketch_view.kept_draft_target.as_ref(), Some(&a));
+        assert!(state.lane_heights.is_empty());
+        assert!(!state.collapsed_buses.contains("master"));
+        state.switch_to_previous_target();
+        wait_for_load(&mut state);
+        assert!(state.is_sketch_dirty());
+        assert_eq!(state.sketch.notes, draft);
+        assert_eq!(state.lane_heights["lead"], 92.0);
+        assert!(state.collapsed_buses.contains("master"));
+        assert_eq!(state.previous_target_path.as_ref(), Some(&b));
+        state.shutdown();
+    }
+
+    #[test]
+    fn live_sibling_switch_keeps_playing_and_failed_compile_keeps_the_active_graph() {
+        use muz_types::TickSpan;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        write(&dir.join("spine.mz"), SPINE);
+        let a = dir.join("a.mz");
+        let b = dir.join("b.mz");
+        let broken = dir.join("broken.mz");
+        write(&a, &format!("{PART}{TRACK}"));
+        write(&b, &format!("{PART}{TRACK}").replace("C4:w", "E4:w"));
+        write(&broken, "use \"./missing_a\"\nuse \"./missing_b\"\n");
+        let mut state = DeskState::load_project_dir(&a, true);
+        state.start_runtime(None, false);
+        wait_for_load(&mut state);
+        let span = TickSpan {
+            start: ScoreTick::ZERO,
+            end: ScoreTick(CANONICAL_PPQ * 12),
+        };
+        state.selection.bars = Some(span);
+        state.toggle_solo(0);
+        state.selected_flow_node = Some(state.strips[0].node_id);
+        let flow_node = state.selected_flow_node;
+        state.play();
+        let engine = state.services.engine.clone().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.telemetry().playing == 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut previous_tick = engine.telemetry().current_tick;
+        let seq = engine.loaded_seq();
+        state.open_piece_path(&b);
+        assert!(state.is_compatible_switch);
+        assert_eq!(state.pending_switch_target.as_ref(), Some(&b));
+        while state.is_piece_loading() {
+            assert!(Instant::now() < deadline);
+            state.poll_background_jobs();
+            let next = engine.telemetry();
+            assert_ne!(next.playing, 0);
+            assert!(next.current_tick >= previous_tick);
+            previous_tick = next.current_tick;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(engine.loaded_seq() > seq);
+        assert_eq!(state.compile_target_path.as_ref(), Some(&b));
+        assert_eq!(state.selection.bars, Some(span));
+        assert_eq!(state.selected_track, 0);
+        assert_eq!(state.selected_flow_node, flow_node);
+        assert!(state.strips[0].solo);
+        let seq = engine.loaded_seq();
+
+        state.open_piece_path(&broken);
+        while state.is_piece_loading() {
+            assert!(Instant::now() < deadline);
+            state.poll_background_jobs();
+            assert_ne!(engine.telemetry().playing, 0);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(state.compile_target_path.as_ref(), Some(&b));
+        assert!(state.pending_switch_target.is_none());
+        assert_eq!(engine.loaded_seq(), seq);
+        assert_eq!(state.failed_library_targets[&broken].len(), 2);
+        assert!(state.playing);
+        state.shutdown();
+    }
+
+    #[test]
+    fn archive_switch_keeps_exact_tick_and_loop_for_matching_bars() {
+        use muz_types::TickSpan;
+
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("piece.mz");
+        let b = temp.path().join("revisions/v1/piece.mz");
+        write(&a, &format!("{SPINE}{PART}{TRACK}"));
+        write(
+            &b,
+            &format!("{SPINE}{PART}{TRACK}").replace("120bpm", "110bpm"),
+        );
+        let mut state = DeskState::load_project_dir(&a, true);
+        state.start_runtime(None, false);
+        wait_for_load(&mut state);
+        let tick = ScoreTick(CANONICAL_PPQ * 6 + 7);
+        let span = TickSpan {
+            start: ScoreTick(CANONICAL_PPQ * 4),
+            end: ScoreTick(CANONICAL_PPQ * 12),
+        };
+        state.set_loop_span(Some(span));
+        state.looping = true;
+        state.seek_to_tick(tick);
+        state.open_piece_path(&b);
+        wait_for_load(&mut state);
+        let snap = state.services.engine.as_ref().unwrap().telemetry();
+        assert_eq!(snap.current_tick, tick.0);
+        assert_eq!(snap.playing, 0);
+        assert_eq!(state.loop_span, Some(span));
+        assert!(state.looping);
+        assert_eq!(state.previous_target_path, Some(a));
+        state.shutdown();
+    }
+
+    #[test]
+    fn library_watch_rescans_on_directory_creation_and_source_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let a = dir.join("piece.mz");
+        write(&a, &format!("{SPINE}{PART}{TRACK}"));
+        let mut state = DeskState::load_shell_for_interactive(Some(dir), true);
+        state.start_runtime(None, false);
+        wait_for_load(&mut state);
+        let wait_for = |state: &mut DeskState, condition: &dyn Fn(&DeskState) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !condition(state) {
+                assert!(Instant::now() < deadline);
+                state.poll_background_jobs();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for(&mut state, &|state| !state.library_scanning);
+        let b = dir.join("other/piece.mz");
+        write(&b, &format!("{SPINE}{PART}{TRACK}"));
+        wait_for(&mut state, &|state| {
+            state.library.entries.iter().any(|entry| entry.path == b)
+        });
+        fs::remove_file(&b).unwrap();
+        wait_for(&mut state, &|state| {
+            !state.library.entries.iter().any(|entry| entry.path == b)
+        });
         state.shutdown();
     }
 }

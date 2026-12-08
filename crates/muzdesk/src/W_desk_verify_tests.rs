@@ -294,7 +294,7 @@ fn W_desk_a_refused_answer_is_reported_and_keeps_the_comment() {
 
 #[test]
 fn W_desk_synthesized_vocals_are_prepared_off_the_ui_thread_for_the_source_they_came_from() {
-    use crate::state::{BgCompletion, SynthesizedVocals};
+    use crate::state::{BgCompletion, BgJobKind, SynthesizedVocals};
     use crate::vocals::DeskVocals;
     let tmp = tempfile::tempdir().unwrap();
     let piece = write_piece(tmp.path());
@@ -311,11 +311,12 @@ fn W_desk_synthesized_vocals_are_prepared_off_the_ui_thread_for_the_source_they_
 
     // The source has not changed since synthesis started: the desk takes what the thread read.
     st.synthesizing_vocals = true;
-    let generation = st.source_generation;
+    let job = st.register_bg_job(BgJobKind::Vocals, String::new()).stamp;
+    let generation = job.source_generation;
     let done = prepared("read on the synthesis thread", &st.workspace);
     let tx = st.services.bg_jobs.sender();
     tx.send(BgCompletion::VocalsSynthesized {
-        source_generation: generation,
+        job: job.clone(),
         result: Ok(done),
     })
     .unwrap();
@@ -325,11 +326,12 @@ fn W_desk_synthesized_vocals_are_prepared_off_the_ui_thread_for_the_source_they_
     assert_eq!(st.last_status, "Synthesized 1 vocal track(s)");
 
     // The source was reloaded meanwhile: the earlier source's result is not installed.
+    let job = st.register_bg_job(BgJobKind::Vocals, String::new()).stamp;
     let done = prepared("for an earlier source", &st.workspace);
     st.apply_workspace_hot(st.workspace.clone(), false, false, "reloaded".into());
     assert_ne!(st.source_generation, generation);
     tx.send(BgCompletion::VocalsSynthesized {
-        source_generation: generation,
+        job,
         result: Ok(done),
     })
     .unwrap();

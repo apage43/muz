@@ -100,7 +100,12 @@ fn prepared(h: &Harness, ws: &CompiledWorkspace, seq: u64) -> PreparedRevision {
         seq,
         is_initial: seq == 1,
         // Only the first revision of a session places the playhead.
-        seek_to: (seq == 1).then_some(ScoreTick::ZERO),
+        mode: if seq == 1 {
+            SwapMode::Seek(ScoreTick::ZERO)
+        } else {
+            SwapMode::Gapless
+        },
+        mix: None,
         topo: built.topo,
         executor: built.executor,
         plugins: None,

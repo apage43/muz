@@ -51,7 +51,8 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
         seq: 1,
         ws: Box::new(ws),
         is_initial: true,
-        seek_to: Some(ScoreTick::ZERO),
+        mode: SwapMode::Seek(ScoreTick::ZERO),
+        mix: None,
     });
 
     let mut worker = EngineWorker::new(

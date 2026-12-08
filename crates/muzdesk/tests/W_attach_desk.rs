@@ -219,7 +219,7 @@ impl Drop for Stop {
 /// Drains the desk's background results until its running job has reported.
 fn wait_for_job(st: &mut DeskState) -> Result<()> {
     let deadline = Instant::now() + WAIT;
-    while st.active_bg_job.is_some() {
+    while st.active_bg_job().is_some() {
         st.poll_background_jobs();
         ensure!(
             Instant::now() < deadline,

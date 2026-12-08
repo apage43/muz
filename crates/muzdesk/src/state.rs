@@ -18,10 +18,10 @@ use crate::desk_worker::{
     SourceStamp, SourceValues,
 };
 use crate::engine::{
-    DEFAULT_SAMPLE_RATE, EngineCmd, EngineHandle, SeekMode, compile_concrete_target,
+    DEFAULT_SAMPLE_RATE, EngineCmd, EngineHandle, SeekMode, SwapMode, compile_concrete_target,
     compile_embedded_centrifuge, ensure_renderable_topology, first_sounding_tick,
-    measure_piece_cpu_offline, render_piece_bounce_offline, render_track_stem_offline,
-    render_workspace_span_clip, span_clip_request, synthesize_workspace_vocals_offline,
+    render_piece_bounce_offline, render_track_stem_offline, render_workspace_span_monitored,
+    span_clip_request, synthesize_workspace_vocals_offline,
 };
 use crate::library::{
     DeskConfig, LibraryIndex, LibraryQuery, LibraryState, ResolvedLaunch, env_library_var,
@@ -33,7 +33,7 @@ use crate::player::BounceClip;
 use crate::rt_sched::RealtimeScheduling;
 use crate::theme;
 use crate::vocals::{DeskVocals, extract_vocals};
-use crate::watcher::{WatchEvent, WorkspaceWatcher};
+use crate::watcher::{LibraryWatcher, WatchEvent, WorkspaceWatcher};
 use muz_kb::{KeyboardEvent, KeyboardState, MidiInputOptions, MidiInputRouter, MidiRoute};
 use muz_proto::{
     AnswerRecord, ChangeMutation, ChangeRecord, NoteRecord, ParamOverrideOp, RequestRecord,
@@ -44,13 +44,13 @@ use muz_score::{
 };
 use muz_sketch::{GridDivision, SketchNote, SketchRoll};
 use muz_types::{
-    AutomationSegment, BoundaryPolicy, BusBinding, CANONICAL_PPQ, DeviceInstanceSpec, LensKind,
-    Meter, NodeId, OccurrencePath, ParamIdx, ParamScale, RenderHorizon, ScoreTick, Seconds,
-    SectionSpine, SessionTopology, TempoCurve, TickSpan, TrackBinding,
+    AutomationSegment, BoundaryPolicy, BusBinding, CANONICAL_PPQ, DeviceInstanceSpec, Diagnostic,
+    LensKind, Meter, NodeId, OccurrencePath, ParamIdx, ParamScale, RenderHorizon, ScoreTick,
+    Seconds, SectionSpine, SessionTopology, TempoCurve, TickSpan, TrackBinding,
 };
 use muz_workspace::generate_ulid;
 use rune::{TextEdit, Tx, Waker};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -470,6 +470,8 @@ pub struct PreparedSource {
     pub strips: Vec<StripInfo>,
     pub drum_tracks: Vec<bool>,
     pub clips: Vec<TimelineClip>,
+    pub timeline_clips_by_track: Vec<std::ops::Range<usize>>,
+    bus_groups: Vec<BusGroup>,
     pub contours: Vec<Vec<NoteContourPt>>,
     pub pitch_ranges: Vec<(f32, f32)>,
     pub automation_lanes: Vec<AutomationLane>,
@@ -493,6 +495,8 @@ impl PreparedSource {
         let strips = build_strips_from_topology(&topology);
         let drum_tracks = detect_drum_tracks(&ws, &topology);
         let (clips, contours, pitch_ranges) = build_timeline_clips(&ws, &topology, &drum_tracks);
+        let timeline_clips_by_track = index_timeline_clips(&clips, topology.tracks.len());
+        let bus_groups = build_bus_groups(&topology, &strips);
         let automation_lanes = build_automation_lanes(&ws, &topology);
         let vocals = extract_vocals(&ws, &topology);
         let stamp = SourceStamp {
@@ -507,6 +511,8 @@ impl PreparedSource {
             strips,
             drum_tracks,
             clips,
+            timeline_clips_by_track,
+            bus_groups,
             contours,
             pitch_ranges,
             automation_lanes,
@@ -535,29 +541,29 @@ pub fn source_values_of(strips: &[StripInfo]) -> SourceValues {
 pub enum BgCompletion {
     /// Progress and results of the desk worker (see [`crate::desk_worker`]).
     Desk(DeskMessage),
-    DirectLibraryPiece {
-        seq: u64,
-        path: PathBuf,
-        source: Box<PreparedSource>,
-    },
     LibraryScanned {
         seq: u64,
         index: LibraryIndex,
         launch: ResolvedLaunch,
+        watcher: Option<LibraryWatcher>,
     },
     FreezeDone {
+        job: BgJobStamp,
         track_id: String,
         out_node: NodeId,
         result: Result<crate::engine::FrozenStem, String>,
     },
     RenderPlayDone {
+        job: BgJobStamp,
         revision: u64,
         result: Result<BounceClip, String>,
     },
     CpuMeasured {
+        job: BgJobStamp,
         result: Result<BTreeMap<NodeId, f32>, String>,
     },
     AbxReady {
+        job: BgJobStamp,
         request_ulid: Option<String>,
         offset_secs: f64,
         result: Result<Vec<BounceClip>, String>,
@@ -565,12 +571,10 @@ pub enum BgCompletion {
     PieceCompiled {
         seq: u64,
         path: PathBuf,
-        switching_piece: bool,
-        result: Result<(Box<PreparedSource>, Option<PathBuf>, String), String>,
+        result: Result<Box<CompiledPiece>, Vec<Diagnostic>>,
     },
     VocalsSynthesized {
-        /// The desk's `source_generation` when synthesis started.
-        source_generation: u64,
+        job: BgJobStamp,
         result: Result<SynthesizedVocals, String>,
     },
     AuditionEvaluated {
@@ -585,6 +589,82 @@ pub enum BgCompletion {
     },
 }
 
+#[derive(Debug)]
+pub struct CompiledPiece {
+    source: PreparedSource,
+    collaboration: Option<CollabSnapshot>,
+}
+
+struct CompileRequest {
+    seq: u64,
+    path: PathBuf,
+    waker: Option<Waker>,
+}
+
+#[derive(Clone, Debug)]
+struct CompileWorker(mpsc::Sender<CompileRequest>);
+
+impl CompileWorker {
+    fn start(tx: mpsc::Sender<BgCompletion>) -> std::io::Result<Self> {
+        let (send, recv) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("mz-desk-compile-piece".into())
+            .spawn(move || Self::run(recv, tx, Self::compile))?;
+        Ok(Self(send))
+    }
+
+    fn run(
+        requests: mpsc::Receiver<CompileRequest>,
+        completions: mpsc::Sender<BgCompletion>,
+        compile: impl Fn(&Path) -> Result<Box<CompiledPiece>, Vec<Diagnostic>>,
+    ) {
+        while let Ok(mut request) = requests.recv() {
+            for newer in requests.try_iter() {
+                request = newer;
+            }
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile(&request.path)))
+                    .unwrap_or_else(|_| {
+                        Err(vec![compile_worker_error(
+                            &request.path,
+                            "compiler panicked",
+                        )])
+                    });
+            if completions
+                .send(BgCompletion::PieceCompiled {
+                    seq: request.seq,
+                    path: request.path,
+                    result,
+                })
+                .is_err()
+            {
+                break;
+            }
+            if let Some(wake) = request.waker {
+                wake();
+            }
+        }
+    }
+
+    fn compile(path: &Path) -> Result<Box<CompiledPiece>, Vec<Diagnostic>> {
+        let workspace = muz_score::compile_target(path)?;
+        let collaboration = load_collab_snapshot(&workspace.root_dir);
+        Ok(Box::new(CompiledPiece {
+            source: PreparedSource::prepare(workspace),
+            collaboration,
+        }))
+    }
+}
+
+fn compile_worker_error(path: &Path, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(
+        muz_types::DiagCode::E0300,
+        path.to_string_lossy(),
+        Default::default(),
+        message,
+    )
+}
+
 /// Result of a vocal synthesis run, with the refreshed vocal status and the engine's copy of
 /// the workspace prepared on the synthesis thread.
 #[derive(Debug)]
@@ -594,21 +674,39 @@ pub struct SynthesizedVocals {
     pub engine_copy: Box<CompiledWorkspace>,
 }
 
-/// Active background job tracker (progress + cancel handle).
-#[derive(Clone)]
-pub struct BgJobProgress {
+pub type BgJobId = u64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BgJobKind {
+    Freeze(String),
+    RenderPlay,
+    MeasureCpu,
+    Abx,
+    Vocals,
+    Engine,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BgJobStamp {
+    pub job_id: BgJobId,
+    pub target: Option<PathBuf>,
+    pub source_generation: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct BgJobEntry {
+    pub stamp: BgJobStamp,
+    pub kind: BgJobKind,
     pub label: String,
     pub progress_pct: Arc<AtomicU8>,
     pub cancel: Arc<AtomicBool>,
 }
 
-impl std::fmt::Debug for BgJobProgress {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BgJobProgress")
-            .field("label", &self.label)
-            .field("pct", &self.progress_pct.load(Ordering::Relaxed))
-            .finish()
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BgJobError {
+    pub job: Option<BgJobStamp>,
+    pub kind: BgJobKind,
+    pub message: String,
 }
 
 #[derive(Clone)]
@@ -1245,6 +1343,7 @@ pub struct SketchView {
     pub notice: Option<String>,
     pub requested_span: Option<TickSpan>,
     pub pinned_notice: Option<String>,
+    pub kept_draft_target: Option<PathBuf>,
     pub track_picker_open: bool,
     /// Independent horizontal zoom/pan camera for the Sketch piano roll (`0..sketch_total_beats()`).
     pub camera: ArrangementCamera,
@@ -1345,6 +1444,13 @@ struct SwitchOrigin {
     playing: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SketchDraftKey {
+    pub target: Option<PathBuf>,
+    pub part_id: String,
+    pub span: TickSpan,
+}
+
 /// Complete live state backing `mz desk`.
 #[derive(Clone, Debug)]
 pub struct DeskState {
@@ -1374,7 +1480,7 @@ pub struct DeskState {
     /// Optional per-lane height overrides (keyed by `track_id` or `bus:<bus_id>`), clamped `28..=180px`.
     pub lane_heights: BTreeMap<String, f32>,
     /// Remembered per-piece individual lane height overrides.
-    pub lane_heights_memory: BTreeMap<String, BTreeMap<String, f32>>,
+    pub lane_heights_memory: BTreeMap<Option<PathBuf>, BTreeMap<String, f32>>,
     pub abx: AbxState,
 
     // Clean mutually exclusive shell state
@@ -1383,7 +1489,7 @@ pub struct DeskState {
 
     // Grouped lanes collapse state (auto-collapsed > 12 tracks, remembered per piece)
     pub collapsed_buses: BTreeSet<String>,
-    pub bus_collapse_memory: BTreeMap<String, BTreeSet<String>>,
+    pub bus_collapse_memory: BTreeMap<Option<PathBuf>, BTreeSet<String>>,
 
     // Automation, Expression, Pitch Bend, & CC sub-lanes
     pub automation_lanes: Vec<AutomationLane>,
@@ -1399,7 +1505,7 @@ pub struct DeskState {
     // Truthful Sketch state + draft preservation
     pub sketch: SketchRoll,
     pub sketch_baseline_notes: Vec<SketchNote>,
-    pub sketch_drafts: BTreeMap<(String, i64, i64), SketchRoll>,
+    pub sketch_drafts: HashMap<SketchDraftKey, SketchRoll>,
 
     // Keys & Noodle
     pub keyboard: KeyboardState,
@@ -1422,6 +1528,8 @@ pub struct DeskState {
     // Strips, clips, performed contours, drum flags, per-node CPU, Freeze, Render & Play
     pub strips: Vec<StripInfo>,
     pub timeline_clips: Vec<TimelineClip>,
+    pub timeline_clips_by_track: Vec<std::ops::Range<usize>>,
+    bus_groups: Vec<BusGroup>,
     pub clip_contours: Vec<Vec<NoteContourPt>>,
     pub track_pitch_ranges: Vec<(f32, f32)>,
     pub drum_tracks: Vec<bool>,
@@ -1429,13 +1537,26 @@ pub struct DeskState {
     pub vocals: DeskVocals,
     /// True while a background vocal synthesis job is running.
     pub synthesizing_vocals: bool,
+    pending_vocal_audio: Option<Box<CompiledWorkspace>>,
     pub node_cpu_pct: BTreeMap<NodeId, f32>,
     pub measured_cpu_pct: BTreeMap<NodeId, f32>,
     pub freeze_states: BTreeMap<String, FreezeStatus>,
     pub render_play_active: bool,
     pub render_play_revision: Option<u64>,
-    pub active_bg_job: Option<BgJobProgress>,
+    pub bg_jobs: BTreeMap<BgJobId, BgJobEntry>,
+    pub bg_job_errors: Vec<BgJobError>,
+    next_bg_job_id: BgJobId,
     pub pending_compile_seq: u64,
+    compile_worker: Option<CompileWorker>,
+    pub pending_switch_target: Option<PathBuf>,
+    pub is_compatible_switch: bool,
+    pub previous_target_path: Option<PathBuf>,
+    pub loading_seq: Option<u64>,
+    pub compile_diagnostics: Vec<Diagnostic>,
+    pub failed_library_targets: HashMap<PathBuf, Vec<Diagnostic>>,
+    compile_banner: Option<String>,
+    error_before_compile: Option<String>,
+    pub library_scanning: bool,
     pub loading_piece_label: Option<String>,
     /// Piece name while the audio loader thread is still building instruments/samples for a
     /// newly opened or switched piece (prevents accidentally playing the old piece).
@@ -1448,11 +1569,12 @@ pub struct DeskState {
     library_query: LibraryQuery,
     library_scan_seq: u64,
     library_scan_cancel: Option<Arc<AtomicBool>>,
+    library_watcher: Option<LibraryWatcher>,
     scan_on_start: bool,
     awaiting_library_target: bool,
     active_spine: Option<PathBuf>,
     switch_origin: Option<SwitchOrigin>,
-    resume_compatible: bool,
+    fast_null_sink: bool,
 
     // Library & live engine
     pub library: LibraryState,
@@ -1503,11 +1625,12 @@ impl DeskState {
     /// and compiles the initial piece target asynchronously on a background thread in `setup()`.
     pub fn load_shell_for_interactive(path: Option<&Path>, silent: bool) -> Self {
         let query = LibraryQuery::for_launch(path);
-        let direct = path.filter(|p| p.is_file()).map(Path::to_owned);
-        let label = path
-            .and_then(Path::file_name)
-            .unwrap_or_default()
-            .to_string_lossy();
+        let direct = path
+            .filter(|p| p.is_file() || crate::library::is_piece_dir(p))
+            .map(Path::to_owned);
+        let label = path.map(|path| {
+            crate::library_tree::active_target_display(&[], None, Some(path), "piece").0
+        });
         let ws = if path.is_none() {
             compile_embedded_centrifuge()
         } else {
@@ -1522,13 +1645,16 @@ impl DeskState {
             None,
             None,
             silent,
-            format!("Loading {label}…"),
+            label
+                .as_ref()
+                .map_or_else(String::new, |label| format!("Loading {label}…")),
             LibraryState::default(),
             query,
         );
         st.scan_on_start = true;
         st.awaiting_library_target = direct.is_none();
-        st.loading_piece_label = Some(label.into_owned());
+        st.loading_piece_label = label;
+        st.library_scanning = true;
         st.pending_initial_target = direct;
         st.sync_live_bindings();
         st
@@ -1608,6 +1734,8 @@ impl DeskState {
         mut library: LibraryState,
         library_query: LibraryQuery,
     ) -> Self {
+        let compile_target_path =
+            compile_target_path.map(|path| crate::library::canonical_target(&path));
         if let Some(path) = &compile_target_path {
             library.activate(path);
         }
@@ -1621,6 +1749,8 @@ impl DeskState {
         let drum_tracks = detect_drum_tracks(&ws, &topo);
         let (timeline_clips, clip_contours, track_pitch_ranges) =
             build_timeline_clips(&ws, &topo, &drum_tracks);
+        let timeline_clips_by_track = index_timeline_clips(&timeline_clips, topo.tracks.len());
+        let bus_groups = build_bus_groups(&topo, &strips);
         let automation_lanes = build_automation_lanes(&ws, &topo);
 
         let selected_track = topo
@@ -1750,7 +1880,7 @@ impl DeskState {
             inspector_expanded_all: BTreeSet::new(),
             sketch_baseline_notes: sketch_build.roll.notes.clone(),
             sketch: sketch_build.roll,
-            sketch_drafts: BTreeMap::new(),
+            sketch_drafts: HashMap::new(),
             keyboard,
             qwerty_armed: false,
             noodle: NoodleBuffer::default(),
@@ -1763,18 +1893,33 @@ impl DeskState {
             changes: Vec::new(),
             strips,
             timeline_clips,
+            timeline_clips_by_track,
+            bus_groups,
             clip_contours,
             track_pitch_ranges,
             drum_tracks,
             vocals,
             synthesizing_vocals: false,
+            pending_vocal_audio: None,
             node_cpu_pct: BTreeMap::new(),
             measured_cpu_pct: BTreeMap::new(),
             freeze_states,
             render_play_active: false,
             render_play_revision: None,
-            active_bg_job: None,
+            bg_jobs: BTreeMap::new(),
+            bg_job_errors: Vec::new(),
+            next_bg_job_id: 0,
             pending_compile_seq: 0,
+            compile_worker: None,
+            pending_switch_target: None,
+            is_compatible_switch: false,
+            previous_target_path: None,
+            loading_seq: None,
+            compile_diagnostics: Vec::new(),
+            failed_library_targets: HashMap::new(),
+            compile_banner: None,
+            error_before_compile: None,
+            library_scanning: false,
             loading_piece_label: None,
             engine_loading_piece: None,
             play_when_ready: false,
@@ -1782,11 +1927,12 @@ impl DeskState {
             library_query,
             library_scan_seq: 0,
             library_scan_cancel: None,
+            library_watcher: None,
             scan_on_start: false,
             awaiting_library_target: false,
             active_spine,
             switch_origin: None,
-            resume_compatible: false,
+            fast_null_sink: false,
             library,
             auto_follow: true,
             perfect_seek: false,
@@ -1809,6 +1955,7 @@ impl DeskState {
                 notice: sketch_build.notice,
                 requested_span: sketch_build.requested_span,
                 pinned_notice: None,
+                kept_draft_target: None,
                 track_picker_open: false,
                 camera: ArrangementCamera::default(),
                 scroll_y: 0.0,
@@ -1876,15 +2023,20 @@ impl DeskState {
     /// Start the live audio engine and file watcher.
     pub fn start_runtime(&mut self, waker: Option<Waker>, fast_null_sink: bool) {
         self.services.waker = DeskWaker(waker.clone());
-        if std::mem::take(&mut self.scan_on_start) {
+        self.fast_null_sink = fast_null_sink;
+        let scan = std::mem::take(&mut self.scan_on_start);
+        if let Some(initial_target) = self.pending_initial_target.take() {
+            self.open_piece_path(&initial_target);
+            if scan {
+                self.refresh_library();
+            }
+            return;
+        }
+        if scan {
             self.refresh_library();
             if self.awaiting_library_target {
                 return;
             }
-        }
-        if let Some(initial_target) = self.pending_initial_target.take() {
-            self.open_piece_path(&initial_target);
-            return;
         }
         if self.services.engine.is_none() {
             match EngineHandle::start(
@@ -1904,12 +2056,18 @@ impl DeskState {
                         muted_edges: mix.muted_edges,
                     });
                     if handle.is_load_pending() {
-                        self.engine_loading_piece = Some(self.topology.piece_name.clone());
+                        self.loading_seq = Some(handle.latest_load_seq());
+                        self.engine_loading_piece =
+                            Some(self.target_label(self.compile_target_path.as_deref()));
                     }
                     self.services.engine = Some(handle);
                 }
                 Err(e) => {
-                    self.set_error(format!("Audio engine error: {e}"));
+                    self.report_bg_job_error(
+                        None,
+                        BgJobKind::Engine,
+                        format!("Audio engine error: {e}"),
+                    );
                 }
             }
         }
@@ -1934,7 +2092,7 @@ impl DeskState {
             if let Ok(w) = WorkspaceWatcher::start_with_session(
                 root.clone(),
                 target,
-                self.workspace.loaded_files.clone(),
+                self.workspace.sources.clone(),
                 waker.clone(),
                 self.services.compile_session.clone(),
             ) {
@@ -2314,10 +2472,12 @@ impl DeskState {
     }
 
     pub fn shutdown(&mut self) {
+        self.compile_worker = None;
+        self.library_watcher = None;
         if let Some(cancel) = self.library_scan_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
-        self.cancel_active_bg_job();
+        self.cancel_all_bg_jobs();
         let _ = self.services.midi_router.release_all();
         self.services.midi_input = None;
         if let Some(eng) = self.services.engine.take() {
@@ -2357,6 +2517,8 @@ impl DeskState {
 
     pub fn dismiss_error(&mut self) {
         self.error_banner = None;
+        self.compile_banner = None;
+        self.error_before_compile = None;
     }
 
     /// Reload `.muzdesk/{notes,requests,answers,changes}` from disk on the calling thread.
@@ -2493,153 +2655,210 @@ impl DeskState {
         }
     }
 
+    fn target_label(&self, path: Option<&Path>) -> String {
+        crate::library_tree::active_target_display(
+            &self.library.entries,
+            None,
+            path,
+            &self.topology.piece_name,
+        )
+        .0
+    }
+
     fn begin_piece_switch(&mut self, path: &Path) {
         self.awaiting_library_target = false;
-        let siblings = self
+        let same_spine = self
             .active_spine
             .as_ref()
             .is_some_and(|spine| target_spine(path).as_ref() == Some(spine));
-        // Until a compile succeeds, subsequent clicks switch away from the same source.
+        let same_project = same_piece_root(self.compile_target_path.as_deref(), path);
+        // Revision bar maps are checked after compile. The active graph can continue
+        // playing while that check is in flight.
+        self.is_compatible_switch = same_spine || same_project;
         let origin = self.switch_origin.unwrap_or_else(|| SwitchOrigin {
             tick: self.playhead_tick(),
             playing: self.playing || self.play_when_ready,
         });
-        if self.playing {
+        if self.playing && !self.is_compatible_switch {
             self.pause();
         }
         self.switch_origin = Some(origin);
+        self.pending_switch_target = Some(path.to_path_buf());
         self.panic_audition();
-        self.play_when_ready = siblings && origin.playing;
-        self.resume_compatible = self.play_when_ready;
-        self.engine_loading_piece = None;
+        self.play_when_ready |= self.is_compatible_switch && origin.playing && !self.playing;
     }
 
-    /// Open a different `.mz` piece or directory asynchronously on a background thread
-    /// so the UI event loop NEVER freezes while compiling large multi-file arrangements.
+    /// Open a target on the serial compile worker. A newer request replaces queued work.
     pub fn open_piece_path(&mut self, path: &Path) {
-        let label = path
-            .file_stem()
-            .or_else(|| path.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("piece")
-            .to_owned();
-        self.begin_piece_switch(path);
+        let path = crate::library::canonical_target(path);
+        self.begin_piece_switch(&path);
         self.pending_compile_seq = self.pending_compile_seq.wrapping_add(1);
-        let seq = self.pending_compile_seq;
+        let label = self.target_label(Some(&path));
         self.loading_piece_label = Some(label.clone());
         self.set_status(format!("Compiling {label}…"));
 
-        let path_owned = path.to_path_buf();
-        let tx = self.services.bg_jobs.sender();
-        let waker = self.services.waker.0.clone();
-        let _ = std::thread::Builder::new()
-            .name("mz-desk-compile-piece".into())
-            .spawn(move || {
-                let result = match muz_score::compile_target(&path_owned) {
-                    Ok(ws) => {
-                        let root = Some(ws.root_dir.clone());
-                        let status = format!("Loaded {}", ws.topology.piece_name);
-                        Ok((Box::new(PreparedSource::prepare(ws)), root, status))
-                    }
-                    Err(diags) => {
-                        let msg = diags
-                            .first()
-                            .map(|d| d.message.clone())
-                            .unwrap_or_else(|| "compile failed".into());
-                        Err(msg)
-                    }
-                };
-                let _ = tx.send(BgCompletion::PieceCompiled {
-                    seq,
-                    path: path_owned,
-                    switching_piece: true,
-                    result,
-                });
-                if let Some(w) = waker {
-                    w();
-                }
-            });
+        let result = (|| -> std::io::Result<()> {
+            if self.compile_worker.is_none() {
+                self.compile_worker = Some(CompileWorker::start(self.services.bg_jobs.sender())?);
+            }
+            self.compile_worker
+                .as_ref()
+                .unwrap()
+                .0
+                .send(CompileRequest {
+                    seq: self.pending_compile_seq,
+                    path: path.clone(),
+                    waker: self.services.waker.0.clone(),
+                })
+                .map_err(|err| std::io::Error::other(err.to_string()))
+        })();
+        if let Err(err) = result {
+            self.compile_worker = None;
+            let diagnostic = compile_worker_error(&path, err.to_string());
+            self.fail_piece_switch(path, vec![diagnostic]);
+        }
+    }
+
+    pub fn switch_to_previous_target(&mut self) {
+        if let Some(path) = self.previous_target_path.clone() {
+            self.open_piece_path(&path);
+        }
     }
 
     /// Synchronous piece open kept for deterministic unit tests and headless CLI checks.
     pub fn open_piece_path_sync(&mut self, path: &Path) {
-        self.begin_piece_switch(path);
+        let path = crate::library::canonical_target(path);
+        self.begin_piece_switch(&path);
         self.pending_compile_seq = self.pending_compile_seq.wrapping_add(1);
-        self.loading_piece_label = None;
-        match muz_score::compile_target(path) {
-            Ok(ws) => {
-                let root = Some(ws.root_dir.clone());
-                let status = format!("Loaded {}", ws.topology.piece_name);
-                self.finish_open_piece(path, PreparedSource::prepare(ws), root, status, true);
-            }
-            Err(diags) => {
-                self.switch_origin = None;
-                self.play_when_ready = false;
-                self.resume_compatible = false;
-                if let Some(d) = diags.first() {
-                    self.set_error(&d.message);
-                }
-            }
+        match CompileWorker::compile(&path) {
+            Ok(piece) => self.finish_open_piece(&path, *piece),
+            Err(diags) => self.fail_piece_switch(path, diags),
         }
     }
 
-    fn finish_open_piece(
-        &mut self,
-        path: &Path,
-        source: PreparedSource,
-        root: Option<PathBuf>,
-        status: String,
-        switching_piece: bool,
-    ) {
+    fn fail_piece_switch(&mut self, path: PathBuf, diagnostics: Vec<Diagnostic>) {
+        let label = self
+            .loading_piece_label
+            .take()
+            .unwrap_or_else(|| self.target_label(Some(&path)));
+        self.pending_switch_target = None;
+        self.is_compatible_switch = false;
+        let resume = self
+            .switch_origin
+            .take()
+            .is_some_and(|origin| origin.playing);
+        self.play_when_ready = false;
+        if resume && !self.playing {
+            self.play();
+        }
+        let message = diagnostics
+            .first()
+            .map(|diag| diag.message.clone())
+            .unwrap_or_default();
+        self.failed_library_targets
+            .insert(path, diagnostics.clone());
+        self.set_compile_error(diagnostics, format!("Could not load {label}: {message}"));
+    }
+
+    fn set_compile_error(&mut self, diagnostics: Vec<Diagnostic>, banner: String) {
+        self.compile_diagnostics = diagnostics;
+        if self.error_banner != self.compile_banner {
+            self.error_before_compile = self.error_banner.clone();
+        }
+        self.set_error(banner);
+        self.compile_banner = self.error_banner.clone();
+    }
+
+    fn clear_compile_error(&mut self) {
+        self.compile_diagnostics.clear();
+        let previous = self.error_before_compile.take();
+        if self
+            .compile_banner
+            .take()
+            .is_some_and(|banner| self.error_banner.as_ref() == Some(&banner))
+        {
+            self.error_banner = previous;
+        }
+        if let Some(path) = &self.compile_target_path {
+            self.failed_library_targets.remove(path);
+        }
+    }
+
+    fn finish_open_piece(&mut self, path: &Path, piece: CompiledPiece) {
+        let CompiledPiece {
+            source,
+            collaboration,
+        } = piece;
+        let status = format!("Loaded {}", source.topology.piece_name);
+        let old_target = self.compile_target_path.clone();
+        let switching_piece = old_target.as_deref() != Some(path);
+        let shared_spine = source.local_spine.is_some() && self.active_spine == source.local_spine;
+        let keep_position = (shared_spine || same_piece_root(old_target.as_deref(), path))
+            && compatible_bars(&self.topology.spine, &source.topology.spine);
+        self.is_compatible_switch = keep_position;
         if switching_piece {
-            let old_name = self.topology.piece_name.clone();
+            if let Some(eng) = &self.services.engine {
+                if self.render_play_active {
+                    eng.send(EngineCmd::SetRenderPlayback(None));
+                }
+                if self.abx.compare_active {
+                    eng.send(EngineCmd::SetAbxCompareActive(false));
+                }
+            }
+            self.save_current_sketch_draft_if_dirty();
+            self.sketch_view.kept_draft_target =
+                self.is_sketch_dirty().then(|| old_target.clone()).flatten();
+            // The old roll remains installed until the new topology is ready.
+            self.sketch_baseline_notes.clone_from(&self.sketch.notes);
             self.bus_collapse_memory
-                .insert(old_name.clone(), self.collapsed_buses.clone());
+                .insert(old_target.clone(), self.collapsed_buses.clone());
             self.lane_heights_memory
-                .insert(old_name, self.lane_heights.clone());
-            self.cancel_active_bg_job();
+                .insert(old_target.clone(), self.lane_heights.clone());
+            self.previous_target_path = old_target;
+            self.cancel_all_bg_jobs();
             self.render_play_active = false;
             self.render_play_revision = None;
             self.abx = AbxState::default();
-        }
-        let keep_position = self.switch_origin.is_some()
-            && source.local_spine.is_some()
-            && self.active_spine == source.local_spine
-            && compatible_bars(&self.topology.spine, &source.topology.spine);
-        if self.resume_compatible && !keep_position {
-            self.play_when_ready = false;
-        }
-        self.resume_compatible = false;
-        if !keep_position {
-            self.switch_origin = None;
-        }
-        self.project_root = root.clone();
-        self.compile_target_path = Some(path.to_path_buf());
-        self.library.activate(path);
-        self.install_prepared_source(
-            source,
-            switching_piece && !keep_position,
-            switching_piece,
-            status,
-        );
-        if switching_piece {
-            // Nothing of the previous piece's collaboration state carries over; a project
-            // that has no store yet is at the store's revision 0.
             self.notes.clear();
             self.requests.clear();
             self.answers.clear();
             self.changes.clear();
             self.collab_store_error = None;
             self.collab_unreadable.clear();
-            self.revision = if root.is_some() { 0 } else { 1 };
+            self.revision = 0;
         }
-        if let Some(dir) = &root {
-            self.reload_collaboration_from_disk(dir);
+        if !keep_position {
+            if self.playing {
+                let queued = self.play_when_ready;
+                self.pause();
+                self.play_when_ready = queued;
+            }
+            self.switch_origin = None;
+        }
+        self.project_root = Some(source.workspace.root_dir.clone());
+        self.compile_target_path = Some(path.to_path_buf());
+        self.library.activate(path);
+        self.loading_piece_label = None;
+        self.install_prepared_source(source, !keep_position, switching_piece, status);
+        self.switch_origin = None;
+        if let Some(snap) = collaboration {
+            self.apply_collab_snapshot(snap);
         }
         if self.services.engine.is_none() {
-            self.start_runtime(self.services.waker.0.clone(), false);
+            self.start_runtime(self.services.waker.0.clone(), self.fast_null_sink);
         } else {
             self.restart_watcher(self.services.waker.0.clone());
+        }
+        if self.engine_loading_piece.is_none() {
+            self.finish_switch_load();
+        }
+    }
+
+    fn finish_switch_load(&mut self) {
+        self.pending_switch_target = None;
+        self.is_compatible_switch = false;
+        if std::mem::take(&mut self.play_when_ready) {
+            self.play();
         }
     }
 
@@ -2647,24 +2866,34 @@ impl DeskState {
     /// `CpuMeasured`, `AbxReady`). Returns `true` when UI state changed.
     pub fn poll_background_jobs(&mut self) -> bool {
         let mut changed = false;
+        if !self.library_scanning
+            && self
+                .library_watcher
+                .as_ref()
+                .is_some_and(LibraryWatcher::take_changed)
+        {
+            self.refresh_library();
+            changed = true;
+        }
         for done in self.services.bg_jobs.drain() {
             changed = true;
             match done {
-                BgCompletion::DirectLibraryPiece { seq, path, source } => {
-                    if seq == self.library_scan_seq
-                        && std::mem::take(&mut self.awaiting_library_target)
-                    {
-                        self.loading_piece_label = None;
-                        let root = Some(source.workspace.root_dir.clone());
-                        let status = format!("Loaded {}", source.topology.piece_name);
-                        self.finish_open_piece(&path, *source, root, status, true);
-                    }
-                }
-                BgCompletion::LibraryScanned { seq, index, launch } => {
+                BgCompletion::LibraryScanned {
+                    seq,
+                    index,
+                    launch,
+                    watcher,
+                } => {
                     if seq != self.library_scan_seq {
                         continue;
                     }
                     self.library_scan_cancel = None;
+                    self.library_scanning = false;
+                    let scan_again = self
+                        .library_watcher
+                        .as_ref()
+                        .is_some_and(LibraryWatcher::take_changed);
+                    self.library_watcher = watcher;
                     self.primary_library_root = launch.primary_library_root;
                     self.library
                         .install(index, self.primary_library_root.as_deref());
@@ -2676,8 +2905,19 @@ impl DeskState {
                             self.play_when_ready |= queued;
                         } else {
                             self.loading_piece_label = None;
-                            self.start_runtime(self.services.waker.0.clone(), false);
+                            self.start_runtime(self.services.waker.0.clone(), self.fast_null_sink);
                         }
+                    }
+                    if let Some(target) = &self.pending_switch_target {
+                        let label = self.target_label(Some(target));
+                        if self.loading_piece_label.is_some() {
+                            self.loading_piece_label = Some(label);
+                        } else if self.engine_loading_piece.is_some() {
+                            self.engine_loading_piece = Some(label);
+                        }
+                    }
+                    if scan_again {
+                        self.refresh_library();
                     }
                 }
                 BgCompletion::Desk(msg) => self.ingest_desk_message(msg),
@@ -2687,46 +2927,24 @@ impl DeskState {
                         self.finish_daemon_attach(root, result);
                     }
                 }
-                BgCompletion::PieceCompiled {
-                    seq,
-                    path,
-                    switching_piece,
-                    result,
-                } => {
+                BgCompletion::PieceCompiled { seq, path, result } => {
                     if seq != self.pending_compile_seq {
                         continue;
                     }
-                    let label = self.loading_piece_label.take().unwrap_or_else(|| {
-                        path.file_stem()
-                            .or_else(|| path.file_name())
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("piece")
-                            .to_owned()
-                    });
                     match result {
-                        Ok((source, root, status)) => {
-                            self.finish_open_piece(&path, *source, root, status, switching_piece);
-                            if self.engine_loading_piece.is_none()
-                                && std::mem::take(&mut self.play_when_ready)
-                            {
-                                self.play();
-                            }
-                        }
-                        Err(err) => {
-                            self.switch_origin = None;
-                            self.resume_compatible = false;
-                            self.play_when_ready = false;
-                            self.engine_loading_piece = None;
-                            self.set_error(format!("Could not load {label}: {err}"));
-                        }
+                        Ok(piece) => self.finish_open_piece(&path, *piece),
+                        Err(diags) => self.fail_piece_switch(path, diags),
                     }
                 }
                 BgCompletion::FreezeDone {
+                    job,
                     track_id,
                     out_node,
                     result,
                 } => {
-                    self.active_bg_job = None;
+                    let Some(entry) = self.finish_bg_job(&job) else {
+                        continue;
+                    };
                     match result {
                         Ok(pcm) => {
                             if let Some(eng) = &self.services.engine {
@@ -2739,20 +2957,24 @@ impl DeskState {
                             ));
                         }
                         Err(err) => {
-                            if err.contains("cancelled") {
-                                self.freeze_states
-                                    .insert(track_id.clone(), FreezeStatus::Live);
-                                self.set_status(format!("Cancelled freeze for {track_id}"));
-                            } else {
-                                self.freeze_states
-                                    .insert(track_id.clone(), FreezeStatus::Failed(err.clone()));
-                                self.set_error(format!("Freeze failed for {track_id}: {err}"));
-                            }
+                            self.freeze_states
+                                .insert(track_id.clone(), FreezeStatus::Failed(err.clone()));
+                            self.report_bg_job_error(
+                                Some(job),
+                                entry.kind,
+                                format!("Freeze failed for {track_id}: {err}"),
+                            );
                         }
                     }
                 }
-                BgCompletion::RenderPlayDone { revision, result } => {
-                    self.active_bg_job = None;
+                BgCompletion::RenderPlayDone {
+                    job,
+                    revision,
+                    result,
+                } => {
+                    let Some(entry) = self.finish_bg_job(&job) else {
+                        continue;
+                    };
                     match result {
                         Ok(clip) => {
                             self.render_play_active = true;
@@ -2765,34 +2987,38 @@ impl DeskState {
                                 "Playing rendered copy of Revision {revision}"
                             ));
                         }
-                        Err(err) => {
-                            if err.contains("cancelled") {
-                                self.set_status("Render cancelled");
-                            } else {
-                                self.set_error(format!("Render failed: {err}"));
-                            }
-                        }
+                        Err(err) => self.report_bg_job_error(
+                            Some(job),
+                            entry.kind,
+                            format!("Render failed: {err}"),
+                        ),
                     }
                 }
-                BgCompletion::CpuMeasured { result } => {
-                    self.active_bg_job = None;
+                BgCompletion::CpuMeasured { job, result } => {
+                    let Some(entry) = self.finish_bg_job(&job) else {
+                        continue;
+                    };
                     match result {
                         Ok(map) => {
                             self.measured_cpu_pct = map;
                             self.set_status("Measured per-track CPU");
                         }
-                        Err(err) => {
-                            self.set_error(format!("CPU measurement failed: {err}"));
-                        }
+                        Err(err) => self.report_bg_job_error(
+                            Some(job),
+                            entry.kind,
+                            format!("CPU measurement failed: {err}"),
+                        ),
                     }
                 }
                 BgCompletion::AbxReady {
+                    job,
                     request_ulid,
                     offset_secs,
                     result,
                 } => {
-                    self.active_bg_job = None;
-                    self.abx.rendering = false;
+                    let Some(entry) = self.finish_bg_job(&job) else {
+                        continue;
+                    };
                     self.abx.active_request_ulid = request_ulid;
                     match result {
                         Ok(clips) => self.install_abx_clips(clips, offset_secs),
@@ -2800,62 +3026,68 @@ impl DeskState {
                             self.abx.clips_loaded = false;
                             self.abx.compare_active = false;
                             self.abx.disabled_reason = Some(err.clone());
-                            self.set_error(err);
+                            self.report_bg_job_error(Some(job), entry.kind, err);
                         }
                     }
                 }
                 BgCompletion::AuditionEvaluated { key, result } => {
                     self.install_audition(key, result);
                 }
-                BgCompletion::VocalsSynthesized {
-                    source_generation,
-                    result,
-                } => {
-                    self.synthesizing_vocals = false;
+                BgCompletion::VocalsSynthesized { job, result } => {
+                    let Some(entry) = self.finish_bg_job(&job) else {
+                        continue;
+                    };
                     match result {
                         Ok(done) => {
-                            let count = done.count;
-                            if source_generation == self.source_generation {
-                                self.vocals = done.vocals;
-                                self.sync_live_bindings();
-                                if let Some(eng) = &self.services.engine {
-                                    eng.send(EngineCmd::LoadWorkspace(done.engine_copy, None));
-                                }
-                            } else {
-                                // The source changed while synthesizing: what the thread
-                                // prepared is for the earlier source, so read the vocals of
-                                // the one shown now (its install already loaded the engine).
-                                self.vocals = extract_vocals(&self.workspace, &self.topology);
-                                self.sync_live_bindings();
+                            self.vocals = done.vocals;
+                            self.sync_live_bindings();
+                            if self.services.engine.is_some() {
+                                self.pending_vocal_audio = Some(done.engine_copy);
                             }
-                            if count > 0 {
-                                self.set_status(format!("Synthesized {count} vocal track(s)"));
+                            if done.count > 0 {
+                                self.set_status(format!(
+                                    "Synthesized {} vocal track(s)",
+                                    done.count
+                                ));
                             } else {
                                 self.set_status("Vocal synthesis up to date");
                             }
                         }
-                        Err(err) => {
-                            self.set_error(format!("Vocal synthesis failed: {err}"));
-                        }
+                        Err(err) => self.report_bg_job_error(
+                            Some(job),
+                            entry.kind,
+                            format!("Vocal synthesis failed: {err}"),
+                        ),
                     }
                 }
             }
         }
-        if self.loading_piece_label.is_none()
-            && self.engine_loading_piece.is_some()
-            && self
-                .services
-                .engine
-                .as_ref()
-                .is_some_and(|e| !e.is_load_pending())
-            && let Some(ready_name) = self.engine_loading_piece.take()
+        if let (Some(seq), Some(engine)) = (self.loading_seq, self.services.engine.as_ref())
+            && (engine.loaded_seq() >= seq || engine.latest_load_seq() > seq)
         {
+            self.loading_seq = None;
+            self.push_live_mix();
             changed = true;
-            if std::mem::take(&mut self.play_when_ready) {
-                self.play();
-            } else {
-                self.set_status(format!("Ready · {ready_name}"));
+            if let Some(label) = self.engine_loading_piece.take() {
+                if self.loading_piece_label.is_none() {
+                    self.finish_switch_load();
+                    if !self.playing {
+                        self.set_status(format!("Ready · {label}"));
+                    }
+                }
             }
+        }
+        if self.loading_seq.is_none()
+            && self.audition.loading_seq.is_none()
+            && let (Some(engine), Some(workspace)) =
+                (&self.services.engine, self.pending_vocal_audio.take())
+        {
+            let mix = compute_live_mix_state(&self.topology, &self.strips);
+            self.loading_seq =
+                Some(engine.load_workspace_with_mix(workspace, SwapMode::Gapless, Some(mix)));
+            self.audition.playing = AuditionGraph::Source;
+            self.audition.requested = None;
+            changed = true;
         }
         changed
     }
@@ -2870,7 +3102,6 @@ impl DeskState {
             self.set_status("No vocal tracks in this piece");
             return;
         }
-        self.synthesizing_vocals = true;
         self.set_status(if fresh {
             "Re-synthesizing vocal tracks…"
         } else {
@@ -2878,34 +3109,31 @@ impl DeskState {
         });
         let ws = self.workspace.clone();
         let topology = self.topology.clone();
-        let source_generation = self.source_generation;
-        let tx = self.services.bg_jobs.tx.clone();
-        let waker = self.services.waker.clone();
-        std::thread::Builder::new()
-            .name("mz-desk-vocals".into())
-            .spawn(move || {
-                let result = synthesize_workspace_vocals_offline(&ws, DEFAULT_SAMPLE_RATE, fresh)
-                    .map_err(|e| e.to_string())
-                    .map(|count| SynthesizedVocals {
-                        count,
-                        // The phrase cache changed: read its status here, not on the UI thread.
-                        vocals: extract_vocals(&ws, &topology),
-                        engine_copy: Box::new(ws),
-                    });
-                let _ = tx.send(BgCompletion::VocalsSynthesized {
-                    source_generation,
-                    result,
-                });
-                if let Some(w) = &waker.0 {
-                    w();
-                }
-            })
-            .ok();
+        let job = self.register_bg_job(BgJobKind::Vocals, "Synthesizing vocals".into());
+        self.synthesizing_vocals = true;
+        self.spawn_bg_job(
+            job,
+            "mz-desk-vocals",
+            move |entry| {
+                let count = synthesize_workspace_vocals_offline(
+                    &ws,
+                    DEFAULT_SAMPLE_RATE,
+                    fresh,
+                    &entry.cancel,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(SynthesizedVocals {
+                    count,
+                    vocals: extract_vocals(&ws, &topology),
+                    engine_copy: Box::new(ws),
+                })
+            },
+            |job, result| BgCompletion::VocalsSynthesized { job, result },
+        );
     }
 
-    /// Hot-swap a compiled workspace.
-    /// - `switching_piece == true`: resets mute/solo/gain/pan/loop/zoom/drafts cleanly.
-    /// - `switching_piece == false` (same-piece reload): preserves mute/solo/gain/pan & dirty sketch drafts!
+    /// Install a compiled workspace with the current transport and mix context
+    /// when the source targets are compatible.
     pub fn apply_workspace_hot(
         &mut self,
         ws: CompiledWorkspace,
@@ -2938,18 +3166,47 @@ impl DeskState {
             strips: mut new_strips,
             drum_tracks: new_drum_tracks,
             clips: new_clips,
+            timeline_clips_by_track,
+            bus_groups,
             contours: new_contours,
             pitch_ranges: new_pitch_ranges,
             automation_lanes: new_auto_lanes,
             vocals: new_vocals,
             stamp,
         } = prepared;
+        self.clear_compile_error();
+        self.clear_audition_banner();
+        self.pending_vocal_audio = None;
+        let keep_context = !reset_playhead;
+        let selected_track_id = self
+            .topology
+            .tracks
+            .get(self.selected_track)
+            .map(|t| t.track_id.clone());
+        let selected_tracks: Vec<_> = self
+            .selection
+            .tracks
+            .iter()
+            .filter_map(|&idx| self.topology.tracks.get(idx).map(|t| t.track_id.clone()))
+            .collect();
+        let selected_device = self.selected_flow_node.and_then(|node| {
+            self.topology
+                .devices
+                .iter()
+                .find(|device| device.node_id == node)
+                .map(|device| device.path.clone())
+        });
         let prev_tick = if reset_playhead {
             ScoreTick::ZERO
         } else {
-            self.switch_origin
-                .filter(|_| switching_piece)
-                .map(|origin| origin.tick)
+            let live_tick = self
+                .services
+                .engine
+                .as_ref()
+                .filter(|_| self.playing)
+                .map(|engine| ScoreTick(engine.telemetry().current_tick));
+            live_tick
+                .or_else(|| self.switch_origin.map(|origin| origin.tick))
                 .unwrap_or_else(|| self.playhead_tick())
                 .min(
                     topo.spine
@@ -2959,7 +3216,7 @@ impl DeskState {
                         .unwrap_or(ScoreTick::ZERO),
                 )
         };
-        if !switching_piece {
+        if !switching_piece || keep_context {
             // Preserve live mix overrides (mute/solo, and a fader or pan moved away from
             // its source value) across same-piece reloads; an untouched fader or pan follows
             // the new source value. A knob with a pending edit keeps the staged value.
@@ -2976,6 +3233,9 @@ impl DeskState {
                 {
                     ns.mute = old.mute;
                     ns.solo = old.solo;
+                    if switching_piece {
+                        continue;
+                    }
                     let installed = |param: &str, shown: f32| {
                         self.source_values_before_refresh
                             .get(&(old.id.clone(), param.to_owned()))
@@ -3014,43 +3274,88 @@ impl DeskState {
         self.workspace = ws;
         self.active_spine = local_spine;
         self.topology = topo;
+        for (track, strip) in self.topology.tracks.iter_mut().zip(&new_strips) {
+            track.solo = strip.solo;
+        }
+        if !switching_piece {
+            let unfinished_freezes: Vec<_> = self
+                .bg_jobs
+                .values()
+                .filter_map(|job| {
+                    if let BgJobKind::Freeze(track) = &job.kind {
+                        Some(track.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            self.cancel_all_bg_jobs();
+            for track in unfinished_freezes {
+                self.freeze_states.insert(track, FreezeStatus::OutOfDate);
+            }
+        }
         self.source_generation = self.source_generation.wrapping_add(1);
         // The engine is sent this source below; pending records are evaluated against it
         // again by `sync_audition` at the end.
         self.audition.playing = AuditionGraph::Source;
         self.audition.loading = None;
+        self.audition.loading_seq = None;
         self.strips = new_strips;
         self.drum_tracks = new_drum_tracks;
         self.vocals = new_vocals;
         self.timeline_clips = new_clips;
+        self.timeline_clips_by_track = timeline_clips_by_track;
+        self.bus_groups = bus_groups;
+        self.refresh_bus_group_mix();
         self.clip_contours = new_contours;
         self.track_pitch_ranges = new_pitch_ranges;
         self.automation_lanes = new_auto_lanes;
         self.live.ensure_strip_count(self.strips.len());
         self.pending_workspace = None;
-        self.error_banner = None;
 
         if switching_piece {
-            self.switch_origin = None;
-            self.selected_track = self
-                .topology
-                .tracks
-                .iter()
-                .position(|t| t.part_id.is_some())
+            let find_track = |id: &str| self.topology.tracks.iter().position(|t| t.track_id == id);
+            self.selected_track = selected_track_id
+                .as_deref()
+                .filter(|_| keep_context)
+                .and_then(find_track)
+                .or_else(|| {
+                    self.topology
+                        .tracks
+                        .iter()
+                        .position(|t| t.part_id.is_some())
+                })
                 .unwrap_or(0);
-            self.selected_flow_node = None;
+            self.selected_flow_node = if keep_context {
+                selected_device.as_ref().and_then(|path| {
+                    self.topology
+                        .devices
+                        .iter()
+                        .find(|device| device.path == *path)
+                        .map(|device| device.node_id)
+                })
+            } else {
+                None
+            };
             self.hovered_flow_node = None;
             if reset_playhead {
                 self.looping = false;
                 self.loop_span = None;
                 self.camera = ArrangementCamera::default();
                 self.follow_paused_by_scroll = false;
+                self.selection.bars = None;
             }
-            self.selection = Selection {
-                tracks: vec![self.selected_track],
-                bars: None,
+            self.selection.tracks = if keep_context {
+                selected_tracks
+                    .iter()
+                    .filter_map(|id| find_track(id))
+                    .collect()
+            } else {
+                Vec::new()
             };
-            self.sketch_drafts.clear();
+            if self.selection.tracks.is_empty() {
+                self.selection.tracks.push(self.selected_track);
+            }
             self.sketch_view.pinned_notice = None;
             self.shell.flow_drill = FlowDrill::Piece;
             self.node_cpu_pct.clear();
@@ -3067,7 +3372,7 @@ impl DeskState {
                 self.compile_target_path.as_deref(),
             );
             self.shell.source_focus_line = None;
-            if let Some(mem) = self.bus_collapse_memory.get(&self.topology.piece_name) {
+            if let Some(mem) = self.bus_collapse_memory.get(&self.compile_target_path) {
                 self.collapsed_buses = mem.clone();
             } else {
                 self.collapsed_buses.clear();
@@ -3085,7 +3390,7 @@ impl DeskState {
             }
             self.lane_heights = self
                 .lane_heights_memory
-                .get(&self.topology.piece_name)
+                .get(&self.compile_target_path)
                 .cloned()
                 .unwrap_or_default();
             self.sketch_view.camera = ArrangementCamera::default();
@@ -3138,25 +3443,20 @@ impl DeskState {
         self.sync_keyboard_to_playhead();
 
         if let Some(eng) = &self.services.engine {
-            if switching_piece {
-                eng.send(EngineCmd::SetRenderPlayback(None));
-                eng.send(EngineCmd::SetAbxCompareActive(false));
-            }
-            eng.send(EngineCmd::LoadWorkspace(
-                engine_copy,
-                (switching_piece || reset_playhead).then_some(prev_tick),
-            ));
-            if switching_piece {
-                self.engine_loading_piece = Some(self.topology.piece_name.clone());
+            let mode = if reset_playhead || (switching_piece && !self.playing) {
+                SwapMode::Seek(prev_tick)
+            } else {
+                SwapMode::Gapless
+            };
+            let mix = compute_live_mix_state(&self.topology, &self.strips);
+            let seq = eng.load_workspace_with_mix(engine_copy, mode, Some(mix));
+            self.loading_seq = Some(seq);
+            if switching_piece || self.engine_loading_piece.is_some() {
+                self.engine_loading_piece =
+                    Some(self.target_label(self.compile_target_path.as_deref()));
             }
             eng.send(EngineCmd::SetLooping(self.looping));
             eng.send(EngineCmd::SetLoop(self.loop_span));
-            let mix = compute_live_mix_state(self.mix_reference_topology(), &self.strips);
-            eng.send(EngineCmd::SetAllMix {
-                overrides: mix.overrides,
-                muted_edges: mix.muted_edges,
-            });
-            self.sync_score_muted_nodes();
         }
 
         self.set_status(status);
@@ -3178,8 +3478,9 @@ impl DeskState {
     // ---- Transport & Navigation ----
 
     pub fn play(&mut self) {
-        if let Some((target, _)) = self.piece_loading_summary() {
-            self.resume_compatible = false;
+        if !self.is_compatible_switch
+            && let Some((target, _)) = self.piece_loading_summary()
+        {
             self.play_when_ready = true;
             if let Some(origin) = &mut self.switch_origin {
                 origin.playing = true;
@@ -3211,10 +3512,11 @@ impl DeskState {
     }
 
     pub fn pause(&mut self) {
+        let tick = self.playhead_tick();
         if let Some(origin) = &mut self.switch_origin {
             origin.playing = false;
+            origin.tick = tick;
         }
-        self.resume_compatible = false;
         self.play_when_ready = false;
         self.playing = false;
         self.telemetry.playing = 0;
@@ -3225,12 +3527,13 @@ impl DeskState {
     }
 
     pub fn toggle_play(&mut self) {
-        if let Some((target, _)) = self.piece_loading_summary() {
+        if !self.is_compatible_switch
+            && let Some((target, _)) = self.piece_loading_summary()
+        {
             self.play_when_ready = !self.play_when_ready;
             if let Some(origin) = &mut self.switch_origin {
                 origin.playing = self.play_when_ready;
             }
-            self.resume_compatible = false;
             self.set_status(if self.play_when_ready {
                 format!("Queued to play {target} as soon as it's ready…")
             } else {
@@ -3247,6 +3550,9 @@ impl DeskState {
 
     pub fn seek_to_tick(&mut self, tick: ScoreTick) {
         let clamped = ScoreTick(tick.0.clamp(0, self.total_ticks().0));
+        if let Some(origin) = &mut self.switch_origin {
+            origin.tick = clamped;
+        }
         let secs = self.topology.spine.ticks_to_seconds(clamped).0;
         self.telemetry.current_tick = clamped.0;
         self.telemetry.current_frame = (secs
@@ -3453,20 +3759,20 @@ impl DeskState {
         let h = height.clamp(28.0, 180.0).round();
         self.lane_heights.insert(key.into(), h);
         self.lane_heights_memory
-            .insert(self.topology.piece_name.clone(), self.lane_heights.clone());
+            .insert(self.compile_target_path.clone(), self.lane_heights.clone());
     }
 
     pub fn reset_lane_height(&mut self, key: &str) {
         self.lane_heights.remove(key);
         self.lane_heights_memory
-            .insert(self.topology.piece_name.clone(), self.lane_heights.clone());
+            .insert(self.compile_target_path.clone(), self.lane_heights.clone());
     }
 
     pub fn reset_all_lane_heights(&mut self) {
         if !self.lane_heights.is_empty() {
             self.lane_heights.clear();
             self.lane_heights_memory
-                .insert(self.topology.piece_name.clone(), self.lane_heights.clone());
+                .insert(self.compile_target_path.clone(), self.lane_heights.clone());
         }
     }
 
@@ -3604,47 +3910,41 @@ impl DeskState {
 
     // ---- Bus Grouping ----
 
-    pub fn bus_groups(&self) -> Vec<BusGroup> {
-        let mut order: Vec<String> = Vec::new();
-        let mut by_bus: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (ti, tr) in self.topology.tracks.iter().enumerate() {
-            if !by_bus.contains_key(&tr.output_bus) {
-                order.push(tr.output_bus.clone());
-            }
-            by_bus.entry(tr.output_bus.clone()).or_default().push(ti);
-        }
-        order
-            .into_iter()
-            .enumerate()
-            .map(|(color_idx, bus_id)| {
-                let track_indices = by_bus.remove(&bus_id).unwrap_or_default();
-                let bus_strip_idx = self
-                    .strips
+    pub fn bus_groups(&self) -> &[BusGroup] {
+        &self.bus_groups
+    }
+
+    fn refresh_bus_group_mix(&mut self) {
+        for group in &mut self.bus_groups {
+            if let Some(bus) = group.bus_strip_idx.and_then(|idx| self.strips.get(idx)) {
+                group.mute = bus.mute;
+                group.solo = bus.solo;
+            } else {
+                group.mute = group
+                    .track_indices
                     .iter()
-                    .position(|st| st.is_bus && st.id == bus_id);
-                let (mute, solo) = if let Some(bi) = bus_strip_idx {
-                    (self.strips[bi].mute, self.strips[bi].solo)
-                } else {
-                    let all_mute = !track_indices.is_empty()
-                        && track_indices
-                            .iter()
-                            .all(|&ti| self.strips.get(ti).is_some_and(|s| s.mute));
-                    let any_solo = track_indices
-                        .iter()
-                        .any(|&ti| self.strips.get(ti).is_some_and(|s| s.solo));
-                    (all_mute, any_solo)
-                };
-                BusGroup {
-                    display_name: theme::humanize_bus_name(&bus_id),
-                    bus_id,
-                    bus_strip_idx,
-                    track_indices,
-                    color_idx,
-                    mute,
-                    solo,
-                }
-            })
-            .collect()
+                    .all(|&idx| self.strips.get(idx).is_some_and(|strip| strip.mute));
+                group.solo = group
+                    .track_indices
+                    .iter()
+                    .any(|&idx| self.strips.get(idx).is_some_and(|strip| strip.solo));
+            }
+        }
+    }
+
+    pub fn timeline_clips_for_tracks<'a>(
+        &'a self,
+        tracks: &'a [usize],
+    ) -> impl Iterator<Item = &'a TimelineClip> + Clone {
+        tracks
+            .iter()
+            .flat_map(|&track| self.timeline_clips_for_track(track))
+    }
+
+    pub fn timeline_clips_for_track(&self, track: usize) -> &[TimelineClip] {
+        self.timeline_clips_by_track
+            .get(track)
+            .map_or(&[], |range| &self.timeline_clips[range.clone()])
     }
 
     pub fn toggle_bus_collapsed(&mut self, bus_id: &str) {
@@ -3654,7 +3954,7 @@ impl DeskState {
             self.collapsed_buses.insert(bus_id.to_owned());
         }
         self.bus_collapse_memory.insert(
-            self.topology.piece_name.clone(),
+            self.compile_target_path.clone(),
             self.collapsed_buses.clone(),
         );
     }
@@ -3749,10 +4049,8 @@ impl DeskState {
         at: ScoreTick,
         midi: f64,
     ) -> Option<&[NoteContourPt]> {
-        let clip = self.timeline_clips.iter().find(|c| {
-            c.track_index == track_idx
-                && (c.start.0 - at.0).abs() <= CANONICAL_PPQ / 64
-                && (c.midi as f64 - midi).abs() < 0.6
+        let clip = self.timeline_clips_for_track(track_idx).iter().find(|c| {
+            (c.start.0 - at.0).abs() <= CANONICAL_PPQ / 64 && (c.midi as f64 - midi).abs() < 0.6
         })?;
         let idx = clip.contour_idx? as usize;
         self.clip_contours.get(idx).map(Vec::as_slice)
@@ -3783,6 +4081,7 @@ impl DeskState {
                 st.mute = any_unmuted;
             }
         }
+        self.refresh_bus_group_mix();
         self.push_live_mix();
         self.set_status(format!(
             "{} {}",
@@ -3818,6 +4117,7 @@ impl DeskState {
                 tr.solo = any_unsoloed;
             }
         }
+        self.refresh_bus_group_mix();
         self.push_live_mix();
         self.set_status(format!(
             "{} {}",
@@ -3867,13 +4167,17 @@ impl DeskState {
         (added, removed)
     }
 
+    fn sketch_draft_key(&self, roll: &SketchRoll) -> SketchDraftKey {
+        SketchDraftKey {
+            target: self.compile_target_path.clone(),
+            part_id: roll.part_id.clone(),
+            span: roll.span,
+        }
+    }
+
     fn save_current_sketch_draft_if_dirty(&mut self) {
         if self.is_sketch_dirty() && self.sketch_view.empty_reason.is_none() {
-            let key = (
-                self.sketch.part_id.clone(),
-                self.sketch.span.start.0,
-                self.sketch.span.end.0,
-            );
+            let key = self.sketch_draft_key(&self.sketch);
             self.sketch_drafts.insert(key, self.sketch.clone());
         }
     }
@@ -3926,11 +4230,7 @@ impl DeskState {
             )
         };
 
-        let key = (
-            built.roll.part_id.clone(),
-            built.roll.span.start.0,
-            built.roll.span.end.0,
-        );
+        let key = self.sketch_draft_key(&built.roll);
         self.sketch_baseline_notes = built.roll.notes.clone();
         if let Some(saved) = self.sketch_drafts.get(&key).cloned() {
             self.sketch = saved;
@@ -4022,11 +4322,7 @@ impl DeskState {
         self.save_current_sketch_draft_if_dirty();
         let built =
             build_sketch_exact_span(&self.workspace, &self.topology, self.selected_track, exact);
-        let key = (
-            built.roll.part_id.clone(),
-            built.roll.span.start.0,
-            built.roll.span.end.0,
-        );
+        let key = self.sketch_draft_key(&built.roll);
         self.sketch_baseline_notes = built.roll.notes.clone();
         if let Some(saved) = self.sketch_drafts.get(&key).cloned() {
             self.sketch = saved;
@@ -4314,11 +4610,7 @@ impl DeskState {
     }
 
     pub fn discard_sketch_draft(&mut self) {
-        let key = (
-            self.sketch.part_id.clone(),
-            self.sketch.span.start.0,
-            self.sketch.span.end.0,
-        );
+        let key = self.sketch_draft_key(&self.sketch);
         self.sketch_drafts.remove(&key);
         self.sketch.notes = self.sketch_baseline_notes.clone();
         self.sketch_view.pinned_notice = None;
@@ -4355,7 +4647,9 @@ impl DeskState {
     // ---- Live Mixer, Safe Relative Drag, & 1-Record-Per-Control Persistence ----
 
     pub fn push_live_mix(&self) {
-        if let Some(eng) = &self.services.engine {
+        if self.loading_seq.is_none()
+            && let Some(eng) = &self.services.engine
+        {
             let mix = compute_live_mix_state(self.mix_reference_topology(), &self.strips);
             eng.send(EngineCmd::SetAllMix {
                 overrides: mix.overrides,
@@ -4370,6 +4664,7 @@ impl DeskState {
             st.mute = !st.mute;
             let mute = st.mute;
             let id = st.id.clone();
+            self.refresh_bus_group_mix();
             self.push_live_mix();
             self.set_status(format!("{id} {}", if mute { "muted" } else { "unmuted" }));
         }
@@ -4385,6 +4680,7 @@ impl DeskState {
             {
                 tr.solo = solo;
             }
+            self.refresh_bus_group_mix();
             self.push_live_mix();
             self.set_status(format!("{id} {}", if solo { "soloed" } else { "unsoloed" }));
         }
@@ -4641,11 +4937,7 @@ impl DeskState {
             },
             None,
         );
-        let key = (
-            self.sketch.part_id.clone(),
-            self.sketch.span.start.0,
-            self.sketch.span.end.0,
-        );
+        let key = self.sketch_draft_key(&self.sketch);
         self.sketch_drafts.remove(&key);
         self.sketch_baseline_notes = self.sketch.notes.clone();
         self.sketch_view.pinned_notice = None;
@@ -4705,10 +4997,130 @@ impl DeskState {
             .unwrap_or(FreezeStatus::Live)
     }
 
-    pub fn cancel_active_bg_job(&mut self) {
-        if let Some(job) = self.active_bg_job.take() {
-            job.cancel.store(true, Ordering::Relaxed);
+    pub fn active_bg_job(&self) -> Option<&BgJobEntry> {
+        self.bg_jobs.last_key_value().map(|(_, job)| job)
+    }
+
+    pub(crate) fn register_bg_job(&mut self, kind: BgJobKind, label: String) -> BgJobEntry {
+        self.cancel_bg_job_kind(&kind);
+        self.next_bg_job_id += 1;
+        let job = BgJobEntry {
+            stamp: BgJobStamp {
+                job_id: self.next_bg_job_id,
+                target: self.compile_target_path.clone(),
+                source_generation: self.source_generation,
+            },
+            kind,
+            label,
+            progress_pct: Arc::new(AtomicU8::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        self.bg_jobs.insert(job.stamp.job_id, job.clone());
+        job
+    }
+
+    fn spawn_bg_job<T: Send + 'static>(
+        &mut self,
+        job: BgJobEntry,
+        name: &str,
+        work: impl FnOnce(&BgJobEntry) -> Result<T, String> + Send + 'static,
+        completion: impl FnOnce(BgJobStamp, Result<T, String>) -> BgCompletion + Send + 'static,
+    ) {
+        let tx = self.services.bg_jobs.sender();
+        let waker = self.services.waker.0.clone();
+        let stamp = job.stamp.clone();
+        let kind = job.kind.clone();
+        let spawned = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                if job.cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&job)))
+                    .unwrap_or_else(|_| Err("background worker panicked".into()));
+                if !job.cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(completion(job.stamp, result));
+                    if let Some(wake) = waker {
+                        wake();
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            self.cancel_bg_job(stamp.job_id);
+            self.report_bg_job_error(Some(stamp), kind, err.to_string());
         }
+    }
+
+    fn report_bg_job_error(&mut self, job: Option<BgJobStamp>, kind: BgJobKind, message: String) {
+        self.set_error(&message);
+        self.bg_job_errors.push(BgJobError { job, kind, message });
+    }
+
+    fn finish_bg_job(&mut self, stamp: &BgJobStamp) -> Option<BgJobEntry> {
+        if self.compile_target_path != stamp.target
+            || self.source_generation != stamp.source_generation
+        {
+            return None;
+        }
+        let entry = self.bg_jobs.get(&stamp.job_id)?;
+        if entry.stamp != *stamp || entry.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let entry = self.bg_jobs.remove(&stamp.job_id)?;
+        self.clear_bg_job_activity(&entry.kind);
+        Some(entry)
+    }
+
+    fn clear_bg_job_activity(&mut self, kind: &BgJobKind) {
+        match kind {
+            BgJobKind::Abx => self.abx.rendering = false,
+            BgJobKind::Vocals => self.synthesizing_vocals = false,
+            _ => {}
+        }
+    }
+
+    fn cancel_bg_job_kind(&mut self, kind: &BgJobKind) {
+        if let Some((&id, _)) = self.bg_jobs.iter().find(|(_, job)| job.kind == *kind) {
+            self.cancel_bg_job(id);
+        }
+    }
+
+    pub fn cancel_bg_job(&mut self, id: BgJobId) {
+        if let Some(job) = self.bg_jobs.remove(&id) {
+            job.cancel.store(true, Ordering::Relaxed);
+            self.clear_bg_job_activity(&job.kind);
+            if let BgJobKind::Freeze(track) = job.kind {
+                self.freeze_states.insert(track, FreezeStatus::Live);
+            }
+        }
+    }
+
+    fn cancel_all_bg_jobs(&mut self) {
+        while let Some((&id, _)) = self.bg_jobs.first_key_value() {
+            self.cancel_bg_job(id);
+        }
+    }
+
+    pub fn cancel_active_bg_job(&mut self) {
+        if let Some(job) = self.active_bg_job() {
+            self.cancel_bg_job(job.stamp.job_id);
+        }
+    }
+
+    fn poll_freeze_progress(&mut self) -> bool {
+        let mut changed = false;
+        for job in self.bg_jobs.values() {
+            if let BgJobKind::Freeze(track) = &job.kind
+                && let Some(status) = self.freeze_states.get_mut(track)
+            {
+                let pct = job.progress_pct.load(Ordering::Relaxed);
+                if pct > 0 && *status != FreezeStatus::Freezing(pct) {
+                    *status = FreezeStatus::Freezing(pct);
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     pub fn toggle_freeze_track(&mut self, strip_idx: usize) {
@@ -4729,9 +5141,7 @@ impl DeskState {
                 self.set_status(format!("Unfroze {}", strip.id));
             }
             FreezeStatus::Freezing(_) | FreezeStatus::Queued => {
-                self.cancel_active_bg_job();
-                self.freeze_states
-                    .insert(strip.id.clone(), FreezeStatus::Live);
+                self.cancel_bg_job_kind(&BgJobKind::Freeze(strip.id.clone()));
                 self.set_status(format!("Cancelled freeze for {}", strip.id));
             }
             FreezeStatus::Live | FreezeStatus::OutOfDate | FreezeStatus::Failed(_) => {
@@ -4741,71 +5151,68 @@ impl DeskState {
     }
 
     pub fn start_freeze_track(&mut self, track_id: String, out_node: NodeId) {
-        let progress = Arc::new(AtomicU8::new(1));
-        let cancel = Arc::new(AtomicBool::new(false));
+        let job = self.register_bg_job(
+            BgJobKind::Freeze(track_id.clone()),
+            format!("Freezing {track_id}"),
+        );
         self.freeze_states
-            .insert(track_id.clone(), FreezeStatus::Freezing(1));
-        self.active_bg_job = Some(BgJobProgress {
-            label: format!("Freezing {track_id}"),
-            progress_pct: progress.clone(),
-            cancel: cancel.clone(),
-        });
+            .insert(track_id.clone(), FreezeStatus::Queued);
         let ws = self.workspace.clone();
         let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
-        let tx = self.services.bg_jobs.sender();
-        let waker = self.services.waker.0.clone();
-        let tid = track_id.clone();
         let daemon = self.services.daemon.clone();
-        let _ = std::thread::Builder::new()
-            .name(format!("mz-freeze-{tid}"))
-            .spawn(move || {
-                // The saved piece renders in a daemon worker: a crashing plugin ends it, not
-                // the desk.
+        let tid = track_id.clone();
+        self.set_status(format!("Freezing {track_id} in background…"));
+        self.spawn_bg_job(
+            job,
+            "mz-freeze",
+            move |entry| {
+                entry.progress_pct.store(1, Ordering::Relaxed);
                 let request = muz_render::RenderRequest::full()
                     .stems(muz_render::Selection::Only([tid.clone()].into()));
-                let res =
-                    match daemon_render(daemon.as_ref(), &ws, &request, sr, &cancel, &progress) {
-                        Some(rendered) => rendered.map(|mut output| {
-                            progress.store(100, Ordering::Relaxed);
-                            Arc::new(output.stems.remove(&tid).unwrap_or_default())
-                        }),
-                        None => render_track_stem_offline(&ws, &tid, sr, &cancel, &progress),
+                match daemon_render(
+                    daemon.as_ref(),
+                    &ws,
+                    &request,
+                    sr,
+                    &entry.cancel,
+                    &entry.progress_pct,
+                ) {
+                    Some(rendered) => rendered
+                        .map(|mut output| Arc::new(output.stems.remove(&tid).unwrap_or_default())),
+                    None => {
+                        render_track_stem_offline(&ws, &tid, sr, &entry.cancel, &entry.progress_pct)
                     }
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(BgCompletion::FreezeDone {
-                    track_id: tid,
-                    out_node,
-                    result: res,
-                });
-                if let Some(w) = waker {
-                    w();
                 }
-            });
-        self.set_status(format!("Freezing {track_id} in background…"));
+                .map_err(|e| e.to_string())
+            },
+            move |job, result| BgCompletion::FreezeDone {
+                job,
+                track_id,
+                out_node,
+                result,
+            },
+        );
     }
 
     pub fn start_measure_cpu(&mut self) {
         let ws = self.workspace.clone();
         let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
-        let tx = self.services.bg_jobs.sender();
-        let waker = self.services.waker.0.clone();
-        let progress = Arc::new(AtomicU8::new(20));
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.active_bg_job = Some(BgJobProgress {
-            label: "Measuring CPU".into(),
-            progress_pct: progress,
-            cancel,
-        });
-        let _ = std::thread::Builder::new()
-            .name("mz-measure-cpu".into())
-            .spawn(move || {
-                let res = measure_piece_cpu_offline(&ws, sr).map_err(|e| e.to_string());
-                let _ = tx.send(BgCompletion::CpuMeasured { result: res });
-                if let Some(w) = waker {
-                    w();
-                }
-            });
+        let job = self.register_bg_job(BgJobKind::MeasureCpu, "Measuring CPU".into());
         self.set_status("Measuring per-track CPU…");
+        self.spawn_bg_job(
+            job,
+            "mz-measure-cpu",
+            move |entry| {
+                crate::engine::measure_piece_cpu_monitored(
+                    &ws,
+                    sr,
+                    &entry.cancel,
+                    &entry.progress_pct,
+                )
+                .map_err(|e| e.to_string())
+            },
+            |job, result| BgCompletion::CpuMeasured { job, result },
+        );
     }
 
     pub fn start_render_and_play(&mut self) {
@@ -4813,47 +5220,53 @@ impl DeskState {
             self.stop_render_and_play();
             return;
         }
-        let progress = Arc::new(AtomicU8::new(1));
-        let cancel = Arc::new(AtomicBool::new(false));
         let rev = self.revision;
-        let piece = self.topology.piece_name.clone();
-        self.active_bg_job = Some(BgJobProgress {
-            label: format!("Rendering {piece}"),
-            progress_pct: progress.clone(),
-            cancel: cancel.clone(),
-        });
+        let job = self.register_bg_job(
+            BgJobKind::RenderPlay,
+            format!("Rendering {}", self.topology.piece_name),
+        );
         let ws = self.workspace.clone();
         let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
-        let tx = self.services.bg_jobs.sender();
-        let waker = self.services.waker.0.clone();
         let daemon = self.services.daemon.clone();
-        let _ = std::thread::Builder::new()
-            .name("mz-render-play".into())
-            .spawn(move || {
+        self.set_status("Rendering audio copy in background…");
+        self.spawn_bg_job(
+            job,
+            "mz-render-play",
+            move |entry| {
                 let label = format!("Rendered copy (Revision {rev})");
                 let request = muz_render::RenderRequest::full();
-                let res =
-                    match daemon_render(daemon.as_ref(), &ws, &request, sr, &cancel, &progress) {
-                        Some(rendered) => rendered.map(|output| {
-                            progress.store(100, Ordering::Relaxed);
-                            let (l, r) = output.master;
-                            BounceClip::from_planar(label, &l, &r, sr)
-                        }),
-                        None => render_piece_bounce_offline(label, &ws, sr, &cancel, &progress),
-                    }
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(BgCompletion::RenderPlayDone {
-                    revision: rev,
-                    result: res,
-                });
-                if let Some(w) = waker {
-                    w();
+                match daemon_render(
+                    daemon.as_ref(),
+                    &ws,
+                    &request,
+                    sr,
+                    &entry.cancel,
+                    &entry.progress_pct,
+                ) {
+                    Some(rendered) => rendered.map(|output| {
+                        let (l, r) = output.master;
+                        BounceClip::from_planar(label, &l, &r, sr)
+                    }),
+                    None => render_piece_bounce_offline(
+                        label,
+                        &ws,
+                        sr,
+                        &entry.cancel,
+                        &entry.progress_pct,
+                    ),
                 }
-            });
-        self.set_status("Rendering audio copy in background…");
+                .map_err(|e| e.to_string())
+            },
+            move |job, result| BgCompletion::RenderPlayDone {
+                job,
+                revision: rev,
+                result,
+            },
+        );
     }
 
     pub fn stop_render_and_play(&mut self) {
+        self.cancel_bg_job_kind(&BgJobKind::RenderPlay);
         self.render_play_active = false;
         self.render_play_revision = None;
         if let Some(eng) = &self.services.engine {
@@ -5036,6 +5449,7 @@ impl DeskState {
     pub fn load_abx_for_request(&mut self, req_idx: usize) {
         match self.request_audio_status(req_idx) {
             Err(reason) => {
+                self.cancel_bg_job_kind(&BgJobKind::Abx);
                 self.abx.disabled_reason = Some(reason.clone());
                 self.abx.clips_loaded = false;
                 self.abx.compare_active = false;
@@ -5043,46 +5457,44 @@ impl DeskState {
             }
             Ok(files) => {
                 let req_ulid = self.requests[req_idx].ulid.clone();
+                let job =
+                    self.register_bg_job(BgJobKind::Abx, "Loading A/B/X candidate audio".into());
                 self.abx.disabled_reason = None;
                 self.abx.rendering = true;
                 self.abx.active_request_ulid = Some(req_ulid.clone());
-                let tx = self.services.bg_jobs.sender();
-                let waker = self.services.waker.0.clone();
                 let offset_secs = self
                     .review
                     .note_scope_bars
-                    .map(|sp| self.topology.spine.ticks_to_seconds(sp.start).0)
+                    .map(|span| self.topology.spine.ticks_to_seconds(span.start).0)
                     .unwrap_or(0.0);
-                let _ = std::thread::Builder::new()
-                    .name("mz-abx-load".into())
-                    .spawn(move || {
-                        let mut loaded = Vec::new();
-                        for (lbl, path) in files {
-                            match BounceClip::load_file(&lbl, &path) {
-                                Ok(c) => loaded.push(c),
-                                Err(e) => {
-                                    let _ = tx.send(BgCompletion::AbxReady {
-                                        request_ulid: Some(req_ulid),
-                                        offset_secs,
-                                        result: Err(format!("Failed to load {lbl}: {e}")),
-                                    });
-                                    if let Some(w) = waker {
-                                        w();
-                                    }
-                                    return;
-                                }
-                            }
-                        }
-                        let _ = tx.send(BgCompletion::AbxReady {
-                            request_ulid: Some(req_ulid),
-                            offset_secs,
-                            result: Ok(loaded),
-                        });
-                        if let Some(w) = waker {
-                            w();
-                        }
-                    });
                 self.set_status("Loading A/B/X candidate audio…");
+                self.spawn_bg_job(
+                    job,
+                    "mz-abx-load",
+                    move |entry| {
+                        let count = files.len();
+                        let mut loaded = Vec::new();
+                        for (idx, (label, path)) in files.into_iter().enumerate() {
+                            if entry.cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            loaded.push(
+                                BounceClip::load_file(&label, &path)
+                                    .map_err(|err| format!("Failed to load {label}: {err}"))?,
+                            );
+                            entry
+                                .progress_pct
+                                .store(((idx + 1) * 100 / count) as u8, Ordering::Relaxed);
+                        }
+                        Ok(loaded)
+                    },
+                    move |job, result| BgCompletion::AbxReady {
+                        job,
+                        request_ulid: Some(req_ulid),
+                        offset_secs,
+                        result,
+                    },
+                );
             }
         }
     }
@@ -5108,70 +5520,69 @@ impl DeskState {
         let project_root = self.project_root.clone();
         let compile_target = self.compile_target_path.clone();
         let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
-        let tx = self.services.bg_jobs.sender();
-        let waker = self.services.waker.0.clone();
         let daemon = self.services.daemon.clone();
-
+        let job = self.register_bg_job(BgJobKind::Abx, "Rendering A/B comparison".into());
         self.abx.rendering = true;
         self.abx.disabled_reason = None;
-        let progress = Arc::new(AtomicU8::new(15));
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.active_bg_job = Some(BgJobProgress {
-            label: "Rendering A/B comparison".into(),
-            progress_pct: progress,
-            cancel,
-        });
-
-        let _ = std::thread::Builder::new()
-            .name("mz-abx-render".into())
-            .spawn(move || {
-                let res = (|| -> Result<Vec<BounceClip>, String> {
-                    // The saved source renders in a daemon worker; the pending edits exist only
-                    // in the desk, so B renders here.
-                    let request =
-                        span_clip_request(&ensure_renderable_topology(&ws_a).spine, span, sr);
-                    let unused = (AtomicBool::new(false), AtomicU8::new(0));
-                    let clip_a = match daemon_render(
-                        daemon.as_ref(),
-                        &ws_a,
-                        &request,
-                        sr,
-                        &unused.0,
-                        &unused.1,
-                    ) {
-                        Some(rendered) => rendered.map(|output| {
-                            let (l, r) = output.master;
-                            BounceClip::from_planar("Current source", &l, &r, sr)
-                        }),
-                        None => render_workspace_span_clip("Current source", &ws_a, span, sr),
-                    }
-                    .map_err(|e| format!("Failed rendering A: {e}"))?;
-                    // The same evaluation live audition plays and apply writes.
-                    let eval = evaluate_changes(
-                        &ws_a,
-                        &changes,
-                        project_root.as_deref(),
-                        compile_target.as_deref(),
-                    )
-                    .map_err(|e| format!("Failed compiling staged B: {e}"))?;
-                    if let Some((ulid, why)) = eval.failures.first() {
-                        return Err(format!("Failed applying edit {ulid} for B: {why}"));
-                    }
-                    let clip_b =
-                        render_workspace_span_clip("Pending edits", &eval.workspace, span, sr)
-                            .map_err(|e| format!("Failed rendering B: {e}"))?;
-                    Ok(vec![clip_a, clip_b])
-                })();
-                let _ = tx.send(BgCompletion::AbxReady {
-                    request_ulid: None,
-                    offset_secs,
-                    result: res,
-                });
-                if let Some(w) = waker {
-                    w();
-                }
-            });
         self.set_status("Rendering A/B comparison in background…");
+        self.spawn_bg_job(
+            job,
+            "mz-abx-render",
+            move |entry| {
+                let request = span_clip_request(&ensure_renderable_topology(&ws_a).spine, span, sr);
+                let clip_a = match daemon_render(
+                    daemon.as_ref(),
+                    &ws_a,
+                    &request,
+                    sr,
+                    &entry.cancel,
+                    &entry.progress_pct,
+                ) {
+                    Some(rendered) => rendered.map(|output| {
+                        let (l, r) = output.master;
+                        BounceClip::from_planar("Current source", &l, &r, sr)
+                    }),
+                    None => render_workspace_span_monitored(
+                        "Current source",
+                        &ws_a,
+                        span,
+                        sr,
+                        &entry.cancel,
+                        &entry.progress_pct,
+                    ),
+                }
+                .map_err(|e| format!("Failed rendering A: {e}"))?;
+                if entry.cancel.load(Ordering::Relaxed) {
+                    return Err("render cancelled".into());
+                }
+                let eval = evaluate_changes(
+                    &ws_a,
+                    &changes,
+                    project_root.as_deref(),
+                    compile_target.as_deref(),
+                )
+                .map_err(|e| format!("Failed compiling staged B: {e}"))?;
+                if let Some((ulid, why)) = eval.failures.first() {
+                    return Err(format!("Failed applying edit {ulid} for B: {why}"));
+                }
+                let clip_b = render_workspace_span_monitored(
+                    "Pending edits",
+                    &eval.workspace,
+                    span,
+                    sr,
+                    &entry.cancel,
+                    &entry.progress_pct,
+                )
+                .map_err(|e| format!("Failed rendering B: {e}"))?;
+                Ok(vec![clip_a, clip_b])
+            },
+            move |job, result| BgCompletion::AbxReady {
+                job,
+                request_ulid: None,
+                offset_secs,
+                result,
+            },
+        );
     }
 
     pub fn install_abx_clips(&mut self, clips: Vec<BounceClip>, offset_secs: f64) {
@@ -6132,6 +6543,7 @@ impl DeskState {
     }
 
     pub fn refresh_library(&mut self) {
+        self.library_scanning = true;
         self.library_scan_seq = self.library_scan_seq.wrapping_add(1);
         let seq = self.library_scan_seq;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -6139,28 +6551,26 @@ impl DeskState {
             old.store(true, Ordering::Relaxed);
         }
         let query = self.library_query.clone();
-        let resolve = self.awaiting_library_target;
         let tx = self.services.bg_jobs.sender();
         let waker = self.services.waker.0.clone();
         if let Err(err) = std::thread::Builder::new()
             .name("mz-desk-library".into())
             .spawn(move || {
-                let Some((index, launch)) = query.scan_until(&cancel, |path, ws| {
-                    if resolve {
-                        let source = Box::new(PreparedSource::prepare(ws));
-                        let _ = tx.send(BgCompletion::DirectLibraryPiece {
-                            seq,
-                            path: path.to_owned(),
-                            source,
-                        });
-                        if let Some(wake) = &waker {
-                            wake();
-                        }
-                    }
-                }) else {
+                let Some((mut index, launch)) = query.scan_until(&cancel) else {
                     return;
                 };
-                let _ = tx.send(BgCompletion::LibraryScanned { seq, index, launch });
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let watcher =
+                    LibraryWatcher::start(std::mem::take(&mut index.watched_dirs), waker.clone())
+                        .ok();
+                let _ = tx.send(BgCompletion::LibraryScanned {
+                    seq,
+                    index,
+                    launch,
+                    watcher,
+                });
                 if let Some(wake) = waker {
                     wake();
                 }
@@ -6170,6 +6580,7 @@ impl DeskState {
                 self.loading_piece_label = None;
             }
             self.library_scan_cancel = None;
+            self.library_scanning = false;
             self.awaiting_library_target = false;
             self.set_error(err.to_string());
         }
@@ -6569,17 +6980,8 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(80));
     }
 
-    // Update freezing progress percentage on status if a freeze job is running
-    if let Some(job) = &s.active_bg_job {
-        let pct = job.progress_pct.load(Ordering::Relaxed);
-        for st in s.freeze_states.values_mut() {
-            if let FreezeStatus::Freezing(prev) = st
-                && *prev != pct
-            {
-                *prev = pct;
-                structural_change = true;
-            }
-        }
+    if !s.bg_jobs.is_empty() {
+        structural_change |= s.poll_freeze_progress();
         tx.wake_after(Duration::from_millis(80));
     }
 
@@ -6601,13 +7003,18 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
                         "Followed source changes".to_owned(),
                     );
                 } else {
+                    s.clear_compile_error();
                     s.pending_workspace = Some(source);
                     s.set_status("Source updated · click Update to load");
                 }
                 structural_change = true;
             }
-            WatchEvent::CompileError(err) => {
-                s.set_error(format!("Compile error: {err}"));
+            WatchEvent::CompileError(diagnostics) => {
+                let message = diagnostics
+                    .first()
+                    .map(|diag| diag.message.clone())
+                    .unwrap_or_default();
+                s.set_compile_error(diagnostics, format!("Compile error: {message}"));
                 structural_change = true;
             }
             WatchEvent::CollabChanged => {
@@ -6627,7 +7034,7 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
     // 4. Poll live engine telemetry & per-node CPU
     if let Some(eng) = s.services.engine.clone() {
         if let Some(err) = eng.take_error() {
-            s.set_error(err);
+            s.report_bg_job_error(None, BgJobKind::Engine, err);
             structural_change = true;
         }
         if s.note_audio_scheduling(eng.realtime_scheduling()) {
@@ -6642,7 +7049,7 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
             s.noodle_replay_progress = replay_prog;
             structural_change = true;
         }
-        if seq != s.last_telemetry_seq && !s.is_piece_loading() {
+        if seq != s.last_telemetry_seq && (!s.is_piece_loading() || s.is_compatible_switch) {
             s.last_telemetry_seq = seq;
             let snap = eng.telemetry();
             let was_playing = s.playing;
@@ -7249,6 +7656,42 @@ pub fn detect_drum_tracks(ws: &CompiledWorkspace, topo: &SessionTopology) -> Vec
 
 // Clips, note contours and section bounds come out of one walk over the parts.
 #[allow(clippy::type_complexity)]
+fn build_bus_groups(topo: &SessionTopology, strips: &[StripInfo]) -> Vec<BusGroup> {
+    let mut indices = BTreeMap::new();
+    let mut groups: Vec<BusGroup> = Vec::new();
+    for (track_idx, track) in topo.tracks.iter().enumerate() {
+        let group_idx = *indices.entry(track.output_bus.as_str()).or_insert_with(|| {
+            let color_idx = groups.len();
+            groups.push(BusGroup {
+                bus_id: track.output_bus.clone(),
+                display_name: theme::humanize_bus_name(&track.output_bus),
+                bus_strip_idx: strips
+                    .iter()
+                    .position(|strip| strip.is_bus && strip.id == track.output_bus),
+                track_indices: Vec::new(),
+                color_idx,
+                mute: false,
+                solo: false,
+            });
+            color_idx
+        });
+        groups[group_idx].track_indices.push(track_idx);
+    }
+    groups
+}
+
+fn index_timeline_clips(clips: &[TimelineClip], track_count: usize) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = vec![0..0; track_count];
+    let mut start = 0;
+    while start < clips.len() {
+        let track_idx = clips[start].track_index;
+        let end = start + clips[start..].partition_point(|clip| clip.track_index == track_idx);
+        ranges[track_idx] = start..end;
+        start = end;
+    }
+    ranges
+}
+
 fn build_timeline_clips(
     ws: &CompiledWorkspace,
     topo: &SessionTopology,
@@ -8380,6 +8823,185 @@ mod tests {
             "subsequent rescan after ingesting edit must return changed=false"
         );
     }
+    #[test]
+    fn compile_worker_serializes_and_replaces_queued_requests_even_after_a_panic() {
+        let (requests, recv) = mpsc::channel();
+        let (completions, results) = mpsc::channel();
+        let (started, started_rx) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            CompileWorker::run(recv, completions, |path| {
+                started.send(path.to_path_buf()).unwrap();
+                if path == Path::new("first.mz") {
+                    released.recv().unwrap();
+                    panic!("test compile panic");
+                }
+                Err(vec![compile_worker_error(path, "test compile failure")])
+            })
+        });
+        let queue = |seq, path| {
+            requests
+                .send(CompileRequest {
+                    seq,
+                    path: PathBuf::from(path),
+                    waker: None,
+                })
+                .unwrap();
+        };
+        let timeout = Duration::from_secs(5);
+        queue(1, "first.mz");
+        assert_eq!(
+            started_rx.recv_timeout(timeout).unwrap(),
+            Path::new("first.mz")
+        );
+        queue(2, "second.mz");
+        queue(3, "third.mz");
+        assert!(started_rx.try_recv().is_err());
+        release.send(()).unwrap();
+        assert!(matches!(
+            results.recv_timeout(timeout).unwrap(),
+            BgCompletion::PieceCompiled { seq: 1, result: Err(diags), .. } if diags[0].message.contains("panicked")
+        ));
+        assert_eq!(
+            started_rx.recv_timeout(timeout).unwrap(),
+            Path::new("third.mz")
+        );
+        assert!(matches!(
+            results.recv_timeout(timeout).unwrap(),
+            BgCompletion::PieceCompiled { seq: 3, .. }
+        ));
+        drop(requests);
+        worker.join().unwrap();
+        assert!(started_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn background_completions_from_a_previous_target_are_ignored() {
+        let mut desk = DeskState::demo_session(true);
+        let freeze = desk
+            .register_bg_job(BgJobKind::Freeze("lead".into()), String::new())
+            .stamp;
+        let render = desk
+            .register_bg_job(BgJobKind::RenderPlay, String::new())
+            .stamp;
+        let abx = desk.register_bg_job(BgJobKind::Abx, String::new()).stamp;
+        let cpu = desk
+            .register_bg_job(BgJobKind::MeasureCpu, String::new())
+            .stamp;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("piece.mz");
+        std::fs::write(
+            &target,
+            "piece next\nmeter 4/4\ntempo 120bpm\nform main:1\n",
+        )
+        .unwrap();
+        desk.open_piece_path_sync(&target);
+        let tx = desk.services.bg_jobs.sender();
+        let clip = || BounceClip::from_planar("stale", &[0.0; 16], &[0.0; 16], DEFAULT_SAMPLE_RATE);
+        tx.send(BgCompletion::FreezeDone {
+            job: freeze,
+            track_id: "lead".into(),
+            out_node: NodeId(1),
+            result: Ok(Arc::new((Vec::new(), Vec::new()))),
+        })
+        .unwrap();
+        tx.send(BgCompletion::RenderPlayDone {
+            job: render,
+            revision: 99,
+            result: Ok(clip()),
+        })
+        .unwrap();
+        tx.send(BgCompletion::AbxReady {
+            job: abx,
+            request_ulid: Some("old".into()),
+            offset_secs: 0.0,
+            result: Ok(vec![clip(), clip()]),
+        })
+        .unwrap();
+        tx.send(BgCompletion::CpuMeasured {
+            job: cpu,
+            result: Ok([(NodeId(1), 1.0)].into()),
+        })
+        .unwrap();
+        desk.poll_background_jobs();
+        assert!(desk.bg_jobs.is_empty());
+        assert!(desk.freeze_states.is_empty());
+        assert!(!desk.render_play_active);
+        assert!(!desk.abx.clips_loaded);
+        assert!(desk.abx.active_request_ulid.is_none());
+        assert!(desk.measured_cpu_pct.is_empty());
+        assert!(desk.bg_job_errors.is_empty());
+        desk.shutdown();
+    }
+
+    #[test]
+    fn concurrent_freeze_progress_and_cancellation_are_per_track_and_reload_invalidates_pcm() {
+        let mut desk = DeskState::demo_session(true);
+        let a = desk.register_bg_job(BgJobKind::Freeze("a".into()), String::new());
+        let b = desk.register_bg_job(BgJobKind::Freeze("b".into()), String::new());
+        desk.freeze_states.extend([
+            ("a".into(), FreezeStatus::Queued),
+            ("b".into(), FreezeStatus::Queued),
+        ]);
+        a.progress_pct.store(20, Ordering::Relaxed);
+        b.progress_pct.store(65, Ordering::Relaxed);
+        assert!(desk.poll_freeze_progress());
+        assert_eq!(desk.freeze_status_for("a"), FreezeStatus::Freezing(20));
+        assert_eq!(desk.freeze_status_for("b"), FreezeStatus::Freezing(65));
+        desk.cancel_bg_job(a.stamp.job_id);
+        assert!(a.cancel.load(Ordering::Relaxed));
+        assert!(!b.cancel.load(Ordering::Relaxed));
+        assert_eq!(desk.freeze_status_for("a"), FreezeStatus::Live);
+
+        desk.apply_workspace_hot(desk.workspace.clone(), false, false, "reload".into());
+        desk.services
+            .bg_jobs
+            .sender()
+            .send(BgCompletion::FreezeDone {
+                job: b.stamp,
+                track_id: "b".into(),
+                out_node: NodeId(2),
+                result: Ok(Arc::new((Vec::new(), Vec::new()))),
+            })
+            .unwrap();
+        desk.poll_background_jobs();
+        assert_eq!(desk.freeze_status_for("b"), FreezeStatus::OutOfDate);
+        assert!(desk.bg_jobs.is_empty());
+    }
+
+    #[test]
+    fn successful_source_reload_does_not_erase_an_unrelated_job_error() {
+        let mut desk = DeskState::demo_session(true);
+        let job = desk
+            .register_bg_job(BgJobKind::RenderPlay, String::new())
+            .stamp;
+        desk.services
+            .bg_jobs
+            .sender()
+            .send(BgCompletion::RenderPlayDone {
+                job,
+                revision: 0,
+                result: Err("render problem".into()),
+            })
+            .unwrap();
+        desk.poll_background_jobs();
+        desk.set_compile_error(
+            vec![compile_worker_error(
+                Path::new("piece.mz"),
+                "compile problem",
+            )],
+            "compile problem".into(),
+        );
+        desk.apply_workspace_hot(desk.workspace.clone(), false, false, "reload".into());
+        assert!(desk.compile_diagnostics.is_empty());
+        assert_eq!(desk.bg_job_errors.len(), 1);
+        assert_eq!(desk.bg_job_errors[0].kind, BgJobKind::RenderPlay);
+        assert!(
+            desk.error_banner
+                .as_deref()
+                .is_some_and(|message| message.contains("render problem"))
+        );
+    }
 }
 
 fn compatible_bars(old: &muz_types::FormSpine, new: &muz_types::FormSpine) -> bool {
@@ -8409,4 +9031,25 @@ fn target_spine(target: &Path) -> Option<PathBuf> {
         target.parent()?
     };
     dir.join("spine.mz").canonicalize().ok()
+}
+
+fn same_piece_root(active: Option<&Path>, target: &Path) -> bool {
+    fn piece_root(path: &Path) -> Option<&Path> {
+        let dir = if path.is_dir() { path } else { path.parent()? };
+        if let Some(root) = dir.ancestors().find_map(|ancestor| {
+            (ancestor.file_name().is_some_and(|name| name == "revisions"))
+                .then(|| ancestor.parent())
+                .flatten()
+        }) {
+            return Some(root);
+        }
+        // A folder containing independent standalone .mz files is a library.
+        // Structured piece markers and revision folders identify a project root.
+        (path.is_dir() || crate::library::is_piece_dir(dir) || dir.join("revisions").is_dir())
+            .then_some(dir)
+    }
+    active == Some(target)
+        || active
+            .and_then(piece_root)
+            .is_some_and(|root| Some(root) == piece_root(target))
 }

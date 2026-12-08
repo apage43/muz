@@ -1422,7 +1422,7 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
                 contour_idx: None,
             });
         }
-        let bars = lanes_view::collect_melodic_lane_bars(&dense_clips, &[0], geom, 52.0);
+        let bars = lanes_view::collect_melodic_lane_bars(dense_clips.iter(), 1, geom, 52.0);
         assert!(!bars.is_empty());
         assert!(
             bars.iter().any(|b| b.x0 < 20.0),

@@ -359,16 +359,10 @@ fn load_file_recursive(
     import_stack.push(norm);
     for item in &parsed.file.items {
         if let Item::Use(u) = item {
-            let found = match resolve_import(&u.path, importer_dir, root_dir) {
-                Ok(Some(found)) => found,
-                unresolved => {
-                    diagnostics.push(
-                        BindIssue::ModuleNotLoaded {
-                            import: u.path.clone(),
-                            reason: unresolved.err(),
-                        }
-                        .diagnostic(&file, u.span),
-                    );
+            let found = match find_source_import(u, path, importer_dir, root_dir) {
+                Ok(found) => found,
+                Err(diagnostic) => {
+                    diagnostics.push(diagnostic);
                     continue;
                 }
             };
@@ -428,6 +422,35 @@ pub(crate) struct ResolvedImport {
     /// A file of the project that sits where this `std/` or `packs/` import
     /// would have resolved had the library not been found first.
     pub shadowed_by: Option<PathBuf>,
+}
+
+/// Resolve a syntax-only source import with the same search rules as compilation.
+pub fn resolve_source_import(
+    import: &UseDecl,
+    importer: &Path,
+    root: &Path,
+) -> Result<PathBuf, Diagnostic> {
+    let dir = importer
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(root);
+    find_source_import(import, importer, dir, root).map(|found| found.path)
+}
+
+fn find_source_import(
+    import: &UseDecl,
+    importer: &Path,
+    importer_dir: &Path,
+    root: &Path,
+) -> Result<ResolvedImport, Diagnostic> {
+    match resolve_import(&import.path, importer_dir, root) {
+        Ok(Some(found)) => Ok(found),
+        unresolved => Err(BindIssue::ModuleNotLoaded {
+            import: import.path.clone(),
+            reason: unresolved.err(),
+        }
+        .diagnostic(&importer.to_string_lossy(), import.span)),
+    }
 }
 
 /// Resolves a `use` path. `Err` carries why a module this binary embeds could not be loaded

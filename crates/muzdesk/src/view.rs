@@ -733,7 +733,7 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                     .truncate()
                     .help_when_truncated(&s.last_status),
             )
-            .children(s.active_bg_job.as_ref().map(|job| {
+            .children(s.active_bg_job().map(|job| {
                 let pct = job.progress_pct.load(Ordering::Relaxed);
                 row()
                     .items_center()
