@@ -602,7 +602,7 @@ impl GraphExecutor {
     fn checkpoint_blocker(&self) -> Option<CheckpointIssueKind> {
         self.slots.iter().find_map(|slot| {
             let node = slot.node.as_ref()?;
-            if !slot.needed || node.frozen.is_some() {
+            if !slot.needed || matches!(node.frozen, Some(super::FrozenNode::Output(_))) {
                 return None;
             }
             match self.graph.nodes.get(&slot.id)?.horizon {
@@ -642,12 +642,30 @@ impl GraphExecutor {
             hash.update(latency.to_le_bytes());
             hash.update(schedule.node_event_digest(slot.id).to_le_bytes());
             hash.update([u8::from(slot.needed)]);
-            match slot.node.as_ref().and_then(|node| node.frozen.as_deref()) {
-                Some(stem) => {
+            match slot.node.as_ref().and_then(|node| node.frozen.as_ref()) {
+                Some(super::FrozenNode::Output(stem)) => {
                     hash.update([1]);
                     hash.update(stem_digest(stem).to_le_bytes());
                 }
+                Some(super::FrozenNode::Input { pcm, .. }) => {
+                    hash.update([2]);
+                    hash.update(stem_digest(pcm).to_le_bytes());
+                }
                 None => hash.update([0]),
+            }
+        }
+        if !self.render_mix.is_empty() || !self.render_muted_edges.is_empty() {
+            hash.update(b"mix");
+            for (id, mix) in &self.render_mix {
+                hash.update(id.0.to_le_bytes());
+                hash.update(mix.gain_scale.to_le_bytes());
+                hash.update(mix.pan.to_le_bytes());
+                hash.update([u8::from(mix.audible)]);
+            }
+            hash.update(b"edges");
+            for (from, to) in &self.render_muted_edges {
+                hash.update(from.0.to_le_bytes());
+                hash.update(to.0.to_le_bytes());
             }
         }
         u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap_or_default())

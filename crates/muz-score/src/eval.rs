@@ -471,6 +471,7 @@ impl CurveVal {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatternNote {
+    pub source: Option<muz_types::SourceLocation>,
     pub at_ticks: i64,
     pub dur_ticks: i64,
     pub pitch: PitchSpec,
@@ -671,6 +672,7 @@ impl PatternNote {
         key: Option<muz_types::KeySignature>,
     ) -> Result<Self, EvalErrorKind> {
         let mut out = fallback.cloned().unwrap_or(Self {
+            source: None,
             at_ticks: 0,
             dur_ticks: CANONICAL_PPQ,
             pitch: PitchSpec::Midi(60.0),
@@ -4869,6 +4871,7 @@ impl Evaluator {
                 let vg = self.alloc_group();
                 return Ok(Value::pattern(PatternVal {
                     notes: vec![PatternNote {
+                        source: None,
                         at_ticks: 0,
                         dur_ticks,
                         pitch: PitchSpec::Midi(pitch_midi),
@@ -4919,6 +4922,7 @@ impl Evaluator {
                 let notes = pitches
                     .into_iter()
                     .map(|p| PatternNote {
+                        source: None,
                         at_ticks: 0,
                         dur_ticks,
                         pitch: PitchSpec::Midi(p),
@@ -5076,6 +5080,7 @@ impl Evaluator {
                             };
                             let vg = self.alloc_group();
                             notes.push(PatternNote {
+                                source: None,
                                 at_ticks: i as i64 * step_ticks,
                                 dur_ticks: step_ticks,
                                 pitch: PitchSpec::Midi(midi),
@@ -7361,6 +7366,10 @@ impl Evaluator {
                                     let vg = self.alloc_group();
                                     for m in pitches {
                                         notes.push(PatternNote {
+                                            source: Some(muz_types::SourceLocation {
+                                                file: self.current_module.clone(),
+                                                span: expr.span,
+                                            }),
                                             at_ticks: cursor,
                                             dur_ticks: current_dur,
                                             pitch: PitchSpec::Midi(m),
@@ -7691,7 +7700,7 @@ impl Evaluator {
                             self.score_warning(issue, lane.span);
                         }
                         let step_ticks = (bar_ticks / n_steps as i64).max(1);
-                        for (idx, &(step_kind, _)) in steps.iter().enumerate() {
+                        for (idx, &(step_kind, span)) in steps.iter().enumerate() {
                             let (midi, mut vel) = match step_kind {
                                 DrumStepKind::Rest => continue,
                                 DrumStepKind::Hit => (base_midi, 0.80_f32),
@@ -7715,7 +7724,12 @@ impl Evaluator {
                                 flam = step.1;
                             }
                             let mut at = cursor + idx as i64 * step_ticks;
+                            let file = self.current_module.clone();
                             let hit = |at: i64, dur: i64, velocity: f32, vg: u64| PatternNote {
+                                source: Some(muz_types::SourceLocation {
+                                    file: file.clone(),
+                                    span,
+                                }),
                                 at_ticks: at,
                                 dur_ticks: dur,
                                 pitch: PitchSpec::Midi(midi),
@@ -8151,25 +8165,31 @@ impl Evaluator {
                 shift_st: 0.0,
             },
         };
-        let note = |pitch: PitchSpec, at: i64, dur: i64, vg: u64, ann: &EvalNoteAnn| PatternNote {
-            at_ticks: at,
-            dur_ticks: dur,
-            pitch,
-            velocity: ann.vel,
-            gate: (DEFAULT_GATE * ann.gate_scale).clamp(0.05, 1.0),
-            vocal: VocalNoteMeta::default(),
-            tags: Vec::new(),
-            articulation: ann.articulations.join("+"),
-            glide_s: ann.glide_s,
-            slur: in_slur || ann.slur,
-            tie: false,
-            express: BTreeMap::new(),
-            cc: ann.cc.clone(),
-            bend: ann.bend,
-            ks: ann.ks,
-            voicing_group: vg,
-            scope: None,
-        };
+        let file = self.current_module.clone();
+        let note =
+            |pitch: PitchSpec, at: i64, dur: i64, vg: u64, ann: &EvalNoteAnn, span| PatternNote {
+                source: Some(muz_types::SourceLocation {
+                    file: file.clone(),
+                    span,
+                }),
+                at_ticks: at,
+                dur_ticks: dur,
+                pitch,
+                velocity: ann.vel,
+                gate: (DEFAULT_GATE * ann.gate_scale).clamp(0.05, 1.0),
+                vocal: VocalNoteMeta::default(),
+                tags: Vec::new(),
+                articulation: ann.articulations.join("+"),
+                glide_s: ann.glide_s,
+                slur: in_slur || ann.slur,
+                tie: false,
+                express: BTreeMap::new(),
+                cc: ann.cc.clone(),
+                bend: ann.bend,
+                ks: ann.ks,
+                voicing_group: vg,
+                scope: None,
+            };
         if pitches.iter().any(|p| p.to.is_some()) {
             let half = (dur / 2).max(1);
             let first_vg = self.alloc_group();
@@ -8178,7 +8198,7 @@ impl Evaluator {
                 out.push(PatternNote {
                     gate: 1.0,
                     tie: true,
-                    ..note(spec(&gp.from), at, half, first_vg, ann)
+                    ..note(spec(&gp.from), at, half, first_vg, ann, gp.span)
                 });
             }
             for (gp, ann) in pitches.iter().zip(tone_anns) {
@@ -8195,7 +8215,14 @@ impl Evaluator {
                     cc: Vec::new(),
                     bend: None,
                     ks: None,
-                    ..note(spec(target), at + half, (dur - half).max(1), second_vg, ann)
+                    ..note(
+                        spec(target),
+                        at + half,
+                        (dur - half).max(1),
+                        second_vg,
+                        ann,
+                        gp.span,
+                    )
                 });
             }
             return;
@@ -8203,7 +8230,7 @@ impl Evaluator {
         let vg = self.alloc_group();
         let is_mute = pitches.len() == 1 && matches!(pitches[0].from, PitchAtom::Mute(_));
         for (gp, ann) in pitches.iter().zip(tone_anns) {
-            let mut n = note(spec(&gp.from), at, dur, vg, ann);
+            let mut n = note(spec(&gp.from), at, dur, vg, ann, gp.span);
             n.tie = gp.tie_next;
             if is_mute {
                 n.velocity *= 0.3;

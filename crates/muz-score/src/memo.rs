@@ -44,6 +44,7 @@ use muz_types::{ByteSpan, Diagnostic, FormSpine, Meter, ScoreTick, SemanticHash}
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The memo one compile reads and fills.
 #[derive(Debug, Default)]
@@ -279,14 +280,35 @@ struct MemoBody {
     written_out: ScoreTick,
     /// The voicing-group counter the lowering started from, and how many ids it took.
     group_start: u64,
+    note_spans: Arc<[ByteSpan]>,
     groups: u64,
 }
 
 impl MemoBody {
     /// The lowering as it comes out when the voicing-group counter stands at `start`: the
     /// ids it took are moved by the same amount.
-    fn replay(&self, start: u64) -> BodyLowering {
+    fn replay(&self, start: u64, file: &str, note_spans: &[ByteSpan]) -> BodyLowering {
         let mut out = self.lowered.clone();
+        if self.note_spans.as_ref() != note_spans {
+            let rebased: HashMap<_, _> = self
+                .note_spans
+                .iter()
+                .zip(note_spans)
+                .map(|(old, new)| ((old.start, old.end), *new))
+                .collect();
+            for source in out.perf.tone_sources.values_mut().chain(
+                out.pattern
+                    .notes
+                    .iter_mut()
+                    .filter_map(|note| note.source.as_mut()),
+            ) {
+                if source.file == file
+                    && let Some(span) = rebased.get(&(source.span.start, source.span.end))
+                {
+                    source.span = *span;
+                }
+            }
+        }
         if start != self.group_start {
             let taken = self.group_start..self.group_start.wrapping_add(self.groups);
             for n in &mut out.pattern.notes {
@@ -322,6 +344,7 @@ struct BodyReads {
     /// No string can reach a call or a field access (see [`InertWalk`]), so it cannot
     /// read a part's pattern through a string naming it.
     keyable: bool,
+    note_spans: Arc<[ByteSpan]>,
 }
 
 impl BodyReads {
@@ -360,6 +383,7 @@ impl BodyReads {
             names: free.names.into_keys().collect(),
             plain: !interpolates && !walk.pattern_literal,
             keyable: walk.inert,
+            note_spans: walk.note_spans.into(),
         }
     }
 }
@@ -375,6 +399,7 @@ impl BodyReads {
 struct InertWalk {
     inert: bool,
     pattern_literal: bool,
+    note_spans: Vec<ByteSpan>,
 }
 
 impl InertWalk {
@@ -382,6 +407,7 @@ impl InertWalk {
         Self {
             inert: true,
             pattern_literal: false,
+            note_spans: Vec::new(),
         }
     }
 
@@ -390,19 +416,28 @@ impl InertWalk {
             for bar in &seg.bars {
                 for item in &bar.items {
                     match item {
-                        ScoreItem::Note { annotations, .. } => self.annotations(annotations),
+                        ScoreItem::Note {
+                            pitch, annotations, ..
+                        } => {
+                            self.note_spans.push(pitch.span);
+                            self.annotations(annotations);
+                        }
                         ScoreItem::Chord {
                             pitches,
                             annotations,
                             ..
                         } => {
                             for gp in pitches {
+                                self.note_spans.push(gp.span);
                                 self.annotations(&gp.annotations);
                             }
                             self.annotations(annotations);
                         }
                         ScoreItem::Rest { .. } => {}
-                        ScoreItem::Interpolation { expr, .. } => self.expr(expr, false),
+                        ScoreItem::Interpolation { expr, .. } => {
+                            self.note_spans.push(expr.span);
+                            self.expr(expr, false);
+                        }
                     }
                 }
             }
@@ -413,6 +448,8 @@ impl InertWalk {
     fn drums(&mut self, drums: &muz_syntax::DrumsBlock) {
         for group in &drums.groups {
             for lane in &group.lanes {
+                self.note_spans
+                    .extend(lane.steps.iter().map(|(_, span)| *span));
                 for (_, anns) in &lane.step_annotations {
                     self.annotations(anns);
                 }
@@ -446,7 +483,10 @@ impl InertWalk {
             ExprKind::StringLit(_) | ExprKind::Lambda { .. } | ExprKind::Block { .. } => {
                 self.inert = false
             }
-            ExprKind::Drums(_) => self.pattern_literal = true,
+            ExprKind::Drums(drums) => {
+                self.pattern_literal = true;
+                self.drums(drums);
+            }
             ExprKind::Score(score) => {
                 self.pattern_literal = true;
                 self.score(score);
@@ -579,7 +619,7 @@ impl BodyMemo {
         site: &BodySite<'_>,
         eval: &Evaluator,
         written_in: ScoreTick,
-    ) -> Option<BodyKey> {
+    ) -> Option<(BodyKey, Arc<[ByteSpan]>)> {
         if !self.enabled {
             return None;
         }
@@ -625,7 +665,7 @@ impl BodyMemo {
             .hash(&mut h);
         (if *plain { 0 } else { eval.next_group_id }).hash(&mut h);
         self.env.hash(&mut h);
-        Some(BodyKey(h.finish()))
+        Some((BodyKey(h.finish()), reads.note_spans.clone()))
     }
 
     /// Lowers the body at `site` with `compute` (which is `lower_part_body`), or returns
@@ -640,13 +680,13 @@ impl BodyMemo {
         compute: impl FnOnce(&mut Evaluator, &mut Vec<Diagnostic>, &mut ScoreTick) -> BodyLowering,
     ) -> BodyLowering {
         let key = self.key(&site, eval, *written_end);
-        if let Some(key) = &key {
+        if let Some((key, note_spans)) = &key {
             let hit = match self.previous.remove(key) {
                 Some(m) => Some(self.current.entry(*key).or_insert(m)),
                 None => self.current.get_mut(key),
             };
             if let Some(hit) = hit {
-                let lowered = hit.replay(eval.next_group_id);
+                let lowered = hit.replay(eval.next_group_id, site.file, note_spans);
                 *written_end = hit.written_out;
                 eval.next_group_id = eval.next_group_id.wrapping_add(hit.groups);
                 return lowered;
@@ -668,7 +708,7 @@ impl BodyMemo {
             && eval.warnings.len() == warnings_before
             && !could_repeat(diagnostics, site.file, site.body.span)
             && !could_repeat(&eval.warnings, site.file, site.body.span);
-        if let Some(key) = key
+        if let Some((key, note_spans)) = key
             && silent
         {
             self.current.insert(
@@ -677,6 +717,7 @@ impl BodyMemo {
                     lowered: lowered.clone(),
                     written_out: *written_end,
                     group_start: group_before,
+                    note_spans,
                     groups: eval.next_group_id.wrapping_sub(group_before),
                 },
             );

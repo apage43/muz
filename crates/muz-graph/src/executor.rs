@@ -204,7 +204,7 @@ pub struct GraphCheckpoint {
     input_digests: BTreeMap<NodeId, u64>,
     rate: u32,
     states: BTreeMap<NodeId, Vec<u8>>,
-    frozen: BTreeMap<NodeId, (Option<Arc<StereoBuffer>>, bool)>,
+    frozen: BTreeMap<NodeId, (Option<FrozenNode>, bool)>,
     delays: Vec<Delay>,
     taps: Vec<Option<Delay>>,
     aligned_next: Option<u64>,
@@ -228,6 +228,29 @@ impl GraphCheckpoint {
             + self.taps.iter().flatten().map(delay).sum::<usize>()
     }
 }
+#[derive(Clone)]
+enum FrozenNode {
+    Output(Arc<StereoBuffer>),
+    Input {
+        pcm: Arc<StereoBuffer>,
+        captured: Arc<std::collections::BTreeSet<NodeId>>,
+    },
+}
+
+fn read_frozen(pcm: &StereoBuffer, frame: i64, block: &mut Block, n: usize) {
+    let first = frame.max(0);
+    let skip = (first - frame) as usize;
+    for (out, source) in block.iter_mut().zip([&pcm.0, &pcm.1]) {
+        out[..n].fill(0.);
+        if skip < n
+            && let Some(input) = source.get(first as usize..)
+        {
+            let len = input.len().min(n - skip);
+            out[skip..skip + len].copy_from_slice(&input[..len]);
+        }
+    }
+}
+
 struct NodeBlock {
     id: NodeId,
     kernel: Box<dyn AudioKernel>,
@@ -241,7 +264,7 @@ struct NodeBlock {
     mix_level: [Level; 2],
     /// Jump to the next override instead of gliding: the live stream (re)starts.
     snap_mix: bool,
-    frozen: Option<Arc<StereoBuffer>>,
+    frozen: Option<FrozenNode>,
     needs_reset: bool,
     profile: bool,
     micros: u32,
@@ -343,10 +366,18 @@ impl NodeBlock {
     fn process(&mut self, n: usize, rate: u32) {
         // Clocks are read only while profiling was requested.
         let time = self.profile.then(Instant::now);
-        if self.needs_reset && self.frozen.is_none() {
+        if self.needs_reset && !matches!(self.frozen, Some(FrozenNode::Output(_))) {
             self.kernel.reset(rate);
             self.needs_reset = false;
             self.silent = false;
+        }
+        if let Some(FrozenNode::Input { pcm, .. }) = &self.frozen {
+            read_frozen(
+                pcm,
+                self.output_frame.saturating_add(i64::from(self.latency)),
+                &mut self.main,
+                n,
+            );
         }
         // The kernel promised silence and unchanged state until input or an
         // event arrives, so the block is skipped; its output stays zero.
@@ -354,22 +385,10 @@ impl NodeBlock {
         let [l, r] = &mut self.output;
         l[..n].fill(0.);
         r[..n].fill(0.);
-        if let Some(stem) = &self.frozen {
+        if let Some(FrozenNode::Output(pcm)) = &self.frozen {
             self.needs_reset = true;
             self.silent = false;
-            // Frozen PCM is indexed by timeline frame; there is none before frame zero.
-            let first = self.output_frame.max(0);
-            let skip = usize::try_from(first - self.output_frame).unwrap_or(usize::MAX);
-            if skip < n
-                && let Ok(at) = usize::try_from(first)
-            {
-                for (out, source) in [(l.as_mut_slice(), &stem.0), (r.as_mut_slice(), &stem.1)] {
-                    if let Some(input) = source.get(at..) {
-                        let len = input.len().min(n - skip);
-                        out[skip..skip + len].copy_from_slice(&input[..len]);
-                    }
-                }
-            }
+            read_frozen(pcm, self.output_frame, &mut self.output, n);
         } else if !skip {
             let lead = self.lead.min(n);
             let silent: &[GestureEvent] = &[];
@@ -641,6 +660,8 @@ enum Sink<'a> {
 
 pub struct GraphExecutor {
     graph: CompiledGraph,
+    render_mix: BTreeMap<NodeId, LiveMixOverride>,
+    render_muted_edges: std::collections::BTreeSet<(NodeId, NodeId)>,
     slots: Vec<Slot>,
     indices: BTreeMap<NodeId, usize>,
     chains: Vec<Chain>,
@@ -837,6 +858,8 @@ impl GraphExecutor {
                 .map(|(name, id)| (name, indices[&id]))
                 .collect(),
             graph,
+            render_mix: BTreeMap::new(),
+            render_muted_edges: Default::default(),
             delays,
             slots,
             indices,
@@ -1073,8 +1096,14 @@ impl GraphExecutor {
         }
     }
     fn update_frozen_routes(&mut self) {
-        for slot in &mut self.slots {
-            slot.needed = slot.tap;
+        for i in 0..self.slots.len() {
+            let slot = &self.slots[i];
+            let captured = slot.tap
+                && self.slots.iter().any(|candidate| {
+                    matches!(candidate.node.as_ref().and_then(|node| node.frozen.as_ref()),
+                    Some(FrozenNode::Input { captured, .. }) if captured.contains(&slot.id))
+                });
+            self.slots[i].needed = slot.tap && !captured;
         }
         for i in (0..self.slots.len()).rev() {
             let (prior, rest) = self.slots.split_at_mut(i);
@@ -1102,10 +1131,25 @@ impl GraphExecutor {
         if let Some(&i) = self.indices.get(&id)
             && let Some(node) = self.slots[i].node.as_mut()
         {
-            node.frozen = Some(stem);
+            node.frozen = Some(FrozenNode::Output(stem));
             self.update_frozen_routes();
         }
     }
+    /// Substitutes a strip's aligned input while continuing to run its fader kernel.
+    pub fn set_frozen_input(
+        &mut self,
+        id: NodeId,
+        pcm: Arc<StereoBuffer>,
+        captured: Arc<std::collections::BTreeSet<NodeId>>,
+    ) {
+        if let Some(&i) = self.indices.get(&id)
+            && let Some(node) = self.slots[i].node.as_mut()
+        {
+            node.frozen = Some(FrozenNode::Input { pcm, captured });
+            self.update_frozen_routes();
+        }
+    }
+
     pub fn clear_frozen_stem(&mut self, id: NodeId) {
         if let Some(&i) = self.indices.get(&id)
             && let Some(node) = self.slots[i].node.as_mut()
@@ -1301,6 +1345,9 @@ impl GraphExecutor {
             if node.needed && i == 0 {
                 node.clear_inputs(n);
                 for input in &mut slot.inputs {
+                    if matches!(node.frozen, Some(FrozenNode::Input { .. })) {
+                        break;
+                    }
                     let target = if input.audible { input.gain } else { 0. };
                     input.level.retarget(target, self.ramp_frames);
                     let steady = input.level.steady();
@@ -1658,14 +1705,29 @@ impl GraphExecutor {
         )
     }
 
+    /// Sets the fixed mix for offline renders. Callers using this with exact
+    /// range renders must use a checkpoint identity that includes this mix.
+    pub fn set_render_mix(
+        &mut self,
+        overrides: BTreeMap<NodeId, LiveMixOverride>,
+        muted_edges: std::collections::BTreeSet<(NodeId, NodeId)>,
+    ) {
+        self.render_mix = overrides;
+        self.render_muted_edges = muted_edges;
+    }
+
     fn clear_live_overrides(&mut self) {
         for slot in &mut self.slots {
             for input in &mut slot.inputs {
-                input.audible = true;
+                let edge = &self.graph.edges[input.delay];
+                input.audible = !self.render_muted_edges.contains(&(edge.from, edge.to));
             }
             if let Some(node) = slot.node.as_mut() {
-                node.mix = None;
-                node.chain_gain = slot.inputs.first().map_or(1., |e| e.gain);
+                node.mix = self.render_mix.get(&node.id).copied();
+                node.chain_gain = slot
+                    .inputs
+                    .first()
+                    .map_or(1., |e| if e.audible { e.gain } else { 0. });
             }
         }
         self.snap_levels();

@@ -106,6 +106,7 @@ fn prepared(h: &Harness, ws: &CompiledWorkspace, seq: u64) -> PreparedRevision {
             SwapMode::Gapless
         },
         mix: None,
+        frozen: Default::default(),
         topo: built.topo,
         executor: built.executor,
         plugins: None,
@@ -743,4 +744,97 @@ fn X_desk_a_staged_revision_that_fails_names_its_own_device() {
         "the playing revision carries on"
     );
     take(&mut h, 2_000);
+}
+
+#[test]
+fn cached_bounce_swaps_at_the_current_frame_and_seeks_and_loops_on_its_tempo_map() {
+    let workspace = compile("bounce-clock", &gain_step_piece("probe", ""));
+    let mut h = loaded(&workspace);
+    let rate = h.worker.sample_rate;
+    let mut spine = workspace.topology.spine.clone();
+    spine.sections[0].tempo = muz_types::TempoCurve::ConstantBpm(60.0);
+    let start = u64::from(rate);
+    let samples: Vec<_> = (0..rate * 2).map(|i| i as f32 / rate as f32).collect();
+    let bounce = BouncePlayback::new(start, Arc::new((samples.clone(), samples)), rate, &spine);
+
+    h.worker.current_frame = start + 17;
+    h.worker.playing = true;
+    h.worker
+        .handle_cmd(EngineCmd::SetCachedBounce(Some(bounce)));
+    assert_eq!(h.worker.current_frame, start + 17);
+    h.worker.render_one_block();
+    assert_eq!(h.consumer.pop().unwrap(), [17.0 / rate as f32; 2]);
+    while h.consumer.pop().is_ok() {}
+
+    let beat_two = ScoreTick(CANONICAL_PPQ * 2);
+    h.worker.handle_cmd(EngineCmd::SeekTick(beat_two));
+    assert_eq!(h.worker.current_frame, start * 2);
+    assert_eq!(h.worker.tick_at_playhead(), beat_two);
+    let two_frames = ScoreTick(CANONICAL_PPQ * 2 / i64::from(rate));
+    let span = TickSpan {
+        start: beat_two,
+        end: ScoreTick(beat_two.0 + two_frames.0),
+    };
+    h.worker.handle_cmd(EngineCmd::SetLoop(Some(span)));
+    h.worker.handle_cmd(EngineCmd::SetLooping(true));
+    h.worker.render_one_block();
+    assert_eq!(h.consumer.pop().unwrap(), [1.0; 2]);
+    assert_eq!(
+        h.consumer.pop().unwrap(),
+        [(rate + 1) as f32 / rate as f32; 2]
+    );
+    assert_eq!(h.consumer.pop().unwrap(), [1.0; 2]);
+    assert_eq!(h.worker.current_frame, start * 2);
+    assert_eq!(h.worker.tick_at_playhead(), beat_two);
+}
+
+#[test]
+fn three_recent_live_shortfalls_raise_the_bounce_suggestion() {
+    let workspace = compile("underrun-probe", &gain_step_piece("probe", ""));
+    let mut desk = crate::DeskState::from_compiled_workspace(
+        workspace.clone(),
+        None,
+        None,
+        true,
+        String::new(),
+    );
+    let engine = EngineHandle::start(workspace, ScoreTick::ZERO, true, true, None).unwrap();
+    let underruns = &engine.inner.telemetry.live_underruns;
+    let now = Instant::now();
+    desk.play();
+    for seconds in [0, 3, 6] {
+        underruns.record(now + Duration::from_secs(seconds));
+    }
+    assert!(!desk.update_bounce_prompt(&engine, now + Duration::from_secs(6), true));
+    underruns.record(now + Duration::from_secs(7));
+    assert!(desk.update_bounce_prompt(&engine, now + Duration::from_secs(7), true));
+    assert!(desk.suggest_bounce_prompt);
+    desk.dismiss_bounce_prompt();
+    assert!(!desk.suggest_bounce_prompt);
+    engine.shutdown();
+}
+
+#[test]
+fn installing_a_frozen_input_keeps_live_transport_advancing() {
+    let workspace = compile("freeze-block", &gain_step_piece("probe", ""));
+    let mut h = loaded(&workspace);
+    h.worker.handle_cmd(EngineCmd::Play);
+    h.worker.render_one_block();
+    while h.consumer.pop().is_ok() {}
+    let frame = h.worker.current_frame;
+    let track = &workspace.topology.tracks[0];
+    let fader = *track.insert_nodes.last().unwrap();
+    let pcm = vec![0.125; 4096];
+    h.worker.handle_cmd(EngineCmd::SetFrozenInput(
+        fader,
+        Some(FrozenInput {
+            pcm: Arc::new((pcm.clone(), pcm)),
+            captured: Arc::new(track.instrument_node.into_iter().collect()),
+        }),
+    ));
+    assert!(h.worker.playing);
+    assert_eq!(h.worker.current_frame, frame);
+    h.worker.render_one_block();
+    assert_eq!(h.worker.current_frame, frame + ENGINE_BLOCK_FRAMES as u64);
+    assert_eq!(h.consumer.pop().unwrap(), [0.125; 2]);
 }

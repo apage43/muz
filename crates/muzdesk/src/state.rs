@@ -4,6 +4,15 @@
 //! track Freeze, background Render & Play, piece-first Source tree, and honest
 //! A/B/X + `.muzdesk/{notes,requests,answers,changes}` CAS workflow.
 
+mod audio;
+use crate::audio_cache::CachedAudio;
+pub(crate) use audio::OfflineMix;
+pub use audio::{
+    ActiveSourceLocation, BounceRecord, BounceScope, BounceStatus, DeskGateMetric, DeskGatesReport,
+    FreezeRejectReason, FreezeTarget, FrozenStrip, PlaybackSourceMode, ScoreSpan,
+};
+use audio::{AudioBackend, BounceJobOutput, FreezeCut, PreparedAudioSource};
+
 use crate::audition::{
     AuditionGraph, AuditionKey, ChangeEvaluation, LiveAudition, evaluate_changes,
 };
@@ -20,8 +29,7 @@ use crate::desk_worker::{
 use crate::engine::{
     DEFAULT_SAMPLE_RATE, EngineCmd, EngineHandle, SeekMode, SwapMode, compile_concrete_target,
     compile_embedded_centrifuge, ensure_renderable_topology, first_sounding_tick,
-    render_piece_bounce_offline, render_track_stem_offline, render_workspace_span_monitored,
-    span_clip_request, synthesize_workspace_vocals_offline,
+    render_workspace_span_monitored, span_clip_request, synthesize_workspace_vocals_offline,
 };
 use crate::library::{
     DeskConfig, LibraryIndex, LibraryQuery, LibraryState, ResolvedLaunch, env_library_var,
@@ -463,6 +471,7 @@ pub struct SourceTreeFile {
 #[derive(Clone)]
 pub struct PreparedSource {
     local_spine: Option<PathBuf>,
+    audio_source: PreparedAudioSource,
     pub workspace: CompiledWorkspace,
     /// A second copy for the audio engine, so the UI thread never clones a workspace.
     pub engine_copy: Box<CompiledWorkspace>,
@@ -492,6 +501,7 @@ impl std::fmt::Debug for PreparedSource {
 impl PreparedSource {
     pub fn prepare(ws: CompiledWorkspace) -> Self {
         let topology = ensure_renderable_topology(&ws);
+        let audio_source = PreparedAudioSource::new(&ws, &topology);
         let strips = build_strips_from_topology(&topology);
         let drum_tracks = detect_drum_tracks(&ws, &topology);
         let (clips, contours, pitch_ranges) = build_timeline_clips(&ws, &topology, &drum_tracks);
@@ -505,6 +515,7 @@ impl PreparedSource {
         };
         Self {
             local_spine: compiled_local_spine(&ws),
+            audio_source,
             engine_copy: Box::new(ws.clone()),
             workspace: ws,
             topology,
@@ -547,16 +558,18 @@ pub enum BgCompletion {
         launch: ResolvedLaunch,
         watcher: Option<LibraryWatcher>,
     },
-    FreezeDone {
+    FreezeCacheDone {
         job: BgJobStamp,
-        track_id: String,
-        out_node: NodeId,
-        result: Result<crate::engine::FrozenStem, String>,
+        cut: FreezeCut,
+        result: Result<(CachedAudio, String, Option<PathBuf>), String>,
     },
-    RenderPlayDone {
+    GatesDone {
         job: BgJobStamp,
-        revision: u64,
-        result: Result<BounceClip, String>,
+        result: Result<DeskGatesReport, String>,
+    },
+    BounceDone {
+        job: BgJobStamp,
+        result: Result<BounceJobOutput, String>,
     },
     CpuMeasured {
         job: BgJobStamp,
@@ -679,7 +692,8 @@ pub type BgJobId = u64;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BgJobKind {
     Freeze(String),
-    RenderPlay,
+    Gates,
+    Bounce,
     MeasureCpu,
     Abx,
     Vocals,
@@ -1712,6 +1726,17 @@ pub struct DeskState {
     pub node_cpu_pct: BTreeMap<NodeId, f32>,
     pub measured_cpu_pct: BTreeMap<NodeId, f32>,
     pub freeze_states: BTreeMap<String, FreezeStatus>,
+    pub frozen_strips: BTreeMap<String, FrozenStrip>,
+    pub gates_report: Option<DeskGatesReport>,
+    pub gates_stale: bool,
+    pub playback_source_mode: PlaybackSourceMode,
+    pub bounce_history: Vec<BounceRecord>,
+    pub suggest_bounce_prompt: bool,
+    pub bounce_mix_stale: bool,
+    pub active_provenance_lines: BTreeMap<PathBuf, Vec<usize>>,
+    pub provenance_exact: bool,
+    pub provenance_version: u64,
+    audio_backend: AudioBackend,
     pub render_play_active: bool,
     pub render_play_revision: Option<u64>,
     pub bg_jobs: BTreeMap<BgJobId, BgJobEntry>,
@@ -2019,7 +2044,7 @@ impl DeskState {
             Some(source_stamp),
         ));
 
-        let st = Self {
+        let mut st = Self {
             workspace: ws,
             topology: topo,
             revision: if project_root.is_some() { 0 } else { 1 },
@@ -2080,6 +2105,17 @@ impl DeskState {
             node_cpu_pct: BTreeMap::new(),
             measured_cpu_pct: BTreeMap::new(),
             freeze_states,
+            frozen_strips: BTreeMap::new(),
+            gates_report: None,
+            gates_stale: false,
+            playback_source_mode: PlaybackSourceMode::default(),
+            bounce_history: Vec::new(),
+            suggest_bounce_prompt: false,
+            bounce_mix_stale: false,
+            active_provenance_lines: BTreeMap::new(),
+            provenance_exact: false,
+            provenance_version: 0,
+            audio_backend: AudioBackend::default(),
             render_play_active: false,
             render_play_revision: None,
             bg_jobs: BTreeMap::new(),
@@ -2198,6 +2234,7 @@ impl DeskState {
                 collapsed_source_groups,
             },
         };
+        st.init_audio_source();
         st.sync_live_bindings();
         st
     }
@@ -2241,6 +2278,14 @@ impl DeskState {
                         self.loading_seq = Some(handle.latest_load_seq());
                         self.engine_loading_piece =
                             Some(self.target_label(self.compile_target_path.as_deref()));
+                    }
+                    let rate = handle.sample_rate();
+                    if rate != self.telemetry.sample_rate {
+                        self.telemetry.sample_rate = rate;
+                        self.restore_freeze_cache();
+                    }
+                    if self.loading_seq.is_none() {
+                        handle.send(EngineCmd::SetFrozenInputs(self.frozen_inputs()));
                     }
                     self.services.engine = Some(handle);
                 }
@@ -2634,6 +2679,7 @@ impl DeskState {
                 }
                 for p in &mut strip.params {
                     if p.node_path == op.node_path && p.param_id == op.param_id {
+                        mix_changed |= p.value != p.default_value;
                         p.value = p.default_value;
                         p.normalized = param_to_norm(p.value, p.scale);
                         p.formatted = format_param_value(p.value, p.scale);
@@ -2649,6 +2695,7 @@ impl DeskState {
             }
         }
         if mix_changed {
+            self.audio_mix_changed();
             self.push_live_mix();
         }
     }
@@ -2903,6 +2950,8 @@ impl DeskState {
             self.pause();
         }
         self.switch_origin = Some(origin);
+        self.cancel_bg_job_kind(&BgJobKind::Gates);
+        self.cancel_bg_job_kind(&BgJobKind::Bounce);
         self.pending_switch_target = Some(path.to_path_buf());
         self.panic_audition();
         self.play_when_ready |= self.is_compatible_switch && origin.playing && !self.playing;
@@ -3018,9 +3067,6 @@ impl DeskState {
         self.is_compatible_switch = keep_position;
         if switching_piece {
             if let Some(eng) = &self.services.engine {
-                if self.render_play_active {
-                    eng.send(EngineCmd::SetRenderPlayback(None));
-                }
                 if self.abx.compare_active {
                     eng.send(EngineCmd::SetAbxCompareActive(false));
                 }
@@ -3082,7 +3128,7 @@ impl DeskState {
         }
     }
 
-    /// Drain background worker completions (`PieceCompiled`, `FreezeDone`, `RenderPlayDone`,
+    /// Drain background worker completions (`PieceCompiled`, `FreezeCacheDone`, `BounceDone`,
     /// `CpuMeasured`, `AbxReady`). Returns `true` when UI state changed.
     pub fn poll_background_jobs(&mut self) -> bool {
         let mut changed = false;
@@ -3156,63 +3202,22 @@ impl DeskState {
                         Err(diags) => self.fail_piece_switch(path, diags),
                     }
                 }
-                BgCompletion::FreezeDone {
-                    job,
-                    track_id,
-                    out_node,
-                    result,
-                } => {
-                    let Some(entry) = self.finish_bg_job(&job) else {
-                        continue;
-                    };
-                    match result {
-                        Ok(pcm) => {
-                            if let Some(eng) = &self.services.engine {
-                                eng.send(EngineCmd::SetFrozenStem(out_node, Some(pcm)));
+                BgCompletion::FreezeCacheDone { job, cut, result } => {
+                    self.complete_freeze(job, cut, result);
+                }
+                BgCompletion::GatesDone { job, result } => {
+                    if self.finish_bg_job(&job).is_some() {
+                        match result {
+                            Ok(report) => {
+                                self.gates_report = Some(report);
+                                self.gates_stale = false;
                             }
-                            self.freeze_states
-                                .insert(track_id.clone(), FreezeStatus::Frozen);
-                            self.set_status(format!(
-                                "Frozen {track_id} (fader, pan, M/S stay live)"
-                            ));
-                        }
-                        Err(err) => {
-                            self.freeze_states
-                                .insert(track_id.clone(), FreezeStatus::Failed(err.clone()));
-                            self.report_bg_job_error(
-                                Some(job),
-                                entry.kind,
-                                format!("Freeze failed for {track_id}: {err}"),
-                            );
+                            Err(err) => self.report_bg_job_error(Some(job), BgJobKind::Gates, err),
                         }
                     }
                 }
-                BgCompletion::RenderPlayDone {
-                    job,
-                    revision,
-                    result,
-                } => {
-                    let Some(entry) = self.finish_bg_job(&job) else {
-                        continue;
-                    };
-                    match result {
-                        Ok(clip) => {
-                            self.render_play_active = true;
-                            self.render_play_revision = Some(revision);
-                            self.playing = true;
-                            if let Some(eng) = &self.services.engine {
-                                eng.send(EngineCmd::SetRenderPlayback(Some(clip)));
-                            }
-                            self.set_status(format!(
-                                "Playing rendered copy of Revision {revision}"
-                            ));
-                        }
-                        Err(err) => self.report_bg_job_error(
-                            Some(job),
-                            entry.kind,
-                            format!("Render failed: {err}"),
-                        ),
-                    }
+                BgCompletion::BounceDone { job, result } => {
+                    self.complete_bounce(job, result);
                 }
                 BgCompletion::CpuMeasured { job, result } => {
                     let Some(entry) = self.finish_bg_job(&job) else {
@@ -3286,7 +3291,21 @@ impl DeskState {
             && (engine.loaded_seq() >= seq || engine.latest_load_seq() > seq)
         {
             self.loading_seq = None;
+            if engine.loaded_seq() == seq {
+                engine.send(EngineCmd::SetFrozenInputs(self.frozen_inputs()));
+            }
             self.push_live_mix();
+            self.push_bounce_playback();
+            if self.playback_source_mode == PlaybackSourceMode::Bounce
+                && self.playing
+                && !self.render_play_active
+                && !self
+                    .bg_jobs
+                    .values()
+                    .any(|job| job.kind == BgJobKind::Bounce)
+            {
+                self.refresh_bounce_for_mix();
+            }
             changed = true;
             if let Some(label) = self.engine_loading_piece.take() {
                 if self.loading_piece_label.is_none() {
@@ -3303,8 +3322,12 @@ impl DeskState {
                 (&self.services.engine, self.pending_vocal_audio.take())
         {
             let mix = compute_live_mix_state(&self.topology, &self.strips);
-            self.loading_seq =
-                Some(engine.load_workspace_with_mix(workspace, SwapMode::Gapless, Some(mix)));
+            self.loading_seq = Some(engine.load_workspace_with_frozen(
+                workspace,
+                SwapMode::Gapless,
+                Some(mix),
+                self.frozen_inputs(),
+            ));
             self.audition.playing = AuditionGraph::Source;
             self.audition.requested = None;
             changed = true;
@@ -3380,6 +3403,7 @@ impl DeskState {
     ) {
         let PreparedSource {
             local_spine,
+            audio_source,
             workspace: ws,
             engine_copy,
             topology: topo,
@@ -3645,8 +3669,7 @@ impl DeskState {
 
         let secs = self.topology.spine.ticks_to_seconds(prev_tick).0;
         self.telemetry.current_tick = prev_tick.0;
-        self.telemetry.current_frame = (secs
-            * self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE) as f64)
+        self.telemetry.current_frame = (secs * f64::from(self.audio_sample_rate()))
             .round()
             .max(0.0) as u64;
 
@@ -3661,6 +3684,7 @@ impl DeskState {
             ));
         }
         self.sync_keyboard_to_playhead();
+        self.reset_audio_source(audio_source, switching_piece);
 
         if let Some(eng) = &self.services.engine {
             let mode = if reset_playhead || (switching_piece && !self.playing) {
@@ -3669,7 +3693,8 @@ impl DeskState {
                 SwapMode::Gapless
             };
             let mix = compute_live_mix_state(&self.topology, &self.strips);
-            let seq = eng.load_workspace_with_mix(engine_copy, mode, Some(mix));
+            let seq =
+                eng.load_workspace_with_frozen(engine_copy, mode, Some(mix), self.frozen_inputs());
             self.loading_seq = Some(seq);
             if switching_piece || self.engine_loading_piece.is_some() {
                 self.engine_loading_piece =
@@ -3716,6 +3741,16 @@ impl DeskState {
         }
         self.playing = true;
         self.telemetry.playing = 1;
+        self.refresh_provenance(std::time::Instant::now(), true);
+        if self.playback_source_mode == PlaybackSourceMode::Bounce
+            && !self.render_play_active
+            && !self
+                .bg_jobs
+                .values()
+                .any(|entry| entry.kind == BgJobKind::Bounce)
+        {
+            self.refresh_bounce_for_mix();
+        }
         if self.follow_paused_by_scroll {
             self.follow_playhead = true;
             self.follow_paused_by_scroll = false;
@@ -3740,6 +3775,7 @@ impl DeskState {
         self.play_when_ready = false;
         self.playing = false;
         self.telemetry.playing = 0;
+        self.refresh_provenance(std::time::Instant::now(), true);
         if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::Pause);
         }
@@ -3775,13 +3811,14 @@ impl DeskState {
         }
         let secs = self.topology.spine.ticks_to_seconds(clamped).0;
         self.telemetry.current_tick = clamped.0;
-        self.telemetry.current_frame = (secs
-            * self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE) as f64)
+        self.telemetry.current_frame = (secs * f64::from(self.audio_sample_rate()))
             .round()
             .max(0.0) as u64;
+        self.handle_bounce_transport_edit(clamped);
         if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::SeekTick(clamped));
         }
+        self.refresh_provenance(std::time::Instant::now(), true);
         self.sync_keyboard_to_playhead();
         self.sync_live_bindings();
     }
@@ -3813,6 +3850,7 @@ impl DeskState {
             self.set_loop_span(Some(sec.span));
             self.seek_to_tick(sec.span.start);
             self.sync_note_scope_from_context();
+            self.handle_bounce_transport_edit(self.playhead_tick());
             self.on_selection_or_playhead_changed();
             self.set_status(format!("Looping {}", self.humanized_section_name(&sec.id)));
         }
@@ -3824,6 +3862,7 @@ impl DeskState {
             eng.send(EngineCmd::SetLoop(span));
             eng.send(EngineCmd::SetLooping(self.looping));
         }
+        self.handle_bounce_transport_edit(self.playhead_tick());
         self.sync_note_scope_from_context();
     }
 
@@ -3843,6 +3882,7 @@ impl DeskState {
         if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::SetLooping(self.looping));
         }
+        self.handle_bounce_transport_edit(self.playhead_tick());
         self.set_status(if self.looping { "Loop on" } else { "Loop off" });
     }
 
@@ -4330,6 +4370,9 @@ impl DeskState {
     }
 
     pub fn toggle_bus_group_mute(&mut self, bus_id: &str) {
+        if self.frozen_bus_capturing_strip(bus_id).is_some() {
+            return;
+        }
         if let Some(bi) = self
             .strips
             .iter()
@@ -4355,6 +4398,7 @@ impl DeskState {
             }
         }
         self.refresh_bus_group_mix();
+        self.audio_mix_changed();
         self.push_live_mix();
         self.set_status(format!(
             "{} {}",
@@ -4364,6 +4408,9 @@ impl DeskState {
     }
 
     pub fn toggle_bus_group_solo(&mut self, bus_id: &str) {
+        if self.frozen_bus_capturing_strip(bus_id).is_some() {
+            return;
+        }
         if let Some(bi) = self
             .strips
             .iter()
@@ -4391,6 +4438,7 @@ impl DeskState {
             }
         }
         self.refresh_bus_group_mix();
+        self.audio_mix_changed();
         self.push_live_mix();
         self.set_status(format!(
             "{} {}",
@@ -4985,17 +5033,24 @@ impl DeskState {
     }
 
     pub fn toggle_mute(&mut self, strip_idx: usize) {
+        if self.strip_captured(strip_idx) {
+            return;
+        }
         if let Some(st) = self.strips.get_mut(strip_idx) {
             st.mute = !st.mute;
             let mute = st.mute;
             let id = st.id.clone();
             self.refresh_bus_group_mix();
+            self.audio_mix_changed();
             self.push_live_mix();
             self.set_status(format!("{id} {}", if mute { "muted" } else { "unmuted" }));
         }
     }
 
     pub fn toggle_solo(&mut self, strip_idx: usize) {
+        if self.strip_captured(strip_idx) {
+            return;
+        }
         if let Some(st) = self.strips.get_mut(strip_idx) {
             st.solo = !st.solo;
             let solo = st.solo;
@@ -5006,19 +5061,27 @@ impl DeskState {
                 tr.solo = solo;
             }
             self.refresh_bus_group_mix();
+            self.audio_mix_changed();
             self.push_live_mix();
             self.set_status(format!("{id} {}", if solo { "soloed" } else { "unsoloed" }));
         }
     }
 
     pub fn set_strip_gain_db(&mut self, strip_idx: usize, gain_db: f32, stage_change: bool) {
+        if self.strip_captured(strip_idx) {
+            return;
+        }
         let Some(st) = self.strips.get_mut(strip_idx) else {
             return;
         };
+        let previous = st.gain_db;
         st.gain_db = gain_db.clamp(-60.0, 6.0);
         let id = st.id.clone();
         let from_v = st.default_gain_db;
         let to_v = st.gain_db;
+        if previous != to_v {
+            self.audio_mix_changed();
+        }
         self.push_live_mix();
         if stage_change {
             self.stage_or_coalesce_param_override(
@@ -5033,13 +5096,20 @@ impl DeskState {
     }
 
     pub fn set_strip_pan(&mut self, strip_idx: usize, pan: f32, stage_change: bool) {
+        if self.strip_captured(strip_idx) {
+            return;
+        }
         let Some(st) = self.strips.get_mut(strip_idx) else {
             return;
         };
+        let previous = st.pan;
         st.pan = pan.clamp(-1.0, 1.0);
         let id = st.id.clone();
         let from_v = st.default_pan;
         let to_v = st.pan;
+        if previous != to_v {
+            self.audio_mix_changed();
+        }
         self.push_live_mix();
         if stage_change {
             self.stage_or_coalesce_param_override(
@@ -5060,6 +5130,9 @@ impl DeskState {
         norm: f32,
         stage_change: bool,
     ) {
+        if self.strip_captured(strip_idx) {
+            return;
+        }
         let Some(strip) = self.strips.get_mut(strip_idx) else {
             return;
         };
@@ -5068,6 +5141,7 @@ impl DeskState {
         };
         let clamped = norm.clamp(0.0, 1.0);
         let value = norm_to_param(clamped, p.scale);
+        let previous = p.value;
         p.normalized = clamped;
         p.value = value;
         p.formatted = format_param_value(value, p.scale);
@@ -5079,6 +5153,9 @@ impl DeskState {
         let from_value = p.default_value;
         let formatted = p.formatted.clone();
 
+        if previous != value {
+            self.audio_mix_changed();
+        }
         if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::SetDeviceParam {
                 node_id,
@@ -5382,13 +5459,14 @@ impl DeskState {
     }
 
     fn finish_bg_job(&mut self, stamp: &BgJobStamp) -> Option<BgJobEntry> {
+        let entry = self.bg_jobs.get(&stamp.job_id)?;
+        if entry.stamp != *stamp || entry.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         if self.compile_target_path != stamp.target
             || self.source_generation != stamp.source_generation
         {
-            return None;
-        }
-        let entry = self.bg_jobs.get(&stamp.job_id)?;
-        if entry.stamp != *stamp || entry.cancel.load(Ordering::Relaxed) {
+            self.cancel_bg_job(stamp.job_id);
             return None;
         }
         let entry = self.bg_jobs.remove(&stamp.job_id)?;
@@ -5414,8 +5492,12 @@ impl DeskState {
         if let Some(job) = self.bg_jobs.remove(&id) {
             job.cancel.store(true, Ordering::Relaxed);
             self.clear_bg_job_activity(&job.kind);
-            if let BgJobKind::Freeze(track) = job.kind {
-                self.freeze_states.insert(track, FreezeStatus::Live);
+            match job.kind {
+                BgJobKind::Freeze(track) => {
+                    self.freeze_states.insert(track, FreezeStatus::Live);
+                }
+                BgJobKind::Bounce => self.mark_bounce_cancelled(id),
+                _ => {}
             }
         }
     }
@@ -5449,74 +5531,32 @@ impl DeskState {
     }
 
     pub fn toggle_freeze_track(&mut self, strip_idx: usize) {
-        let Some(strip) = self.strips.get(strip_idx).cloned() else {
+        let Some(strip) = self.strips.get(strip_idx) else {
             return;
         };
-        if strip.is_bus {
-            return;
-        }
-        let cur = self.freeze_status_for(&strip.id);
-        match cur {
+        let id = strip.id.clone();
+        let target = if strip.is_bus {
+            FreezeTarget::Bus(id.clone())
+        } else {
+            FreezeTarget::Track(id.clone())
+        };
+        match self.freeze_status_for(&id) {
             FreezeStatus::Frozen => {
-                if let Some(eng) = &self.services.engine {
-                    eng.send(EngineCmd::SetFrozenStem(strip.node_id, None));
+                if let Err(err) = self.unfreeze(&id) {
+                    self.report_bg_job_error(None, BgJobKind::Freeze(id), err.to_string());
                 }
-                self.freeze_states
-                    .insert(strip.id.clone(), FreezeStatus::Live);
-                self.set_status(format!("Unfroze {}", strip.id));
             }
             FreezeStatus::Freezing(_) | FreezeStatus::Queued => {
-                self.cancel_bg_job_kind(&BgJobKind::Freeze(strip.id.clone()));
-                self.set_status(format!("Cancelled freeze for {}", strip.id));
+                self.cancel_bg_job_kind(&BgJobKind::Freeze(id))
             }
             FreezeStatus::Live | FreezeStatus::OutOfDate | FreezeStatus::Failed(_) => {
-                self.start_freeze_track(strip.id, strip.node_id);
+                let _ = self.start_freeze(target);
             }
         }
     }
 
-    pub fn start_freeze_track(&mut self, track_id: String, out_node: NodeId) {
-        let job = self.register_bg_job(
-            BgJobKind::Freeze(track_id.clone()),
-            format!("Freezing {track_id}"),
-        );
-        self.freeze_states
-            .insert(track_id.clone(), FreezeStatus::Queued);
-        let ws = self.workspace.clone();
-        let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
-        let daemon = self.services.daemon.clone();
-        let tid = track_id.clone();
-        self.set_status(format!("Freezing {track_id} in background…"));
-        self.spawn_bg_job(
-            job,
-            "mz-freeze",
-            move |entry| {
-                entry.progress_pct.store(1, Ordering::Relaxed);
-                let request = muz_render::RenderRequest::full()
-                    .stems(muz_render::Selection::Only([tid.clone()].into()));
-                match daemon_render(
-                    daemon.as_ref(),
-                    &ws,
-                    &request,
-                    sr,
-                    &entry.cancel,
-                    &entry.progress_pct,
-                ) {
-                    Some(rendered) => rendered
-                        .map(|mut output| Arc::new(output.stems.remove(&tid).unwrap_or_default())),
-                    None => {
-                        render_track_stem_offline(&ws, &tid, sr, &entry.cancel, &entry.progress_pct)
-                    }
-                }
-                .map_err(|e| e.to_string())
-            },
-            move |job, result| BgCompletion::FreezeDone {
-                job,
-                track_id,
-                out_node,
-                result,
-            },
-        );
+    pub fn start_freeze_track(&mut self, track_id: String) -> Result<(), FreezeRejectReason> {
+        self.start_freeze(FreezeTarget::Track(track_id))
     }
 
     pub fn start_measure_cpu(&mut self) {
@@ -5541,63 +5581,11 @@ impl DeskState {
     }
 
     pub fn start_render_and_play(&mut self) {
-        if self.render_play_active {
-            self.stop_render_and_play();
-            return;
-        }
-        let rev = self.revision;
-        let job = self.register_bg_job(
-            BgJobKind::RenderPlay,
-            format!("Rendering {}", self.topology.piece_name),
-        );
-        let ws = self.workspace.clone();
-        let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
-        let daemon = self.services.daemon.clone();
-        self.set_status("Rendering audio copy in background…");
-        self.spawn_bg_job(
-            job,
-            "mz-render-play",
-            move |entry| {
-                let label = format!("Rendered copy (Revision {rev})");
-                let request = muz_render::RenderRequest::full();
-                match daemon_render(
-                    daemon.as_ref(),
-                    &ws,
-                    &request,
-                    sr,
-                    &entry.cancel,
-                    &entry.progress_pct,
-                ) {
-                    Some(rendered) => rendered.map(|output| {
-                        let (l, r) = output.master;
-                        BounceClip::from_planar(label, &l, &r, sr)
-                    }),
-                    None => render_piece_bounce_offline(
-                        label,
-                        &ws,
-                        sr,
-                        &entry.cancel,
-                        &entry.progress_pct,
-                    ),
-                }
-                .map_err(|e| e.to_string())
-            },
-            move |job, result| BgCompletion::RenderPlayDone {
-                job,
-                revision: rev,
-                result,
-            },
-        );
+        self.toggle_cached_render_play();
     }
 
     pub fn stop_render_and_play(&mut self) {
-        self.cancel_bg_job_kind(&BgJobKind::RenderPlay);
-        self.render_play_active = false;
-        self.render_play_revision = None;
-        if let Some(eng) = &self.services.engine {
-            eng.send(EngineCmd::SetRenderPlayback(None));
-        }
-        self.set_status("Returned to live playback");
+        self.return_to_live_playback();
     }
 
     // ---- Collaboration Notes & Honest Requests / A/B/X ----
@@ -6058,6 +6046,9 @@ impl DeskState {
         else {
             return;
         };
+        if self.frozen_bus_capturing_strip(&track_id).is_some() {
+            return;
+        }
         let muted = if self.score_muted_tracks.contains(&track_id) {
             self.score_muted_tracks.remove(&track_id);
             false
@@ -6065,6 +6056,7 @@ impl DeskState {
             self.score_muted_tracks.insert(track_id.clone());
             true
         };
+        self.audio_mix_changed();
         self.sync_score_muted_nodes();
         self.set_status(if muted {
             format!("Muted {track_id}'s written score (instrument & FX live for noodling)")
@@ -6774,6 +6766,9 @@ impl DeskState {
                 && let Ok(text) = std::fs::read_to_string(&path)
             {
                 self.workspace.sources.insert(path.clone(), text);
+                self.cancel_bg_job_kind(&BgJobKind::Gates);
+                self.cancel_bg_job_kind(&BgJobKind::Bounce);
+                self.gates_stale = true;
                 self.source_generation = self.source_generation.wrapping_add(1);
             }
             self.shell.source_file_path = Some(path);
@@ -7151,7 +7146,7 @@ impl DeskState {
         if !self.playing {
             return 0.0;
         }
-        let rate = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE) as f64;
+        let rate = f64::from(self.audio_sample_rate());
         let cur_secs = self.telemetry.current_frame as f64 / rate;
         let end_secs = self.topology.spine.ticks_to_seconds(self.total_ticks()).0;
         (cur_secs - end_secs).max(0.0)
@@ -7494,6 +7489,7 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
 
     if !s.bg_jobs.is_empty() {
         structural_change |= s.poll_freeze_progress();
+        structural_change |= s.poll_bounce_progress();
         tx.wake_after(Duration::from_millis(80));
     }
 
@@ -7567,6 +7563,9 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
             let was_playing = s.playing;
             s.telemetry = snap;
             s.playing = snap.playing != 0;
+            let now = std::time::Instant::now();
+            structural_change |= s.update_bounce_prompt(&eng, now, was_playing);
+            structural_change |= s.refresh_provenance(now, s.playing != was_playing);
             if s.playing != was_playing {
                 structural_change = true;
             }
@@ -9403,9 +9402,7 @@ mod tests {
         let freeze = desk
             .register_bg_job(BgJobKind::Freeze("lead".into()), String::new())
             .stamp;
-        let render = desk
-            .register_bg_job(BgJobKind::RenderPlay, String::new())
-            .stamp;
+        let render = desk.register_bg_job(BgJobKind::Bounce, String::new()).stamp;
         let abx = desk.register_bg_job(BgJobKind::Abx, String::new()).stamp;
         let cpu = desk
             .register_bg_job(BgJobKind::MeasureCpu, String::new())
@@ -9420,17 +9417,15 @@ mod tests {
         desk.open_piece_path_sync(&target);
         let tx = desk.services.bg_jobs.sender();
         let clip = || BounceClip::from_planar("stale", &[0.0; 16], &[0.0; 16], DEFAULT_SAMPLE_RATE);
-        tx.send(BgCompletion::FreezeDone {
+        tx.send(BgCompletion::FreezeCacheDone {
             job: freeze,
-            track_id: "lead".into(),
-            out_node: NodeId(1),
-            result: Ok(Arc::new((Vec::new(), Vec::new()))),
+            cut: FreezeCut::test_cut("lead"),
+            result: Err("stale".into()),
         })
         .unwrap();
-        tx.send(BgCompletion::RenderPlayDone {
+        tx.send(BgCompletion::BounceDone {
             job: render,
-            revision: 99,
-            result: Ok(clip()),
+            result: Err("stale".into()),
         })
         .unwrap();
         tx.send(BgCompletion::AbxReady {
@@ -9479,11 +9474,10 @@ mod tests {
         desk.services
             .bg_jobs
             .sender()
-            .send(BgCompletion::FreezeDone {
+            .send(BgCompletion::FreezeCacheDone {
                 job: b.stamp,
-                track_id: "b".into(),
-                out_node: NodeId(2),
-                result: Ok(Arc::new((Vec::new(), Vec::new()))),
+                cut: FreezeCut::test_cut("b"),
+                result: Err("stale".into()),
             })
             .unwrap();
         desk.poll_background_jobs();
@@ -9494,15 +9488,12 @@ mod tests {
     #[test]
     fn successful_source_reload_does_not_erase_an_unrelated_job_error() {
         let mut desk = DeskState::demo_session(true);
-        let job = desk
-            .register_bg_job(BgJobKind::RenderPlay, String::new())
-            .stamp;
+        let job = desk.register_bg_job(BgJobKind::Gates, String::new()).stamp;
         desk.services
             .bg_jobs
             .sender()
-            .send(BgCompletion::RenderPlayDone {
+            .send(BgCompletion::GatesDone {
                 job,
-                revision: 0,
                 result: Err("render problem".into()),
             })
             .unwrap();
@@ -9517,7 +9508,7 @@ mod tests {
         desk.apply_workspace_hot(desk.workspace.clone(), false, false, "reload".into());
         assert!(desk.compile_diagnostics.is_empty());
         assert_eq!(desk.bg_job_errors.len(), 1);
-        assert_eq!(desk.bg_job_errors[0].kind, BgJobKind::RenderPlay);
+        assert_eq!(desk.bg_job_errors[0].kind, BgJobKind::Gates);
         assert!(
             desk.error_banner
                 .as_deref()

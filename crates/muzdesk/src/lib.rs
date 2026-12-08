@@ -5,6 +5,7 @@
 //! vertical Source viewer, honest A/B/X Review rail, `muz-kb` playable Keys strip,
 //! and deterministic headless `--check-render` / `--check-engine`.
 
+mod audio_cache;
 pub mod audition;
 pub mod clock;
 pub mod collab;
@@ -40,9 +41,11 @@ pub use headless::{
 };
 pub use muz_kb::{MidiConnect, MidiInputOptions};
 pub use state::{
-    AbxSide, AbxState, ChangeCard, DeskLaunchOptions, DeskLayout, DeskState, Dock, DrumBand,
-    FlowDrill, FlowMode, FlowSort, FreezeStatus, MixFilter, Rail, ReviewTab, Selection,
-    SketchHighlight, SourceTab, Stage, TimelineGeometry,
+    AbxSide, AbxState, ActiveSourceLocation, BounceRecord, BounceScope, BounceStatus, ChangeCard,
+    DeskGateMetric, DeskGatesReport, DeskLaunchOptions, DeskLayout, DeskState, Dock, DrumBand,
+    FlowDrill, FlowMode, FlowSort, FreezeRejectReason, FreezeStatus, FreezeTarget, FrozenStrip,
+    MixFilter, PlaybackSourceMode, Rail, ReviewTab, ScoreSpan, Selection, SketchHighlight,
+    SourceTab, Stage, TimelineGeometry,
 };
 
 use anyhow::Result;
@@ -3336,7 +3339,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         ];
         st.bg_job_errors.push(state::BgJobError {
             job: None,
-            kind: state::BgJobKind::RenderPlay,
+            kind: state::BgJobKind::Bounce,
             message: "render pass cancelled".into(),
         });
         st.shell.show_diagnostics_popover = true;

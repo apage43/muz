@@ -322,6 +322,7 @@ impl DeskState {
                 }
                 for p in &mut strip.params {
                     if p.node_path == op.node_path && p.param_id == op.param_id {
+                        mix_changed |= p.value != value;
                         if p.value != value
                             && let Some(eng) = &self.services.engine
                         {
@@ -339,6 +340,7 @@ impl DeskState {
             }
         }
         if mix_changed {
+            self.audio_mix_changed();
             self.push_live_mix();
         }
     }
@@ -346,15 +348,21 @@ impl DeskState {
     /// Send `ws` to the engine; the mix reference switches to `graph` once the engine has
     /// swapped it in (at once when no engine runs).
     fn load_audition_graph(&mut self, ws: CompiledWorkspace, graph: AuditionGraph) {
+        let topology = match &graph {
+            AuditionGraph::Source => self.topology.clone(),
+            AuditionGraph::Edits(topology) => (**topology).clone(),
+        };
+        let frozen =
+            self.frozen_inputs_for_audition(&topology, matches!(graph, AuditionGraph::Edits(_)));
         match &self.services.engine {
             Some(eng) => {
-                let topology = match &graph {
-                    AuditionGraph::Source => &self.topology,
-                    AuditionGraph::Edits(topology) => topology,
-                };
-                let mix = crate::mix::compute_live_mix_state(topology, &self.strips);
-                self.audition.loading_seq =
-                    Some(eng.load_workspace_with_mix(Box::new(ws), SwapMode::Gapless, Some(mix)));
+                let mix = crate::mix::compute_live_mix_state(&topology, &self.strips);
+                self.audition.loading_seq = Some(eng.load_workspace_with_frozen(
+                    Box::new(ws),
+                    SwapMode::Gapless,
+                    Some(mix),
+                    frozen,
+                ));
                 self.audition.loading = Some(graph);
             }
             None => {

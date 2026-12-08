@@ -611,6 +611,7 @@ pub(crate) struct Placed {
     pub gestures: Vec<ScoreGesture>,
     pub events: Vec<ScoreEvent>,
     pub metas: BTreeMap<DefId, TonePerformanceMeta>,
+    pub tone_sources: BTreeMap<DefId, muz_types::SourceLocation>,
     /// Voicings whose tie leads nowhere: they ring on (see [`let_ring`]).
     pub ringing: Vec<DefId>,
     /// Whether notes started at or after the end of the place.
@@ -787,6 +788,9 @@ fn build_events(pl: &Placement, out: &mut Placed) {
                 }),
             });
             record.push((id, n.pitch.clone(), n.tie));
+            if let Some(source) = &n.source {
+                out.tone_sources.insert(id, source.clone());
+            }
             if let Some(scope) = n.scope {
                 out.tone_scopes.insert(id, scope);
             }

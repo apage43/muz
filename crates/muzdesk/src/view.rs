@@ -1421,7 +1421,8 @@ fn diagnostics_popover(s: &DeskState, l: &DeskLayout) -> El {
     for (ei, job_err) in s.bg_job_errors.iter().enumerate() {
         let kind_lbl = match &job_err.kind {
             BgJobKind::Freeze(track) => format!("Freeze · {track}"),
-            BgJobKind::RenderPlay => "Render & Play".to_owned(),
+            BgJobKind::Gates => format!("{:?}", job_err.kind),
+            BgJobKind::Bounce => "Render & Play".to_owned(),
             BgJobKind::MeasureCpu => "Measure CPU".to_owned(),
             BgJobKind::Abx => "A/B/X".to_owned(),
             BgJobKind::Vocals => "Vocals".to_owned(),

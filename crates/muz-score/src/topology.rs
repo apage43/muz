@@ -1849,6 +1849,12 @@ fn split_kit_part_by_pads(
                 tone_meta,
                 gestures: perf.gestures.clone(),
                 sources: perf.sources.clone(),
+                tone_sources: perf
+                    .tone_sources
+                    .iter()
+                    .filter(|(id, _)| def_ids.contains(id))
+                    .map(|(id, source)| (*id, source.clone()))
+                    .collect(),
             }
         });
         out.push(KitPadPart {

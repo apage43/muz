@@ -139,6 +139,7 @@ impl super::PatternVal {
         self.notes
             .iter()
             .map(|n| super::PatternNote {
+                source: None,
                 scope: n.scope.map(|s| s + base).or(wrap),
                 ..n.clone()
             })

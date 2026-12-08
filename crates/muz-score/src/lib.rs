@@ -2513,6 +2513,7 @@ automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
         use crate::eval::{PatternNote, PatternVal, extract_part_lyrics};
         use muz_types::CANONICAL_PPQ;
         let mk = |at: i64, lyric: &str, slur: bool, ks: Option<u8>| PatternNote {
+            source: None,
             at_ticks: at * CANONICAL_PPQ,
             dur_ticks: CANONICAL_PPQ,
             pitch: PitchSpec::Midi(60.0),

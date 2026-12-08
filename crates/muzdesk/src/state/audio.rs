@@ -1,0 +1,145 @@
+use super::*;
+use crate::audio_cache::{self, CachedAudio};
+use crate::engine::{FrozenInput, render_desk_audio};
+use anyhow::{Result, ensure};
+use muz_graph::LiveMixOverride;
+use muz_render::{RenderRequest, SectionMode};
+use std::time::Instant;
+
+mod bounce;
+mod freeze;
+mod gates;
+mod provenance;
+
+use bounce::ActiveBounce;
+pub use bounce::{
+    BounceJobOutput, BounceRecord, BounceScope, BounceStatus, PlaybackSourceMode, ScoreSpan,
+};
+pub use freeze::{FreezeCut, FreezeRejectReason, FreezeTarget, FrozenStrip};
+pub use gates::{DeskGateMetric, DeskGatesReport};
+pub use provenance::ActiveSourceLocation;
+pub(super) use provenance::PreparedAudioSource;
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct AudioBackend {
+    source: PreparedAudioSource,
+    bounce_cache_dir: Option<PathBuf>,
+    bounce: Option<ActiveBounce>,
+    underruns_since: Option<Instant>,
+    provenance_at: Option<Instant>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OfflineMix {
+    pub live: crate::mix::LiveMixState,
+    pub params: BTreeMap<(NodeId, ParamIdx), f32>,
+    pub score_muted: BTreeSet<String>,
+}
+
+impl OfflineMix {
+    pub fn is_neutral(&self) -> bool {
+        self.live.overrides.is_empty()
+            && self.live.muted_edges.is_empty()
+            && self.params.is_empty()
+            && self.score_muted.is_empty()
+    }
+
+    fn signature(&self) -> String {
+        format!("{:?}", self)
+    }
+}
+
+fn source_line(ws: &CompiledWorkspace, file: &str, byte: u32) -> Option<(PathBuf, usize)> {
+    let path = Path::new(file);
+    let (path, source) = ws
+        .sources
+        .get_key_value(path)
+        .or_else(|| ws.sources.get_key_value(&ws.root_dir.join(path)))?;
+    let prefix = source.get(..byte as usize)?;
+    Some((
+        path.clone(),
+        1 + prefix.bytes().filter(|&b| b == b'\n').count(),
+    ))
+}
+
+impl DeskState {
+    pub(super) fn audio_sample_rate(&self) -> u32 {
+        self.services.engine.as_ref().map_or_else(
+            || match self.telemetry.sample_rate {
+                0 => DEFAULT_SAMPLE_RATE,
+                rate => rate,
+            },
+            EngineHandle::sample_rate,
+        )
+    }
+
+    fn offline_mix(&self, topo: &SessionTopology, cut: Option<&FreezeCut>) -> OfflineMix {
+        let mut mix = if let Some(cut) = cut {
+            let mut strips = self.strips.clone();
+            if let Some(strip) = strips.iter_mut().find(|strip| strip.id == cut.target.id()) {
+                strip.mute = false;
+                strip.solo = false;
+            }
+            compute_live_mix_state(topo, &strips)
+        } else {
+            compute_live_mix_state(topo, &self.strips)
+        };
+        let relevant = |node: &NodeId| cut.is_none_or(|cut| cut.upstream.contains(node));
+        mix.overrides
+            .retain(|node, value| relevant(node) && *value != LiveMixOverride::default());
+        mix.muted_edges.retain(|(from, to)| {
+            relevant(from) && (relevant(to) || cut.is_some_and(|cut| cut.node == *to))
+        });
+        let params = self
+            .strips
+            .iter()
+            .flat_map(|strip| &strip.params)
+            .filter(|p| relevant(&p.node_id) && p.value != p.default_value)
+            .map(|p| ((p.node_id, p.param_idx), p.value))
+            .collect();
+        let score_muted = topo
+            .tracks
+            .iter()
+            .filter(|tr| {
+                self.score_muted_tracks.contains(&tr.track_id)
+                    && tr.instrument_node.as_ref().is_some_and(relevant)
+            })
+            .map(|tr| tr.track_id.clone())
+            .collect();
+        OfflineMix {
+            live: mix,
+            params,
+            score_muted,
+        }
+    }
+}
+
+impl DeskState {
+    pub(super) fn reset_audio_source(&mut self, source: PreparedAudioSource, switching: bool) {
+        self.audio_backend.source = source;
+        self.clear_active_bounce();
+        for record in &mut self.bounce_history {
+            if record.target == self.compile_target_path {
+                record.status = BounceStatus::Stale;
+            }
+        }
+        if switching {
+            self.gates_report = None;
+            self.playback_source_mode = PlaybackSourceMode::Auto;
+            self.dismiss_bounce_prompt();
+        }
+        self.gates_stale = !switching;
+        self.refresh_provenance(Instant::now(), true);
+        self.restore_freeze_cache();
+    }
+
+    pub(super) fn init_audio_source(&mut self) {
+        self.audio_backend.bounce_cache_dir =
+            muz_workspace::xdg_cache_dir().map(|dir| dir.join("bounces"));
+        self.audio_backend.source = PreparedAudioSource::new(&self.workspace, &self.topology);
+        self.restore_freeze_cache();
+    }
+}
+
+#[cfg(test)]
+mod tests;

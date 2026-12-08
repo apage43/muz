@@ -14,11 +14,11 @@ pub use live_chase::{
 };
 pub use profile::{DeskBlockProfile, profile_workspace};
 
-use crate::daemon_link::{ShmPublisher, TelemetryRegion};
+use crate::daemon_link::{DaemonLink, ShmPublisher, TelemetryRegion, daemon_render};
 use crate::mix::LiveMixState;
 use crate::player::{BounceClip, BouncePlayer};
 use crate::rt_sched::{RealtimeScheduling, promote_current_thread};
-use crate::state::AbxSide;
+use crate::state::{AbxSide, BgJobEntry, OfflineMix};
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use muz_graph::{AuditionCache, GraphError, GraphExecutor, LiveMixOverride, WorkerSetup};
@@ -379,6 +379,75 @@ fn background_monitor<'a>(
     }
 }
 
+pub(crate) fn render_desk_audio(
+    ws: &CompiledWorkspace,
+    mut topology: SessionTopology,
+    mix: OfflineMix,
+    daemon_compatible: bool,
+    daemon: Option<&DaemonLink>,
+    request: &RenderRequest,
+    sample_rate: u32,
+    job: &BgJobEntry,
+) -> Result<muz_render::RenderOutput> {
+    ensure_render_running(&job.cancel)?;
+    let neutral = mix.is_neutral();
+    if daemon_compatible
+        && neutral
+        && let Some(output) = daemon_render(
+            daemon,
+            ws,
+            request,
+            sample_rate,
+            &job.cancel,
+            &job.progress_pct,
+        )
+    {
+        return output;
+    }
+    for track in &mut topology.tracks {
+        if mix.score_muted.contains(&track.track_id) {
+            track.part_id = None;
+        }
+    }
+    for device in &mut topology.devices {
+        for (&(_, param), &value) in mix
+            .params
+            .range((device.node_id, ParamIdx(0))..=(device.node_id, ParamIdx(u16::MAX)))
+        {
+            if let Some(existing) = device.param_values.iter_mut().find(|(id, _)| *id == param) {
+                existing.1 = value;
+            } else {
+                device.param_values.push((param, value));
+            }
+        }
+    }
+    topology
+        .automations
+        .retain(|lane| !mix.params.contains_key(&(lane.target_node, lane.param)));
+    let options = PrepareOptions {
+        sample_rate,
+        vocals: VocalPolicy {
+            fallback: VocalFallback::AllowBuiltin,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut prepared = PreparedRender::prepare(ws, topology, &options)?;
+    let mut request = request.clone();
+    if !neutral || !daemon_compatible {
+        prepared
+            .executor
+            .set_render_mix(mix.live.overrides, mix.live.muted_edges);
+        request = request
+            .checkpoints(muz_render::Checkpoints::Off)
+            .stem_cache(muz_render::StemCaching::Off);
+    }
+    Ok(prepared.render_monitored(
+        &request,
+        &background_monitor(&job.cancel, &job.progress_pct),
+    )?)
+}
+
 /// Earliest `ScoreTick` across all parts that has a sounding event (aligned to its section start
 /// if it is in the first bar of that section, otherwise the event tick itself). Returns 0 if empty.
 pub fn first_sounding_tick(ws: &CompiledWorkspace) -> ScoreTick {
@@ -464,7 +533,7 @@ pub(crate) fn render_workspace_span_monitored(
 }
 
 /// Offline-render a single track's stereo stem (from frame 0 through the piece's
-/// tail) so [`EngineCmd::SetFrozenStem`] can substitute cached PCM while keeping
+/// tail) so [`EngineCmd::SetFrozenInput`] can substitute cached PCM while keeping
 /// downstream fader, pan, sends, M/S, and meters completely live.
 pub fn render_track_stem_offline(
     ws: &CompiledWorkspace,
@@ -577,6 +646,7 @@ pub struct PreparedRevision {
     is_initial: bool,
     mode: SwapMode,
     mix: Option<LiveMixState>,
+    frozen: BTreeMap<NodeId, FrozenInput>,
     topo: SessionTopology,
     executor: Option<GraphExecutor>,
     /// The loader's plugin session for this revision, if it hosts plugins.
@@ -617,6 +687,104 @@ struct FadingRevision {
 /// A frozen track's left and right channels.
 pub type FrozenStem = Arc<(Vec<f32>, Vec<f32>)>;
 
+#[derive(Clone, Debug)]
+pub struct FrozenInput {
+    pub pcm: FrozenStem,
+    pub captured: Arc<BTreeSet<NodeId>>,
+}
+
+#[derive(Clone)]
+pub struct BouncePlayback {
+    pcm: FrozenStem,
+    start: u64,
+    rate: u32,
+    tempo: Arc<muz_perform::TempoMap>,
+    spine: Arc<FormSpine>,
+}
+
+impl std::fmt::Debug for BouncePlayback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BouncePlayback")
+            .field("start_frame", &self.start)
+            .field("frames", &self.pcm.0.len())
+            .field("rate", &self.rate)
+            .finish()
+    }
+}
+
+impl BouncePlayback {
+    pub fn new(start: u64, pcm: FrozenStem, rate: u32, spine: &FormSpine) -> Self {
+        Self {
+            pcm,
+            start,
+            rate,
+            tempo: Arc::new(muz_perform::TempoMap::new(spine)),
+            spine: Arc::new(spine.clone()),
+        }
+    }
+
+    pub fn duration_secs(&self) -> f64 {
+        self.pcm.0.len() as f64 / f64::from(self.rate)
+    }
+
+    fn end(&self) -> u64 {
+        self.start + self.pcm.0.len() as u64
+    }
+
+    fn tick_at(&self, frame: u64) -> ScoreTick {
+        self.tempo
+            .seconds_to_tick(Seconds(frame as f64 / f64::from(self.rate)))
+    }
+
+    fn frame_at(&self, tick: ScoreTick) -> u64 {
+        (muz_perform::ticks_to_seconds_through_tail(&self.spine, tick).0 * f64::from(self.rate))
+            .round() as u64
+    }
+
+    fn render_block(
+        &self,
+        frame: &mut u64,
+        playing: &mut bool,
+        looping: bool,
+        span: Option<(u64, u64)>,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> (f32, f32) {
+        let (start, end) = if looping {
+            span.map(|(start, end)| (start.max(self.start), end.min(self.end())))
+                .filter(|(start, end)| start < end)
+                .unwrap_or((self.start, self.end()))
+        } else {
+            (self.start, self.end())
+        };
+        let mut peaks = (0.0_f32, 0.0_f32);
+        for (left, right) in left.iter_mut().zip(right.iter_mut()) {
+            if *frame >= end && looping {
+                *frame = start;
+            }
+            if let Some(index) = frame.checked_sub(self.start).filter(|_| *frame < end) {
+                *left = self.pcm.0[index as usize];
+                *right = self.pcm.1[index as usize];
+                peaks.0 = peaks.0.max(left.abs());
+                peaks.1 = peaks.1.max(right.abs());
+                *frame += 1;
+            } else {
+                *left = 0.0;
+                *right = 0.0;
+                *playing = false;
+            }
+        }
+        if *frame >= end {
+            if looping {
+                *frame = start;
+            } else {
+                *playing = false;
+            }
+        }
+        peaks
+    }
+}
+
 // `Retire` is sent from the audio callback, which must not allocate to box the executor.
 #[allow(clippy::large_enum_variant)]
 enum LoaderMsg {
@@ -626,6 +794,7 @@ enum LoaderMsg {
         is_initial: bool,
         mode: SwapMode,
         mix: Option<LiveMixState>,
+        frozen: BTreeMap<NodeId, FrozenInput>,
     },
     Retire {
         executor: Option<GraphExecutor>,
@@ -682,7 +851,8 @@ pub enum EngineCmd {
     Pause,
     Toggle,
     SeekTick(ScoreTick),
-    SetFrozenStem(NodeId, Option<FrozenStem>),
+    SetFrozenInput(NodeId, Option<FrozenInput>),
+    SetFrozenInputs(BTreeMap<NodeId, FrozenInput>),
     SetLoop(Option<TickSpan>),
     SetLooping(bool),
     /// How seeks reach the playhead (see [`SeekMode`]).
@@ -733,8 +903,44 @@ pub enum EngineCmd {
     SetAbxHiddenX(bool),
     SwitchAbx(AbxSide),
     SetAbxCompareActive(bool),
-    SetRenderPlayback(Option<BounceClip>),
+    SetCachedBounce(Option<BouncePlayback>),
     Shutdown,
+}
+
+struct RecentUnderruns {
+    origin: Instant,
+    cursor: AtomicU64,
+    times: [AtomicU64; 3],
+}
+
+impl RecentUnderruns {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            cursor: AtomicU64::new(0),
+            times: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    fn stamp(&self, at: Instant) -> u64 {
+        (at.saturating_duration_since(self.origin).as_nanos() as u64).saturating_add(1)
+    }
+
+    // There is only one sink callback writing these slots.
+    fn record(&self, now: Instant) {
+        let index = self.cursor.fetch_add(1, Ordering::Relaxed) % self.times.len() as u64;
+        self.times[index as usize].store(self.stamp(now), Ordering::Release);
+    }
+
+    fn has_recent(&self, now: Instant, since: Option<Instant>) -> bool {
+        let earliest = now
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or(self.origin);
+        let threshold = self.stamp(since.map_or(earliest, |since| since.max(earliest)));
+        self.times
+            .iter()
+            .all(|stamp| stamp.load(Ordering::Acquire) >= threshold)
+    }
 }
 
 /// Shared atomic/locked telemetry published from the render worker to the UI.
@@ -745,6 +951,8 @@ pub struct SharedTelemetry {
     loaded_generation: AtomicU64,
     loaded_seq: AtomicU64,
     active_playing: AtomicBool,
+    live_playback: AtomicBool,
+    live_underruns: RecentUnderruns,
     live_auditioning: AtomicBool,
     /// `0` = inactive; `1..=10001` = noodle replay progress in `[0.0, 1.0]`.
     noodle_replay_progress: AtomicU32,
@@ -773,6 +981,8 @@ impl SharedTelemetry {
             loaded_generation: AtomicU64::new(0),
             loaded_seq: AtomicU64::new(0),
             active_playing: AtomicBool::new(initial.playing != 0),
+            live_playback: AtomicBool::new(false),
+            live_underruns: RecentUnderruns::new(),
             live_auditioning: AtomicBool::new(false),
             noodle_replay_progress: AtomicU32::new(0),
             audio_error_tx,
@@ -790,6 +1000,12 @@ impl SharedTelemetry {
     fn note_sink_callback(&self, frames: usize) {
         self.sink_callback_frames
             .fetch_max(frames.min(u32::MAX as usize) as u32, Ordering::Relaxed);
+    }
+
+    fn note_sink_shortfall(&self) {
+        if self.live_playback.load(Ordering::Relaxed) {
+            self.live_underruns.record(Instant::now());
+        }
     }
 
     /// Queue depth the producer currently fills the output ring to.
@@ -923,6 +1139,7 @@ impl std::fmt::Debug for EngineHandle {
 }
 
 struct EngineInner {
+    sample_rate: u32,
     cmd_tx: mpsc::Sender<EngineCmd>,
     loader_tx: mpsc::Sender<LoaderMsg>,
     load_seq: Arc<AtomicU64>,
@@ -1009,6 +1226,9 @@ impl NullSink {
                             }
                             if popped > 0 {
                                 cursors.commit_read(popped);
+                            }
+                            if popped < Self::BLOCK as u64 {
+                                telemetry.note_sink_shortfall();
                             }
                             drained += Self::BLOCK as u64;
                         }
@@ -1166,6 +1386,7 @@ impl EngineHandle {
             is_initial: true,
             mode: SwapMode::Seek(initial_tick),
             mix: None,
+            frozen: BTreeMap::new(),
         });
 
         let worker_loader_tx = loader_tx.clone();
@@ -1190,6 +1411,7 @@ impl EngineHandle {
 
         Ok(Self {
             inner: Arc::new(EngineInner {
+                sample_rate: out_rate,
                 cmd_tx,
                 loader_tx,
                 load_seq,
@@ -1218,6 +1440,16 @@ impl EngineHandle {
         mode: SwapMode,
         mix: Option<LiveMixState>,
     ) -> u64 {
+        self.load_workspace_with_frozen(ws, mode, mix, BTreeMap::new())
+    }
+
+    pub(crate) fn load_workspace_with_frozen(
+        &self,
+        ws: Box<CompiledWorkspace>,
+        mode: SwapMode,
+        mix: Option<LiveMixState>,
+        frozen: BTreeMap<NodeId, FrozenInput>,
+    ) -> u64 {
         let seq = self.inner.load_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.inner.loader_tx.send(LoaderMsg::Prepare {
             seq,
@@ -1225,6 +1457,7 @@ impl EngineHandle {
             is_initial: false,
             mode,
             mix,
+            frozen,
         });
         seq
     }
@@ -1246,6 +1479,10 @@ impl EngineHandle {
 
     pub fn latest_load_seq(&self) -> u64 {
         self.inner.load_seq.load(Ordering::Acquire)
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate
     }
 
     pub fn telemetry(&self) -> ShmTelemetrySnapshot {
@@ -1308,6 +1545,10 @@ impl EngineHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(crate) fn has_recent_live_underruns(&self, now: Instant, since: Option<Instant>) -> bool {
+        self.inner.telemetry.live_underruns.has_recent(now, since)
     }
 
     pub fn underrun_count(&self) -> u64 {
@@ -1385,6 +1626,9 @@ fn open_cpal_sink(
                 } else {
                     frame.fill(0.0);
                 }
+            }
+            if popped < frames as u64 {
+                telemetry.note_sink_shortfall();
             }
             if popped > 0 {
                 cursors.commit_read(popped);
@@ -1582,6 +1826,7 @@ fn run_loader_reaper_thread(
                 is_initial,
                 mode,
                 mix,
+                frozen,
             } => {
                 // Latest-wins: skip superseded builds before doing expensive work
                 if !is_initial
@@ -1625,6 +1870,7 @@ fn run_loader_reaper_thread(
                     is_initial,
                     mode,
                     mix,
+                    frozen,
                     topo,
                     executor,
                     plugins: session,
@@ -1762,7 +2008,8 @@ struct EngineWorker {
     active_live_voices: BTreeSet<(NodeId, u16, u64)>,
     audition_tail_frames: usize,
     bounce_player: BouncePlayer,
-    render_player: BouncePlayer,
+    cached_bounce: Option<BouncePlayback>,
+    frozen_inputs: BTreeMap<NodeId, FrozenInput>,
     abx_side: AbxSide,
     abx_hidden_x_is_b: bool,
     sample_rate: u32,
@@ -1840,7 +2087,8 @@ impl EngineWorker {
             active_live_voices: BTreeSet::new(),
             audition_tail_frames: 0,
             bounce_player: BouncePlayer::default(),
-            render_player: BouncePlayer::default(),
+            cached_bounce: None,
+            frozen_inputs: BTreeMap::new(),
             abx_side: AbxSide::A,
             abx_hidden_x_is_b: false,
             sample_rate: sample_rate.max(8_000),
@@ -1950,6 +2198,11 @@ impl EngineWorker {
             return;
         }
         self.active_load_seq = prep.seq;
+        if let Some(exec) = prep.executor.as_mut() {
+            for (&node, input) in &prep.frozen {
+                exec.set_frozen_input(node, input.pcm.clone(), input.captured.clone());
+            }
+        }
         if let Some((superseded, _)) = self.staged.take() {
             self.retire_off_thread(superseded.executor, superseded.plugins);
         }
@@ -1958,7 +2211,7 @@ impl EngineWorker {
             && self.executor.is_some()
             && prep.executor.is_some()
             && !self.bounce_player.enabled
-            && !self.render_player.enabled
+            && self.cached_bounce.is_none()
         {
             if let (Some(mix), Some(exec)) = (&prep.mix, &mut prep.executor) {
                 exec.set_muted_edges(&mix.muted_edges);
@@ -1985,7 +2238,7 @@ impl EngineWorker {
             && self.executor.is_some()
             && prep.executor.is_some()
             && !self.bounce_player.enabled
-            && !self.render_player.enabled;
+            && self.cached_bounce.is_none();
 
         let old_frame = self.current_frame;
         let mapped_tick = self.tick_at_playhead();
@@ -2022,6 +2275,7 @@ impl EngineWorker {
         self.total_frames = prep.total_frames;
         self.tail_quiet_frames = 0;
         self.executor = prep.executor;
+        self.frozen_inputs = prep.frozen;
         if let Some(exec) = self.executor.as_mut() {
             exec.set_muted_edges(&self.muted_edges);
         }
@@ -2041,7 +2295,7 @@ impl EngineWorker {
         *self.telemetry.node_cpu_pct.lock().unwrap() = self.smooth_node_cpu.clone();
         match prep.mode {
             SwapMode::Seek(tick) if !prep.is_initial || !self.user_seeked => {
-                self.render_player.clear();
+                self.cached_bounce = None;
                 self.set_seek_position(tick, self.topo.spine.ticks_to_seconds(tick).0);
             }
             SwapMode::Gapless => {
@@ -2364,7 +2618,8 @@ impl EngineWorker {
         let edits_audio = changed_mix
             || matches!(
                 &cmd,
-                EngineCmd::SetFrozenStem(..)
+                EngineCmd::SetFrozenInput(..)
+                    | EngineCmd::SetFrozenInputs(..)
                     | EngineCmd::SetDeviceParam { .. }
                     | EngineCmd::LiveGesture { .. }
                     | EngineCmd::SetScoreMutedNodes(_)
@@ -2390,18 +2645,24 @@ impl EngineWorker {
             self.finish_warming();
         }
         match cmd {
-            EngineCmd::SetFrozenStem(id, stem) => {
-                self.audition_cache.invalidate(id, true);
-                if let Some(exec) = &mut self.executor {
-                    // Saved states carry the frozen routing they were taken with.
-                    self.live.invalidate();
-                    match stem {
-                        Some(pcm) => exec.set_frozen_stem(id, pcm),
-                        None => {
-                            // The thawed kernel restarts from silence: catch it up.
-                            exec.clear_frozen_stem(id);
-                            self.live.lose_position();
-                        }
+            EngineCmd::SetFrozenInput(id, input) => {
+                self.set_frozen_input(id, input);
+            }
+            EngineCmd::SetFrozenInputs(inputs) => {
+                let prior = std::mem::take(&mut self.frozen_inputs);
+                for (id, old) in prior {
+                    if inputs
+                        .get(&id)
+                        .is_some_and(|input| Arc::ptr_eq(&input.pcm, &old.pcm))
+                    {
+                        self.frozen_inputs.insert(id, old);
+                    } else {
+                        self.set_frozen_input(id, None);
+                    }
+                }
+                for (id, input) in inputs {
+                    if !self.frozen_inputs.contains_key(&id) {
+                        self.set_frozen_input(id, Some(input));
                     }
                 }
             }
@@ -2409,7 +2670,9 @@ impl EngineWorker {
                 if !self.looping && self.current_frame >= self.total_frames {
                     self.current_frame = 0;
                     self.bounce_player.seek_secs(0.0);
-                    self.render_player.seek_secs(0.0);
+                    if let Some(bounce) = &self.cached_bounce {
+                        self.current_frame = bounce.start;
+                    }
                     if let Some(exec) = self.executor.as_mut() {
                         exec.reset_all(self.sample_rate);
                         self.live.lose_position();
@@ -2435,7 +2698,9 @@ impl EngineWorker {
                     if !self.looping && self.current_frame >= self.total_frames {
                         self.current_frame = 0;
                         self.bounce_player.seek_secs(0.0);
-                        self.render_player.seek_secs(0.0);
+                        if let Some(bounce) = &self.cached_bounce {
+                            self.current_frame = bounce.start;
+                        }
                         if let Some(exec) = self.executor.as_mut() {
                             exec.reset_all(self.sample_rate);
                             self.live.lose_position();
@@ -2458,7 +2723,10 @@ impl EngineWorker {
                 let secs = self.topo.spine.ticks_to_seconds(tick).0;
                 self.set_seek_position(tick, secs);
                 self.bounce_player.seek_secs(secs);
-                self.render_player.seek_secs(secs);
+                if let Some(bounce) = &self.cached_bounce {
+                    self.current_frame = bounce.frame_at(tick).clamp(bounce.start, bounce.end());
+                    self.seek_position = Some((self.current_frame, tick));
+                }
                 if let Some(exec) = self.executor.as_mut() {
                     exec.reset_all(self.sample_rate);
                     self.live.lose_position();
@@ -2737,6 +3005,7 @@ impl EngineWorker {
                     is_initial: false,
                     mode,
                     mix: None,
+                    frozen: BTreeMap::new(),
                 });
             }
             EngineCmd::SwapPrepared(prep) => {
@@ -2767,26 +3036,39 @@ impl EngineWorker {
             EngineCmd::SetAbxCompareActive(active) => {
                 self.bounce_player.enabled = active && self.bounce_player.has_clips();
             }
-            EngineCmd::SetRenderPlayback(clip) => match clip {
-                Some(c) => {
-                    let secs = self.current_frame as f64 / self.sample_rate.max(1) as f64;
-                    self.render_player.load(vec![c], 0.0, true);
-                    self.render_player.seek_secs(secs);
-                    self.playing = true;
-                    self.publish_snapshot(0);
-                }
-                None => {
-                    self.render_player.clear();
+            EngineCmd::SetCachedBounce(bounce) => {
+                let had_bounce = self.cached_bounce.is_some();
+                self.cached_bounce = bounce.filter(|bounce| bounce.rate == self.sample_rate);
+                if had_bounce && self.cached_bounce.is_none() {
                     self.live.lose_position();
-                    self.publish_snapshot(0);
+                    self.start_warming();
                 }
-            },
+                self.update_loop_frames();
+                self.publish_snapshot(0);
+            }
             EngineCmd::Shutdown => return true,
         }
         if restart {
             self.start_warming();
         }
         false
+    }
+
+    fn set_frozen_input(&mut self, id: NodeId, input: Option<FrozenInput>) {
+        self.audition_cache.invalidate(id, true);
+        self.live.invalidate();
+        if let Some(input) = input {
+            if let Some(exec) = &mut self.executor {
+                exec.set_frozen_input(id, input.pcm.clone(), input.captured.clone());
+            }
+            self.frozen_inputs.insert(id, input);
+        } else {
+            self.frozen_inputs.remove(&id);
+            if let Some(exec) = &mut self.executor {
+                exec.clear_frozen_stem(id);
+                self.live.lose_position();
+            }
+        }
     }
 
     /// Stops the stream at the playhead: its state is kept as a checkpoint (so the next
@@ -2824,7 +3106,11 @@ impl EngineWorker {
         let t_start = Instant::now();
         self.poll_plugin_restarts();
         let mut n = ENGINE_BLOCK_FRAMES;
-        if self.playing && !self.bounce_player.enabled && self.looping {
+        if self.playing
+            && !self.bounce_player.enabled
+            && self.cached_bounce.is_none()
+            && self.looping
+        {
             let end = self.loop_frames.map_or(self.total_frames, |(_, end)| end);
             n = (n as u64).min(end.saturating_sub(self.current_frame).max(1)) as usize;
         }
@@ -2847,21 +3133,22 @@ impl EngineWorker {
             self.strip_peaks_l.fill(0.0);
             self.strip_peaks_r.fill(0.0);
             (ml, mr)
-        } else if self.playing && self.render_player.enabled && self.render_player.has_clips() {
-            let (ml, mr) = self.render_player.render_block(
-                sample_rate,
-                &mut self.out_l[..n],
-                &mut self.out_r[..n],
-                self.looping,
-            );
-            let piece_secs = self.render_player.offset_secs + self.render_player.pos_secs;
-            self.current_frame = (piece_secs * sample_rate as f64).round().max(0.0) as u64;
-            if !self.looping && self.render_player.pos_secs >= self.render_player.span_secs() {
-                self.playing = false;
-            }
+        } else if self.playing
+            && let Some(bounce) = &self.cached_bounce
+            && self.current_frame >= bounce.start
+            && self.current_frame < bounce.end()
+        {
+            self.seek_position = None;
             self.strip_peaks_l.fill(0.0);
             self.strip_peaks_r.fill(0.0);
-            (ml, mr)
+            bounce.render_block(
+                &mut self.current_frame,
+                &mut self.playing,
+                self.looping,
+                self.loop_frames.or(Some((0, self.total_frames))),
+                &mut self.out_l[..n],
+                &mut self.out_r[..n],
+            )
         } else if self.executor.is_some() {
             let playing = self.playing;
             if playing && self.live.position() != Some(self.current_frame) {
@@ -3155,8 +3442,12 @@ impl EngineWorker {
     }
 
     fn update_loop_frames(&mut self) {
-        let frame =
-            |t| (self.topo.spine.ticks_to_seconds(t).0 * self.sample_rate as f64).round() as u64;
+        let frame = |t| {
+            self.cached_bounce.as_ref().map_or_else(
+                || (self.topo.spine.ticks_to_seconds(t).0 * self.sample_rate as f64).round() as u64,
+                |bounce| bounce.frame_at(t),
+            )
+        };
         self.loop_frames = self.loop_span.filter(|s| s.end > s.start).map(|s| {
             let start = frame(s.start);
             (start, frame(s.end).max(start.saturating_add(1)))
@@ -3241,12 +3532,28 @@ impl EngineWorker {
     }
 
     fn tick_at_playhead(&self) -> ScoreTick {
-        let tick_frame = self.current_frame.min(self.total_frames);
+        let tick_frame = if let Some(bounce) = self
+            .cached_bounce
+            .as_ref()
+            .filter(|_| !self.bounce_player.enabled)
+        {
+            self.current_frame.min(self.total_frames.max(bounce.start))
+        } else {
+            self.current_frame.min(self.total_frames)
+        };
         let secs = Seconds(tick_frame as f64 / self.sample_rate as f64);
         self.seek_position
             .filter(|(frame, _)| *frame == tick_frame)
             .map(|(_, tick)| tick)
-            .unwrap_or_else(|| self.schedule.tempo.seconds_to_tick(secs))
+            .unwrap_or_else(|| {
+                self.cached_bounce
+                    .as_ref()
+                    .filter(|_| !self.bounce_player.enabled)
+                    .map_or_else(
+                        || self.schedule.tempo.seconds_to_tick(secs),
+                        |bounce| bounce.tick_at(tick_frame),
+                    )
+            })
     }
 
     fn publish_snapshot(&mut self, cpu_permille: u32) {
@@ -3275,6 +3582,10 @@ impl EngineWorker {
         let auditioning = !self.active_live_voices.is_empty()
             || self.audition_tail_frames > 0
             || self.noodle_replay.is_some();
+        self.telemetry.live_playback.store(
+            self.playing && !self.bounce_player.enabled && self.cached_bounce.is_none(),
+            Ordering::Relaxed,
+        );
         self.telemetry.publish(snap, auditioning);
         if let Some(shm) = &mut self.shm {
             shm.publish(&snap);

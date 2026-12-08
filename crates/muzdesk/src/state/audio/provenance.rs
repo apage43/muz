@@ -1,0 +1,255 @@
+use super::*;
+use muz_types::SourceLocation;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ActiveSourceLocation {
+    pub file: PathBuf,
+    pub line: usize,
+    pub track_id: String,
+    pub exact_tone: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(in crate::state) struct PreparedAudioSource {
+    pub(super) key: String,
+    provenance: Vec<TrackProvenance>,
+}
+
+impl PreparedAudioSource {
+    pub(in crate::state) fn new(ws: &CompiledWorkspace, topology: &SessionTopology) -> Self {
+        Self {
+            key: audio_cache::workspace_key(ws),
+            provenance: provenance_index(ws, topology),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct TrackProvenance {
+    pub(super) notes: Vec<SourceNote>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SourceNote {
+    start: f64,
+    end: f64,
+    pub(super) location: ActiveSourceLocation,
+    max_end: f64,
+}
+
+fn locate_note(
+    ws: &CompiledWorkspace,
+    line_starts: &BTreeMap<&Path, Vec<usize>>,
+    track: &TrackBinding,
+    source: &SourceLocation,
+    exact_tone: bool,
+) -> Option<ActiveSourceLocation> {
+    let path = Path::new(&source.file);
+    let (file, text) = ws
+        .sources
+        .get_key_value(path)
+        .or_else(|| ws.sources.get_key_value(&ws.root_dir.join(path)))?;
+    let byte = source.span.start as usize;
+    if !text.is_char_boundary(byte) {
+        return None;
+    }
+    let line = 1 + line_starts
+        .get(file.as_path())?
+        .partition_point(|&start| start <= byte);
+    Some(ActiveSourceLocation {
+        file: file.clone(),
+        line,
+        track_id: track.track_id.clone(),
+        exact_tone,
+    })
+}
+
+pub(super) fn provenance_index(
+    ws: &CompiledWorkspace,
+    topo: &SessionTopology,
+) -> Vec<TrackProvenance> {
+    let line_starts = ws
+        .sources
+        .iter()
+        .map(|(file, text)| {
+            let starts = text.match_indices('\n').map(|(at, _)| at + 1).collect();
+            (file.as_path(), starts)
+        })
+        .collect();
+    topo.tracks
+        .iter()
+        .map(|track| {
+            let Some(part_id) = &track.part_id else {
+                return TrackProvenance::default();
+            };
+            let Some(part) = ws.parts.get(part_id) else {
+                return TrackProvenance::default();
+            };
+            let Some(perf) = ws.part_performance.get(part_id) else {
+                return TrackProvenance::default();
+            };
+            let Ok(performed) = muz_perform::lower_part_performed(part, Some(perf), &topo.spine)
+            else {
+                return TrackProvenance::default();
+            };
+            let declarations: BTreeMap<_, _> = perf
+                .sources
+                .iter()
+                .filter_map(|source| {
+                    let location = locate_note(
+                        ws,
+                        &line_starts,
+                        track,
+                        &SourceLocation {
+                            file: source.file.clone(),
+                            span: source.span,
+                        },
+                        false,
+                    )?;
+                    Some(source.tones.iter().map(move |id| (*id, location.clone())))
+                })
+                .flatten()
+                .collect();
+            let places: Vec<_> = part
+                .events
+                .iter()
+                .filter_map(|event| {
+                    let ScoreEvent::Voicing { at, tones, .. } = event;
+                    let location = tones.iter().find_map(|tone| declarations.get(&tone.id))?;
+                    Some((*at, location))
+                })
+                .collect();
+            let fallback = |tick: ScoreTick| {
+                let next = places.partition_point(|(at, _)| *at < tick);
+                let adjacent = next.saturating_sub(1)..(next + 1).min(places.len());
+                places[adjacent]
+                    .iter()
+                    .min_by_key(|(at, _)| at.0.abs_diff(tick.0))
+                    .map(|(_, location)| (*location).clone())
+            };
+            let sustained: BTreeSet<_> = performed
+                .tones
+                .iter()
+                .zip(&performed.allocations)
+                .filter_map(|(tone, &(_, glide))| {
+                    if glide {
+                        tone.tie_from.map(|tie| tie.prev_tone)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mut next_onset = BTreeMap::new();
+            let mut notes: Vec<_> = performed
+                .tones
+                .iter()
+                .zip(&performed.allocations)
+                .rev()
+                .filter_map(|(tone, &(voice, _))| {
+                    let start = tone.onset.0;
+                    let next = next_onset.insert(voice, start);
+                    let end = next.map_or(tone.release.0, |next| {
+                        if sustained.contains(&tone.tone_id) {
+                            next
+                        } else {
+                            next.min(tone.release.0)
+                        }
+                    });
+                    if tone.velocity <= 0.0 || start >= end {
+                        return None;
+                    }
+                    let location = perf
+                        .tone_sources
+                        .get(&tone.tone_id)
+                        .and_then(|source| locate_note(ws, &line_starts, track, source, true))
+                        .or_else(|| declarations.get(&tone.tone_id).cloned())
+                        .or_else(|| fallback(tone.tick_span.start))?;
+                    Some(SourceNote {
+                        start,
+                        end,
+                        location,
+                        max_end: 0.0,
+                    })
+                })
+                .collect();
+            notes.sort_by(|a, b| a.start.total_cmp(&b.start));
+            let mut end = 0.0_f64;
+            for note in &mut notes {
+                end = end.max(note.end);
+                note.max_end = end;
+            }
+            TrackProvenance { notes }
+        })
+        .collect()
+}
+
+impl DeskState {
+    pub fn active_source_locations(&self, tick: ScoreTick) -> Vec<ActiveSourceLocation> {
+        let now = muz_perform::ticks_to_seconds_through_tail(&self.topology.spine, tick).0;
+        let audible = self.track_audibilities();
+        let bounce = self
+            .audio_backend
+            .bounce
+            .as_ref()
+            .filter(|_| !self.abx.compare_active);
+        let mut locations = Vec::new();
+        for (index, track) in self.topology.tracks.iter().enumerate() {
+            let hears_track = bounce.map_or_else(
+                || audible.get(index).copied().unwrap_or(true) && !self.is_track_score_muted(index),
+                |bounce| bounce.audible_tracks.contains(&track.track_id),
+            );
+            if !hears_track {
+                continue;
+            }
+            let Some(provenance) = self.audio_backend.source.provenance.get(index) else {
+                continue;
+            };
+            let end = provenance.notes.partition_point(|note| note.start <= now);
+            for note in provenance.notes[..end]
+                .iter()
+                .rev()
+                .take_while(|note| note.max_end > now)
+            {
+                if note.end > now {
+                    locations.push(note.location.clone());
+                }
+            }
+        }
+        locations.sort();
+        locations.dedup();
+        locations
+    }
+
+    pub(in crate::state) fn refresh_provenance(&mut self, now: Instant, immediate: bool) -> bool {
+        if self.playing
+            && !immediate
+            && self.audio_backend.provenance_at.is_some_and(|then| {
+                now.saturating_duration_since(then) < Duration::from_millis(250)
+            })
+        {
+            return false;
+        }
+        self.audio_backend.provenance_at = self.playing.then_some(now);
+        let locations = if self.playing {
+            self.active_source_locations(self.playhead_tick())
+        } else {
+            Vec::new()
+        };
+        let exact = !locations.is_empty() && locations.iter().all(|location| location.exact_tone);
+        let mut lines = BTreeMap::<_, Vec<_>>::new();
+        for location in locations {
+            let file_lines = lines.entry(location.file).or_default();
+            if file_lines.last() != Some(&location.line) {
+                file_lines.push(location.line);
+            }
+        }
+        let lines_changed = self.active_provenance_lines != lines;
+        if lines_changed {
+            self.active_provenance_lines = lines;
+            self.provenance_version = self.provenance_version.saturating_add(1);
+        }
+        let exact_changed = self.provenance_exact != exact;
+        self.provenance_exact = exact;
+        lines_changed || exact_changed
+    }
+}

@@ -1306,6 +1306,7 @@ fn lower_part_decl(
                         metas,
                         ringing: rings,
                         tone_scopes,
+                        tone_sources,
                         ..
                     } = placed;
                     let events: Vec<ScoreEvent> = events
@@ -1325,6 +1326,7 @@ fn lower_part_decl(
                         (mod_key, pat_expr.span),
                     );
                     perf_entry.push_source(mod_key, p.name.span, &events);
+                    perf_entry.tone_sources.extend(tone_sources);
                     entry.events.extend(events);
                     perf_entry.tone_meta.extend(metas);
                     perf_entry.gestures.extend(gestures.iter().cloned());
@@ -1487,6 +1489,7 @@ fn lower_part_decl(
             (mod_key, p.name.span),
         );
         perf_entry.push_source(mod_key, p.name.span, &events);
+        perf_entry.tone_sources.extend(lowered.perf.tone_sources);
         entry.events.extend(events);
         entry.syllables.extend(
             lowered
@@ -1658,6 +1661,7 @@ fn apply_override(
         (mod_key, ov.part.span),
     );
     perf_entry.push_source(mod_key, ov.part.span, &lowered.events);
+    perf_entry.tone_sources.extend(lowered.perf.tone_sources);
     entry.events.extend(lowered.events);
     perf_entry.tone_meta.extend(lowered.perf.tone_meta);
     perf_entry.gestures.extend(lowered.perf.gestures);
@@ -4143,7 +4147,7 @@ fn resolve_part_lyrics(
 pub(crate) struct BodyLowering {
     events: Vec<ScoreEvent>,
     syllables: Vec<crate::SyllableSpan>,
-    perf: PartPerformanceData,
+    pub(crate) perf: PartPerformanceData,
     /// The placed notes, published as the part's pattern value.
     pub(crate) pattern: PlacedPattern,
     /// The innermost scope of `pattern` that reaches each tone, for tones a spliced
@@ -4279,6 +4283,7 @@ fn lower_part_body(
         body_end = body_end.max(ScoreTick(section_start.0 + written));
         events.extend(placed.events);
         perf.tone_meta.extend(placed.metas);
+        perf.tone_sources.extend(placed.tone_sources);
         perf.gestures.extend(placed.gestures);
         // Each block's scopes (from spliced patterns) join the body's.
         let base = scopes.len() as u32;

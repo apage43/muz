@@ -15,5 +15,6 @@
 
 # Local studio & editor state
 .muzdesk/
+.muz-freeze/
 .DS_Store
 *.swp

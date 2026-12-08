@@ -261,7 +261,8 @@ fn desk_starts_the_daemon_and_renders_the_saved_piece_there() -> Result<()> {
     ensure!(project.jobs() == 1, "jobs: {}", project.jobs());
 
     // So does a freeze, of one stem.
-    st.start_freeze_track("pad_trk".into(), muz_types::NodeId(0));
+    st.start_freeze_track("pad_trk".into())
+        .map_err(|reason| anyhow::anyhow!("{reason:?}"))?;
     wait_for_job(&mut st)?;
     ensure!(st.error_banner.is_none(), "{:?}", st.error_banner);
     ensure!(

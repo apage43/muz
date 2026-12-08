@@ -783,6 +783,8 @@ pub struct PartPerformanceData {
     /// Where each written note comes from, for diagnostics about single notes.
     #[serde(default)]
     pub sources: Vec<NoteSource>,
+    #[serde(default)]
+    pub tone_sources: BTreeMap<DefId, muz_types::SourceLocation>,
 }
 
 fn event_tones(events: &[crate::ScoreEvent]) -> BTreeSet<DefId> {
