@@ -70,8 +70,19 @@ impl DeskState {
     }
 
     pub(crate) fn audible_workspace_changed(&mut self) {
-        self.cancel_bg_job_kind(&BgJobKind::Bounce);
-        self.clear_active_bounce();
+        if self.bounce_artifact_job_id().is_none() {
+            self.cancel_bg_job_kind(&BgJobKind::Bounce);
+        }
+        if self
+            .audio_backend
+            .bounce
+            .as_ref()
+            .is_some_and(|bounce| bounce.selected_from_history)
+        {
+            self.bounce_mix_stale = true;
+        } else {
+            self.clear_active_bounce();
+        }
         self.restore_freeze_cache();
     }
 

@@ -927,8 +927,19 @@ fn audition_acknowledges_the_installed_edit_after_a_newer_load_fails() {
     audition_returns_to_source_after_an_overlapping_load(false);
 }
 
+fn wait_for_bounce(desk: &mut crate::DeskState) {
+    use crate::state::BgJobKind;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while desk.active_bg_job_of_kind(&BgJobKind::Bounce).is_some() {
+        desk.poll_background_jobs();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn play_bounce_across_source_refresh(fail_load: bool) {
-    use crate::state::{BgJobKind, BounceScope, BounceStatus};
+    use crate::state::{BounceScope, BounceStatus};
 
     let ws = compile("bounce-refresh", &gain_step_piece("probe", ""));
     let updated = compile(
@@ -942,14 +953,6 @@ fn play_bounce_across_source_refresh(fail_load: bool) {
     let span = TickSpan {
         start: ScoreTick(CANONICAL_PPQ * 2),
         end: ScoreTick(CANONICAL_PPQ * 2 + CANONICAL_PPQ / 8),
-    };
-    let wait_for_bounce = |desk: &mut crate::DeskState| {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while desk.active_bg_job_of_kind(&BgJobKind::Bounce).is_some() {
-            desk.poll_background_jobs();
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(2));
-        }
     };
     desk.start_bounce(BounceScope::Loop(span));
     wait_for_bounce(&mut desk);
@@ -1015,6 +1018,106 @@ fn render_history_plays_through_a_failed_source_refresh() {
 #[test]
 fn render_history_plays_through_a_successful_source_refresh() {
     play_bounce_across_source_refresh(false);
+}
+
+fn play_bounce_across_refreshed_audition(load_after_audition: bool) {
+    use crate::state::BounceScope;
+
+    let source = gain_step_piece("probe", "");
+    let ws = compile("bounce-audition-refresh", &source);
+    let updated = compile(
+        "bounce-audition-refresh",
+        &source.replace("120bpm", "180bpm"),
+    );
+    let mut h = loaded(&ws);
+    let (mut desk, commands) = h.connect_desk(&ws);
+    let dir = tempfile::tempdir().unwrap();
+    desk.set_bounce_cache_dir_for_test(dir.path().to_path_buf());
+    let start = ScoreTick(CANONICAL_PPQ * 2);
+    desk.start_bounce(BounceScope::Loop(TickSpan {
+        start,
+        end: ScoreTick(start.0 + CANONICAL_PPQ / 8),
+    }));
+    wait_for_bounce(&mut desk);
+    h.drain_commands(&commands);
+    let original = h.worker.cached_bounce.clone().unwrap();
+    let id = desk.active_bounce_record_id().unwrap();
+    desk.return_to_live_playback();
+    h.drain_commands(&commands);
+
+    desk.set_strip_gain_db(0, -12.0, true);
+    let staged = desk.changes[0].record.ulid.clone();
+    desk.apply_workspace_hot(updated.clone(), false, false, String::new());
+    let refresh_seq = desk.loading_seq.unwrap();
+
+    // Route the artifact completion separately to control its order relative to the audition.
+    let normal_jobs = load_after_audition.then(|| std::mem::take(&mut desk.services.bg_jobs));
+    desk.play_bounce_record(id);
+    assert_eq!(desk.loading_bounce_record_id(), Some(id));
+    let deferred = normal_jobs.map(|jobs| std::mem::replace(&mut desk.services.bg_jobs, jobs));
+    if deferred.is_none() {
+        wait_for_bounce(&mut desk);
+        h.drain_commands(&commands);
+        assert!(h.worker.playing);
+        assert_eq!(take(&mut h, 64), original.pcm().0[..64]);
+    }
+
+    h.worker
+        .swap_prepared(Box::new(prepared(&h, &updated, refresh_seq)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (seq, edited) = loop {
+        desk.poll_background_jobs();
+        let audition = h._loader.try_iter().find_map(|message| match message {
+            LoaderMsg::Prepare { seq, ws, .. } if seq > refresh_seq => Some((seq, ws)),
+            _ => None,
+        });
+        if let Some(audition) = audition {
+            break audition;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    h.drain_commands(&commands);
+    let frame_before_audition = h.worker.current_frame;
+    h.worker.swap_prepared(Box::new(prepared(&h, &edited, seq)));
+    assert!(desk.poll_audition_load());
+    assert_eq!(desk.workspace.sources, updated.sources);
+    assert_eq!(desk.audible_workspace().sources, edited.sources);
+    assert_ne!(edited.sources, updated.sources);
+    assert!(desk.audition_failure(&staged).is_none());
+
+    if let Some(deferred) = deferred {
+        assert_eq!(desk.loading_bounce_record_id(), Some(id));
+        desk.services.bg_jobs = deferred;
+        wait_for_bounce(&mut desk);
+    } else {
+        assert_eq!(h.worker.current_frame, frame_before_audition);
+    }
+    h.drain_commands(&commands);
+    assert_eq!(desk.active_bounce_record_id(), Some(id));
+    assert!(desk.bounce_mix_stale);
+    assert!(desk.playing && h.worker.playing);
+    assert_eq!(
+        h.worker.cached_bounce.as_ref().unwrap().pcm(),
+        original.pcm()
+    );
+    let offset = (h.worker.current_frame - original.start_frame()) as usize;
+    assert_eq!(take(&mut h, 64), original.pcm().0[offset..offset + 64]);
+
+    desk.return_to_live_playback();
+    h.drain_commands(&commands);
+    assert_eq!(desk.active_bounce_record_id(), None);
+    assert!(h.worker.cached_bounce.is_none());
+}
+
+#[test]
+fn render_history_load_completes_after_refreshed_audition_installs() {
+    play_bounce_across_refreshed_audition(true);
+}
+
+#[test]
+fn render_history_keeps_playing_when_refreshed_audition_installs() {
+    play_bounce_across_refreshed_audition(false);
 }
 
 #[test]

@@ -46,6 +46,7 @@ pub(crate) struct BounceArtifact {
     frames: usize,
     rate: u32,
     audible_tracks: BTreeSet<String>,
+    workspace_key: String,
     mix_signature: String,
 }
 
@@ -55,6 +56,7 @@ pub(super) struct ActiveBounce {
     pub(super) playback: BouncePlayback,
     scope: BounceScope,
     pub(super) audible_tracks: BTreeSet<String>,
+    pub(super) selected_from_history: bool,
 }
 
 pub struct BounceJobOutput {
@@ -151,12 +153,10 @@ impl DeskState {
         }
         self.playback_source_mode = PlaybackSourceMode::Bounce;
         self.dismiss_bounce_prompt();
-        if self
-            .audio_backend
-            .bounce
-            .as_ref()
-            .is_some_and(|active| active.record_id == record_id)
+        if let Some(active) = &mut self.audio_backend.bounce
+            && active.record_id == record_id
         {
+            active.selected_from_history = true;
             self.cancel_bg_job_kind(&BgJobKind::Bounce);
             self.play_loaded_bounce(record.scope);
             return;
@@ -239,7 +239,7 @@ impl DeskState {
             Ok(audio) => {
                 let record = record.clone();
                 if let Some(artifact) = &record.artifact {
-                    self.activate_bounce(&record, artifact, audio);
+                    self.activate_bounce(&record, artifact, audio, true);
                     self.play_loaded_bounce(record.scope);
                 }
             }
@@ -374,6 +374,7 @@ impl DeskState {
         }
         let rate = self.audio_sample_rate();
         let spine = Arc::new(self.mix_reference_topology().spine.clone());
+        let workspace_key = self.audible_workspace_key().to_owned();
         let mix_signature = self
             .offline_mix(self.mix_reference_topology(), None)
             .signature();
@@ -408,11 +409,12 @@ impl DeskState {
                     frames: output.audio.pcm.0.len(),
                     rate,
                     audible_tracks: output.audible_tracks,
+                    workspace_key,
                     mix_signature: output.mix_signature,
                 };
                 record.artifact = Some(artifact.clone());
                 let record = record.clone();
-                self.activate_bounce(&record, &artifact, output.audio);
+                self.activate_bounce(&record, &artifact, output.audio, false);
                 if output.start_playing {
                     self.play_loaded_bounce(record.scope);
                 }
@@ -433,6 +435,7 @@ impl DeskState {
         record: &BounceRecord,
         artifact: &BounceArtifact,
         audio: CachedAudio,
+        selected_from_history: bool,
     ) {
         let playback =
             BouncePlayback::new(audio.start_frame, audio.pcm, artifact.rate, &artifact.spine);
@@ -440,6 +443,7 @@ impl DeskState {
         self.render_play_revision = Some(self.revision);
         self.bounce_mix_stale = record.target != self.compile_target_path
             || record.source_generation != self.source_generation
+            || artifact.workspace_key != self.audible_workspace_key()
             || self
                 .offline_mix(self.mix_reference_topology(), None)
                 .signature()
@@ -449,6 +453,7 @@ impl DeskState {
             playback,
             scope: record.scope,
             audible_tracks: artifact.audible_tracks.clone(),
+            selected_from_history,
         });
         self.push_bounce_playback();
     }
