@@ -1,6 +1,7 @@
 use crate::engine::FrozenStem;
 use anyhow::{Result, ensure};
 use muz_score::CompiledWorkspace;
+use muz_types::SessionTopology;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -39,6 +40,17 @@ pub(crate) fn workspace_key(ws: &CompiledWorkspace) -> String {
     format!("{:x}", hash.finalize())
 }
 
+pub(crate) fn asset_key(ws: &CompiledWorkspace, topology: &SessionTopology) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for device in &topology.devices {
+        let resolved = muz_score::resolve_device_paths(device, &ws.root_dir);
+        let digest = muz_render::asset_source_digest(&resolved);
+        hash.update(device.node_id.0.to_le_bytes());
+        hash.update(digest.to_le_bytes());
+    }
+    hash.finalize().into()
+}
+
 pub(crate) fn key(parts: &[&[u8]]) -> String {
     let mut hash = Sha256::new();
     add(&mut hash, env!("CARGO_PKG_VERSION").as_bytes());
@@ -70,29 +82,69 @@ fn valid_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-pub(crate) fn load(path: &Path, key: &str, rate: u32, start_frame: u64) -> Result<CachedAudio> {
+pub(crate) fn load(
+    path: &Path,
+    key: &str,
+    rate: u32,
+    start_frame: u64,
+    cancel: &AtomicBool,
+) -> Result<CachedAudio> {
     let manifest: Manifest = toml::from_str(&fs::read_to_string(path)?)?;
     ensure!(manifest.format == FORMAT && manifest.key == key && manifest.sample_rate == rate);
     ensure!(manifest.start_frame == start_frame && manifest.frames > 0);
-    ensure!(valid_digest(&manifest.pcm_sha256));
     let pcm_path = pcm_path(path, &manifest);
-    let mut wav = hound::WavReader::open(&pcm_path)?;
+    load_pcm(
+        &pcm_path,
+        rate,
+        start_frame,
+        manifest.frames,
+        &manifest.pcm_sha256,
+        cancel,
+    )
+}
+
+pub(crate) fn load_artifact(
+    path: &Path,
+    rate: u32,
+    start_frame: u64,
+    frames: usize,
+    cancel: &AtomicBool,
+) -> Result<CachedAudio> {
+    let stem = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let (key, digest) = stem.split_once('-').unwrap_or_default();
+    ensure!(valid_digest(key));
+    load_pcm(path, rate, start_frame, frames, digest, cancel)
+}
+
+fn load_pcm(
+    pcm_path: &Path,
+    rate: u32,
+    start_frame: u64,
+    frames: usize,
+    expected_digest: &str,
+    cancel: &AtomicBool,
+) -> Result<CachedAudio> {
+    ensure!(valid_digest(expected_digest) && frames > 0);
+    let mut wav = hound::WavReader::open(pcm_path)?;
     let spec = wav.spec();
     ensure!(
         spec.sample_rate == rate
             && spec.channels == 2
             && spec.bits_per_sample == 32
             && spec.sample_format == hound::SampleFormat::Float
-            && wav.duration() as usize == manifest.frames
-            && fs::metadata(&pcm_path)?.len() == 68 + 8 * manifest.frames as u64
+            && wav.duration() as usize == frames
+            && fs::metadata(pcm_path)?.len() == 68 + 8 * frames as u64
     );
-    let mut pcm = (
-        Vec::with_capacity(manifest.frames),
-        Vec::with_capacity(manifest.frames),
-    );
+    let mut pcm = (Vec::with_capacity(frames), Vec::with_capacity(frames));
     let mut digest = Sha256::new();
     let mut samples = wav.samples::<f32>();
     while let Some(left) = samples.next() {
+        if pcm.0.len() % 8192 == 0 {
+            ensure!(!cancel.load(Ordering::Relaxed));
+        }
         let left = left?;
         let right = samples
             .next()
@@ -103,9 +155,9 @@ pub(crate) fn load(path: &Path, key: &str, rate: u32, start_frame: u64) -> Resul
         pcm.0.push(left);
         pcm.1.push(right);
     }
-    ensure!(format!("{:x}", digest.finalize()) == manifest.pcm_sha256);
+    ensure!(format!("{:x}", digest.finalize()) == expected_digest);
     Ok(CachedAudio {
-        path: Some(pcm_path),
+        path: Some(pcm_path.to_path_buf()),
         start_frame,
         pcm: Arc::new(pcm),
     })

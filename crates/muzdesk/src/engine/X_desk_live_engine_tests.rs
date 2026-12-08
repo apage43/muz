@@ -54,6 +54,7 @@ struct Harness {
     worker: EngineWorker,
     consumer: rtrb::Consumer<[f32; 2]>,
     _loader: mpsc::Receiver<LoaderMsg>,
+    retired_frozen: rtrb::Consumer<RetiredFrozen>,
 }
 
 fn harness() -> Harness {
@@ -61,6 +62,7 @@ fn harness() -> Harness {
     let cursors = Arc::new(PcmRingCursors::new(RING_CAPACITY_FRAMES as u64));
     let telemetry = Arc::new(SharedTelemetry::new(Default::default(), String::new()));
     let (loader_tx, loader_rx) = mpsc::channel();
+    let (frozen_reaper, retired_frozen) = rtrb::RingBuffer::new(64);
     let mut worker = EngineWorker::new(
         DEFAULT_SAMPLE_RATE,
         producer,
@@ -70,6 +72,8 @@ fn harness() -> Harness {
         false,
         Arc::new(AtomicBool::new(false)),
         loader_tx,
+        Arc::new(AtomicU64::new(0)),
+        frozen_reaper,
     );
     // `take` empties the ring after every block, so no save could ever wait for room.
     worker.checkpoint_ring_guard = false;
@@ -79,6 +83,7 @@ fn harness() -> Harness {
         worker,
         consumer,
         _loader: loader_rx,
+        retired_frozen,
     }
 }
 
@@ -106,7 +111,7 @@ fn prepared(h: &Harness, ws: &CompiledWorkspace, seq: u64) -> PreparedRevision {
             SwapMode::Gapless
         },
         mix: None,
-        frozen: Default::default(),
+        frozen: frozen_input_slots(&built.topo),
         topo: built.topo,
         executor: built.executor,
         plugins: None,
@@ -122,7 +127,7 @@ fn prepared(h: &Harness, ws: &CompiledWorkspace, seq: u64) -> PreparedRevision {
 fn loaded(ws: &CompiledWorkspace) -> Harness {
     let mut h = harness();
     let prep = prepared(&h, ws, 1);
-    h.worker.swap_prepared(prep);
+    h.worker.swap_prepared(Box::new(prep));
     h
 }
 
@@ -301,7 +306,7 @@ fn X_desk_a_reload_mid_playback_is_staged_until_it_reaches_the_playhead() {
     take(&mut h, 50_000);
     let generation = h.worker.telemetry.loaded_generation();
     let next = prepared(&h, &ws, 2);
-    h.worker.swap_prepared(next);
+    h.worker.swap_prepared(Box::new(next));
     assert!(h.worker.staged.is_some(), "the old revision keeps playing");
     assert_eq!(h.worker.telemetry.loaded_generation(), generation);
     while h.worker.staged.is_some() {
@@ -711,6 +716,20 @@ fn X_desk_a_kernel_panic_while_catching_up_to_a_seek_is_reported_not_fatal() {
 fn X_desk_a_staged_revision_that_fails_names_its_own_device() {
     let ws = compile("desk_live_held", HELD_PIECE);
     let mut h = loaded(&ws);
+    let fader = *ws.topology.tracks[0].insert_nodes.last().unwrap();
+    let surviving_pcm = Arc::new((vec![0.125; 96_000], vec![0.125; 96_000]));
+    let surviving_mix = LiveMixOverride::from_db_delta(-6.0, 0.0, true);
+    h.worker.handle_cmd(EngineCmd::SetFrozenInput(
+        fader,
+        Some(FrozenInput {
+            pcm: surviving_pcm.clone(),
+            captured: Arc::new(BTreeSet::new()),
+        }),
+    ));
+    h.worker.handle_cmd(EngineCmd::SetTrackMix {
+        node_id: fader,
+        mix: surviving_mix,
+    });
     h.worker.handle_cmd(EngineCmd::Play);
     take(&mut h, 20_000);
     // The reload adds a track with an insert, so its graph has nodes the playing one lacks.
@@ -722,6 +741,7 @@ fn X_desk_a_staged_revision_that_fails_names_its_own_device() {
     );
     let ws2 = compile("desk_live_held", &edited);
     let mut next = prepared(&h, &ws2, 2);
+    next.mix = Some(LiveMixState::default());
     let (node, path) = next
         .topo
         .devices
@@ -732,13 +752,27 @@ fn X_desk_a_staged_revision_that_fails_names_its_own_device() {
         .expect("a node only the reload has");
     let exec = next.executor.as_mut().unwrap();
     let _ = exec.replace_kernel(node, Box::new(Exploding(node)));
-    h.worker.swap_prepared(next);
+    h.worker.swap_prepared(Box::new(next));
     assert!(h.worker.staged.is_some());
     while h.worker.staged.is_some() {
         h.worker.staged_step(Duration::from_millis(50));
     }
     let error = h.worker.telemetry.take_error().expect("reported");
     assert!(error.contains(&format!("`{path}`")), "{error}");
+    assert_eq!(h.worker.telemetry.loaded_seq(), 1);
+    assert_eq!(
+        h.worker.telemetry.failed_load_seq.load(Ordering::Acquire),
+        2
+    );
+    assert_eq!(h.worker.telemetry.loaded_generation(), 1);
+    assert_eq!(h.worker.mix_overrides.get(&fader), Some(&surviving_mix));
+    assert!(Arc::ptr_eq(
+        &h.worker.frozen_inputs[fader.0 as usize]
+            .as_ref()
+            .unwrap()
+            .pcm,
+        &surviving_pcm,
+    ));
     assert!(
         h.worker.playing && h.worker.executor.is_some(),
         "the playing revision carries on"
@@ -837,4 +871,37 @@ fn installing_a_frozen_input_keeps_live_transport_advancing() {
     h.worker.render_one_block();
     assert_eq!(h.worker.current_frame, frame + ENGINE_BLOCK_FRAMES as u64);
     assert_eq!(h.consumer.pop().unwrap(), [0.125; 2]);
+
+    let _ = h
+        .retired_frozen
+        .pop()
+        .unwrap_or_else(|_| panic!("initial slots"))
+        .release();
+    let slots_ptr = h.worker.frozen_inputs.as_ptr();
+    let replacement = Arc::new((vec![0.25; 4096], vec![0.25; 4096]));
+    h.worker.handle_cmd(EngineCmd::SetFrozenInput(
+        fader,
+        Some(FrozenInput {
+            pcm: replacement.clone(),
+            captured: Arc::new(BTreeSet::new()),
+        }),
+    ));
+    assert_eq!(h.worker.frozen_inputs.as_ptr(), slots_ptr);
+    assert!(matches!(
+        h.retired_frozen.pop(),
+        Ok(RetiredFrozen::Input(_))
+    ));
+
+    let slots = frozen_input_slots(&h.worker.topo);
+    let submitted_ptr = slots.as_ptr();
+    h.worker.handle_cmd(EngineCmd::SetFrozenInputs(slots));
+    assert_eq!(h.worker.frozen_inputs.as_ptr(), submitted_ptr);
+    let Ok(RetiredFrozen::Slots(retired)) = h.retired_frozen.pop() else {
+        panic!("previous slot vector was not sent to the reaper");
+    };
+    assert!(Arc::ptr_eq(
+        &retired[fader.0 as usize].as_ref().unwrap().pcm,
+        &replacement
+    ));
+    assert!(h.worker.frozen_inputs[fader.0 as usize].is_none());
 }

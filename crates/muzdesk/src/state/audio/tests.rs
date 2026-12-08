@@ -66,6 +66,15 @@ fn wait_for_job(desk: &mut DeskState, kind: BgJobKind) {
     }
 }
 
+fn wait_for_piece(desk: &mut DeskState) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while desk.is_piece_loading() {
+        desk.poll_background_jobs();
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn reload(desk: &mut DeskState, piece: &Piece) {
     desk.apply_workspace_hot(
         compile_target(&piece.target).unwrap(),
@@ -146,6 +155,9 @@ fn frozen_track_persists_validates_and_goes_stale_after_source_change() {
     let before = std::fs::read(&path).unwrap();
     let pcm = desk.frozen_strips["lead"].input.pcm.clone();
     let mut reopened = piece.open();
+    assert_eq!(reopened.freeze_status_for("lead"), FreezeStatus::Queued);
+    assert!(reopened.frozen_strips.is_empty());
+    wait_for_job(&mut reopened, BgJobKind::Freeze("lead".into()));
     assert_eq!(reopened.freeze_status_for("lead"), FreezeStatus::Frozen);
     assert!(reopened.bg_jobs.is_empty());
     assert_eq!(&*reopened.frozen_strips["lead"].input.pcm, &*pcm);
@@ -167,11 +179,13 @@ fn frozen_track_persists_validates_and_goes_stale_after_source_change() {
         .set_len(68)
         .unwrap();
     reload(&mut damaged, &piece);
+    wait_for_job(&mut damaged, BgJobKind::Freeze("lead".into()));
     assert_eq!(damaged.freeze_status_for("lead"), FreezeStatus::OutOfDate);
     assert!(damaged.frozen_strips.is_empty());
 
     std::fs::write(&piece.target, PIECE.replace("e4:w", "f4:w")).unwrap();
     reload(&mut reopened, &piece);
+    wait_for_job(&mut reopened, BgJobKind::Freeze("lead".into()));
     assert_eq!(reopened.freeze_status_for("lead"), FreezeStatus::OutOfDate);
     assert!(reopened.frozen_strips.is_empty());
 }
@@ -260,6 +274,258 @@ fn bus_freeze_matches_its_cut_and_keeps_fader_and_mute_live() {
 }
 
 #[test]
+fn soloed_bus_freeze_preserves_its_inputs_alongside_an_unrelated_solo() {
+    let piece = Piece::new(&PIECE.replace(
+        "track pad = pad -> synth.studio() -> band",
+        "track pad = pad -> synth.studio() -> master",
+    ));
+    let mut desk = piece.open();
+    desk.toggle_solo(strip(&desk, "band"));
+    desk.toggle_solo(strip(&desk, "pad"));
+    let live = master(&desk, false);
+    desk.start_freeze(FreezeTarget::Bus("band".into())).unwrap();
+    wait_for_job(&mut desk, BgJobKind::Freeze("band".into()));
+    let stem = &desk.frozen_strips["band"].input.pcm;
+    assert!(stem.0.iter().any(|sample| sample.abs() > 0.001));
+    assert_eq!(master(&desk, true), live);
+}
+
+#[test]
+fn replacing_an_impulse_response_invalidates_both_audio_caches() {
+    let piece = Piece::new(&PIECE.replace(
+        "track lead = lead -> synth.studio()",
+        "track lead = lead -> synth.studio() -> [fx.convolution(\"room.wav\")]",
+    ));
+    let ir = piece.dir.path().join("room.wav");
+    let write_ir = |size, amplitude| {
+        let mut impulse = vec![0.0; size];
+        impulse[0] = amplitude;
+        muz_kernels::write_wav_stereo(&ir, DEFAULT_SAMPLE_RATE, &impulse, &impulse).unwrap();
+    };
+    write_ir(64, 0.5);
+    let mut first = piece.open();
+    first.start_freeze_track("lead".into()).unwrap();
+    wait_for_job(&mut first, BgJobKind::Freeze("lead".into()));
+    assert_eq!(first.freeze_status_for("lead"), FreezeStatus::Frozen);
+    first.start_bounce(BounceScope::WholePiece);
+    wait_for_job(&mut first, BgJobKind::Bounce);
+    let original = first.bounce_history[0].status.clone();
+    assert!(matches!(original, BounceStatus::Ready(_)));
+
+    write_ir(96, 0.25);
+    let mut reopened = piece.open();
+    wait_for_job(&mut reopened, BgJobKind::Freeze("lead".into()));
+    assert_eq!(reopened.freeze_status_for("lead"), FreezeStatus::OutOfDate);
+    reopened.start_bounce(BounceScope::WholePiece);
+    wait_for_job(&mut reopened, BgJobKind::Bounce);
+    let record = &reopened.bounce_history[0];
+    assert!(matches!(record.status, BounceStatus::Ready(_)));
+    assert_ne!(record.status, original);
+    assert!(!record.cached_hit);
+}
+
+#[test]
+fn auditioned_score_edits_feed_bounce_and_freeze() {
+    let piece = Piece::new(PIECE);
+    let mut desk = piece.open();
+    desk.start_bounce(BounceScope::WholePiece);
+    wait_for_job(&mut desk, BgJobKind::Bounce);
+    let original = desk.bounce_history[0].status.clone();
+    let original_bounce = desk
+        .audio_backend
+        .bounce
+        .as_ref()
+        .unwrap()
+        .playback
+        .pcm()
+        .clone();
+    desk.start_freeze_track("lead".into()).unwrap();
+    wait_for_job(&mut desk, BgJobKind::Freeze("lead".into()));
+    let original_stem = desk.frozen_strips["lead"].input.pcm.clone();
+
+    let id = desk.sketch.notes[0].id;
+    desk.sketch.delete_note(id).unwrap();
+    desk.stage_sketch_override().unwrap();
+    desk.sync_audition();
+    let until = Instant::now() + Duration::from_secs(5);
+    while desk.audition.is_settling() {
+        desk.poll_background_jobs();
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_ne!(desk.audible_workspace().sources, desk.workspace.sources);
+    assert_eq!(desk.audible_workspace().root_dir, desk.workspace.root_dir);
+    wait_for_job(&mut desk, BgJobKind::Freeze("lead".into()));
+    assert_eq!(desk.freeze_status_for("lead"), FreezeStatus::OutOfDate);
+    desk.start_freeze_track("lead".into()).unwrap();
+    wait_for_job(&mut desk, BgJobKind::Freeze("lead".into()));
+    assert_ne!(desk.frozen_strips["lead"].input.pcm, original_stem);
+
+    desk.start_bounce(BounceScope::WholePiece);
+    wait_for_job(&mut desk, BgJobKind::Bounce);
+    assert!(matches!(
+        desk.bounce_history[0].status,
+        BounceStatus::Ready(_)
+    ));
+    assert_ne!(desk.bounce_history[0].status, original);
+    let edited_bounce = desk.audio_backend.bounce.as_ref().unwrap().playback.pcm();
+    assert_ne!(edited_bounce, &original_bounce);
+}
+
+#[test]
+fn playing_an_older_bounce_uses_its_exact_pcm_and_arms_loop_records() {
+    let piece = Piece::new(PIECE);
+    let mut desk = piece.open();
+    desk.start_bounce(BounceScope::WholePiece);
+    wait_for_job(&mut desk, BgJobKind::Bounce);
+    let older = desk.bounce_history[0].id;
+    let older_pcm = desk
+        .audio_backend
+        .bounce
+        .as_ref()
+        .unwrap()
+        .playback
+        .pcm()
+        .clone();
+    desk.toggle_mute(strip(&desk, "lead"));
+    desk.start_bounce(BounceScope::WholePiece);
+    wait_for_job(&mut desk, BgJobKind::Bounce);
+    assert_ne!(
+        desk.audio_backend.bounce.as_ref().unwrap().playback.pcm(),
+        &older_pcm
+    );
+    desk.play_bounce_record(older);
+    assert!(!desk.playing);
+    wait_for_job(&mut desk, BgJobKind::Bounce);
+    let active = desk.audio_backend.bounce.as_ref().unwrap();
+    assert_eq!(active.record_id, older);
+    assert_eq!(active.playback.pcm(), &older_pcm);
+    assert_eq!(desk.bounce_history.len(), 2);
+    assert!(desk.playing);
+
+    desk.pause();
+    let span = TickSpan {
+        start: ScoreTick(CANONICAL_PPQ * 4),
+        end: ScoreTick(CANONICAL_PPQ * 8),
+    };
+    desk.start_bounce(BounceScope::Loop(span));
+    wait_for_job(&mut desk, BgJobKind::Bounce);
+    let loop_id = desk.bounce_history[0].id;
+    desk.return_to_live_playback();
+    desk.seek_to_tick(ScoreTick::ZERO);
+    desk.play_bounce_record(loop_id);
+    wait_for_job(&mut desk, BgJobKind::Bounce);
+    assert!(desk.playing);
+    assert!(desk.looping);
+    assert_eq!(desk.loop_span, Some(span));
+    assert_eq!(desk.playhead_tick(), span.start);
+    assert_eq!(
+        desk.audio_backend.bounce.as_ref().unwrap().record_id,
+        loop_id
+    );
+
+    let loop_start_frame = desk.telemetry.current_frame;
+    let other = Piece::new(&PIECE.replace("120bpm", "180bpm"));
+    desk.open_piece_path_sync(&other.target);
+    wait_for_piece(&mut desk);
+    desk.play_bounce_record(loop_id);
+    wait_for_job(&mut desk, BgJobKind::Bounce);
+    assert_eq!(desk.playhead_tick(), span.start);
+    assert_eq!(desk.telemetry.current_frame, loop_start_frame);
+    assert_eq!(
+        desk.audio_backend.bounce.as_ref().unwrap().record_id,
+        loop_id
+    );
+    desk.shutdown();
+}
+
+#[test]
+fn a_failed_sketch_write_leaves_the_draft_dirty_across_switches() {
+    let piece = Piece::new(PIECE);
+    let other = Piece::new(&PIECE.replace("piece probe", "piece other"));
+    let mut desk = piece.open();
+    let id = desk.sketch.notes[0].id;
+    desk.sketch.delete_note(id).unwrap();
+    let notes = desk.sketch.notes.clone();
+    std::fs::remove_dir_all(piece.dir.path().join(".muzdesk")).ok();
+    std::fs::write(piece.dir.path().join(".muzdesk"), "").unwrap();
+    desk.stage_sketch_override().unwrap();
+    assert!(desk.is_sketch_dirty());
+    assert!(desk.changes.is_empty());
+    assert!(
+        desk.error_banner
+            .as_deref()
+            .is_some_and(|message| message.contains("Save edit failed"))
+    );
+    desk.open_piece_path_sync(&other.target);
+    wait_for_piece(&mut desk);
+    desk.open_piece_path_sync(&piece.target);
+    wait_for_piece(&mut desk);
+    assert!(desk.is_sketch_dirty());
+    assert_eq!(desk.sketch.notes, notes);
+    desk.shutdown();
+}
+
+#[test]
+fn an_engine_load_failure_keeps_the_previous_target_and_frozen_mix() {
+    let piece = Piece::new(PIECE);
+    let broken = piece.dir.path().join("broken.mz");
+    std::fs::write(
+        &broken,
+        PIECE.replace("synth.studio()", "sampler.sfz(\"absent.sfz\")"),
+    )
+    .unwrap();
+    let mut desk = piece.open();
+    desk.start_runtime(None, false);
+    wait_for_piece(&mut desk);
+    let engine = desk.services.engine.clone().unwrap();
+    let installed_seq = engine.loaded_seq();
+    desk.start_freeze_track("lead".into()).unwrap();
+    wait_for_job(&mut desk, BgJobKind::Freeze("lead".into()));
+    let pcm = desk.frozen_strips["lead"].input.pcm.clone();
+    desk.set_strip_gain_db(strip(&desk, "lead"), -13.0, false);
+    desk.play();
+    desk.open_piece_path(&broken);
+    assert_eq!(desk.compile_target_path.as_ref(), Some(&piece.target));
+    wait_for_piece(&mut desk);
+    assert_eq!(desk.compile_target_path.as_ref(), Some(&piece.target));
+    assert_eq!(engine.loaded_seq(), installed_seq);
+    assert_eq!(desk.strips[strip(&desk, "lead")].gain_db, -13.0);
+    assert!(Arc::ptr_eq(&desk.frozen_strips["lead"].input.pcm, &pcm));
+    assert!(desk.playing);
+    assert!(
+        desk.bg_job_errors
+            .iter()
+            .any(|err| err.kind == BgJobKind::Engine)
+    );
+    desk.shutdown();
+}
+
+#[test]
+fn sketch_stage_acknowledges_only_the_submitted_edit_version() {
+    let piece = Piece::new(PIECE);
+    let mut desk = piece.open();
+    desk.rebuild_desk_worker(true);
+    let id = desk.sketch.notes[0].id;
+    desk.sketch.set_velocity(id, 0.25).unwrap();
+    desk.stage_sketch_override().unwrap();
+    assert!(desk.is_sketch_dirty());
+    desk.sketch.set_velocity(id, 0.5).unwrap();
+    assert!(desk.wait_for_desk_worker(Duration::from_secs(5)));
+    assert_eq!(desk.changes.len(), 1);
+    assert!(desk.is_sketch_dirty());
+    assert_eq!(
+        desk.sketch_drafts.values().next().unwrap().notes,
+        desk.sketch.notes
+    );
+
+    desk.stage_sketch_override().unwrap();
+    assert!(desk.wait_for_desk_worker(Duration::from_secs(5)));
+    assert!(!desk.is_sketch_dirty());
+    assert!(desk.sketch_drafts.is_empty());
+}
+
+#[test]
 fn bus_freeze_rejects_outside_taps_without_changing_the_route() {
     let piece = Piece::new(PIECE);
     let mut desk = piece.open();
@@ -328,7 +594,9 @@ fn bounce_over_thirty_seconds_caches_and_mix_edits_mark_it_stale() {
 
     let mut reopened = piece.open();
     reopened.set_playback_source_mode(PlaybackSourceMode::Bounce);
-    assert!(reopened.bg_jobs.is_empty());
+    assert!(!reopened.render_play_active);
+    assert!(reopened.active_bg_job_of_kind(&BgJobKind::Bounce).is_some());
+    wait_for_job(&mut reopened, BgJobKind::Bounce);
     assert!(reopened.bounce_history[0].cached_hit);
     assert_eq!(reopened.bounce_history[0].status, BounceStatus::Ready(path));
     assert!(reopened.render_play_active);

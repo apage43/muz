@@ -152,6 +152,7 @@ pub enum DeskReply {
         what: &'static str,
         error: String,
         snapshot: Option<CollabSnapshot>,
+        staged_ulid: Option<String>,
     },
     Applied(Box<ApplyOutcome>),
     Rebased {
@@ -502,7 +503,12 @@ impl DeskWorkerCore {
                 replaced: held,
                 revision: Some(revision),
             },
-            Err(e) => self.store_failed("Save edit failed", &e),
+            Err(e) => DeskReply::StoreFailed {
+                what: "Save edit failed",
+                error: e.to_string(),
+                snapshot: self.snapshot(),
+                staged_ulid: Some(record.ulid),
+            },
         }
     }
 
@@ -554,6 +560,7 @@ impl DeskWorkerCore {
             what,
             error: err.to_string(),
             snapshot: self.snapshot(),
+            staged_ulid: None,
         }
     }
 
@@ -712,7 +719,7 @@ impl DeskWorkerCore {
             return out;
         }
         progress("Compiling the updated source…".into());
-        match compile_mutated_workspace(&ws, None, self.compile_target.as_deref()) {
+        match compile_mutated_workspace(&ws) {
             Ok(compiled) => {
                 let prepared = Box::new(PreparedSource::prepare(compiled));
                 self.source = Some(prepared.stamp.clone());

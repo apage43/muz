@@ -38,7 +38,15 @@ pub struct FrozenStrip {
     pub captured_inputs: Vec<String>,
     cut: FreezeCut,
     pub(super) input: FrozenInput,
-    key: String,
+    mix_signature: String,
+}
+
+#[derive(Debug)]
+pub struct FreezeJobOutput {
+    audio: CachedAudio,
+    artifact: Option<PathBuf>,
+    mix_signature: String,
+    sample_rate: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -182,6 +190,25 @@ fn freeze_cut(
     })
 }
 
+fn freeze_key(
+    workspace_key: &str,
+    asset_key: &[u8; 32],
+    cut: &FreezeCut,
+    mix_signature: &str,
+    rate: u32,
+) -> String {
+    audio_cache::key(&[
+        b"freeze",
+        workspace_key.as_bytes(),
+        asset_key,
+        cut.target.id().as_bytes(),
+        format!("{:?}", cut.target).as_bytes(),
+        cut.routing_key.as_bytes(),
+        mix_signature.as_bytes(),
+        &rate.to_le_bytes(),
+    ])
+}
+
 impl DeskState {
     pub fn freeze_eligibility(
         &self,
@@ -194,19 +221,7 @@ impl DeskState {
         if let Some(bus) = self.frozen_bus_capturing_strip(target.id()) {
             return Err(FreezeRejectReason::CapturedByBus { bus_id: bus.into() });
         }
-        freeze_cut(&self.topology, target)
-    }
-
-    fn freeze_key(&self, cut: &FreezeCut, mix: &OfflineMix, rate: u32) -> String {
-        audio_cache::key(&[
-            b"freeze",
-            self.audio_backend.source.key.as_bytes(),
-            cut.target.id().as_bytes(),
-            format!("{:?}", cut.target).as_bytes(),
-            cut.routing_key.as_bytes(),
-            mix.signature().as_bytes(),
-            &rate.to_le_bytes(),
-        ])
+        freeze_cut(self.mix_reference_topology(), target)
     }
 
     pub(super) fn freeze_path(&self, strip: &str) -> Option<PathBuf> {
@@ -224,17 +239,13 @@ impl DeskState {
             return Ok(());
         }
         let rate = self.audio_sample_rate();
-        let mix = self.offline_mix(&self.topology, Some(&cut));
-        let key = self.freeze_key(&cut, &mix, rate);
+        let mut topo = self.mix_reference_topology().clone();
+        let mix = self.offline_mix(&topo, Some(&cut));
+        let mix_signature = mix.signature();
+        let workspace_key = self.audible_workspace_key().to_owned();
         let path = self.freeze_path(&id);
-        let artifact = path
-            .as_ref()
-            .map(|path| path.with_file_name(format!("freeze-{key}.toml")));
-        let (ws, mut topo, daemon) = (
-            self.workspace.clone(),
-            self.topology.clone(),
-            self.services.daemon.clone(),
-        );
+        let ws = self.audible_workspace().clone();
+        let daemon = self.services.daemon.clone();
         let job = self.register_bg_job(BgJobKind::Freeze(id.clone()), id.clone());
         self.freeze_states.insert(id, FreezeStatus::Queued);
         let result_cut = cut.clone();
@@ -243,10 +254,25 @@ impl DeskState {
             "mz-freeze",
             move |entry| {
                 let run = || -> Result<_> {
+                    let key = freeze_key(
+                        &workspace_key,
+                        &audio_cache::asset_key(&ws, &topo),
+                        &cut,
+                        &mix_signature,
+                        rate,
+                    );
+                    let artifact = path
+                        .as_ref()
+                        .map(|path| path.with_file_name(format!("freeze-{key}.toml")));
                     if let Some(path) = &artifact
-                        && let Ok(audio) = audio_cache::load(path, &key, rate, 0)
+                        && let Ok(audio) = audio_cache::load(path, &key, rate, 0, &entry.cancel)
                     {
-                        return Ok((audio, key, artifact));
+                        return Ok(FreezeJobOutput {
+                            audio,
+                            artifact,
+                            mix_signature,
+                            sample_rate: rate,
+                        });
                     }
                     let inputs: Vec<_> = topo
                         .edges
@@ -294,7 +320,12 @@ impl DeskState {
                         pcm,
                         &entry.cancel,
                     )?;
-                    Ok((audio, key, artifact))
+                    Ok(FreezeJobOutput {
+                        audio,
+                        artifact,
+                        mix_signature,
+                        sample_rate: rate,
+                    })
                 };
                 run().map_err(|err| err.to_string())
             },
@@ -311,36 +342,61 @@ impl DeskState {
         &mut self,
         stamp: BgJobStamp,
         cut: FreezeCut,
-        result: Result<(CachedAudio, String, Option<PathBuf>), String>,
+        result: Result<FreezeJobOutput, String>,
     ) {
         let Some(entry) = self.finish_bg_job(&stamp) else {
             return;
         };
         let id = cut.target.id().to_owned();
-        let result = result.and_then(|(audio, key, artifact)| {
-            let current = self.offline_mix(&self.topology, Some(&cut));
-            if self.freeze_key(&cut, &current, self.audio_sample_rate()) != key {
-                self.freeze_states
-                    .insert(id.clone(), FreezeStatus::OutOfDate);
-                return Ok(());
-            }
-            if let (Some(path), Some(artifact)) = (self.freeze_path(&id), artifact) {
-                audio_cache::activate_freeze(&path, &artifact).map_err(|err| err.to_string())?;
-            }
-            self.install_frozen(cut, audio, key);
-            Ok(())
-        });
-        if let Err(err) = result {
+        if let Err(err) = result.and_then(|output| self.accept_freeze(cut, output)) {
             self.freeze_states
                 .insert(id, FreezeStatus::Failed(err.clone()));
             self.report_bg_job_error(Some(stamp), entry.kind, err);
         }
     }
 
-    fn install_frozen(&mut self, cut: FreezeCut, audio: CachedAudio, key: String) {
+    pub(in crate::state) fn complete_restored_freeze(
+        &mut self,
+        job: BgJobStamp,
+        cut: FreezeCut,
+        result: Result<Option<FreezeJobOutput>, String>,
+    ) {
+        let Some(entry) = self.finish_bg_job(&job) else {
+            return;
+        };
         let id = cut.target.id().to_owned();
+        match result {
+            Ok(Some(output)) => {
+                if let Err(err) = self.accept_freeze(cut, output) {
+                    self.freeze_states
+                        .insert(id, FreezeStatus::Failed(err.clone()));
+                    self.report_bg_job_error(Some(job), entry.kind, err);
+                }
+            }
+            Ok(None) => {
+                self.freeze_states.insert(id, FreezeStatus::OutOfDate);
+            }
+            Err(err) => {
+                self.freeze_states
+                    .insert(id, FreezeStatus::Failed(err.clone()));
+                self.report_bg_job_error(Some(job), entry.kind, err);
+            }
+        }
+    }
+
+    fn accept_freeze(&mut self, cut: FreezeCut, output: FreezeJobOutput) -> Result<(), String> {
+        let id = cut.target.id().to_owned();
+        let mix = self.offline_mix(self.mix_reference_topology(), Some(&cut));
+        if output.sample_rate != self.audio_sample_rate() || output.mix_signature != mix.signature()
+        {
+            self.freeze_states.insert(id, FreezeStatus::OutOfDate);
+            return Ok(());
+        }
+        if let (Some(path), Some(artifact)) = (self.freeze_path(&id), output.artifact) {
+            audio_cache::activate_freeze(&path, &artifact).map_err(|err| err.to_string())?;
+        }
         let input = FrozenInput {
-            pcm: audio.pcm,
+            pcm: output.audio.pcm,
             captured: cut.upstream.clone(),
         };
         if self.loading_seq.is_none()
@@ -355,9 +411,10 @@ impl DeskState {
                 captured_inputs: cut.captured_inputs.clone(),
                 cut,
                 input,
-                key,
+                mix_signature: output.mix_signature,
             },
         );
+        Ok(())
     }
 
     pub(in crate::state) fn frozen_inputs(&self) -> BTreeMap<NodeId, FrozenInput> {
@@ -367,8 +424,29 @@ impl DeskState {
             .collect()
     }
 
+    pub(crate) fn frozen_input_slots(&self) -> crate::engine::FrozenInputs {
+        let mut slots = crate::engine::frozen_input_slots(self.mix_reference_topology());
+        for strip in self.frozen_strips.values() {
+            if let Some(slot) = slots.get_mut(strip.cut.node.0 as usize) {
+                *slot = Some(strip.input.clone());
+            }
+        }
+        slots
+    }
+
     pub(in crate::state) fn restore_freeze_cache(&mut self) {
-        self.frozen_strips.clear();
+        let pending: Vec<_> = self
+            .bg_jobs
+            .values()
+            .filter(|job| matches!(job.kind, BgJobKind::Freeze(_)))
+            .map(|job| job.stamp.job_id)
+            .collect();
+        for id in pending {
+            self.cancel_bg_job(id);
+        }
+        for id in std::mem::take(&mut self.frozen_strips).into_keys() {
+            self.freeze_states.insert(id, FreezeStatus::OutOfDate);
+        }
         let rate = self.audio_sample_rate();
         let targets: Vec<_> = self
             .strips
@@ -377,42 +455,62 @@ impl DeskState {
                 if strip.id == "master" {
                     return None;
                 }
-                Some(if strip.is_bus {
+                let path = self.freeze_path(&strip.id).filter(|path| path.is_file())?;
+                let target = if strip.is_bus {
                     FreezeTarget::Bus(strip.id.clone())
                 } else {
                     FreezeTarget::Track(strip.id.clone())
-                })
+                };
+                Some((target, path))
             })
             .collect();
-        for target in targets {
+        if targets.is_empty() {
+            return;
+        }
+        let topo = Arc::new(self.mix_reference_topology().clone());
+        let ws = Arc::new(self.audible_workspace().clone());
+        let workspace_key = Arc::<str>::from(self.audible_workspace_key());
+        let asset_key = Arc::new(std::sync::OnceLock::new());
+        for (target, path) in targets {
             let id = target.id().to_owned();
-            let Some(path) = self.freeze_path(&id).filter(|path| path.exists()) else {
+            let Ok(cut) = freeze_cut(&topo, target) else {
+                self.freeze_states.insert(id, FreezeStatus::OutOfDate);
                 continue;
             };
-            let cached = freeze_cut(&self.topology, target).ok().and_then(|cut| {
-                let mix = self.offline_mix(&self.topology, Some(&cut));
-                let key = self.freeze_key(&cut, &mix, rate);
-                let audio = audio_cache::load(&path, &key, rate, 0).ok()?;
-                Some((cut, audio, key))
-            });
-            if let Some((cut, audio, key)) = cached {
-                let input = FrozenInput {
-                    pcm: audio.pcm,
-                    captured: cut.upstream.clone(),
-                };
-                self.freeze_states.insert(id.clone(), FreezeStatus::Frozen);
-                self.frozen_strips.insert(
-                    id,
-                    FrozenStrip {
-                        captured_inputs: cut.captured_inputs.clone(),
-                        cut,
-                        input,
-                        key,
-                    },
-                );
-            } else {
-                self.freeze_states.insert(id, FreezeStatus::OutOfDate);
-            }
+            let mix_signature = self.offline_mix(&topo, Some(&cut)).signature();
+            let topo = topo.clone();
+            let ws = ws.clone();
+            let workspace_key = workspace_key.clone();
+            let asset_key = asset_key.clone();
+            let result_cut = cut.clone();
+            let job = self.register_bg_job(BgJobKind::Freeze(id.clone()), id.clone());
+            self.freeze_states.insert(id, FreezeStatus::Queued);
+            self.spawn_bg_job(
+                job,
+                "mz-freeze-restore",
+                move |entry| {
+                    let key = freeze_key(
+                        &workspace_key,
+                        asset_key.get_or_init(|| audio_cache::asset_key(&ws, &topo)),
+                        &cut,
+                        &mix_signature,
+                        rate,
+                    );
+                    Ok(audio_cache::load(&path, &key, rate, 0, &entry.cancel)
+                        .ok()
+                        .map(|audio| FreezeJobOutput {
+                            audio,
+                            artifact: None,
+                            mix_signature,
+                            sample_rate: rate,
+                        }))
+                },
+                move |job, result| BgCompletion::FreezeRestored {
+                    job,
+                    cut: result_cut,
+                    result,
+                },
+            );
         }
     }
 
@@ -463,75 +561,27 @@ impl DeskState {
         if self.render_play_active {
             self.bounce_mix_stale = true;
         }
-        self.cancel_bg_job_kind(&BgJobKind::Bounce);
+        if self
+            .active_bg_job_of_kind(&BgJobKind::Bounce)
+            .is_some_and(|job| {
+                self.bounce_history
+                    .iter()
+                    .any(|record| record.id == job.stamp.job_id)
+            })
+        {
+            self.cancel_bg_job_kind(&BgJobKind::Bounce);
+        }
         let outdated: Vec<_> = self
             .frozen_strips
             .iter()
             .filter_map(|(id, strip)| {
-                let mix = self.offline_mix(&self.topology, Some(&strip.cut));
-                (self.freeze_key(&strip.cut, &mix, self.audio_sample_rate()) != strip.key)
-                    .then(|| id.clone())
+                let mix = self.offline_mix(self.mix_reference_topology(), Some(&strip.cut));
+                (mix.signature() != strip.mix_signature).then(|| id.clone())
             })
             .collect();
         for id in outdated {
             self.detach_frozen(&id, FreezeStatus::OutOfDate);
         }
-    }
-
-    pub(crate) fn frozen_inputs_for_audition(
-        &mut self,
-        topology: &SessionTopology,
-        edits: bool,
-    ) -> BTreeMap<NodeId, FrozenInput> {
-        self.cancel_bg_job_kind(&BgJobKind::Bounce);
-        if self.render_play_active {
-            self.bounce_mix_stale = true;
-        }
-        if !edits {
-            self.restore_freeze_cache();
-            return self.frozen_inputs();
-        }
-        let edited_parts: BTreeSet<_> = self
-            .changes
-            .iter()
-            .flat_map(|card| &card.record.mutations)
-            .filter_map(|change| match change {
-                ChangeMutation::Score(score) => Some(score.part_id.as_str()),
-                ChangeMutation::Param(_) => None,
-            })
-            .collect();
-        let changed: Vec<_> = self
-            .frozen_strips
-            .iter()
-            .filter_map(|(id, strip)| {
-                let upstream = &strip.cut.upstream;
-                let source_devices = self
-                    .topology
-                    .devices
-                    .iter()
-                    .filter(|device| upstream.contains(&device.node_id));
-                let devices = topology
-                    .devices
-                    .iter()
-                    .filter(|device| upstream.contains(&device.node_id));
-                let writes_score = topology.tracks.iter().any(|track| {
-                    track
-                        .instrument_node
-                        .is_some_and(|node| upstream.contains(&node))
-                        && track
-                            .part_id
-                            .as_deref()
-                            .is_some_and(|part| edited_parts.contains(part))
-                });
-                let same_cut = freeze_cut(topology, strip.cut.target.clone())
-                    .is_ok_and(|cut| cut.routing_key == strip.cut.routing_key);
-                (writes_score || !same_cut || !source_devices.eq(devices)).then(|| id.clone())
-            })
-            .collect();
-        for id in changed {
-            self.detach_frozen(&id, FreezeStatus::OutOfDate);
-        }
-        self.frozen_inputs()
     }
 
     pub(in crate::state) fn strip_captured(&self, strip_idx: usize) -> bool {

@@ -233,8 +233,10 @@ pub fn daemon_render(
             }
             Ok(rendered.output)
         }
-        Err(DaemonRenderError::Cancelled) => Err(anyhow::anyhow!("render cancelled")),
-        Err(error) => Err(anyhow::anyhow!("{}", error.to_diagnostic())),
+        Err(error) => {
+            let diagnostic = error.to_diagnostic().to_string();
+            Err(anyhow::Error::new(error).context(diagnostic))
+        }
     })
 }
 

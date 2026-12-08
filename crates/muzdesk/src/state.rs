@@ -11,11 +11,9 @@ pub use audio::{
     ActiveSourceLocation, BounceRecord, BounceScope, BounceStatus, DeskGateMetric, DeskGatesReport,
     FreezeRejectReason, FreezeTarget, FrozenStrip, PlaybackSourceMode, ScoreSpan,
 };
-use audio::{AudioBackend, BounceJobOutput, FreezeCut, PreparedAudioSource};
+use audio::{AudioBackend, BounceJobOutput, FreezeCut, FreezeJobOutput, PreparedAudioSource};
 
-use crate::audition::{
-    AuditionGraph, AuditionKey, ChangeEvaluation, LiveAudition, evaluate_changes,
-};
+use crate::audition::{AuditionKey, ChangeEvaluation, LiveAudition, evaluate_changes};
 use crate::clock::LiveBindings;
 use crate::collab::{CollabScanner, CollabSnapshot, CollabStoreError, load_collab_snapshot};
 use crate::daemon_link::{
@@ -429,9 +427,7 @@ pub enum LibraryTab {
 /// Plain-English musician explanation for why a track or bus cannot be frozen.
 pub fn freeze_reject_reason_text(reason: &FreezeRejectReason) -> String {
     match reason {
-        FreezeRejectReason::UnknownStrip => {
-            "This strip is no longer in the active mix.".to_owned()
-        }
+        FreezeRejectReason::UnknownStrip => "This strip is no longer in the active mix.".to_owned(),
         FreezeRejectReason::MasterNotFreezable => {
             "Master cannot be frozen — switch to Bounce for a full-piece cached render.".to_owned()
         }
@@ -523,7 +519,7 @@ pub struct PreparedSource {
     audio_source: PreparedAudioSource,
     pub workspace: CompiledWorkspace,
     /// A second copy for the audio engine, so the UI thread never clones a workspace.
-    pub engine_copy: Box<CompiledWorkspace>,
+    engine_copy: Option<Box<CompiledWorkspace>>,
     pub topology: SessionTopology,
     pub strips: Vec<StripInfo>,
     pub drum_tracks: Vec<bool>,
@@ -565,7 +561,7 @@ impl PreparedSource {
         Self {
             local_spine: compiled_local_spine(&ws),
             audio_source,
-            engine_copy: Box::new(ws.clone()),
+            engine_copy: Some(Box::new(ws.clone())),
             workspace: ws,
             topology,
             strips,
@@ -610,7 +606,12 @@ pub enum BgCompletion {
     FreezeCacheDone {
         job: BgJobStamp,
         cut: FreezeCut,
-        result: Result<(CachedAudio, String, Option<PathBuf>), String>,
+        result: Result<FreezeJobOutput, String>,
+    },
+    FreezeRestored {
+        job: BgJobStamp,
+        cut: FreezeCut,
+        result: Result<Option<FreezeJobOutput>, String>,
     },
     GatesDone {
         job: BgJobStamp,
@@ -619,6 +620,12 @@ pub enum BgCompletion {
     BounceDone {
         job: BgJobStamp,
         result: Result<BounceJobOutput, String>,
+    },
+    BounceArtifactLoaded {
+        job: BgJobStamp,
+        record_id: u64,
+        rate: u32,
+        result: Result<CachedAudio, String>,
     },
     CpuMeasured {
         job: BgJobStamp,
@@ -651,10 +658,24 @@ pub enum BgCompletion {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CompiledPiece {
     source: PreparedSource,
     collaboration: Option<CollabSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+enum PendingSourceLoad {
+    Switch {
+        path: PathBuf,
+        piece: Box<CompiledPiece>,
+    },
+    Refresh {
+        source: Box<PreparedSource>,
+        reset_playhead: bool,
+        switching_piece: bool,
+        status: String,
+    },
 }
 
 struct CompileRequest {
@@ -1742,6 +1763,7 @@ pub struct DeskState {
     pub sketch: SketchRoll,
     pub sketch_baseline_notes: Vec<SketchNote>,
     pub sketch_drafts: HashMap<SketchDraftKey, SketchRoll>,
+    pending_stage_drafts: HashMap<String, (SketchDraftKey, u64)>,
 
     // Keys & Noodle
     pub keyboard: KeyboardState,
@@ -1799,6 +1821,8 @@ pub struct DeskState {
     pub is_compatible_switch: bool,
     pub previous_target_path: Option<PathBuf>,
     pub loading_seq: Option<u64>,
+    pending_source_load: Option<PendingSourceLoad>,
+    queued_source_load: Option<PendingSourceLoad>,
     pub compile_diagnostics: Vec<Diagnostic>,
     pub failed_library_targets: HashMap<PathBuf, Vec<Diagnostic>>,
     compile_banner: Option<String>,
@@ -2131,6 +2155,7 @@ impl DeskState {
             hovered_flow_node: None,
             inspector_expanded_all: BTreeSet::new(),
             sketch_baseline_notes: sketch_build.roll.notes.clone(),
+            pending_stage_drafts: HashMap::new(),
             sketch: sketch_build.roll,
             sketch_drafts: HashMap::new(),
             keyboard,
@@ -2178,6 +2203,8 @@ impl DeskState {
             is_compatible_switch: false,
             previous_target_path: None,
             loading_seq: None,
+            pending_source_load: None,
+            queued_source_load: None,
             compile_diagnostics: Vec::new(),
             failed_library_targets: HashMap::new(),
             compile_banner: None,
@@ -2338,7 +2365,7 @@ impl DeskState {
                         self.restore_freeze_cache();
                     }
                     if self.loading_seq.is_none() {
-                        handle.send(EngineCmd::SetFrozenInputs(self.frozen_inputs()));
+                        handle.send(EngineCmd::SetFrozenInputs(self.frozen_input_slots()));
                     }
                     self.services.engine = Some(handle);
                 }
@@ -2441,6 +2468,10 @@ impl DeskState {
     /// Send `cmd` to the desk worker and take in its results (at once when it runs
     /// inline). `progress` is the status line to show until a threaded worker answers.
     pub(crate) fn send_desk_command(&mut self, cmd: DeskCommand, progress: Option<&str>) {
+        let staged_ulid = match &cmd {
+            DeskCommand::StageRecord { record } => Some(record.ulid.clone()),
+            _ => None,
+        };
         match self.services.desk_worker.submit(cmd) {
             Ok(Some(replies)) => self.ingest_desk_replies(replies),
             Ok(None) => {
@@ -2449,7 +2480,12 @@ impl DeskState {
                     self.services.desk_progress = Some(text.to_owned());
                 }
             }
-            Err(e) => self.set_error(format!("Edit not saved: {e}")),
+            Err(e) => {
+                if let Some(ulid) = staged_ulid {
+                    self.pending_stage_drafts.remove(&ulid);
+                }
+                self.set_error(format!("Edit not saved: {e}"));
+            }
         }
     }
 
@@ -2486,6 +2522,20 @@ impl DeskState {
                 replies,
             } => {
                 if generation != self.services.desk_worker.generation() {
+                    for reply in replies {
+                        match reply {
+                            DeskReply::Staged { record, .. } => {
+                                self.acknowledge_sketch_stage(&record)
+                            }
+                            DeskReply::StoreFailed {
+                                staged_ulid: Some(ulid),
+                                ..
+                            } => {
+                                self.pending_stage_drafts.remove(&ulid);
+                            }
+                            _ => {}
+                        }
+                    }
                     return;
                 }
                 self.services.desk_jobs_in_flight =
@@ -2511,6 +2561,7 @@ impl DeskState {
                 replaced,
                 revision,
             } => {
+                self.acknowledge_sketch_stage(&record);
                 if let Some(rev) = revision {
                     self.revision = rev;
                 }
@@ -2559,7 +2610,11 @@ impl DeskState {
                 what,
                 error,
                 snapshot,
+                staged_ulid,
             } => {
+                if let Some(ulid) = staged_ulid {
+                    self.pending_stage_drafts.remove(&ulid);
+                }
                 // Show what is really pending rather than what we assumed, then say what failed.
                 if let Some(snap) = snapshot {
                     self.apply_collab_snapshot(snap);
@@ -2957,6 +3012,7 @@ impl DeskState {
     /// the previous piece's transport state.
     pub fn cancel_piece_switch(&mut self) {
         if self.loading_piece_label.is_some() {
+            self.queued_source_load = None;
             self.pending_compile_seq = self.pending_compile_seq.wrapping_add(1);
             self.loading_piece_label = None;
             self.pending_switch_target = None;
@@ -2971,20 +3027,25 @@ impl DeskState {
             }
             self.set_status("Cancelled piece switch");
         } else if self.engine_loading_piece.is_some() {
-            self.engine_loading_piece = None;
-            self.pending_switch_target = None;
-            self.is_compatible_switch = false;
-            self.play_when_ready = false;
-            self.switch_origin = None;
-            if let Some(prev) = self.previous_target_path.clone() {
-                self.open_piece_path(&prev);
-            } else {
-                self.set_status("Cancelled piece load");
+            if let (Some(engine), Some(seq)) = (&self.services.engine, self.loading_seq)
+                && matches!(
+                    self.pending_source_load,
+                    Some(PendingSourceLoad::Switch { .. })
+                )
+            {
+                engine.cancel_load(seq);
             }
         }
     }
 
     fn begin_piece_switch(&mut self, path: &Path) {
+        self.queued_source_load = None;
+        self.poll_source_load();
+        if let (Some(engine), Some(seq)) = (&self.services.engine, self.loading_seq)
+            && self.pending_source_load.is_some()
+        {
+            engine.cancel_load(seq);
+        }
         self.awaiting_library_target = false;
         self.library.cursor_moved_during_switch = false;
         let same_spine = self
@@ -3053,7 +3114,20 @@ impl DeskState {
         self.begin_piece_switch(&path);
         self.pending_compile_seq = self.pending_compile_seq.wrapping_add(1);
         match CompileWorker::compile(&path) {
-            Ok(piece) => self.finish_open_piece(&path, *piece),
+            Ok(piece) => {
+                self.queue_open_piece(&path, *piece);
+                let deadline = std::time::Instant::now() + Duration::from_secs(8);
+                while matches!(
+                    self.pending_source_load,
+                    Some(PendingSourceLoad::Switch { .. })
+                ) && std::time::Instant::now() < deadline
+                {
+                    self.poll_background_jobs();
+                    if self.pending_source_load.is_some() {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
             Err(diags) => self.fail_piece_switch(path, diags),
         }
     }
@@ -3106,7 +3180,44 @@ impl DeskState {
         }
     }
 
-    fn finish_open_piece(&mut self, path: &Path, piece: CompiledPiece) {
+    fn queue_open_piece(&mut self, path: &Path, mut piece: CompiledPiece) {
+        if self.pending_source_load.is_some() {
+            self.queued_source_load = Some(PendingSourceLoad::Switch {
+                path: path.to_path_buf(),
+                piece: Box::new(piece),
+            });
+            return;
+        }
+        let switching_piece = self.compile_target_path.as_deref() != Some(path);
+        let keep_position = self.can_keep_switch_position(path, &piece.source);
+        self.is_compatible_switch = keep_position;
+        if !keep_position && self.playing {
+            let queued = self.play_when_ready;
+            let origin = self.switch_origin;
+            self.pause();
+            self.switch_origin = origin;
+            self.play_when_ready = queued;
+        }
+        if self.services.engine.is_none() {
+            self.finish_open_piece(path, piece, !keep_position);
+            return;
+        }
+        self.queue_source_load(&mut piece.source, !keep_position, switching_piece);
+        self.pending_source_load = Some(PendingSourceLoad::Switch {
+            path: path.to_path_buf(),
+            piece: Box::new(piece),
+        });
+        self.loading_piece_label = None;
+        self.engine_loading_piece = Some(self.target_label(Some(path)));
+    }
+
+    fn can_keep_switch_position(&self, path: &Path, source: &PreparedSource) -> bool {
+        let shared_spine = source.local_spine.is_some() && self.active_spine == source.local_spine;
+        (shared_spine || same_piece_root(self.compile_target_path.as_deref(), path))
+            && compatible_bars(&self.topology.spine, &source.topology.spine)
+    }
+
+    fn finish_open_piece(&mut self, path: &Path, piece: CompiledPiece, reset_playhead: bool) {
         let CompiledPiece {
             source,
             collaboration,
@@ -3114,10 +3225,6 @@ impl DeskState {
         let status = format!("Loaded {}", source.topology.piece_name);
         let old_target = self.compile_target_path.clone();
         let switching_piece = old_target.as_deref() != Some(path);
-        let shared_spine = source.local_spine.is_some() && self.active_spine == source.local_spine;
-        let keep_position = (shared_spine || same_piece_root(old_target.as_deref(), path))
-            && compatible_bars(&self.topology.spine, &source.topology.spine);
-        self.is_compatible_switch = keep_position;
         if switching_piece {
             if let Some(eng) = &self.services.engine {
                 if self.abx.compare_active {
@@ -3146,19 +3253,14 @@ impl DeskState {
             self.collab_unreadable.clear();
             self.revision = 0;
         }
-        if !keep_position {
-            if self.playing {
-                let queued = self.play_when_ready;
-                self.pause();
-                self.play_when_ready = queued;
-            }
+        if reset_playhead {
             self.switch_origin = None;
         }
         self.project_root = Some(source.workspace.root_dir.clone());
         self.compile_target_path = Some(path.to_path_buf());
         self.library.activate(path);
         self.loading_piece_label = None;
-        self.install_prepared_source(source, !keep_position, switching_piece, status);
+        self.commit_prepared_source(source, reset_playhead, switching_piece, status);
         self.switch_origin = None;
         if let Some(snap) = collaboration {
             self.apply_collab_snapshot(snap);
@@ -3181,10 +3283,119 @@ impl DeskState {
         }
     }
 
+    fn poll_source_load(&mut self) -> bool {
+        let (Some(seq), Some(engine)) = (self.loading_seq, self.services.engine.clone()) else {
+            return false;
+        };
+        let installed = engine.loaded_seq() == seq;
+        let failed = engine.failed_load_seq() == seq;
+        if !installed && !failed && engine.latest_load_seq() <= seq {
+            return false;
+        }
+        self.loading_seq = None;
+        let pending = self.pending_source_load.take();
+        let label = self.engine_loading_piece.take();
+        if !installed {
+            if self.loading_piece_label.is_none() && label.is_some() {
+                self.pending_switch_target = None;
+                self.is_compatible_switch = false;
+                let resume = self
+                    .switch_origin
+                    .take()
+                    .is_some_and(|origin| origin.playing);
+                self.play_when_ready = false;
+                if resume && !self.playing {
+                    self.play();
+                }
+                if !failed {
+                    self.set_status("Cancelled piece switch");
+                }
+            }
+            engine.send(EngineCmd::SetFrozenInputs(self.frozen_input_slots()));
+            self.push_live_mix();
+            return true;
+        }
+
+        match pending {
+            Some(PendingSourceLoad::Switch { path, piece }) => {
+                let reset_playhead = !self.can_keep_switch_position(&path, &piece.source);
+                // Another target can be compiling when the previous switch reaches the
+                // swap boundary. Commit the installed graph while keeping that request.
+                let next = self.loading_piece_label.take().map(|label| {
+                    (
+                        label,
+                        self.pending_switch_target.take(),
+                        self.switch_origin.take(),
+                        self.is_compatible_switch,
+                        std::mem::take(&mut self.play_when_ready),
+                    )
+                });
+                self.finish_open_piece(&path, *piece, reset_playhead);
+                if let Some((label, target, origin, compatible, play)) = next {
+                    self.loading_piece_label = Some(label);
+                    self.pending_switch_target = target;
+                    self.switch_origin = origin;
+                    self.is_compatible_switch = compatible;
+                    self.play_when_ready = play;
+                }
+            }
+            Some(PendingSourceLoad::Refresh {
+                source,
+                reset_playhead,
+                switching_piece,
+                status,
+            }) => {
+                self.commit_prepared_source(*source, reset_playhead, switching_piece, status);
+            }
+            None => {
+                self.audition.use_written_source();
+                self.audition.requested = None;
+                engine.send(EngineCmd::SetFrozenInputs(self.frozen_input_slots()));
+                if let Some(label) = label
+                    && self.loading_piece_label.is_none()
+                {
+                    self.finish_switch_load();
+                    if !self.playing {
+                        self.set_status(format!("Ready · {label}"));
+                    }
+                }
+            }
+        }
+        self.push_live_mix();
+        self.push_bounce_playback();
+        if self.playback_source_mode == PlaybackSourceMode::Bounce
+            && self.playing
+            && !self.render_play_active
+            && self.active_bg_job_of_kind(&BgJobKind::Bounce).is_none()
+        {
+            self.refresh_bounce_for_mix();
+        }
+        true
+    }
+
+    fn start_queued_source_load(&mut self) {
+        if self.pending_source_load.is_some() {
+            return;
+        }
+        match self.queued_source_load.take() {
+            Some(PendingSourceLoad::Switch { path, piece }) => self.queue_open_piece(&path, *piece),
+            Some(PendingSourceLoad::Refresh {
+                source,
+                reset_playhead,
+                switching_piece,
+                status,
+            }) => {
+                self.install_prepared_source(*source, reset_playhead, switching_piece, status);
+            }
+            None => {}
+        }
+    }
+
     /// Drain background worker completions (`PieceCompiled`, `FreezeCacheDone`, `BounceDone`,
     /// `CpuMeasured`, `AbxReady`). Returns `true` when UI state changed.
     pub fn poll_background_jobs(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_source_load();
+        self.start_queued_source_load();
         if !self.library_scanning
             && self
                 .library_watcher
@@ -3251,12 +3462,15 @@ impl DeskState {
                         continue;
                     }
                     match result {
-                        Ok(piece) => self.finish_open_piece(&path, *piece),
+                        Ok(piece) => self.queue_open_piece(&path, *piece),
                         Err(diags) => self.fail_piece_switch(path, diags),
                     }
                 }
                 BgCompletion::FreezeCacheDone { job, cut, result } => {
                     self.complete_freeze(job, cut, result);
+                }
+                BgCompletion::FreezeRestored { job, cut, result } => {
+                    self.complete_restored_freeze(job, cut, result);
                 }
                 BgCompletion::GatesDone { job, result } => {
                     if self.finish_bg_job(&job).is_some() {
@@ -3271,6 +3485,14 @@ impl DeskState {
                 }
                 BgCompletion::BounceDone { job, result } => {
                     self.complete_bounce(job, result);
+                }
+                BgCompletion::BounceArtifactLoaded {
+                    job,
+                    record_id,
+                    rate,
+                    result,
+                } => {
+                    self.complete_bounce_artifact(job, record_id, rate, result);
                 }
                 BgCompletion::CpuMeasured { job, result } => {
                     let Some(entry) = self.finish_bg_job(&job) else {
@@ -3340,33 +3562,12 @@ impl DeskState {
                 }
             }
         }
-        if let (Some(seq), Some(engine)) = (self.loading_seq, self.services.engine.as_ref())
-            && (engine.loaded_seq() >= seq || engine.latest_load_seq() > seq)
-        {
-            self.loading_seq = None;
-            if engine.loaded_seq() == seq {
-                engine.send(EngineCmd::SetFrozenInputs(self.frozen_inputs()));
-            }
-            self.push_live_mix();
-            self.push_bounce_playback();
-            if self.playback_source_mode == PlaybackSourceMode::Bounce
-                && self.playing
-                && !self.render_play_active
-                && !self
-                    .bg_jobs
-                    .values()
-                    .any(|job| job.kind == BgJobKind::Bounce)
-            {
-                self.refresh_bounce_for_mix();
-            }
-            changed = true;
-            if let Some(label) = self.engine_loading_piece.take() {
-                if self.loading_piece_label.is_none() {
-                    self.finish_switch_load();
-                    if !self.playing {
-                        self.set_status(format!("Ready · {label}"));
-                    }
-                }
+        changed |= self.poll_source_load();
+        self.start_queued_source_load();
+        if let Some(engine) = self.services.engine.clone() {
+            while let Some(error) = engine.take_error() {
+                self.report_bg_job_error(None, BgJobKind::Engine, error);
+                changed = true;
             }
         }
         if self.loading_seq.is_none()
@@ -3381,8 +3582,6 @@ impl DeskState {
                 Some(mix),
                 self.frozen_inputs(),
             ));
-            self.audition.playing = AuditionGraph::Source;
-            self.audition.requested = None;
             changed = true;
         }
         changed
@@ -3449,6 +3648,125 @@ impl DeskState {
     /// rules as [`Self::apply_workspace_hot`].
     pub fn install_prepared_source(
         &mut self,
+        mut prepared: PreparedSource,
+        reset_playhead: bool,
+        switching_piece: bool,
+        status: String,
+    ) {
+        if self.pending_switch_target.is_some() {
+            return;
+        }
+        if self.services.engine.is_some() {
+            self.queued_source_load = None;
+            self.poll_source_load();
+            if let (Some(engine), Some(seq)) = (&self.services.engine, self.loading_seq)
+                && self.pending_source_load.is_some()
+            {
+                engine.cancel_load(seq);
+                self.queued_source_load = Some(PendingSourceLoad::Refresh {
+                    source: Box::new(prepared),
+                    reset_playhead,
+                    switching_piece,
+                    status,
+                });
+                return;
+            }
+            self.queue_source_load(&mut prepared, reset_playhead, switching_piece);
+            self.pending_source_load = Some(PendingSourceLoad::Refresh {
+                source: Box::new(prepared),
+                reset_playhead,
+                switching_piece,
+                status,
+            });
+        } else {
+            self.commit_prepared_source(prepared, reset_playhead, switching_piece, status);
+        }
+    }
+
+    fn queue_source_load(
+        &mut self,
+        prepared: &mut PreparedSource,
+        reset_playhead: bool,
+        switching_piece: bool,
+    ) {
+        let engine = self.services.engine.as_ref().expect("running engine");
+        let mut strips = prepared.strips.clone();
+        self.preserve_strip_mix(&mut strips, switching_piece, !reset_playhead);
+        let mode = if reset_playhead {
+            SwapMode::Seek(ScoreTick::ZERO)
+        } else if switching_piece && !self.playing {
+            SwapMode::Seek(self.playhead_tick())
+        } else {
+            SwapMode::Gapless
+        };
+        let mix = compute_live_mix_state(&prepared.topology, &strips);
+        self.loading_seq = Some(engine.load_workspace_with_mix(
+            prepared.engine_copy.take().expect("prepared engine copy"),
+            mode,
+            Some(mix),
+        ));
+    }
+
+    fn preserve_strip_mix(
+        &self,
+        new_strips: &mut [StripInfo],
+        switching_piece: bool,
+        keep_context: bool,
+    ) {
+        if !switching_piece || keep_context {
+            // Preserve live mix overrides (mute/solo, and a fader or pan moved away from
+            // its source value) across same-piece reloads; an untouched fader or pan follows
+            // the new source value. A knob with a pending edit keeps the staged value.
+            let pending: BTreeSet<ControlKey> = self
+                .changes
+                .iter()
+                .filter_map(|c| single_param_control(&c.record))
+                .collect();
+            for ns in new_strips {
+                if let Some(old) = self
+                    .strips
+                    .iter()
+                    .find(|s| s.id == ns.id && s.is_bus == ns.is_bus)
+                {
+                    ns.mute = old.mute;
+                    ns.solo = old.solo;
+                    if switching_piece {
+                        continue;
+                    }
+                    let installed = |param: &str, shown: f32| {
+                        self.source_values_before_refresh
+                            .get(&(old.id.clone(), param.to_owned()))
+                            .copied()
+                            .unwrap_or(shown)
+                    };
+                    if (old.gain_db - installed("gain_db", old.default_gain_db)).abs() > 1e-4 {
+                        ns.gain_db = old.gain_db;
+                    }
+                    if (old.pan - installed("pan", old.default_pan)).abs() > 1e-4 {
+                        ns.pan = old.pan;
+                    }
+                    for np in &mut ns.params {
+                        let key = (np.node_path.clone(), np.param_id.clone());
+                        if !pending.contains(&key) {
+                            continue;
+                        }
+                        if let Some(op) = old
+                            .params
+                            .iter()
+                            .find(|p| p.node_path == np.node_path && p.param_id == np.param_id)
+                        {
+                            np.value = op.value;
+                            np.normalized = op.normalized;
+                            np.formatted = op.formatted.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn commit_prepared_source(
+        &mut self,
         prepared: PreparedSource,
         reset_playhead: bool,
         switching_piece: bool,
@@ -3458,7 +3776,7 @@ impl DeskState {
             local_spine,
             audio_source,
             workspace: ws,
-            engine_copy,
+            engine_copy: _,
             topology: topo,
             strips: mut new_strips,
             drum_tracks: new_drum_tracks,
@@ -3513,57 +3831,7 @@ impl DeskState {
                         .unwrap_or(ScoreTick::ZERO),
                 )
         };
-        if !switching_piece || keep_context {
-            // Preserve live mix overrides (mute/solo, and a fader or pan moved away from
-            // its source value) across same-piece reloads; an untouched fader or pan follows
-            // the new source value. A knob with a pending edit keeps the staged value.
-            let pending: BTreeSet<ControlKey> = self
-                .changes
-                .iter()
-                .filter_map(|c| single_param_control(&c.record))
-                .collect();
-            for ns in &mut new_strips {
-                if let Some(old) = self
-                    .strips
-                    .iter()
-                    .find(|s| s.id == ns.id && s.is_bus == ns.is_bus)
-                {
-                    ns.mute = old.mute;
-                    ns.solo = old.solo;
-                    if switching_piece {
-                        continue;
-                    }
-                    let installed = |param: &str, shown: f32| {
-                        self.source_values_before_refresh
-                            .get(&(old.id.clone(), param.to_owned()))
-                            .copied()
-                            .unwrap_or(shown)
-                    };
-                    if (old.gain_db - installed("gain_db", old.default_gain_db)).abs() > 1e-4 {
-                        ns.gain_db = old.gain_db;
-                    }
-                    if (old.pan - installed("pan", old.default_pan)).abs() > 1e-4 {
-                        ns.pan = old.pan;
-                    }
-                    for np in &mut ns.params {
-                        let key = (np.node_path.clone(), np.param_id.clone());
-                        if !pending.contains(&key) {
-                            continue;
-                        }
-                        if let Some(op) = old
-                            .params
-                            .iter()
-                            .find(|p| p.node_path == np.node_path && p.param_id == np.param_id)
-                        {
-                            np.value = op.value;
-                            np.normalized = op.normalized;
-                            np.formatted = op.formatted.clone();
-                        }
-                    }
-                }
-            }
-        }
-
+        self.preserve_strip_mix(&mut new_strips, switching_piece, keep_context);
         self.source_values_before_refresh.clear();
 
         // The worker stages moves from the source the desk shows.
@@ -3594,9 +3862,8 @@ impl DeskState {
         self.source_generation = self.source_generation.wrapping_add(1);
         // The engine is sent this source below; pending records are evaluated against it
         // again by `sync_audition` at the end.
-        self.audition.playing = AuditionGraph::Source;
-        self.audition.loading = None;
-        self.audition.loading_seq = None;
+        self.audition.use_written_source();
+        self.audition.requested = None;
         self.strips = new_strips;
         self.drum_tracks = new_drum_tracks;
         self.vocals = new_vocals;
@@ -3740,19 +4007,6 @@ impl DeskState {
         self.reset_audio_source(audio_source, switching_piece);
 
         if let Some(eng) = &self.services.engine {
-            let mode = if reset_playhead || (switching_piece && !self.playing) {
-                SwapMode::Seek(prev_tick)
-            } else {
-                SwapMode::Gapless
-            };
-            let mix = compute_live_mix_state(&self.topology, &self.strips);
-            let seq =
-                eng.load_workspace_with_frozen(engine_copy, mode, Some(mix), self.frozen_inputs());
-            self.loading_seq = Some(seq);
-            if switching_piece || self.engine_loading_piece.is_some() {
-                self.engine_loading_piece =
-                    Some(self.target_label(self.compile_target_path.as_deref()));
-            }
             eng.send(EngineCmd::SetLooping(self.looping));
             eng.send(EngineCmd::SetLoop(self.loop_span));
         }
@@ -4553,6 +4807,32 @@ impl DeskState {
         if self.is_sketch_dirty() && self.sketch_view.empty_reason.is_none() {
             let key = self.sketch_draft_key(&self.sketch);
             self.sketch_drafts.insert(key, self.sketch.clone());
+        }
+    }
+
+    fn acknowledge_sketch_stage(&mut self, record: &ChangeRecord) {
+        let Some((key, version)) = self.pending_stage_drafts.remove(&record.ulid) else {
+            return;
+        };
+        let [ChangeMutation::Score(submitted)] = record.mutations.as_slice() else {
+            return;
+        };
+        let matches = |roll: &SketchRoll| {
+            roll.edit_version() == version
+                && roll
+                    .to_score_override_op()
+                    .is_ok_and(|current| current == *submitted)
+        };
+        if key == self.sketch_draft_key(&self.sketch) {
+            if matches(&self.sketch) {
+                self.sketch_baseline_notes.clone_from(&self.sketch.notes);
+                self.sketch_drafts.remove(&key);
+                self.sketch_view.pinned_notice = None;
+            } else {
+                self.save_current_sketch_draft_if_dirty();
+            }
+        } else if self.sketch_drafts.get(&key).is_some_and(matches) {
+            self.sketch_drafts.remove(&key);
         }
     }
 
@@ -5386,16 +5666,16 @@ impl DeskState {
                 self.set_error(format!("Cannot stage sketch: {e}"));
                 e.to_string()
             })?;
+        let key = self.sketch_draft_key(&self.sketch);
+        self.sketch_drafts.insert(key.clone(), self.sketch.clone());
+        self.pending_stage_drafts
+            .insert(record.ulid.clone(), (key, self.sketch.edit_version()));
         self.send_desk_command(
             DeskCommand::StageRecord {
                 record: Box::new(record.clone()),
             },
             None,
         );
-        let key = self.sketch_draft_key(&self.sketch);
-        self.sketch_drafts.remove(&key);
-        self.sketch_baseline_notes = self.sketch.notes.clone();
-        self.sketch_view.pinned_notice = None;
         Ok(record)
     }
 
@@ -5902,7 +6182,6 @@ impl DeskState {
         let ws_a = self.workspace.clone();
         let changes: Vec<ChangeRecord> = self.changes.iter().map(|c| c.record.clone()).collect();
         let project_root = self.project_root.clone();
-        let compile_target = self.compile_target_path.clone();
         let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
         let daemon = self.services.daemon.clone();
         let job = self.register_bg_job(BgJobKind::Abx, "Rendering A/B comparison".into());
@@ -5939,13 +6218,8 @@ impl DeskState {
                 if entry.cancel.load(Ordering::Relaxed) {
                     return Err("render cancelled".into());
                 }
-                let eval = evaluate_changes(
-                    &ws_a,
-                    &changes,
-                    project_root.as_deref(),
-                    compile_target.as_deref(),
-                )
-                .map_err(|e| format!("Failed compiling staged B: {e}"))?;
+                let eval = evaluate_changes(&ws_a, &changes, project_root.as_deref())
+                    .map_err(|e| format!("Failed compiling staged B: {e}"))?;
                 if let Some((ulid, why)) = eval.failures.first() {
                     return Err(format!("Failed applying edit {ulid} for B: {why}"));
                 }
@@ -7670,10 +7944,6 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
 
     // 4. Poll live engine telemetry & per-node CPU
     if let Some(eng) = s.services.engine.clone() {
-        if let Some(err) = eng.take_error() {
-            s.report_bg_job_error(None, BgJobKind::Engine, err);
-            structural_change = true;
-        }
         if s.note_audio_scheduling(eng.realtime_scheduling()) {
             structural_change = true;
         }
@@ -7826,61 +8096,15 @@ pub fn pick_default_source_path(
 /// (writing multi-file workspaces into an isolated temp directory when needed).
 pub(crate) fn compile_mutated_workspace(
     ws: &CompiledWorkspace,
-    project_root: Option<&Path>,
-    compile_target: Option<&Path>,
 ) -> Result<CompiledWorkspace, String> {
-    let entry = pick_default_source_path(ws, project_root, compile_target)
-        .ok_or_else(|| "no entry source file in workspace".to_owned())?;
-    if ws.sources.len() == 1 {
-        let src = ws
-            .sources
-            .get(&entry)
-            .ok_or_else(|| "entry source missing".to_owned())?;
-        return muz_score::compile_source_str(&entry.to_string_lossy(), src)
-            .map_err(|d| format!("{d:?}"));
-    }
-
-    // Multi-file piece: mirror mutated piece files into an isolated temp dir with automatic cleanup
-    let tmp_dir = std::env::temp_dir().join(format!("mz-desk-compile-{}", generate_ulid()));
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
-    struct TmpCleanup(PathBuf);
-    impl Drop for TmpCleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _guard = TmpCleanup(tmp_dir.clone());
-    let mut target_in_tmp = None;
-    for (p, content) in &ws.sources {
-        let rel = match project_root {
-            Some(root) => match p.strip_prefix(root) {
-                Ok(r) => r.to_path_buf(),
-                // Library modules outside the project (`std/`, packs) resolve through the
-                // import search path from anywhere; a copy at the temp root would instead
-                // become a stray piece file of a folder compile.
-                Err(_) => continue,
-            },
-            None => p
-                .file_name()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("piece.mz")),
-        };
-        let dest = tmp_dir.join(&rel);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        std::fs::write(&dest, content).map_err(|e| format!("{}: {e}", dest.display()))?;
-        if p == &entry {
-            target_in_tmp = Some(dest);
-        }
-    }
-    // A folder project compiles as a folder (every piece file in it), not as its entry file.
-    let folder_target = match (project_root, compile_target) {
-        (Some(root), Some(t)) if t.is_dir() => t.strip_prefix(root).ok().map(|r| tmp_dir.join(r)),
-        _ => None,
-    };
-    let compile_p = folder_target.or(target_in_tmp).unwrap_or(tmp_dir.clone());
-    muz_score::compile_target(&compile_p).map_err(|d| format!("{d:?}"))
+    muz_score::CompileSession::new()
+        .compile_sources(
+            ws.root_dir.clone(),
+            ws.target_path.clone(),
+            ws.loaded_files.clone(),
+            ws.sources.clone(),
+        )
+        .map_err(|diagnostics| format!("{diagnostics:?}"))
 }
 
 /// The compiler's post-insert `<track>.out` fader/pan stage (kit pads included).

@@ -38,7 +38,6 @@ pub fn evaluate_changes(
     source: &CompiledWorkspace,
     changes: &[ChangeRecord],
     project_root: Option<&Path>,
-    compile_target: Option<&Path>,
 ) -> Result<ChangeEvaluation, String> {
     let mut ws = source.clone();
     let mut failures = Vec::new();
@@ -70,7 +69,7 @@ pub fn evaluate_changes(
             }
         }
     }
-    let workspace = compile_mutated_workspace(&ws, project_root, compile_target)?;
+    let workspace = compile_mutated_workspace(&ws)?;
     Ok(ChangeEvaluation {
         workspace,
         failures,
@@ -106,6 +105,8 @@ pub struct LiveAudition {
     /// Graph sent to the engine and not yet swapped in.
     pub loading: Option<AuditionGraph>,
     pub loading_seq: Option<u64>,
+    playing_source: Option<AuditionSource>,
+    loading_source: Option<AuditionSource>,
     /// Records of the current evaluation that do not sound as staged, with the reason.
     pub failures: BTreeMap<String, String>,
     /// Compile failure of the current evaluation, when the edits could not be built at all.
@@ -113,10 +114,24 @@ pub struct LiveAudition {
     banner: Option<(String, Option<String>)>,
 }
 
+#[derive(Clone, Debug)]
+struct AuditionSource {
+    workspace: Box<CompiledWorkspace>,
+    key: String,
+}
+
 impl LiveAudition {
     /// `true` while an evaluation is requested but not yet playing.
     pub fn is_settling(&self) -> bool {
         self.in_flight.is_some() || self.loading.is_some()
+    }
+
+    pub(crate) fn use_written_source(&mut self) {
+        self.playing = AuditionGraph::Source;
+        self.playing_source = None;
+        self.loading = None;
+        self.loading_source = None;
+        self.loading_seq = None;
     }
 }
 
@@ -127,6 +142,20 @@ fn same_value(a: f32, b: f32) -> bool {
 }
 
 impl DeskState {
+    pub fn audible_workspace(&self) -> &CompiledWorkspace {
+        self.audition
+            .playing_source
+            .as_ref()
+            .map_or(&self.workspace, |source| &*source.workspace)
+    }
+
+    pub(crate) fn audition_source_key(&self) -> Option<&str> {
+        self.audition
+            .playing_source
+            .as_ref()
+            .map(|source| source.key.as_str())
+    }
+
     /// Topology of the graph the engine plays, which live mix overrides are relative to.
     pub fn mix_reference_topology(&self) -> &SessionTopology {
         match &self.audition.playing {
@@ -176,15 +205,12 @@ impl DeskState {
         let source = self.workspace.clone();
         let records: Vec<ChangeRecord> = self.changes.iter().map(|c| c.record.clone()).collect();
         let root = self.project_root.clone();
-        let target = self.compile_target_path.clone();
         let tx = self.services.bg_jobs.sender();
         let waker = self.services.waker.0.clone();
         let spawned = std::thread::Builder::new()
             .name("mz-desk-audition".into())
             .spawn(move || {
-                let result =
-                    evaluate_changes(&source, &records, root.as_deref(), target.as_deref())
-                        .map(Box::new);
+                let result = evaluate_changes(&source, &records, root.as_deref()).map(Box::new);
                 let _ = tx.send(BgCompletion::AuditionEvaluated { key, result });
                 if let Some(w) = waker {
                     w();
@@ -232,11 +258,6 @@ impl DeskState {
                 (self.workspace.clone(), AuditionGraph::Source)
             }
         };
-        let engine_topo = match &graph {
-            AuditionGraph::Source => self.topology.clone(),
-            AuditionGraph::Edits(t) => (**t).clone(),
-        };
-        self.reconcile_controls_with(&engine_topo);
         self.load_audition_graph(ws, graph);
         if let Some(e) = &self.audition.error {
             self.set_audition_banner(format!(
@@ -352,26 +373,39 @@ impl DeskState {
             AuditionGraph::Source => self.topology.clone(),
             AuditionGraph::Edits(topology) => (**topology).clone(),
         };
-        let frozen =
-            self.frozen_inputs_for_audition(&topology, matches!(graph, AuditionGraph::Edits(_)));
+        let audition_source = matches!(graph, AuditionGraph::Edits(_)).then(|| AuditionSource {
+            key: crate::audio_cache::workspace_key(&ws),
+            workspace: Box::new(ws.clone()),
+        });
         match &self.services.engine {
             Some(eng) => {
                 let mix = crate::mix::compute_live_mix_state(&topology, &self.strips);
-                self.audition.loading_seq = Some(eng.load_workspace_with_frozen(
-                    Box::new(ws),
-                    SwapMode::Gapless,
-                    Some(mix),
-                    frozen,
-                ));
+                self.audition.loading_seq =
+                    Some(eng.load_workspace_with_mix(Box::new(ws), SwapMode::Gapless, Some(mix)));
                 self.audition.loading = Some(graph);
+                self.audition.loading_source = audition_source;
             }
             None => {
                 self.audition.loading = None;
                 self.audition.loading_seq = None;
-                self.audition.playing = graph;
-                self.push_live_mix();
+                self.install_audible_graph(graph, audition_source);
             }
         }
+    }
+
+    fn install_audible_graph(&mut self, graph: AuditionGraph, source: Option<AuditionSource>) {
+        let changed =
+            self.audition_source_key() != source.as_ref().map(|source| source.key.as_str());
+        self.audition.playing = graph;
+        self.audition.playing_source = source;
+        let topology = self.mix_reference_topology().clone();
+        self.reconcile_controls_with(&topology);
+        if changed {
+            self.audible_workspace_changed();
+        } else if let Some(engine) = &self.services.engine {
+            engine.send(EngineCmd::SetFrozenInputs(self.frozen_input_slots()));
+        }
+        self.push_live_mix();
     }
 
     /// Switch the mix reference once the engine has swapped in the graph sent last.
@@ -381,8 +415,11 @@ impl DeskState {
             return false;
         };
         if let Some(engine) = &self.services.engine {
-            if engine.latest_load_seq() > seq {
+            if engine.loaded_seq() != seq
+                && (engine.failed_load_seq() == seq || engine.latest_load_seq() > seq)
+            {
                 self.audition.loading = None;
+                self.audition.loading_source = None;
                 self.audition.loading_seq = None;
                 return true;
             }
@@ -392,8 +429,8 @@ impl DeskState {
         }
         self.audition.loading_seq = None;
         if let Some(graph) = self.audition.loading.take() {
-            self.audition.playing = graph;
-            self.push_live_mix();
+            let source = self.audition.loading_source.take();
+            self.install_audible_graph(graph, source);
         }
         true
     }

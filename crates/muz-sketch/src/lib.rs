@@ -475,6 +475,7 @@ pub struct SketchRoll {
     pub incoming_sustains: Vec<IncomingSustain>,
     pub asset_rel_path: Option<String>,
     next_id: u64,
+    edit_version: u64,
     undo_stack: Vec<RollSnapshot>,
     redo_stack: Vec<RollSnapshot>,
 }
@@ -500,6 +501,7 @@ impl SketchRoll {
             incoming_sustains: Vec::new(),
             asset_rel_path: None,
             next_id: 1,
+            edit_version: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -644,7 +646,12 @@ impl SketchRoll {
         Ok(record)
     }
 
+    pub fn edit_version(&self) -> u64 {
+        self.edit_version
+    }
+
     fn push_undo(&mut self) {
+        self.edit_version += 1;
         self.undo_stack.push(RollSnapshot {
             space: self.space,
             notes: self.notes.clone(),
@@ -656,6 +663,7 @@ impl SketchRoll {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
+        self.edit_version += 1;
         self.redo_stack.push(RollSnapshot {
             space: self.space,
             notes: self.notes.clone(),
@@ -669,6 +677,7 @@ impl SketchRoll {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
+        self.edit_version += 1;
         self.undo_stack.push(RollSnapshot {
             space: self.space,
             notes: self.notes.clone(),

@@ -646,7 +646,7 @@ pub struct PreparedRevision {
     is_initial: bool,
     mode: SwapMode,
     mix: Option<LiveMixState>,
-    frozen: BTreeMap<NodeId, FrozenInput>,
+    frozen: FrozenInputs,
     topo: SessionTopology,
     executor: Option<GraphExecutor>,
     /// The loader's plugin session for this revision, if it hosts plugins.
@@ -693,6 +693,40 @@ pub struct FrozenInput {
     pub captured: Arc<BTreeSet<NodeId>>,
 }
 
+pub type FrozenInputs = Vec<Option<FrozenInput>>;
+
+pub(crate) fn frozen_input_slots(topo: &SessionTopology) -> FrozenInputs {
+    let len = topo
+        .devices
+        .iter()
+        .map(|device| device.node_id.0 as usize + 1)
+        .max()
+        .unwrap_or(0);
+    vec![None; len]
+}
+
+enum RetiredFrozen {
+    Input(FrozenInput),
+    Slots(FrozenInputs),
+}
+
+impl RetiredFrozen {
+    fn release(self) {
+        match self {
+            Self::Input(input) => drop(input),
+            Self::Slots(slots) => drop(slots),
+        }
+    }
+}
+
+fn same_frozen_input(a: Option<&FrozenInput>, b: Option<&FrozenInput>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(&a.pcm, &b.pcm) && Arc::ptr_eq(&a.captured, &b.captured),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 pub struct BouncePlayback {
     pcm: FrozenStem,
@@ -725,6 +759,15 @@ impl BouncePlayback {
 
     pub fn duration_secs(&self) -> f64 {
         self.pcm.0.len() as f64 / f64::from(self.rate)
+    }
+
+    pub(crate) fn start_frame(&self) -> u64 {
+        self.start
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pcm(&self) -> &FrozenStem {
+        &self.pcm
     }
 
     fn end(&self) -> u64 {
@@ -800,6 +843,7 @@ enum LoaderMsg {
         executor: Option<GraphExecutor>,
         plugins: Option<u64>,
     },
+    RetirePrepared(Box<PreparedRevision>),
     /// A hosted plugin asked to be restarted: `old` is its kernel, taken out of the
     /// live graph at a block boundary.
     RestartPlugin {
@@ -852,7 +896,7 @@ pub enum EngineCmd {
     Toggle,
     SeekTick(ScoreTick),
     SetFrozenInput(NodeId, Option<FrozenInput>),
-    SetFrozenInputs(BTreeMap<NodeId, FrozenInput>),
+    SetFrozenInputs(FrozenInputs),
     SetLoop(Option<TickSpan>),
     SetLooping(bool),
     /// How seeks reach the playhead (see [`SeekMode`]).
@@ -888,6 +932,7 @@ pub enum EngineCmd {
     /// Stop any active noodle replay audition immediately.
     StopNoodleReplay,
     LoadWorkspace(Box<CompiledWorkspace>, SwapMode),
+    CancelLoad(u64),
     #[doc(hidden)]
     SwapPrepared(Box<PreparedRevision>),
     #[doc(hidden)]
@@ -950,6 +995,8 @@ pub struct SharedTelemetry {
     seq: AtomicU64,
     loaded_generation: AtomicU64,
     loaded_seq: AtomicU64,
+    failed_load_seq: AtomicU64,
+    cancelled_load_seq: AtomicU64,
     active_playing: AtomicBool,
     live_playback: AtomicBool,
     live_underruns: RecentUnderruns,
@@ -980,6 +1027,8 @@ impl SharedTelemetry {
             seq: AtomicU64::new(initial.sequence),
             loaded_generation: AtomicU64::new(0),
             loaded_seq: AtomicU64::new(0),
+            failed_load_seq: AtomicU64::new(0),
+            cancelled_load_seq: AtomicU64::new(0),
             active_playing: AtomicBool::new(initial.playing != 0),
             live_playback: AtomicBool::new(false),
             live_underruns: RecentUnderruns::new(),
@@ -1070,6 +1119,11 @@ impl SharedTelemetry {
     fn mark_loaded(&self, seq: u64) {
         self.loaded_seq.store(seq, Ordering::Release);
         self.loaded_generation.fetch_add(1, Ordering::Release);
+    }
+
+    fn mark_load_failed(&self, seq: u64, message: String) {
+        self.report(message);
+        self.failed_load_seq.store(seq, Ordering::Release);
     }
 
     pub fn is_active(&self) -> bool {
@@ -1351,6 +1405,7 @@ impl EngineHandle {
         let vocal_playing_flag = Arc::new(AtomicBool::new(false));
         let load_seq = Arc::new(AtomicU64::new(1));
         let (loader_tx, loader_rx) = mpsc::channel::<LoaderMsg>();
+        let (frozen_reaper, retired_frozen) = rtrb::RingBuffer::new(64);
 
         // Dedicated background loader + reaper thread owning `MainThreadHost`:
         // prepares fresh revisions (SFZ/FLAC decoding, kernel & CLAP instantiation, GraphExecutor)
@@ -1366,6 +1421,7 @@ impl EngineHandle {
             .spawn(move || {
                 run_loader_reaper_thread(
                     loader_rx,
+                    retired_frozen,
                     loader_cmd_tx,
                     loader_seq,
                     out_rate,
@@ -1390,6 +1446,7 @@ impl EngineHandle {
         });
 
         let worker_loader_tx = loader_tx.clone();
+        let worker_load_seq = load_seq.clone();
         let worker_vocal_flag = vocal_playing_flag;
         let worker = std::thread::Builder::new()
             .name("mz-desk-engine".into())
@@ -1404,6 +1461,8 @@ impl EngineHandle {
                     !silent,
                     worker_vocal_flag,
                     worker_loader_tx,
+                    worker_load_seq,
+                    frozen_reaper,
                 );
                 rt.run(cmd_rx, worker_stop);
             })
@@ -1481,6 +1540,14 @@ impl EngineHandle {
         self.inner.load_seq.load(Ordering::Acquire)
     }
 
+    pub(crate) fn failed_load_seq(&self) -> u64 {
+        self.inner.telemetry.failed_load_seq.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cancel_load(&self, seq: u64) {
+        self.send(EngineCmd::CancelLoad(seq));
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.inner.sample_rate
     }
@@ -1508,14 +1575,22 @@ impl EngineHandle {
     /// Returns `true` while a queued initial load or workspace switch is still being prepared
     /// off-thread by the audio loader (SFZ/FLAC/CLAP instantiation) and has not yet swapped in.
     pub fn is_load_pending(&self) -> bool {
-        self.inner.telemetry.loaded_seq() < self.inner.load_seq.load(Ordering::Acquire)
+        let seq = self.latest_load_seq();
+        self.loaded_seq() < seq
+            && self.failed_load_seq() < seq
+            && self
+                .inner
+                .telemetry
+                .cancelled_load_seq
+                .load(Ordering::Acquire)
+                < seq
     }
 
     /// Wait up to `timeout` for the background engine worker to finish compiling
     /// and instantiating its initial graph/kernels (including SFZ & external plugins).
     pub fn wait_until_ready(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        while !self.is_ready() && Instant::now() < deadline {
+        while !self.is_ready() && self.is_load_pending() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         self.is_ready()
@@ -1805,6 +1880,7 @@ fn build_revision(
 #[allow(clippy::too_many_arguments)]
 fn run_loader_reaper_thread(
     loader_rx: mpsc::Receiver<LoaderMsg>,
+    mut retired_frozen: rtrb::Consumer<RetiredFrozen>,
     cmd_tx: mpsc::Sender<EngineCmd>,
     load_seq: Arc<AtomicU64>,
     sample_rate: u32,
@@ -1818,7 +1894,15 @@ fn run_loader_reaper_thread(
     let mut sessions: BTreeMap<u64, LivePlugins> = BTreeMap::new();
     let mut in_flight: BTreeMap<u64, usize> = BTreeMap::new();
     let mut retired: BTreeSet<u64> = BTreeSet::new();
-    while let Ok(msg) = loader_rx.recv() {
+    loop {
+        while let Ok(retired) = retired_frozen.pop() {
+            retired.release();
+        }
+        let msg = match loader_rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(msg) => msg,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         match msg {
             LoaderMsg::Prepare {
                 seq,
@@ -1836,7 +1920,7 @@ fn run_loader_reaper_thread(
                 }
                 let BuiltRevision {
                     topo,
-                    executor,
+                    mut executor,
                     schedule,
                     audition_cache,
                     restart_slots,
@@ -1865,12 +1949,21 @@ fn run_loader_reaper_thread(
                     sessions.insert(seq, plugins);
                     seq
                 });
+                let mut freeze_slots = frozen_input_slots(&topo);
+                for (node, input) in frozen {
+                    if let Some(slot) = freeze_slots.get_mut(node.0 as usize) {
+                        if let Some(exec) = executor.as_mut() {
+                            exec.set_frozen_input(node, input.pcm.clone(), input.captured.clone());
+                        }
+                        *slot = Some(input);
+                    }
+                }
                 let prep = Box::new(PreparedRevision {
                     seq,
                     is_initial,
                     mode,
                     mix,
-                    frozen,
+                    frozen: freeze_slots,
                     topo,
                     executor,
                     plugins: session,
@@ -1883,6 +1976,14 @@ fn run_loader_reaper_thread(
                 });
                 if cmd_tx.send(EngineCmd::SwapPrepared(prep)).is_err() {
                     break;
+                }
+            }
+            LoaderMsg::RetirePrepared(prep) => {
+                let session = prep.plugins;
+                drop(prep);
+                // A prepared revision has never requested a plugin restart.
+                if let Some(session) = session {
+                    sessions.remove(&session);
                 }
             }
             LoaderMsg::Retire { executor, plugins } => {
@@ -1976,6 +2077,8 @@ struct EngineWorker {
     /// Exact musical position of a seek between audio sample boundaries.
     seek_position: Option<(u64, ScoreTick)>,
     loader_tx: mpsc::Sender<LoaderMsg>,
+    requested_load_seq: Arc<AtomicU64>,
+    frozen_reaper: rtrb::Producer<RetiredFrozen>,
     vocal_playing_flag: Arc<AtomicBool>,
     schedule: GestureSchedule,
     /// How the active executor's state relates to the score (see [`live_chase`]).
@@ -2009,7 +2112,7 @@ struct EngineWorker {
     audition_tail_frames: usize,
     bounce_player: BouncePlayer,
     cached_bounce: Option<BouncePlayback>,
-    frozen_inputs: BTreeMap<NodeId, FrozenInput>,
+    frozen_inputs: FrozenInputs,
     abx_side: AbxSide,
     abx_hidden_x_is_b: bool,
     sample_rate: u32,
@@ -2050,6 +2153,8 @@ impl EngineWorker {
         enable_shm: bool,
         vocal_playing_flag: Arc<AtomicBool>,
         loader_tx: mpsc::Sender<LoaderMsg>,
+        requested_load_seq: Arc<AtomicU64>,
+        frozen_reaper: rtrb::Producer<RetiredFrozen>,
     ) -> Self {
         // The region is shared with other tools; a desk that cannot create or own it says so
         // in its status line and keeps its own meters.
@@ -2065,6 +2170,8 @@ impl EngineWorker {
             user_seeked: false,
             seek_position: None,
             loader_tx,
+            requested_load_seq,
+            frozen_reaper,
             vocal_playing_flag,
             schedule: GestureSchedule::default(),
             live: LiveChase::new(sample_rate.max(8_000), SeekMode::PreRoll),
@@ -2088,7 +2195,7 @@ impl EngineWorker {
             audition_tail_frames: 0,
             bounce_player: BouncePlayer::default(),
             cached_bounce: None,
-            frozen_inputs: BTreeMap::new(),
+            frozen_inputs: Vec::new(),
             abx_side: AbxSide::A,
             abx_hidden_x_is_b: false,
             sample_rate: sample_rate.max(8_000),
@@ -2124,6 +2231,22 @@ impl EngineWorker {
             return;
         }
         let _ = self.loader_tx.send(LoaderMsg::Retire { executor, plugins });
+    }
+
+    fn retire_frozen_off_thread(&mut self, value: RetiredFrozen) {
+        // The command loop reserves a slot before accepting more work.
+        assert!(self.frozen_reaper.push(value).is_ok());
+    }
+
+    fn fail_load(&self, seq: u64, message: String) {
+        self.telemetry.mark_load_failed(seq, message);
+        if let Some(wake) = &self.waker {
+            wake();
+        }
+    }
+
+    fn retire_prepared(&self, prep: Box<PreparedRevision>) {
+        let _ = self.loader_tx.send(LoaderMsg::RetirePrepared(prep));
     }
 
     /// Block-boundary poll of the active revision's hosted plugins: a plugin that asked
@@ -2192,19 +2315,22 @@ impl EngineWorker {
     /// the active revision keeps playing while the new one renders its score up to the
     /// playhead in spare time, then [`Self::install_prepared`] crossfades it in. Otherwise
     /// it is installed at once and catches up before it is heard.
-    fn swap_prepared(&mut self, mut prep: PreparedRevision) {
-        if prep.seq < self.active_load_seq {
-            self.retire_off_thread(prep.executor, prep.plugins);
+    fn swap_prepared(&mut self, prep: Box<PreparedRevision>) {
+        if prep.seq < self.active_load_seq
+            || (!prep.is_initial && prep.seq < self.requested_load_seq.load(Ordering::Acquire))
+        {
+            self.retire_prepared(prep);
             return;
         }
         self.active_load_seq = prep.seq;
-        if let Some(exec) = prep.executor.as_mut() {
-            for (&node, input) in &prep.frozen {
-                exec.set_frozen_input(node, input.pcm.clone(), input.captured.clone());
-            }
-        }
         if let Some((superseded, _)) = self.staged.take() {
-            self.retire_off_thread(superseded.executor, superseded.plugins);
+            self.retire_prepared(superseded);
+        }
+        if prep.executor.is_none() {
+            let message = prep.warnings.first().cloned().unwrap_or_default();
+            self.fail_load(prep.seq, message);
+            self.retire_prepared(prep);
+            return;
         }
         if self.playing
             && prep.mode == SwapMode::Gapless
@@ -2213,16 +2339,14 @@ impl EngineWorker {
             && !self.bounce_player.enabled
             && self.cached_bounce.is_none()
         {
+            let mut prep = prep;
             if let (Some(mix), Some(exec)) = (&prep.mix, &mut prep.executor) {
                 exec.set_muted_edges(&mix.muted_edges);
             }
-            self.staged = Some((
-                Box::new(prep),
-                LiveChase::new(self.sample_rate, self.live.mode()),
-            ));
+            self.staged = Some((prep, LiveChase::new(self.sample_rate, self.live.mode())));
             return;
         }
-        self.install_prepared(prep, LiveChase::new(self.sample_rate, self.live.mode()));
+        self.install_prepared(*prep, LiveChase::new(self.sample_rate, self.live.mode()));
     }
 
     /// Installs a revision, crossfading from the active one (~10.67 ms, equal power) when
@@ -2275,7 +2399,8 @@ impl EngineWorker {
         self.total_frames = prep.total_frames;
         self.tail_quiet_frames = 0;
         self.executor = prep.executor;
-        self.frozen_inputs = prep.frozen;
+        let prior_frozen = std::mem::replace(&mut self.frozen_inputs, prep.frozen);
+        self.retire_frozen_off_thread(RetiredFrozen::Slots(prior_frozen));
         if let Some(exec) = self.executor.as_mut() {
             exec.set_muted_edges(&self.muted_edges);
         }
@@ -2309,6 +2434,9 @@ impl EngineWorker {
         self.start_warming();
         self.publish_snapshot(0);
         self.telemetry.mark_loaded(prep.seq);
+        if let Some(wake) = &self.waker {
+            wake();
+        }
     }
 
     fn start_warming(&mut self) {
@@ -2443,6 +2571,9 @@ impl EngineWorker {
     /// Spare-time catch-up of a staged revision to the playhead; crossfades it in once it
     /// stands there. Returns whether work was done.
     fn staged_step(&mut self, budget: Duration) -> bool {
+        if self.frozen_reaper.slots() == 0 {
+            return false;
+        }
         let Some((prep, _)) = self.staged.as_ref() else {
             return false;
         };
@@ -2469,20 +2600,26 @@ impl EngineWorker {
         match result {
             Ok(true) => {
                 if let Some((prep, live)) = self.staged.take() {
-                    self.install_prepared(*prep, live);
+                    self.finish_staged(prep, live);
                 }
             }
             Ok(false) => {}
             Err(error) => {
                 if let Some((prep, _)) = self.staged.take() {
-                    self.telemetry
-                        .report(live_fault_message(&error, &prep.topo));
-                    self.telemetry.loaded_seq.store(prep.seq, Ordering::Release);
-                    self.retire_off_thread(prep.executor, prep.plugins);
+                    self.fail_load(prep.seq, live_fault_message(&error, &prep.topo));
+                    self.retire_prepared(prep);
                 }
             }
         }
         true
+    }
+
+    fn finish_staged(&mut self, prep: Box<PreparedRevision>, live: LiveChase) {
+        if prep.seq < self.requested_load_seq.load(Ordering::Acquire) {
+            self.retire_prepared(prep);
+        } else {
+            self.install_prepared(*prep, live);
+        }
     }
 
     /// The active executor failed (a kernel panicked or a worker was lost): it refuses all
@@ -2506,7 +2643,7 @@ impl EngineWorker {
         while !stop_flag.load(Ordering::Relaxed) {
             // Drain all pending commands
             let mut should_exit = false;
-            loop {
+            while self.frozen_reaper.slots() > 0 {
                 match cmd_rx.try_recv() {
                     Ok(cmd) => {
                         if self.handle_cmd(cmd) {
@@ -2532,9 +2669,10 @@ impl EngineWorker {
             let active = self.playing || audition_active;
 
             if !self.playing
+                && self.frozen_reaper.slots() > 0
                 && let Some((prep, live)) = self.staged.take()
             {
-                self.install_prepared(*prep, live);
+                self.finish_staged(prep, live);
             }
             if !active {
                 if self.idle_step() {
@@ -2568,6 +2706,10 @@ impl EngineWorker {
                 }
                 if changed {
                     self.publish_snapshot(0);
+                }
+                if self.frozen_reaper.slots() == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
                 }
                 match cmd_rx.recv_timeout(Duration::from_millis(16)) {
                     Ok(cmd) => {
@@ -2648,31 +2790,16 @@ impl EngineWorker {
             EngineCmd::SetFrozenInput(id, input) => {
                 self.set_frozen_input(id, input);
             }
-            EngineCmd::SetFrozenInputs(inputs) => {
-                let prior = std::mem::take(&mut self.frozen_inputs);
-                for (id, old) in prior {
-                    if inputs
-                        .get(&id)
-                        .is_some_and(|input| Arc::ptr_eq(&input.pcm, &old.pcm))
-                    {
-                        self.frozen_inputs.insert(id, old);
-                    } else {
-                        self.set_frozen_input(id, None);
-                    }
-                }
-                for (id, input) in inputs {
-                    if !self.frozen_inputs.contains_key(&id) {
-                        self.set_frozen_input(id, Some(input));
-                    }
-                }
-            }
+            EngineCmd::SetFrozenInputs(inputs) => self.set_frozen_inputs(inputs),
             EngineCmd::Play => {
-                if !self.looping && self.current_frame >= self.total_frames {
+                if let Some(bounce) = &self.cached_bounce {
+                    if self.current_frame < bounce.start || self.current_frame >= bounce.end() {
+                        self.current_frame = bounce.start;
+                        self.seek_position = None;
+                    }
+                } else if !self.looping && self.current_frame >= self.total_frames {
                     self.current_frame = 0;
                     self.bounce_player.seek_secs(0.0);
-                    if let Some(bounce) = &self.cached_bounce {
-                        self.current_frame = bounce.start;
-                    }
                     if let Some(exec) = self.executor.as_mut() {
                         exec.reset_all(self.sample_rate);
                         self.live.lose_position();
@@ -2998,7 +3125,7 @@ impl EngineWorker {
             }
             EngineCmd::LoadWorkspace(ws, mode) => {
                 // Fallback if sent directly on channel: dispatch onto background loader thread
-                let next_seq = self.active_load_seq.saturating_add(1);
+                let next_seq = self.requested_load_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 let _ = self.loader_tx.send(LoaderMsg::Prepare {
                     seq: next_seq,
                     ws,
@@ -3009,7 +3136,30 @@ impl EngineWorker {
                 });
             }
             EngineCmd::SwapPrepared(prep) => {
-                self.swap_prepared(*prep);
+                self.swap_prepared(prep);
+            }
+            EngineCmd::CancelLoad(seq) => {
+                if self.telemetry.loaded_seq() < seq
+                    && self
+                        .requested_load_seq
+                        .compare_exchange(seq, seq + 1, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    self.telemetry
+                        .cancelled_load_seq
+                        .store(seq + 1, Ordering::Release);
+                    if self
+                        .staged
+                        .as_ref()
+                        .is_some_and(|(prep, _)| prep.seq == seq)
+                        && let Some((prep, _)) = self.staged.take()
+                    {
+                        self.retire_prepared(prep);
+                    }
+                    if let Some(wake) = &self.waker {
+                        wake();
+                    }
+                }
             }
             EngineCmd::PluginRestarted(done) => {
                 self.install_restarted_plugin(*done);
@@ -3055,15 +3205,45 @@ impl EngineWorker {
     }
 
     fn set_frozen_input(&mut self, id: NodeId, input: Option<FrozenInput>) {
+        if let Some(slot) = self.frozen_inputs.get_mut(id.0 as usize) {
+            if same_frozen_input(slot.as_ref(), input.as_ref()) {
+                if let Some(input) = input {
+                    self.retire_frozen_off_thread(RetiredFrozen::Input(input));
+                }
+                return;
+            }
+            let prior = std::mem::replace(slot, input);
+            self.apply_frozen_input(id);
+            if let Some(prior) = prior {
+                self.retire_frozen_off_thread(RetiredFrozen::Input(prior));
+            }
+        } else if let Some(input) = input {
+            self.retire_frozen_off_thread(RetiredFrozen::Input(input));
+        }
+    }
+
+    fn set_frozen_inputs(&mut self, inputs: FrozenInputs) {
+        if self.frozen_inputs.len() != inputs.len() {
+            self.retire_frozen_off_thread(RetiredFrozen::Slots(inputs));
+            return;
+        }
+        let prior = std::mem::replace(&mut self.frozen_inputs, inputs);
+        for (index, old) in prior.iter().enumerate() {
+            if !same_frozen_input(old.as_ref(), self.frozen_inputs[index].as_ref()) {
+                self.apply_frozen_input(NodeId(index as u32));
+            }
+        }
+        self.retire_frozen_off_thread(RetiredFrozen::Slots(prior));
+    }
+
+    fn apply_frozen_input(&mut self, id: NodeId) {
         self.audition_cache.invalidate(id, true);
         self.live.invalidate();
-        if let Some(input) = input {
+        if let Some(input) = &self.frozen_inputs[id.0 as usize] {
             if let Some(exec) = &mut self.executor {
                 exec.set_frozen_input(id, input.pcm.clone(), input.captured.clone());
             }
-            self.frozen_inputs.insert(id, input);
         } else {
-            self.frozen_inputs.remove(&id);
             if let Some(exec) = &mut self.executor {
                 exec.clear_frozen_stem(id);
                 self.live.lose_position();

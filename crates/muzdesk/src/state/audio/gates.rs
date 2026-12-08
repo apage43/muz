@@ -229,16 +229,50 @@ fn measure_acoustic_gates(
                     references: &BTreeMap::new(),
                 }));
             }
-            Err(err) => match err
-                .downcast_ref::<muz_render::RenderError>()
-                .and_then(|e| e.as_failed_check(section))
-            {
-                Some(metric) => metrics.push(metric),
-                None => return Err(err),
-            },
+            Err(err) => metrics.push(render_failed_check(&err, section).ok_or(err)?),
         }
     }
     Ok(())
+}
+
+fn render_failed_check(
+    err: &anyhow::Error,
+    section: Option<&str>,
+) -> Option<muz_types::GateMetric> {
+    err.downcast_ref::<muz_render::RenderError>()
+        .and_then(|error| error.as_failed_check(section))
+        .or_else(|| {
+            err.downcast_ref::<muz_workspace::attach::DaemonRenderError>()
+                .and_then(|error| error.as_failed_check(section))
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn daemon_non_finite_error_becomes_a_failed_gate_row() {
+    use muz_workspace::attach::DaemonRenderError;
+
+    let error = DaemonRenderError::Failed(Box::new(muz_proto::RenderFailure {
+        code: muz_types::DiagCode::E0524,
+        message: "non-finite".into(),
+        warnings: Vec::new(),
+        failed_check: Some(GateMetric::new(
+            "render.non_finite",
+            "master",
+            12.0,
+            GateSeverity::Fail,
+        )),
+        diagnostics: Vec::new(),
+    }));
+    let message = error.to_diagnostic().to_string();
+    let error = anyhow::Error::new(error).context(message);
+    let metric = render_failed_check(&error, Some("a#1")).unwrap();
+    let ws = muz_score::compile_source_str("probe.mz", "piece probe\nform a:1\n").unwrap();
+    let report = gates_report(&ws, &ensure_renderable_topology(&ws), vec![metric], 1);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.metrics[0].id, "render.non_finite");
+    assert_eq!(report.metrics[0].section.as_deref(), Some("a#1"));
+    assert!(!report.metrics[0].passed);
 }
 
 impl DeskState {

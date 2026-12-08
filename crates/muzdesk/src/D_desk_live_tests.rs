@@ -561,13 +561,8 @@ fn D_desk_audition_and_apply_agree_on_a_track_defined_in_another_file() {
 
     // The shared evaluation goes through the store's anchor resolution, which finds the
     // track in keys.mz (the in-memory apply only ever edits the entry file).
-    let eval = evaluate_changes(
-        &st.workspace,
-        &records,
-        st.project_root.as_deref(),
-        st.compile_target_path.as_deref(),
-    )
-    .expect("evaluates");
+    let eval =
+        evaluate_changes(&st.workspace, &records, st.project_root.as_deref()).expect("evaluates");
     assert!(eval.failures.is_empty(), "{:?}", eval.failures);
     let ratio = |topo: &SessionTopology| evaluated_knob(topo, "keys_trk.comp", "ratio");
     assert!((ratio(&eval.workspace.topology) - staged).abs() < 1e-2);

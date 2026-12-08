@@ -30,6 +30,7 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
     let load_seq = Arc::new(AtomicU64::new(1));
     let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
     let (loader_tx, loader_rx) = mpsc::channel::<LoaderMsg>();
+    let (frozen_reaper, retired_frozen) = rtrb::RingBuffer::new(64);
     let loader_vocal = vocal_playing_flag.clone();
     let loader_stop = stop_flag.clone();
     let loader_seq = load_seq.clone();
@@ -38,6 +39,7 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
         .spawn(move || {
             run_loader_reaper_thread(
                 loader_rx,
+                retired_frozen,
                 cmd_tx,
                 loader_seq,
                 DEFAULT_SAMPLE_RATE,
@@ -65,6 +67,8 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
         false,
         vocal_playing_flag,
         loader_tx.clone(),
+        load_seq,
+        frozen_reaper,
     );
     if let Ok(cmd) = cmd_rx.recv() {
         worker.handle_cmd(cmd);

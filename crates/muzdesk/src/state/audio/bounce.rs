@@ -1,6 +1,7 @@
 use super::*;
 use crate::engine::BouncePlayback;
 use muz_render::RenderScope;
+use muz_types::FormSpine;
 
 pub type ScoreSpan = TickSpan;
 
@@ -35,11 +36,23 @@ pub struct BounceRecord {
     pub status: BounceStatus,
     pub duration_secs: f64,
     pub cached_hit: bool,
+    pub(crate) artifact: Option<BounceArtifact>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BounceArtifact {
+    spine: Arc<FormSpine>,
+    start_frame: u64,
+    frames: usize,
+    rate: u32,
+    audible_tracks: BTreeSet<String>,
+    mix_signature: String,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct ActiveBounce {
-    playback: BouncePlayback,
+    pub(super) record_id: u64,
+    pub(super) playback: BouncePlayback,
     scope: BounceScope,
     pub(super) audible_tracks: BTreeSet<String>,
 }
@@ -114,21 +127,105 @@ impl DeskState {
         else {
             return;
         };
-        if matches!(record.status, BounceStatus::Ready(_))
-            && self.render_play_active
-            && !self.bounce_mix_stale
-            && self
-                .audio_backend
-                .bounce
-                .as_ref()
-                .is_some_and(|active| active.scope == record.scope)
-        {
-            self.play();
+        let (BounceStatus::Ready(path), Some(artifact)) = (record.status, record.artifact) else {
+            return;
+        };
+        if self.pending_switch_target.is_some() || artifact.rate != self.audio_sample_rate() {
             return;
         }
         self.playback_source_mode = PlaybackSourceMode::Bounce;
         self.dismiss_bounce_prompt();
-        self.request_bounce(record.scope, true);
+        if self
+            .audio_backend
+            .bounce
+            .as_ref()
+            .is_some_and(|active| active.record_id == record_id)
+        {
+            self.cancel_bg_job_kind(&BgJobKind::Bounce);
+            self.play_loaded_bounce(record.scope);
+            return;
+        }
+
+        let BounceArtifact {
+            rate,
+            start_frame,
+            frames,
+            ..
+        } = artifact;
+        let job = self.register_bg_job(BgJobKind::Bounce, "Bounce".into());
+        self.spawn_bg_job(
+            job,
+            "mz-bounce-load",
+            move |entry| {
+                audio_cache::load_artifact(&path, rate, start_frame, frames, &entry.cancel)
+                    .map_err(|err| err.to_string())
+            },
+            move |job, result| BgCompletion::BounceArtifactLoaded {
+                job,
+                record_id,
+                rate,
+                result,
+            },
+        );
+    }
+
+    fn play_loaded_bounce(&mut self, scope: BounceScope) {
+        if self.abx.compare_active {
+            self.stop_abx_compare();
+        }
+        if let BounceScope::Loop(span) = scope {
+            self.looping = true;
+            self.loop_span = Some(span);
+            self.telemetry.current_tick = span.start.0;
+            if let Some(active) = &self.audio_backend.bounce {
+                self.telemetry.current_frame = active.playback.start_frame();
+            }
+            if let Some(engine) = &self.services.engine {
+                engine.send(EngineCmd::SetLoop(Some(span)));
+                engine.send(EngineCmd::SetLooping(true));
+                engine.send(EngineCmd::SeekTick(span.start));
+            }
+            self.sync_note_scope_from_context();
+            self.sync_keyboard_to_playhead();
+            self.sync_live_bindings();
+        }
+        self.play();
+    }
+
+    pub(in crate::state) fn complete_bounce_artifact(
+        &mut self,
+        stamp: BgJobStamp,
+        record_id: u64,
+        rate: u32,
+        result: Result<CachedAudio, String>,
+    ) {
+        if self.finish_bg_job(&stamp).is_none()
+            || self.pending_switch_target.is_some()
+            || self.playback_source_mode != PlaybackSourceMode::Bounce
+            || rate != self.audio_sample_rate()
+        {
+            return;
+        }
+        let Some(record) = self
+            .bounce_history
+            .iter_mut()
+            .find(|record| record.id == record_id)
+        else {
+            return;
+        };
+        match result {
+            Ok(audio) => {
+                let record = record.clone();
+                if let Some(artifact) = &record.artifact {
+                    self.activate_bounce(&record, artifact, audio);
+                    self.play_loaded_bounce(record.scope);
+                }
+            }
+            Err(err) => {
+                record.status = BounceStatus::Failed(err.clone());
+                self.report_bg_job_error(Some(stamp), BgJobKind::Bounce, err);
+            }
+        }
     }
 
     fn current_bounce_scope(&self) -> BounceScope {
@@ -146,29 +243,23 @@ impl DeskState {
             return;
         }
         let rate = self.audio_sample_rate();
-        let topo = self.topology.clone();
+        let topo = self.mix_reference_topology().clone();
         let mix = self.offline_mix(&topo, None);
         let mix_signature = mix.signature();
         let revision = self.revision;
         let audible_tracks = topo
             .tracks
             .iter()
-            .zip(self.track_audibilities())
-            .filter(|(track, audible)| *audible && !mix.score_muted.contains(&track.track_id))
-            .map(|(track, _)| track.track_id.clone())
+            .filter(|track| {
+                let out = track.insert_nodes.last().copied().or(track.instrument_node);
+                out.and_then(|id| mix.live.overrides.get(&id))
+                    .is_none_or(|value| value.audible)
+                    && !mix.score_muted.contains(&track.track_id)
+            })
+            .map(|track| track.track_id.clone())
             .collect();
-        let key = audio_cache::key(&[
-            b"bounce",
-            self.audio_backend.source.key.as_bytes(),
-            mix_signature.as_bytes(),
-            format!("{scope:?}").as_bytes(),
-            &rate.to_le_bytes(),
-        ]);
-        let path = self
-            .audio_backend
-            .bounce_cache_dir
-            .as_ref()
-            .map(|dir| dir.join(format!("{key}.toml")));
+        let workspace_key = self.audible_workspace_key().to_owned();
+        let cache_dir = self.audio_backend.bounce_cache_dir.clone();
         let job = self.register_bg_job(BgJobKind::Bounce, "Bounce".into());
         self.bounce_history.insert(
             0,
@@ -180,6 +271,7 @@ impl DeskState {
                 status: BounceStatus::Rendering(0.0),
                 duration_secs: 0.0,
                 cached_hit: false,
+                artifact: None,
             },
         );
         self.bounce_history.truncate(20);
@@ -190,59 +282,56 @@ impl DeskState {
                 return;
             }
         };
-        if let Some(audio) = path
-            .as_deref()
-            .and_then(|path| audio_cache::load(path, &key, rate, start_frame).ok())
-        {
-            self.complete_bounce(
-                job.stamp,
-                Ok(BounceJobOutput {
-                    audio,
-                    revision,
-                    sample_rate: rate,
-                    mix_signature,
-                    cached_hit: true,
-                    start_playing,
-                    audible_tracks,
-                }),
-            );
-            return;
-        }
-        let ws = self.workspace.clone();
+        let ws = self.audible_workspace().clone();
         let daemon = self.services.daemon.clone();
         self.spawn_bg_job(
             job,
             "mz-bounce",
             move |entry| {
                 let run = || -> Result<_> {
-                    let path = path
-                        .as_deref()
+                    let key = audio_cache::key(&[
+                        b"bounce",
+                        workspace_key.as_bytes(),
+                        &audio_cache::asset_key(&ws, &topo),
+                        mix_signature.as_bytes(),
+                        format!("{scope:?}").as_bytes(),
+                        &rate.to_le_bytes(),
+                    ]);
+                    let dir = cache_dir
                         .ok_or_else(|| anyhow::anyhow!("bounce cache directory unavailable"))?;
-                    let output = render_desk_audio(
-                        &ws,
-                        topo,
-                        mix,
-                        true,
-                        daemon.as_ref(),
-                        &request,
-                        rate,
-                        entry,
-                    )?;
-                    ensure!(output.start_frame == start_frame);
-                    let audio = audio_cache::publish(
-                        Some(path),
-                        &key,
-                        rate,
-                        start_frame,
-                        output.master,
-                        &entry.cancel,
-                    )?;
+                    let path = dir.join(format!("{key}.toml"));
+                    let cached = audio_cache::load(&path, &key, rate, start_frame, &entry.cancel);
+                    let cached_hit = cached.is_ok();
+                    let audio = match cached {
+                        Ok(audio) => audio,
+                        Err(_) => {
+                            let output = render_desk_audio(
+                                &ws,
+                                topo,
+                                mix,
+                                true,
+                                daemon.as_ref(),
+                                &request,
+                                rate,
+                                entry,
+                            )?;
+                            ensure!(output.start_frame == start_frame);
+                            audio_cache::publish(
+                                Some(&path),
+                                &key,
+                                rate,
+                                start_frame,
+                                output.master,
+                                &entry.cancel,
+                            )?
+                        }
+                    };
                     Ok(BounceJobOutput {
                         audio,
                         revision,
                         sample_rate: rate,
                         mix_signature,
-                        cached_hit: false,
+                        cached_hit,
                         start_playing,
                         audible_tracks,
                     })
@@ -262,7 +351,10 @@ impl DeskState {
             return;
         }
         let rate = self.audio_sample_rate();
-        let mix_signature = self.offline_mix(&self.topology, None).signature();
+        let spine = Arc::new(self.mix_reference_topology().spine.clone());
+        let mix_signature = self
+            .offline_mix(self.mix_reference_topology(), None)
+            .signature();
         let Some(record) = self
             .bounce_history
             .iter_mut()
@@ -281,31 +373,26 @@ impl DeskState {
                     record.status = BounceStatus::Stale;
                     return;
                 }
-                let Some(path) = output.audio.path else {
+                let Some(path) = output.audio.path.clone() else {
                     record.status = BounceStatus::Stale;
                     return;
                 };
-                let scope = record.scope;
-                let playback = BouncePlayback::new(
-                    output.audio.start_frame,
-                    output.audio.pcm,
-                    rate,
-                    &self.topology.spine,
-                );
-                record.duration_secs = playback.duration_secs();
+                record.duration_secs = output.audio.pcm.0.len() as f64 / f64::from(rate);
                 record.status = BounceStatus::Ready(path);
                 record.cached_hit = output.cached_hit;
-                self.render_play_active = true;
-                self.render_play_revision = Some(self.revision);
-                self.bounce_mix_stale = false;
-                self.audio_backend.bounce = Some(ActiveBounce {
-                    playback,
-                    scope,
+                let artifact = BounceArtifact {
+                    spine,
+                    start_frame: output.audio.start_frame,
+                    frames: output.audio.pcm.0.len(),
+                    rate,
                     audible_tracks: output.audible_tracks,
-                });
-                self.push_bounce_playback();
+                    mix_signature: output.mix_signature,
+                };
+                record.artifact = Some(artifact.clone());
+                let record = record.clone();
+                self.activate_bounce(&record, &artifact, output.audio);
                 if output.start_playing {
-                    self.play();
+                    self.play_loaded_bounce(record.scope);
                 }
             }
             Err(err) => {
@@ -317,6 +404,30 @@ impl DeskState {
                 );
             }
         }
+    }
+
+    fn activate_bounce(
+        &mut self,
+        record: &BounceRecord,
+        artifact: &BounceArtifact,
+        audio: CachedAudio,
+    ) {
+        let playback =
+            BouncePlayback::new(audio.start_frame, audio.pcm, artifact.rate, &artifact.spine);
+        self.render_play_active = true;
+        self.render_play_revision = Some(self.revision);
+        self.bounce_mix_stale = record.target != self.compile_target_path
+            || self
+                .offline_mix(self.mix_reference_topology(), None)
+                .signature()
+                != artifact.mix_signature;
+        self.audio_backend.bounce = Some(ActiveBounce {
+            record_id: record.id,
+            playback,
+            scope: record.scope,
+            audible_tracks: artifact.audible_tracks.clone(),
+        });
+        self.push_bounce_playback();
     }
 
     pub(in crate::state) fn push_bounce_playback(&self) {

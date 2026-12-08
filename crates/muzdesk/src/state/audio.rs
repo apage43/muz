@@ -15,7 +15,7 @@ use bounce::ActiveBounce;
 pub use bounce::{
     BounceJobOutput, BounceRecord, BounceScope, BounceStatus, PlaybackSourceMode, ScoreSpan,
 };
-pub use freeze::{FreezeCut, FreezeRejectReason, FreezeTarget, FrozenStrip};
+pub use freeze::{FreezeCut, FreezeJobOutput, FreezeRejectReason, FreezeTarget, FrozenStrip};
 pub use gates::{DeskGateMetric, DeskGatesReport};
 pub use provenance::ActiveSourceLocation;
 pub(super) use provenance::PreparedAudioSource;
@@ -63,6 +63,17 @@ fn source_line(ws: &CompiledWorkspace, file: &str, byte: u32) -> Option<(PathBuf
 }
 
 impl DeskState {
+    fn audible_workspace_key(&self) -> &str {
+        self.audition_source_key()
+            .unwrap_or(&self.audio_backend.source.key)
+    }
+
+    pub(crate) fn audible_workspace_changed(&mut self) {
+        self.cancel_bg_job_kind(&BgJobKind::Bounce);
+        self.clear_active_bounce();
+        self.restore_freeze_cache();
+    }
+
     pub(super) fn audio_sample_rate(&self) -> u32 {
         self.services.engine.as_ref().map_or_else(
             || match self.telemetry.sample_rate {
@@ -78,7 +89,6 @@ impl DeskState {
             let mut strips = self.strips.clone();
             if let Some(strip) = strips.iter_mut().find(|strip| strip.id == cut.target.id()) {
                 strip.mute = false;
-                strip.solo = false;
             }
             compute_live_mix_state(topo, &strips)
         } else {
@@ -94,8 +104,25 @@ impl DeskState {
             .strips
             .iter()
             .flat_map(|strip| &strip.params)
-            .filter(|p| relevant(&p.node_id) && p.value != p.default_value)
-            .map(|p| ((p.node_id, p.param_idx), p.value))
+            .filter_map(|p| {
+                let device = topo
+                    .devices
+                    .iter()
+                    .find(|device| device.path == p.node_path)?;
+                if !relevant(&device.node_id) {
+                    return None;
+                }
+                let default = device
+                    .param_values
+                    .iter()
+                    .find_map(|&(idx, value)| (idx == p.param_idx).then_some(value))
+                    .or_else(|| {
+                        device.spec.params.iter().find_map(|param| {
+                            (param.index == p.param_idx).then_some(param.default_value)
+                        })
+                    })?;
+                (p.value != default).then_some(((device.node_id, p.param_idx), p.value))
+            })
             .collect();
         let score_muted = topo
             .tracks

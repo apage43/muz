@@ -4158,6 +4158,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
                 )),
                 duration_secs: 74.0,
                 cached_hit: true,
+                artifact: None,
             },
             state::BounceRecord {
                 id: 102,
@@ -4170,6 +4171,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
                 status: state::BounceStatus::Failed("render cancelled".into()),
                 duration_secs: 0.0,
                 cached_hit: false,
+                artifact: None,
             },
             state::BounceRecord {
                 id: 103,
@@ -4179,6 +4181,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
                 status: state::BounceStatus::Stale,
                 duration_secs: 18.5,
                 cached_hit: false,
+                artifact: None,
             },
         ];
         st.sync_live_bindings();
