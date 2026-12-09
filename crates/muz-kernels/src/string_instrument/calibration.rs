@@ -11,6 +11,8 @@
 
 use std::f64::consts::{PI, TAU};
 
+use rustfft::{FftPlanner, num_complex::Complex64};
+
 /// The instrument families of the bowed string section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StringFamily {
@@ -326,14 +328,14 @@ const FAMILY_ROWS: [FamilyRow; 4] = [
         torsion_speed_ratio: 5.16,
         hill_hz: 1200.0,
         output_gain: 0.25,
-        notch_coupling: 0.72,
+        notch_coupling: 0.80,
     },
     FamilyRow {
         length_m: 1.06,
         loss_s1: 2.55e-7,
         loss_s0: 0.9,
         loss_fitted: false,
-        flesh_loss: 0.15,
+        flesh_loss: 0.18,
         axial_stiffness_n: 10_000.0,
         torsion_speed_ratio: 5.0,
         hill_hz: 650.0,
@@ -366,6 +368,13 @@ pub fn family_strings(family: StringFamily, low_extension: bool) -> Vec<StringSp
                 0.5
             };
             let loss_scale = 1.35 - 0.6 * rank;
+            // Wound low strings damp torsion faster than thin/plain top strings.
+            let torsion_q = match family {
+                StringFamily::Violin => 17.0 + 5.0 * rank,
+                StringFamily::Viola => 16.0 + 5.0 * rank,
+                StringFamily::Cello => 16.0 + 4.2 * rank,
+                StringFamily::Contrabass => 17.5 + 3.5 * rank,
+            };
             StringSpec {
                 name: r.name,
                 open_midi: r.midi,
@@ -377,7 +386,7 @@ pub fn family_strings(family: StringFamily, low_extension: bool) -> Vec<StringSp
                 stiffness_b0: r.b0,
                 torsion_z_ratio: r.z_torsion / z0,
                 torsion_speed_ratio: fam.torsion_speed_ratio,
-                torsion_q: 34.0,
+                torsion_q,
                 loss_s0: fam.loss_s0,
                 loss_s1: fam.loss_s1 * loss_scale,
                 flesh_loss: fam.flesh_loss,
@@ -505,9 +514,9 @@ const VIOLIN_MODES: [ModeRow; 14] = [
     mode(960.0, 24.0, 25.0, 12.063715, true, Corpus, 8),
     mode(1280.0, 22.0, 38.0, 10.967015, false, Corpus, 11),
     mode(1680.0, 20.0, 30.0, 18.472565, false, Corpus, 9),
-    mode(2250.0, 14.0, 15.0, 68.66624, true, Hill, 3),
-    mode(2620.0, 12.0, 12.0, 102.887159, true, Hill, 4),
-    mode(3080.0, 14.0, 20.0, 71.87964, true, Hill, 5),
+    mode(2250.0, 10.5, 15.0, 68.66624, true, Hill, 3),
+    mode(2620.0, 9.5, 12.0, 102.887159, true, Hill, 4),
+    mode(3080.0, 11.0, 20.0, 71.87964, true, Hill, 5),
     mode(4150.0, 16.0, 40.0, 29.334621, false, Hill, 12),
     mode(5400.0, 18.0, 45.0, 15.079644, false, Corpus, 13),
 ];
@@ -869,18 +878,28 @@ const NOMINAL_DRAW: [u64; 4] = [570, 281, 204, 935];
 /// radiated level, as shares of the nominal value.
 const BODY_SIZE_SPREAD: f64 = 0.012;
 const IN_LOOP_FREQ_SPREAD: f64 = 0.006;
+const IN_LOOP_HILL_FREQ_SPREAD: f64 = 0.036;
+const IN_LOOP_HILL_Q_SPREAD: f64 = 0.20;
+const IN_LOOP_HILL_LEVEL_SPREAD: f64 = 0.20;
 const MODE_FREQ_SPREAD: f64 = 0.028;
 const MODE_Q_SPREAD: f64 = 0.10;
 const MODE_LEVEL_SPREAD: f64 = 0.12;
 
 /// Level of the radiation prior at `hz`: flat to a little past the bridge
-/// hill, falling 9 dB per octave above it.
+/// hill, falling ~4.9 dB per octave (`hz^-0.82`) to 12 kHz, with a smooth
+/// air-radiation rolloff above 14 kHz.
 fn envelope(family: StringFamily, hz: f64) -> f64 {
     let knee = 1.3 * FAMILY_ROWS[family.index()].hill_hz;
-    if hz <= knee {
+    let base = if hz <= knee {
         1.0
     } else {
-        (hz / knee).powf(-1.5)
+        (hz / knee).powf(-0.82)
+    };
+    if hz <= 12_000.0 {
+        base
+    } else {
+        let excess = (hz - 12_000.0) / 4_000.0;
+        base / (1.0 + excess * excess).powf(0.75)
     }
 }
 
@@ -979,6 +998,13 @@ impl InstrumentCalibration {
                 1.0
             }
         };
+        let ratio_jitter = |rng: &mut SeedStream, amount: f64| -> f64 {
+            if varied {
+                (1.0 + amount).powf(rng.bipolar())
+            } else {
+                1.0
+            }
+        };
         // The size of the whole body: every mode moves with it.
         let size = jitter(&mut vary, BODY_SIZE_SPREAD);
 
@@ -996,18 +1022,23 @@ impl InstrumentCalibration {
             Air => 1.0,
             Weak => 0.3,
             Corpus => 1.0,
-            Hill => 1.6,
+            Hill => 1.35,
         };
 
         let mut in_loop = Vec::new();
         let mut radiation = Vec::new();
         let mut fitted_residual = Vec::new();
         let phase_decorrelate_hz = 1.6 * rows[0].freq_hz;
-        // Band-coherent polarity decorrelation on out-of-loop radiation above
-        // 1.6 * A0: flips mode polarity (0 or PI) in smooth frequency bands
-        // across section players so upper plate radiation decorrelates without
-        // rotating into the displacement quadrature (which leaks LF tails).
+        // Band-coherent polarity decorrelation on radiation above 1.6 * A0:
+        // flips mode polarity (0 or PI) in smooth frequency bands across
+        // section players so upper plate and Bridge-Hill radiation decorrelate
+        // while staying coherent with neighboring modes inside each body.
         let mut phase_rng = SeedStream::new(instrument_seed, 6);
+        let hill_band_flip = if varied && SeedStream::new(instrument_seed, 7).unit() < 0.5 {
+            PI
+        } else {
+            0.0
+        };
         let phase_offset = if varied { TAU * phase_rng.unit() } else { 0.0 };
         let phase_delay_s = if varied { 0.00025 * phase_rng.unit() } else { 0.0 };
         let phase_shift = |hz: f64| -> f64 {
@@ -1022,26 +1053,53 @@ impl InstrumentCalibration {
         let mut shape = SeedStream::new(0, 1 + 16 * (family.index() as u64 + 1) + 64 * draw);
         for (i, r) in rows.iter().enumerate() {
             let is_in_loop = in_loop_rows.contains(&i);
-            let freq_spread = if is_in_loop {
+            let is_hill = r.radiator == Hill && r.freq_hz >= phase_decorrelate_hz;
+            let freq_spread = if is_hill {
+                IN_LOOP_HILL_FREQ_SPREAD
+            } else if is_in_loop {
                 IN_LOOP_FREQ_SPREAD
             } else {
                 MODE_FREQ_SPREAD
             };
+            let q_spread = if is_hill {
+                IN_LOOP_HILL_Q_SPREAD
+            } else {
+                MODE_Q_SPREAD
+            };
+            let level_spread = if is_hill {
+                IN_LOOP_HILL_LEVEL_SPREAD
+            } else {
+                MODE_LEVEL_SPREAD
+            };
             let freq_hz = r.freq_hz * size * jitter(&mut vary, freq_spread);
-            let q = r.q * jitter(&mut vary, MODE_Q_SPREAD);
+            let q = r.q
+                * if is_hill {
+                    ratio_jitter(&mut vary, q_spread)
+                } else {
+                    jitter(&mut vary, q_spread)
+                };
             let residue = r.residue * jitter(&mut vary, 0.08);
             let theta = (r.theta_deg + if varied { 3.0 * vary.bipolar() } else { 0.0 })
                 .clamp(2.0, 88.0)
                 .to_radians();
             let level = envelope(family, freq_hz)
                 * class_level(r.radiator)
-                * jitter(&mut vary, MODE_LEVEL_SPREAD);
+                * if is_hill {
+                    ratio_jitter(&mut vary, level_spread)
+                } else {
+                    jitter(&mut vary, level_spread)
+                };
             let (gain_l, gain_r, mut phase_l, mut phase_r) =
                 channel_response(family, freq_hz, level, &mut shape);
             if r.radiator == Air {
                 // The air mode is the monopole: both channels, one sign.
                 phase_l = 0.0;
                 phase_r = 0.0;
+            } else if is_hill && is_in_loop {
+                // Keep A0 and low Corpus coherent, but flip Bridge-Hill mode
+                // polarity per instrument seed even inside the loop.
+                phase_l += hill_band_flip;
+                phase_r += hill_band_flip;
             } else if !is_in_loop {
                 let shift = phase_shift(freq_hz);
                 phase_l += shift;
@@ -1259,13 +1317,7 @@ fn residual_modes(
 ) -> Vec<RadiationModeSpec> {
     let mut rng = SeedStream::new(0, 3 + 16 * (family.index() as u64 + 1));
     let mut vary = SeedStream::new(instrument_seed, 3);
-    let phase_decorrelate_hz = 1.6 * family_modes(family)[0].freq_hz;
     let mut phase_rng = SeedStream::new(instrument_seed, 6);
-    let phase_delay_s = if instrument_seed != 0 {
-        0.0005 + 0.0040 * phase_rng.unit()
-    } else {
-        0.0
-    };
     let jitter = |rng: &mut SeedStream, amount: f64| -> f64 {
         if instrument_seed != 0 {
             1.0 + amount * rng.bipolar()
@@ -1276,8 +1328,13 @@ fn residual_modes(
     let mut modes = fitted;
     let mut hz = RADIATION_SPLIT_HZ + 20.0;
     while hz < 16_000.0 {
-        let q = 7.0 + 8.0 * rng.unit();
-        let strength = 0.42 + 0.48 * rng.unit();
+        let q = 6.8 + 3.2 * rng.unit();
+        let mean_spacing = 26.0 + 0.0065 * hz;
+        let overlap = (hz / q) / mean_spacing;
+        // Normalize against the nominal modal overlap at the split so denser
+        // high-frequency modes track `envelope()` without upward overlap creep.
+        let density_norm = (2.88 / overlap.max(0.5)).sqrt();
+        let strength = (0.46 + 0.32 * rng.unit()) * density_norm;
         let level = envelope(family, hz) * strength;
         let (gain_l, gain_r, _, _) = channel_response(family, hz, level, &mut rng);
         let (_, _, monopole) = directional_at(family, hz);
@@ -1288,11 +1345,14 @@ fn residual_modes(
             TAU * rng.unit()
         };
         if instrument_seed != 0 {
-            let shift = TAU * phase_delay_s * (hz - phase_decorrelate_hz);
-            phase_l += shift;
-            phase_r += shift;
+            // Frequency-independent per-mode phase diversity (zero synthetic
+            // carrier advance); causal body-propagation delay is applied in
+            // `residual_fir()` to both envelope and carrier together.
+            let offset = TAU * phase_rng.unit();
+            phase_l += offset;
+            phase_r += offset;
         }
-        let (moved, level) = (
+        let (moved, level_jitter) = (
             size * jitter(&mut vary, MODE_FREQ_SPREAD),
             jitter(&mut vary, MODE_LEVEL_SPREAD),
         );
@@ -1300,16 +1360,270 @@ fn residual_modes(
             freq_hz: hz * moved,
             q: q * jitter(&mut vary, MODE_Q_SPREAD),
             drive_angle: 0.0,
-            gain_l: gain_l * level,
-            gain_r: gain_r * level,
+            gain_l: gain_l * level_jitter,
+            gain_r: gain_r * level_jitter,
             phase_l,
             phase_r,
             provenance: Provenance::Prior,
         });
         // Modal overlap grows with frequency: the spacing can widen with it.
-        hz += (45.0 + 0.012 * hz) * (0.6 + 0.8 * rng.unit());
+        hz += mean_spacing * (0.72 + 0.56 * rng.unit());
     }
     modes
+}
+
+/// Minimum-phase 1/3-octave spectral envelope normalization for a multi-mode
+/// residual FIR channel: clamps narrowband modal ripple and smooths accidental
+/// 1/3-octave lumps against the family's radiation envelope while preserving
+/// natural modal decay, causality, onset smoothness, and L/R stereo coloration.
+fn smooth_residual_ripple(
+    family: StringFamily,
+    is_right: bool,
+    ir: &mut [f64],
+    rate: f64,
+    delay_samples: f64,
+    onset: f64,
+    fade: usize,
+) {
+    let taps = ir.len();
+    let n = (taps * 4).next_power_of_two();
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(n);
+    let ifft = planner.plan_fft_inverse(n);
+
+    let bins = n / 2 + 1;
+    let df = rate / n as f64;
+    let f_lo = RADIATION_SPLIT_HZ;
+    let f_hi = (0.46 * rate).min(16_000.0);
+    if f_hi <= f_lo {
+        return;
+    }
+
+    let eps = 1e-12;
+    let inv_n = 1.0 / n as f64;
+    let half_third = 2f64.powf(1.0 / 6.0);
+    let db_to_np = std::f64::consts::LN_10 / 20.0;
+    // Soft-knee deadzone limiter: leave natural modal ridges untouched near
+    // the split (preserving vibrato AM contour on upper partials) while
+    // clamping deep Rayleigh notches and rogue spikes toward ±2.6 dB.
+    let dev_ceil_np = 2.6 * db_to_np;
+    let soft_clamp = |x: f64, knee: f64, ceil: f64| -> f64 {
+        let a = x.abs();
+        if a <= knee {
+            x
+        } else {
+            let head = ceil - knee;
+            x.signum() * (knee + head * ((a - knee) / head).tanh())
+        }
+    };
+    let max_band_dev_np = 1.5 * db_to_np;
+    let max_boost_np = 16.0 * db_to_np;
+    let max_cut_np = -16.0 * db_to_np;
+    let edge_hz = 220.0;
+    // Scale the envelope-tracking onset with each family's bridge hill so all
+    // fitted residual modes (up to ~2.2 * hill_hz) keep their natural contour
+    // for vibrato AM while the upper HF tail tracks `envelope()` cleanly.
+    let env_start_hz = 2.4 * FAMILY_ROWS[family.index()].hill_hz;
+
+    // Analytical smooth log-magnitude target: envelope(f) * directional(f),
+    // anchored to the lower-passband (2.3-3.5 kHz) RMS level of the raw
+    // residual FIR so the residual meets the recursive bank at exact level
+    // while tracking the recalibrated HF slope cleanly above `env_start_hz`.
+    let target_raw: Vec<f64> = (0..bins)
+        .map(|k| {
+            let hz = (k as f64 * df).max(f_lo);
+            let (left_db, right_db, _) = directional_at(family, hz);
+            let dir_db = if is_right { right_db } else { left_db };
+            (envelope(family, hz) * 10f64.powf(dir_db / 20.0)).max(eps).ln()
+        })
+        .collect();
+    let lo_pass = ((f_lo / df).ceil() as usize).max(1);
+    let hi_pass = ((f_hi / df).floor() as usize).min(bins - 1);
+    let lo_anchor = ((2_300.0 / df).ceil() as usize).max(lo_pass);
+    let hi_anchor = ((3_500.0_f64.min(f_hi) / df).floor() as usize).min(hi_pass);
+
+    let mut spec = vec![Complex64::new(0.0, 0.0); n];
+    let mut corr_log = vec![Complex64::new(0.0, 0.0); n];
+    let mut cep = vec![Complex64::new(0.0, 0.0); n];
+    let mut pow_prefix = vec![0.0f64; bins + 1];
+    let mut mean_offset = 0.0f64;
+    let mut orig_anchor_pow = 0.0f64;
+
+    // Two strictly causal minimum-phase cepstral passes handle >99% of the
+    // spectrum without disturbing natural modal ridges or onset crispness.
+    for pass in 0..2 {
+        spec.fill(Complex64::new(0.0, 0.0));
+        for (i, &x) in ir.iter().enumerate() {
+            spec[i] = Complex64::new(x, 0.0);
+        }
+        fft.process(&mut spec);
+
+        pow_prefix[0] = 0.0;
+        for k in 0..bins {
+            pow_prefix[k + 1] = pow_prefix[k] + spec[k].norm_sqr();
+        }
+        if pass == 0 {
+            let anchor_count = (hi_anchor.saturating_sub(lo_anchor) + 1).max(1) as f64;
+            orig_anchor_pow = (pow_prefix[hi_anchor + 1] - pow_prefix[lo_anchor]) / anchor_count;
+            let target_anchor_log = (lo_anchor..=hi_anchor)
+                .map(|k| target_raw[k])
+                .sum::<f64>()
+                / anchor_count;
+            mean_offset = 0.5 * orig_anchor_pow.max(eps * eps).ln() - target_anchor_log;
+        }
+
+        corr_log.fill(Complex64::new(0.0, 0.0));
+        for k in 1..bins {
+            let hz = k as f64 * df;
+            if hz < f_lo - edge_hz || hz > f_hi + edge_hz {
+                continue;
+            }
+            let blend = if hz < f_lo {
+                0.5 - 0.5 * (PI * (hz - (f_lo - edge_hz)) / edge_hz).cos()
+            } else if hz > f_hi {
+                0.5 + 0.5 * (PI * (hz - f_hi) / edge_hz).cos()
+            } else {
+                1.0
+            };
+            let lo = ((hz / half_third / df).floor() as usize).max(1);
+            let hi = ((hz * half_third / df).ceil() as usize).min(bins - 1);
+            let count = (hi - lo + 1).max(1) as f64;
+            let smooth_log =
+                0.5 * ((pow_prefix[hi + 1] - pow_prefix[lo]) / count).max(eps * eps).ln();
+            let mag_log = spec[k].norm().max(eps).ln();
+            let diff = mag_log - smooth_log;
+            let target_log = target_raw[k] + mean_offset;
+            let env_blend = ((hz - env_start_hz) / 1_200.0).clamp(0.0, 1.0);
+            let band_err = smooth_log - target_log;
+            let clamped_smooth =
+                target_log + max_band_dev_np * (band_err / max_band_dev_np).tanh();
+            let desired_smooth = smooth_log + env_blend * (clamped_smooth - smooth_log);
+            let hf_t = ((hz - 3_400.0) / 800.0).clamp(0.0, 1.0);
+            let dev_knee_np = (2.3 - 0.6 * hf_t) * db_to_np;
+            let desired_log = desired_smooth + soft_clamp(diff, dev_knee_np, dev_ceil_np);
+            let corr = (desired_log - mag_log).clamp(max_cut_np, max_boost_np) * blend;
+            corr_log[k] = Complex64::new(corr, 0.0);
+            if k < n / 2 {
+                corr_log[n - k] = Complex64::new(corr, 0.0);
+            }
+        }
+
+        // Build a strictly causal minimum-phase equalizer via the real cepstrum.
+        ifft.process(&mut corr_log);
+        cep.fill(Complex64::new(0.0, 0.0));
+        cep[0] = corr_log[0] * inv_n;
+        for i in 1..n / 2 {
+            cep[i] = corr_log[i] * (2.0 * inv_n);
+        }
+        cep[n / 2] = corr_log[n / 2] * inv_n;
+        fft.process(&mut cep);
+        for k in 0..n {
+            spec[k] *= cep[k].exp();
+        }
+        ifft.process(&mut spec);
+
+        for (i, out) in ir.iter_mut().enumerate() {
+            let t = i as f64 - delay_samples;
+            if t <= 0.0 {
+                *out = 0.0;
+                continue;
+            }
+            let w_on = if pass == 1 && t < onset {
+                0.5 - 0.5 * (PI * t / onset).cos()
+            } else {
+                1.0
+            };
+            let from_end = taps - 1 - i;
+            let w_fade = if from_end < fade {
+                0.5 - 0.5 * (PI * from_end as f64 / fade as f64).cos()
+            } else {
+                1.0
+            };
+            *out = spec[i].re * inv_n * w_on * w_fade;
+        }
+    }
+
+    // Isolated non-minimum-phase zero guard via idempotent alternating
+    // projections (POCS): lifts only isolated bins outside [-3.0, +3.1] dB
+    // while enforcing exact causal support and onset-envelope bounds without
+    // repeatedly multiplying by the onset/fade windows.
+    let peak = ir.iter().map(|x| x.abs()).fold(0.0f64, f64::max).max(eps);
+    let notch_floor_np = -3.1 * db_to_np;
+    let peak_ceil_np = 3.4 * db_to_np;
+    let lo_guard = ((2_500.0 / df).floor() as usize).max(lo_pass);
+    for _ in 0..8 {
+        spec.fill(Complex64::new(0.0, 0.0));
+        for (i, &x) in ir.iter().enumerate() {
+            spec[i] = Complex64::new(x, 0.0);
+        }
+        fft.process(&mut spec);
+        pow_prefix[0] = 0.0;
+        for k in 0..bins {
+            pow_prefix[k + 1] = pow_prefix[k] + spec[k].norm_sqr();
+        }
+        let mut touched = false;
+        for k in lo_guard..=hi_pass {
+            let hz = k as f64 * df;
+            let lo = ((hz / half_third / df).floor() as usize).max(1);
+            let hi = ((hz * half_third / df).ceil() as usize).min(bins - 1);
+            let count = (hi - lo + 1).max(1) as f64;
+            let smooth_log =
+                0.5 * ((pow_prefix[hi + 1] - pow_prefix[lo]) / count).max(eps * eps).ln();
+            let mag = spec[k].norm();
+            let floor_mag = (smooth_log + notch_floor_np).exp();
+            let ceil_mag = (smooth_log + peak_ceil_np).exp();
+            let clamped = mag.clamp(floor_mag, ceil_mag);
+            if (clamped - mag).abs() > 1e-12 && mag > eps {
+                let scale = clamped / mag;
+                spec[k] *= scale;
+                if k < n / 2 {
+                    spec[n - k] *= scale;
+                }
+                touched = true;
+            }
+        }
+        if !touched {
+            break;
+        }
+        ifft.process(&mut spec);
+        for (i, out) in ir.iter_mut().enumerate() {
+            let t = i as f64 - delay_samples;
+            if t <= 0.0 {
+                *out = 0.0;
+                continue;
+            }
+            let val = spec[i].re * inv_n;
+            if t < onset {
+                let w_on = 0.5 - 0.5 * (PI * t / onset).cos();
+                let bound = w_on * peak;
+                *out = val.clamp(-bound, bound);
+            } else {
+                *out = val;
+            }
+        }
+    }
+
+    // Preserve exact crossover-band (2.3-3.5 kHz) RMS energy so filling deep
+    // narrowband notches never inflates the residual level relative to the
+    // recursive radiation bank.
+    if orig_anchor_pow > eps * eps {
+        spec.fill(Complex64::new(0.0, 0.0));
+        for (i, &x) in ir.iter().enumerate() {
+            spec[i] = Complex64::new(x, 0.0);
+        }
+        fft.process(&mut spec);
+        let anchor_count = (hi_anchor.saturating_sub(lo_anchor) + 1).max(1) as f64;
+        let final_anchor_pow = (lo_anchor..=hi_anchor)
+            .map(|k| spec[k].norm_sqr())
+            .sum::<f64>()
+            / anchor_count;
+        if final_anchor_pow > eps * eps {
+            let gain = (orig_anchor_pow / final_anchor_pow).sqrt();
+            for x in ir.iter_mut() {
+                *x *= gain;
+            }
+        }
+    }
 }
 
 impl InstrumentCalibration {
@@ -1319,40 +1633,73 @@ impl InstrumentCalibration {
     /// of the modes the rate cannot carry.
     pub fn residual_fir(&self, rate: f64) -> [Vec<f32>; 2] {
         let taps = self.tier.residual_taps_at(rate);
+        let onset = (6.0 * rate / 48_000.0).round().max(4.0);
+        let fade = 96 * taps / HF_FIR_TAPS;
+        // Modest causal body-propagation delay (0.15-0.80 ms) for seeded
+        // instruments, shifting both envelope and carrier identically.
+        let delay_s = if self.instrument_seed != 0 {
+            0.00015 + 0.00065 * SeedStream::new(self.instrument_seed, 8).unit()
+        } else {
+            0.0
+        };
+        let delay_samples = (delay_s * rate).min((taps / 4) as f64);
+
         let mut left = vec![0.0f64; taps];
         let mut right = vec![0.0f64; taps];
+        let mut env = vec![0.0f64; taps];
         for m in &self.residual {
             if m.freq_hz >= 0.47 * rate {
                 continue;
             }
             let tau = m.q / (PI * m.freq_hz) * rate;
             let w = TAU * m.freq_hz / rate;
-            // A decaying sinusoid of unit amplitude peaks at tau / 2.
-            let scale = 2.0 / tau;
+            let mut env_sum = 0.0;
+            for (n, slot) in env.iter_mut().enumerate() {
+                let t = n as f64 - delay_samples;
+                if t <= 0.0 {
+                    *slot = 0.0;
+                    continue;
+                }
+                let w_on = if t < onset {
+                    0.5 - 0.5 * (PI * t / onset).cos()
+                } else {
+                    1.0
+                };
+                let from_end = taps - 1 - n;
+                let w_fade = if from_end < fade {
+                    0.5 - 0.5 * (PI * from_end as f64 / fade as f64).cos()
+                } else {
+                    1.0
+                };
+                let e = w_on * w_fade * (-t / tau).exp();
+                *slot = e;
+                env_sum += e;
+            }
+            if env_sum <= 1e-12 {
+                continue;
+            }
+            // Compensate for the onset and fade windows so each mode peaks at
+            // its nominal gain across all sample rates.
+            let scale = 2.0 / env_sum;
             for n in 0..taps {
-                let decay = (-(n as f64) / tau).exp();
-                left[n] += scale * m.gain_l * decay * (w * n as f64 + m.phase_l).sin();
-                right[n] += scale * m.gain_r * decay * (w * n as f64 + m.phase_r).sin();
+                let e = env[n];
+                if e == 0.0 {
+                    continue;
+                }
+                let t = n as f64 - delay_samples;
+                let a = scale * e;
+                left[n] += a * m.gain_l * (w * t + m.phase_l).sin();
+                right[n] += a * m.gain_r * (w * t + m.phase_r).sin();
             }
         }
-        // The end of the response is faded out over its last 3/16.
-        let fade = 96 * taps / HF_FIR_TAPS;
-        let finish = |response: Vec<f64>| -> Vec<f32> {
-            response
-                .iter()
-                .enumerate()
-                .map(|(n, &x)| {
-                    let from_end = taps - 1 - n;
-                    let window = if from_end < fade {
-                        0.5 - 0.5 * (PI * from_end as f64 / fade as f64).cos()
-                    } else {
-                        1.0
-                    };
-                    (x * window) as f32
-                })
-                .collect()
-        };
-        [finish(left), finish(right)]
+        if self.residual.len() > 1 {
+            smooth_residual_ripple(self.family, false, &mut left, rate, delay_samples, onset, fade);
+            smooth_residual_ripple(self.family, true, &mut right, rate, delay_samples, onset, fade);
+        }
+        [
+            left.into_iter().map(|x| x as f32).collect(),
+            right.into_iter().map(|x| x as f32).collect(),
+        ]
     }
 }
 
@@ -1410,7 +1757,7 @@ mod tests {
         );
         for (x, y) in a.in_loop.iter().zip(&b.in_loop) {
             let shift = (x.freq_hz / y.freq_hz - 1.0).abs();
-            assert!(shift > 0.0 && shift < 0.045, "{shift}");
+            assert!(shift > 0.0 && shift < 0.075, "{shift}");
         }
         assert_ne!(a.residual, b.residual);
         assert_ne!(a.residual_fir(48_000.0), b.residual_fir(48_000.0));

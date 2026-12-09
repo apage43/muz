@@ -602,6 +602,9 @@ const DISPERSION_FLOOR: f64 = 0.08;
 /// Resistance of a finger that only touches the string, over the string's
 /// wave impedance.
 const TOUCH_RESISTANCE: f64 = 3.0;
+/// Share of a torsional wave's power absorbed per reflection by a firm
+/// stopping finger pad.
+const TORSION_FLESH_LOSS: f64 = 0.33;
 /// Resistance of the bow hair across the bowing plane, over the string's.
 const HAIR_CROSS_RESISTANCE: f64 = 0.4;
 /// How far behind a stopping finger the hand rests on the string, m, and
@@ -817,6 +820,16 @@ impl PhysicalString {
         (self.floor + 2.0, self.nut_cells)
     }
 
+    /// Effective stopping-finger resistance at `stop_cells`: in high positions
+    /// (`alpha < 0.5`) the fingertip spans a larger share of the sounding
+    /// length, raising effective flesh loss.
+    #[inline]
+    fn finger_resistance_at(&self, stop_cells: f64) -> f64 {
+        let alpha = (stop_cells / self.nut_cells).clamp(0.0, 1.0);
+        let scale = 1.0 + 0.55 * (1.0 - (alpha / 0.5).clamp(0.0, 1.0));
+        self.finger_resistance / scale
+    }
+
     /// Round-trip gain of the string stopped (`pressure > 0`) or ended
     /// (`pressure == 0`, the nut) at `cells`, at `theta` radians per sample,
     /// given the bridge's reflection there: one where a partial stands.
@@ -832,7 +845,7 @@ impl PhysicalString {
         let far_end = if pressure > 0.0 {
             let stencil = self.map.stencil(cells);
             let k = stencil.norm / (2.0 * self.z);
-            let pad = pressure * self.finger_resistance;
+            let pad = pressure * self.finger_resistance_at(cells);
             stencil.reflection(theta, Complex64::new(k * pad / (1.0 + k * pad), 0.0))
         } else if self.coarse {
             let nut_cell = (cells - COARSE_NUT_LEAD).floor() as usize;
@@ -915,7 +928,7 @@ impl PhysicalString {
             // takes a share of every reflection; the rest of the hand lies
             // on the string behind it.
             let st = *self.finger.lagrange((drive.stop_cells * shorten).max(floor), &self.map);
-            let c = drive.finger_pressure * self.finger_resistance;
+            let c = drive.finger_pressure * self.finger_resistance_at(drive.stop_cells);
             let kk = st.norm / (2.0 * z);
             let take = -c / (2.0 * z * (1.0 + kk * c));
             for line in &mut self.transverse {
@@ -949,14 +962,23 @@ impl PhysicalString {
             self.state.torsion_live = self.torsion_hold;
         }
         if self.state.torsion_live > 0 {
-            let end = if stopped && drive.finger_pressure >= 0.5 {
+            let finger_stopped = stopped && drive.finger_pressure >= 0.5;
+            let end = if finger_stopped {
                 drive.stop_cells
             } else {
                 self.nut_cells
             };
             let st = self.torsion_stop.linear((end / self.torsion_ratio).max(1.0));
             let v = self.torsion.read_pair(&st);
-            self.torsion.inject_pair(&st, -v / st.norm);
+            if finger_stopped {
+                // Passive resistive termination at the stopping finger pad.
+                let r_finger = drive.finger_pressure * (4.0 * self.z_torsion / TORSION_FLESH_LOSS);
+                let kk = st.norm / (2.0 * self.z_torsion);
+                let take = -r_finger / (2.0 * self.z_torsion * (1.0 + kk * r_finger));
+                self.torsion.inject_pair(&st, take * v);
+            } else {
+                self.torsion.inject_pair(&st, -v / st.norm);
+            }
         }
 
         if normal > 0.0 {
