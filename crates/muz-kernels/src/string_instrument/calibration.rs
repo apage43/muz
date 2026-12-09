@@ -323,12 +323,12 @@ const FAMILY_ROWS: [FamilyRow; 4] = [
         loss_s1: 5.0e-8,
         loss_s0: 1.3,
         loss_fitted: true,
-        flesh_loss: 0.15,
+        flesh_loss: 0.165,
         axial_stiffness_n: 6000.0,
         torsion_speed_ratio: 5.16,
         hill_hz: 1200.0,
         output_gain: 0.25,
-        notch_coupling: 0.80,
+        notch_coupling: 0.72,
     },
     FamilyRow {
         length_m: 1.06,
@@ -372,7 +372,7 @@ pub fn family_strings(family: StringFamily, low_extension: bool) -> Vec<StringSp
             let torsion_q = match family {
                 StringFamily::Violin => 17.0 + 5.0 * rank,
                 StringFamily::Viola => 16.0 + 5.0 * rank,
-                StringFamily::Cello => 16.0 + 4.2 * rank,
+                StringFamily::Cello => 18.3 + 3.0 * rank,
                 StringFamily::Contrabass => 17.5 + 3.5 * rank,
             };
             StringSpec {
@@ -879,21 +879,21 @@ const NOMINAL_DRAW: [u64; 4] = [570, 281, 204, 935];
 const BODY_SIZE_SPREAD: f64 = 0.012;
 const IN_LOOP_FREQ_SPREAD: f64 = 0.006;
 const IN_LOOP_HILL_FREQ_SPREAD: f64 = 0.036;
-const IN_LOOP_HILL_Q_SPREAD: f64 = 0.20;
+const IN_LOOP_HILL_Q_SPREAD: f64 = 0.16;
 const IN_LOOP_HILL_LEVEL_SPREAD: f64 = 0.20;
 const MODE_FREQ_SPREAD: f64 = 0.028;
 const MODE_Q_SPREAD: f64 = 0.10;
 const MODE_LEVEL_SPREAD: f64 = 0.12;
 
 /// Level of the radiation prior at `hz`: flat to a little past the bridge
-/// hill, falling ~4.9 dB per octave (`hz^-0.82`) to 12 kHz, with a smooth
+/// hill, falling ~5.1 dB per octave (`hz^-0.85`) to 12 kHz, with a smooth
 /// air-radiation rolloff above 14 kHz.
 fn envelope(family: StringFamily, hz: f64) -> f64 {
     let knee = 1.3 * FAMILY_ROWS[family.index()].hill_hz;
     let base = if hz <= knee {
         1.0
     } else {
-        (hz / knee).powf(-0.82)
+        (hz / knee).powf(-0.85)
     };
     if hz <= 12_000.0 {
         base
@@ -1695,6 +1695,17 @@ impl InstrumentCalibration {
         if self.residual.len() > 1 {
             smooth_residual_ripple(self.family, false, &mut left, rate, delay_samples, onset, fade);
             smooth_residual_ripple(self.family, true, &mut right, rate, delay_samples, onset, fade);
+            // Match the instrument's Bridge-Hill polarity flip so in-loop Hill
+            // modes and the adjacent HF residual stay constructive inside each
+            // solo body while flipping polarity together across section players.
+            if self.instrument_seed != 0 && SeedStream::new(self.instrument_seed, 7).unit() < 0.5 {
+                for x in &mut left {
+                    *x = -*x;
+                }
+                for x in &mut right {
+                    *x = -*x;
+                }
+            }
         }
         [
             left.into_iter().map(|x| x as f32).collect(),

@@ -604,7 +604,7 @@ const DISPERSION_FLOOR: f64 = 0.08;
 const TOUCH_RESISTANCE: f64 = 3.0;
 /// Share of a torsional wave's power absorbed per reflection by a firm
 /// stopping finger pad.
-const TORSION_FLESH_LOSS: f64 = 0.33;
+const TORSION_FLESH_LOSS: f64 = 0.36;
 /// Resistance of the bow hair across the bowing plane, over the string's.
 const HAIR_CROSS_RESISTANCE: f64 = 0.4;
 /// How far behind a stopping finger the hand rests on the string, m, and
