@@ -1835,14 +1835,87 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_tempo_ramp_curve(&mut self) -> Option<TempoRampCurve> {
+        let (kind, text, start, end) = self.peek_normal()?;
+        let span = ByteSpan {
+            start: start as u32,
+            end: end as u32,
+        };
+        let mut raw = if kind == SyntaxKind::StringLit {
+            self.bump_normal();
+            unquote_string(text)
+        } else if kind == SyntaxKind::Ident || kind.is_keyword() {
+            let mut s = text.to_owned();
+            self.bump_normal();
+            // Allow hyphenated spellings like `ease-in`, `ease-out`, `ease-in-out`.
+            while self.eat_normal(SyntaxKind::Minus).is_some() {
+                if let Some((k2, t2, _, _)) = self.peek_normal()
+                    && (k2 == SyntaxKind::Ident || k2.is_keyword())
+                {
+                    s.push('_');
+                    s.push_str(t2);
+                    self.bump_normal();
+                } else {
+                    break;
+                }
+            }
+            s
+        } else {
+            self.error(
+                DiagCode::E0104,
+                span,
+                format!(
+                    "expected tempo ramp curve law (`linear`, `exp`, `ease_in`, `ease_out`, `ease_in_out`, `log`), found `{text}`"
+                ),
+            );
+            return None;
+        };
+        raw.make_ascii_lowercase();
+        match raw.as_str() {
+            "linear" | "lin" => Some(TempoRampCurve::Linear),
+            "exp" | "exponential" => Some(TempoRampCurve::Exp),
+            "ease_in" | "easein" | "in" => Some(TempoRampCurve::EaseIn),
+            "ease_out" | "easeout" | "out" => Some(TempoRampCurve::EaseOut),
+            "ease_in_out" | "easeinout" | "smooth" | "ease" => Some(TempoRampCurve::EaseInOut),
+            "log" | "logarithmic" => Some(TempoRampCurve::Log),
+            other => {
+                self.error(
+                    DiagCode::E0104,
+                    span,
+                    format!(
+                        "unknown tempo ramp curve `{other}`; expected `linear`, `exp`, `ease_in`, `ease_out`, `ease_in_out`, or `log`"
+                    ),
+                );
+                None
+            }
+        }
+    }
+
     fn parse_tempo_spec(&mut self) -> Option<TempoSpec> {
         if self.eat_normal(SyntaxKind::KwRamp).is_some() {
             self.expect_normal(SyntaxKind::LParen, "`(`")?;
             let start_bpm = self.parse_bpm_value()?;
             self.expect_normal(SyntaxKind::Arrow, "`->`")?;
             let end_bpm = self.parse_bpm_value()?;
+            let curve = if self.eat_normal(SyntaxKind::Comma).is_some() {
+                // Support optional `curve = <law>` or positional `<law>`.
+                if self
+                    .peek_normal()
+                    .is_some_and(|(k, t, _, _)| k == SyntaxKind::Ident && t == "curve")
+                {
+                    self.bump_normal();
+                    self.expect_normal(SyntaxKind::Eq, "`=`")?;
+                }
+                self.parse_tempo_ramp_curve()?
+            } else {
+                TempoRampCurve::Linear
+            };
             self.expect_normal(SyntaxKind::RParen, "`)`")?;
-            Some(TempoSpec::Ramp { start_bpm, end_bpm })
+            Some(TempoSpec::Ramp {
+                start_bpm,
+                end_bpm,
+                curve,
+            })
         } else if matches!(
             self.peek_normal_kind(),
             Some(SyntaxKind::UnitLit | SyntaxKind::IntLit | SyntaxKind::FloatLit)
@@ -2334,6 +2407,70 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Optional `[spill]`, `[spill = 2beats]`, `[pickup = 1beats]` bracket on a `part`
+    /// declaration.
+    fn parse_part_boundary(&mut self) -> PartBoundary {
+        let mut out = PartBoundary::default();
+        if self.peek_normal_kind() != Some(SyntaxKind::LBracket) {
+            return out;
+        }
+        let Some(_open) = self.bump_normal() else {
+            return out;
+        };
+        loop {
+            if self.peek_normal_kind() == Some(SyntaxKind::RBracket) {
+                break;
+            }
+            let Some(attr) = self.expect_ident_or_kw("part boundary option") else {
+                break;
+            };
+            match attr.name.as_str() {
+                "spill" => {
+                    out.spill = true;
+                    if self.eat_normal(SyntaxKind::Eq).is_some() {
+                        if self.peek_normal().is_some_and(|(k, t, _, _)| {
+                            matches!(k, SyntaxKind::Ident | SyntaxKind::KwTrue | SyntaxKind::KwFalse)
+                                && (t == "true" || t == "false")
+                        }) {
+                            let (_, t, _, _) = self.peek_normal().unwrap();
+                            out.spill = t == "true";
+                            self.bump_normal();
+                        } else {
+                            out.spill_max = self.parse_expr();
+                        }
+                    }
+                }
+                "pickup" => {
+                    if self.expect_normal(SyntaxKind::Eq, "`=`").is_some() {
+                        out.pickup = self.parse_expr();
+                    }
+                }
+                other => {
+                    self.error(
+                        DiagCode::E0144,
+                        attr.span,
+                        format!(
+                            "unknown part option `{other}`; expected `spill`, `spill = <duration>`, or `pickup = <duration>`"
+                        ),
+                    );
+                    if self.eat_normal(SyntaxKind::Eq).is_some()
+                        && !matches!(
+                            self.peek_normal_kind(),
+                            Some(SyntaxKind::Comma | SyntaxKind::RBracket)
+                        )
+                    {
+                        self.parse_expr();
+                    }
+                }
+            }
+            if self.eat_normal(SyntaxKind::Comma).is_none() {
+                break;
+            }
+        }
+        self.expect_normal(SyntaxKind::RBracket, "`]`");
+        out
+    }
+
     fn parse_part_decl(&mut self, is_pub: bool) -> Option<PartDecl> {
         self.consume_trivia();
         self.start_node(SyntaxKind::PartDecl);
@@ -2344,11 +2481,15 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let mut boundary = self.parse_part_boundary();
         let kind = if self.eat_normal(SyntaxKind::Colon).is_some() {
             self.parse_part_kind()?
         } else {
             PartKind::Poly
         };
+        if !boundary.spill && boundary.pickup.is_none() && self.peek_normal_kind() == Some(SyntaxKind::LBracket) {
+            boundary = self.parse_part_boundary();
+        }
         let (body, pattern_expr) = if self.eat_normal(SyntaxKind::Eq).is_some() {
             let expr = self.parse_expr();
             self.eat_normal(SyntaxKind::Semi);
@@ -2357,6 +2498,7 @@ impl<'a> Parser<'a> {
                 PartBody {
                     local_meter: None,
                     local_harmony: None,
+                    voicing: None,
                     score: None,
                     drums: None,
                     lyrics: None,
@@ -2366,6 +2508,37 @@ impl<'a> Parser<'a> {
                 },
                 expr,
             )
+        } else if self.peek_normal_kind() == Some(SyntaxKind::KwWith) {
+            // Part-wide default `with` header shorthand:
+            // `part gtr : Poly with humanize(5ms), gate(88%)`
+            self.consume_trivia();
+            self.start_node(SyntaxKind::WithClause);
+            self.bump_normal(); // with
+            let mut modifiers = Vec::new();
+            loop {
+                if let Some(m) = self.parse_expr() {
+                    modifiers.push(m);
+                }
+                if self.eat_normal(SyntaxKind::Comma).is_none() {
+                    break;
+                }
+            }
+            let with_span = self.finish_node();
+            self.eat_normal(SyntaxKind::Semi);
+            (
+                PartBody {
+                    local_meter: None,
+                    local_harmony: None,
+                    voicing: None,
+                    score: None,
+                    drums: None,
+                    lyrics: None,
+                    lyrics_expr: None,
+                    modifiers,
+                    span: with_span,
+                },
+                None,
+            )
         } else {
             (self.parse_part_body()?, None)
         };
@@ -2374,6 +2547,7 @@ impl<'a> Parser<'a> {
             is_pub,
             name,
             section,
+            boundary,
             kind,
             body,
             pattern_expr,
@@ -2516,12 +2690,88 @@ impl<'a> Parser<'a> {
         self.with_nl(true, Self::parse_part_body_inner)
     }
 
+    /// Parses a literal pitch or MIDI number inside a `voicing ...` clause.
+    fn parse_voicing_pitch_lit(&mut self) -> Option<f64> {
+        let (kind, text, start, end) = self.peek_normal()?;
+        let span = ByteSpan {
+            start: start as u32,
+            end: end as u32,
+        };
+        match kind {
+            SyntaxKind::PitchLit => {
+                let text = text.to_owned();
+                self.bump_normal();
+                let n = spelled_pitch_number(&text)?;
+                Some(self.checked_midi(n, &text, span))
+            }
+            SyntaxKind::IntLit | SyntaxKind::FloatLit => {
+                let raw = text.replace('_', "");
+                self.bump_normal();
+                raw.parse::<f64>().ok()
+            }
+            _ => {
+                self.error(
+                    DiagCode::E0104,
+                    span,
+                    format!("expected a pitch literal (e.g. `C3`) or MIDI number, found `{text}`"),
+                );
+                None
+            }
+        }
+    }
+
+    /// Parses `voicing window(C3, C5)`, `voicing range(C3, C5)`, `voicing closest(C4)`,
+    /// or `voicing closest(C4, C3, C5)` inside a part body.
+    fn parse_voicing_clause(&mut self) -> Option<PartVoicingSpec> {
+        self.bump_normal(); // `voicing`
+        let mode = self.expect_ident_or_kw("voicing mode (`window` or `closest`)")?;
+        self.expect_normal(SyntaxKind::LParen, "`(`")?;
+        let spec = match mode.name.as_str() {
+            "window" | "range" | "fold" => {
+                let low = self.parse_voicing_pitch_lit()?;
+                self.expect_normal(SyntaxKind::Comma, "`,`")?;
+                let high = self.parse_voicing_pitch_lit()?;
+                let (low, high) = if low <= high { (low, high) } else { (high, low) };
+                Some(PartVoicingSpec::Window { low, high })
+            }
+            "closest" | "voice_lead" | "voicelead" => {
+                let center = self.parse_voicing_pitch_lit()?;
+                let (low, high) = if self.eat_normal(SyntaxKind::Comma).is_some() {
+                    let a = self.parse_voicing_pitch_lit()?;
+                    if self.eat_normal(SyntaxKind::Comma).is_some()
+                        || self.eat_normal(SyntaxKind::DotDot).is_some()
+                    {
+                        let b = self.parse_voicing_pitch_lit()?;
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        (Some(lo), Some(hi))
+                    } else {
+                        (Some(a), None)
+                    }
+                } else {
+                    (None, None)
+                };
+                Some(PartVoicingSpec::Closest { center, low, high })
+            }
+            other => {
+                self.error(
+                    DiagCode::E0109,
+                    mode.span,
+                    format!("unknown voicing mode `{other}`; expected `window` or `closest`"),
+                );
+                None
+            }
+        };
+        self.expect_normal(SyntaxKind::RParen, "`)`");
+        spec
+    }
+
     fn parse_part_body_inner(&mut self) -> Option<PartBody> {
         self.consume_trivia();
         self.start_node(SyntaxKind::Block);
         let open = self.expect_normal(SyntaxKind::LBrace, "`{`")?;
         let mut local_meter = None;
         let mut local_harmony = None;
+        let mut voicing = None;
         let mut score = None;
         let mut drums = None;
         let mut lyrics = None;
@@ -2534,7 +2784,8 @@ impl<'a> Parser<'a> {
             if kind == SyntaxKind::RBrace {
                 break;
             }
-            if !is_part_body_clause(kind) && self.at_column0_decl(false) {
+            let is_voicing_clause = kind == SyntaxKind::Ident && text == "voicing";
+            if !is_part_body_clause(kind) && !is_voicing_clause && self.at_column0_decl(false) {
                 break;
             }
             let before = self.pos;
@@ -2573,6 +2824,12 @@ impl<'a> Parser<'a> {
                     let h = self.parse_harmony_bars();
                     if first_of_kind {
                         local_harmony = h;
+                    }
+                }
+                SyntaxKind::Ident if is_voicing_clause => {
+                    let v = self.parse_voicing_clause();
+                    if voicing.is_none() {
+                        voicing = v;
                     }
                 }
                 SyntaxKind::KwScore => {
@@ -2621,14 +2878,14 @@ impl<'a> Parser<'a> {
                     }
                     self.finish_node();
                 }
-                _ if (!seen.is_empty() || !modifiers.is_empty())
+                _ if (!seen.is_empty() || !modifiers.is_empty() || voicing.is_some())
                     && self.report_leading_operator(kind, text, start, end) => {}
                 _ => {
                     self.error(
                         DiagCode::E0109,
                         clause_span,
                         format!(
-                            "unexpected `{text}` inside part body; expected `score`, `drums`, `lyrics`, `with`, `meter`, or `harmony`"
+                            "unexpected `{text}` inside part body; expected `score`, `drums`, `lyrics`, `with`, `meter`, `harmony`, or `voicing`"
                         ),
                     );
                 }
@@ -2643,6 +2900,7 @@ impl<'a> Parser<'a> {
         Some(PartBody {
             local_meter,
             local_harmony,
+            voicing,
             score,
             drums,
             lyrics,
@@ -3295,10 +3553,38 @@ impl<'a> Parser<'a> {
                     expr: a.value,
                     span,
                 }),
-                "glide" => args.into_iter().next().map(|a| NoteAnnotation::Glide {
-                    expr: a.value,
-                    span,
-                }),
+                "glide" => {
+                    let mut time_expr: Option<Expr> = None;
+                    let mut align: Option<GlideAlign> = None;
+                    for a in args {
+                        let is_align = a
+                            .name
+                            .as_ref()
+                            .is_some_and(|n| matches!(n.name.as_str(), "align" | "mode"));
+                        let align_word = match &a.value.kind {
+                            ExprKind::Ident(s) | ExprKind::StringLit(s) => Some(s.as_str()),
+                            _ => None,
+                        };
+                        if is_align || (time_expr.is_some() && align_word.is_some()) {
+                            match align_word {
+                                Some("onset") => align = Some(GlideAlign::Onset),
+                                Some("split" | "midpoint" | "half") => {
+                                    align = Some(GlideAlign::Split);
+                                }
+                                _ => {
+                                    self.modal_error(
+                                        DiagCode::E0110,
+                                        a.value.span,
+                                        "expected glide alignment `onset` or `split`",
+                                    );
+                                }
+                            }
+                        } else if time_expr.is_none() {
+                            time_expr = Some(a.value);
+                        }
+                    }
+                    time_expr.map(|expr| NoteAnnotation::Glide { expr, align, span })
+                }
                 _ => Some(NoteAnnotation::Articulation {
                     name: name_tok.text,
                     args,
@@ -3330,8 +3616,23 @@ impl<'a> Parser<'a> {
         let start = self.pos as u32;
         let from = self.parse_pitch_atom()?;
         let mut to = None;
+        let mut align = GlideAlign::Split;
         let mut tie_next = false;
-        if self.remaining().starts_with("~>") {
+        if self.remaining().starts_with("~>>") {
+            let s = self.pos;
+            self.pos += 3;
+            self.push_token(SyntaxKind::TildeArrow, s, self.pos);
+            align = GlideAlign::Onset;
+            to = self.parse_pitch_atom();
+            if to.is_none() {
+                let p = self.pos as u32;
+                self.modal_error(
+                    DiagCode::E0110,
+                    ByteSpan { start: p, end: p },
+                    "expected target pitch after `~>>`",
+                );
+            }
+        } else if self.remaining().starts_with("~>") {
             let s = self.pos;
             self.pos += 2;
             self.push_token(SyntaxKind::TildeArrow, s, self.pos);
@@ -3354,6 +3655,7 @@ impl<'a> Parser<'a> {
         Some(GlidingPitch {
             from,
             to,
+            align,
             tie_next,
             annotations: Vec::new(),
             span: ByteSpan { start, end },

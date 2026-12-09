@@ -208,41 +208,87 @@ pub const BUILTINS: &[Sig] = &[
         3
     ),
     // Performance modifiers
-    sig!("gate", ["ratio:num"], 0),
+    sig!("gate", ["ratio:num"], 0, named["except:any", "only:any"]),
     sig!("strum", ["_direction_or_step:any", "_step:any"], 0, named [
-        "direction:str", "dir:str", "step:num", "time:num"
+        "direction:str", "dir:str", "step:num", "time:num", "except:any", "only:any"
     ]),
     sig!(
         "humanize",
         ["timing|time:num", "velocity|vel:num", "seed:num"],
-        0
+        0,
+        named["except:any", "only:any"]
     ),
-    sig!("swing", ["ratio|amount:num", "grid:num"], 0),
+    sig!(
+        "swing",
+        ["ratio|amount:num", "grid:num"],
+        0,
+        named["anchor:str", "phase:num", "except:any", "only:any"]
+    ),
     sig!(
         "groove",
         ["timing|offsets:list", "velocities|vel:list", "grid:num"],
-        0
+        0,
+        named["except:any", "only:any"]
     ),
-    sig!("displace", ["offset:num"], 0),
-    sig!("pocket", ["offset:num"], 0),
-    sig!("rubato", ["amount:num", "period:num"], 0),
-    sig!("flam", ["offset:num", "velocity|vel:num"], 0),
+    sig!("displace", ["offset:num"], 0, named["except:any", "only:any"]),
+    sig!("pocket", ["offset:num"], 0, named["except:any", "only:any"]),
+    sig!(
+        "rubato",
+        ["amount:num", "period:num"],
+        0,
+        named["except:any", "only:any"]
+    ),
+    sig!(
+        "flam",
+        ["offset:num", "velocity|vel:num"],
+        0,
+        named["except:any", "only:any"]
+    ),
     sig!(
         "roll",
         ["subdivisions|count:num", "start:num", "end:num"],
-        0
+        0,
+        named["except:any", "only:any"]
     ),
-    sig!("dynamics", ["start|from:num_or_range", "end|to:num"], 0),
-    sig!("pedal", ["gap:num", "level|depth:num"], 0, named["cc:num"]),
+    sig!(
+        "dynamics",
+        ["start|from:num_or_range", "end|to:num"],
+        0,
+        named["except:any", "only:any"]
+    ),
+    sig!(
+        "pedal",
+        ["gap:num", "level|depth:num"],
+        0,
+        named["cc:num", "except:any", "only:any"]
+    ),
     sig!(
         "releases",
         ["offset:num", "velocity|vel:num", "dur|duration:num"],
-        0
+        0,
+        named["except:any", "only:any"]
     ),
-    sig!("vibrato", ["rate:num", "depth:num", "delay:num"], 0),
-    sig!("slur", ["glide:num"], 0),
-    sig!("accent_bar_start", ["boost:num"], 0),
-    sig!("smooth_velocity", ["weight:num"], 0),
+    sig!(
+        "vibrato",
+        ["rate:num", "depth:num", "delay:num"],
+        0,
+        named["except:any", "only:any"]
+    ),
+    sig!("slur", ["glide:num"], 0, named["except:any", "only:any"]),
+    sig!(
+        "accent_bar_start",
+        ["boost:num"],
+        0,
+        named["except:any", "only:any"]
+    ),
+    sig!(
+        "smooth_velocity",
+        ["weight:num"],
+        0,
+        named["except:any", "only:any"]
+    ),
+    sig!("exempt", ["modifier:any", "classes|except:any"], 2),
+    sig!("only", ["modifier:any", "classes|only:any"], 2),
 ];
 
 /// Device constructors that are resolved by name before the `DeviceSpec` catalogue.
@@ -280,6 +326,18 @@ pub const PATTERN_METHODS: &[Sig] = &[
     sig!("with", [], 0, rest "modifiers"),
     sig!("span", [], 0),
     sig!("notes", [], 0),
+    sig!("in_range", ["low:pitch", "high:pitch"], 2),
+    sig!("fold_octaves", ["low:pitch", "high:pitch"], 2),
+    sig!(
+        "closest_voicing",
+        ["center:pitch", "low:pitch", "high:pitch"],
+        0
+    ),
+    sig!(
+        "voice_lead",
+        ["center:pitch", "low:pitch", "high:pitch"],
+        0
+    ),
 ];
 
 pub const CURVE_METHODS: &[Sig] = &[

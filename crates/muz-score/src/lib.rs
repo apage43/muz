@@ -35,9 +35,11 @@ pub use lyrics::{align_lyrics_to_events, split_syllable_phones};
 pub use memo::{CompileSession, RecompileReport, RecomputedBody, RecomputedPatch};
 pub use perf_meta::{
     ArgUnit, CheckAssertionResult, ExpressCurve, LaneShape, LaneUnit, ModifierError, ModifierScope,
-    NoteSource, PartLane, PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta,
-    VocalControl, VocalNoteMeta, articulation_effect, expression_lane_slot, readable_number,
+    NoteSource, PartLane, PartPerformanceData, PerformModifier, ScoreGesture, SwingAnchor,
+    TonePerformanceMeta, VocalControl, VocalNoteMeta, articulation_effect, expression_lane_slot,
+    readable_number,
 };
+pub use score_lower::DegreeVoicing;
 
 use muz_types::{
     ControlOwner, DefId, DeviceInstanceSpec, FormSpine, KitVoiceSource, LensError, ScoreTick,
@@ -122,6 +124,9 @@ pub enum PitchSpec {
         /// the pattern before it was placed.
         #[serde(default)]
         shift_st: f64,
+        /// Optional octave-window or closest-voicing folding applied at placement time.
+        #[serde(default)]
+        voicing: Option<DegreeVoicing>,
     },
 }
 
@@ -224,9 +229,24 @@ impl ScoreEvent {
                             accidental,
                             octave,
                             shift_st,
+                            voicing,
                         } => {
                             mix(&[4, degree as u8, accidental as u8, octave as u8]);
                             mix(&shift_st.to_bits().to_le_bytes());
+                            match voicing {
+                                None => mix(&[0]),
+                                Some(DegreeVoicing::Window { low, high }) => {
+                                    mix(&[1]);
+                                    mix(&low.to_bits().to_le_bytes());
+                                    mix(&high.to_bits().to_le_bytes());
+                                }
+                                Some(DegreeVoicing::Closest { center, low, high }) => {
+                                    mix(&[2]);
+                                    mix(&center.to_bits().to_le_bytes());
+                                    mix(&low.unwrap_or(f64::NAN).to_bits().to_le_bytes());
+                                    mix(&high.unwrap_or(f64::NAN).to_bits().to_le_bytes());
+                                }
+                            }
                         }
                     }
                     mix(&t.velocity.to_bits().to_le_bytes());
@@ -275,14 +295,23 @@ pub fn resolve_pitch(
             accidental,
             octave,
             shift_st,
+            voicing,
         } => {
             let chord = spine
                 .chord_at(part_id, tick)
                 .ok_or("no active chord at tick")?;
-            Ok(
+            let raw =
                 score_lower::degree_midi(chord, spine.key_at(tick), degree, accidental, octave)
-                    + shift_st,
-            )
+                    + shift_st;
+            Ok(match voicing {
+                Some(DegreeVoicing::Window { low, high }) => {
+                    score_lower::fold_to_window(raw, low, high)
+                }
+                Some(DegreeVoicing::Closest { center, low, high }) => {
+                    score_lower::fold_closest(raw, center, low, high)
+                }
+                None => raw,
+            })
         }
     }
 }

@@ -308,12 +308,33 @@ pub fn humanize_velocity(max_delta: f32, seed: u64) -> PerformOp {
 
 /// Delays the second of every pair of `grid_ticks` units in the bar to `ratio` of the pair.
 pub fn swing(ratio: f64, grid_ticks: i64) -> PerformOp {
+    swing_anchored(ratio, grid_ticks, muz_score::SwingAnchor::Bar, 0)
+}
+
+/// Delays the second of every pair of `grid_ticks` units measured from `anchor` shifted by
+/// `phase_ticks` to `ratio` of the pair.
+pub fn swing_anchored(
+    ratio: f64,
+    grid_ticks: i64,
+    anchor: muz_score::SwingAnchor,
+    phase_ticks: i64,
+) -> PerformOp {
     let pair_ticks = grid_ticks * 2;
     let swung = (pair_ticks as f64 * ratio).round() as i64;
     let mut a = Asm::new("swing");
-    let in_bar = a.load(Column::InBar);
+    let origin = match anchor {
+        muz_score::SwingAnchor::Bar => a.load(Column::InBar),
+        muz_score::SwingAnchor::Section => a.load(Column::InSection),
+        muz_score::SwingAnchor::Beat => a.load(Column::TickStart),
+    };
+    let shifted = if phase_ticks != 0 {
+        let offset = a.konst(phase_ticks as f64);
+        a.bin(BinaryOp::Sub, origin, offset)
+    } else {
+        origin
+    };
     let pair = a.konst(pair_ticks as f64);
-    let phase = a.bin(BinaryOp::IRem, in_bar, pair);
+    let phase = a.bin(BinaryOp::IRem, shifted, pair);
     let grid = a.konst(grid_ticks as f64);
     let off_beat = a.bin(BinaryOp::Eq, phase, grid);
     a.when(off_beat, |a| {

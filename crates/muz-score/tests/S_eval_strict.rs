@@ -366,7 +366,7 @@ fn builtin_calls_are_checked_against_their_signatures() {
         EvalErrorKind::UnknownArgument {
             callee: "humanize".to_owned(),
             name: "tiem".to_owned(),
-            accepted: ["timing", "time", "velocity", "vel", "seed"]
+            accepted: ["timing", "time", "velocity", "vel", "seed", "except", "only"]
                 .map(str::to_owned)
                 .to_vec(),
         }

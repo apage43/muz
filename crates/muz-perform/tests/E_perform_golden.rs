@@ -124,6 +124,8 @@ fn swing() -> PerformModifier {
     PerformModifier::Swing {
         ratio: 0.66,
         grid_beats: 0.5,
+        anchor: muz_score::SwingAnchor::Bar,
+        phase_beats: 0.0,
     }
 }
 fn groove() -> PerformModifier {
@@ -272,6 +274,15 @@ fn write_part(out: &mut String, name: &str, part: &PerformedPart) {
                 format!("past end {}", notes.len())
             }
             muz_perform::PerformWarning::InClause { .. } => unreachable!("cause"),
+            muz_perform::PerformWarning::StringPlan { ref warning, .. } => {
+                format!("string_plan {warning:?}")
+            }
+            muz_perform::PerformWarning::StackedVibrato { count, .. } => {
+                format!("stacked_vibrato {count}")
+            }
+            muz_perform::PerformWarning::SamePitchOverlap { at_s, .. } => {
+                format!("same_pitch_overlap {at_s:?}")
+            }
         };
         writeln!(out, "  warning {w}").unwrap();
     }

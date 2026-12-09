@@ -89,6 +89,8 @@ fn a_bad_modifier_fails_the_part_instead_of_disabling_the_others() {
         PerformModifier::Swing {
             ratio: 0.62,
             grid_beats: 0.5,
+            anchor: muz_score::SwingAnchor::Bar,
+            phase_beats: 0.0,
         },
         PerformModifier::Displace {
             offset_s: f64::INFINITY,

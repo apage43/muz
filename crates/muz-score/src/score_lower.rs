@@ -493,6 +493,50 @@ pub fn drum_steps_fit(steps: usize, meter: Meter) -> bool {
     steps > 0 && (steps.is_multiple_of(beats) || beats.is_multiple_of(steps))
 }
 
+/// Octave-window or closest-voicing folding applied when placing chord-degree notes (`^n_o`).
+pub type DegreeVoicing = muz_syntax::ast::PartVoicingSpec;
+
+/// Folds `midi` by integer octaves into `[low, high]` (choosing the nearest octave inside
+/// the window, or the closest octave to the window midpoint when the window is narrower
+/// than an octave and excludes the pitch class).
+pub fn fold_to_window(midi: f64, low: f64, high: f64) -> f64 {
+    let (lo, hi) = if low <= high {
+        (low, high)
+    } else {
+        (high, low)
+    };
+    let k_min = ((lo - midi) / 12.0).ceil() as i32;
+    let k_max = ((hi - midi) / 12.0).floor() as i32;
+    let k = if k_min <= k_max {
+        0i32.clamp(k_min, k_max)
+    } else {
+        (((lo + hi) * 0.5 - midi) / 12.0).round() as i32
+    };
+    midi + 12.0 * f64::from(k)
+}
+
+/// Folds `midi` by integer octaves to minimize leap distance to `target`, subject to
+/// optional `[low, high]` bounds.
+pub fn fold_closest(midi: f64, target: f64, low: Option<f64>, high: Option<f64>) -> f64 {
+    let k_ideal = ((target - midi) / 12.0).round() as i32;
+    let k = match (low, high) {
+        (Some(a), Some(b)) => {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let k_min = ((lo - midi) / 12.0).ceil() as i32;
+            let k_max = ((hi - midi) / 12.0).floor() as i32;
+            if k_min <= k_max {
+                k_ideal.clamp(k_min, k_max)
+            } else {
+                (((lo + hi) * 0.5 - midi) / 12.0).round() as i32
+            }
+        }
+        (Some(lo), None) => k_ideal.max(((lo - midi) / 12.0).ceil() as i32),
+        (None, Some(hi)) => k_ideal.min(((hi - midi) / 12.0).floor() as i32),
+        (None, None) => k_ideal,
+    };
+    midi + 12.0 * f64::from(k)
+}
+
 /// Pitch of a `^n` degree note over `chord`; see the module documentation.
 pub fn degree_midi(
     chord: &ChordSpec,
@@ -601,6 +645,8 @@ pub(crate) struct Placement<'a> {
     /// Notes that start here or later do not fit.
     pub end: ScoreTick,
     pub spine: &'a FormSpine,
+    /// Optional octave-window / closest-voicing policy from the enclosing `PartBody`.
+    pub voicing: Option<DegreeVoicing>,
 }
 
 /// A pattern placed in a part.
@@ -625,11 +671,27 @@ pub(crate) struct Placed {
 /// Places `pat` with its tick 0 at `pl.start`.
 pub(crate) fn place(pat: &PatternVal, pl: &Placement) -> Placed {
     let mut out = Placed::default();
-    for n in &pat.notes {
+    // Track smooth closest-voicing centroid across onsets in chronological order.
+    let mut prev_center: Option<f64> = None;
+    let mut cur_onset: Option<i64> = None;
+    let mut cur_sum = 0.0_f64;
+    let mut cur_count = 0usize;
+    let mut indices: Vec<usize> = (0..pat.notes.len()).collect();
+    indices.sort_by_key(|&i| (pat.notes[i].at_ticks, i));
+    for idx in indices {
+        let n = &pat.notes[idx];
         let at = ScoreTick(pl.start.0 + n.at_ticks);
         if at >= pl.end {
             out.dropped_notes = true;
             continue;
+        }
+        if cur_onset != Some(at.0) {
+            if cur_count > 0 {
+                prev_center = Some(cur_sum / cur_count as f64);
+                cur_sum = 0.0;
+                cur_count = 0;
+            }
+            cur_onset = Some(at.0);
         }
         let mut n = n.clone();
         n.at_ticks = at.0;
@@ -638,14 +700,27 @@ pub(crate) fn place(pat: &PatternVal, pl: &Placement) -> Placed {
             accidental,
             octave,
             shift_st,
+            voicing,
         } = n.pitch
         {
             match pl.spine.chord_at(pl.part, at) {
                 Some(chord) => {
-                    n.pitch = PitchSpec::Midi(
-                        degree_midi(chord, pl.spine.key_at(at), degree, accidental, octave)
-                            + shift_st,
-                    )
+                    let raw = degree_midi(chord, pl.spine.key_at(at), degree, accidental, octave)
+                        + shift_st;
+                    let folded = match voicing.or(pl.voicing) {
+                        Some(DegreeVoicing::Window { low, high }) => {
+                            fold_to_window(raw, low, high)
+                        }
+                        Some(DegreeVoicing::Closest { center, low, high }) => {
+                            let target = prev_center.unwrap_or(center);
+                            let p = fold_closest(raw, target, low, high);
+                            cur_sum += p;
+                            cur_count += 1;
+                            p
+                        }
+                        None => raw,
+                    };
+                    n.pitch = PitchSpec::Midi(folded);
                 }
                 None => {
                     out.chordless.push(at);
@@ -712,17 +787,17 @@ fn build_events(pl: &Placement, out: &mut Placed) {
     let onsets: BTreeSet<i64> = notes.iter().map(|n| n.at_ticks).collect();
     let end_of = |n: &PatternNote| n.at_ticks + n.dur_ticks.max(1);
     let rings = |n: &PatternNote| n.tie && !onsets.contains(&end_of(n));
-    let mut groups: BTreeMap<(i64, u64, bool), Vec<usize>> = BTreeMap::new();
+    let mut groups: BTreeMap<(i64, u64, i64, bool), Vec<usize>> = BTreeMap::new();
     for (i, n) in notes.iter().enumerate() {
         groups
-            .entry((n.at_ticks, n.voicing_group, rings(n)))
+            .entry((n.at_ticks, n.voicing_group, n.dur_ticks.max(1), rings(n)))
             .or_default()
             .push(i);
     }
     let mut built: Vec<Built> = Vec::new();
     let mut ordinal = 0u32;
     let mut last_at: Option<i64> = None;
-    for ((at, _, ring), members) in groups {
+    for ((at, _, _, ring), members) in groups {
         if last_at == Some(at) {
             ordinal += 1;
         } else {

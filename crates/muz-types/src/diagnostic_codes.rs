@@ -299,6 +299,8 @@ diagnostic_codes! {
     W0367 Warning "part could not be performed",
     W0368 Warning "vocal preview unavailable",
     W0369 Warning "notes a sampled instrument does not answer",
+    W0370 Warning "multiple vibrato modifiers target the same notes",
+    W0371 Warning "simultaneous same-pitch notes with different durations",
 }
 
 /// Codes that are no longer raised. They stay reserved so they are never

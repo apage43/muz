@@ -6,7 +6,7 @@
 
 use super::errors::EvalErrorKind;
 use super::{DimHint, Evaluator, Value};
-use crate::perf_meta::{ArgUnit, PerformModifier};
+use crate::perf_meta::{ArgUnit, PerformModifier, SwingAnchor};
 use muz_types::{CANONICAL_PPQ, StrumDirection};
 use std::collections::BTreeMap;
 
@@ -548,6 +548,90 @@ impl Evaluator {
         Ok(Self::modifier_arg(&[], named, None, &names))
     }
 
+    /// Parses a note-class filter argument: a single string (`"mute"`) or a list of strings
+    /// (`["mute", "ghost"]`).
+    pub(super) fn modifier_classes(
+        &mut self,
+        callee: &str,
+        arg_name: &str,
+        value: &Value,
+    ) -> Result<Vec<String>, String> {
+        match value {
+            Value::Null => Ok(Vec::new()),
+            Value::Str(s) => Ok(vec![s.clone()]),
+            Value::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    match item {
+                        Value::Str(s) => out.push(s.clone()),
+                        other => {
+                            return self.fail(EvalErrorKind::ArgumentType {
+                                callee: callee.to_owned(),
+                                name: arg_name.to_owned(),
+                                expected: "a note-class name or list of names",
+                                found: other.type_name(),
+                            });
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            other => self.fail(EvalErrorKind::ArgumentType {
+                callee: callee.to_owned(),
+                name: arg_name.to_owned(),
+                expected: "a note-class name or list of names",
+                found: other.type_name(),
+            }),
+        }
+    }
+
+    /// Wraps a modifier, list of modifiers, or performance function with `except` / `only`
+    /// note-class filters (`exempt(mod, ["mute", "ghost"])`, `only(mod, "sustained")`).
+    pub(super) fn wrap_modifier_filter(
+        &mut self,
+        callee: &str,
+        target: Value,
+        except: Vec<String>,
+        only: Vec<String>,
+    ) -> Result<Value, String> {
+        if except.is_empty() && only.is_empty() {
+            return Ok(target);
+        }
+        match target {
+            Value::Modifier(m) => Ok(Value::Modifier(PerformModifier::Filtered {
+                modifier: Box::new(m),
+                except,
+                only,
+            })),
+            Value::Closure(cl) => {
+                let lowered = self.lower_perform_fn(callee, &cl, muz_types::ByteSpan::default())?;
+                Ok(Value::Modifier(PerformModifier::Filtered {
+                    modifier: Box::new(PerformModifier::Function(Box::new(lowered))),
+                    except,
+                    only,
+                }))
+            }
+            Value::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    out.push(self.wrap_modifier_filter(
+                        callee,
+                        item.clone(),
+                        except.clone(),
+                        only.clone(),
+                    )?);
+                }
+                Ok(Value::list(out))
+            }
+            other => self.fail(EvalErrorKind::ArgumentType {
+                callee: callee.to_owned(),
+                name: "modifier".to_owned(),
+                expected: "a modifier, list of modifiers, or function",
+                found: other.type_name(),
+            }),
+        }
+    }
+
     pub(super) fn build_modifier(
         &mut self,
         name: &str,
@@ -600,28 +684,57 @@ impl Evaluator {
                     1.0,
                 )? as u64,
             },
-            "swing" => PerformModifier::Swing {
-                ratio: self.modifier_value(
+            "swing" => {
+                let anchor = match Self::modifier_arg(pos, named, None, &["anchor"]) {
+                    None => SwingAnchor::Bar,
+                    Some((arg_name, val)) => match val.as_str() {
+                        Some("bar") => SwingAnchor::Bar,
+                        Some("section") => SwingAnchor::Section,
+                        Some("beat" | "piece" | "global") => SwingAnchor::Beat,
+                        _ => {
+                            return self.fail(EvalErrorKind::ArgumentType {
+                                callee: n.to_owned(),
+                                name: arg_name.to_owned(),
+                                expected: "`\"bar\"`, `\"section\"`, or `\"beat\"`",
+                                found: val.type_name(),
+                            });
+                        }
+                    },
+                };
+                let phase_beats = self.modifier_value(
                     n,
                     pos,
                     named,
-                    Some(0),
-                    &["ratio", "amount"],
-                    LEVEL,
-                    0.6,
-                )?,
-                // Ranges the performance layer cannot honour are rejected by
-                // `PerformModifier::check`, never clamped here.
-                grid_beats: self.modifier_value(
-                    n,
-                    pos,
-                    named,
-                    Some(1),
-                    &["grid"],
+                    None,
+                    &["phase"],
                     Arg::Beats,
-                    0.5,
-                )?,
-            },
+                    0.0,
+                )?;
+                PerformModifier::Swing {
+                    ratio: self.modifier_value(
+                        n,
+                        pos,
+                        named,
+                        Some(0),
+                        &["ratio", "amount"],
+                        LEVEL,
+                        0.6,
+                    )?,
+                    // Ranges the performance layer cannot honour are rejected by
+                    // `PerformModifier::check`, never clamped here.
+                    grid_beats: self.modifier_value(
+                        n,
+                        pos,
+                        named,
+                        Some(1),
+                        &["grid"],
+                        Arg::Beats,
+                        0.5,
+                    )?,
+                    anchor,
+                    phase_beats,
+                }
+            }
             "groove" => PerformModifier::Groove {
                 timing_offsets_s: self.modifier_list(
                     n,
@@ -853,6 +966,23 @@ impl Evaluator {
                     as f32,
             },
             other => unreachable!("`{other}` is listed in MODIFIER_NAMES"),
+        };
+        let except = match named.get("except") {
+            Some(v) => self.modifier_classes(n, "except", v)?,
+            None => Vec::new(),
+        };
+        let only = match named.get("only") {
+            Some(v) => self.modifier_classes(n, "only", v)?,
+            None => Vec::new(),
+        };
+        let modifier = if !except.is_empty() || !only.is_empty() {
+            PerformModifier::Filtered {
+                modifier: Box::new(modifier),
+                except,
+                only,
+            }
+        } else {
+            modifier
         };
         // What the performance layer cannot honour as written (a zero grid,
         // a negative time) is an error here too, never clamped.

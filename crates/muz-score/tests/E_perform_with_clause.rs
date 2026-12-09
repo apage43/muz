@@ -144,7 +144,9 @@ fn well_formed_clauses_still_compile() {
     }));
     assert!(scopes[0].modifiers.contains(&PerformModifier::Swing {
         ratio: 0.6,
-        grid_beats: 0.5
+        grid_beats: 0.5,
+        anchor: muz_score::SwingAnchor::Bar,
+        phase_beats: 0.0,
     }));
 }
 

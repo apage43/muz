@@ -2320,6 +2320,7 @@ case vibrato_vibrato
   gesture 9.706060606060621 PitchBend { semitones: -0.21213204 }
   gesture 9.728787878787895 PitchBend { semitones: 1.596517e-13 }
   gesture 9.75 PitchBend { semitones: 0.0 }
+  warning StackedVibrato { tone_id: DefId(1), count: 20 }
 case everything
   tone 15045865025723770865 v17070418863034873134 [0..960000] on=0.0 off=0.0051 p=60.0 vel=0.10861258 tie=None
   tone 17228040548585750252 v18164030272569992670 [0..960000] on=0.0 off=0.0051 p=64.0 vel=0.10181935 tie=Some((15045865025723770865, 0.04))

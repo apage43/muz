@@ -773,6 +773,21 @@ pub enum PerformWarning {
         explicit_tail: bool,
     },
     StringPlan { tone_id: DefId, warning: StringPlanWarning },
+    /// Multiple `vibrato` modifiers targeted the same note(s), which produces
+    /// interleaved pitch-bend streams.
+    StackedVibrato {
+        tone_id: DefId,
+        count: usize,
+    },
+    /// Two simultaneous notes of the same pitch with different durations had to stay
+    /// voiced independently (e.g. distinct articulation or tie dependency), so a
+    /// pitch-keyed backend may cut off the longer sustain on the shorter note-off.
+    SamePitchOverlap {
+        shorter_tone_id: DefId,
+        longer_tone_id: DefId,
+        pitch_midi: f64,
+        at_s: f64,
+    },
 }
 
 impl PerformWarning {
@@ -789,6 +804,8 @@ impl PerformWarning {
                 warning: StringPlanWarning::ComfortableReach { .. },
                 ..
             } => DiagCode::W0356,
+            Self::StackedVibrato { .. } => DiagCode::W0370,
+            Self::SamePitchOverlap { .. } => DiagCode::W0371,
             Self::InClause { warning, .. } => warning.code(),
         }
     }
@@ -818,6 +835,21 @@ impl std::fmt::Display for PerformWarning {
                 crate::DEFAULT_MAX_VOICES
             ),
             Self::InClause { warning, .. } => warning.fmt(f),
+            Self::StackedVibrato { count, .. } => write!(
+                f,
+                "multiple `vibrato` modifiers target the same {count} note{}, producing \
+                 interleaved pitch-bend streams",
+                if *count == 1 { "" } else { "s" }
+            ),
+            Self::SamePitchOverlap {
+                pitch_midi, at_s, ..
+            } => write!(
+                f,
+                "simultaneous {} notes at {at_s:.3} s have different durations; the shorter \
+                 note-off may cut off the longer sustain on pitch-keyed instruments (tag with \
+                 `\"allow_overlap\"` to silence)",
+                pitch_name(*pitch_midi)
+            ),
             Self::StringPlan { warning, .. } => match warning {
                 StringPlanWarning::BowBudget { budget_s } => write!(
                     f,
@@ -1648,8 +1680,19 @@ fn lower_modifiers_located(
                     ops.push(builtin::humanize_velocity(*velocity, seed.wrapping_add(17)));
                 }
             }
-            PerformModifier::Swing { ratio, grid_beats } => {
-                ops.push(builtin::swing(*ratio, builtin::grid_ticks(*grid_beats)))
+            PerformModifier::Swing {
+                ratio,
+                grid_beats,
+                anchor,
+                phase_beats,
+            } => {
+                let phase_ticks = (*phase_beats * muz_types::CANONICAL_PPQ as f64).round() as i64;
+                ops.push(builtin::swing_anchored(
+                    *ratio,
+                    builtin::grid_ticks(*grid_beats),
+                    *anchor,
+                    phase_ticks,
+                ));
             }
             PerformModifier::Displace { offset_s } => ops.push(builtin::displace(*offset_s)),
             PerformModifier::Rubato {
@@ -1736,6 +1779,31 @@ fn lower_modifiers_located(
             PerformModifier::Function(f) => {
                 ops.push(builtin::user_fn(f).map_err(|e| (Some(index), PerformError::Modifier(e)))?)
             }
+            PerformModifier::Filtered { modifier, .. } => {
+                let inner = lower_modifiers_located(
+                    std::slice::from_ref(modifier.as_ref()),
+                    ordinal,
+                    suppress_pitch_bend_vibrato,
+                )
+                .map_err(|(_, e)| (Some(index), e))?;
+                // Rebase const pool indices if inner added constants.
+                let base = consts.len() as u32;
+                consts.extend(inner.consts);
+                for mut op in inner.ops {
+                    if base > 0 {
+                        if let PerformOp::Kernel(ref mut k) = op {
+                            for block in [&mut k.init, &mut k.row, &mut k.finish] {
+                                for insn in block.iter_mut() {
+                                    if let Insn::ConstAt { pool, .. } = insn {
+                                        pool.start += base;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ops.push(op);
+                }
+            }
         }
         origins.resize(origins.len() + (ops.len() - lowered_from), index);
     }
@@ -1789,6 +1857,217 @@ pub fn apply_part_performance(
     apply_part_performance_with(tones, perf, part_id, spine, false)
 }
 
+/// Canonicalizes a note-class name for modifier `except` / `only` matching.
+fn canonical_note_class(raw: &str) -> &str {
+    match raw {
+        "mutes" | "muted" => "mute",
+        "ghosts" => "ghost",
+        "graces" => "grace",
+        "releases" => "release",
+        other => other,
+    }
+}
+
+/// Whether `meta` matches a note-class token (via `meta.tags` or `+`-separated
+/// `meta.articulation` tokens, case-insensitively with common plural aliases).
+fn tone_matches_class(meta: Option<&TonePerformanceMeta>, class: &str) -> bool {
+    let Some(meta) = meta else {
+        return false;
+    };
+    let lower = class.to_ascii_lowercase();
+    let target = canonical_note_class(lower.as_str());
+    if meta.tags.iter().any(|t| {
+        let tl = t.to_ascii_lowercase();
+        canonical_note_class(tl.as_str()) == target
+    }) {
+        return true;
+    }
+    if let Some(art) = &meta.articulation {
+        for tok in art.split('+') {
+            let base = tok.split('(').next().unwrap_or(tok).trim().to_ascii_lowercase();
+            if canonical_note_class(base.as_str()) == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a tone passes a [`PerformModifier::Filtered`] `except` / `only` predicate.
+fn tone_passes_filter(
+    meta: Option<&TonePerformanceMeta>,
+    except: &[String],
+    only: &[String],
+) -> bool {
+    if except.iter().any(|c| tone_matches_class(meta, c)) {
+        return false;
+    }
+    if !only.is_empty() && !only.iter().any(|c| tone_matches_class(meta, c)) {
+        return false;
+    }
+    true
+}
+
+/// Whether `m` (possibly nested inside `Filtered`) is a `Vibrato` modifier.
+fn is_vibrato_modifier(m: &PerformModifier) -> bool {
+    match m {
+        PerformModifier::Vibrato { .. } => true,
+        PerformModifier::Filtered { modifier, .. } => is_vibrato_modifier(modifier),
+        _ => false,
+    }
+}
+
+/// Executes a slice of modifiers in written order, supporting per-modifier [`PerformModifier::Filtered`]
+/// note-class exemptions/inclusions and tracking overlapping `vibrato` targets across clauses.
+#[allow(clippy::too_many_arguments)]
+fn execute_modifier_slice(
+    tones: &mut Vec<PerformedTone>,
+    modifiers: &[PerformModifier],
+    ordinal_base: u64,
+    scope: Option<usize>,
+    tone_meta: &BTreeMap<DefId, TonePerformanceMeta>,
+    clock: &PartClock<'_>,
+    outcome: &mut PerformanceOutcome,
+    string_targeted: bool,
+    vibrato_tones: &mut std::collections::BTreeSet<DefId>,
+) -> Result<(), (Option<usize>, PerformError)> {
+    let has_filtered = modifiers
+        .iter()
+        .any(|m| matches!(m, PerformModifier::Filtered { .. }));
+    if !has_filtered {
+        for (idx, m) in modifiers.iter().enumerate() {
+            if is_vibrato_modifier(m) && !tones.is_empty() {
+                let mut first_overlap = None;
+                let mut overlap_count = 0usize;
+                for t in tones.iter() {
+                    if !vibrato_tones.insert(t.tone_id) {
+                        if first_overlap.is_none() {
+                            first_overlap = Some(t.tone_id);
+                        }
+                        overlap_count += 1;
+                    }
+                }
+                if let Some(tone_id) = first_overlap {
+                    let w = PerformWarning::StackedVibrato {
+                        tone_id,
+                        count: overlap_count,
+                    };
+                    outcome.warnings.push(match scope {
+                        Some(s) => PerformWarning::InClause {
+                            scope: s,
+                            modifier: Some(idx),
+                            warning: Box::new(w),
+                        },
+                        None => w,
+                    });
+                }
+            }
+        }
+        let program = lower_modifiers_located(modifiers, ordinal_base, string_targeted)?;
+        if program.ops.is_empty() {
+            return Ok(());
+        }
+        return program.execute_located(tones, clock, outcome, scope);
+    }
+
+    for (idx, m) in modifiers.iter().enumerate() {
+        let ordinal = ordinal_base + idx as u64;
+        execute_single_modifier(
+            tones,
+            m,
+            ordinal,
+            idx,
+            scope,
+            tone_meta,
+            clock,
+            outcome,
+            string_targeted,
+            vibrato_tones,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_single_modifier(
+    tones: &mut Vec<PerformedTone>,
+    m: &PerformModifier,
+    ordinal: u64,
+    mod_index: usize,
+    scope: Option<usize>,
+    tone_meta: &BTreeMap<DefId, TonePerformanceMeta>,
+    clock: &PartClock<'_>,
+    outcome: &mut PerformanceOutcome,
+    string_targeted: bool,
+    vibrato_tones: &mut std::collections::BTreeSet<DefId>,
+) -> Result<(), (Option<usize>, PerformError)> {
+    if let PerformModifier::Filtered {
+        modifier,
+        except,
+        only,
+    } = m
+    {
+        // Validate the modifier even when zero tones match so bad arguments always fail.
+        modifier
+            .check()
+            .map_err(|e| (Some(mod_index), PerformError::Modifier(e)))?;
+        let (mut matched, exempted): (Vec<_>, Vec<_>) = std::mem::take(tones)
+            .into_iter()
+            .partition(|t| tone_passes_filter(tone_meta.get(&t.tone_id), except, only));
+        execute_single_modifier(
+            &mut matched,
+            modifier,
+            ordinal,
+            mod_index,
+            scope,
+            tone_meta,
+            clock,
+            outcome,
+            string_targeted,
+            vibrato_tones,
+        )?;
+        matched.extend(exempted);
+        matched.sort_by(|a, b| a.onset.0.total_cmp(&b.onset.0));
+        *tones = matched;
+        return Ok(());
+    }
+    if matches!(m, PerformModifier::Vibrato { .. }) && !tones.is_empty() {
+        let mut first_overlap = None;
+        let mut overlap_count = 0usize;
+        for t in tones.iter() {
+            if !vibrato_tones.insert(t.tone_id) {
+                if first_overlap.is_none() {
+                    first_overlap = Some(t.tone_id);
+                }
+                overlap_count += 1;
+            }
+        }
+        if let Some(tone_id) = first_overlap {
+            let w = PerformWarning::StackedVibrato {
+                tone_id,
+                count: overlap_count,
+            };
+            outcome.warnings.push(match scope {
+                Some(s) => PerformWarning::InClause {
+                    scope: s,
+                    modifier: Some(mod_index),
+                    warning: Box::new(w),
+                },
+                None => w,
+            });
+        }
+    }
+    let mut program = lower_modifiers_located(std::slice::from_ref(m), ordinal, string_targeted)
+        .map_err(|(_, e)| (Some(mod_index), e))?;
+    program.origins.fill(mod_index);
+    if program.ops.is_empty() {
+        return Ok(());
+    }
+    program
+        .execute_located(tones, clock, outcome, scope)
+        .map_err(|(_, e)| (Some(mod_index), e))
+}
+
 pub fn apply_part_performance_with(
     tones: &mut Vec<PerformedTone>,
     perf: &PartPerformanceData,
@@ -1798,18 +2077,7 @@ pub fn apply_part_performance_with(
 ) -> Result<PerformanceOutcome, PerformError> {
     let clock = PartClock::new(spine, part_id);
     let mut outcome = PerformanceOutcome::default();
-    let mut perform = |tones: &mut Vec<PerformedTone>,
-                       modifiers: &[PerformModifier],
-                       ordinal_base: u64,
-                       scope: Option<usize>|
-     -> Result<(), (Option<usize>, PerformError)> {
-        let program =
-            lower_modifiers_located(modifiers, ordinal_base, string_targeted)?;
-        if program.ops.is_empty() {
-            return Ok(());
-        }
-        program.execute_located(tones, &clock, &mut outcome, scope)
-    };
+    let mut vibrato_tones: std::collections::BTreeSet<DefId> = std::collections::BTreeSet::new();
 
     // Tones no scope has taken yet, and the tones each scope has produced so far (in scope
     // order). A nested scope's output goes on to its parent, with the parent's own tones.
@@ -1829,18 +2097,38 @@ pub fn apply_part_performance_with(
             .map(|(_, t)| t)
             .chain(own)
             .collect();
-        perform(&mut scoped, &scope.modifiers, 0, Some(index)).map_err(|(modifier, error)| {
-            PerformError::InClause {
-                scope: index,
-                modifier,
-                error: Box::new(error),
-            }
+        execute_modifier_slice(
+            &mut scoped,
+            &scope.modifiers,
+            0,
+            Some(index),
+            &perf.tone_meta,
+            &clock,
+            &mut outcome,
+            string_targeted,
+            &mut vibrato_tones,
+        )
+        .map_err(|(modifier, error)| PerformError::InClause {
+            scope: index,
+            modifier,
+            error: Box::new(error),
         })?;
         produced.extend(scoped.into_iter().map(|t| (scope.parent, t)));
     }
     tones.extend(produced.into_iter().map(|(_, t)| t));
     tones.append(&mut pending);
-    perform(tones, &perf.modifiers, PART_WIDE_ORDINAL, None).map_err(|(_, e)| e)?;
+    execute_modifier_slice(
+        tones,
+        &perf.modifiers,
+        PART_WIDE_ORDINAL,
+        None,
+        &perf.tone_meta,
+        &clock,
+        &mut outcome,
+        string_targeted,
+        &mut vibrato_tones,
+    )
+    .map_err(|(_, e)| e)?;
 
     let extra_gestures = &mut outcome.extra_gestures;
 

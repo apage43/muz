@@ -66,6 +66,8 @@ fn every_modifier() -> Vec<PerformModifier> {
         PerformModifier::Swing {
             ratio: 0.6,
             grid_beats: 0.5,
+            anchor: muz_score::SwingAnchor::Bar,
+            phase_beats: 0.0,
         },
         PerformModifier::Groove {
             timing_offsets_s: vec![0.0, 0.01],

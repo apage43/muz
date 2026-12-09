@@ -41,6 +41,19 @@ impl ExpressCurve {
     }
 }
 
+/// What grid origin [`PerformModifier::Swing`] measures pair phase from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SwingAnchor {
+    /// Reset the swing pair grid at every bar line (default).
+    #[default]
+    Bar,
+    /// Measure swing pair phase continuously from the start of the section
+    /// (does not reset across odd-meter bar lines such as `7/8`).
+    Section,
+    /// Measure swing pair phase from the continuous beat grid starting at tick 0.
+    Beat,
+}
+
 /// High-level performance modifier declared via `with ...` or `.with(...)` and executed by `muz-perform`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PerformModifier {
@@ -59,6 +72,10 @@ pub enum PerformModifier {
     Swing {
         ratio: f64,
         grid_beats: f64,
+        #[serde(default)]
+        anchor: SwingAnchor,
+        #[serde(default)]
+        phase_beats: f64,
     },
     Groove {
         timing_offsets_s: Vec<f64>,
@@ -112,6 +129,15 @@ pub enum PerformModifier {
     },
     /// A pure `.mz` function written in `with` position, lowered for the performance layer.
     Function(Box<crate::perform_fn::PerformFn>),
+    /// Applies `modifier` only to tones matching `only` (if non-empty) and NOT matching
+    /// any note class / tag / articulation token in `except`.
+    Filtered {
+        modifier: Box<PerformModifier>,
+        #[serde(default)]
+        except: Vec<String>,
+        #[serde(default)]
+        only: Vec<String>,
+    },
 }
 
 /// Why a `with` item or a modifier constructor call was rejected.
@@ -280,6 +306,7 @@ impl PerformModifier {
             Self::AccentBarStart { .. } => "accent_bar_start",
             Self::SmoothVelocity { .. } => "smooth_velocity",
             Self::Function(_) => "fn",
+            Self::Filtered { modifier, .. } => modifier.name(),
         }
     }
 
@@ -315,9 +342,15 @@ impl PerformModifier {
                 seconds("time", *timing_s, 0.0, ANY)?;
                 within("vel", f64::from(*velocity), 0.0, 1.0)
             }
-            Self::Swing { ratio, grid_beats } => {
+            Self::Swing {
+                ratio,
+                grid_beats,
+                phase_beats,
+                ..
+            } => {
                 within("ratio", *ratio, 0.0, 1.0)?;
-                beats("grid", *grid_beats, MIN_GRID_BEATS, ANY)
+                beats("grid", *grid_beats, MIN_GRID_BEATS, ANY)?;
+                beats("phase", *phase_beats, -ANY, ANY)
             }
             Self::Groove {
                 timing_offsets_s,
@@ -408,6 +441,7 @@ impl PerformModifier {
             Self::Function(f) => f
                 .check()
                 .map_err(|reason| ModifierError::InvalidFunction { reason }),
+            Self::Filtered { modifier, .. } => modifier.check(),
         }
     }
 }
@@ -892,6 +926,41 @@ impl PartPerformanceData {
         }
     }
 
+    /// Attaches part-wide default modifiers as an outer scope around every tone of the
+    /// part (wrapping any existing root scopes and capturing any unscoped tones).
+    pub fn push_part_wide_scope(
+        &mut self,
+        span: TickSpan,
+        events: &[crate::ScoreEvent],
+        modifiers: Vec<PerformModifier>,
+        source: crate::eval::ModifierSource,
+    ) {
+        if modifiers.is_empty() {
+            return;
+        }
+        let all_tones = event_tones(events);
+        if all_tones.is_empty() {
+            return;
+        }
+        let parent_index = self.scopes.len();
+        let mut covered: BTreeSet<DefId> = BTreeSet::new();
+        for scope in &mut self.scopes {
+            covered.extend(scope.tones.iter().copied());
+            if scope.parent.is_none() {
+                scope.parent = Some(parent_index);
+            }
+        }
+        let unscoped: BTreeSet<DefId> = all_tones.difference(&covered).copied().collect();
+        self.scopes.push(ModifierScope {
+            span,
+            tones: unscoped,
+            modifiers,
+            file: source.file,
+            item_spans: source.item_spans,
+            parent: None,
+        });
+    }
+
     /// The source that wrote `tone`, if it is a written note. A later source wins, as an
     /// override replaces earlier notes.
     pub fn source_of(&self, tone: DefId) -> Option<&NoteSource> {
@@ -944,12 +1013,12 @@ pub fn articulation_effect(name: &str) -> (f32, f32, Option<u8>) {
         "loure" | "portato" => (0.92, 1.0, None),
         "detache" => (0.90, 1.0, None),
         "martele" => (0.76, 1.10, None),
-        "marcato" => (0.75, 1.18, None),
+        "marcato" => (0.84, 1.12, None),
         "tremolo" => (0.98, 1.0, None),
         "col_legno" | "clb" => (0.38, 1.0, None),
         "clt" => (0.90, 0.85, None),
         "palm_mute" | "pm" => (0.55, 0.92, None),
-        "pizz" | "pizzicato" => (0.50, 0.95, None),
+        "pizz" | "pizzicato" => (0.90, 0.95, None),
         "snap" | "snap_pizz" | "bartok" => (0.45, 1.15, None),
         "lh_pizz" => (0.50, 0.92, None),
         "retake" => (0.85, 1.0, None),

@@ -56,7 +56,19 @@ fn release_notes(pattern, dur = 0.15beats, vel_scale = 0.75) {
 fn humanize_tight() = humanize(time = 3ms, vel = 4%)
 fn humanize_live() = humanize(time = 7ms, vel = 9%)
 fn pocket_groove(offset: Time = 7ms) = pocket(offset = offset)
-fn groove_swing(amount: Ratio = 54%) = swing(amount)
+fn groove_swing(amount: Ratio = 54%, grid = 0.5beats, anchor = "bar", phase = 0beats) = swing(
+  amount,
+  grid = grid,
+  anchor = anchor,
+  phase = phase
+)
+fn swing_section(amount: Ratio = 56%, grid = 0.5beats, phase = 0beats) = swing(
+  amount,
+  grid = grid,
+  anchor = "section",
+  phase = phase
+)
+fn gate_pitched(length: Ratio = 92%) = gate(length, except = ["mute", "ghost"])
 fn strum_down(spread_t: Time = 6ms) = strum(down spread_t)
 fn strum_up(spread_t: Time = 7ms) = strum(up spread_t)
 fn legato_feel(length: Ratio = 96%) = gate(length)

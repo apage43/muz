@@ -268,6 +268,7 @@ pub(crate) struct BodySite<'a> {
     pub meter: Meter,
     pub scope: &'a str,
     pub place: &'a str,
+    pub voicing: Option<crate::score_lower::DegreeVoicing>,
 }
 
 /// Hash of everything a body lowering reads (see [`BodyMemo::key`]).
@@ -664,6 +665,21 @@ impl BodyMemo {
         )
             .hash(&mut h);
         (if *plain { 0 } else { eval.next_group_id }).hash(&mut h);
+        match site.voicing {
+            None => 0u8.hash(&mut h),
+            Some(crate::score_lower::DegreeVoicing::Window { low, high }) => {
+                (1u8, low.to_bits(), high.to_bits()).hash(&mut h);
+            }
+            Some(crate::score_lower::DegreeVoicing::Closest { center, low, high }) => {
+                (
+                    2u8,
+                    center.to_bits(),
+                    low.map(f64::to_bits),
+                    high.map(f64::to_bits),
+                )
+                    .hash(&mut h);
+            }
+        }
         self.env.hash(&mut h);
         Some((BodyKey(h.finish()), reads.note_spans.clone()))
     }

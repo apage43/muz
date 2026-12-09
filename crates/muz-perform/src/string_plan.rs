@@ -918,14 +918,18 @@ pub fn plan_string_performance(
 }
 
 fn find_vibrato_modifier(modifiers: &[PerformModifier]) -> Option<(f64, f64, f64)> {
-    modifiers.iter().rev().find_map(|m| match *m {
-        PerformModifier::Vibrato {
-            rate_hz,
-            depth_cents,
-            delay_s,
-        } => Some((rate_hz, depth_cents, delay_s)),
-        _ => None,
-    })
+    fn extract(m: &PerformModifier) -> Option<(f64, f64, f64)> {
+        match m {
+            PerformModifier::Vibrato {
+                rate_hz,
+                depth_cents,
+                delay_s,
+            } => Some((*rate_hz, *depth_cents, *delay_s)),
+            PerformModifier::Filtered { modifier, .. } => extract(modifier),
+            _ => None,
+        }
+    }
+    modifiers.iter().rev().find_map(extract)
 }
 
 fn emit_unified_string_vibrato(
@@ -936,8 +940,17 @@ fn emit_unified_string_vibrato(
 ) {
     let part_vib = find_vibrato_modifier(&perf.modifiers);
     let mut tone_scope_vib: BTreeMap<DefId, (f64, f64, f64)> = BTreeMap::new();
-    for scope in &perf.scopes {
-        if let Some(vib) = find_vibrato_modifier(&scope.modifiers) {
+    for (idx, scope) in perf.scopes.iter().enumerate() {
+        let mut cur = Some(idx);
+        let mut vib = None;
+        while let Some(s_idx) = cur {
+            let s = &perf.scopes[s_idx];
+            if let Some(found) = find_vibrato_modifier(&s.modifiers) {
+                vib = Some(found);
+            }
+            cur = s.parent;
+        }
+        if let Some(vib) = vib {
             for &tid in &scope.tones {
                 tone_scope_vib.insert(tid, vib);
             }

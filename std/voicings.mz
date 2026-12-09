@@ -98,6 +98,19 @@ fn invert(pattern, steps = 1) {
   })
 }
 
+// Fold chord-degree (`^n_o`) or absolute-pitch voicings by octaves into `[low, high]`.
+// For degree patterns, folding runs at placement time after chord resolution.
+fn fold_window(pattern, low = C3, high = C5) = pattern.in_range(low, high)
+
+// Smoothly voice-lead chord-degree (`^n_o`) or absolute-pitch voicings by octaves
+// minimizing leap distance from the previous chord's centroid (starting near `center`,
+// optionally clamped within `[low, high]`).
+fn closest_voicing(pattern, center = C4, low = null, high = null) = pattern.closest_voicing(
+  center,
+  low,
+  high
+)
+
 // Smoothly fold every chord tone into the target pitch window `[low, high]`
 // minimizing leap distance to `center`.
 fn voicelead(pattern, low = 48, high = 72, center = 60) {

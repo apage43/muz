@@ -418,14 +418,20 @@ fn modifier_cases() -> Vec<(String, Vec<PerformModifier>)> {
         PerformModifier::Swing {
             ratio: 0.66,
             grid_beats: 0.5,
+            anchor: muz_score::SwingAnchor::Bar,
+            phase_beats: 0.0,
         },
         PerformModifier::Swing {
             ratio: 0.55,
             grid_beats: 0.25,
+            anchor: muz_score::SwingAnchor::Bar,
+            phase_beats: 0.0,
         },
         PerformModifier::Swing {
             ratio: 0.62,
             grid_beats: 1.0 / 3.0,
+            anchor: muz_score::SwingAnchor::Bar,
+            phase_beats: 0.0,
         },
         PerformModifier::Groove {
             timing_offsets_s: vec![0.01, -0.005, 0.02],

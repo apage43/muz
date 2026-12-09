@@ -584,6 +584,7 @@ impl PatternNote {
                 accidental,
                 octave,
                 shift_st,
+                ..
             } => {
                 key.unwrap_or(muz_types::KeySignature {
                     root: muz_types::PitchClass::C,
@@ -3796,6 +3797,87 @@ impl Evaluator {
                         .map(|n| n.to_record_in_key(self.unplaced_key()))
                         .collect(),
                 )),
+                "in_range" | "fold_octaves" => {
+                    let Some(low) = pos
+                        .first()
+                        .or_else(|| named.get("low"))
+                        .and_then(Value::as_pitch_midi)
+                    else {
+                        return self.fail(EvalErrorKind::MissingArgument {
+                            callee: format!("pattern.{method}"),
+                            name: "low".to_owned(),
+                        });
+                    };
+                    let Some(high) = pos
+                        .get(1)
+                        .or_else(|| named.get("high"))
+                        .and_then(Value::as_pitch_midi)
+                    else {
+                        return self.fail(EvalErrorKind::MissingArgument {
+                            callee: format!("pattern.{method}"),
+                            name: "high".to_owned(),
+                        });
+                    };
+                    let (low, high) = if low <= high { (low, high) } else { (high, low) };
+                    let spec = crate::score_lower::DegreeVoicing::Window { low, high };
+                    let mut p = (*p_rc).clone();
+                    for n in &mut p.notes {
+                        match &mut n.pitch {
+                            PitchSpec::Degree { voicing, .. } => *voicing = Some(spec),
+                            PitchSpec::Midi(m) => {
+                                *m = crate::score_lower::fold_to_window(*m, low, high);
+                            }
+                            PitchSpec::ChordDegree { .. } => {}
+                        }
+                    }
+                    Ok(Value::pattern(p))
+                }
+                "closest_voicing" | "voice_lead" => {
+                    let center = pos
+                        .first()
+                        .or_else(|| named.get("center"))
+                        .and_then(Value::as_pitch_midi)
+                        .unwrap_or(60.0);
+                    let low = pos
+                        .get(1)
+                        .or_else(|| named.get("low"))
+                        .and_then(Value::as_pitch_midi);
+                    let high = pos
+                        .get(2)
+                        .or_else(|| named.get("high"))
+                        .and_then(Value::as_pitch_midi);
+                    let spec = crate::score_lower::DegreeVoicing::Closest { center, low, high };
+                    let mut p = (*p_rc).clone();
+                    let mut prev_center = center;
+                    let mut cur_onset: Option<i64> = None;
+                    let mut cur_sum = 0.0_f64;
+                    let mut cur_count = 0usize;
+                    let mut order: Vec<usize> = (0..p.notes.len()).collect();
+                    order.sort_by_key(|&i| (p.notes[i].at_ticks, i));
+                    for idx in order {
+                        let at = p.notes[idx].at_ticks;
+                        if cur_onset != Some(at) {
+                            if cur_count > 0 {
+                                prev_center = cur_sum / cur_count as f64;
+                                cur_sum = 0.0;
+                                cur_count = 0;
+                            }
+                            cur_onset = Some(at);
+                        }
+                        match &mut p.notes[idx].pitch {
+                            PitchSpec::Degree { voicing, .. } => *voicing = Some(spec),
+                            PitchSpec::Midi(m) => {
+                                let folded =
+                                    crate::score_lower::fold_closest(*m, prev_center, low, high);
+                                *m = folded;
+                                cur_sum += folded;
+                                cur_count += 1;
+                            }
+                            PitchSpec::ChordDegree { .. } => {}
+                        }
+                    }
+                    Ok(Value::pattern(p))
+                }
                 other => Err(format!("pattern method `{other}` is not implemented")),
             },
             Value::Curve(c) => match method {
@@ -5460,6 +5542,10 @@ impl Evaluator {
                                 _ => continue,
                             };
                             let vg = self.alloc_group();
+                            let mut tags = vec![lane_name.clone()];
+                            if matches!(ch, 'g' | 'G') {
+                                tags.push(GHOST_TAG.to_owned());
+                            }
                             notes.push(PatternNote {
                                 source: None,
                                 at_ticks: i as i64 * step_ticks,
@@ -5468,7 +5554,7 @@ impl Evaluator {
                                 velocity: vel,
                                 gate: 0.9,
                                 vocal: VocalNoteMeta::default(),
-                                tags: vec![lane_name.clone()],
+                                tags,
                                 articulation: String::new(),
                                 glide_s: 0.0,
                                 slur: false,
@@ -6019,6 +6105,24 @@ impl Evaluator {
         // time in seconds, and `gate(72)` is not a gate of 72%.
         if MODIFIER_NAMES.contains(&name) {
             return self.build_modifier(name, &pos, &named).map(Value::Modifier);
+        }
+        if name == "exempt" || name == "only" {
+            let target = pos
+                .first()
+                .or_else(|| named.get("modifier"))
+                .cloned()
+                .ok_or_else(|| format!("`{name}` requires a modifier argument"))?;
+            let classes_val = pos
+                .get(1)
+                .or_else(|| named.get("classes"))
+                .or_else(|| named.get(if name == "exempt" { "except" } else { "only" }))
+                .ok_or_else(|| format!("`{name}` requires a note-class name or list of names"))?;
+            let classes = self.modifier_classes(name, "classes", classes_val)?;
+            return if name == "exempt" {
+                self.wrap_modifier_filter(name, target, classes, Vec::new())
+            } else {
+                self.wrap_modifier_filter(name, target, Vec::new(), classes)
+            };
         }
 
         // 7. First-class Device constructors (`fx`, `rack`, `kit`, `sampler.sfz`, `sampler.zones`, `plugin`, and every catalogue device)
@@ -8147,29 +8251,36 @@ impl Evaluator {
                             }
                             let mut at = cursor + idx as i64 * step_ticks;
                             let file = self.current_module.clone();
-                            let hit = |at: i64, dur: i64, velocity: f32, vg: u64| PatternNote {
-                                source: Some(muz_types::SourceLocation {
-                                    file: file.clone(),
-                                    span,
-                                }),
-                                at_ticks: at,
-                                dur_ticks: dur,
-                                pitch: PitchSpec::Midi(midi),
-                                velocity,
-                                gate: 0.9,
-                                vocal: VocalNoteMeta::default(),
-                                tags: vec![name.clone()],
-                                articulation: String::new(),
-                                glide_s: 0.0,
-                                slur: false,
-                                tie: false,
-                                express: BTreeMap::new(),
-                                meta: BTreeMap::new(),
-                                cc: Vec::new(),
-                                bend: None,
-                                ks: None,
-                                voicing_group: vg,
-                                scope: None,
+                            let is_ghost = step_kind == DrumStepKind::Ghost;
+                            let hit = |at: i64, dur: i64, velocity: f32, vg: u64| {
+                                let mut tags = vec![name.clone()];
+                                if is_ghost {
+                                    tags.push(GHOST_TAG.to_owned());
+                                }
+                                PatternNote {
+                                    source: Some(muz_types::SourceLocation {
+                                        file: file.clone(),
+                                        span,
+                                    }),
+                                    at_ticks: at,
+                                    dur_ticks: dur,
+                                    pitch: PitchSpec::Midi(midi),
+                                    velocity,
+                                    gate: 0.9,
+                                    vocal: VocalNoteMeta::default(),
+                                    tags,
+                                    articulation: String::new(),
+                                    glide_s: 0.0,
+                                    slur: false,
+                                    tie: false,
+                                    express: BTreeMap::new(),
+                                    meta: BTreeMap::new(),
+                                    cc: Vec::new(),
+                                    bend: None,
+                                    ks: None,
+                                    voicing_group: vg,
+                                    scope: None,
+                                }
                             };
                             if flam {
                                 // The grace stroke sounds a flam gap before the
@@ -8298,6 +8409,7 @@ impl Evaluator {
         let mut out = EvalNoteAnn {
             vel: default_vel,
             glide_s: 0.0,
+            glide_align: None,
             gate_scale: 1.0,
             articulations: Vec::new(),
             slur: false,
@@ -8347,7 +8459,10 @@ impl Evaluator {
                         None => frame.bind(expr.span, wrong("vel", "a number", value_kind(&v)))?,
                     }
                 }
-                NoteAnnotation::Glide { expr, .. } => {
+                NoteAnnotation::Glide { expr, align, .. } => {
+                    if let Some(a) = align {
+                        out.glide_align = Some(*a);
+                    }
                     let Some(v) = self.annotation_arg(expr, locals, frame)? else {
                         continue;
                     };
@@ -8602,6 +8717,7 @@ impl Evaluator {
                 accidental: *accidental,
                 octave: *octave,
                 shift_st: 0.0,
+                voicing: None,
             },
         };
         let file = self.current_module.clone();
@@ -8631,14 +8747,18 @@ impl Evaluator {
                 scope: None,
             };
         if pitches.iter().any(|p| p.to.is_some()) {
-            let half = (dur / 2).max(1);
+            let onset_aligned = pitches.iter().zip(tone_anns).any(|(gp, ann)| {
+                gp.align == muz_syntax::ast::GlideAlign::Onset
+                    || ann.glide_align == Some(muz_syntax::ast::GlideAlign::Onset)
+            });
+            let lead = if onset_aligned { 1 } else { (dur / 2).max(1) };
             let first_vg = self.alloc_group();
             let second_vg = self.alloc_group();
             for (gp, ann) in pitches.iter().zip(tone_anns) {
                 out.push(PatternNote {
                     gate: 1.0,
                     tie: true,
-                    ..note(spec(&gp.from), at, half, first_vg, ann, gp.span)
+                    ..note(spec(&gp.from), at, lead, first_vg, ann, gp.span)
                 });
             }
             for (gp, ann) in pitches.iter().zip(tone_anns) {
@@ -8657,8 +8777,8 @@ impl Evaluator {
                     ks: None,
                     ..note(
                         spec(target),
-                        at + half,
-                        (dur - half).max(1),
+                        at + lead,
+                        (dur - lead).max(1),
                         second_vg,
                         ann,
                         gp.span,
@@ -8672,9 +8792,10 @@ impl Evaluator {
         for (gp, ann) in pitches.iter().zip(tone_anns) {
             let mut n = note(spec(&gp.from), at, dur, vg, ann, gp.span);
             n.tie = gp.tie_next;
-            if is_mute {
+            if is_mute || matches!(gp.from, PitchAtom::Mute(_)) {
                 n.velocity *= 0.3;
                 n.gate = 0.15;
+                n.tags.push(MUTE_TAG.to_owned());
             }
             out.push(n);
         }
@@ -8708,6 +8829,7 @@ impl Evaluator {
 struct EvalNoteAnn {
     vel: f32,
     glide_s: f64,
+    glide_align: Option<muz_syntax::ast::GlideAlign>,
     gate_scale: f32,
     /// Every articulation written on the note, in order.
     articulations: Vec<String>,
@@ -8726,6 +8848,12 @@ pub const GRACE_TICKS: i64 = CANONICAL_PPQ / 8;
 
 /// Tag carried by every grace note, written (`c4:g`) or added by a drum `@flam`.
 pub const GRACE_TAG: &str = "grace";
+
+/// Tag carried by every percussive mute (`[:x]` or `x`) written in a `score` block.
+pub const MUTE_TAG: &str = "mute";
+
+/// Tag carried by every ghost hit (`g` / `G`) written in a `drums` block or `drums(...)`.
+pub const GHOST_TAG: &str = "ghost";
 
 /// How far before its hit the grace stroke of a drum `x@flam` sounds: 0.04
 /// beats, the default of `std/perform.mz`'s `flam` (at most half a step).

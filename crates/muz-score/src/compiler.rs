@@ -1594,6 +1594,77 @@ fn report_score_issues(
     }
 }
 
+/// Whether `p` is a part-wide defaults declaration (no `in <section>`, no pattern
+/// expression, no `score` or `drums` body, carrying part-wide `with` modifiers and/or
+/// `voicing` policy inherited by every `in <section>` declaration of the same part).
+fn is_part_defaults_decl(p: &PartDecl) -> bool {
+    p.section.is_none()
+        && p.pattern_expr.is_none()
+        && p.body.score.is_none()
+        && p.body.drums.is_none()
+        && (!p.body.modifiers.is_empty() || p.body.voicing.is_some())
+}
+
+/// Evaluates a duration expression in a `part` boundary option (`[spill = 2beats]`,
+/// `[pickup = 1beats]`) to non-negative score ticks.
+fn eval_part_boundary_ticks(
+    label: &str,
+    expr: &Expr,
+    mod_key: &str,
+    eval: &mut Evaluator,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<i64> {
+    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
+        Ok(v) => match v.as_ticks() {
+            Some(t) if t >= 0 => Some(t),
+            _ => {
+                diagnostics.push(Diagnostic {
+                    code: DiagCode::E0346,
+                    severity: DiagnosticSeverity::Error,
+                    file: mod_key.to_owned(),
+                    span: expr.span,
+                    message: format!("part `{label}` expects a non-negative duration in beats"),
+                });
+                None
+            }
+        },
+        Err(msg) => {
+            diagnostics.push(eval.error_diagnostic(DiagCode::E0303, mod_key, expr.span, msg));
+            None
+        }
+    }
+}
+
+/// Computes the effective placement span for a section with optional `[pickup = ...]` and
+/// `[spill]` / `[spill = ...]` boundary options.
+fn apply_part_boundary(
+    sec_span: TickSpan,
+    boundary: &muz_syntax::ast::PartBoundary,
+    pickup_ticks: i64,
+    spill_max_ticks: Option<i64>,
+    open_end: bool,
+    spine: &FormSpine,
+) -> TickSpan {
+    let start = ScoreTick((sec_span.start.0 - pickup_ticks).max(0));
+    let end = if open_end {
+        OPEN_END
+    } else if boundary.spill {
+        let last_end = spine.sections.last().map(|s| s.span.end);
+        let limit = if Some(sec_span.end) == last_end {
+            spine.tail_end_tick()
+        } else {
+            ScoreTick(form_end(spine))
+        };
+        match spill_max_ticks {
+            Some(max_t) => ScoreTick((sec_span.end.0 + max_t).min(limit.0)),
+            None => limit,
+        }
+    } else {
+        sec_span.end
+    };
+    TickSpan { start, end }
+}
+
 /// Lowers one part declaration. `ordinal` counts the earlier declarations of
 /// the same part; with the section occurrence it names each place for ids.
 #[allow(clippy::too_many_arguments)]
@@ -1604,6 +1675,7 @@ fn lower_part_decl(
     ordinal: usize,
     secs: &[SectionSpine],
     levels: &BTreeMap<String, u8>,
+    default_voicing: Option<score_lower::DegreeVoicing>,
     open_end: bool,
     spine: &FormSpine,
     eval: &mut Evaluator,
@@ -1612,8 +1684,25 @@ fn lower_part_decl(
 ) {
     let vm = part_kind_to_voice_mode(&p.kind);
     let level = section_level(p.section.as_ref());
+    let effective_voicing = p.body.voicing.or(default_voicing);
+    let pickup_ticks = p
+        .boundary
+        .pickup
+        .as_ref()
+        .and_then(|e| eval_part_boundary_ticks("pickup", e, mod_key, eval, diagnostics))
+        .unwrap_or(0);
+    let spill_max_ticks = p
+        .boundary
+        .spill_max
+        .as_ref()
+        .and_then(|e| eval_part_boundary_ticks("spill", e, mod_key, eval, diagnostics));
+    let crosses_boundary = p.boundary.spill || pickup_ticks > 0;
     // A more specific declaration of the same part owns its section occurrences.
-    let outranked = |tick: ScoreTick| {
+    // Notes intentionally spilled or picked up across a neighbor section boundary are kept.
+    let outranked = |tick: ScoreTick, home: TickSpan| {
+        if crosses_boundary && (tick < home.start || tick >= home.end) {
+            return false;
+        }
         section_id_at(spine, tick)
             .and_then(|id| levels.get(id))
             .is_some_and(|l| *l > level)
@@ -1637,11 +1726,20 @@ fn lower_part_decl(
             Ok(Value::Pattern(pat)) => {
                 // Where the pattern is placed: the start of every section
                 // occurrence the declaration owns, or once across the form.
-                let mut places: Vec<(TickSpan, String, String)> = Vec::new();
+                let mut places: Vec<(TickSpan, TickSpan, String, String)> = Vec::new();
                 if p.section.is_some() {
                     for sec in secs {
                         if !levels.get(&sec.id).is_some_and(|l| *l > level) {
+                            let span = apply_part_boundary(
+                                sec.span,
+                                &p.boundary,
+                                pickup_ticks,
+                                spill_max_ticks,
+                                open_end,
+                                spine,
+                            );
                             places.push((
+                                span,
                                 sec.span,
                                 format!("section `{}`", sec.id),
                                 format!("decl {ordinal} in {}", sec.id),
@@ -1651,12 +1749,21 @@ fn lower_part_decl(
                 } else if let (Some(first), Some(last)) =
                     (spine.sections.first(), spine.sections.last())
                 {
-                    let end = if open_end { OPEN_END } else { last.span.end };
+                    let home = TickSpan {
+                        start: first.span.start,
+                        end: if open_end { OPEN_END } else { last.span.end },
+                    };
+                    let span = apply_part_boundary(
+                        home,
+                        &p.boundary,
+                        pickup_ticks,
+                        spill_max_ticks,
+                        open_end,
+                        spine,
+                    );
                     places.push((
-                        TickSpan {
-                            start: first.span.start,
-                            end,
-                        },
+                        span,
+                        home,
                         "the form".to_owned(),
                         format!("decl {ordinal} in the form"),
                     ));
@@ -1693,7 +1800,7 @@ fn lower_part_decl(
                     file: mod_key.to_owned(),
                     item_spans: vec![pat_expr.span; pat.modifiers.len()],
                 };
-                for (span, place, scope) in places {
+                for (span, home, place, scope) in places {
                     // A notation value takes the meters of the bars it is placed in.
                     let written_bars = pat.notation.bars().map(<[_]>::len);
                     let relaid = match eval.relayout_at(&pat, spine, &p.name.name, span.start) {
@@ -1727,6 +1834,7 @@ fn lower_part_decl(
                         start: span.start,
                         end: span.end,
                         spine,
+                        voicing: effective_voicing,
                     };
                     let placed = score_lower::place(pat, &placement);
                     let written = written_within_form(&placed.notes, pat.span_ticks, span, spine);
@@ -1757,7 +1865,7 @@ fn lower_part_decl(
                         .into_iter()
                         .filter(|ev| {
                             let ScoreEvent::Voicing { at, .. } = ev;
-                            !outranked(*at)
+                            !outranked(*at, home)
                         })
                         .collect();
                     perf_entry.push_placed_scopes(
@@ -1780,7 +1888,7 @@ fn lower_part_decl(
                     let chunk = PatternVal {
                         notes: notes
                             .into_iter()
-                            .filter(|n| !outranked(ScoreTick(n.at_ticks)))
+                            .filter(|n| !outranked(ScoreTick(n.at_ticks), home))
                             .collect(),
                         span_ticks: filled,
                         gestures,
@@ -1818,16 +1926,25 @@ fn lower_part_decl(
     }
 
     // Spans this declaration is lowered into, with the sections each covers.
-    let mut chunks: Vec<(TickSpan, Vec<&SectionSpine>, String, String)> = Vec::new();
+    let mut chunks: Vec<(TickSpan, TickSpan, Vec<&SectionSpine>, String, String)> = Vec::new();
     if p.section.is_none() {
         // A block without `in` runs through the whole form.
         if let (Some(first), Some(last)) = (spine.sections.first(), spine.sections.last()) {
-            let span = TickSpan {
+            let home = TickSpan {
                 start: first.span.start,
                 end: last.span.end,
             };
+            let span = apply_part_boundary(
+                home,
+                &p.boundary,
+                pickup_ticks,
+                spill_max_ticks,
+                open_end,
+                spine,
+            );
             chunks.push((
                 span,
+                home,
                 spine.sections.iter().collect(),
                 "the form".to_owned(),
                 format!("decl {ordinal} in the form"),
@@ -1838,7 +1955,16 @@ fn lower_part_decl(
             if levels.get(&sec.id).is_some_and(|l| *l > level) {
                 continue;
             }
+            let span = apply_part_boundary(
+                sec.span,
+                &p.boundary,
+                pickup_ticks,
+                spill_max_ticks,
+                open_end,
+                spine,
+            );
             chunks.push((
+                span,
                 sec.span,
                 vec![sec],
                 format!("section `{}`", sec.id),
@@ -1863,7 +1989,7 @@ fn lower_part_decl(
         }
         clause.spans
     };
-    for (span, covered, place, scope) in chunks {
+    for (span, home, covered, place, scope) in chunks {
         let local_meter = spine
             .meter_at(&p.name.name, span.start)
             .or(covered.first().map(|s| s.meter))
@@ -1880,12 +2006,14 @@ fn lower_part_decl(
             meter: local_meter,
             scope: &scope,
             place: &place,
+            voicing: effective_voicing,
         };
         let lowered = bodies.lower(site, eval, diagnostics, &mut written, |eval, diags, w| {
             lower_part_body(
                 &p.name.name,
                 &p.body,
                 lyrics.as_ref(),
+                effective_voicing,
                 span.start,
                 end,
                 local_meter,
@@ -1916,7 +2044,7 @@ fn lower_part_decl(
             .into_iter()
             .filter(|ev| {
                 let ScoreEvent::Voicing { at, .. } = ev;
-                !outranked(*at)
+                !outranked(*at, home)
             })
             .collect();
         let clause_source = ModifierSource {
@@ -1939,7 +2067,7 @@ fn lower_part_decl(
             lowered
                 .syllables
                 .into_iter()
-                .filter(|s| !outranked(s.span.start)),
+                .filter(|s| !outranked(s.span.start, home)),
         );
         perf_entry.tone_meta.extend(lowered.perf.tone_meta);
         perf_entry.gestures.extend(lowered.perf.gestures);
@@ -1947,7 +2075,7 @@ fn lower_part_decl(
         let mut pat_chunk = lowered.pattern.into_pattern();
         pat_chunk
             .notes
-            .retain(|n| !outranked(ScoreTick(n.at_ticks)));
+            .retain(|n| !outranked(ScoreTick(n.at_ticks), home));
         merge_part_pattern(
             &mut state.part_patterns,
             &p.name.name,
@@ -2026,12 +2154,14 @@ fn apply_override(
         meter: local_meter,
         scope: &scope,
         place: &step.place,
+        voicing: ov.body.voicing,
     };
     let lowered = bodies.lower(site, eval, diagnostics, &mut written, |eval, diags, w| {
         lower_part_body(
             &ov.part.name,
             &ov.body,
             lyrics.as_ref(),
+            ov.body.voicing,
             win_start,
             win_end,
             local_meter,
@@ -2820,18 +2950,20 @@ fn lower_parts(
             );
         }
         part_voice_modes.insert(p.name.name.clone(), vm);
-        let level = section_level(p.section.as_ref());
-        let levels = part_levels.entry(p.name.name.clone()).or_default();
-        for sec in &secs {
-            let l = levels.entry(sec.id.clone()).or_insert(level);
-            *l = (*l).max(level);
-            // Two declarations at one level in one place both sound.
-            if !placed_at.insert((p.name.name.clone(), sec.id.clone(), level)) {
-                let issue = BindIssue::DuplicatePartPlacement {
-                    part: p.name.name.clone(),
-                    section: sec.id.clone(),
-                };
-                report(issue, mod_key, p.name.span, diagnostics, eval);
+        if !is_part_defaults_decl(p) {
+            let level = section_level(p.section.as_ref());
+            let levels = part_levels.entry(p.name.name.clone()).or_default();
+            for sec in &secs {
+                let l = levels.entry(sec.id.clone()).or_insert(level);
+                *l = (*l).max(level);
+                // Two declarations at one level in one place both sound.
+                if !placed_at.insert((p.name.name.clone(), sec.id.clone(), level)) {
+                    let issue = BindIssue::DuplicatePartPlacement {
+                        part: p.name.name.clone(),
+                        section: sec.id.clone(),
+                    };
+                    report(issue, mod_key, p.name.span, diagnostics, eval);
+                }
             }
         }
         if p.body.local_meter.is_some() || p.body.local_harmony.is_some() {
@@ -3052,9 +3184,37 @@ fn lower_parts(
             }
             let no_levels = BTreeMap::new();
             let levels = part_levels.get(&name).unwrap_or(&no_levels);
+            // Collect part-wide defaults (`part x : Poly with ...` or `part x : Poly { with ... }`).
+            let mut default_voicing: Option<score_lower::DegreeVoicing> = None;
+            let mut part_defaults: Vec<(String, Vec<PerformModifier>, ModifierSource, VocalSynthOptions)> =
+                Vec::new();
+            for (mod_key, p) in part_decls.iter() {
+                if p.name.name != name || !is_part_defaults_decl(p) {
+                    continue;
+                }
+                if let Some(v) = p.body.voicing {
+                    default_voicing = Some(v);
+                }
+                if !p.body.modifiers.is_empty() {
+                    let (clause, clause_errors) = eval_with_clause(&p.body, mod_key, eval);
+                    for d in clause_errors {
+                        push_unique(diagnostics, d);
+                    }
+                    let source = ModifierSource {
+                        file: mod_key.clone(),
+                        item_spans: clause.spans,
+                    };
+                    part_defaults.push((
+                        mod_key.clone(),
+                        clause.modifiers,
+                        source,
+                        clause.vocal_opts,
+                    ));
+                }
+            }
             let mut ordinal = 0;
             for (idx, (mod_key, p)) in part_decls.iter().enumerate() {
-                if p.name.name != name {
+                if p.name.name != name || is_part_defaults_decl(p) {
                     continue;
                 }
                 lower_part_decl(
@@ -3064,6 +3224,7 @@ fn lower_parts(
                     ordinal,
                     &decl_sections[idx],
                     levels,
+                    default_voicing,
                     open_end,
                     spine,
                     eval,
@@ -3092,6 +3253,40 @@ fn lower_parts(
                     body_memo,
                 );
                 publish_part(&name, mod_key, &state, scopes, eval);
+            }
+            // Apply collected part-wide default `with` clauses across all placed tones of `name`.
+            if !part_defaults.is_empty() {
+                let whole_span = TickSpan {
+                    start: spine
+                        .sections
+                        .first()
+                        .map_or(ScoreTick::ZERO, |s| s.span.start),
+                    end: ScoreTick(form_end(spine)),
+                };
+                for (mod_key, mods, source, vopts) in part_defaults {
+                    if let Some(entry) = state.parts.get(&name) {
+                        let perf_entry = state.part_performance.entry(name.clone()).or_default();
+                        perf_entry.push_part_wide_scope(
+                            whole_span,
+                            &entry.events,
+                            mods.clone(),
+                            source,
+                        );
+                    }
+                    if !vopts.is_empty()
+                        && let Some(sec_vms) = state.part_section_voice_modes.get_mut(&name)
+                    {
+                        for svm in sec_vms.iter_mut() {
+                            let mut merged = vopts.clone();
+                            merged.merge_from(&svm.synth_opts);
+                            svm.synth_opts = merged;
+                        }
+                    }
+                    if let Some(pat) = state.part_patterns.get_mut(&name) {
+                        pat.modifiers.extend(mods);
+                    }
+                    publish_part(&name, &mod_key, &state, scopes, eval);
+                }
             }
             lowered_parts.insert(name);
         }
@@ -4397,14 +4592,76 @@ fn tempo_bpm_at(curve: &TempoCurve, tick: ScoreTick) -> f64 {
     }
 }
 
+/// Evaluates a tempo ramp curve law at normalized beat progress `u` in `[0.0, 1.0]`.
+fn eval_tempo_ramp(start_bpm: f64, end_bpm: f64, curve: muz_syntax::ast::TempoRampCurve, u: f64) -> f64 {
+    use muz_syntax::ast::TempoRampCurve;
+    let u = u.clamp(0.0, 1.0);
+    match curve {
+        TempoRampCurve::Linear => start_bpm + (end_bpm - start_bpm) * u,
+        TempoRampCurve::Exp => {
+            if start_bpm > 0.0 && end_bpm > 0.0 {
+                start_bpm * (end_bpm / start_bpm).powf(u)
+            } else {
+                start_bpm + (end_bpm - start_bpm) * u
+            }
+        }
+        TempoRampCurve::EaseIn => start_bpm + (end_bpm - start_bpm) * (u * u),
+        TempoRampCurve::EaseOut => {
+            let inv = 1.0 - u;
+            start_bpm + (end_bpm - start_bpm) * (1.0 - inv * inv)
+        }
+        TempoRampCurve::EaseInOut => start_bpm + (end_bpm - start_bpm) * (u * u * (3.0 - 2.0 * u)),
+        TempoRampCurve::Log => {
+            let shaped = (1.0 + (std::f64::consts::E - 1.0) * u).ln();
+            start_bpm + (end_bpm - start_bpm) * shaped
+        }
+    }
+}
+
+/// Lowers a tempo ramp spanning `full_span` over the slice `sub_span`. Linear ramps keep
+/// exact 2-point `PiecewisePoints`; non-linear laws sample a dense smooth piecewise curve.
+fn sample_tempo_ramp(
+    start_bpm: f64,
+    end_bpm: f64,
+    curve: muz_syntax::ast::TempoRampCurve,
+    full_span: TickSpan,
+    sub_span: TickSpan,
+) -> TempoCurve {
+    let total_ticks = (full_span.end.0 - full_span.start.0).max(1) as f64;
+    let bpm_at = |t: ScoreTick| {
+        let u = (t.0 - full_span.start.0) as f64 / total_ticks;
+        eval_tempo_ramp(start_bpm, end_bpm, curve, u)
+    };
+    if curve == muz_syntax::ast::TempoRampCurve::Linear || sub_span.end <= sub_span.start {
+        return TempoCurve::PiecewisePoints(vec![
+            (sub_span.start, bpm_at(sub_span.start), true),
+            (sub_span.end, bpm_at(sub_span.end), true),
+        ]);
+    }
+    let sub_ticks = sub_span.end.0 - sub_span.start.0;
+    let beats = sub_ticks as f64 / CANONICAL_PPQ as f64;
+    let steps = ((beats * 4.0).ceil() as usize).clamp(32, 256);
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = if i == steps {
+            sub_span.end
+        } else {
+            ScoreTick(sub_span.start.0 + (sub_ticks as i128 * i as i128 / steps as i128) as i64)
+        };
+        pts.push((t, bpm_at(t), true));
+    }
+    TempoCurve::PiecewisePoints(pts)
+}
+
 /// The piece's default tempo before it is laid over the sections.
 enum DefaultTempo {
     Curve(TempoCurve),
-    /// `tempo ramp(a -> b)`: one straight ramp from the start of the form to
+    /// `tempo ramp(a -> b[, curve])`: one ramp from the start of the form to
     /// its end, not one per section.
     Ramp {
         start_bpm: f64,
         end_bpm: f64,
+        curve: muz_syntax::ast::TempoRampCurve,
     },
 }
 
@@ -4540,9 +4797,15 @@ fn build_form_spine(
     // Tempo of each section: its own override, else the piece's tempo.
     let default_tempo = match tempo_decl.map(|(mk, t)| (mk, &t.default)) {
         None => DefaultTempo::Curve(TempoCurve::ConstantBpm(120.0)),
-        Some((_, &TempoSpec::Ramp { start_bpm, end_bpm })) => {
-            DefaultTempo::Ramp { start_bpm, end_bpm }
-        }
+        Some((_, &TempoSpec::Ramp {
+            start_bpm,
+            end_bpm,
+            curve,
+        })) => DefaultTempo::Ramp {
+            start_bpm,
+            end_bpm,
+            curve,
+        },
         Some((mk, spec)) => {
             let whole = TickSpan {
                 start: ScoreTick::ZERO,
@@ -4561,16 +4824,23 @@ fn build_form_spine(
         sec.tempo = match (own, &default_tempo) {
             (Some((mk, o)), _) => tempo_spec_to_curve(&o.tempo, mk, sec.span, eval, &mut issues),
             (None, DefaultTempo::Curve(c)) => c.clone(),
-            (None, DefaultTempo::Ramp { start_bpm, end_bpm }) => {
-                let at = |t: ScoreTick| {
-                    let frac = t.0 as f64 / form_end.0.max(1) as f64;
-                    start_bpm + (end_bpm - start_bpm) * frac
-                };
-                TempoCurve::PiecewisePoints(vec![
-                    (sec.span.start, at(sec.span.start), true),
-                    (sec.span.end, at(sec.span.end), true),
-                ])
-            }
+            (
+                None,
+                DefaultTempo::Ramp {
+                    start_bpm,
+                    end_bpm,
+                    curve,
+                },
+            ) => sample_tempo_ramp(
+                *start_bpm,
+                *end_bpm,
+                *curve,
+                TickSpan {
+                    start: ScoreTick::ZERO,
+                    end: form_end,
+                },
+                sec.span,
+            ),
         };
     }
     // A pickup without its own tempo leads into the first section at its tempo.
@@ -4961,6 +5231,7 @@ fn lower_part_body(
     part_id: &str,
     body: &PartBody,
     lyrics: Option<&(String, ByteSpan)>,
+    voicing: Option<score_lower::DegreeVoicing>,
     section_start: ScoreTick,
     section_end: ScoreTick,
     meter: Meter,
@@ -5034,6 +5305,7 @@ fn lower_part_body(
             start: section_start,
             end: section_end,
             spine,
+            voicing,
         };
         let placed = score_lower::place(&pat, &placement);
         let written = written_within_form(&placed.notes, pat.span_ticks, span, spine);
@@ -5442,10 +5714,11 @@ fn tempo_spec_to_curve(
     let section_start = span.start;
     match spec {
         TempoSpec::Constant(bpm) => TempoCurve::ConstantBpm(*bpm),
-        TempoSpec::Ramp { start_bpm, end_bpm } => TempoCurve::PiecewisePoints(vec![
-            (span.start, *start_bpm, true),
-            (span.end, *end_bpm, true),
-        ]),
+        TempoSpec::Ramp {
+            start_bpm,
+            end_bpm,
+            curve,
+        } => sample_tempo_ramp(*start_bpm, *end_bpm, *curve, span, span),
         TempoSpec::Curve(expr) => {
             // The value used when the expression cannot be read yet; the
             // final spine build reports the failure instead of using it.

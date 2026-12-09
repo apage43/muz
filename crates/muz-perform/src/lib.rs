@@ -152,8 +152,9 @@ pub fn lower_part_performed_for(
         None => Default::default(),
     };
     tones.sort_by(|a, b| a.onset.0.total_cmp(&b.onset.0));
-    let voices = allocate_voices_with(&tones, &VoicePolicy::default());
     let mut warnings = outcome.warnings;
+    reconcile_same_pitch_overlaps(&mut tones, &tone_meta, &mut warnings);
+    let voices = allocate_voices_with(&tones, &VoicePolicy::default());
     warnings.extend(past_end(&tones, spine));
     warnings.extend(
         voices
@@ -179,6 +180,128 @@ pub fn lower_part_performed_for(
             .map_err(PerformError::StringPlan)?;
     }
     Ok(performed)
+}
+
+/// Handles simultaneous same-pitch notes with differing durations in a `Poly` part:
+/// - Plain doubled unisons (compatible metadata, no tie dependency, no explicit opt-out tag)
+///   preserve the longer sustain by absorbing the shorter duplicate (taking the louder
+///   velocity) so no premature `NoteOff` truncates the longer note on any instrument or
+///   pitch-keyed plugin.
+/// - Distinct-voice pairs (different articulation/expression/vocal metadata or tie edges)
+///   stay voiced independently and emit [`PerformWarning::SamePitchOverlap`] unless opted
+///   out via `"allow_overlap"`, `"unison"`, or `"independent"` tags.
+fn reconcile_same_pitch_overlaps(
+    tones: &mut Vec<PerformedTone>,
+    tone_meta: &std::collections::BTreeMap<DefId, muz_score::TonePerformanceMeta>,
+    warnings: &mut Vec<PerformWarning>,
+) {
+    const TIME_EPS: f64 = 1e-6;
+    const PITCH_EPS: f64 = 1e-6;
+    if tones.len() < 2 {
+        return;
+    }
+    let tie_predecessors: std::collections::BTreeSet<DefId> = tones
+        .iter()
+        .filter_map(|t| t.tie_from.map(|tf| tf.prev_tone))
+        .collect();
+    let has_opt_out = |id: DefId| {
+        tone_meta.get(&id).is_some_and(|m| {
+            m.tags.iter().any(|tag| {
+                matches!(
+                    tag.to_ascii_lowercase().as_str(),
+                    "allow_overlap" | "unison" | "independent"
+                )
+            })
+        })
+    };
+    let same_voice_meta = |a: DefId, b: DefId| {
+        let ma = tone_meta.get(&a);
+        let mb = tone_meta.get(&b);
+        match (ma, mb) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.articulation == b.articulation
+                    && a.vocal == b.vocal
+                    && a.express == b.express
+                    && a.cc == b.cc
+                    && a.bend_semitones == b.bend_semitones
+                    && a.keyswitch == b.keyswitch
+            }
+            (Some(m), None) | (None, Some(m)) => {
+                m.articulation.is_none()
+                    && m.vocal.is_empty()
+                    && m.express.is_empty()
+                    && m.cc.is_empty()
+                    && m.bend_semitones.is_none()
+                    && m.keyswitch.is_none()
+            }
+        }
+    };
+
+    let mut drop_mask = vec![false; tones.len()];
+    let mut i = 0;
+    while i < tones.len() {
+        let onset = tones[i].onset.0;
+        let mut j = i + 1;
+        while j < tones.len() && (tones[j].onset.0 - onset).abs() < TIME_EPS {
+            j += 1;
+        }
+        if j - i >= 2 {
+            for a in i..j {
+                if drop_mask[a] {
+                    continue;
+                }
+                for b in (a + 1)..j {
+                    if drop_mask[b] {
+                        continue;
+                    }
+                    if (tones[a].pitch_midi - tones[b].pitch_midi).abs() >= PITCH_EPS {
+                        continue;
+                    }
+                    if tones[a].tick_span.start != tones[b].tick_span.start
+                        || tones[a].tick_span.end == tones[b].tick_span.end
+                    {
+                        continue;
+                    }
+                    let diff = tones[a].release.0 - tones[b].release.0;
+                    if diff.abs() <= TIME_EPS {
+                        continue;
+                    }
+                    let (shorter, longer) = if diff < 0.0 { (a, b) } else { (b, a) };
+                    let opt_out =
+                        has_opt_out(tones[shorter].tone_id) || has_opt_out(tones[longer].tone_id);
+                    let tie_bound = tones[shorter].tie_from.is_some()
+                        || tie_predecessors.contains(&tones[shorter].tone_id);
+                    let compatible = same_voice_meta(tones[shorter].tone_id, tones[longer].tone_id)
+                        && tones[shorter].lyric == tones[longer].lyric
+                        && tones[shorter].phones == tones[longer].phones;
+                    if !opt_out && !tie_bound && compatible {
+                        tones[longer].velocity = tones[longer].velocity.max(tones[shorter].velocity);
+                        drop_mask[shorter] = true;
+                        if shorter == a {
+                            break;
+                        }
+                    } else if !opt_out {
+                        warnings.push(PerformWarning::SamePitchOverlap {
+                            shorter_tone_id: tones[shorter].tone_id,
+                            longer_tone_id: tones[longer].tone_id,
+                            pitch_midi: tones[longer].pitch_midi,
+                            at_s: tones[longer].onset.0,
+                        });
+                    }
+                }
+            }
+        }
+        i = j;
+    }
+    if drop_mask.iter().any(|&d| d) {
+        let mut idx = 0;
+        tones.retain(|_| {
+            let keep = !drop_mask[idx];
+            idx += 1;
+            keep
+        });
+    }
 }
 
 /// The notes of `tones` (in onset order) that start where the render of the piece has
@@ -278,9 +401,18 @@ fn warning_source(
             .and_then(|s| Some((s.file.clone(), *s.item_spans.get(*m)?))),
         PerformWarning::InClause { warning, .. } => warning_source(warning, perf),
         PerformWarning::ClampedAtStart { tone_id, .. }
-        | PerformWarning::StringPlan { tone_id, .. } => {
+        | PerformWarning::StringPlan { tone_id, .. }
+        | PerformWarning::StackedVibrato { tone_id, .. } => {
             perf.source_of(*tone_id).map(|s| (s.file.clone(), s.span))
         }
+        PerformWarning::SamePitchOverlap {
+            shorter_tone_id,
+            longer_tone_id,
+            ..
+        } => perf
+            .source_of(*shorter_tone_id)
+            .or_else(|| perf.source_of(*longer_tone_id))
+            .map(|s| (s.file.clone(), s.span)),
         PerformWarning::VoiceStolen { tone_id, by, .. } => perf
             .source_of(*tone_id)
             .or_else(|| perf.source_of(*by))

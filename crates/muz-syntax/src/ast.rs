@@ -183,10 +183,32 @@ pub struct MeterDecl {
     pub span: ByteSpan,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TempoRampCurve {
+    /// Linear in beats (default).
+    #[default]
+    Linear,
+    /// Exponential / geometric change per beat.
+    Exp,
+    /// Quadratic ease-in (starts slow, accelerates into `end_bpm`).
+    EaseIn,
+    /// Quadratic ease-out (starts fast, settles into `end_bpm`).
+    EaseOut,
+    /// Smooth ease-in-out (cubic smoothstep).
+    EaseInOut,
+    /// Logarithmic curve (fast initial change, long tail).
+    Log,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TempoSpec {
     Constant(f64),
-    Ramp { start_bpm: f64, end_bpm: f64 },
+    Ramp {
+        start_bpm: f64,
+        end_bpm: f64,
+        #[serde(default)]
+        curve: TempoRampCurve,
+    },
     Curve(Expr),
 }
 
@@ -292,10 +314,42 @@ pub enum PartKind {
     Vocal { voice: String, mode: VocalMode },
 }
 
+/// Octave-window or closest-voicing folding applied to chord-degree notes (`^n_o`)
+/// when a part body is placed against the form's harmony.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PartVoicingSpec {
+    /// Fold resolved degree pitches by octaves into `[low, high]`.
+    Window { low: f64, high: f64 },
+    /// Smooth voice-leading: fold each chord's degree pitches by octaves closest to the
+    /// previous chord's centroid (starting at `center`, optionally bounded within `[low, high]`).
+    Closest {
+        center: f64,
+        low: Option<f64>,
+        high: Option<f64>,
+    },
+}
+
+/// Optional section-boundary options on a `part` declaration (`[spill]`, `[spill = 2beats]`,
+/// `[pickup = 1beats]`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PartBoundary {
+    /// Allow trailing notes past the section's end without truncation or `E0365`.
+    #[serde(default)]
+    pub spill: bool,
+    /// Optional maximum spill duration past the section's end (`None` = up to form end).
+    #[serde(default)]
+    pub spill_max: Option<Expr>,
+    /// Optional leading pickup duration before the section's start.
+    #[serde(default)]
+    pub pickup: Option<Expr>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PartBody {
     pub local_meter: Option<Meter>,
     pub local_harmony: Option<(Vec<HarmonyBar>, u32)>,
+    #[serde(default)]
+    pub voicing: Option<PartVoicingSpec>,
     pub score: Option<ScoreBlock>,
     pub drums: Option<DrumsBlock>,
     /// `lyrics "..."` written as a plain string literal.
@@ -313,6 +367,8 @@ pub struct PartDecl {
     pub is_pub: bool,
     pub name: Ident,
     pub section: Option<SectionRef>,
+    #[serde(default)]
+    pub boundary: PartBoundary,
     pub kind: PartKind,
     pub body: PartBody,
     pub pattern_expr: Option<Expr>,
@@ -491,10 +547,25 @@ pub enum PitchAtom {
     Mute(ByteSpan),
 }
 
+/// How a compound glide (`a~>b` / `a~>>b` / `@glide(..., align = onset)`) aligns its
+/// start and target pitches in time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GlideAlign {
+    /// Default (`a~>b`): holds `from` for the first half of the written duration and glides
+    /// into `to` for the second half.
+    #[default]
+    Split,
+    /// Onset-aligned (`a~>>b` or `@glide(..., align = onset)`): starts gliding from `from`
+    /// to `to` right at the written onset and holds `to` for the full written duration.
+    Onset,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GlidingPitch {
     pub from: PitchAtom,
     pub to: Option<PitchAtom>,
+    #[serde(default)]
+    pub align: GlideAlign,
     pub tie_next: bool,
     #[serde(default)]
     pub annotations: Vec<NoteAnnotation>,
@@ -522,6 +593,8 @@ pub enum NoteAnnotation {
     },
     Glide {
         expr: Expr,
+        #[serde(default)]
+        align: Option<GlideAlign>,
         span: ByteSpan,
     },
     Articulation {
