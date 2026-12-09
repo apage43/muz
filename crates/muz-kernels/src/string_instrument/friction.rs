@@ -572,10 +572,17 @@ impl BowStickParams {
         (stiffness, self.inertia / (arm * arm))
     }
 
-    /// Rate at which the bow bounces on a string at `bow_point`, Hz.
-    pub fn bounce_hz(&self, bow_point: f64) -> f64 {
+    /// Series stiffness of hair and stick at `bow_point`, N/m, and the
+    /// effective mass the string sees there, kg.
+    pub fn series_and_mass(&self, bow_point: f64) -> (f64, f64) {
         let (hair, mass) = self.at(bow_point);
         let series = hair * self.stick_stiffness / (hair + self.stick_stiffness);
+        (series, mass)
+    }
+
+    /// Rate at which the bow bounces on a string at `bow_point`, Hz.
+    pub fn bounce_hz(&self, bow_point: f64) -> f64 {
+        let (series, mass) = self.series_and_mass(bow_point);
         (series / mass).sqrt() / std::f64::consts::TAU
     }
 }
@@ -617,7 +624,11 @@ impl BowStickDynamics {
 
     /// One step under the arm's `arm_force` (negative lifts), held with
     /// `grip` (0 loose, 1 firm). `hard` is true for the wood of the stick.
-    /// Returns the normal force on the string, never negative.
+    /// When `max_normal` is `Some(limit)` and `!hard`, a smooth wrist-compliance
+    /// ceiling caps the transient hair force on the string below `limit` while
+    /// preserving the stick's natural rebound. Returns the normal force on the
+    /// string, never negative.
+    #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
         params: &BowStickParams,
@@ -625,6 +636,7 @@ impl BowStickDynamics {
         arm_force: f64,
         grip: f64,
         hard: bool,
+        max_normal: Option<f64>,
         dt: f64,
     ) -> f64 {
         let (mut hair, mass) = params.at(bow_point);
@@ -639,15 +651,23 @@ impl BowStickDynamics {
 
         let squeeze = self.position - self.flex;
         let closing = self.velocity - self.flex_velocity;
-        let normal = if squeeze > 0.0 {
+        let raw_normal = if squeeze > 0.0 {
             (hair * squeeze + hair_damping * closing).max(0.0)
         } else {
             0.0
         };
+        let normal = match max_normal {
+            Some(limit) if !hard && limit > 0.0 && raw_normal > 0.80 * limit => {
+                let knee = 0.80 * limit;
+                let span = limit - knee;
+                knee + span * ((raw_normal - knee) / span).tanh()
+            }
+            _ => raw_normal,
+        };
         // The hand aims where the commanded force would hold the bow still.
         let target = arm_force / series;
         let push = arm_force.max(0.0) + hand * (target - self.position) - hand_damping * self.velocity;
-        self.velocity += dt * (push - normal) / mass;
+        self.velocity += dt * (push - raw_normal) / mass;
         self.position += dt * self.velocity;
         let bend = normal - params.stick_stiffness * self.flex - stick_damping * self.flex_velocity;
         self.flex_velocity += dt * bend / params.stick_mass;
@@ -942,7 +962,7 @@ mod tests {
         let mut bow = BowStickDynamics::resting(&params, 0.5, -0.05);
         let mut force = 0.0;
         for _ in 0..(0.1 / dt) as usize {
-            force = bow.step(&params, 0.5, 0.6, 1.0, false, dt);
+            force = bow.step(&params, 0.5, 0.6, 1.0, false, None, dt);
         }
         assert!((force - 0.6).abs() < 0.01, "{force}");
         let rate = params.bounce_hz(0.6);
@@ -955,7 +975,7 @@ mod tests {
         };
         let (mut touched, mut left) = (false, false);
         for _ in 0..(0.2 / dt) as usize {
-            let force = bow.step(&params, 0.6, 0.0, 0.0, false, dt);
+            let force = bow.step(&params, 0.6, 0.0, 0.0, false, None, dt);
             touched |= force > 0.0;
             left |= touched && force == 0.0 && bow.velocity < 0.0;
         }

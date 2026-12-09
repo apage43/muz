@@ -330,8 +330,14 @@ state! {
         impedance: f64,
         loss: f64,
         rng: u64,
+        // Independent RNG stream for slow intonation & vibrato-depth drift.
+        drift_rng: u64,
         per_stroke: [f64; 4],
-        drift: [f64; 3],
+        drift: [f64; 5],
+        // Per-seat open-string peg micro-detune, cents.
+        open_detune_cents: f64,
+        // Per-seat slow intonation drift scale on stopped notes, cents.
+        intonation_drift_cents: f64,
         // Layer 3.
         reflex_assist: f64,
         reflex: f64,
@@ -425,7 +431,7 @@ impl Bowing {
                 beta: (0.142, 0.080),
                 beta_tasto: 0.2,
                 beta_ponticello: 0.045,
-                start_share: (0.45, 0.7, 1.3),
+                start_share: (0.45, 0.7, 0.95),
                 pull_m: (0.0005, 0.003),
                 fingerboard_gap_m: 0.0035,
                 depth: (0.10, 0.62, 0.80),
@@ -436,7 +442,7 @@ impl Bowing {
                 beta: (0.155, 0.078),
                 beta_tasto: 0.2,
                 beta_ponticello: 0.045,
-                start_share: (0.45, 0.7, 1.3),
+                start_share: (0.45, 0.7, 0.95),
                 pull_m: (0.0005, 0.003),
                 fingerboard_gap_m: 0.0035,
                 depth: (0.10, 0.62, 0.84),
@@ -447,7 +453,7 @@ impl Bowing {
                 beta: (0.145, 0.076),
                 beta_tasto: 0.19,
                 beta_ponticello: 0.04,
-                start_share: (0.45, 0.7, 1.3),
+                start_share: (0.45, 0.7, 0.95),
                 pull_m: (0.0008, 0.005),
                 fingerboard_gap_m: 0.006,
                 depth: (0.10, 0.62, 0.80),
@@ -458,7 +464,7 @@ impl Bowing {
                 beta: (0.130, 0.076),
                 beta_tasto: 0.19,
                 beta_ponticello: 0.045,
-                start_share: (0.42, 0.7, 1.15),
+                start_share: (0.42, 0.7, 0.90),
                 pull_m: (0.001, 0.007),
                 fingerboard_gap_m: 0.008,
                 depth: (0.04, 0.62, 0.78),
@@ -524,6 +530,10 @@ pub struct PlayerInstrument {
     diagnostics: Diagnostics,
     /// Seeded per-player vibrato rate offset (±4% for non-zero player seeds).
     vibrato_rate_bias: f64,
+    /// Seeded per-player vibrato onset delay multiplier (0.6..1.5 for non-zero seeds).
+    vibrato_delay_scale: f64,
+    /// Nominal calibrated open-string nut positions (cells), before peg micro-detune.
+    base_nut_cells: [f64; MAX_STRINGS],
     /// Output samples between two looks of the player at arm and hand.
     interval: usize,
     /// Where the last look left each string heading, and how fast.
@@ -554,7 +564,7 @@ payload!(
 );
 
 const SNAPSHOT_MAGIC: u32 = 0x5354_5249;
-const SNAPSHOT_VERSION: u16 = 3;
+const SNAPSHOT_VERSION: u16 = 4;
 /// Ticks between looks over the strings for a non-finite state that has not
 /// reached the output yet.
 const NON_FINITE_CHECK_TICKS: u64 = 64;
@@ -608,7 +618,8 @@ impl PlayerInstrument {
             loop_rate,
         );
         bridge.set_listening(calibration.notch_coupling);
-        let strings = calibration
+        let mut base_nut_cells = [0.0; MAX_STRINGS];
+        let strings: Vec<PhysicalString> = calibration
             .strings
             .iter()
             .enumerate()
@@ -630,15 +641,18 @@ impl PlayerInstrument {
                     cells += error / (2.0 * theta);
                 }
                 string.set_nut_cells(cells);
+                base_nut_cells[i] = cells;
                 string
             })
             .collect();
-        let vibrato_rate_bias = if config.player_seed != 0 {
+        let (vibrato_rate_bias, vibrato_delay_scale) = if config.player_seed != 0 {
             let mut s = SeedStream::new(config.player_seed, 5);
             let _ = s.unit();
-            0.04 * s.bipolar()
+            let rate_bias = 0.04 * s.bipolar();
+            let delay_scale = 0.6 + 0.9 * s.unit();
+            (rate_bias, delay_scale)
         } else {
-            0.0
+            (0.0, 1.0)
         };
         let mut player = Self {
             config,
@@ -657,6 +671,8 @@ impl PlayerInstrument {
             drives: [StringDrive::default(); MAX_STRINGS],
             diagnostics: Diagnostics::default(),
             vibrato_rate_bias,
+            vibrato_delay_scale,
+            base_nut_cells,
             interval: config.tier.control_interval(),
             targets: [StringDrive::default(); MAX_STRINGS],
             rates: [StringDrive::default(); MAX_STRINGS],
@@ -724,9 +740,13 @@ impl PlayerInstrument {
             roughness: 1.0,
             direction: -1.0,
             rng: SeedStream::new(self.config.player_seed, 1).0,
+            drift_rng: SeedStream::new(self.config.player_seed, 2).0,
             per_stroke: [1.0; 4],
+            open_detune_cents: 0.0,
+            intonation_drift_cents: if self.config.player_seed != 0 { 1.5 } else { 0.0 },
             ..Performer::default()
         };
+        self.apply_open_detune();
         self.hands = [Hand {
             stop_ratio: 1.0,
             stop_from: 1.0,
@@ -860,6 +880,43 @@ impl PlayerInstrument {
         self.performer.reflex_assist = f64::from(assist).clamp(0.0, 1.0);
     }
 
+    /// Applies a subtle open-string peg micro-detune in cents for section
+    /// decorrelation (non-zero `player_seed` seats).
+    pub(crate) fn set_open_detune_cents(&mut self, cents: f64) {
+        let cents = if self.config.player_seed != 0 {
+            cents.clamp(-15.0, 15.0)
+        } else {
+            0.0
+        };
+        if (self.performer.open_detune_cents - cents).abs() > 1e-12 {
+            self.performer.open_detune_cents = cents;
+            self.apply_open_detune();
+        }
+    }
+
+    fn apply_open_detune(&mut self) {
+        let scale = 2f64.powf(-self.performer.open_detune_cents / 1200.0);
+        for (i, string) in self.strings.iter_mut().enumerate() {
+            string.set_nut_cells(self.base_nut_cells[i] * scale);
+        }
+    }
+
+    /// Scales the slow per-seat intonation wander on stopped notes, cents.
+    pub(crate) fn set_intonation_drift_cents(&mut self, cents: f64) {
+        self.performer.intonation_drift_cents = if self.config.player_seed != 0 {
+            cents.clamp(0.0, 8.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Whether any string is currently ringing from a pluck.
+    pub(crate) fn has_ringing_pluck(&self) -> bool {
+        self.hands
+            .iter()
+            .any(|h| h.pluck_phase != 0 || (h.own > 0 && h.own != OWN_BOW))
+    }
+
     /// Begins a bowed note with a new stroke. `string` picks the string,
     /// counted from the lowest; `None` leaves it to the player.
     pub fn bow_note(&mut self, midi: f64, string: Option<usize>) {
@@ -919,7 +976,28 @@ impl PlayerInstrument {
         let force = self.force_goal(speed, beta);
         let playability = self.playability();
         let start_share = self.effective_start_share();
-        let on_string = self.performer.normal > 0.0 && self.performer.stroke == STROKE;
+        let on_string = self.performer.normal > 0.0
+            && (self.performer.stroke == STROKE || self.performer.stroke == LIFTING);
+        let any_ringing = self.stored_energy() > 1e-10;
+        let thrown_hair = if thrown && self.performer.technique != Technique::ColLegno.index() {
+            let speed_boost = 1.10 + 0.10 * self.performer.dynamic;
+            let throw_speed = speed * speed_boost;
+            let f_max = playability.max_force(beta, throw_speed);
+            let f_goal_boost = self.force_goal(throw_speed, beta);
+            let f_peak_goal = ((0.68 + 0.14 * self.performer.dynamic) * f_max).min(1.15 * f_goal_boost);
+            let f_arm = (0.18 * f_peak_goal).min(0.25 * f_max);
+            let (k_series, m_eff) = self.stick_params.series_and_mass(0.45);
+            let v_drop = ((f_peak_goal - f_arm).max(0.0) / (k_series * m_eff).sqrt()).max(0.03);
+            let h_drop = (0.004 * v_drop).clamp(0.0004, 0.0025);
+            Some((throw_speed, f_arm, h_drop, v_drop))
+        } else {
+            None
+        };
+        let bow_pt_rand = if !thrown && !on_string && self.performer.humanize > 0.0 && self.config.player_seed != 0 {
+            Some(self.random())
+        } else {
+            None
+        };
         let p = &mut self.performer;
         p.age = 0;
         p.arrived = 0;
@@ -933,31 +1011,24 @@ impl PlayerInstrument {
             p.string_angle = s as f64;
             p.beta = beta * ratio * pose.mode_share;
             p.bow_point = 0.45;
-            if p.wood == 0 && p.note_hz < 180.0 {
-                // Low cello & contrabass spiccato: shallow sweeping brush arc.
-                // The hair is already moving horizontally as it enters the
-                // string gently from zero force, peaks cleanly inside the
-                // Schelleng wedge, and lifts smoothly after ~3.5 periods so
-                // heavy wound strings lock into pitched tone without drop-slam
-                // scrapes.
-                let sweep = speed * (0.95 + 0.12 * p.dynamic);
-                let start_force = (0.45 * force).min(0.76 * playability.max_force(beta, sweep));
-                p.speed = p.direction * sweep;
-                p.force = start_force;
-                p.grip = 0.85;
-                self.place_stick(start_force);
+            if let Some((throw_speed, f_arm, h_drop, v_drop)) = thrown_hair {
+                p.speed = p.direction * throw_speed;
+                p.force = f_arm;
+                p.grip = 0.05;
+                p.stick = [-h_drop, v_drop, 0.0, 0.0];
             } else {
                 p.speed = p.direction * speed;
                 p.force = (0.25 * force).min(0.85 * playability.max_force(beta, speed));
                 p.grip = 0.05;
-                // Dropped from a few millimetres over the string.
+                // Wood col legno battuto dropped crisply from above the string.
                 p.stick = [-0.003, 0.25 + 0.35 * p.dynamic, 0.0, 0.0];
             }
         } else if on_string {
-            // The bow is already sounding a note: turn it.
+            // The bow is already sounding a note (or still touching during lift): turn it.
             p.turning = TURN_STOPPING;
             p.turn_accel = p.speed.abs().max(0.02) / turn_time(p.note_hz, p.dynamic);
             p.stroke = STROKE;
+            p.grip = 1.0;
         } else {
             p.direction = -p.direction;
             p.turning = 0;
@@ -965,12 +1036,21 @@ impl PlayerInstrument {
             p.string_angle = s as f64;
             p.beta = beta * ratio * pose.mode_share;
             p.speed = p.direction * p.catch_speed;
-            let eff_speed = p.catch_speed.abs().max(0.50 * speed);
-            let start_force = (start_share * force).min(0.90 * playability.max_force(beta, eff_speed));
-            p.force = start_force;
+            let eff_speed = p.catch_speed.abs().max(0.22 * speed);
+            let start_force = (start_share * force).min(0.78 * playability.max_force(beta, eff_speed));
             p.grip = 1.0;
-            p.bow_point = if p.direction > 0.0 { 0.15 } else { 0.85 };
-            self.place_stick(start_force);
+            p.bow_point = match bow_pt_rand {
+                Some(r) => if p.direction > 0.0 { 0.20 + 0.08 * r } else { 0.80 + 0.08 * r },
+                None => if p.direction > 0.0 { 0.15 } else { 0.85 },
+            };
+            if any_ringing {
+                // Smoothly land onto a still-ringing string instead of teleporting stick compression.
+                p.force = 0.0;
+                p.stick = [0.0, 0.0, 0.0, 0.0];
+            } else {
+                p.force = start_force;
+                self.place_stick(start_force);
+            }
         }
     }
 
@@ -1593,6 +1673,21 @@ impl PlayerInstrument {
     /// on the strings.
     fn move_bow(&mut self) -> f64 {
         let rate = f64::from(self.config.sample_rate) / self.interval as f64;
+        let max_normal = if self.performer.manual == 0
+            && self.performer.wood == 0
+            && self.performer.stroke == THROWN
+            && self.performer.note_ratio > 0.0
+        {
+            let share = self.hands[self.performer.note_string as usize].mode_share;
+            let rel_beta = (self.performer.beta / (self.performer.note_ratio * share).max(0.05))
+                .clamp(0.01, 0.5);
+            let f_max = self
+                .playability()
+                .max_force(rel_beta, self.performer.speed.abs().max(0.05));
+            Some(0.88 * f_max)
+        } else {
+            None
+        };
         let p = &mut self.performer;
         // Layer 3: a slow correction of the arm's force toward one slip per
         // period, never faster than its slew and never on unless asked.
@@ -1623,6 +1718,7 @@ impl PlayerInstrument {
             arm,
             p.grip,
             p.wood == 1,
+            max_normal,
             1.0 / rate,
         );
         p.stick = [stick.position, stick.velocity, stick.flex, stick.flex_velocity];
@@ -1652,11 +1748,23 @@ impl PlayerInstrument {
             hand.pressure += (hand.pressure_target - hand.pressure).clamp(-pressure_step, pressure_step);
         }
         let mut ratio = hand.ratio_now();
+        if hand.pressure > 0.0
+            && hand.node_share == 0.0
+            && p.manual == 0
+            && p.humanize > 0.0
+            && p.intonation_drift_cents > 0.0
+        {
+            let drift_cents = p.intonation_drift_cents * p.humanize.min(1.0) * p.drift[3].clamp(-1.5, 1.5);
+            ratio *= 2f64.powf(-drift_cents / 1200.0);
+        }
         if hand.vibrato != 0 && p.manual == 0 {
             if hand.vibrato_cents > 0.0 {
                 let age = hand.vibrato_age as f64 / rate;
-                let swell = ((age - VIBRATO_DELAY_S) / VIBRATO_SWELL_S).clamp(0.0, 1.0);
-                let cents = hand.vibrato_cents * swell * hand.vibrato_phase.sin();
+                let delay_s = VIBRATO_DELAY_S
+                    * (1.0 + p.humanize.min(1.0) * (self.vibrato_delay_scale - 1.0));
+                let swell = ((age - delay_s) / VIBRATO_SWELL_S).clamp(0.0, 1.0);
+                let depth_wander = (1.0 + 0.18 * p.humanize.min(1.0) * p.drift[4]).clamp(0.65, 1.35);
+                let cents = hand.vibrato_cents * depth_wander * swell * hand.vibrato_phase.sin();
                 ratio *= 2f64.powf(-cents / 1200.0);
             }
             let h = p.humanize;
@@ -1812,6 +1920,13 @@ impl PlayerInstrument {
         x
     }
 
+    fn random_drift(&mut self) -> f64 {
+        let mut stream = SeedStream(self.performer.drift_rng);
+        let x = stream.bipolar();
+        self.performer.drift_rng = stream.0;
+        x
+    }
+
     fn new_stroke_factors(&mut self) {
         let h = self.performer.humanize;
         let spread = [0.09, 0.12, 0.3, 0.06];
@@ -1894,15 +2009,15 @@ impl PlayerInstrument {
     /// wants it, and then gathers speed over the technique's rise time.
     fn set_attack(&mut self) {
         let (speed, beta) = self.bow_goal();
-        let (rise, swell, press) = match self.performer.technique {
-            2 => (ATTACK_RISE_S.2, 1.0 + MARCATO_SWELL, 1.0 + MARCATO_PRESS),
-            1 => (ATTACK_RISE_S.1, 1.0 + DETACHE_SWELL, 1.0 + DETACHE_PRESS),
-            _ => (ATTACK_RISE_S.0, 1.0, 1.0),
+        let (rise, swell) = match self.performer.technique {
+            2 => (ATTACK_RISE_S.2, 1.0 + MARCATO_SWELL),
+            1 => (ATTACK_RISE_S.1, 1.0 + DETACHE_SWELL),
+            _ => (ATTACK_RISE_S.0, 1.0),
         };
         let playability = self.playability();
         let start_share = self.effective_start_share();
-        let force_ceil = 0.90 * playability.max_force(beta, speed * swell);
-        let force = (self.force_goal(speed, beta) * start_share * press).min(force_ceil);
+        let force_ceil = 0.84 * playability.max_force(beta, speed * swell.min(1.5));
+        let force = (self.force_goal(speed, beta) * start_share).min(force_ceil);
         let p = &self.performer;
         let spec = self.strings[p.note_string as usize].spec();
         let sounding = p.note_ratio.clamp(0.05, 1.0) * spec.length_m;
@@ -1911,8 +2026,10 @@ impl PlayerInstrument {
         // How far aside the hair holds the string before it lets go.
         let stiffness = spec.tension_n * sounding / (at * (sounding - at));
         let hold_m = self.calibration.mu_static * force / stiffness;
+        // On high stopped positions (ratio < 0.45), shorter periods release faster.
+        let wait_s = ATTACK_WAIT_S * (p.note_ratio / 0.45).clamp(0.25, 1.0);
         let p = &mut self.performer;
-        p.catch_speed = (hold_m / ATTACK_WAIT_S * p.per_stroke[2]).min(start_share * speed);
+        p.catch_speed = (hold_m / wait_s * p.per_stroke[2]).min(start_share * speed);
         p.attack_accel = (speed * swell / rise * p.per_stroke[2]).clamp(0.5, ATTACK_LIMIT);
     }
 
@@ -2108,12 +2225,18 @@ impl PlayerInstrument {
     fn perform(&mut self) {
         let rate = f64::from(self.config.sample_rate);
         let dt = self.interval as f64 / rate;
-        // The player's slow wander: speed, force, vibrato rate.
+        // The player's slow wander: speed, force, vibrato rate, intonation, vibrato depth.
         let h = self.performer.humanize;
         if h > 0.0 {
             let c = std::f64::consts::TAU * DRIFT_HZ * dt;
             for k in 0..3 {
                 let r = self.random();
+                let d = &mut self.performer.drift[k];
+                *d += -c * *d + (2.0 * c).sqrt() * r;
+            }
+            for (k, drift_hz) in [(3usize, DRIFT_INTONATION_HZ), (4usize, DRIFT_VIB_DEPTH_HZ)] {
+                let c = std::f64::consts::TAU * drift_hz * dt;
+                let r = self.random_drift();
                 let d = &mut self.performer.drift[k];
                 *d += -c * *d + (2.0 * c).sqrt() * r;
             }
@@ -2196,16 +2319,20 @@ impl PlayerInstrument {
         match p.stroke {
             STROKE => {
                 // Accents: marcato bites and lets go, detache swells a little.
-                let (swell, press) = match p.technique {
-                    2 => (
-                        1.0 + MARCATO_SWELL * (-age / MARCATO_S).exp(),
-                        1.0 + MARCATO_PRESS * (-age / MARCATO_S).exp(),
-                    ),
-                    1 => (
-                        1.0 + DETACHE_SWELL * (-age / DETACHE_S).exp(),
-                        1.0 + DETACHE_PRESS * (-age / DETACHE_S).exp(),
-                    ),
-                    _ => (1.0, 1.0),
+                let (swell, press) = if p.turning == TURN_STOPPING {
+                    (1.0, 1.0)
+                } else {
+                    match p.technique {
+                        2 => (
+                            1.0 + MARCATO_SWELL * (-age / MARCATO_S).exp(),
+                            1.0 + MARCATO_PRESS * (-age / MARCATO_S).exp(),
+                        ),
+                        1 => (
+                            1.0 + DETACHE_SWELL * (-age / DETACHE_S).exp(),
+                            1.0 + DETACHE_PRESS * (-age / DETACHE_S).exp(),
+                        ),
+                        _ => (1.0, 1.0),
+                    }
                 };
                 let wander = 1.0 + 0.015 * h * p.drift[0];
                 let mut want = p.direction * speed_goal * swell * wander;
@@ -2249,10 +2376,24 @@ impl PlayerInstrument {
                 });
                 let port_force_scale = 1.0 - 0.28 * portamento_bell;
                 let mut force = force_goal * share * press * port_force_scale * (1.0 + 0.03 * h * p.drift[1]);
-                if press > 1.001 || p.color > 0.72 {
-                    let cap_ratio = if press > 1.001 { 0.90 } else { 0.96 };
-                    let eff_speed = p.speed.abs().max(0.28 * speed_goal);
-                    let force_ceil = cap_ratio * force_ceiling(eff_speed);
+                // Unconditional lead-compensated Schelleng ceiling so bow force
+                // drops synchronously with bow deceleration rather than choking,
+                // while preserving full ff force_goal headroom on steady legato.
+                let decel_pred = if want.abs() < p.speed.abs() {
+                    (p.speed + (want - p.speed).clamp(-accel * FORCE_TAU_S, accel * FORCE_TAU_S)).abs()
+                } else {
+                    (p.speed + step).abs()
+                };
+                if p.turning == 0 || (p.turning == TURN_LEAVING && press > 1.001) {
+                    let (cap_ratio, floor_share) = if press > 1.001 {
+                        (0.86, 0.22)
+                    } else if p.color > 0.72 {
+                        (0.90, 0.28)
+                    } else {
+                        (0.96, 0.45)
+                    };
+                    let speed_pred = decel_pred.max(floor_share * speed_goal);
+                    let force_ceil = cap_ratio * force_ceiling(speed_pred);
                     force = force.min(force_ceil);
                 }
                 if p.turning == TURN_LEAVING
@@ -2290,30 +2431,18 @@ impl PlayerInstrument {
                 }
             }
             THROWN => {
-                if p.wood == 0 && p.note_hz < 180.0 {
-                    // Low-string brushed spiccato: bow sweeps at full speed with
-                    // clean Schelleng-capped weight for ~2.1 periods, then lifts
-                    // crisply into free woody ring without sub-F_min drag or drop-slam.
-                    let brush_s = (2.1 / p.note_hz.max(35.0)).clamp(0.036, 0.056);
-                    let want = p.direction * speed_goal * (0.95 + 0.12 * p.dynamic);
+                if p.wood == 0 {
+                    let speed_boost = 1.10 + 0.10 * p.dynamic;
+                    let want = p.direction * speed_goal * speed_boost;
                     p.speed += (want - p.speed).clamp(-FOLLOW_ACCEL * dt, FOLLOW_ACCEL * dt);
-                    let target_f = (0.78 * force_goal)
-                        .min(0.80 * playability.max_force(beta_goal, p.speed.abs().max(0.6 * speed_goal)));
-                    p.force += (target_f - p.force) * (dt / FORCE_TAU_S).min(1.0);
-                    if age >= brush_s {
-                        p.stroke = LIFTING;
-                        p.age = 0;
-                        p.grip = 0.6;
-                    }
-                } else {
-                    // The hand lets the stick fall and catches it on the way up.
-                    if p.normal > 0.0 {
-                        p.touched = 1;
-                    } else if p.touched == 1 {
-                        p.stroke = LIFTING;
-                        p.age = 0;
-                        p.grip = 0.6;
-                    }
+                }
+                // The hand lets the stick fall and catches it on the way up.
+                if p.normal > 0.0 {
+                    p.touched = 1;
+                } else if p.touched == 1 {
+                    p.stroke = LIFTING;
+                    p.age = 0;
+                    p.grip = 0.6;
                 }
             }
             _ => {
@@ -2372,6 +2501,8 @@ const LET_GO_NOTCH_S: f64 = 0.5;
 const VIBRATO_DELAY_S: f64 = 0.04;
 const VIBRATO_SWELL_S: f64 = 0.15;
 const DRIFT_HZ: f64 = 1.0;
+const DRIFT_INTONATION_HZ: f64 = 0.35;
+const DRIFT_VIB_DEPTH_HZ: f64 = 0.45;
 const FOLLOW_ACCEL: f64 = 20.0;
 const ATTACK_LIMIT: f64 = 60.0;
 const FORCE_TAU_S: f64 = 0.008;
@@ -2397,9 +2528,9 @@ const ATTACK_PERIODS: f64 = 7.0;
 const ATTACK_FLOOR: f64 = 0.3;
 /// Marcato: how much faster and heavier the bow starts, and how long the
 /// bite lasts, s.
-const MARCATO_SWELL: f64 = 1.8;
-const MARCATO_PRESS: f64 = 0.9;
-const MARCATO_S: f64 = 0.11;
+const MARCATO_SWELL: f64 = 0.85;
+const MARCATO_PRESS: f64 = 0.38;
+const MARCATO_S: f64 = 0.045;
 const DETACHE_SWELL: f64 = 0.25;
 const DETACHE_PRESS: f64 = 0.1;
 const DETACHE_S: f64 = 0.05;
@@ -2411,7 +2542,7 @@ impl State for PlayerInstrument {
     const SIZE: usize = 0;
 
     fn bytes(&self) -> usize {
-        8 + self.rosin.bytes()
+        8 + 8 + self.rosin.bytes()
             + self.strings.bytes()
             + self.bridge.bytes()
             + self.decimator.bytes()
@@ -2426,6 +2557,7 @@ impl State for PlayerInstrument {
 
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
         w.write_u64(self.identity())?;
+        w.write_f64(self.performer.open_detune_cents)?;
         self.rosin.encode(w)?;
         self.strings.encode(w)?;
         self.bridge.encode(w)?;
@@ -2444,6 +2576,8 @@ impl State for PlayerInstrument {
         if r.read_u64()? != self.identity() {
             return Err(SnapshotError::CorruptPayload);
         }
+        let open_detune = r.read_f64()?;
+        self.set_open_detune_cents(open_detune);
         self.rosin.decode(r)?;
         self.strings.decode(r)?;
         self.bridge.decode(r)?;

@@ -284,8 +284,7 @@ fn martele(pattern, bite = 0.88) = pattern.gate(0.76).express({
 })
 
 fn marcato(pattern, bite = 0.94) = pattern.gate(0.84).express({
-  pressure: clamp(bite, 0.4, 1.0),
-  expression: 0.94
+  expression: clamp(bite, 0.4, 1.0)
 }).map_notes(fn(n) => {
   articulation: _add_art(n.articulation, "marcato")
 })
@@ -315,7 +314,7 @@ fn col_legno(pattern, mode = "battuto") {
   pattern.gate(g).map_notes(fn(n) => { articulation: _add_art(n.articulation, tok) })
 }
 
-fn pizz(pattern, gate_ratio = 0.55) = pattern.gate(clamp(gate_ratio, 0.20, 1.0)).map_notes(fn(n) => {
+fn pizz(pattern, gate_ratio = 0.92) = pattern.gate(clamp(gate_ratio, 0.20, 1.0)).map_notes(fn(n) => {
   articulation: _add_art(n.articulation, "pizz")
 })
 

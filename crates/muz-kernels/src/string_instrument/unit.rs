@@ -336,6 +336,8 @@ enum Act {
     Bounce(u8),
     /// The bow leaves a short note.
     Leave,
+    /// Staggered section free-bowing reversal on long sustained notes.
+    FreeRebow,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -401,9 +403,14 @@ struct Seat {
     /// How far off the others this player comes in, as a share of the
     /// unit's timing spread, and tunes, as a share of its detune.
     late: f64,
+    /// Per-onset jittered delay share (section seats `players > 1, seat > 0`).
+    onset_late: f64,
     sharp: f64,
     /// Place across the stereo field, -1 left to 1 right.
     place: f64,
+    /// Whether the active note leaves bow direction automatic (allowing
+    /// staggered free-bowing on long section sustains).
+    auto_bow_dir: bool,
     rng: u64,
 }
 
@@ -416,8 +423,10 @@ const RICOCHET_QUICKEN: f64 = 0.85;
 /// Strokes a second of an unmeasured tremolo, and how unevenly they come.
 const TREMOLO_HZ: f64 = 14.0;
 const TREMOLO_UNEVEN: f64 = 0.25;
-/// Mass of a mute nobody weighed, g.
-const ORDINARY_MUTE_G: f64 = 1.5;
+/// Staggered free-bowing interval range on long section sustains, s.
+const FREE_REBOW_RANGE_S: (f64, f64) = (1.8, 3.2);
+/// Default bridge mute mass per family (`violin`, `viola`, `cello`, `contrabass`), g.
+const ORDINARY_MUTE_G: [f64; 4] = [1.8, 3.2, 10.0, 15.0];
 /// How much softer the stopping hand plucks.
 const LEFT_HAND_PLUCK: f32 = 0.6;
 /// Force of a soft and of a loud stroke with the wood, as shares of the
@@ -500,8 +509,10 @@ impl StringInstrumentUnit {
                 constraint: None,
                 mute_mode: 0,
                 late,
+                onset_late: late,
                 sharp,
                 place: if k == 0 { 0.0 } else { side * rank },
+                auto_bow_dir: true,
                 rng: SeedStream::new(params.seed, 12 + k as u64).0,
             }
         });
@@ -563,8 +574,10 @@ impl StringInstrumentUnit {
                 tone_mute_mode: 0,
                 mute_mode: 0,
                 late,
+                onset_late: late,
                 sharp,
                 place: if k == 0 { 0.0 } else { side * rank },
+                auto_bow_dir: true,
                 rng: SeedStream::new(self.params.seed, 12 + k as u64).0,
             };
         }
@@ -599,9 +612,33 @@ impl StringInstrumentUnit {
         }
     }
 
-    pub(crate) fn seat_delay(&self, seat: usize) -> u64 {
+    pub(crate) fn seat_delay_for(&self, seat: usize, onset_frame: u64) -> u64 {
         let spread = 1e-3 * f64::from(self.params.ensemble_timing_ms.max(0.0)) * f64::from(self.sample_rate);
-        (self.seats[seat].late * spread) as u64
+        let late = if self.bank.len() > 1 && seat > 0 {
+            let mut s = SeedStream::new(
+                self.params.seed ^ onset_frame.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                41 + seat as u64,
+            );
+            (self.seats[seat].late * (1.0 + 0.25 * s.bipolar())).clamp(0.0, 1.25)
+        } else {
+            self.seats[seat].late
+        };
+        (late * spread) as u64
+    }
+
+    pub(crate) fn player_lane_value(&self, player: usize, lane: PlayerLane) -> f64 {
+        self.seats[player].lanes[lane.index()].value
+    }
+
+    pub(crate) fn is_pluck_ringing(&self, player: usize) -> bool {
+        self.seats[player].stroke.is_plucked()
+            && self.bank.players_slice()[player].has_ringing_pluck()
+    }
+
+    pub(crate) fn set_auto_bow(&mut self, player: usize, auto: bool) {
+        if let Some(seat) = self.seats[..self.bank.len()].get_mut(player) {
+            seat.auto_bow_dir = auto;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -646,20 +683,22 @@ impl StringInstrumentUnit {
     }
 
     pub(crate) fn set_note_mute(&mut self, player: usize, mute: StringMuteState, grams: Option<f32>) {
+        let family = self.params.family();
         let seat = &mut self.seats[player];
         let mode = match mute { StringMuteState::Inherit => 0, StringMuteState::Off => 1, StringMuteState::On => 2 };
         let grams = grams.unwrap_or(f32::NAN);
         if seat.tone_mute.to_bits() != grams.to_bits() || seat.tone_mute_mode != mode {
             seat.tone_mute = grams;
             seat.tone_mute_mode = mode;
-            self.bank.player(player).set_mute_grams(seat.mute_mass(self.params.mute_grams));
+            self.bank.player(player).set_mute_grams(seat.mute_mass(self.params.mute_grams, family));
         }
     }
 
     pub(crate) fn set_physical_mute(&mut self, player: usize, grams: f32) {
+        let family = self.params.family();
         if let Some(seat) = self.seats[..self.bank.len()].get_mut(player) {
             seat.physical_mute = grams;
-            self.bank.player(player).set_mute_grams(seat.mute_mass(self.params.mute_grams));
+            self.bank.player(player).set_mute_grams(seat.mute_mass(self.params.mute_grams, family));
         }
     }
 
@@ -735,11 +774,12 @@ impl StringInstrumentUnit {
     }
 
     pub(crate) fn reschedule_native(&mut self, player: usize, stroke: Stroke) {
+        let players = self.bank.len();
         let seat = &mut self.seats[player];
         seat.advance_note();
         seat.stroke = stroke;
         seat.technique = stroke.technique(seat.technique);
-        seat.schedule(self.now, f64::from(self.sample_rate), None);
+        seat.schedule(self.now, f64::from(self.sample_rate), None, players);
     }
 
     /// Sends a player lane on every seated player to `value` over `ramp_frames`.
@@ -853,11 +893,19 @@ impl StringInstrumentUnit {
     fn settle(&mut self) {
         let rosin = f64::from(self.params.rosin.max(0.0));
         let reflex = self.params.reflex_assist;
+        let family = self.params.family();
+        let players = self.bank.len();
+        let detune = f64::from(self.params.ensemble_detune.max(0.0));
+        let section_intonation = (players > 1 && detune > 0.0).then(|| (2.0 + 0.25 * detune).clamp(2.0, 3.5));
         for (player, seat) in self.bank.players().iter_mut().zip(&self.seats) {
-            player.set_mute_grams(seat.mute_mass(self.params.mute_grams));
+            player.set_mute_grams(seat.mute_mass(self.params.mute_grams, family));
             player.set_roughness(rosin);
             player.set_humanize(if rosin == 0.0 { 0.0 } else { 1.0 });
             player.set_reflex_assist(reflex);
+            player.set_open_detune_cents(0.20 * detune * seat.sharp);
+            if let Some(cents) = section_intonation {
+                player.set_intonation_drift_cents(cents);
+            }
         }
     }
 
@@ -907,12 +955,18 @@ impl StringInstrumentUnit {
     /// Tells one player to do `event`. A player whose queue is full misses
     /// it.
     pub fn dispatch_to(&mut self, player: usize, event: StringEvent) {
-        if player >= self.bank.len() {
+        let players = self.bank.len();
+        if player >= players {
             return;
         }
         let spread = 1e-3 * f64::from(self.params.ensemble_timing_ms.max(0.0)) * f64::from(self.sample_rate);
         let seat = &mut self.seats[player];
-        let at = self.now + (seat.late * spread) as u64;
+        if players > 1 && player > 0 && matches!(event, StringEvent::NoteOn { .. }) {
+            let mut s = SeedStream(seat.rng);
+            seat.onset_late = (seat.late * (1.0 + 0.25 * s.bipolar())).clamp(0.0, 1.25);
+            seat.rng = s.0;
+        }
+        let at = self.now + (seat.onset_late * spread) as u64;
         seat.push(Pending { at, note: seat.note, act: Act::Event(event) });
     }
 
@@ -1057,6 +1111,7 @@ impl StringInstrumentUnit {
                 self.bank.player(player).rebow();
             }
             Act::Event(StringEvent::TurnTo(direction)) => {
+                self.seats[player].auto_bow_dir = false;
                 self.bank.player(player).turn_bow_to(direction == BowDir::Down);
             }
             Act::Event(StringEvent::LeftHandPluck { midi, string, dynamic }) => {
@@ -1118,6 +1173,27 @@ impl StringInstrumentUnit {
                 let instrument = self.bank.player(player);
                 instrument.leave_pose(instrument.bowed_pose().string());
             }
+            Act::FreeRebow => {
+                let players = self.bank.len();
+                let seat = &mut self.seats[player];
+                if players >= 4
+                    && seat.bowing
+                    && seat.stroke == Stroke::Legato
+                    && seat.auto_bow_dir
+                    && !seat.held
+                {
+                    let mut stream = SeedStream(seat.rng);
+                    let wait = FREE_REBOW_RANGE_S.0
+                        + (FREE_REBOW_RANGE_S.1 - FREE_REBOW_RANGE_S.0) * stream.unit();
+                    seat.rng = stream.0;
+                    seat.push(Pending {
+                        at: now + ((wait * rate) as u64).max(1),
+                        note: seat.note,
+                        act: Act::FreeRebow,
+                    });
+                    self.bank.player(player).rebow();
+                }
+            }
         }
     }
 
@@ -1152,6 +1228,7 @@ impl StringInstrumentUnit {
     fn begin_pose(&mut self, player: usize, pose: ResolvedPose, stroke: Stroke, owned: bool, slur: bool) {
         let rate = f64::from(self.sample_rate);
         let now = self.now;
+        let players = self.bank.len();
         let measured_hz = (!owned).then_some(self.tremolo_hz);
         let seat = &mut self.seats[player];
         let instrument = self.bank.player(player);
@@ -1198,7 +1275,7 @@ impl StringInstrumentUnit {
         }
         let (depth, vibrato_rate) = seat.vibrato(s);
         instrument.set_string_vibrato(s, depth, vibrato_rate);
-        seat.schedule(now, rate, measured_hz);
+        seat.schedule(now, rate, measured_hz, players);
     }
 }
 
@@ -1220,7 +1297,7 @@ impl Seat {
         }
     }
 
-    fn mute_mass(&self, base: f32) -> f64 {
+    fn mute_mass(&self, base: f32, family: StringFamily) -> f64 {
         let asked = if !self.tone_mute.is_nan() {
             self.tone_mute
         } else if !self.physical_mute.is_nan() {
@@ -1229,9 +1306,15 @@ impl Seat {
             base.clamp(0.0, 15.0)
         };
         let mode = if self.tone_mute_mode != 0 { self.tone_mute_mode } else { u32::from(self.mute_mode) };
+        let family_idx = match family {
+            StringFamily::Violin => 0,
+            StringFamily::Viola => 1,
+            StringFamily::Cello => 2,
+            StringFamily::Contrabass => 3,
+        };
         match mode {
             1 => 0.0,
-            2 if asked == 0.0 => ORDINARY_MUTE_G,
+            2 if asked == 0.0 => ORDINARY_MUTE_G[family_idx],
             _ => f64::from(asked),
         }
     }
@@ -1265,7 +1348,7 @@ impl Seat {
         }
     }
 
-    fn schedule(&mut self, now: u64, rate: f64, measured_hz: Option<f64>) {
+    fn schedule(&mut self, now: u64, rate: f64, measured_hz: Option<f64>, players: usize) {
         let (delay, act) = match self.stroke {
             Stroke::Staccato => (STACCATO_S, Act::Leave),
             Stroke::Ricochet(bounces) if bounces > 1 => (RICOCHET_S, Act::Bounce(bounces.min(12) - 2)),
@@ -1274,6 +1357,13 @@ impl Seat {
                 (1.0 / hz, Act::Turn)
             }
             Stroke::TremoloUnmeasured => (1.0 / TREMOLO_HZ, Act::Turn),
+            Stroke::Legato if players >= 4 && self.auto_bow_dir => {
+                let mut stream = SeedStream(self.rng);
+                let delay = FREE_REBOW_RANGE_S.0
+                    + (FREE_REBOW_RANGE_S.1 - FREE_REBOW_RANGE_S.0) * stream.unit();
+                self.rng = stream.0;
+                (delay, Act::FreeRebow)
+            }
             _ => return,
         };
         let at = now + ((delay * rate) as u64).max(1);
@@ -1320,7 +1410,7 @@ impl Seat {
 }
 
 const UNIT_SNAPSHOT_MAGIC: u32 = 0x5355_4E54;
-const UNIT_SNAPSHOT_VERSION: u16 = 3;
+const UNIT_SNAPSHOT_VERSION: u16 = 4;
 
 fn encode_stroke(s: Stroke) -> u32 {
     match s {
@@ -1467,6 +1557,7 @@ impl State for Option<Pending> {
                     Act::Event(StringEvent::LeftHandPluck { midi, string, dynamic }) => {
                         (15, string.map_or(u32::MAX, u32::from), midi, dynamic)
                     }
+                    Act::FreeRebow => (16, 0, 0.0, 0.0),
                 };
                 w.write_u32(tag)?;
                 w.write_u64(p.at)?;
@@ -1563,6 +1654,7 @@ impl State for Option<Pending> {
                     dynamic: arg2,
                 }),
             }),
+            16 => Some(Pending { at, note, act: Act::FreeRebow }),
             _ => return Err(SnapshotError::CorruptPayload),
         };
         Ok(())
@@ -1585,7 +1677,7 @@ impl State for Seat {
         + Ramp::SIZE
         + QUEUE * <Option<Pending> as State>::SIZE
         + 4 * 7
-        + 8 * 4
+        + 8 * 5
         + 32 + MAX_STRINGS * ToneVibrato::SIZE;
 
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
@@ -1604,7 +1696,9 @@ impl State for Seat {
         w.write_u32(self.note)?;
         w.write_u32(u32::from(self.bowing))?;
         w.write_u32(encode_harmonic(self.harmonic))?;
-        let packed = (self.constraint.map_or(0xFFu32, u32::from) << 8) | u32::from(self.mute_mode);
+        let packed = (u32::from(self.auto_bow_dir) << 16)
+            | (self.constraint.map_or(0xFFu32, u32::from) << 8)
+            | u32::from(self.mute_mode);
         w.write_u32(packed)?;
         self.note_gain.encode(w)?;
         w.write_f32(self.dynamic_override)?;
@@ -1615,6 +1709,7 @@ impl State for Seat {
         w.write_f32(self.tone_mute)?;
         w.write_u32(self.tone_mute_mode)?;
         w.write_f64(self.late)?;
+        w.write_f64(self.onset_late)?;
         w.write_f64(self.sharp)?;
         w.write_f64(self.place)?;
         w.write_u64(self.rng)
@@ -1639,6 +1734,7 @@ impl State for Seat {
         self.bowing = r.read_u32()? != 0;
         self.harmonic = decode_harmonic(r.read_u32()?)?;
         let packed = r.read_u32()?;
+        self.auto_bow_dir = ((packed >> 16) & 1) != 0;
         let c = (packed >> 8) & 0xFF;
         self.constraint = if c == 0xFF { None } else { Some(c as u8) };
         self.mute_mode = (packed & 0xFF) as u8;
@@ -1651,6 +1747,7 @@ impl State for Seat {
         self.tone_mute = r.read_f32()?;
         self.tone_mute_mode = r.read_u32()?;
         self.late = r.read_f64()?;
+        self.onset_late = r.read_f64()?;
         self.sharp = r.read_f64()?;
         self.place = r.read_f64()?;
         self.rng = r.read_u64()?;

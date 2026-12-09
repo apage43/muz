@@ -822,15 +822,25 @@ impl StringInstrumentUnitAdapter {
             }
         }
         let Some(index) = driving else {
-            self.unit.set_note_gain(seat, [1.0; 2]);
             self.unit.shade_native(seat, Shading::default(), f32::NAN, Some(0));
-            self.unit.set_note_mute(seat, StringMuteState::Inherit, None);
+            if !self.unit.is_pluck_ringing(seat) {
+                self.unit.set_note_gain(seat, [1.0; 2]);
+                self.unit.set_note_mute(seat, StringMuteState::Inherit, None);
+            }
             return;
         };
         let v = &self.voices[index];
         let note = NoteShade::of(&v.technique.tech);
         let dynamic = self.dynamic_scale(v);
-        let color = v.lane(LANE_COLOR).or(note.color).or(v.lane(LANE_PRESSURE));
+        let color = v.lane(LANE_COLOR).or(note.color).or_else(|| {
+            v.lane(LANE_PRESSURE).map(|pressure| {
+                let base = self.unit.player_lane_value(seat, PlayerLane::Color) as f32;
+                let is_marcato = matches!(v.stroke, Stroke::Marcato | Stroke::Martele);
+                let scale = if is_marcato { 0.35 } else { 0.50 };
+                let hi = if is_marcato { 0.68 } else { 1.0 };
+                (base + scale * (pressure - 0.5)).clamp(0.0, hi)
+            })
+        });
         let contact = v.lane(LANE_CONTACT).or(contact).or(v.lane(LANE_BRIGHTNESS))
             .or((self.cc_bright >= 0.0).then_some(self.cc_bright));
         let shade = Shading {
@@ -1031,7 +1041,7 @@ impl StringInstrumentUnitAdapter {
         let waiting = self.voices[index].player_mask & !self.voices[index].started_mask;
         for seat in seats(waiting) {
             let v = &self.voices[index];
-            if self.current_frame < v.frame + self.unit.seat_delay(seat) {
+            if self.current_frame < v.frame + self.unit.seat_delay_for(seat, v.frame) {
                 continue;
             }
             let mut pose = v.poses[seat];
@@ -1050,6 +1060,7 @@ impl StringInstrumentUnitAdapter {
             }
             self.voices[index].started_mask |= 1 << seat;
             self.sync_seat(seat, Some(0));
+            self.unit.set_auto_bow(seat, direction == BowDirection::Auto);
             if !stroke.is_plucked() {
                 turn(self.unit.player(seat), direction);
             }
@@ -1093,6 +1104,7 @@ impl StringInstrumentUnitAdapter {
         for seat in seats(next.started_mask) {
             let pose = next.poses[seat];
             let from = old_strings[seat];
+            self.unit.set_auto_bow(seat, next.direction == BowDirection::Auto);
             if next.direction == BowDirection::Retake {
                 self.unit.native_off(seat, from, old_stroke);
                 self.unit.player(seat).set_next_bow(true);
@@ -1527,6 +1539,7 @@ impl Unit for StringInstrumentUnitAdapter {
                 if let Some(index) = self.addressed(tone_id, u16::MAX) {
                     self.voices[index].direction = direction;
                     for seat in seats(self.voices[index].started_mask) {
+                        self.unit.set_auto_bow(seat, direction == BowDirection::Auto);
                         turn(self.unit.player(seat), direction);
                     }
                 } else if let Some(stage) = self.stage(tone_id, u16::MAX) {

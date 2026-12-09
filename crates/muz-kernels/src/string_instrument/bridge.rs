@@ -132,11 +132,27 @@ pub struct CoupledBridge {
     /// bridge: hh, hv, vv.
     solve: [f64; 3],
     mute_kg: f64,
+    /// Resonant frequency of the compliant mute clip, Hz (scaled to the
+    /// family's Bridge Hill).
+    mute_hz: f64,
+    /// Family-calibrated reference mute mass, kg, for smooth waist-clamping
+    /// radiation isolation.
+    mute_ref_kg: f64,
+    mute_stiffness: f64,
+    mute_dc: f64,
+    mute_inv_delta: f64,
+    mute_load: f64,
+    /// Passive viscoelastic damping of the mute clip on the bridge waist, N s/m.
+    mute_waist_damp: f64,
+    /// Bridge-to-soundboard radiation transmissibility under mute clamping (1.0 unmuted).
+    mute_transmission: f64,
     mode_state: Vec<ModeState>,
     /// Spring of each string's pad, along and across its bowing plane, as
     /// the square root of twice its energy.
     pad_state: Vec<[f64; 2]>,
     mute_momentum: [f64; 2],
+    /// Relative compression of the compliant mute clip, m.
+    mute_stretch: [f64; 2],
     /// Share of its length each string sounds over.
     sounding: Vec<f64>,
     /// The lever each string meets the bridge through.
@@ -146,7 +162,16 @@ pub struct CoupledBridge {
     listening: f64,
 }
 
-payload!(CoupledBridge, mode_state, pad_state, mute_momentum, sounding, coupling);
+payload!(CoupledBridge, mode_state, pad_state, mute_momentum, mute_stretch, sounding, coupling);
+
+/// Ratio of the compliant mute-clip resonance frequency to the body's Bridge Hill.
+const MUTE_CLIP_RATIO: f64 = 1.75;
+/// Viscous damping ratio of the rubber/ebony mute clip.
+const MUTE_CLIP_ZETA: f64 = 0.65;
+/// Viscoelastic bridge-waist damping share (relative to `omega_m * mute_kg`).
+const MUTE_WAIST_DAMP_SHARE: f64 = 0.12;
+/// Bridge-waist radiation isolation coefficient at nominal family mute mass.
+const MUTE_WAIST_ISOLATION: f64 = 0.45;
 
 /// Resistance of a string's loss pad over its wave impedance: what the end
 /// of the open string looks like far above the audio band.
@@ -166,6 +191,12 @@ impl CoupledBridge {
     ) -> Self {
         let dt = 1.0 / rate;
         assert!(modes.len() <= MAX_MODES && strings.len() <= MAX_PORTS);
+        let hill_hz = modes
+            .iter()
+            .max_by(|a, b| a.residue_total().total_cmp(&b.residue_total()))
+            .map_or(2000.0, |m| m.freq_hz);
+        let mute_hz = (MUTE_CLIP_RATIO * hill_hz).clamp(600.0, 0.25 * rate);
+        let mute_ref_kg = (0.0085 * (1200.0 / hill_hz.max(300.0)).powf(1.8)).clamp(0.0015, 0.018);
         let mut gain = [0.0; 3];
         let modes: Vec<Mode> = modes
             .iter()
@@ -260,16 +291,50 @@ impl CoupledBridge {
             loaded_total: 0.0,
             solve: [1.0, 0.0, 1.0],
             mute_kg: 0.0,
+            mute_hz,
+            mute_ref_kg,
+            mute_stiffness: 0.0,
+            mute_dc: 0.0,
+            mute_inv_delta: 0.0,
+            mute_load: 0.0,
+            mute_waist_damp: 0.0,
+            mute_transmission: 1.0,
             mute_momentum: [0.0; 2],
+            mute_stretch: [0.0; 2],
         };
         bridge.refresh();
         bridge
     }
 
+    fn mute_warped_omega(&self) -> f64 {
+        2.0 / self.dt * (0.5 * TAU * self.mute_hz * self.dt).tan()
+    }
+
     fn refresh(&mut self) {
         self.loaded_total = self.ports.iter().map(|p| p.coupling * p.coupling * p.loaded).sum();
+        if self.mute_kg > 0.0 {
+            let wm = self.mute_warped_omega();
+            let k = self.mute_kg * wm * wm;
+            let c = 2.0 * MUTE_CLIP_ZETA * self.mute_kg * wm;
+            let dc = c + 0.5 * self.dt * k;
+            let delta = 1.0 + 0.5 * self.dt * dc / self.mute_kg;
+            self.mute_stiffness = k;
+            self.mute_dc = dc;
+            self.mute_inv_delta = 1.0 / delta;
+            self.mute_load = dc * self.mute_inv_delta;
+            self.mute_waist_damp = MUTE_WAIST_DAMP_SHARE * wm * self.mute_kg;
+            let ratio = (self.mute_kg / self.mute_ref_kg).clamp(0.0, 2.5);
+            self.mute_transmission = 1.0 / (1.0 + MUTE_WAIST_ISOLATION * ratio.sqrt());
+        } else {
+            self.mute_stiffness = 0.0;
+            self.mute_dc = 0.0;
+            self.mute_inv_delta = 0.0;
+            self.mute_load = 0.0;
+            self.mute_waist_damp = 0.0;
+            self.mute_transmission = 1.0;
+        }
         let [ghh, ghv, gvv] = self.gain;
-        let load = self.loaded_total + 2.0 * self.mute_kg / self.dt;
+        let load = self.loaded_total + self.mute_load + self.mute_waist_damp;
         // (1 + G load) w = G push + free
         let (a, b, d) = (1.0 + ghh * load, ghv * load, 1.0 + gvv * load);
         let det = a * d - b * b;
@@ -280,6 +345,7 @@ impl CoupledBridge {
         self.mode_state.fill(ModeState::default());
         self.pad_state.fill([0.0; 2]);
         self.mute_momentum = [0.0; 2];
+        self.mute_stretch = [0.0; 2];
     }
 
     /// String `port` now sounds over `alpha` of its length.
@@ -314,12 +380,17 @@ impl CoupledBridge {
     /// keeps its velocity.
     pub fn set_mute(&mut self, kg: f64) {
         let kg = kg.max(0.0);
-        let keep = if self.mute_kg > 0.0 {
-            kg / self.mute_kg
+        if kg == 0.0 {
+            self.mute_momentum = [0.0; 2];
+            self.mute_stretch = [0.0; 2];
         } else {
-            0.0
-        };
-        self.mute_momentum = [self.mute_momentum[0] * keep, self.mute_momentum[1] * keep];
+            let keep = if self.mute_kg > 0.0 {
+                kg / self.mute_kg
+            } else {
+                0.0
+            };
+            self.mute_momentum = [self.mute_momentum[0] * keep, self.mute_momentum[1] * keep];
+        }
         self.mute_kg = kg;
         self.refresh();
     }
@@ -373,11 +444,20 @@ impl CoupledBridge {
             }
         }
         let free = [free_h[0] + free_h[1], free_v[0] + free_v[1]];
-        let inertia = 2.0 * self.mute_kg / dt;
-        let push = [
-            held[0] + 2.0 / dt * self.mute_momentum[0],
-            held[1] + 2.0 / dt * self.mute_momentum[1],
-        ];
+        let mute_free = if self.mute_kg > 0.0 {
+            let inv_m = 1.0 / self.mute_kg;
+            [
+                (self.mute_stiffness * self.mute_stretch[0]
+                    - self.mute_dc * (self.mute_momentum[0] * inv_m))
+                    * self.mute_inv_delta,
+                (self.mute_stiffness * self.mute_stretch[1]
+                    - self.mute_dc * (self.mute_momentum[1] * inv_m))
+                    * self.mute_inv_delta,
+            ]
+        } else {
+            [0.0; 2]
+        };
+        let push = [held[0] - mute_free[0], held[1] - mute_free[1]];
         let [ghh, ghv, gvv] = self.gain;
         let rhs = [
             ghh * push[0] + ghv * push[1] + free[0],
@@ -385,17 +465,21 @@ impl CoupledBridge {
         ];
         let [shh, shv, svv] = self.solve;
         let w = [shh * rhs[0] + shv * rhs[1], shv * rhs[0] + svv * rhs[1]];
-        let mute_force = [
-            inertia * w[0] - 2.0 / dt * self.mute_momentum[0],
-            inertia * w[1] - 2.0 / dt * self.mute_momentum[1],
+        let clip_force = [
+            self.mute_load * w[0] + mute_free[0],
+            self.mute_load * w[1] + mute_free[1],
         ];
-        self.mute_momentum = [
-            2.0 * self.mute_kg * w[0] - self.mute_momentum[0],
-            2.0 * self.mute_kg * w[1] - self.mute_momentum[1],
-        ];
+        if self.mute_kg > 0.0 {
+            let inv_m = 1.0 / self.mute_kg;
+            for a in 0..2 {
+                let v_mid = self.mute_momentum[a] * inv_m + 0.5 * dt * inv_m * clip_force[a];
+                self.mute_momentum[a] += dt * clip_force[a];
+                self.mute_stretch[a] += dt * (w[a] - v_mid);
+            }
+        }
         let foot_force = [
-            held[0] - self.loaded_total * w[0] - mute_force[0],
-            held[1] - self.loaded_total * w[1] - mute_force[1],
+            held[0] - self.loaded_total * w[0] - clip_force[0] - self.mute_waist_damp * w[0],
+            held[1] - self.loaded_total * w[1] - clip_force[1] - self.mute_waist_damp * w[1],
         ];
         let (mut left, mut right) = ([0.0; 2], [0.0; 2]);
         for ((pair, state), h) in self.pairs.iter().zip(&mut self.mode_state).zip(&alone) {
@@ -428,9 +512,10 @@ impl CoupledBridge {
                 pad[pol] += port.creep * (force - port.root * pad[pol]);
             }
         }
+        let t = self.mute_transmission;
         BridgeOutput {
-            radiated,
-            foot_force,
+            radiated: [radiated[0] * t, radiated[1] * t],
+            foot_force: [foot_force[0] * t, foot_force[1] * t],
         }
     }
 
@@ -448,6 +533,9 @@ impl CoupledBridge {
         let pads: f64 = self.pad_state.iter().flatten().map(|y| 0.5 * y * y).sum();
         let mute = if self.mute_kg > 0.0 {
             (self.mute_momentum[0].powi(2) + self.mute_momentum[1].powi(2)) / (2.0 * self.mute_kg)
+                + 0.5
+                    * self.mute_stiffness
+                    * (self.mute_stretch[0].powi(2) + self.mute_stretch[1].powi(2))
         } else {
             0.0
         };
@@ -497,6 +585,18 @@ impl CoupledBridge {
         yb[0] * e[0] * e[0] + (yb[1] + yb[2]) * e[0] * e[1] + yb[3] * e[1] * e[1]
     }
 
+    /// Mechanical impedance of the compliant mute clip and bridge-waist damper at `s`.
+    fn mute_impedance(&self, s: Complex64) -> Complex64 {
+        if self.mute_kg <= 0.0 {
+            return Complex64::new(0.0, 0.0);
+        }
+        let wm = self.mute_warped_omega();
+        let k = self.mute_kg * wm * wm;
+        let c = 2.0 * MUTE_CLIP_ZETA * self.mute_kg * wm;
+        let clip = (s * self.mute_kg * (s * c + k)) / (s * s * self.mute_kg + s * c + k);
+        clip + Complex64::new(MUTE_WAIST_DAMP_SHARE * wm * self.mute_kg, 0.0)
+    }
+
     /// Mobility of the bridge along `angle` with every string and the mute
     /// on it, s/kg, at `theta` radians per sample: the strings all on the
     /// lever of one nobody plays.
@@ -507,7 +607,7 @@ impl CoupledBridge {
             .iter()
             .map(|p| self.listening * self.listening * Self::absorbing(p, p.alpha, s))
             .sum();
-        let around = strings + s * self.mute_kg;
+        let around = strings + self.mute_impedance(s);
         let none = Complex64::new(0.0, 0.0);
         self.loaded_mobility(theta, [around, none, around], [angle.cos(), angle.sin()])
     }
@@ -528,7 +628,7 @@ impl CoupledBridge {
             .filter(|(i, _)| *i != port)
             .map(|(_, p)| self.listening * self.listening * Self::absorbing(p, p.alpha, s))
             .sum();
-        let around = others + s * self.mute_kg;
+        let around = others + self.mute_impedance(s);
         let cross = [-me.sin, me.cos];
         let across = Self::absorbing(&me, alpha, s);
         let load = [
