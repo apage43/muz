@@ -34,12 +34,13 @@ const DIFF_BASE_DELAYS: [f32; 4] = [137.0, 193.0, 257.0, 331.0];
 
 /// Mutually prime 2-stage allpass diffuser lengths (samples at 48 kHz) for
 /// Decca Tree room pickup, Wide Outriggers, and Early Reflections.
-const TREE_DIFF_L: [f32; 2] = [149.0, 271.0];
-const TREE_DIFF_R: [f32; 2] = [173.0, 307.0];
-const OUT_DIFF_L: [f32; 2] = [211.0, 379.0];
-const OUT_DIFF_R: [f32; 2] = [239.0, 419.0];
-const ER_DIFF_L: [f32; 2] = [113.0, 179.0];
-const ER_DIFF_R: [f32; 2] = [131.0, 197.0];
+/// Tuned to avoid tubular 500 Hz–1.5 kHz coloration on dry percussive plucks.
+const TREE_DIFF_L: [f32; 2] = [163.0, 293.0];
+const TREE_DIFF_R: [f32; 2] = [191.0, 331.0];
+const OUT_DIFF_L: [f32; 2] = [227.0, 401.0];
+const OUT_DIFF_R: [f32; 2] = [257.0, 443.0];
+const ER_DIFF_L: [f32; 2] = [191.0, 313.0];
+const ER_DIFF_R: [f32; 2] = [223.0, 353.0];
 
 /// 8 quadrature/coprime slow LFO rates (0.18..0.53 Hz) and modulation depths
 /// (±6..14 samples at 48 kHz) to break stationary metallic FDN eigenmodes
@@ -371,10 +372,13 @@ impl Stage {
         let max_sub_d = self.sub_delay.samples.len().saturating_sub(3).max(1) as f32;
         g.direct_delay = ((direct_s * r) as f32).clamp(1.0, max_sub_d.min((STAGE_BUF_LEN - 64) as f32));
 
-        // Head-scale psychoacoustic ITD (<= 0.45 ms) applied only to L/R hi-band direct arrival.
-        let max_itd_samples = (0.00045 * r) as f32;
-        g.itd_l = sx.max(0.0) * max_itd_samples;
-        g.itd_r = (-sx).max(0.0) * max_itd_samples;
+        // Direct arrival stays strictly phase-coherent (zero broadband L/R ITD):
+        // applying sub-ms inter-channel delays to broadband Spot+Tree direct signals
+        // creates 180-degree Mid comb notches and S>M phase inversion in 1.5–7 kHz
+        // (e.g. 0.09 ms at sx=-0.20 nulls Mid dead at 5.5 kHz!). Localization comes
+        // cleanly from constant-power ILD panning + distance air LP + diffused room pickup.
+        g.itd_l = 0.0;
+        g.itd_r = 0.0;
 
         // Gentle acoustic rolloff (power 0.72) for orchestral front-to-back balance
         g.tree_gain = (d_ref / avg_tree_d).powf(0.72).clamp(0.28, 1.35) as f32;
@@ -432,8 +436,8 @@ impl Stage {
             g.early_gain_l[i] = (sign * refl * (d_ref / dl).powf(0.95) * damp_l) as f32;
             g.early_gain_r[i] = (sign * refl * (d_ref / dr).powf(0.95) * damp_r) as f32;
         }
-        // 2-pole HF air/wall absorption cutoff for early reflections
-        let early_cut = (6800.0 - f64::from(damp) * 3800.0).clamp(1800.0, r * 0.42);
+        // 2-pole HF air/wall absorption cutoff for early reflections (warm timber wall decay)
+        let early_cut = (5200.0 - f64::from(damp) * 3000.0).clamp(1600.0, r * 0.42);
         g.early_lp_a = (1.0 - (-TAU * early_cut / r).exp()) as f32;
 
         // Room-scaled late hall pre-delay: 22 ms * room_size (clamped 16..70 ms)
@@ -466,9 +470,9 @@ impl Stage {
         g.fdn_low_split_a = (1.0 - (-TAU * 360.0 / r).exp()) as f32;
         g.hp_a = (1.0 - (-TAU * 85.0 / r).exp()) as f32;
 
-        // Pre-TOA LR2 sub-mono crossover at 165 Hz: keeps <145 Hz > +0.97 L/R correlated
-        // with <0.3 dB mono loss at extreme off-center seats while summing flat across crossover.
-        let wc = (PI * 165.0 / r).clamp(1e-5, 1.4).tan();
+        // Pre-TOA LR2 sub-mono crossover at 180 Hz: keeps <150 Hz > +0.97 L/R correlated
+        // and tightens low-mid cello/bass Side weight with <0.3 dB mono loss at off-center seats.
+        let wc = (PI * 180.0 / r).clamp(1e-5, 1.4).tan();
         g.xover_g = (wc / (1.0 + wc)) as f32;
     }
 }
@@ -624,12 +628,12 @@ impl Unit for Stage {
             let mut ap_l = self.air_tree_diff[0];
             let mut ap_r = self.air_tree_diff[1];
             for i in 0..2 {
-                ap_l = allpass_tick(&mut self.tree_diff_l[i], ap_l, 0.56);
-                ap_r = allpass_tick(&mut self.tree_diff_r[i], ap_r, 0.56);
+                ap_l = allpass_tick(&mut self.tree_diff_l[i], ap_l, 0.42);
+                ap_r = allpass_tick(&mut self.tree_diff_r[i], ap_r, 0.42);
             }
 
-            tree_l_out = self.air_tree_dir[0] * 0.78 + ap_l * 0.22;
-            tree_r_out = self.air_tree_dir[1] * 0.78 + ap_r * 0.22;
+            tree_l_out = self.air_tree_dir[0] * 0.82 + ap_l * 0.18;
+            tree_r_out = self.air_tree_dir[1] * 0.82 + ap_r * 0.18;
         }
 
         // 3. Wide Outriggers: allpass-decorrelated wide lateral room pickup
@@ -649,11 +653,11 @@ impl Unit for Stage {
             let mut ap_l = self.air_out[0];
             let mut ap_r = self.air_out[1];
             for i in 0..2 {
-                ap_l = allpass_tick(&mut self.out_diff_l[i], ap_l, 0.58);
-                ap_r = allpass_tick(&mut self.out_diff_r[i], ap_r, 0.58);
+                ap_l = allpass_tick(&mut self.out_diff_l[i], ap_l, 0.46);
+                ap_r = allpass_tick(&mut self.out_diff_r[i], ap_r, 0.46);
             }
-            outr_l = ap_l * 0.30;
-            outr_r = ap_r * 0.30;
+            outr_l = ap_l * 0.26;
+            outr_r = ap_r * 0.26;
         }
 
         // 4. 8 Image-Source Early Reflections -> 2-pole HF absorption -> 2-stage stereo allpass
@@ -671,17 +675,17 @@ impl Unit for Stage {
                 sum_r += mono_r * g.early_gain_r[i];
             }
             // 2-pole air/wall HF absorption
-            self.early_lp1[0] += (sum_l * 0.24 - self.early_lp1[0]) * g.early_lp_a;
+            self.early_lp1[0] += (sum_l * 0.22 - self.early_lp1[0]) * g.early_lp_a;
             self.early_lp2[0] += (self.early_lp1[0] - self.early_lp2[0]) * g.early_lp_a;
-            self.early_lp1[1] += (sum_r * 0.24 - self.early_lp1[1]) * g.early_lp_a;
+            self.early_lp1[1] += (sum_r * 0.22 - self.early_lp1[1]) * g.early_lp_a;
             self.early_lp2[1] += (self.early_lp1[1] - self.early_lp2[1]) * g.early_lp_a;
 
-            // Stereo 2-stage allpass scatter network (eliminates discrete slaps & flutter echoes)
+            // Gentle stereo 2-stage allpass scatter (eliminates slaps without tubular ring)
             let mut ap_l = self.early_lp2[0];
             let mut ap_r = self.early_lp2[1];
             for i in 0..2 {
-                ap_l = allpass_tick(&mut self.er_diff_l[i], ap_l, 0.62);
-                ap_r = allpass_tick(&mut self.er_diff_r[i], ap_r, 0.62);
+                ap_l = allpass_tick(&mut self.er_diff_l[i], ap_l, 0.45);
+                ap_r = allpass_tick(&mut self.er_diff_r[i], ap_r, 0.45);
             }
             er_l = ap_l;
             er_r = ap_r;

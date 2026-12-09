@@ -882,3 +882,71 @@ fn sampler_zones_per_zone_pan_and_extended_attack_ms() {
     // Silence unused imports warning if NodeId/ParamIdx aren't needed directly.
     let _ = (NodeId(0), ParamIdx(0));
 }
+
+#[test]
+fn fx_stage_mid_dominates_side_across_upper_mid_and_presence() {
+    // Regression for broadband direct ITD phase inversion: off-center seats must NOT
+    // cancel Mid (L+R) and invert S>M across 1.5–7 kHz on a correlated mono source.
+    let n = 16_384usize;
+    let mut imp = vec![0.0_f32; n];
+    imp[64] = 1.0;
+
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(n);
+
+    for (label, sx, sy) in [
+        ("solo_center_left", -0.20_f32, 0.14_f32),
+        ("front_section_left", -0.60_f32, 0.22_f32),
+        ("front_section_right", 0.58_f32, 0.26_f32),
+    ] {
+        let mut stage = make_device(
+            "fx.stage",
+            &[
+                ("stage_x", sx),
+                ("stage_y", sy),
+                ("room_size", 1.05),
+                ("spot_mix", 0.48),
+                ("tree_mix", 0.62),
+                ("outrigger_mix", 0.30),
+                ("early_mix", 0.22),
+                ("hall_mix", 0.0),
+                ("damping", 0.46),
+                ("width", 0.96),
+            ],
+        );
+        let (ol, or) = render(stage.as_mut(), &imp, &imp, &[]);
+
+        let mut mid_buf: Vec<Complex<f64>> = ol
+            .iter()
+            .zip(&or)
+            .map(|(&l, &r)| Complex::new(0.5 * f64::from(l + r), 0.0))
+            .collect();
+        let mut side_buf: Vec<Complex<f64>> = ol
+            .iter()
+            .zip(&or)
+            .map(|(&l, &r)| Complex::new(0.5 * f64::from(l - r), 0.0))
+            .collect();
+        fft.process(&mut mid_buf);
+        fft.process(&mut side_buf);
+
+        for (lo, hi, max_s_minus_m_db) in [
+            (1500.0_f64, 4000.0_f64, -1.5_f64),
+            (4000.0_f64, 7000.0_f64, -1.5_f64),
+        ] {
+            let mut m_e = 0.0_f64;
+            let mut s_e = 0.0_f64;
+            for k in 1..(n / 2) {
+                let f = k as f64 * f64::from(SR) / n as f64;
+                if f >= lo && f < hi {
+                    m_e += mid_buf[k].norm_sqr();
+                    s_e += side_buf[k].norm_sqr();
+                }
+            }
+            let s_minus_m_db = 10.0 * ((s_e + 1e-18) / (m_e + 1e-18)).log10();
+            assert!(
+                s_minus_m_db <= max_s_minus_m_db,
+                "fx.stage {label} (sx={sx}) S-M in {lo}..{hi} Hz = {s_minus_m_db:+.2} dB (expected <= {max_s_minus_m_db:+.2} dB)"
+            );
+        }
+    }
+}
