@@ -1036,8 +1036,13 @@ impl PlayerInstrument {
             p.string_angle = s as f64;
             p.beta = beta * ratio * pose.mode_share;
             p.speed = p.direction * p.catch_speed;
-            let eff_speed = p.catch_speed.abs().max(0.22 * speed);
-            let start_force = (start_share * force).min(0.78 * playability.max_force(beta, eff_speed));
+            let (eff_floor, start_cap) = if p.technique == Technique::Marcato.index() {
+                (0.22, 0.78)
+            } else {
+                (0.50, 0.90)
+            };
+            let eff_speed = p.catch_speed.abs().max(eff_floor * speed);
+            let start_force = (start_share * force).min(start_cap * playability.max_force(beta, eff_speed));
             p.grip = 1.0;
             p.bow_point = match bow_pt_rand {
                 Some(r) => if p.direction > 0.0 { 0.20 + 0.08 * r } else { 0.80 + 0.08 * r },
@@ -1763,7 +1768,11 @@ impl PlayerInstrument {
                 let delay_s = VIBRATO_DELAY_S
                     * (1.0 + p.humanize.min(1.0) * (self.vibrato_delay_scale - 1.0));
                 let swell = ((age - delay_s) / VIBRATO_SWELL_S).clamp(0.0, 1.0);
-                let depth_wander = (1.0 + 0.18 * p.humanize.min(1.0) * p.drift[4]).clamp(0.65, 1.35);
+                let depth_wander = if self.config.player_seed != 0 {
+                    (1.0 + 0.18 * p.humanize.min(1.0) * p.drift[4]).clamp(0.65, 1.35)
+                } else {
+                    1.0
+                };
                 let cents = hand.vibrato_cents * depth_wander * swell * hand.vibrato_phase.sin();
                 ratio *= 2f64.powf(-cents / 1200.0);
             }
@@ -2027,9 +2036,16 @@ impl PlayerInstrument {
         let stiffness = spec.tension_n * sounding / (at * (sounding - at));
         let hold_m = self.calibration.mu_static * force / stiffness;
         // On high stopped positions (ratio < 0.45), shorter periods release faster.
+        // Marcato starts with a brisker initial bow speed so the stroke enters the
+        // Schelleng wedge with healthy headroom and builds its accent swell cleanly.
         let wait_s = ATTACK_WAIT_S * (p.note_ratio / 0.45).clamp(0.25, 1.0);
         let p = &mut self.performer;
-        p.catch_speed = (hold_m / wait_s * p.per_stroke[2]).min(start_share * speed);
+        let base_catch = (hold_m / wait_s * p.per_stroke[2]).min(start_share * speed);
+        p.catch_speed = if p.technique == Technique::Marcato.index() {
+            base_catch.max((1.25 * speed * p.per_stroke[2]).min(1.50 * speed))
+        } else {
+            base_catch
+        };
         p.attack_accel = (speed * swell / rise * p.per_stroke[2]).clamp(0.5, ATTACK_LIMIT);
     }
 
@@ -2324,8 +2340,8 @@ impl PlayerInstrument {
                 } else {
                     match p.technique {
                         2 => (
-                            1.0 + MARCATO_SWELL * (-age / MARCATO_S).exp(),
-                            1.0 + MARCATO_PRESS * (-age / MARCATO_S).exp(),
+                            1.0 + MARCATO_SWELL * (-age / MARCATO_SWELL_S).exp(),
+                            1.0 + MARCATO_PRESS * (-age / MARCATO_PRESS_S).exp(),
                         ),
                         1 => (
                             1.0 + DETACHE_SWELL * (-age / DETACHE_S).exp(),
@@ -2376,24 +2392,22 @@ impl PlayerInstrument {
                 });
                 let port_force_scale = 1.0 - 0.28 * portamento_bell;
                 let mut force = force_goal * share * press * port_force_scale * (1.0 + 0.03 * h * p.drift[1]);
-                // Unconditional lead-compensated Schelleng ceiling so bow force
-                // drops synchronously with bow deceleration rather than choking,
-                // while preserving full ff force_goal headroom on steady legato.
-                let decel_pred = if want.abs() < p.speed.abs() {
+                // Lead-compensated Schelleng ceiling during accents, heavy color,
+                // or bow deceleration so force drops synchronously with bow speed
+                // rather than choking, while preserving calibrated legato dynamics.
+                let decelerating = want.abs() < p.speed.abs();
+                let decel_pred = if decelerating {
                     (p.speed + (want - p.speed).clamp(-accel * FORCE_TAU_S, accel * FORCE_TAU_S)).abs()
                 } else {
                     (p.speed + step).abs()
                 };
-                if p.turning == 0 || (p.turning == TURN_LEAVING && press > 1.001) {
-                    let (cap_ratio, floor_share) = if press > 1.001 {
-                        (0.86, 0.22)
-                    } else if p.color > 0.72 {
-                        (0.90, 0.28)
-                    } else {
-                        (0.96, 0.45)
-                    };
-                    let speed_pred = decel_pred.max(floor_share * speed_goal);
-                    let force_ceil = cap_ratio * force_ceiling(speed_pred);
+                if press > 1.001 || swell > 1.01 {
+                    let speed_pred = decel_pred.max(0.22 * speed_goal);
+                    let force_ceil = 0.86 * force_ceiling(speed_pred);
+                    force = force.min(force_ceil);
+                } else if p.color > 0.72 {
+                    let eff_speed = p.speed.abs().max(0.28 * speed_goal);
+                    let force_ceil = 0.96 * force_ceiling(eff_speed);
                     force = force.min(force_ceil);
                 }
                 if p.turning == TURN_LEAVING
@@ -2526,11 +2540,12 @@ const ATTACK_RISE_S: (f64, f64, f64) = (0.045, 0.035, 0.025);
 const ATTACK_PERIODS: f64 = 7.0;
 /// Slowest the bow ever gathers speed, m/s^2.
 const ATTACK_FLOOR: f64 = 0.3;
-/// Marcato: how much faster and heavier the bow starts, and how long the
-/// bite lasts, s.
-const MARCATO_SWELL: f64 = 0.85;
+/// Marcato: decoupled speed swell (sustained acoustic accent peak) and shorter
+/// pressure bite (clean Schelleng headroom without choking), s.
+const MARCATO_SWELL: f64 = 1.72;
+const MARCATO_SWELL_S: f64 = 0.135;
 const MARCATO_PRESS: f64 = 0.38;
-const MARCATO_S: f64 = 0.045;
+const MARCATO_PRESS_S: f64 = 0.045;
 const DETACHE_SWELL: f64 = 0.25;
 const DETACHE_PRESS: f64 = 0.1;
 const DETACHE_S: f64 = 0.05;
