@@ -37,7 +37,7 @@ pub(crate) use lanes::lane_dim;
 mod lower_fn;
 mod modifiers;
 mod patch_instance;
-mod signatures;
+pub(crate) mod signatures;
 mod units;
 
 pub use errors::{EvalError, EvalErrorKind, USER_WARNING_CODE, nearest_names};

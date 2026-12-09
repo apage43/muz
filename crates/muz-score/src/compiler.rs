@@ -193,22 +193,214 @@ pub fn target_source_files(path: &Path) -> Result<Vec<PathBuf>, Vec<Diagnostic>>
     load_target(path).map(|loaded| loaded.loaded_files)
 }
 
+/// Lightweight AST-level index of sibling `.mz` files in a spine directory,
+/// collected during single-file checks so sibling tracks, buses, parts,
+/// sidechain keys, automations, mutes, checks, and patches resolve without
+/// forcing unused sibling imports.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SiblingIndex {
+    pub tracks: BTreeSet<String>,
+    pub buses: BTreeSet<String>,
+    pub parts: BTreeSet<String>,
+    /// Sibling tracks whose insert list contains a `gain` insert (`fx.gain` /
+    /// `mix.gain` / `.id("gain")`), so `<track>.gain` still warns in single-file
+    /// automation checks.
+    pub track_has_gain_insert: BTreeSet<String>,
+    /// Sibling buses whose insert list contains a `gain` insert.
+    pub bus_has_gain_insert: BTreeSet<String>,
+}
+
+impl SiblingIndex {
+    pub fn has_route(&self, name: &str) -> bool {
+        if self.tracks.contains(name) || self.buses.contains(name) {
+            return true;
+        }
+        if let Some((track, _)) = name.split_once('.') {
+            return self.tracks.contains(track);
+        }
+        false
+    }
+}
+
+/// Extra loading context produced by [`load_target`] and passed into
+/// [`compile_pass`]. In-memory compiles default to empty metadata.
+#[derive(Clone, Debug, Default)]
+struct LoadContext {
+    /// Canonical paths of external `spine.mz` files loaded solely as implicit
+    /// value providers for an imported file from another directory.
+    external_spines: BTreeSet<PathBuf>,
+    /// Map from canonical path of an imported module to the canonical path of
+    /// its external neighboring `spine.mz` value provider.
+    external_spine_for: BTreeMap<PathBuf, PathBuf>,
+    /// Canonical paths of sibling `.mz` files loaded during a single-file check
+    /// solely because the target references a `patch` declared in them.
+    patch_providers: BTreeSet<PathBuf>,
+    /// Sibling `.mz` files discovered in a directory compile (excluding
+    /// `spine.mz` and `piece.mz`), for unreferenced-file warnings (`W0318`).
+    dir_sibling_seeds: Vec<PathBuf>,
+    /// AST-scanned declarations from sibling files not lowered in a single-file
+    /// check beside `spine.mz`.
+    sibling_index: SiblingIndex,
+}
+
 /// What loading a target produced: every file it reads, with their text and resolved imports.
 struct LoadedTarget {
     root_dir: PathBuf,
     loaded_files: Vec<PathBuf>,
     sources: BTreeMap<PathBuf, String>,
     import_map: BTreeMap<(PathBuf, String), PathBuf>,
+    context: LoadContext,
+}
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn declares_own_piece_or_form(file: &SourceFile) -> bool {
+    file.items
+        .iter()
+        .any(|item| matches!(item, Item::Piece(_) | Item::Form(_)))
+}
+
+fn has_piece_items(file: &SourceFile) -> bool {
+    file.items.iter().any(|item| {
+        matches!(
+            item,
+            Item::Piece(_)
+                | Item::Pickup(_)
+                | Item::Tail(_)
+                | Item::Meter(_)
+                | Item::Tempo(_)
+                | Item::Key(_)
+                | Item::Form(_)
+                | Item::Harmony(_)
+                | Item::Part(_)
+                | Item::Override(_)
+                | Item::Track(_)
+                | Item::Bus(_)
+                | Item::Automate(_)
+                | Item::Mute(_)
+                | Item::Check(_)
+        )
+    })
+}
+
+fn top_level_value_names(file: &SourceFile) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for item in &file.items {
+        match item {
+            Item::Asset(a) => {
+                names.insert(a.name.name.clone());
+            }
+            Item::Let(l) => {
+                names.insert(l.name.name.clone());
+            }
+            Item::Fn(f) => {
+                names.insert(f.name.name.clone());
+            }
+            Item::Patch(p) => {
+                names.insert(p.name.name.clone());
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+fn module_unresolved_free_vars(file: &SourceFile) -> BTreeSet<String> {
+    let mut free = FreeVars::default();
+    let mut own = BTreeSet::new();
+    for item in &file.items {
+        match item {
+            Item::Use(u) => {
+                if let Some(a) = &u.alias {
+                    own.insert(a.name.clone());
+                }
+            }
+            Item::Asset(a) => {
+                own.insert(a.name.name.clone());
+            }
+            Item::Let(l) => {
+                own.insert(l.name.name.clone());
+            }
+            Item::Fn(f) => {
+                own.insert(f.name.name.clone());
+            }
+            Item::Patch(p) => {
+                own.insert(p.name.name.clone());
+            }
+            Item::Part(p) => {
+                own.insert(p.name.name.clone());
+            }
+            Item::Track(t) => {
+                own.insert(t.name.name.clone());
+            }
+            Item::Bus(b) => {
+                own.insert(b.name.name.clone());
+            }
+            _ => {}
+        }
+        free.item(item);
+    }
+    free.names
+        .into_keys()
+        .filter(|n| !own.contains(n))
+        .collect()
+}
+
+fn expr_is_gain_insert(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Call { callee, args } => match &callee.kind {
+            ExprKind::Field { field, .. } if field.name == "gain" => true,
+            ExprKind::Field { field, .. } if field.name == "id" => args
+                .first()
+                .is_some_and(|a| matches!(&a.value.kind, ExprKind::StringLit(s) if s == "gain")),
+            ExprKind::Ident(name) if name == "gain" => true,
+            ExprKind::Ident(name) if name == "fx" => args
+                .first()
+                .is_some_and(|a| matches!(&a.value.kind, ExprKind::StringLit(s) if s == "fx.gain")),
+            _ => false,
+        },
+        ExprKind::List(items) => items.iter().any(expr_is_gain_insert),
+        ExprKind::Spread(inner) => expr_is_gain_insert(inner),
+        _ => false,
+    }
+}
+
+fn index_sibling_ast(file: &SourceFile, index: &mut SiblingIndex) {
+    for item in &file.items {
+        match item {
+            Item::Track(t) => {
+                index.tracks.insert(t.name.name.clone());
+                if t.inserts.iter().any(expr_is_gain_insert) {
+                    index.track_has_gain_insert.insert(t.name.name.clone());
+                }
+            }
+            Item::Bus(b) => {
+                index.buses.insert(b.name.name.clone());
+                if b.inserts.iter().any(expr_is_gain_insert) {
+                    index.bus_has_gain_insert.insert(b.name.name.clone());
+                }
+            }
+            Item::Part(p) => {
+                index.parts.insert(p.name.name.clone());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Reads `path` (a `.mz` file or a piece directory, spine-first) and its imports.
 fn load_target(path: &Path) -> Result<LoadedTarget, Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
+    let mut context = LoadContext::default();
+    let mut active_spine_canon: Option<PathBuf> = None;
     let (root_dir, seed_files): (PathBuf, Vec<PathBuf>) = if path.is_dir() {
         let mut files = Vec::new();
         let spine = path.join("spine.mz");
         let piece = path.join("piece.mz");
         if spine.is_file() {
+            active_spine_canon = Some(canonical_or_self(&spine));
             files.push(spine.clone());
         }
         if piece.is_file() {
@@ -234,6 +426,7 @@ fn load_target(path: &Path) -> Result<LoadedTarget, Vec<Diagnostic>> {
             }
         }
         rest.sort();
+        context.dir_sibling_seeds = rest.clone();
         files.extend(rest);
         (path.to_path_buf(), files)
     } else {
@@ -244,11 +437,18 @@ fn load_target(path: &Path) -> Result<LoadedTarget, Vec<Diagnostic>> {
             .to_path_buf();
         let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let mut files = Vec::new();
-        if file_name != "spine.mz" {
+        let standalone = std::fs::read_to_string(path)
+            .ok()
+            .map(|src| declares_own_piece_or_form(&parse(&path.to_string_lossy(), &src).file))
+            .unwrap_or(false);
+        if file_name != "spine.mz" && !standalone {
             let spine = parent.join("spine.mz");
             if spine.is_file() {
+                active_spine_canon = Some(canonical_or_self(&spine));
                 files.push(spine);
             }
+        } else if file_name == "spine.mz" {
+            active_spine_canon = Some(canonical_or_self(path));
         }
         files.push(path.to_path_buf());
         (parent, files)
@@ -260,17 +460,116 @@ fn load_target(path: &Path) -> Result<LoadedTarget, Vec<Diagnostic>> {
     let mut visited = BTreeSet::new();
     let mut import_stack = Vec::new();
 
-    for seed in seed_files {
+    for seed in &seed_files {
         load_file_recursive(
-            &seed,
+            seed,
             &root_dir,
+            active_spine_canon.as_deref(),
+            false,
             &mut visited,
             &mut import_stack,
             &mut loaded_files,
             &mut sources,
             &mut import_map,
+            &mut context,
             &mut diagnostics,
         );
+    }
+
+    // For a single-file check beside `spine.mz`, scan sibling `.mz` files in
+    // the spine directory so sibling tracks, buses, parts, sidechain keys,
+    // automation/check targets, and referenced sibling patches resolve cleanly.
+    let single_file_beside_spine = !path.is_dir()
+        && active_spine_canon.is_some()
+        && path.file_name().and_then(|s| s.to_str()) != Some("spine.mz");
+    if diagnostics.is_empty() && single_file_beside_spine {
+        let mut sibling_paths = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&root_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && p.extension().is_some_and(|e| e == "mz") {
+                    let norm = canonical_or_self(&p);
+                    if !visited.contains(&norm) {
+                        sibling_paths.push(p);
+                    }
+                }
+            }
+        }
+        sibling_paths.sort();
+
+        // Collect all free variables referenced by the target file and its imports
+        // that are not already declared in any loaded file.
+        let mut loaded_defined: BTreeSet<String> = BTreeSet::new();
+        let mut loaded_free: BTreeSet<String> = BTreeSet::new();
+        for lf in &loaded_files {
+            if let Some(src) = sources.get(lf) {
+                let ast = parse(&lf.to_string_lossy(), src).file;
+                loaded_defined.extend(top_level_value_names(&ast));
+                loaded_free.extend(module_unresolved_free_vars(&ast));
+            }
+        }
+        let needed_names: BTreeSet<String> = loaded_free
+            .into_iter()
+            .filter(|n| !loaded_defined.contains(n))
+            .collect();
+
+        let mut sibling_patch_files: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        for sib in &sibling_paths {
+            let Ok(src) = std::fs::read_to_string(sib) else {
+                continue;
+            };
+            let ast = parse(&sib.to_string_lossy(), &src).file;
+            if declares_own_piece_or_form(&ast) {
+                continue;
+            }
+            index_sibling_ast(&ast, &mut context.sibling_index);
+            for item in &ast.items {
+                if let Item::Patch(pd) = item {
+                    sibling_patch_files
+                        .entry(pd.name.name.clone())
+                        .or_default()
+                        .push(sib.clone());
+                }
+            }
+        }
+
+        // Load only sibling files that uniquely supply a `patch` referenced by
+        // the target file, inserting them before `target_path` so their `let`s
+        // and `patch`es are evaluated before the target uses them.
+        let mut providers_to_load: Vec<PathBuf> = Vec::new();
+        for name in &needed_names {
+            if let Some(files) = sibling_patch_files.get(name)
+                && files.len() == 1
+                && !providers_to_load.contains(&files[0])
+            {
+                providers_to_load.push(files[0].clone());
+            }
+        }
+        if !providers_to_load.is_empty() {
+            let target_pos = loaded_files
+                .iter()
+                .position(|p| canonical_or_self(p) == canonical_or_self(path))
+                .unwrap_or(loaded_files.len());
+            let mut provider_files = Vec::new();
+            for prov in providers_to_load {
+                let norm = canonical_or_self(&prov);
+                context.patch_providers.insert(norm);
+                load_file_recursive(
+                    &prov,
+                    &root_dir,
+                    active_spine_canon.as_deref(),
+                    false,
+                    &mut visited,
+                    &mut import_stack,
+                    &mut provider_files,
+                    &mut sources,
+                    &mut import_map,
+                    &mut context,
+                    &mut diagnostics,
+                );
+            }
+            loaded_files.splice(target_pos..target_pos, provider_files);
+        }
     }
 
     if !diagnostics.is_empty() {
@@ -281,6 +580,7 @@ fn load_target(path: &Path) -> Result<LoadedTarget, Vec<Diagnostic>> {
         loaded_files,
         sources,
         import_map,
+        context,
     })
 }
 
@@ -294,6 +594,7 @@ pub(crate) fn compile_target_with(
         loaded_files,
         sources,
         import_map,
+        context,
     } = load_target(path)?;
     compile_loaded_sources_with_imports(
         root_dir,
@@ -301,6 +602,7 @@ pub(crate) fn compile_target_with(
         loaded_files,
         sources,
         import_map,
+        context,
         memo,
     )
 }
@@ -331,11 +633,14 @@ pub(crate) fn compile_source_str_with(
 fn load_file_recursive(
     path: &Path,
     root_dir: &Path,
+    active_spine_canon: Option<&Path>,
+    is_imported: bool,
     visited: &mut BTreeSet<PathBuf>,
     import_stack: &mut Vec<PathBuf>,
     loaded_files: &mut Vec<PathBuf>,
     sources: &mut BTreeMap<PathBuf, String>,
     import_map: &mut BTreeMap<(PathBuf, String), PathBuf>,
+    context: &mut LoadContext,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let norm = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -356,7 +661,9 @@ fn load_file_recursive(
         .unwrap_or(root_dir);
     let file = path.to_string_lossy().to_string();
 
-    import_stack.push(norm);
+    let mut explicit_imports: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut bare_import_exports: BTreeSet<String> = BTreeSet::new();
+    import_stack.push(norm.clone());
     for item in &parsed.file.items {
         if let Item::Use(u) = item {
             let found = match find_source_import(u, path, importer_dir, root_dir) {
@@ -387,17 +694,76 @@ fn load_file_recursive(
                 diagnostics.push(BindIssue::ImportCycle { chain }.diagnostic(&file, u.span));
                 continue;
             }
+            explicit_imports.insert(resolved_norm);
             import_map.insert((path.to_path_buf(), u.path.clone()), resolved.clone());
             load_file_recursive(
                 &resolved,
                 root_dir,
+                active_spine_canon,
+                true,
                 visited,
                 import_stack,
                 loaded_files,
                 sources,
                 import_map,
+                context,
                 diagnostics,
             );
+            if u.alias.is_none()
+                && let Some(imp_src) = sources.get(&resolved)
+            {
+                let imp_ast = parse(&resolved.to_string_lossy(), imp_src).file;
+                bare_import_exports.extend(top_level_value_names(&imp_ast));
+            }
+        }
+    }
+
+    // When a file is imported via `use` from outside its spine directory (or by
+    // a standalone bench file that did not adopt that directory's `spine.mz`),
+    // only pull in its neighboring `spine.mz` as a value-only provider if the
+    // imported file actually references names exported by that `spine.mz`.
+    // Library-only helpers sitting next to a `spine.mz` stay completely
+    // decoupled from it (`E0384` avoided).
+    if is_imported && !declares_own_piece_or_form(&parsed.file) {
+        let neighbor_spine = importer_dir.join("spine.mz");
+        if neighbor_spine.is_file() {
+            let neighbor_norm = canonical_or_self(&neighbor_spine);
+            let is_self = neighbor_norm == norm;
+            let is_active = active_spine_canon.is_some_and(|s| s == neighbor_norm);
+            let already_explicit = explicit_imports.contains(&neighbor_norm);
+            let in_cycle = import_stack.iter().any(|p| *p == neighbor_norm);
+            if !is_self
+                && !is_active
+                && !already_explicit
+                && !in_cycle
+                && let Ok(spine_src) = std::fs::read_to_string(&neighbor_spine)
+            {
+                let spine_ast = parse(&neighbor_spine.to_string_lossy(), &spine_src).file;
+                let spine_exports = top_level_value_names(&spine_ast);
+                let free = module_unresolved_free_vars(&parsed.file);
+                let needs_neighbor_spine = free
+                    .iter()
+                    .any(|n| !bare_import_exports.contains(n) && spine_exports.contains(n));
+                if needs_neighbor_spine {
+                    context.external_spines.insert(neighbor_norm.clone());
+                    context
+                        .external_spine_for
+                        .insert(norm.clone(), neighbor_norm);
+                    load_file_recursive(
+                        &neighbor_spine,
+                        root_dir,
+                        active_spine_canon,
+                        true,
+                        visited,
+                        import_stack,
+                        loaded_files,
+                        sources,
+                        import_map,
+                        context,
+                        diagnostics,
+                    );
+                }
+            }
         }
     }
     import_stack.pop();
@@ -682,12 +1048,44 @@ pub(crate) fn compile_loaded_sources_with(
     sources: BTreeMap<PathBuf, String>,
     memo: &mut CompileMemo,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
+    let mut context = LoadContext::default();
+    let spine_path = root_dir.join("spine.mz");
+    let spine_canon = canonical_or_self(&spine_path);
+    let target_canon = canonical_or_self(&target_path);
+    let has_spine = loaded_files
+        .iter()
+        .any(|p| canonical_or_self(p) == spine_canon);
+    if !target_path.is_dir() && has_spine && target_canon != spine_canon {
+        let loaded_canons: BTreeSet<PathBuf> =
+            loaded_files.iter().map(|p| canonical_or_self(p)).collect();
+        if let Ok(entries) = std::fs::read_dir(&root_dir) {
+            let mut siblings: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension().is_some_and(|e| e == "mz")
+                        && !loaded_canons.contains(&canonical_or_self(p))
+                })
+                .collect();
+            siblings.sort();
+            for sib in siblings {
+                if let Ok(src) = std::fs::read_to_string(&sib) {
+                    let ast = parse(&sib.to_string_lossy(), &src).file;
+                    if !declares_own_piece_or_form(&ast) {
+                        index_sibling_ast(&ast, &mut context.sibling_index);
+                    }
+                }
+            }
+        }
+    }
     compile_loaded_sources_with_imports(
         root_dir,
         target_path,
         loaded_files,
         sources,
         BTreeMap::new(),
+        context,
         memo,
     )
 }
@@ -711,6 +1109,7 @@ fn compile_loaded_sources_with_imports(
     loaded_files: Vec<PathBuf>,
     sources: BTreeMap<PathBuf, String>,
     import_map: BTreeMap<(PathBuf, String), PathBuf>,
+    context: LoadContext,
     memo: &mut CompileMemo,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
     let result = on_deep_stack({
@@ -722,6 +1121,7 @@ fn compile_loaded_sources_with_imports(
                 loaded_files,
                 sources,
                 import_map,
+                context,
                 memo,
             )
         }
@@ -767,6 +1167,7 @@ fn compile_on_this_thread(
     loaded_files: Vec<PathBuf>,
     sources: BTreeMap<PathBuf, String>,
     import_map: BTreeMap<(PathBuf, String), PathBuf>,
+    context: LoadContext,
     memo: &mut CompileMemo,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
     let mut pass = |main_bars: Option<u32>| {
@@ -776,6 +1177,7 @@ fn compile_on_this_thread(
             &loaded_files,
             &sources,
             &import_map,
+            &context,
             main_bars,
             memo,
         )
@@ -826,16 +1228,37 @@ fn report(
     }
 }
 
-/// The value a module alias evaluates to: the module's own declarations and
-/// its track and bus names.
+/// The value a module alias evaluates to: the module's own declarations, its
+/// declared parts, its track and bus names, and dedicated `.tracks` / `.buses`
+/// sub-namespaces for tracks/buses shadowed by local bindings.
 fn module_alias_value(eval: &Evaluator, scopes: &Scopes, target: &str) -> Value {
     let mut out = BTreeMap::new();
     if let (Some(scope), Some(env)) = (scopes.modules.get(target), eval.modules.get(target)) {
-        let names = scope.exports().map(|(n, _)| n).chain(scope.routing.iter());
+        let names = scope
+            .exports()
+            .map(|(n, _)| n)
+            .chain(scope.routing.iter())
+            .chain(scope.own_parts.iter());
         for name in names {
             if let Some(v) = env.get(name) {
                 out.insert(name.clone(), v.clone());
             }
+        }
+        if !scope.tracks.is_empty() && !out.contains_key("tracks") {
+            let tracks_map: BTreeMap<String, Value> = scope
+                .tracks
+                .iter()
+                .map(|t| (t.clone(), Value::Str(t.clone())))
+                .collect();
+            out.insert("tracks".to_owned(), Value::module(tracks_map));
+        }
+        if !scope.buses.is_empty() && !out.contains_key("buses") {
+            let buses_map: BTreeMap<String, Value> = scope
+                .buses
+                .iter()
+                .map(|b| (b.clone(), Value::Str(b.clone())))
+                .collect();
+            out.insert("buses".to_owned(), Value::module(buses_map));
         }
     }
     Value::module(out)
@@ -1024,7 +1447,8 @@ struct OverrideStep {
     place: String,
 }
 
-/// Exposes a part as a first-class pattern value to every module of the piece.
+/// Exposes a part as a first-class pattern value to every module of the piece,
+/// and refreshes any module aliases pointing at `home`.
 fn publish_part(
     name: &str,
     home: &str,
@@ -1043,6 +1467,26 @@ fn publish_part(
             eval.module_env_mut(key)
                 .insert(name.to_owned(), Value::Pattern(pat_rc.clone()));
         }
+    }
+    let importers: Vec<String> = scopes
+        .modules
+        .iter()
+        .filter(|(_, scope)| {
+            scope.names.values().any(|b| {
+                matches!(
+                    b,
+                    Binding::Own {
+                        kind: DeclKind::Alias,
+                        target: Some(t),
+                        ..
+                    } if t == home
+                )
+            })
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for importer in importers {
+        bind_imports(eval, scopes, &importer, Some(home));
     }
 }
 
@@ -1715,6 +2159,7 @@ impl PieceDecls {
         analyses: &[(PathBuf, &ModuleAnalysis)],
         root_dir: &Path,
         target_path: &Path,
+        context: &LoadContext,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Self {
         let mut piece_name = target_path
@@ -1739,15 +2184,54 @@ impl PieceDecls {
         // Each spine declaration, and each section's entry in one, is written
         // once; the first is kept and every other one reported.
         let mut spine_items = SpineItems::default();
+        let root_canon = canonical_or_self(root_dir);
+        let root_has_spine = analyses.iter().any(|(p, analysis)| {
+            let c = canonical_or_self(p);
+            !context.external_spines.contains(&c)
+                && !context.patch_providers.contains(&c)
+                && c.starts_with(&root_canon)
+                && analysis.ast.items.iter().any(|it| {
+                    matches!(
+                        it,
+                        Item::Piece(_)
+                            | Item::Form(_)
+                            | Item::Meter(_)
+                            | Item::Tempo(_)
+                            | Item::Key(_)
+                    )
+                })
+        });
 
         for (path, analysis) in analyses {
             let mod_key = path.to_string_lossy().to_string();
+            let canon = canonical_or_self(path);
+            let skip_all_piece_decls = context.external_spines.contains(&canon)
+                || context.patch_providers.contains(&canon);
+            let skip_spine_decls = root_has_spine && !canon.starts_with(&root_canon);
             let mut once = |item: String, span: ByteSpan, diags: &mut Vec<Diagnostic>| {
                 spine_items.declare(item, &mod_key, span, root_dir, diags)
             };
             for item in &analysis.ast.items {
                 if item_is_pub(item) {
                     diagnostics.push(BindIssue::PubRemoved.diagnostic(&mod_key, item.span()));
+                }
+                if skip_all_piece_decls {
+                    continue;
+                }
+                if skip_spine_decls
+                    && matches!(
+                        item,
+                        Item::Piece(_)
+                            | Item::Pickup(_)
+                            | Item::Tail(_)
+                            | Item::Meter(_)
+                            | Item::Tempo(_)
+                            | Item::Key(_)
+                            | Item::Form(_)
+                            | Item::Harmony(_)
+                    )
+                {
+                    continue;
                 }
                 match item {
                     Item::Piece(p) => piece_name = p.name.name.clone(),
@@ -1879,6 +2363,7 @@ fn evaluate_modules(
     decls: &PieceDecls,
     scopes: &Scopes,
     dep_graph: &DepGraph,
+    sibling_index: &SiblingIndex,
     main_bars: Option<u32>,
     patch_memo: &mut PatchMemo,
     patches: &mut BTreeMap<String, CompiledPatch>,
@@ -1887,11 +2372,72 @@ fn evaluate_modules(
     let mut eval = Evaluator::new(root_dir.to_path_buf());
     // `compile_loaded_sources_with_imports` runs this on a deep-stack thread.
     eval.use_deep_stack();
-    // Track, bus and part ids of every loaded file are routing names from the
-    // start, so forward and cross-file references resolve.
+    // Track, bus and part ids of every loaded file (and sibling spine files in
+    // single-file checks) are routing names from the start, so forward and
+    // cross-file references resolve.
     for (_, analysis) in analyses {
         eval.declare_routing_symbols(&analysis.ast);
     }
+    for name in sibling_index
+        .tracks
+        .iter()
+        .chain(&sibling_index.buses)
+        .chain(&sibling_index.parts)
+    {
+        eval.declare_routing_symbol(name);
+    }
+    // Pre-register every module's first-pass `PatchRef` so sibling piece files
+    // can call patches regardless of alphabetical load order.
+    for (path, analysis) in analyses {
+        let mod_key = path.to_string_lossy().to_string();
+        let mod_asset_names: BTreeSet<String> = analysis
+            .ast
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Asset(a) => Some(a.name.name.clone()),
+                _ => None,
+            })
+            .collect();
+        for item in &analysis.ast.items {
+            if let Item::Patch(pd) = item
+                && let Some(compiled) = analysis.patches.get(&pd.name.name)
+            {
+                eval.module_env_mut(&mod_key).insert(
+                    pd.name.name.clone(),
+                    Value::PatchRef {
+                        name: pd.name.name.clone(),
+                        compiled: Rc::new(compiled.clone()),
+                        source: Some(Rc::new(PatchSource {
+                            module: mod_key.clone(),
+                            decl: pd.clone(),
+                            asset_names: mod_asset_names.clone(),
+                        })),
+                    },
+                );
+            }
+        }
+    }
+    // Dedicated `tracks` and `buses` routing namespaces so a track or bus
+    // shadowed by a local `let` binding can always be referenced cleanly
+    // (`tracks.kick`, `tracks.drums.kick`, `buses.drum_bus`).
+    let tracks_ns: BTreeMap<String, Value> = decls
+        .tracks
+        .iter()
+        .map(|(_, t)| t.name.name.clone())
+        .chain(sibling_index.tracks.iter().cloned())
+        .map(|n| (n.clone(), Value::Str(n)))
+        .collect();
+    let buses_ns: BTreeMap<String, Value> = decls
+        .buses
+        .iter()
+        .map(|(_, b)| b.name.name.clone())
+        .chain(sibling_index.buses.iter().cloned())
+        .chain(std::iter::once("master".to_owned()))
+        .map(|n| (n.clone(), Value::Str(n)))
+        .collect();
+    let tracks_val = Value::module(tracks_ns);
+    let buses_val = Value::module(buses_ns);
     if let Some((_, md)) = &decls.meter {
         eval.default_meter = md.default;
     }
@@ -1922,6 +2468,19 @@ fn evaluate_modules(
 
         // Bind `use` imports and what the spine shares first
         bind_imports(&mut eval, scopes, &mod_key, None);
+        if scopes.modules.get(&mod_key).is_some_and(|s| s.is_project) {
+            let scope = &scopes.modules[&mod_key];
+            if !scope.names.contains_key("tracks") && !scopes.parts.contains_key("tracks") {
+                eval.module_env_mut(&mod_key)
+                    .entry("tracks".to_owned())
+                    .or_insert_with(|| tracks_val.clone());
+            }
+            if !scope.names.contains_key("buses") && !scopes.parts.contains_key("buses") {
+                eval.module_env_mut(&mod_key)
+                    .entry("buses".to_owned())
+                    .or_insert_with(|| buses_val.clone());
+            }
+        }
 
         // Bind `asset` declarations
         let mut mod_asset_names = BTreeSet::new();
@@ -2114,6 +2673,13 @@ fn evaluate_modules(
             }
         }
     }
+    // Refresh sibling `patch` imports once every module's `compile_patch_template`
+    // has run with its evaluated `let` tables, so forward cross-file patch calls
+    // see the finalized `CompiledPatch`.
+    for (path, _) in analyses {
+        let mod_key = path.to_string_lossy().to_string();
+        bind_imports(&mut eval, scopes, &mod_key, None);
+    }
     ModuleEval {
         eval,
         deferred_lets,
@@ -2208,6 +2774,7 @@ fn lower_parts(
     held_by: &Holds<'_>,
     module_keys: &[String],
     partial_project: bool,
+    sibling_index: &SiblingIndex,
     open_end: bool,
     spine: &mut FormSpine,
     eval: &mut Evaluator,
@@ -2306,6 +2873,9 @@ fn lower_parts(
             }
         };
         if !part_voice_modes.contains_key(&ov.part.name) {
+            if partial_project && sibling_index.parts.contains(&ov.part.name) {
+                continue;
+            }
             let issue = BindIssue::UnknownPart {
                 name: ov.part.name.clone(),
                 role: PartRole::OverrideTarget,
@@ -2606,12 +3176,41 @@ fn lower_parts(
     }
 }
 
+/// Annotates any error diagnostic referencing a builtin shadowed by `spine.mz`
+/// so failures in part files immediately point to the shadowing spine helper.
+fn annotate_spine_shadowed_errors(
+    diagnostics: &mut [Diagnostic],
+    scopes: &Scopes,
+    root_dir: &Path,
+) {
+    if scopes.spine_shadowed_builtins.is_empty() {
+        return;
+    }
+    for diag in diagnostics.iter_mut() {
+        if diag.severity != DiagnosticSeverity::Error {
+            continue;
+        }
+        for (name, spine_key) in &scopes.spine_shadowed_builtins {
+            let needle = format!("`{name}`");
+            if diag.message.contains(&needle) && !diag.message.contains("shadowed by") {
+                let spine_display = display_in_root(Path::new(spine_key), root_dir);
+                diag.message.push_str(&format!(
+                    "; note: `{name}` is shadowed by a declaration in `{spine_display}`"
+                ));
+                break;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compile_pass(
     root_dir: &Path,
     target_path: &Path,
     loaded_files: &[PathBuf],
     sources: &BTreeMap<PathBuf, String>,
     import_map: &BTreeMap<(PathBuf, String), PathBuf>,
+    context: &LoadContext,
     main_bars: Option<u32>,
     memo: &mut CompileMemo,
 ) -> Result<PassOutcome, Vec<Diagnostic>> {
@@ -2621,6 +3220,7 @@ fn compile_pass(
         bodies: body_memo,
     } = memo;
     let mut diagnostics = Vec::new();
+    let mut scope_warnings: Vec<Diagnostic> = Vec::new();
     let mut analyses: Vec<(PathBuf, &ModuleAnalysis)> = Vec::with_capacity(loaded_files.len());
     let mut patches: BTreeMap<String, CompiledPatch> = BTreeMap::new();
     let mut assets: BTreeMap<String, String> = BTreeMap::new();
@@ -2651,7 +3251,7 @@ fn compile_pass(
     // `FormSpine` (`section()`, `sections()`, `at()`, `harmony()`) and piece tempo
     // (for beat-synced `fx.delay`/`fx.stutter`) are available to pure `let`/`fn`
     // expressions across single-file and multi-file projects!
-    let decls = PieceDecls::scan(&analyses, root_dir, target_path, &mut diagnostics);
+    let decls = PieceDecls::scan(&analyses, root_dir, target_path, context, &mut diagnostics);
 
     // Resolve every `use` to a loaded module, tell project modules from
     // library ones, and work out what each name means in each module.
@@ -2659,17 +3259,21 @@ fn compile_pass(
         .iter()
         .map(|(p, _)| p.to_string_lossy().to_string())
         .collect();
+    let module_canons: Vec<PathBuf> = analyses
+        .iter()
+        .map(|(p, _)| canonical_or_self(p))
+        .collect();
     let mut canonical_to_key: BTreeMap<PathBuf, String> = BTreeMap::new();
-    for ((path, _), key) in analyses.iter().zip(&module_keys) {
-        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-        canonical_to_key.insert(canon, key.clone());
+    for (canon, key) in module_canons.iter().zip(&module_keys) {
+        canonical_to_key.insert(canon.clone(), key.clone());
     }
     let key_index: BTreeMap<&str, usize> = module_keys
         .iter()
         .enumerate()
         .map(|(i, k)| (k.as_str(), i))
         .collect();
-    let mut module_uses: Vec<Vec<(UseEdge, bool)>> = Vec::with_capacity(analyses.len());
+    let mut module_uses: Vec<Vec<(UseEdge, bool, String, ByteSpan)>> =
+        Vec::with_capacity(analyses.len());
     for (i, (path, analysis)) in analyses.iter().enumerate() {
         let mod_key = &module_keys[i];
         let importer_dir = path
@@ -2706,6 +3310,8 @@ fn compile_pass(
                         target: module_keys[ti].clone(),
                     },
                     is_library_import(&u.path),
+                    u.path.clone(),
+                    u.span,
                 )),
                 Some(ti) => {
                     let name = |k: &str| display_in_root(Path::new(k), root_dir);
@@ -2728,18 +3334,35 @@ fn compile_pass(
     let mut library: BTreeSet<String> = BTreeSet::new();
     for i in (0..analyses.len()).rev() {
         let from_library = library.contains(&module_keys[i]);
-        for (edge, library_path) in &module_uses[i] {
+        for (edge, library_path, _, _) in &module_uses[i] {
             if from_library || *library_path {
                 library.insert(edge.target.clone());
             }
         }
     }
+    // Track how each module is imported: modules only imported under an alias
+    // (and declaring no piece items, or living outside `root_dir`) keep their
+    // own isolated namespace so their bindings/patches/tables never collide
+    // with `spine.mz` or piece `part`s (`E0367`).
+    let mut aliased_importers: BTreeSet<String> = BTreeSet::new();
+    let mut bare_importers: BTreeSet<String> = BTreeSet::new();
+    for edges in &module_uses {
+        for (edge, _, _, _) in edges {
+            if edge.alias.is_some() {
+                aliased_importers.insert(edge.target.clone());
+            } else {
+                bare_importers.insert(edge.target.clone());
+            }
+        }
+    }
+
     let spine_path = root_dir.join("spine.mz");
-    let spine_index = analyses.iter().position(|(p, _)| *p == spine_path);
+    let spine_canon = canonical_or_self(&spine_path);
+    let spine_index = module_canons.iter().position(|c| *c == spine_canon);
     let mut spine_deps: BTreeSet<usize> = BTreeSet::new();
     let mut stack: Vec<usize> = spine_index.into_iter().collect();
     while let Some(i) = stack.pop() {
-        for (edge, _) in &module_uses[i] {
+        for (edge, _, _, _) in &module_uses[i] {
             if let Some(&ti) = key_index.get(edge.target.as_str())
                 && spine_deps.insert(ti)
             {
@@ -2747,47 +3370,161 @@ fn compile_pass(
             }
         }
     }
+    let root_canon = canonical_or_self(root_dir);
+    let target_canon = canonical_or_self(target_path);
     // Only part of the project is loaded when one file is compiled beside its
     // `spine.mz`; a sibling file may declare what this one refers to.
     let partial_project =
-        spine_index.is_some() && !target_path.is_dir() && target_path != spine_path;
+        spine_index.is_some() && !target_path.is_dir() && target_canon != spine_canon;
+
     let module_inputs: Vec<ModuleInput<'_>> = analyses
         .iter()
         .enumerate()
         .map(|(i, (_, analysis))| {
-            let is_project = !library.contains(&module_keys[i]);
-            let sees_spine =
-                spine_index.is_some_and(|si| is_project && si < i && !spine_deps.contains(&i));
+            let key = &module_keys[i];
+            let canon = &module_canons[i];
+            let is_lib = library.contains(key);
+            let is_ext_spine = context.external_spines.contains(canon);
+            let is_patch_prov = context.patch_providers.contains(canon);
+            let is_spine = spine_index == Some(i);
+            let in_root = canon.starts_with(&root_canon);
+            let is_target_file = !target_path.is_dir() && *canon == target_canon;
+            let is_aliased_only =
+                aliased_importers.contains(key) && !bare_importers.contains(key);
+            let is_aliased_helper = is_aliased_only
+                && !is_spine
+                && !is_target_file
+                && (!has_piece_items(&analysis.ast) || !in_root);
+            let is_project = !is_lib && !is_ext_spine && !is_patch_prov && !is_aliased_helper;
+
+            let external_spine_key = context
+                .external_spine_for
+                .get(canon)
+                .and_then(|sp| canonical_to_key.get(sp))
+                .cloned();
+            let sees_active_spine = spine_index.is_some_and(|si| {
+                !is_lib
+                    && !is_ext_spine
+                    && in_root
+                    && si < i
+                    && !spine_deps.contains(&i)
+                    && !declares_own_piece_or_form(&analysis.ast)
+            });
+            let implicit_spine = if sees_active_spine {
+                spine_index.map(|si| module_keys[si].clone())
+            } else {
+                external_spine_key
+            };
+            let sees_piece_patches = is_project && !is_spine && spine_index.is_some();
+            let exports_piece_patches = (is_project || is_patch_prov) && !is_spine && in_root;
+
             ModuleInput {
-                key: module_keys[i].clone(),
+                key: key.clone(),
                 items: &analysis.ast.items,
-                uses: module_uses[i].iter().map(|(e, _)| e.clone()).collect(),
+                uses: module_uses[i].iter().map(|(e, _, _, _)| e.clone()).collect(),
                 is_project,
-                implicit_spine: spine_index
-                    .filter(|_| sees_spine)
-                    .map(|si| module_keys[si].clone()),
+                is_spine,
+                sees_piece_patches,
+                exports_piece_patches,
+                implicit_spine,
             }
         })
         .collect();
-    let scopes = Scopes::build(&module_inputs, &mut diagnostics);
+
+    // Warn on redundant explicit `use "./spine.mz"` when implicit spine binding
+    // is already active for a file beside `spine.mz`.
+    for (i, input) in module_inputs.iter().enumerate() {
+        let Some(ref spine_key) = input.implicit_spine else {
+            continue;
+        };
+        if spine_index.is_none_or(|si| module_keys[si] != *spine_key) {
+            continue;
+        }
+        for (edge, _, raw_path, span) in &module_uses[i] {
+            if edge.target == *spine_key {
+                scope_warnings.push(
+                    BindIssue::RedundantSpineImport {
+                        import: raw_path.clone(),
+                        alias: edge.alias.as_ref().map(|a| a.name.clone()),
+                    }
+                    .diagnostic(&input.key, *span),
+                );
+            }
+        }
+    }
+
+    let scopes = Scopes::build(&module_inputs, &mut diagnostics, &mut scope_warnings);
     // Parts read as values anywhere: by other parts, `let`s, checks or routing.
     let mut parts_read: BTreeSet<String> = BTreeSet::new();
+    let mut patch_modules_used: BTreeSet<String> = BTreeSet::new();
     for input in &module_inputs {
         for item in input.items {
             let mut free = FreeVars::default();
             free.item(item);
             scopes.check_uses(&input.key, &free, &mut diagnostics);
+            let self_part = match item {
+                Item::Part(p) => Some(p.name.name.as_str()),
+                _ => None,
+            };
             parts_read.extend(
                 free.names
                     .keys()
-                    .filter(|n| scopes.reads_part(&input.key, n))
+                    .filter(|n| Some(n.as_str()) != self_part && scopes.reads_part(&input.key, n))
                     .cloned(),
             );
+            parts_read.extend(
+                scopes
+                    .qualified_parts_read(&input.key, &free)
+                    .filter(|n| Some(n.as_str()) != self_part),
+            );
+            if let Some(scope) = scopes.modules.get(&input.key) {
+                for name in free.names.keys() {
+                    if let Some(Binding::Import { origin }) = scope.names.get(name)
+                        && scopes
+                            .piece_patches
+                            .get(name)
+                            .is_some_and(|origins| origins.iter().any(|o| o == origin))
+                    {
+                        patch_modules_used.insert(origin.clone());
+                    }
+                }
+            }
         }
     }
+
+    // Warn on unreferenced sibling `.mz` files pulled into directory compiles
+    // that declare no piece items and are never imported by any file in the piece.
+    if target_path.is_dir() && spine_index.is_some() {
+        let mut all_imported: BTreeSet<&str> = BTreeSet::new();
+        for edges in &module_uses {
+            for (edge, _, _, _) in edges {
+                all_imported.insert(edge.target.as_str());
+            }
+        }
+        for seed in &context.dir_sibling_seeds {
+            let seed_canon = canonical_or_self(seed);
+            let Some(i) = module_canons.iter().position(|c| *c == seed_canon) else {
+                continue;
+            };
+            let key = &module_keys[i];
+            if !has_piece_items(&analyses[i].1.ast)
+                && !all_imported.contains(key.as_str())
+                && !patch_modules_used.contains(key)
+            {
+                scope_warnings.push(
+                    BindIssue::UnreferencedSiblingFile {
+                        file_name: display_in_root(&analyses[i].0, root_dir),
+                    }
+                    .diagnostic(key, ByteSpan { start: 0, end: 0 }),
+                );
+            }
+        }
+    }
+
     let dep_graph = DepGraph::build(&scopes, &module_inputs);
 
     if !diagnostics.is_empty() {
+        annotate_spine_shadowed_errors(&mut diagnostics, &scopes, root_dir);
         return Err(diagnostics);
     }
 
@@ -2801,11 +3538,15 @@ fn compile_pass(
         &decls,
         &scopes,
         &dep_graph,
+        &context.sibling_index,
         main_bars,
         patch_memo,
         &mut patches,
         &mut diagnostics,
     );
+    for w in scope_warnings {
+        push_unique(&mut eval.warnings, w);
+    }
 
     // A failed `let` holds back only what reads it: every independent part,
     // track and check is still evaluated, so all errors show in one run.
@@ -2825,6 +3566,7 @@ fn compile_pass(
         &mut eval,
         &mut diagnostics,
     ) else {
+        annotate_spine_shadowed_errors(&mut diagnostics, &scopes, root_dir);
         return Err(diagnostics);
     };
     // A piece without `form` is first lowered open-ended to measure it.
@@ -2857,6 +3599,7 @@ fn compile_pass(
         &held_by,
         &module_keys,
         partial_project,
+        &context.sibling_index,
         open_end,
         &mut spine,
         &mut eval,
@@ -2955,6 +3698,7 @@ fn compile_pass(
         if let Some(part) = &tr.part
             && !parts.contains_key(&part.name)
             && !missing_parts.contains(&part.name)
+            && !(partial_project && context.sibling_index.parts.contains(&part.name))
         {
             let issue = BindIssue::UnknownPart {
                 name: part.name.clone(),
@@ -2966,6 +3710,7 @@ fn compile_pass(
         }
     }
     if diagnostics.len() > errors_before_routes {
+        annotate_spine_shadowed_errors(&mut diagnostics, &scopes, root_dir);
         return Err(diagnostics);
     }
 
@@ -3033,6 +3778,7 @@ fn compile_pass(
         &parts,
         &part_performance,
         &part_voice_modes,
+        &context.sibling_index,
         &mut eval,
         &mut diagnostics,
     );
@@ -3053,14 +3799,15 @@ fn compile_pass(
         &mut diagnostics,
     );
 
-    // A part nothing plays and nothing reads is probably a slip. With only
-    // part of the project loaded its track may live in a sibling file.
+    // A part nothing plays and nothing reads is probably a slip. Parts consumed
+    // by derived parts or checks, `_`-prefixed source-only parts, and parts in
+    // partial single-file checks do not trigger `W0312`.
     if !partial_project && !track_decls.is_empty() {
         for name in &part_order {
             let played = track_decls
                 .iter()
                 .any(|(_, t)| t.part.as_ref().is_some_and(|p| &p.name == name));
-            if played || parts_read.contains(name) {
+            if played || parts_read.contains(name) || name.starts_with('_') {
                 continue;
             }
             if let Some((file, span)) = scopes.parts.get(name) {
@@ -3071,18 +3818,34 @@ fn compile_pass(
     }
 
     // Phase 8: Lower declarative `check <target>:` rules. Targets resolve
-    // against the built topology, so buses that exist only because something
-    // routes or sends to them are targets too.
+    // against the built topology (and sibling spine targets during single-file
+    // checks), so buses that exist only because something routes or sends to
+    // them are targets too.
+    let loaded_check_targets: BTreeSet<String> = part_decls
+        .iter()
+        .map(|(_, p)| p.name.name.clone())
+        .chain(parts.keys().cloned())
+        .chain(topology.tracks.iter().map(|t| t.track_id.clone()))
+        .chain(topology.buses.iter().map(|b| b.bus_id.clone()))
+        .chain(std::iter::once("master".to_owned()))
+        .collect();
     let check_targets = CheckTargets {
         parts: part_decls
             .iter()
             .map(|(_, p)| p.name.name.clone())
             .chain(parts.keys().cloned())
+            .chain(context.sibling_index.parts.iter().cloned())
             .collect(),
         tracks: (topology.tracks.iter().map(|t| t.track_id.clone()))
             .chain(held_routes.iter().cloned())
+            .chain(context.sibling_index.tracks.iter().cloned())
             .collect(),
-        buses: topology.buses.iter().map(|b| b.bus_id.clone()).collect(),
+        buses: topology
+            .buses
+            .iter()
+            .map(|b| b.bus_id.clone())
+            .chain(context.sibling_index.buses.iter().cloned())
+            .collect(),
         sections: topology
             .spine
             .sections
@@ -3107,7 +3870,7 @@ fn compile_pass(
             eval.eval_in_module(mod_key, expr, &BTreeMap::new())
                 .map_err(|err| err.to_string())
         };
-        topology.gates.push(lower_check_rules_decl(
+        let gate = lower_check_rules_decl(
             target,
             rules,
             chk.span,
@@ -3115,10 +3878,17 @@ fn compile_pass(
             mod_key,
             &mut eval_arg,
             &mut check_errors,
-        ));
+        );
+        // Only attach gates whose target is loaded in this compile; sibling-only
+        // targets were validated statically above and are evaluated on full
+        // directory checks.
+        if !partial_project || loaded_check_targets.contains(&target.name) {
+            topology.gates.push(gate);
+        }
     }
     diagnostics.extend(check_errors.into_iter().map(CheckError::into_diagnostic));
     if !diagnostics.is_empty() {
+        annotate_spine_shadowed_errors(&mut diagnostics, &scopes, root_dir);
         return Err(diagnostics);
     }
 

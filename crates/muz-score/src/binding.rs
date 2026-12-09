@@ -196,6 +196,20 @@ pub enum BindIssue {
         expected: &'static str,
         found: &'static str,
     },
+    /// A sibling `.mz` file next to `spine.mz` declares no piece items and is
+    /// not imported by any file in the directory compile.
+    UnreferencedSiblingFile { file_name: String },
+    /// A file beside `spine.mz` explicitly imports `spine.mz` even though
+    /// implicit spine binding is already active.
+    RedundantSpineImport {
+        import: String,
+        alias: Option<String>,
+    },
+    /// A `spine.mz` declaration shares a name with a core builtin, shadowing
+    /// it in every file of the piece.
+    SpineShadowsBuiltin { name: String, kind: &'static str },
+    /// Automating `<target>.gain` when `<target>` also has a `gain` insert.
+    AmbiguousTrackGainTarget { target: String, kind: &'static str },
 }
 
 impl BindIssue {
@@ -254,6 +268,10 @@ impl BindIssue {
             Self::DuplicatePartPlacement { .. } => DiagCode::W0316,
             Self::PatternBarsMisaligned { .. } => DiagCode::W0317,
             Self::PatternBarOverfull { .. } => DiagCode::W0301,
+            Self::UnreferencedSiblingFile { .. } => DiagCode::W0318,
+            Self::RedundantSpineImport { .. } => DiagCode::W0319,
+            Self::SpineShadowsBuiltin { .. } => DiagCode::W0320,
+            Self::AmbiguousTrackGainTarget { .. } => DiagCode::W0321,
         }
     }
 
@@ -504,6 +522,23 @@ impl BindIssue {
             Self::AutomationValue { expected, found } => {
                 format!("`automate` takes {expected}, found {found}")
             }
+            Self::UnreferencedSiblingFile { file_name } => format!(
+                "sibling file `{file_name}` declares no parts or routing and is not imported by any file in this directory; import it with `use` or move it out of the piece directory"
+            ),
+            Self::RedundantSpineImport { import, alias } => match alias {
+                Some(alias) => format!(
+                    "redundant `use \"{import}\" as {alias}`: files beside `spine.mz` already receive its declarations implicitly"
+                ),
+                None => format!(
+                    "redundant `use \"{import}\"`: files beside `spine.mz` already receive its declarations implicitly"
+                ),
+            },
+            Self::SpineShadowsBuiltin { name, kind } => format!(
+                "`spine.mz` declares `{name}` as a {kind}, which shadows the core builtin `{name}` in every file of this piece; rename it to avoid shadowing the builtin"
+            ),
+            Self::AmbiguousTrackGainTarget { target, kind } => format!(
+                "`{target}.gain` targets the {kind} fader, but {kind} `{target}` also has a `gain` insert; write `{target}.gain_db` for the fader or `{target}.gain.gain_db` for the insert"
+            ),
         }
     }
 
@@ -588,6 +623,8 @@ pub(crate) fn nearest<'a>(name: &str, pool: impl IntoIterator<Item = &'a str>) -
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FreeVars {
     pub names: BTreeMap<String, ByteSpan>,
+    /// Qualified `<ident>.<field>` reads where `<ident>` is not locally bound.
+    pub qualified: Vec<(String, String, ByteSpan)>,
     bound: Vec<String>,
 }
 
@@ -610,7 +647,15 @@ impl FreeVars {
                     self.names.entry(name.clone()).or_insert(expr.span);
                 }
             }
-            ExprKind::Field { base, .. } => self.expr(base),
+            ExprKind::Field { base, field } => {
+                if let ExprKind::Ident(name) = &base.kind
+                    && !self.bound.iter().any(|b| b == name)
+                {
+                    self.qualified
+                        .push((name.clone(), field.name.clone(), expr.span));
+                }
+                self.expr(base);
+            }
             ExprKind::Index { base, index } => {
                 self.expr(base);
                 self.expr(index);
@@ -773,6 +818,9 @@ impl FreeVars {
         if let Some(drums) = &body.drums {
             self.drums(drums);
         }
+        if let Some(lyrics_expr) = &body.lyrics_expr {
+            self.expr(lyrics_expr);
+        }
         for m in &body.modifiers {
             self.expr(m);
         }
@@ -907,11 +955,19 @@ pub(crate) enum Binding {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ModuleScope {
-    /// Part of the piece, as opposed to a `std/` or `packs/` library module.
+    /// Part of the piece's shared top-level namespace, as opposed to a `std/`
+    /// or `packs/` library module, an aliased helper module, or an external
+    /// spine provider.
     pub is_project: bool,
     pub names: BTreeMap<String, Binding>,
     /// Track and bus names, readable through a module alias as routing symbols.
     pub routing: BTreeSet<String>,
+    /// Track names declared in this module (exposed via `<alias>.tracks`).
+    pub tracks: BTreeSet<String>,
+    /// Bus names declared in this module (exposed via `<alias>.buses`).
+    pub buses: BTreeSet<String>,
+    /// Parts declared in this module (exposed via `<alias>.<part>`).
+    pub own_parts: BTreeSet<String>,
 }
 
 impl ModuleScope {
@@ -936,7 +992,16 @@ pub(crate) struct ModuleInput<'a> {
     pub key: String,
     pub items: &'a [Item],
     pub uses: Vec<UseEdge>,
+    /// Shares the piece's top-level namespace (as opposed to `std/`/`packs/`,
+    /// aliased-only helper modules, or external spine providers).
     pub is_project: bool,
+    /// True when this module is the piece's `spine.mz`.
+    pub is_spine: bool,
+    /// True when this module can see sibling piece-level `patch` declarations
+    /// (piece files in a spine directory, or single-file checks beside `spine.mz`).
+    pub sees_piece_patches: bool,
+    /// True when this module exports its `patch` declarations to sibling piece files.
+    pub exports_piece_patches: bool,
     /// The spine module this one sees implicitly, if any.
     pub implicit_spine: Option<String>,
 }
@@ -946,6 +1011,18 @@ pub(crate) struct Scopes {
     pub modules: BTreeMap<String, ModuleScope>,
     /// Every declared part with the module and span of its first declaration.
     pub parts: BTreeMap<String, (String, ByteSpan)>,
+    /// Piece-level `patch` declarations shared across sibling piece files.
+    pub piece_patches: BTreeMap<String, Vec<String>>,
+    /// Core builtin names shadowed by `spine.mz` declarations (`name -> spine key`).
+    pub spine_shadowed_builtins: BTreeMap<String, String>,
+}
+
+/// True when `name` is a core builtin function, bare device constructor, or
+/// function-form pattern builtin.
+pub(crate) fn is_core_builtin(name: &str) -> bool {
+    crate::eval::signatures::builtin(name).is_some()
+        || crate::eval::signatures::DEVICE_CONSTRUCTORS.contains(&name)
+        || crate::eval::signatures::PATTERN_FUNCTION_FORMS.contains(&name)
 }
 
 fn import_into(scope: &mut ModuleScope, target_key: &str, target: &ModuleScope) {
@@ -980,14 +1057,27 @@ fn import_into(scope: &mut ModuleScope, target_key: &str, target: &ModuleScope) 
 impl Scopes {
     /// Builds every module's scope. `inputs` are in load order, so an imported
     /// module is always built before its importers.
-    pub fn build(inputs: &[ModuleInput<'_>], issues: &mut Vec<Diagnostic>) -> Self {
+    pub fn build(
+        inputs: &[ModuleInput<'_>],
+        issues: &mut Vec<Diagnostic>,
+        warnings: &mut Vec<Diagnostic>,
+    ) -> Self {
         let mut out = Scopes::default();
         for input in inputs {
             for item in input.items {
-                if let Item::Part(p) = item {
-                    out.parts
-                        .entry(p.name.name.clone())
-                        .or_insert_with(|| (input.key.clone(), p.name.span));
+                match item {
+                    Item::Part(p) if input.is_project => {
+                        out.parts
+                            .entry(p.name.name.clone())
+                            .or_insert_with(|| (input.key.clone(), p.name.span));
+                    }
+                    Item::Patch(p) if input.exports_piece_patches => {
+                        let origins = out.piece_patches.entry(p.name.name.clone()).or_default();
+                        if !origins.iter().any(|k| k == &input.key) {
+                            origins.push(input.key.clone());
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1038,13 +1128,36 @@ impl Scopes {
                     Item::Let(l) => declare(&mut scope, &l.name, DeclKind::Let, None),
                     Item::Fn(f) => declare(&mut scope, &f.name, DeclKind::Fn, None),
                     Item::Patch(p) => declare(&mut scope, &p.name, DeclKind::Patch, None),
+                    Item::Part(p) => {
+                        scope.own_parts.insert(p.name.name.clone());
+                    }
                     Item::Track(t) => {
                         scope.routing.insert(t.name.name.clone());
+                        scope.tracks.insert(t.name.name.clone());
                     }
                     Item::Bus(b) => {
                         scope.routing.insert(b.name.name.clone());
+                        scope.buses.insert(b.name.name.clone());
                     }
                     _ => {}
+                }
+            }
+            if input.is_spine {
+                for (name, binding) in &scope.names {
+                    if let Binding::Own { kind, span, .. } = binding
+                        && *kind != DeclKind::Alias
+                        && is_core_builtin(name)
+                    {
+                        out.spine_shadowed_builtins
+                            .insert(name.clone(), input.key.clone());
+                        warnings.push(
+                            BindIssue::SpineShadowsBuiltin {
+                                name: name.clone(),
+                                kind: kind.noun(),
+                            }
+                            .diagnostic(&input.key, *span),
+                        );
+                    }
                 }
             }
             for edge in &input.uses {
@@ -1057,25 +1170,58 @@ impl Scopes {
             if let Some(spine_key) = &input.implicit_spine
                 && let Some(target) = out.modules.get(spine_key)
             {
-                // The spine's declarations are part of every project file, so
-                // a file cannot quietly declare the same name again.
-                for (name, spine_kind) in target.exports() {
-                    if let Some(Binding::Own { kind, span, .. }) = scope.names.get(name) {
-                        issues.push(
-                            BindIssue::DuplicateName {
-                                name: name.clone(),
-                                first_kind: spine_kind.noun(),
-                                second_kind: kind.noun(),
-                                first_file: Some(spine_key.clone()),
-                            }
-                            .diagnostic(&input.key, *span),
-                        );
+                // The spine's declarations are part of every project piece file,
+                // so a piece file cannot quietly declare the same name again.
+                // Aliased helper modules keep their own namespace.
+                if input.is_project {
+                    for (name, spine_kind) in target.exports() {
+                        if let Some(Binding::Own { kind, span, .. }) = scope.names.get(name) {
+                            issues.push(
+                                BindIssue::DuplicateName {
+                                    name: name.clone(),
+                                    first_kind: spine_kind.noun(),
+                                    second_kind: kind.noun(),
+                                    first_file: Some(spine_key.clone()),
+                                }
+                                .diagnostic(&input.key, *span),
+                            );
+                        }
                     }
                 }
                 import_into(&mut scope, spine_key, target);
             }
+            // Sibling piece-level `patch` declarations resolve across piece files
+            // without forcing explicit sibling imports. Local declarations,
+            // explicit imports, and `spine.mz` declarations always win.
+            if input.sees_piece_patches {
+                for (patch_name, origins) in &out.piece_patches {
+                    if scope.names.contains_key(patch_name) {
+                        continue;
+                    }
+                    match origins.as_slice() {
+                        [origin] if origin != &input.key => {
+                            scope.names.insert(
+                                patch_name.clone(),
+                                Binding::Import {
+                                    origin: origin.clone(),
+                                },
+                            );
+                        }
+                        many if many.len() > 1 => {
+                            scope.names.insert(
+                                patch_name.clone(),
+                                Binding::Ambiguous {
+                                    origins: many.to_vec(),
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
             // A part shares the project's namespace with the values of every
-            // project module, so the same name cannot be both.
+            // project module, so the same name cannot be both. Aliased helper
+            // modules live in their own namespace (`!input.is_project`).
             if input.is_project {
                 for (name, binding) in &scope.names {
                     if let Binding::Own { kind, span, .. } = binding
@@ -1104,6 +1250,28 @@ impl Scopes {
             && self.modules.get(module).is_some_and(|s| {
                 s.is_project && !matches!(s.names.get(name), Some(Binding::Own { .. }))
             })
+    }
+
+    /// Parts read via qualified `<alias>.<part>` accesses in `module`.
+    pub fn qualified_parts_read<'a>(
+        &'a self,
+        module: &str,
+        free: &'a FreeVars,
+    ) -> impl Iterator<Item = String> + 'a {
+        let scope = self.modules.get(module);
+        free.qualified.iter().filter_map(move |(alias, field, _)| {
+            let scope = scope?;
+            let Some(Binding::Own {
+                kind: DeclKind::Alias,
+                target: Some(target),
+                ..
+            }) = scope.names.get(alias)
+            else {
+                return None;
+            };
+            let target_scope = self.modules.get(target)?;
+            target_scope.own_parts.contains(field).then(|| field.clone())
+        })
     }
 
     /// Reports uses in `module` of names that have more than one meaning.
@@ -1194,6 +1362,9 @@ impl DepGraph {
                 for free_name in free.names.keys() {
                     scopes.resolve(&input.key, free_name, &mut direct.parts, &mut out_edges);
                 }
+                direct
+                    .parts
+                    .extend(scopes.qualified_parts_read(&input.key, &free));
                 out_edges.remove(&key);
                 graph.needs.insert(key.clone(), direct);
                 edges.insert(key, out_edges);
@@ -1293,6 +1464,7 @@ impl DepGraph {
         for name in free.names.keys() {
             scopes.resolve(module, name, &mut parts, &mut nodes);
         }
+        parts.extend(scopes.qualified_parts_read(module, free));
         parts.iter().any(|p| missing.contains(p))
             || nodes.iter().any(|n| {
                 failed.contains(n)
@@ -1311,6 +1483,7 @@ impl DepGraph {
         for name in free.names.keys() {
             scopes.resolve(module, name, &mut out.parts, &mut nodes);
         }
+        out.parts.extend(scopes.qualified_parts_read(module, free));
         for node in nodes {
             if let Some(n) = self.needs.get(&node) {
                 out.absorb(n);

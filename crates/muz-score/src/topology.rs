@@ -3,7 +3,8 @@
 //! every part is lowered. A kit track whose pads need their own chains splits
 //! its part into one synthetic part per pad, returned beside the topology.
 
-use crate::compiler::{VocalSynthOptions, bar_window};
+use crate::binding::BindIssue;
+use crate::compiler::{SiblingIndex, VocalSynthOptions, bar_window};
 use crate::eval::{
     CurveInterp, DeviceVal, DimHint, Evaluator, KitPadSourceVal, KitPadVal, Value,
     resolve_param_idx,
@@ -60,6 +61,7 @@ pub(crate) fn build_session_topology(
     parts: &BTreeMap<String, PartScore>,
     part_performance: &BTreeMap<String, PartPerformanceData>,
     part_voice_modes: &BTreeMap<String, VoiceMode>,
+    sibling_index: &SiblingIndex,
     eval: &mut Evaluator,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> BuiltTopology {
@@ -103,10 +105,12 @@ pub(crate) fn build_session_topology(
     let mut bus_names_seen: BTreeSet<String> = BTreeSet::new();
     let mut all_sidechain_targets: BTreeSet<String> = BTreeSet::new();
 
-    // A track or bus output names `master` or a declared bus (DESIGN 1).
+    // A track or bus output names `master`, a declared bus, or (in single-file
+    // checks beside `spine.mz`) a bus declared in a sibling file.
     let declared_buses: BTreeSet<&str> = bus_decls
         .iter()
         .map(|(_, b)| b.name.name.as_str())
+        .chain(sibling_index.buses.iter().map(String::as_str))
         .chain(["master"])
         .collect();
     let outputs = track_decls.iter().map(|(mk, t)| (mk, &t.output_bus)).chain(
@@ -784,6 +788,11 @@ pub(crate) fn build_session_topology(
                 gain_db: sc_gain_db,
                 is_sidechain: true,
             });
+        } else if sibling_index.has_route(&src_name) {
+            // In single-file checks beside `spine.mz`, a sidechain targeting a
+            // track, kit pad, or bus declared in a sibling file resolves
+            // without forcing an explicit sibling import.
+            continue;
         } else {
             let available_tracks: Vec<&str> = track_out_nodes.keys().map(String::as_str).collect();
             let available_buses: Vec<&str> = bus_out_nodes.keys().map(String::as_str).collect();
@@ -835,10 +844,31 @@ pub(crate) fn build_session_topology(
                 full_path[..full_path.len() - 1].join("."),
             )
         };
+        let auto_target_span = match (auto.target_path.first(), auto.target_path.last()) {
+            (Some(a), Some(b)) => ByteSpan {
+                start: a.span.start,
+                end: b.span.end,
+            },
+            _ => auto.span,
+        };
         let track_fader_target = if full_path.len() == 2
             && track_names.contains(full_path[0])
             && matches!(param_name, "gain" | "gain_db" | "level" | "pan")
         {
+            if param_name == "gain"
+                && devices
+                    .iter()
+                    .any(|d| d.path == format!("{}.gain", full_path[0]))
+            {
+                let warn = BindIssue::AmbiguousTrackGainTarget {
+                    target: full_path[0].to_owned(),
+                    kind: "track",
+                }
+                .diagnostic(mk, auto_target_span);
+                if !eval.warnings.contains(&warn) {
+                    eval.warnings.push(warn);
+                }
+            }
             devices
                 .iter()
                 .find(|d| d.path == format!("{}.out", full_path[0]))
@@ -846,10 +876,40 @@ pub(crate) fn build_session_topology(
             && pad_keys.contains(&node_prefix)
             && matches!(param_name, "gain" | "gain_db" | "level" | "pan")
         {
+            if param_name == "gain"
+                && devices
+                    .iter()
+                    .any(|d| d.path == format!("{node_prefix}.gain"))
+            {
+                let warn = BindIssue::AmbiguousTrackGainTarget {
+                    target: node_prefix.clone(),
+                    kind: "track pad",
+                }
+                .diagnostic(mk, auto_target_span);
+                if !eval.warnings.contains(&warn) {
+                    eval.warnings.push(warn);
+                }
+            }
             devices
                 .iter()
                 .find(|d| d.path == format!("{node_prefix}.out"))
         } else {
+            if full_path.len() == 2
+                && bus_names_seen.contains(full_path[0])
+                && param_name == "gain"
+                && devices
+                    .iter()
+                    .any(|d| d.path == format!("{}.gain", full_path[0]))
+            {
+                let warn = BindIssue::AmbiguousTrackGainTarget {
+                    target: full_path[0].to_owned(),
+                    kind: "bus",
+                }
+                .diagnostic(mk, auto_target_span);
+                if !eval.warnings.contains(&warn) {
+                    eval.warnings.push(warn);
+                }
+            }
             None
         };
         let matched_dev = track_fader_target
@@ -928,6 +988,126 @@ pub(crate) fn build_session_topology(
             None => None,
         };
         let Some(dev) = matched_dev else {
+            if rack_ambiguous.is_empty() && sibling_index.has_route(full_path[0]) {
+                // Single-file check beside `spine.mz`: validate the window,
+                // ambiguous `.gain` shorthand, and RHS expression against a
+                // track or bus declared in a sibling file.
+                if full_path.len() == 2 && param_name == "gain" {
+                    let kind = if sibling_index.track_has_gain_insert.contains(full_path[0]) {
+                        Some("track")
+                    } else if sibling_index.bus_has_gain_insert.contains(full_path[0]) {
+                        Some("bus")
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = kind {
+                        let warn = BindIssue::AmbiguousTrackGainTarget {
+                            target: full_path[0].to_owned(),
+                            kind,
+                        }
+                        .diagnostic(mk, auto_target_span);
+                        if !eval.warnings.contains(&warn) {
+                            eval.warnings.push(warn);
+                        }
+                    }
+                }
+                if let Err(kind) = automation_windows(&spine, auto) {
+                    let span = auto
+                        .bars
+                        .as_ref()
+                        .filter(|_| matches!(kind, crate::eval::EvalErrorKind::AutomationBars { .. }))
+                        .map(|b| b.span)
+                        .or(auto.section.as_ref().map(|s| s.span))
+                        .unwrap_or(auto.span);
+                    diagnostics.push(automation_diagnostic(kind, mk, span));
+                    continue;
+                }
+                match &auto.body {
+                    AutomateBody::Ramp { from, to, .. } => {
+                        for expr in [from, to] {
+                            match eval.eval_in_module(mk, expr, &BTreeMap::new()) {
+                                Ok(Value::Num { value, .. }) if value.is_finite() => {}
+                                Ok(Value::Num { .. }) => {
+                                    diagnostics.push(automation_diagnostic(
+                                        crate::eval::EvalErrorKind::AutomationEndpoint {
+                                            found: "a non-finite number",
+                                        },
+                                        mk,
+                                        expr.span,
+                                    ));
+                                }
+                                Ok(Value::Str(_) | Value::Bool(_)) => {}
+                                Ok(other) => {
+                                    diagnostics.push(automation_diagnostic(
+                                        crate::eval::EvalErrorKind::AutomationEndpoint {
+                                            found: other.type_name(),
+                                        },
+                                        mk,
+                                        expr.span,
+                                    ));
+                                }
+                                Err(msg) => {
+                                    diagnostics.push(eval.error_diagnostic(
+                                        DiagCode::E0302,
+                                        mk,
+                                        expr.span,
+                                        msg,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    AutomateBody::Curve(curve_expr) => {
+                        match eval.eval_in_module(mk, curve_expr, &BTreeMap::new()) {
+                            Ok(Value::Curve(c)) if !c.points.is_empty() => {
+                                if c.points.windows(2).any(|w| w[1].0 < w[0].0) {
+                                    diagnostics.push(automation_diagnostic(
+                                        crate::eval::EvalErrorKind::AutomationOutOfOrder,
+                                        mk,
+                                        curve_expr.span,
+                                    ));
+                                } else if !matches!(c.x_dim, DimHint::Ticks | DimHint::None) {
+                                    diagnostics.push(automation_diagnostic(
+                                        crate::eval::EvalErrorKind::ArgumentUnit {
+                                            callee: "automate".to_owned(),
+                                            name: "curve position".to_owned(),
+                                            expected: "score time (`beats`) or a plain number of beats",
+                                            found: c.x_dim.label(),
+                                        },
+                                        mk,
+                                        curve_expr.span,
+                                    ));
+                                }
+                            }
+                            Ok(Value::Curve(_)) => {
+                                diagnostics.push(automation_diagnostic(
+                                    crate::eval::EvalErrorKind::AutomationEmptyCurve,
+                                    mk,
+                                    curve_expr.span,
+                                ));
+                            }
+                            Ok(other) => {
+                                diagnostics.push(automation_diagnostic(
+                                    crate::eval::EvalErrorKind::AutomationNotCurve {
+                                        found: other.type_name(),
+                                    },
+                                    mk,
+                                    curve_expr.span,
+                                ));
+                            }
+                            Err(msg) => {
+                                diagnostics.push(eval.error_diagnostic(
+                                    DiagCode::E0302,
+                                    mk,
+                                    curve_expr.span,
+                                    msg,
+                                ));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let scope_prefix = format!("{}.", full_path[0]);
             if !rack_ambiguous.is_empty() {
                 diagnostics.push(Diagnostic {
@@ -1337,6 +1517,9 @@ pub(crate) fn build_session_topology(
                 if !track_out_nodes.contains_key(&target_name)
                     && !bus_out_nodes.contains_key(&target_name)
                 {
+                    if sibling_index.has_route(&target_name) {
+                        continue;
+                    }
                     let available_tracks: Vec<&str> =
                         track_out_nodes.keys().map(String::as_str).collect();
                     let available_buses: Vec<&str> =

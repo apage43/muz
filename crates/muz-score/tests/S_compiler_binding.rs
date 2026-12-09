@@ -564,7 +564,7 @@ fn a_part_nothing_plays_is_a_warning() {
 }
 
 #[test]
-fn a_file_compiled_beside_its_spine_only_warns_about_parts_it_cannot_see() {
+fn a_file_compiled_beside_its_spine_resolves_sibling_parts_and_warns_only_on_unknown_parts() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "spine.mz", "piece split\nmeter 4/4\nform a:1\n");
     write(
@@ -578,14 +578,24 @@ fn a_file_compiled_beside_its_spine_only_warns_about_parts_it_cannot_see() {
         "track t = lead -> synth.studio() -> master\n",
     );
 
+    // `lead` is declared in sibling `lead.mz`, so single-file check resolves it cleanly.
     let ws = compile_target(&dir.path().join("mix.mz")).expect("partial compile succeeds");
+    assert!(ws.warnings.is_empty(), "{:?}", ws.warnings);
+    let ws = compile_target(dir.path()).expect("whole project compiles");
+    assert!(ws.warnings.is_empty(), "{:?}", ws.warnings);
+
+    // A part declared in no sibling file still warns `W0310` in a partial compile.
+    write(
+        dir.path(),
+        "draft.mz",
+        "track u = unwritten_part -> synth.studio() -> master\n",
+    );
+    let ws = compile_target(&dir.path().join("draft.mz")).expect("partial compile succeeds");
     assert!(
         ws.warnings.iter().any(|w| w.code == "W0310"),
         "{:?}",
         ws.warnings
     );
-    let ws = compile_target(dir.path()).expect("whole project compiles");
-    assert!(ws.warnings.is_empty(), "{:?}", ws.warnings);
 }
 
 // ---------------------------------------------------------------- modules
