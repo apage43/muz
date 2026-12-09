@@ -613,6 +613,7 @@ fn E_kernels_dsp_slurred_glide_continues_the_sampled_voice() {
             voice_slot: 0,
             voicing_id: DefId(2),
             tone_id: DefId(7),
+            predecessor_tone_id: DefId(1),
             target_pitch_midi: 76.,
             glide_frames: 960,
             velocity: 1.,

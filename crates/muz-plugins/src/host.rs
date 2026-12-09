@@ -2346,7 +2346,9 @@ impl Translator {
             GestureKind::ControlChange { cc, value } => self.control_change(offset, cc, value),
             GestureKind::PitchBend { semitones } => self.pitch_bend(offset, semitones),
             GestureKind::Keyswitch { key } => self.keyswitch(offset, key),
-            GestureKind::StringTechniqueSet { .. } | GestureKind::StringLaneRamp { .. } => {}
+            GestureKind::StringTechniqueSet { .. }
+            | GestureKind::StringLaneRamp { .. }
+            | GestureKind::StringBowTurn { .. } => {}
         }
     }
 }

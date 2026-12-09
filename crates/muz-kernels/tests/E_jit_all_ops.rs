@@ -1226,6 +1226,7 @@ fn script() -> Vec<(usize, GestureKind)> {
                 voice_slot: 0,
                 voicing_id: DefId(1),
                 tone_id: DefId(1),
+                predecessor_tone_id: DefId(1),
                 target_pitch_midi: 62.,
                 glide_frames: 150,
                 velocity: 0.8,

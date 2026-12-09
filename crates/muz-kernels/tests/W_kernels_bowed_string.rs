@@ -127,13 +127,14 @@ fn odd_even(x: &[f32], f0: f64) -> f64 {
     (sum([1., 3., 5.]) / sum([2., 4., 6.]).max(1e-18)).sqrt()
 }
 
-fn glide(frame: u32, slot: u16, tone: u64, target: f64, frames: u32) -> GestureEvent {
+fn glide(frame: u32, slot: u16, predecessor: u64, tone: u64, target: f64, frames: u32) -> GestureEvent {
     at(
         frame,
         GestureKind::NoteGlide {
             voice_slot: slot,
             voicing_id: DefId(tone),
             tone_id: DefId(tone),
+            predecessor_tone_id: DefId(predecessor),
             target_pitch_midi: target,
             glide_frames: frames,
             velocity: 0.8,
@@ -254,7 +255,7 @@ fn W_kernels_bowed_string_glides_settle_on_the_target_fundamental() {
                     (bs::COLOR, color),
                     (bs::VIBRATO_DEPTH, 0.),
                 ]);
-                let events = [on(0, 0, 1, from), glide(12_000, 0, 2, to, 2_400)];
+                let events = [on(0, 0, 1, from), glide(12_000, 0, 1, 2, to, 2_400)];
                 let x = play(k.as_mut(), &events, 36_000);
                 let r = odd_even(&x[22_000..], hz(to));
                 if r < FUNDAMENTAL {

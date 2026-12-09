@@ -6,6 +6,7 @@
 //! `with vibrato(...)`.
 #![allow(non_snake_case)]
 
+use muz_gates::strings::{measure_partials, midi_hz};
 use muz_render::{PrepareOptions, PreparedRender, RenderRequest, ensure_renderable_topology};
 use muz_score::compile_target;
 
@@ -185,5 +186,156 @@ fn zero_delay_with_vibrato_renders_distinct_audio() {
     assert!(
         d > 0.01,
         "zero-delay vibrato 0c vs 45c diff RMS too small: {d:.5}"
+    );
+}
+
+const DYAD_RELEASE_UPPER: &str = r#"piece dyad_release_upper
+meter 4/4
+tempo 120bpm
+tail 0.1s
+form a:1
+
+let lower = score {
+  | e4:w@sul_d |
+}.gate(100%)
+
+let upper = score {
+  | a4:h@sul_a r:h |
+}.gate(100%)
+
+part vln in a : Poly = stack(lower, upper)
+
+track vln_trk = vln -> synth.string_instrument(family = 0, players = 1, tier = 0, vibrato_depth = 0) -> master
+"#;
+
+const DYAD_RELEASE_LOWER: &str = r#"piece dyad_release_lower
+meter 4/4
+tempo 120bpm
+tail 0.1s
+form a:1
+
+let lower = score {
+  | e4:h@sul_d r:h |
+}.gate(100%)
+
+let upper = score {
+  | a4:w@sul_a |
+}.gate(100%)
+
+part vln in a : Poly = stack(lower, upper)
+
+track vln_trk = vln -> synth.string_instrument(family = 0, players = 1, tier = 0, vibrato_depth = 0) -> master
+"#;
+
+#[test]
+fn adjacent_bowed_tones_and_either_survivor_are_audible_in_both_orders() {
+    const SR: u32 = 48_000;
+    let pitches = [midi_hz(64.0), midi_hz(69.0)];
+    let held = 21_600..40_800;
+    let surviving = 69_600..88_800;
+    for (source, survivor) in [(DYAD_RELEASE_UPPER, 0), (DYAD_RELEASE_LOWER, 1)] {
+        let references = ["lower", "upper"].map(|voice| {
+            mono(&render_mz(&source.replace("stack(lower, upper)", voice)))
+        });
+        let reference_peaks = references.each_ref().map(|signal| {
+            assert!(rms(&signal[held.clone()]) > 0.01, "isolated reference is silent");
+            measure_partials(&signal[held.clone()], SR, &pitches, 6.0)
+        });
+        let surviving_reference = measure_partials(
+            &references[survivor][surviving.clone()],
+            SR,
+            &[pitches[survivor]],
+            6.0,
+        )[0];
+        for reversed in [false, true] {
+            let source = if reversed {
+                source.replace("stack(lower, upper)", "stack(upper, lower)")
+            } else {
+                source.to_owned()
+            };
+            let signal = mono(&render_mz(&source));
+            let peaks = measure_partials(&signal[held.clone()], SR, &pitches, 6.0);
+            for tone in 0..2 {
+                let reference = reference_peaks[tone][tone].amplitude;
+                let leakage = reference_peaks[1 - tone][tone].amplitude;
+                let peak = peaks[tone];
+                let detuning = 1200.0 * (peak.hz / pitches[tone]).log2();
+                assert!(
+                    reference > 1e-5
+                        && peak.amplitude > 0.15 * reference
+                        && peak.amplitude > 4.0 * leakage
+                        && detuning.abs() < 25.0,
+                    "survivor={survivor} reversed={reversed} tone={tone}: \
+                     peak={peak:?}, reference={reference}, other-tone leakage={leakage}, \
+                     detuning={detuning:.2} cents",
+                );
+            }
+            let peak = measure_partials(
+                &signal[surviving.clone()],
+                SR,
+                &[pitches[survivor]],
+                6.0,
+            )[0];
+            let detuning = 1200.0 * (peak.hz / pitches[survivor]).log2();
+            assert!(
+                peak.amplitude > 0.25 * surviving_reference.amplitude && detuning.abs() < 25.0,
+                "survivor={survivor} reversed={reversed}: survivor={peak:?}, \
+                 isolated={surviving_reference:?}, detuning={detuning:.2} cents",
+            );
+        }
+    }
+}
+
+const SECTION_VIBRATO: &str = r#"piece section_vibrato
+meter 4/4
+tempo 120bpm
+tail 0.1s
+form a:1
+
+let lower = score {
+  | c4:w@sul_g |
+}.gate(100%)
+
+let upper = score {
+  | r:q e4:h.@sul_d |
+}.gate(100%).with(vibrato(rate = 5Hz, depth = 40c, delay = 400ms))
+
+part vln in a : Poly = stack(lower, upper)
+
+track vln_trk = vln -> synth.string_instrument(family = 0, players = 2, tier = 0, vibrato_depth = 0, ensemble_detune = 0, ensemble_timing_ms = 0) -> master
+"#;
+
+fn partial_pitch_extent(signal: &[f32], hz: f64) -> f64 {
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    for start in (57_600..86_400).step_by(1_200) {
+        let peak = measure_partials(&signal[start..start + 5_760], 48_000, &[hz], 20.0)[0];
+        assert!(peak.amplitude > 1e-5 && peak.hz.is_finite(), "missing partial at {hz}: {peak:?}");
+        let cents = 1200.0 * (peak.hz / hz).log2();
+        low = low.min(cents);
+        high = high.max(cents);
+    }
+    high - low
+}
+
+#[test]
+fn delayed_written_vibrato_moves_only_the_reallocated_section_tone() {
+    let wide = mono(&render_mz(SECTION_VIBRATO));
+    let flat = mono(&render_mz(&SECTION_VIBRATO.replace("depth = 40c", "depth = 0c")));
+    assert_eq!(
+        &wide[..42_240],
+        &flat[..42_240],
+        "a future delayed vibrato request changed audio before its onset",
+    );
+    let pitches = [midi_hz(60.0), midi_hz(64.0)];
+    let wide_extent = pitches.map(|hz| partial_pitch_extent(&wide, hz));
+    let flat_extent = pitches.map(|hz| partial_pitch_extent(&flat, hz));
+    assert!(
+        wide_extent[1] > 30.0 && wide_extent[1] > flat_extent[1] + 20.0,
+        "second tone lacks written vibrato: wide={wide_extent:?}, flat={flat_extent:?}",
+    );
+    assert!(
+        wide_extent[0] < flat_extent[0] + 8.0,
+        "written vibrato leaked to the other section tone: wide={wide_extent:?}, flat={flat_extent:?}",
     );
 }

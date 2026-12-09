@@ -561,6 +561,7 @@ fn lifecycle_audio_state_and_teardown() {
                 voice_slot: 0,
                 voicing_id: DefId(2),
                 tone_id: DefId(2),
+                predecessor_tone_id: DefId(1),
                 target_pitch_midi: 72.25,
                 glide_frames: 0,
                 velocity: 0.8,

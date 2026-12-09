@@ -264,6 +264,7 @@ diagnostic_codes! {
     E0555 Error "performance program fault",
     E0556 Error "expression lane without a target",
     E0557 Error "conflicting expression lanes",
+    E0558 Error "impossible string fingering or constraint",
     // Warnings.
     W0301 Warning "bar length differs from the meter",
     W0302 Warning "notes and lyric syllables differ in number",
@@ -281,6 +282,8 @@ diagnostic_codes! {
     W0352 Warning "keyswitch that selects nothing",
     W0353 Warning "notes no zone or pad answers",
     W0354 Warning "written audio clipped",
+    W0355 Warning "slurred bow span exceeds bow budget",
+    W0356 Warning "string position exceeds comfortable reach",
     W0357 Warning "notes past the end of the explicit tail",
     W0358 Warning "note clamped at the start",
     W0359 Warning "voice stolen",

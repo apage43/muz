@@ -5,16 +5,17 @@
 //! that touches the string (nut, finger, bow hair, plucking finger,
 //! fingerboard) is a point force spread over a few cells by an interpolation
 //! stencil `w`: the force reads the string through `w` and pushes it back
-//! through the same `w`. With the stencil's own admittance `w.w / 2Z` in the
-//! contact law, the work a contact does is exactly `force * velocity` per
-//! step, so
+//! through the same `w`. With the aggregate footprint's admittance
+//! `w.w / 2Z` in the contact law, the injected work is exactly
+//! `T * force * midpoint_velocity`, so
 //!
 //! ```text
 //! E = Z T sum(b^2 + n^2)  (+ springs)
 //! ```
 //!
-//! is an exact discrete energy whatever moves, and a passive contact can only
-//! lower it. Stencil positions may change at every sample.
+//! is an exact discrete energy. A passive contact cannot increase it beyond
+//! external work (including bow motion and normal-load changes). Stencil
+//! positions may change at every sample.
 
 use std::f64::consts::{PI, TAU};
 
@@ -223,6 +224,30 @@ struct Pair {
     weights: [f64; 2],
     /// `w.w`.
     norm: f64,
+}
+
+/// Squared norm of the aggregate ribbon footprint. Sites are ordered along
+/// the string; disjoint pairs need only an index comparison, and a single
+/// site retains its diagonal-only path.
+#[inline]
+fn ribbon_norm(places: &[Pair], shares: &[f64]) -> f64 {
+    let mut norm = 0.0;
+    for (site, pair) in places.iter().enumerate() {
+        norm += shares[site] * shares[site] * pair.norm;
+        for previous in (0..site).rev() {
+            let other = &places[previous];
+            if pair.first >= other.first + 2 {
+                break;
+            }
+            let overlap = if pair.first == other.first {
+                pair.weights[0] * other.weights[0] + pair.weights[1] * other.weights[1]
+            } else {
+                pair.weights[0] * other.weights[1]
+            };
+            norm += 2.0 * shares[site] * shares[previous] * overlap;
+        }
+    }
+    norm
 }
 
 /// A [`Pair`] that is only rebuilt when its contact has moved.
@@ -633,7 +658,7 @@ impl PhysicalString {
         let cells = (1.03 * nut_cells).ceil() as usize + points + 4;
         let torsion_cells = (1.03 * nut_cells / spec.torsion_speed_ratio).ceil() as usize + 4;
         let cell_m = spec.length_m / nut_cells;
-        // Whole cells and never neighbours, so that no two sites share one.
+        // Normally disjoint; clipping against a stop or bridge can merge sites.
         let site_spacing = if sites > 1 {
             (hair_width_m / cell_m / sites as f64).round().max(2.0)
         } else {
@@ -820,6 +845,39 @@ impl PhysicalString {
         far_end * bridge_reflection * Complex64::from_polar(1.0, -lag - theta)
     }
 
+    /// Node nearest `node_share * cells` of a partial at `theta`. The
+    /// bridge reflection and the stiffness allpass are lumped at cell zero,
+    /// so geometric fractions of the delay line are not standing-wave nodes.
+    /// The caller first solves the untapped partial's round-trip phase.
+    pub(crate) fn touch_node(
+        &self,
+        cells: f64,
+        theta: f64,
+        bridge_reflection: Complex64,
+        node_share: f64,
+    ) -> f64 {
+        let alpha = (cells / self.nut_cells).min(1.0);
+        let lag = dispersion_lag(self.dispersion_for(alpha), self.sections, theta);
+        let left = bridge_reflection * Complex64::from_polar(1.0, -lag - theta);
+        let step = Complex64::from_polar(1.0, theta);
+        let mut position = (node_share * cells).clamp(self.floor, cells);
+        // At the sampled footprint W, minimum standing-wave velocity has
+        // -R_left conj(W)/W real and positive. Use the actual touch stencil,
+        // not its rigid-stop reflection phase or just its geometric centre.
+        for _ in 0..4 {
+            let stencil = self.map.stencil(position);
+            let mut wave = Complex64::from_polar(1.0, theta * stencil.first as f64);
+            let mut sample = Complex64::new(0.0, 0.0);
+            for weight in &stencil.weights[..stencil.len] {
+                sample += *weight * wave;
+                wave *= step;
+            }
+            let error = (-left * sample.conj() / sample).arg();
+            position = (position + error / (2.0 * theta)).clamp(self.floor, cells);
+        }
+        position
+    }
+
     /// Runs every contact on the string for one sample and returns the
     /// waves arriving at the bridge, along and across the bowing plane.
     #[inline]
@@ -914,7 +972,6 @@ impl PhysicalString {
             let middle = drive.bow_cells.min(reach).max(1.0);
             let mut places = [PlacedPair::default().pair; MAX_SITES];
             let mut shares = [0.0; MAX_SITES];
-            let mut spread = 0.0;
             let mut v_free = 0.0;
             for site in 0..self.sites {
                 let at = (drive.bow_cells + (site as f64 - centre) * self.site_spacing)
@@ -922,9 +979,9 @@ impl PhysicalString {
                     .max(1.0);
                 places[site] = self.bow[site].linear(at);
                 shares[site] = drive.site_force[site] / normal;
-                spread += shares[site] * shares[site] * places[site].norm;
                 v_free += shares[site] * self.transverse[0].read_pair(&places[site]);
             }
+            let spread = ribbon_norm(&places[..self.sites], &shares[..self.sites]);
             // A coarse string does not twist under the hair.
             let twist = self.bow_torsion.linear(middle / self.torsion_ratio);
             let (give, turning) = if self.coarse {
@@ -1356,6 +1413,231 @@ impl PolyphaseDecimator {
 mod tests {
     use super::*;
     use crate::string_instrument::calibration::{StringFamily, family_strings};
+
+    #[test]
+    fn harmonic_touch_uses_standing_wave_phase_and_suppresses_non_nodes() {
+        fn mode(string: &PhysicalString, cells: f64, pressure: f64, mut theta: f64) -> f64 {
+            let reflection = Complex64::new(-1.0, 0.0);
+            for _ in 0..24 {
+                let gain = string.loop_gain(cells, pressure, theta, reflection);
+                let alpha = cells / string.nut_cells();
+                let lag = dispersion_lag(string.dispersion_for(alpha), string.sections, theta);
+                theta += gain.arg() / (2.0 * cells + lag / theta + 1.0);
+            }
+            assert!(string.loop_gain(cells, pressure, theta, reflection).arg().abs() < 1e-10);
+            theta
+        }
+        fn ring_modes(template: &PhysicalString, mut drive: StringDrive, theta: [f64; 2]) -> [f64; 2] {
+            let mut string = template.clone();
+            let count = (0.18 / string.dt) as usize;
+            let mut sums = [Complex64::new(0.0, 0.0); 2];
+            let mut phase = [Complex64::new(1.0, 0.0); 2];
+            let step = theta.map(|w| Complex64::from_polar(1.0, w));
+            let friction = FrictionParams::rosin(0.8, 0.3);
+            let mut diagnostics = Diagnostics::default();
+            for n in 0..count {
+                drive.pluck_force = if n == 0 { [0.1, 0.0] } else { [0.0; 2] };
+                let arriving = string.excite(&drive, FrictionLawKind::ElastoPlastic, &friction, &mut diagnostics);
+                string.advance([-arriving[0], -arriving[1]]);
+                if n >= count / 2 {
+                    let window = 0.5 - 0.5 * (TAU * (n - count / 2) as f64 / (count - count / 2) as f64).cos();
+                    for k in 0..2 {
+                        sums[k] += window * arriving[0] * phase[k];
+                    }
+                }
+                for k in 0..2 {
+                    phase[k] *= step[k];
+                }
+            }
+            assert_eq!(diagnostics, Diagnostics::default());
+            sums.map(|sum| sum.norm())
+        }
+        let spec = family_strings(StringFamily::Cello, false)[2];
+        for tier in [QualityTier::Monitor, QualityTier::Standard] {
+            let rate = 48_000.0 * tier.oversampling() as f64;
+            let string = PhysicalString::new(&spec, tier, rate, 0.011, 1);
+            for (order, share, pressure, alpha) in [(2.0, 0.5, 0.0, 1.0), (4.0, 0.75, 1.0, 0.87)] {
+                let cells = alpha * string.nut_cells();
+                let theta = mode(&string, cells, pressure, TAU * spec.f0_hz * order / (rate * alpha));
+                let unwanted = mode(&string, cells, pressure, TAU * spec.f0_hz / (rate * alpha));
+                let node = string.touch_node(cells, theta, Complex64::new(-1.0, 0.0), share);
+                let mut drive = StringDrive {
+                    stop_cells: cells,
+                    finger_pressure: pressure,
+                    dispersion: string.dispersion_for(alpha),
+                    pluck_cells: 0.173 * cells,
+                    ..StringDrive::default()
+                };
+                let untouched = ring_modes(&string, drive, [theta, unwanted]);
+                drive.touch_cells = node;
+                let touched = ring_modes(&string, drive, [theta, unwanted]);
+                drive.touch_cells = node + cells / 12.0;
+                let non_node = ring_modes(&string, drive, [theta, unwanted]);
+                assert!(touched[0] > 0.8 * untouched[0], "{tier:?} order {order}: {untouched:?} -> {touched:?}");
+                assert!(touched[1] < 0.1 * untouched[1], "{tier:?} order {order}: {untouched:?} -> {touched:?}");
+                assert!(non_node[0] < 0.5 * touched[0], "{tier:?} order {order}: {touched:?} -> {non_node:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ribbon_midpoint_admittance_includes_coincident_and_partial_sites() {
+        for positions in [[8.25, 8.25, 8.25], [8.25, 8.75, 9.25], [8.25, 10.5, 14.75]] {
+            for shares in [[0.2, 0.3, 0.5], [0.0, 0.0, 1.0]] {
+                let mut places = [PlacedPair::default().pair; MAX_SITES];
+                let mut aggregate = [0.0; 32];
+                for site in 0..MAX_SITES {
+                    places[site] = PlacedPair::default().linear(positions[site]);
+                    for tap in 0..2 {
+                        aggregate[places[site].first + tap] += shares[site] * places[site].weights[tap];
+                    }
+                }
+                let norm = ribbon_norm(&places, &shares);
+                let expected: f64 = aggregate.iter().map(|w| w * w).sum();
+                assert!((norm - expected).abs() < 8.0 * f64::EPSILON);
+                let mut line = WaveLine::new(32);
+                line.inject(&Stencil::linear(8.7), 0.4);
+                let z = 0.7;
+                let dt = 1.0 / 192_000.0;
+                let free: f64 = places.iter().zip(shares).map(|(p, s)| s * line.read_pair(p)).sum();
+                for force in [-0.9, 0.0, 0.7] {
+                    let mut pushed = line.clone();
+                    for (place, share) in places.iter().zip(shares) {
+                        pushed.inject_pair(place, share * force / (2.0 * z));
+                    }
+                    let after: f64 = places.iter().zip(shares)
+                        .map(|(p, s)| s * pushed.read_pair(p)).sum();
+                    let midpoint = 0.5 * (free + after);
+                    assert!((midpoint - free - norm * force / (2.0 * z)).abs() < 1e-15);
+                    let delta = z * dt * (pushed.square_sum() - line.square_sum());
+                    let work = dt * force * midpoint;
+                    let rounding = 64.0 * f64::EPSILON * z * dt
+                        * (pushed.square_sum() + line.square_sum());
+                    assert!((delta - work).abs() <= rounding);
+                }
+                assert_eq!(ribbon_norm(&places[..1], &shares[..1]), shares[0].powi(2) * places[0].norm);
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_ribbon_matches_single_footprint_and_lifts_without_drive() {
+        let spec = family_strings(StringFamily::Cello, false)[2];
+        let friction = FrictionParams::rosin(0.8, 0.3);
+        for coarse in [false, true] {
+            let mut ribbon = PhysicalString::new(&spec, QualityTier::Standard, 192_000.0, 0.011, 1);
+            ribbon.coarse = coarse;
+            ribbon.sites = 3;
+            let mut single = ribbon.clone();
+            single.sites = 1;
+            // All three sites clip onto the same short stopped length.
+            let mut drive = StringDrive {
+                stop_cells: 6.25,
+                finger_pressure: 1.0,
+                bow_cells: 20.0 + 2.0 * ribbon.site_spacing,
+                bow_velocity: 0.4,
+                site_force: [0.2, 0.3, 0.5],
+                ..StringDrive::default()
+            };
+            let mut diagnostics = Diagnostics::default();
+            for step in 0..16 {
+                drive.bow_velocity = if step < 8 { 0.4 } else { -0.1 };
+                let mut one = drive;
+                one.site_force = [1.0, 0.0, 0.0];
+                ribbon.excite(&drive, FrictionLawKind::ElastoPlastic, &friction, &mut diagnostics);
+                single.excite(&one, FrictionLawKind::ElastoPlastic, &friction, &mut diagnostics);
+                assert!((ribbon.state.rel_velocity - single.state.rel_velocity).abs() < 1e-12);
+                assert!((ribbon.state.bristle - single.state.bristle).abs() < 1e-15);
+                assert!((ribbon.transverse[0].square_sum() - single.transverse[0].square_sum()).abs() < 1e-12);
+                assert!((ribbon.torsion.square_sum() - single.torsion.square_sum()).abs() < 1e-12);
+            }
+            if coarse {
+                assert_eq!(ribbon.torsion.square_sum(), 0.0);
+            }
+            let idle = StringDrive::default();
+            let before = ribbon.transverse[0].square_sum() + ribbon.transverse[1].square_sum();
+            ribbon.excite(&idle, FrictionLawKind::ElastoPlastic, &friction, &mut diagnostics);
+            assert_eq!(ribbon.state.bristle, 0.0);
+            assert_eq!(ribbon.state.bowed, 0);
+            let after = ribbon.transverse[0].square_sum() + ribbon.transverse[1].square_sum();
+            assert!(after <= before + 64.0 * f64::EPSILON * before);
+            // A genuinely untouched string uses the no-drive path.
+            let mut untouched = PhysicalString::new(&spec, QualityTier::Standard, 192_000.0, 0.011, 1);
+            untouched.coarse = coarse;
+            assert_eq!(untouched.excite(&idle, FrictionLawKind::ElastoPlastic, &friction, &mut diagnostics), [0.0; 2]);
+            assert_eq!(untouched.transverse[0].square_sum(), 0.0);
+            assert_eq!(diagnostics, Diagnostics::default());
+        }
+    }
+
+    #[test]
+    fn driven_ribbon_port_work_bounds_bristle_storage_through_load_and_lift() {
+        let params = FrictionParams::rosin(0.8, 0.3);
+        let dt = 1.0 / 192_000.0;
+        let z = 0.7;
+        let z_twist = 0.4;
+        for positions in [[8.25, 8.25, 8.25], [8.25, 8.75, 9.25], [8.25, 11.5, 14.75]] {
+            for coarse in [false, true] {
+                for law in [FrictionLawKind::ElastoPlastic, FrictionLawKind::ElastoPlasticThermal] {
+                    let shares = [0.2, 0.3, 0.5];
+                    let places = positions.map(|p| PlacedPair::default().linear(p));
+                    let twist = PlacedPair::default().linear(5.4);
+                    let mut line = WaveLine::new(32);
+                    let mut torsion = WaveLine::new(16);
+                    line.inject(&Stencil::linear(9.1), 0.1);
+                    let mut contact = ContactState::default();
+                    let mut previous_load = 0.0;
+                    let mut diagnostics = Diagnostics::default();
+                    for (normal, bow) in [(0.8, 0.3), (2.0, -0.02), (0.1, -4.0), (0.0, 0.0), (0.4, 0.2)] {
+                        for _ in 0..8 {
+                            let free: f64 = places.iter().zip(shares)
+                                .map(|(p, s)| s * line.read_pair(p)).sum();
+                            let turning = if coarse { 0.0 } else { torsion.read_pair(&twist) };
+                            let admittance = ribbon_norm(&places, &shares) / (2.0 * z)
+                                + if coarse { 0.0 } else { twist.norm / (2.0 * z_twist) };
+                            let before = z * dt * line.square_sum() + z_twist * dt * torsion.square_sum();
+                            let old_bristle = contact.bristle;
+                            let old_storage = 0.5 * previous_load * params.bristle_stiffness * old_bristle.powi(2);
+                            let normal_work = 0.5 * (normal - previous_load)
+                                * params.bristle_stiffness * old_bristle.powi(2);
+                            let input = ContactInput {
+                                v_free: free + turning, admittance, v_bow: bow,
+                                normal_force: normal, dt, roughness_seed: 7,
+                            };
+                            let force = solve_contact(law, &params, &mut contact, &input, &mut diagnostics);
+                            for (p, share) in places.iter().zip(shares) {
+                                line.inject_pair(p, share * force / (2.0 * z));
+                            }
+                            if !coarse {
+                                torsion.inject_pair(&twist, force / (2.0 * z_twist));
+                            }
+                            let post: f64 = places.iter().zip(shares)
+                                .map(|(p, s)| s * line.read_pair(p)).sum();
+                            let post_turn = if coarse { 0.0 } else { torsion.read_pair(&twist) };
+                            let midpoint = 0.5 * (free + turning + post + post_turn);
+                            assert!((midpoint - bow - contact.rel_velocity).abs() < 2e-14);
+                            let after = z * dt * line.square_sum() + z_twist * dt * torsion.square_sum();
+                            let storage = 0.5 * normal * params.bristle_stiffness * contact.bristle.powi(2);
+                            let roundoff = 256.0 * f64::EPSILON
+                                * (before + after + old_storage + storage + normal_work.abs()
+                                    + dt * force.abs() * (midpoint.abs() + bow.abs()));
+                            // Actual injected wave energy, not a
+                            // contact-only reconstruction of port work.
+                            assert!((after - before - dt * force * midpoint).abs() <= roundoff);
+                            let scale = (input.v_free - bow).abs()
+                                + normal * admittance * params.mu_static * (1.0 + 3.0 * params.roughness) + 1e-12;
+                            let residual_work = dt * contact.rel_velocity.abs()
+                                * super::super::friction::RESIDUAL_TOLERANCE * scale / admittance;
+                            assert!(after - before + storage - old_storage
+                                - dt * force * bow - normal_work <= roundoff + residual_work);
+                            previous_load = normal;
+                        }
+                    }
+                    assert_eq!(diagnostics, Diagnostics::default());
+                }
+            }
+        }
+    }
 
     #[test]
     fn stencil_map_is_monotone_and_puts_reflections_where_asked() {

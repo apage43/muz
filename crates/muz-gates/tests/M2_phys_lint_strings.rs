@@ -102,7 +102,7 @@ fn note_on(at_s: f64, sr: u32, slot: u16, midi: f64, velocity: f32) -> GestureEv
         kind: GestureKind::NoteOn {
             voice_slot: slot,
             voicing_id: DefId(1),
-            tone_id: DefId(1),
+            tone_id: DefId(1 + u64::from(frame_at(at_s, sr))),
             pitch_midi: midi,
             velocity,
         },
@@ -111,6 +111,7 @@ fn note_on(at_s: f64, sr: u32, slot: u16, midi: f64, velocity: f32) -> GestureEv
 
 fn note_glide(
     at_s: f64,
+    started: f64,
     sr: u32,
     slot: u16,
     target_midi: f64,
@@ -122,7 +123,8 @@ fn note_glide(
         kind: GestureKind::NoteGlide {
             voice_slot: slot,
             voicing_id: DefId(1),
-            tone_id: DefId(1),
+            tone_id: DefId(1 + u64::from(frame_at(at_s, sr))),
+            predecessor_tone_id: DefId(1 + u64::from(frame_at(started, sr))),
             target_pitch_midi: target_midi,
             glide_frames: frame_at(glide_s, sr),
             velocity,
@@ -130,12 +132,12 @@ fn note_glide(
     }
 }
 
-fn note_off(at_s: f64, sr: u32, slot: u16) -> GestureEvent {
+fn note_off(at_s: f64, started: f64, sr: u32, slot: u16) -> GestureEvent {
     GestureEvent {
         sample_offset: frame_at(at_s, sr),
         kind: GestureKind::NoteOff {
             voice_slot: slot,
-            tone_id: DefId(1),
+            tone_id: DefId(1 + u64::from(frame_at(started, sr))),
             release_velocity: 0.5,
         },
     }
@@ -145,8 +147,7 @@ fn tech(at_s: f64, sr: u32, technique: StringTechnique) -> GestureEvent {
     GestureEvent {
         sample_offset: frame_at(at_s, sr),
         kind: GestureKind::StringTechniqueSet {
-            player_id: u16::MAX,
-            string_idx: None,
+            tone_id: DefId(1 + u64::from(frame_at(at_s, sr))),
             technique,
         },
     }
@@ -200,7 +201,7 @@ fn violin_multi_gesture_phrase_passes_phys_lint() {
                 ..StringTechnique::default()
             },
         ),
-        note_glide(1.1, sr, 0, 76.0, 0.18, 0.72),
+        note_glide(1.1, 0.0, sr, 0, 76.0, 0.18, 0.72),
         // Smooth dim to pp on D5 before the tied bow reversal.
         lane_ramp(2.0, sr, p::DYNAMIC, 0.24, 0.35),
         tech(
@@ -212,7 +213,7 @@ fn violin_multi_gesture_phrase_passes_phys_lint() {
                 ..StringTechnique::default()
             },
         ),
-        note_glide(2.1, sr, 0, 74.0, 0.06, 0.24),
+        note_glide(2.1, 1.1, sr, 0, 74.0, 0.06, 0.24),
         // Tied pp -> ff bow reversal on D5 (new bow span + Up bow + ff surge).
         tech(
             2.8,
@@ -225,7 +226,7 @@ fn violin_multi_gesture_phrase_passes_phys_lint() {
             },
         ),
         lane_ramp(2.8, sr, p::DYNAMIC, 0.94, 0.20),
-        note_glide(2.8, sr, 0, 74.0, 0.0, 0.95),
+        note_glide(2.8, 2.1, sr, 0, 74.0, 0.0, 0.95),
         // Mute toggle On on a slurred C5, then Off on B4.
         tech(
             3.8,
@@ -238,7 +239,7 @@ fn violin_multi_gesture_phrase_passes_phys_lint() {
             },
         ),
         lane_ramp(3.8, sr, p::DYNAMIC, 0.62, 0.15),
-        note_glide(3.8, sr, 0, 72.0, 0.05, 0.62),
+        note_glide(3.8, 2.8, sr, 0, 72.0, 0.05, 0.62),
         tech(
             4.7,
             sr,
@@ -250,8 +251,8 @@ fn violin_multi_gesture_phrase_passes_phys_lint() {
                 ..StringTechnique::default()
             },
         ),
-        note_glide(4.7, sr, 0, 71.0, 0.05, 0.65),
-        note_off(5.5, sr, 0),
+        note_glide(4.7, 3.8, sr, 0, 71.0, 0.05, 0.65),
+        note_off(5.5, 4.7, sr, 0),
     ];
 
     let stereo = render_kernel(&params, sr, 5.9, events);
@@ -330,7 +331,7 @@ fn viola_marcato_ff_high_color_has_no_raucous_scrape() {
             },
         ));
         events.push(note_on(t, sr, 0, midi, 0.96));
-        events.push(note_off(t + 0.56, sr, 0));
+        events.push(note_off(t + 0.56, t, sr, 0));
     }
 
     let stereo = render_kernel(&params, sr, notes.len() as f64 * 0.65 + 0.4, events);
@@ -400,9 +401,9 @@ fn cello_and_contrabass_low_register_pitch_lock_and_continuity() {
                 ..StringTechnique::default()
             },
         ));
-        cello_events.push(note_glide(t, sr, 0, midi, 0.04, 0.72));
+        cello_events.push(note_glide(t, (idx - 1) as f64 * 0.9, sr, 0, midi, 0.04, 0.72));
     }
-    cello_events.push(note_off(cello_notes.len() as f64 * 0.9, sr, 0));
+    cello_events.push(note_off(cello_notes.len() as f64 * 0.9, (cello_notes.len() - 1) as f64 * 0.9, sr, 0));
 
     let cello_stereo = render_kernel(
         &[
@@ -460,9 +461,9 @@ fn cello_and_contrabass_low_register_pitch_lock_and_continuity() {
                 ..StringTechnique::default()
             },
         ));
-        bass_events.push(note_glide(t, sr, 0, midi, 0.05, 0.72));
+        bass_events.push(note_glide(t, (idx - 1) as f64 * note_dur, sr, 0, midi, 0.05, 0.72));
     }
-    bass_events.push(note_off(bass_notes.len() as f64 * note_dur, sr, 0));
+    bass_events.push(note_off(bass_notes.len() as f64 * note_dur, (bass_notes.len() - 1) as f64 * note_dur, sr, 0));
 
     let bass_stereo = render_kernel(
         &[
@@ -562,7 +563,7 @@ fn sample_rate_parity_48k_vs_96k_on_cello_and_violin() {
                     },
                 ),
                 note_on(0.0, sr, 0, midi, 0.75),
-                note_off(1.6, sr, 0),
+                note_off(1.6, 0.0, sr, 0),
             ]
         };
 
@@ -632,7 +633,7 @@ fn sample_rate_parity_48k_vs_96k_on_cello_and_violin() {
         ),
         note_on(0.0, SR_48K, 0, 69.0, 0.72),
         lane_ramp(0.45, SR_48K, p::CONTACT, 0.70, 1.1),
-        note_off(1.7, SR_48K, 0),
+        note_off(1.7, 0.0, SR_48K, 0),
     ];
     let frames = (1.8 * f64::from(SR_48K)).round() as usize;
     let (mut l_buf, mut r_buf) = (vec![0.0f32; frames], vec![0.0f32; frames]);
@@ -703,9 +704,9 @@ fn eight_player_section_decorrelates_below_solo_prominence() {
                 },
             ),
             note_on(0.0, sr, 0, 69.0, 0.72),
-            note_glide(1.0, sr, 0, 72.0, 0.08, 0.72),
-            note_glide(2.0, sr, 0, 74.0, 0.08, 0.72),
-            note_off(2.9, sr, 0),
+            note_glide(1.0, 0.0, sr, 0, 72.0, 0.08, 0.72),
+            note_glide(2.0, 1.0, sr, 0, 74.0, 0.08, 0.72),
+            note_off(2.9, 2.0, sr, 0),
         ]
     };
 

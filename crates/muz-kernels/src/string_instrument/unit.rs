@@ -9,11 +9,13 @@
 //! fixed queues and lanes are plain numbers.
 
 use muz_rt::{SnapshotBlob, SnapshotError, SnapshotReader, SnapshotWriter};
+pub use muz_types::StringHarmonic as Harmonic;
+use muz_types::{StringConstraint, StringMuteState};
 
 use super::calibration::SeedStream;
 use super::friction::HairMode;
 use super::player_instrument::{
-    MAX_STRINGS, MusicalIntent, PlayerConfig, PlayerInstrument, RawBowCommand,
+    MAX_STRINGS, MusicalIntent, PlayerConfig, PlayerInstrument, RawBowCommand, ResolvedPose,
     StringInstrumentBank, StringLeftHandCommand, Technique,
 };
 use super::{Diagnostics, QualityTier, StringFamily};
@@ -142,16 +144,26 @@ pub enum BowDir {
     Up,
 }
 
-/// What a touching finger makes of the next notes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Harmonic {
-    None,
-    /// The partial of this number (2 to 8) of an open string: the note
-    /// asked for is the one that sounds.
-    Natural(u8),
-    /// A fourth touched above the stopping finger: the note asked for is
-    /// the one that sounds, two octaves over the stop.
-    Artificial,
+impl Stroke {
+    pub(crate) fn is_plucked(self) -> bool {
+        matches!(self, Self::Pizzicato | Self::SnapPizzicato | Self::LeftHandPizzicato)
+    }
+
+    pub(crate) fn shares_bow(self) -> bool {
+        matches!(self, Self::Legato | Self::Detache | Self::Martele | Self::Marcato
+            | Self::Loure | Self::TremoloMeasured | Self::TremoloUnmeasured)
+    }
+
+    fn technique(self, previous: Technique) -> Technique {
+        match self {
+            Self::Legato => Technique::Legato,
+            Self::Detache | Self::Staccato | Self::Loure | Self::TremoloMeasured | Self::TremoloUnmeasured => Technique::Detache,
+            Self::Martele | Self::Marcato => Technique::Marcato,
+            Self::Spiccato | Self::Sautille | Self::Ricochet(_) => Technique::Spiccato,
+            Self::ColLegnoBattuto => Technique::ColLegno,
+            _ => previous,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,16 +251,17 @@ pub enum StringLane {
 const PLAYER_LANES: usize = 9;
 const STRING_LANES: usize = 6;
 
-impl Harmonic {
-    /// The note under the stopping finger when `midi` is to sound.
-    fn fingered(self, midi: f64) -> f64 {
-        match self {
-            Harmonic::None => midi,
-            Harmonic::Natural(partial) => midi - 12.0 * f64::from(partial.clamp(2, 8)).log2(),
-            Harmonic::Artificial => midi - 24.0,
-        }
+state! {
+    pub(crate) struct ToneVibrato {
+        // NaN leaves the physical string lane in charge.
+        depth: f32,
+        rate: f32,
+        scale: f32,
     }
 }
+opaque_debug!(ToneVibrato);
+
+const INHERIT_VIBRATO: ToneVibrato = ToneVibrato { depth: f32::NAN, rate: f32::NAN, scale: 1.0 };
 
 impl PlayerLane {
     fn index(self) -> usize {
@@ -369,7 +382,11 @@ struct Seat {
     queue: [Option<Pending>; QUEUE],
     technique: Technique,
     stroke: Stroke,
-    midi: f64,
+    note_gain: [f32; 2],
+    dynamic_override: f32,
+    tone_vibrato: [ToneVibrato; MAX_STRINGS],
+    owned_bow: bool,
+    active_harmonic: Harmonic,
     /// Counts the notes begun, so that what a note scheduled can tell
     /// whether it is still that note.
     note: u32,
@@ -378,6 +395,9 @@ struct Seat {
     constraint: Option<u8>,
     /// 0 inherit `params.mute_grams`, 1 force off, 2 force on.
     mute_mode: u8,
+    physical_mute: f32,
+    tone_mute: f32,
+    tone_mute_mode: u32,
     /// How far off the others this player comes in, as a share of the
     /// unit's timing spread, and tunes, as a share of its detune.
     late: f64,
@@ -466,10 +486,17 @@ impl StringInstrumentUnit {
                 queue: [None; QUEUE],
                 technique: Technique::Legato,
                 stroke: Stroke::Legato,
-                midi: 0.0,
+                note_gain: [1.0; 2],
+                dynamic_override: f32::NAN,
+                tone_vibrato: [INHERIT_VIBRATO; MAX_STRINGS],
+                owned_bow: false,
+                active_harmonic: Harmonic::None,
                 note: 0,
                 bowing: false,
                 harmonic: Harmonic::None,
+                physical_mute: f32::NAN,
+                tone_mute: f32::NAN,
+                tone_mute_mode: 0,
                 constraint: None,
                 mute_mode: 0,
                 late,
@@ -522,11 +549,18 @@ impl StringInstrumentUnit {
                 queue: [None; QUEUE],
                 technique: Technique::Legato,
                 stroke: Stroke::Legato,
-                midi: 0.0,
+                note_gain: [1.0; 2],
+                dynamic_override: f32::NAN,
+                tone_vibrato: [INHERIT_VIBRATO; MAX_STRINGS],
+                owned_bow: false,
+                active_harmonic: Harmonic::None,
                 note: 0,
                 bowing: false,
                 harmonic: Harmonic::None,
                 constraint: None,
+                physical_mute: f32::NAN,
+                tone_mute: f32::NAN,
+                tone_mute_mode: 0,
                 mute_mode: 0,
                 late,
                 sharp,
@@ -553,12 +587,159 @@ impl StringInstrumentUnit {
     /// Retunes one player's currently sounding string in place.
     pub fn retune_player(&mut self, player: usize, midi: f64) {
         if player < self.bank.len() {
-            let detune = f64::from(self.params.ensemble_detune);
-            let seat = &mut self.seats[player];
-            seat.midi = midi;
-            let fingered = seat.harmonic.fingered(midi + 0.01 * detune * seat.sharp);
-            self.bank.player(player).retune_active(fingered);
+            self.retune_bow(player, midi, 0);
         }
+    }
+
+    fn retune_bow(&mut self, player: usize, midi: f64, frames: u32) {
+        let harmonic = self.seats[player].active_harmonic;
+        let constraint = StringConstraint::Required(self.bank.players_slice()[player].bowed_pose().string as u8);
+        if let Some(pose) = self.resolve(player, midi, 0.0, constraint, harmonic, 0, None, None) {
+            self.bank.player(player).retune_pose(pose, frames);
+        }
+    }
+
+    pub(crate) fn seat_delay(&self, seat: usize) -> u64 {
+        let spread = 1e-3 * f64::from(self.params.ensemble_timing_ms.max(0.0)) * f64::from(self.sample_rate);
+        (self.seats[seat].late * spread) as u64
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve(
+        &self, player: usize, midi: f64, tuning: f64, constraint: StringConstraint,
+        harmonic: Harmonic, occupied: u8, beside: Option<usize>, stay: Option<usize>,
+    ) -> Option<ResolvedPose> {
+        let seat = &self.seats[player];
+        let partial = f64::from(harmonic.partial());
+        let natural = matches!(harmonic, Harmonic::Natural(_));
+        let node = match harmonic {
+            Harmonic::None => 0.0,
+            Harmonic::Natural(_) => 1.0 / partial,
+            Harmonic::Artificial(6) => 5.0 / 7.0,
+            Harmonic::Artificial(_) => (partial - 1.0) / partial,
+        };
+        let vibrato = seat.intent(stay.unwrap_or(0)).vibrato_depth > 0.0;
+        self.bank.players_slice()[player].resolve_pose(
+            midi - 12.0 * partial.log2(),
+            |s, open| {
+                let detune = if open { 0.0 } else { f64::from(self.params.ensemble_detune) * seat.sharp };
+                let cents = seat.strings[s][StringLane::Tuning.index()].value + detune;
+                tuning + 0.01 * cents
+            },
+            node, partial, constraint, natural, vibrato, occupied, beside, stay,
+        )
+    }
+
+    pub(crate) fn can_share_contact(&self, player: usize, a: ResolvedPose, b: ResolvedPose) -> bool {
+        self.bank.players_slice()[player].can_share_contact(a, b)
+    }
+
+    pub(crate) fn set_tone_vibrato(&mut self, player: usize, string: usize, value: ToneVibrato) {
+        let seat = &mut self.seats[player];
+        seat.tone_vibrato[string] = value;
+        let (depth, rate) = seat.vibrato(string);
+        self.bank.player(player).set_string_vibrato(string, depth, rate);
+    }
+
+    pub(crate) fn set_note_gain(&mut self, player: usize, gain: [f32; 2]) {
+        self.seats[player].note_gain = gain;
+    }
+
+    pub(crate) fn set_note_mute(&mut self, player: usize, mute: StringMuteState, grams: Option<f32>) {
+        let seat = &mut self.seats[player];
+        let mode = match mute { StringMuteState::Inherit => 0, StringMuteState::Off => 1, StringMuteState::On => 2 };
+        let grams = grams.unwrap_or(f32::NAN);
+        if seat.tone_mute.to_bits() != grams.to_bits() || seat.tone_mute_mode != mode {
+            seat.tone_mute = grams;
+            seat.tone_mute_mode = mode;
+            self.bank.player(player).set_mute_grams(seat.mute_mass(self.params.mute_grams));
+        }
+    }
+
+    pub(crate) fn set_physical_mute(&mut self, player: usize, grams: f32) {
+        if let Some(seat) = self.seats[..self.bank.len()].get_mut(player) {
+            seat.physical_mute = grams;
+            self.bank.player(player).set_mute_grams(seat.mute_mass(self.params.mute_grams));
+        }
+    }
+
+    pub(crate) fn shade_native(&mut self, player: usize, shading: Shading, dynamic: f32, frames: Option<u32>) {
+        self.seats[player].dynamic_override = dynamic;
+        match frames {
+            Some(frames) => self.shade_over(player, shading, frames),
+            None => self.shade_continue(player, shading),
+        }
+    }
+
+    pub(crate) fn natively_bowed_string(&self, player: usize) -> Option<usize> {
+        self.seats[player].bowing.then(|| self.bank.players_slice()[player].bowed_pose().string())
+    }
+
+    pub(crate) fn native_on(&mut self, player: usize, pose: ResolvedPose, stroke: Stroke, dynamic: f64) {
+        if stroke == Stroke::LeftHandPizzicato {
+            let lane = self.seats[player].lanes[PlayerLane::Dynamic.index()].value;
+            self.bank.player(player).pluck_pose(pose, false, f64::from(LEFT_HAND_PLUCK) * (dynamic * lane).clamp(0.0, 1.0));
+        } else if !stroke.is_plucked() && self.seats[player].bowing {
+            self.bank.player(player).join_pose(pose);
+        } else {
+            self.begin_pose(player, pose, stroke, true, false);
+        }
+    }
+
+    pub(crate) fn native_glide(
+        &mut self, player: usize, from: usize, pose: ResolvedPose, stroke: Stroke,
+        glide_frames: u32, restart: bool,
+    ) {
+        if from != pose.string() {
+            self.seats[player].tone_vibrato[from] = INHERIT_VIBRATO;
+            self.bank.player(player).clear_touch(from);
+        }
+        if restart && !self.bank.players_slice()[player].bow_is_shared() {
+            self.begin_pose(player, pose, stroke, true, false);
+        } else {
+            let primary = self.bank.players_slice()[player].bowed_pose().string() == from;
+            if primary {
+                self.reschedule_native(player, stroke);
+                self.seats[player].bowing = true;
+            }
+            let instrument = self.bank.player(player);
+            if primary {
+                instrument.set_intent(self.seats[player].intent(pose.string()));
+            }
+            instrument.slide_pose(from, pose, glide_frames);
+        }
+    }
+
+    /// Returns whether the other held string acquired the one bow arm.
+    pub(crate) fn native_off(&mut self, player: usize, string: usize, stroke: Stroke) -> bool {
+        self.seats[player].tone_vibrato[string] = INHERIT_VIBRATO;
+        if stroke.is_plucked() {
+            self.bank.player(player).clear_touch(string);
+            return false;
+        }
+        let seat = &mut self.seats[player];
+        let instrument = self.bank.player(player);
+        let shared = instrument.bow_is_shared();
+        let primary = instrument.bowed_pose().string() == string;
+        if primary {
+            seat.advance_note();
+        }
+        if !shared {
+            seat.bowing = false;
+            if seat.stroke == Stroke::ColLegnoTratto {
+                instrument.set_raw_bow(None);
+            }
+        }
+        instrument.leave_pose(string);
+        shared && primary
+    }
+
+    pub(crate) fn reschedule_native(&mut self, player: usize, stroke: Stroke) {
+        let seat = &mut self.seats[player];
+        seat.advance_note();
+        seat.stroke = stroke;
+        seat.technique = stroke.technique(seat.technique);
+        seat.schedule(self.now, f64::from(self.sample_rate), None);
     }
 
     /// Sends a player lane on every seated player to `value` over `ramp_frames`.
@@ -670,16 +851,10 @@ impl StringInstrumentUnit {
     }
 
     fn settle(&mut self) {
-        let asked = f64::from(self.params.mute_grams.clamp(0.0, 15.0));
         let rosin = f64::from(self.params.rosin.max(0.0));
         let reflex = self.params.reflex_assist;
         for (player, seat) in self.bank.players().iter_mut().zip(&self.seats) {
-            let mute = match seat.mute_mode {
-                1 => 0.0,
-                2 => if asked > 0.0 { asked } else { ORDINARY_MUTE_G },
-                _ => asked,
-            };
-            player.set_mute_grams(mute);
+            player.set_mute_grams(seat.mute_mass(self.params.mute_grams));
             player.set_roughness(rosin);
             player.set_humanize(if rosin == 0.0 { 0.0 } else { 1.0 });
             player.set_reflex_assist(reflex);
@@ -769,7 +944,7 @@ impl StringInstrumentUnit {
             for (player, seat) in self.bank.players().iter_mut().zip(&self.seats) {
                 player.process(&mut scratch_l[..n], &mut scratch_r[..n]);
                 let turn = std::f64::consts::FRAC_PI_4 * seat.place * spread;
-                if turn == 0.0 {
+                if turn == 0.0 && seat.note_gain == [1.0; 2] {
                     for (out, x) in out_l.iter_mut().zip(&scratch_l[..n]) {
                         *out += x;
                     }
@@ -778,7 +953,8 @@ impl StringInstrumentUnit {
                     }
                 } else {
                     let (sin, cos) = (std::f64::consts::FRAC_PI_4 + turn).sin_cos();
-                    let (pan_l, pan_r) = (std::f64::consts::SQRT_2 * cos, std::f64::consts::SQRT_2 * sin);
+                    let pan_l = std::f64::consts::SQRT_2 * cos * f64::from(seat.note_gain[0]);
+                    let pan_r = std::f64::consts::SQRT_2 * sin * f64::from(seat.note_gain[1]);
                     for (out, x) in out_l.iter_mut().zip(&scratch_l[..n]) {
                         *out += (pan_l * f64::from(*x)) as f32;
                     }
@@ -814,7 +990,7 @@ impl StringInstrumentUnit {
     fn look(&mut self) {
         let strings = self.bank.player(0).string_count();
         for player in 0..self.bank.len() {
-            let seat = self.seats[player];
+            let seat = &self.seats[player];
             let lane = |l: PlayerLane| seat.lanes[l.index()].value;
             let instrument = self.bank.player(player);
             for s in 0..strings {
@@ -844,56 +1020,39 @@ impl StringInstrumentUnit {
                 }));
                 continue;
             }
-            let bowed = instrument.telemetry().string.min(strings - 1);
+            let bowed = instrument.bowed_pose().string();
             instrument.set_intent(seat.intent(bowed));
+            if seat.owned_bow {
+                for s in 0..strings {
+                    let (depth, rate) = seat.vibrato(s);
+                    instrument.set_string_vibrato(s, depth, rate);
+                }
+            }
         }
     }
 
     fn act(&mut self, player: usize, pending: Pending) {
         let rate = f64::from(self.sample_rate);
-        let detune = f64::from(self.params.ensemble_detune);
         let now = self.now;
         match pending.act {
             Act::Event(StringEvent::NoteOn { midi, stroke }) => self.begin(player, midi, stroke),
             Act::Event(StringEvent::SlurTo { midi, glide_frames }) => {
-                let seat = &mut self.seats[player];
-                let instrument = self.bank.player(player);
-                let string = seat.constraint.map(usize::from);
-                let (falls_on, _) = instrument.fingering(midi, string);
-                let off = seat.strings[falls_on][StringLane::Tuning.index()].value;
-                let tuned = midi + 0.01 * (detune * seat.sharp + off);
-                seat.midi = midi + 0.01 * off;
-                // The string the slur lands on has its own vibrato.
-                instrument.set_intent(seat.intent(falls_on));
-                let (fingered, touch) = match seat.harmonic {
-                    Harmonic::None => (tuned, None),
-                    Harmonic::Natural(partial) => {
-                        let partial = f64::from(partial.clamp(2, 8));
-                        (tuned - 12.0 * partial.log2(), Some(1.0 / partial))
-                    }
-                    Harmonic::Artificial => (tuned - 24.0, Some(0.75)),
-                };
-                seat.bowing = true;
-                instrument.slur_to_over(fingered, string, glide_frames);
-                if let Some(share) = touch {
-                    let (s, ratio) = instrument.fingering(fingered, string);
-                    instrument.set_left_hand(
-                        s,
-                        StringLeftHandCommand {
-                            stop_ratio: ratio,
-                            finger_pressure: if ratio < 1.0 { 1.0 } else { 0.0 },
-                            touch_ratio: share * ratio,
-                            pluck: None,
-                        },
-                    );
+                let seat = &self.seats[player];
+                let from = self.bank.players_slice()[player].bowed_pose().string();
+                let constraint = seat.constraint.map_or(StringConstraint::Auto, StringConstraint::Required);
+                let harmonic = seat.harmonic;
+                if let Some(pose) = self.resolve(player, midi, 0.0, constraint, harmonic, 0, None, Some(from)) {
+                    let seat = &mut self.seats[player];
+                    seat.bowing = true;
+                    seat.active_harmonic = harmonic;
+                    let instrument = self.bank.player(player);
+                    instrument.set_intent(seat.intent(pose.string()));
+                    instrument.slide_pose(from, pose, glide_frames);
+                    let (depth, rate) = seat.vibrato(pose.string());
+                    instrument.set_string_vibrato(pose.string(), depth, rate);
                 }
             }
-            Act::Event(StringEvent::Retune { midi, glide_frames }) => {
-                let seat = &mut self.seats[player];
-                seat.midi = midi;
-                let fingered = seat.harmonic.fingered(midi + 0.01 * detune * seat.sharp);
-                self.bank.player(player).retune_active_over(fingered, glide_frames);
-            }
+            Act::Event(StringEvent::Retune { midi, glide_frames }) => self.retune_bow(player, midi, glide_frames),
             Act::Event(StringEvent::Rebow) => {
                 self.bank.player(player).rebow();
             }
@@ -905,15 +1064,13 @@ impl StringInstrumentUnit {
             }
             Act::Event(StringEvent::NoteOff) => {
                 let seat = &mut self.seats[player];
-                seat.note = seat.note.wrapping_add(1);
-                if seat.bowing {
-                    seat.bowing = false;
-                    let instrument = self.bank.player(player);
-                    if seat.stroke == Stroke::ColLegnoTratto {
-                        instrument.set_raw_bow(None);
-                    }
-                    instrument.lift_bow();
+                seat.advance_note();
+                seat.bowing = false;
+                let instrument = self.bank.player(player);
+                if seat.stroke == Stroke::ColLegnoTratto {
+                    instrument.set_raw_bow(None);
                 }
+                instrument.leave_pose(instrument.bowed_pose().string());
             }
             Act::Event(StringEvent::BowDir(direction)) => {
                 self.bank.player(player).set_next_bow(direction == BowDir::Down);
@@ -949,17 +1106,17 @@ impl StringInstrumentUnit {
             }
             Act::Bounce(more) => {
                 let seat = &mut self.seats[player];
-                let midi = seat.midi + 0.01 * detune * seat.sharp;
-                let string = seat.constraint.map(usize::from);
                 if more > 0 {
                     let wait = RICOCHET_S * RICOCHET_QUICKEN.powi(i32::from(seat.bounces_done(more)));
                     seat.push(Pending { at: now + (wait * rate) as u64, note: seat.note, act: Act::Bounce(more - 1) });
                 }
-                self.bank.player(player).bow_note(midi, string);
+                let instrument = self.bank.player(player);
+                instrument.bow_pose(instrument.bowed_pose());
             }
             Act::Leave => {
                 self.seats[player].bowing = false;
-                self.bank.player(player).lift_bow();
+                let instrument = self.bank.player(player);
+                instrument.leave_pose(instrument.bowed_pose().string());
             }
         }
     }
@@ -968,20 +1125,13 @@ impl StringInstrumentUnit {
     /// doing changes: not its stroke, not what it has still to do, not the
     /// note it is on.
     fn left_hand_pluck(&mut self, player: usize, midi: f64, string: Option<u8>, dynamic: f64) {
-        let detune = f64::from(self.params.ensemble_detune);
         let seat = &self.seats[player];
-        let instrument = self.bank.player(player);
-        let mut string = string.map(usize::from);
-        let (mut falls_on, _) = instrument.fingering(midi, string);
-        // Left to the player, the pluck goes beside the string the bow is
-        // on: the next one down reaches every note of that one.
-        if string.is_none() && seat.bowing && falls_on > 0 && falls_on == instrument.telemetry().string {
-            falls_on -= 1;
-            string = Some(falls_on);
-        }
-        let tuned = midi + 0.01 * (detune * seat.sharp + seat.strings[falls_on][StringLane::Tuning.index()].value);
+        let occupied = if seat.bowing { 1 << self.bank.players_slice()[player].bowed_pose().string } else { 0 };
+        let constraint = string.map_or(StringConstraint::Auto, StringConstraint::Required);
         let lane = seat.lanes[PlayerLane::Dynamic.index()].value;
-        instrument.pluck_note_at(tuned, string, false, f64::from(LEFT_HAND_PLUCK) * (lane * dynamic).clamp(0.0, 1.0));
+        if let Some(pose) = self.resolve(player, midi, 0.0, constraint, Harmonic::None, occupied, None, None) {
+            self.bank.player(player).pluck_pose(pose, false, f64::from(LEFT_HAND_PLUCK) * (lane * dynamic).clamp(0.0, 1.0));
+        }
     }
 
     /// Begins a note the way its stroke is played.
@@ -990,85 +1140,46 @@ impl StringInstrumentUnit {
             let seat = &self.seats[player];
             return self.left_hand_pluck(player, midi, seat.constraint, seat.shading_dynamic.value);
         }
+        let seat = &self.seats[player];
+        let constraint = seat.constraint.map_or(StringConstraint::Auto, StringConstraint::Required);
+        let harmonic = seat.harmonic;
+        if let Some(pose) = self.resolve(player, midi, 0.0, constraint, harmonic, 0, None, None) {
+            self.seats[player].active_harmonic = harmonic;
+            self.begin_pose(player, pose, stroke, false, true);
+        }
+    }
+
+    fn begin_pose(&mut self, player: usize, pose: ResolvedPose, stroke: Stroke, owned: bool, slur: bool) {
         let rate = f64::from(self.sample_rate);
         let now = self.now;
-        let detune = f64::from(self.params.ensemble_detune);
-        let tremolo = (rate / self.tremolo_hz) as u64;
+        let measured_hz = (!owned).then_some(self.tremolo_hz);
         let seat = &mut self.seats[player];
         let instrument = self.bank.player(player);
         let was_bowing = seat.bowing;
         if seat.stroke == Stroke::ColLegnoTratto && was_bowing {
             instrument.set_raw_bow(None);
         }
-        seat.note = seat.note.wrapping_add(1);
+        seat.advance_note();
         seat.stroke = stroke;
-        seat.technique = match stroke {
-            Stroke::Legato => Technique::Legato,
-            Stroke::Detache | Stroke::Staccato | Stroke::Loure | Stroke::TremoloMeasured | Stroke::TremoloUnmeasured => {
-                Technique::Detache
-            }
-            Stroke::Martele | Stroke::Marcato => Technique::Marcato,
-            Stroke::Spiccato | Stroke::Sautille | Stroke::Ricochet(_) => Technique::Spiccato,
-            Stroke::ColLegnoBattuto => Technique::ColLegno,
-            Stroke::ColLegnoTratto | Stroke::Pizzicato | Stroke::SnapPizzicato | Stroke::LeftHandPizzicato => {
-                seat.technique
-            }
-        };
-        let string = seat.constraint.map(usize::from);
-        // The string the note falls on tunes it.
-        let (falls_on, _) = instrument.fingering(midi, string);
-        let off = seat.strings[falls_on][StringLane::Tuning.index()].value;
-        let tuned = midi + 0.01 * (detune * seat.sharp + off);
-        seat.midi = midi + 0.01 * off;
-        let plucked = matches!(stroke, Stroke::Pizzicato | Stroke::SnapPizzicato);
+        seat.technique = stroke.technique(seat.technique);
+        seat.owned_bow = owned;
+        let s = pose.string();
         // The technique has to be the player's before the stroke begins.
-        let intent = seat.intent(falls_on);
+        let intent = seat.intent(s);
         let dynamic = f64::from(intent.dynamic).clamp(0.0, 1.0);
         instrument.set_intent(intent);
-        if plucked {
+        if stroke.is_plucked() {
             if was_bowing {
-                instrument.lift_bow();
+                instrument.leave_pose(instrument.bowed_pose().string());
             }
             seat.bowing = false;
-            instrument.pluck_note(tuned, string, stroke == Stroke::SnapPizzicato);
+            instrument.pluck_pose(pose, stroke == Stroke::SnapPizzicato, dynamic);
             return;
         }
-        // The note under the fingers, and the finger that only touches.
-        let (fingered, touch) = match seat.harmonic {
-            Harmonic::None => (tuned, None),
-            Harmonic::Natural(partial) => {
-                let partial = f64::from(partial.clamp(2, 8));
-                (tuned - 12.0 * partial.log2(), Some(1.0 / partial))
-            }
-            Harmonic::Artificial => (tuned - 24.0, Some(0.75)),
-        };
-        let touching = |instrument: &mut PlayerInstrument| {
-            if let Some(share) = touch {
-                let (s, ratio) = instrument.fingering(fingered, string);
-                instrument.set_left_hand(
-                    s,
-                    StringLeftHandCommand {
-                        stop_ratio: ratio,
-                        finger_pressure: if ratio < 1.0 { 1.0 } else { 0.0 },
-                        touch_ratio: share * ratio,
-                        pluck: None,
-                    },
-                );
-            }
-        };
         seat.bowing = true;
         match stroke {
             Stroke::ColLegnoTratto => {
-                let (s, ratio) = instrument.fingering(fingered, string);
-                instrument.set_left_hand(
-                    s,
-                    StringLeftHandCommand {
-                        stop_ratio: ratio,
-                        finger_pressure: if ratio < 1.0 { 1.0 } else { 0.0 },
-                        touch_ratio: touch.map_or(0.0, |share| share * ratio),
-                        pluck: None,
-                    },
-                );
+                instrument.stop_wood_pose(pose);
                 let spec = instrument.calibration().strings[s];
                 let newton = 1e-3 * spec.tension_n / (0.1 * 0.9 * spec.length_m);
                 instrument.rest_raw_bow(RawBowCommand {
@@ -1080,27 +1191,14 @@ impl StringInstrumentUnit {
                     ..RawBowCommand::default()
                 });
             }
-            Stroke::Legato | Stroke::Loure if was_bowing => {
-                instrument.slur_to(fingered, string);
-                touching(instrument);
+            Stroke::Legato | Stroke::Loure if was_bowing && slur => {
+                instrument.slide_pose(instrument.bowed_pose().string(), pose, 0);
             }
-            _ => {
-                instrument.bow_note(fingered, string);
-                touching(instrument);
-            }
+            _ => instrument.bow_pose(pose),
         }
-        let after = |seconds: f64| now + (seconds * rate) as u64;
-        match stroke {
-            Stroke::Staccato => seat.push(Pending { at: after(STACCATO_S), note: seat.note, act: Act::Leave }),
-            Stroke::Ricochet(bounces) if bounces > 1 => {
-                seat.push(Pending { at: after(RICOCHET_S), note: seat.note, act: Act::Bounce(bounces.min(12) - 2) });
-            }
-            Stroke::TremoloMeasured => seat.push(Pending { at: now + tremolo.max(1), note: seat.note, act: Act::Turn }),
-            Stroke::TremoloUnmeasured => {
-                seat.push(Pending { at: after(1.0 / TREMOLO_HZ), note: seat.note, act: Act::Turn });
-            }
-            _ => {}
-        }
+        let (depth, vibrato_rate) = seat.vibrato(s);
+        instrument.set_string_vibrato(s, depth, vibrato_rate);
+        seat.schedule(now, rate, measured_hz);
     }
 }
 
@@ -1109,16 +1207,77 @@ impl Seat {
     /// note the player is on shades them.
     fn intent(&self, string: usize) -> MusicalIntent {
         let lane = |l: PlayerLane| self.lanes[l.index()].value;
-        let at = |l: StringLane| self.strings[string][l.index()].value;
+        let (vibrato_depth, vibrato_rate) = self.vibrato(string);
         let shade = &self.shading;
         MusicalIntent {
-            dynamic: (lane(PlayerLane::Dynamic) * self.shading_dynamic.value) as f32,
+            dynamic: ((if self.dynamic_override.is_nan() { lane(PlayerLane::Dynamic) } else { f64::from(self.dynamic_override) })
+                * self.shading_dynamic.value) as f32,
             color: shade.color.unwrap_or(lane(PlayerLane::Color)) as f32,
             contact: shade.contact.unwrap_or(lane(PlayerLane::Contact)) as f32,
             technique: self.technique,
-            vibrato_depth: (shade.vibrato_depth.unwrap_or(at(StringLane::VibratoDepth)) * shade.vibrato) as f32,
-            vibrato_rate: at(StringLane::VibratoRate) as f32,
+            vibrato_depth,
+            vibrato_rate,
         }
+    }
+
+    fn mute_mass(&self, base: f32) -> f64 {
+        let asked = if !self.tone_mute.is_nan() {
+            self.tone_mute
+        } else if !self.physical_mute.is_nan() {
+            self.physical_mute
+        } else {
+            base.clamp(0.0, 15.0)
+        };
+        let mode = if self.tone_mute_mode != 0 { self.tone_mute_mode } else { u32::from(self.mute_mode) };
+        match mode {
+            1 => 0.0,
+            2 if asked == 0.0 => ORDINARY_MUTE_G,
+            _ => f64::from(asked),
+        }
+    }
+
+    fn vibrato(&self, string: usize) -> (f32, f32) {
+        let at = |l: StringLane| self.strings[string][l.index()].value as f32;
+        if self.owned_bow {
+            let v = self.tone_vibrato[string];
+            (
+                (if v.depth.is_nan() { at(StringLane::VibratoDepth) } else { v.depth }) * v.scale,
+                if v.rate.is_nan() { at(StringLane::VibratoRate) } else { v.rate },
+            )
+        } else {
+            (
+                (self.shading.vibrato_depth.unwrap_or(f64::from(at(StringLane::VibratoDepth))) * self.shading.vibrato) as f32,
+                at(StringLane::VibratoRate),
+            )
+        }
+    }
+
+    fn advance_note(&mut self) {
+        self.note = self.note.wrapping_add(1);
+        // Scheduled bow actions are leases on the old stroke, not host commands.
+        let mut keep = 0;
+        for i in 0..QUEUE {
+            let pending = self.queue[i].take();
+            if pending.is_some_and(|p| matches!(p.act, Act::Event(_))) {
+                self.queue[keep] = pending;
+                keep += 1;
+            }
+        }
+    }
+
+    fn schedule(&mut self, now: u64, rate: f64, measured_hz: Option<f64>) {
+        let (delay, act) = match self.stroke {
+            Stroke::Staccato => (STACCATO_S, Act::Leave),
+            Stroke::Ricochet(bounces) if bounces > 1 => (RICOCHET_S, Act::Bounce(bounces.min(12) - 2)),
+            Stroke::TremoloMeasured => {
+                let Some(hz) = measured_hz else { return };
+                (1.0 / hz, Act::Turn)
+            }
+            Stroke::TremoloUnmeasured => (1.0 / TREMOLO_HZ, Act::Turn),
+            _ => return,
+        };
+        let at = now + ((delay * rate) as u64).max(1);
+        self.push(Pending { at, note: self.note, act });
     }
 
     fn push(&mut self, pending: Pending) {
@@ -1161,7 +1320,7 @@ impl Seat {
 }
 
 const UNIT_SNAPSHOT_MAGIC: u32 = 0x5355_4E54;
-const UNIT_SNAPSHOT_VERSION: u16 = 2;
+const UNIT_SNAPSHOT_VERSION: u16 = 3;
 
 fn encode_stroke(s: Stroke) -> u32 {
     match s {
@@ -1212,19 +1371,17 @@ fn encode_harmonic(h: Harmonic) -> u32 {
     match h {
         Harmonic::None => 0,
         Harmonic::Natural(n) => 0x100 | u32::from(n),
-        Harmonic::Artificial => 2,
+        Harmonic::Artificial(n) => 0x200 | u32::from(n),
     }
 }
 
 fn decode_harmonic(v: u32) -> Result<Harmonic, SnapshotError> {
-    if (v & 0xFF00) == 0x100 {
-        return Ok(Harmonic::Natural((v & 0xFF) as u8));
+    match v {
+        0 => Ok(Harmonic::None),
+        0x100..=0x1ff => Ok(Harmonic::Natural(v as u8)),
+        0x200..=0x2ff => Ok(Harmonic::Artificial(v as u8)),
+        _ => Err(SnapshotError::CorruptPayload),
     }
-    Ok(match v {
-        0 => Harmonic::None,
-        2 => Harmonic::Artificial,
-        _ => return Err(SnapshotError::CorruptPayload),
-    })
 }
 
 fn encode_technique(t: Technique) -> u32 {
@@ -1428,7 +1585,8 @@ impl State for Seat {
         + Ramp::SIZE
         + QUEUE * <Option<Pending> as State>::SIZE
         + 4 * 7
-        + 8 * 5;
+        + 8 * 4
+        + 32 + MAX_STRINGS * ToneVibrato::SIZE;
 
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
         self.lanes.encode(w)?;
@@ -1448,7 +1606,14 @@ impl State for Seat {
         w.write_u32(encode_harmonic(self.harmonic))?;
         let packed = (self.constraint.map_or(0xFFu32, u32::from) << 8) | u32::from(self.mute_mode);
         w.write_u32(packed)?;
-        w.write_f64(self.midi)?;
+        self.note_gain.encode(w)?;
+        w.write_f32(self.dynamic_override)?;
+        self.tone_vibrato.encode(w)?;
+        w.write_u32(u32::from(self.owned_bow))?;
+        w.write_u32(encode_harmonic(self.active_harmonic))?;
+        w.write_f32(self.physical_mute)?;
+        w.write_f32(self.tone_mute)?;
+        w.write_u32(self.tone_mute_mode)?;
         w.write_f64(self.late)?;
         w.write_f64(self.sharp)?;
         w.write_f64(self.place)?;
@@ -1477,7 +1642,14 @@ impl State for Seat {
         let c = (packed >> 8) & 0xFF;
         self.constraint = if c == 0xFF { None } else { Some(c as u8) };
         self.mute_mode = (packed & 0xFF) as u8;
-        self.midi = r.read_f64()?;
+        self.note_gain.decode(r)?;
+        self.dynamic_override = r.read_f32()?;
+        self.tone_vibrato.decode(r)?;
+        self.owned_bow = r.read_u32()? != 0;
+        self.active_harmonic = decode_harmonic(r.read_u32()?)?;
+        self.physical_mute = r.read_f32()?;
+        self.tone_mute = r.read_f32()?;
+        self.tone_mute_mode = r.read_u32()?;
         self.late = r.read_f64()?;
         self.sharp = r.read_f64()?;
         self.place = r.read_f64()?;

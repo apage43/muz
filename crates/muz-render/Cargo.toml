@@ -24,4 +24,5 @@ sha2 = { workspace = true }
 testing = []
 
 [dev-dependencies]
+muz-gates = { workspace = true }
 tempfile = { workspace = true }

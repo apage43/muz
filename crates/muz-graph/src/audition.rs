@@ -372,6 +372,7 @@ impl AudioKernel for CachedProcessor {
                         voice_slot,
                         voicing_id,
                         tone_id,
+                        predecessor_tone_id,
                         target_pitch_midi,
                         glide_frames,
                         velocity,
@@ -380,6 +381,7 @@ impl AudioKernel for CachedProcessor {
                         voicing_id,
                         tone_id,
                         target_pitch_midi.to_bits(),
+                        predecessor_tone_id,
                         glide_frames,
                         velocity.to_bits(),
                     )
@@ -400,17 +402,14 @@ impl AudioKernel for CachedProcessor {
                         target,
                         duration_frames,
                     } => (voice_slot, param, target.to_bits(), duration_frames).hash(&mut hash),
-                    StringTechniqueSet {
-                        player_id,
-                        string_idx,
-                        technique,
-                    } => (player_id, string_idx, technique).hash(&mut hash),
+                    StringTechniqueSet { tone_id, technique } => (tone_id, technique).hash(&mut hash),
                     StringLaneRamp {
                         target,
                         param,
                         value,
                         duration_frames,
                     } => (target, param, value.to_bits(), duration_frames).hash(&mut hash),
+                    StringBowTurn { tone_id, direction } => (tone_id, direction).hash(&mut hash),
                     ParamSet { param, value } => (param, value.to_bits()).hash(&mut hash),
                     ParamLinearRamp {
                         param,

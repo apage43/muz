@@ -2060,6 +2060,7 @@ fn is_score_note_gesture(kind: &GestureKind) -> bool {
             | GestureKind::VoiceExpressionRamp { .. }
             | GestureKind::StringTechniqueSet { .. }
             | GestureKind::StringLaneRamp { .. }
+            | GestureKind::StringBowTurn { .. }
             | GestureKind::PitchBend { .. }
             | GestureKind::Keyswitch { .. }
     )

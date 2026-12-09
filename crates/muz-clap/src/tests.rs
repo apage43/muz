@@ -174,6 +174,7 @@ fn gestures(device: usize) -> Vec<GestureEvent> {
                     voice_slot: PHRASE[BEND.1].4,
                     voicing_id: tone(BEND.1),
                     tone_id: tone(BEND.1),
+                    predecessor_tone_id: tone(BEND.1),
                     target_pitch_midi: f64::from(PHRASE[BEND.1].2) + BEND.2,
                     glide_frames: 0,
                     velocity: PHRASE[BEND.1].3,

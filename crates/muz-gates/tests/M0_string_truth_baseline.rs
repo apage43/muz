@@ -127,8 +127,7 @@ fn stroke_event(seconds: f64, stroke: StringStroke) -> (usize, GestureKind) {
     (
         at(seconds),
         GestureKind::StringTechniqueSet {
-            player_id: 0,
-            string_idx: None,
+            tone_id: DefId(1 + at(seconds) as u64),
             technique: StringTechnique {
                 stroke: Some(stroke),
                 ..StringTechnique::default()
@@ -360,6 +359,7 @@ impl StringUnderTest for StringInstrumentKernelUnderTest {
                             voice_slot: 0,
                             voicing_id: DefId(1),
                             tone_id: DefId(2),
+                            predecessor_tone_id: DefId(1),
                             target_pitch_midi: to_midi,
                             glide_frames: 0,
                             velocity: VELOCITY,

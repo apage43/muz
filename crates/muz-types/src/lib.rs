@@ -287,6 +287,23 @@ pub enum StringHarmonic {
     Artificial(u8),
 }
 
+impl StringHarmonic {
+    /// Sounding partial above the stopped fundamental (above the open string for natural harmonics).
+    pub const fn partial(self) -> u8 {
+        match self {
+            Self::None => 1,
+            Self::Natural(0 | 1) => 2,
+            Self::Natural(n) if n > 8 => 8,
+            Self::Natural(n) => n,
+            Self::Artificial(0..=3) => 6,
+            Self::Artificial(4) => 5,
+            Self::Artificial(5) => 4,
+            Self::Artificial(6) => 7,
+            Self::Artificial(_) => 3,
+        }
+    }
+}
+
 /// Per-note vibrato policy override.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StringVibratoMode {
@@ -319,11 +336,15 @@ pub struct StringTechnique {
 }
 
 /// Target addressing for string-instrument lane ramps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum StringLaneTarget {
     AllPlayers,
     Player(u16),
     String { player: u16, string: u8 },
+    /// A device parameter on the physical owner(s) of the named authored tone.
+    Tone(DefId),
+    /// A canonical note-expression parameter on the same owner(s).
+    ToneExpression(DefId),
 }
 
 /// Sample-accurate performance gesture consumed directly by `muz-rt` kernels without MIDI-1 quantization.
@@ -340,6 +361,8 @@ pub enum GestureKind {
         voice_slot: u16,
         voicing_id: DefId,
         tone_id: DefId,
+        /// The tone this event requests to continue on this slot.
+        predecessor_tone_id: DefId,
         target_pitch_midi: f64,
         glide_frames: u32,
         velocity: f32,
@@ -361,8 +384,7 @@ pub enum GestureKind {
         duration_frames: u32,
     },
     StringTechniqueSet {
-        player_id: u16,
-        string_idx: Option<u8>,
+        tone_id: DefId,
         technique: StringTechnique,
     },
     StringLaneRamp {
@@ -370,6 +392,10 @@ pub enum GestureKind {
         param: ParamIdx,
         value: f32,
         duration_frames: u32,
+    },
+    StringBowTurn {
+        tone_id: DefId,
+        direction: BowDirection,
     },
     ParamSet {
         param: ParamIdx,

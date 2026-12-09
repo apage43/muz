@@ -246,8 +246,7 @@ fn articulations_spiccato_marcato_legato_glide_tremolo_pizz_and_timbre() {
         (
             0,
             GestureKind::StringTechniqueSet {
-                player_id: u16::MAX,
-                string_idx: None,
+                tone_id: DefId(1),
                 technique: StringTechnique {
                     stroke: Some(stroke),
                     ..StringTechnique::default()
@@ -302,6 +301,7 @@ fn articulations_spiccato_marcato_legato_glide_tremolo_pizz_and_timbre() {
             GestureKind::NoteGlide {
                 voice_slot: 0,
                 voicing_id: DefId(1),
+                predecessor_tone_id: DefId(1),
                 tone_id: DefId(2),
                 target_pitch_midi: 76.0,
                 glide_frames: (SR as f64 * 0.08) as u32,

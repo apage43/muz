@@ -17,13 +17,16 @@
 //! every register being written before it is read, every global being set before it is
 //! read, and every operand being in range.
 
-use crate::{PartClock, PerformedTone, ToneTable};
+use crate::{
+    PartClock, PerformedTone, StringFamilyId, StringPlanRejection, StringPlanTarget,
+    StringPlanWarning, ToneTable,
+};
 use muz_score::perform_fn::FnFault;
 use muz_score::{
     ArgUnit, ModifierError, PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta,
 };
 use muz_types::DiagCode;
-use muz_types::{DefId, FormSpine, GestureKind, ScoreTick, Seconds, TieFrom};
+use muz_types::{DefId, FormSpine, GestureKind, PitchClass, ScoreTick, Seconds, StringConstraint, StringHarmonic, TieFrom};
 use std::collections::BTreeMap;
 
 /// A slice of a program's constant pool: `len` values from `start`.
@@ -518,6 +521,7 @@ pub enum PerformError {
     Lower(&'static str),
     /// A modifier carries a value the performance layer cannot honour as written.
     Modifier(ModifierError),
+    StringPlan(StringPlanRejection),
     /// A timing modifier would start a tone before the piece does, by more than
     /// [`MAX_START_CLAMP_S`]. `onset_s` is the (negative) time it asked for.
     OnsetBeforeStart {
@@ -570,6 +574,15 @@ impl PerformError {
                 let clause = perf.scopes.get(*scope)?;
                 Some((clause.file.clone(), *clause.item_spans.get(*m)?))
             }
+            Self::StringPlan(rejection) => {
+                let tone = match rejection {
+                    StringPlanRejection::ImpossibleConstraint { tone_id, .. }
+                    | StringPlanRejection::UnavailableString { tone_id, .. }
+                    | StringPlanRejection::InvalidMeasuredSubdivision { tone_id, .. } => *tone_id,
+                    StringPlanRejection::ImpossibleChord { tone_ids, .. } => *tone_ids.last()?,
+                };
+                perf.source_of(tone).map(|source| (source.file.clone(), source.span))
+            }
             _ => None,
         }
     }
@@ -587,6 +600,7 @@ impl PerformError {
             Self::NoNeighbor { .. } => DiagCode::E0551,
             Self::Lower(_) => DiagCode::E0517,
             Self::Modifier(e) => e.code(),
+            Self::StringPlan(_) => DiagCode::E0558,
             Self::OnsetBeforeStart { .. } => DiagCode::E0518,
             Self::TimeOutOfRange { .. } => DiagCode::E0519,
             Self::Fault { .. } => DiagCode::E0555,
@@ -630,6 +644,79 @@ impl std::fmt::Display for PerformError {
             ),
             Self::Lower(msg) => f.write_str(msg),
             Self::Modifier(e) => e.fmt(f),
+            Self::StringPlan(rejection) => match rejection {
+                StringPlanRejection::ImpossibleConstraint {
+                    pitch_midi,
+                    constraint,
+                    harmonic,
+                    ..
+                } => {
+                    write!(f, "cannot realize {}", pitch_name(*pitch_midi))?;
+                    match constraint {
+                        StringConstraint::Auto => {}
+                        StringConstraint::Open => f.write_str(" with `@open`")?,
+                        StringConstraint::Stopped => f.write_str(" with `@stopped`")?,
+                        StringConstraint::Required(s) => {
+                            write!(f, " on required string index {s}")?;
+                        }
+                        StringConstraint::Prefer(s) => {
+                            write!(f, " with preferred string index {s}")?;
+                        }
+                    }
+                    match harmonic {
+                        StringHarmonic::None => {}
+                        StringHarmonic::Natural(n) => {
+                            write!(f, " with natural harmonic (partial {n})")?;
+                        }
+                        StringHarmonic::Artificial(iv) => {
+                            write!(f, " with artificial harmonic ({iv} st touch)")?;
+                        }
+                    }
+                    f.write_str(
+                        ": no playable physical fingering on this instrument satisfies the request",
+                    )
+                }
+                StringPlanRejection::UnavailableString { pitch_class, family, .. } => {
+                    let pc = match pitch_class {
+                        PitchClass::C => "C",
+                        PitchClass::Cs => "C#",
+                        PitchClass::D => "D",
+                        PitchClass::Eb => "Eb",
+                        PitchClass::E => "E",
+                        PitchClass::F => "F",
+                        PitchClass::Fs => "F#",
+                        PitchClass::G => "G",
+                        PitchClass::Ab => "Ab",
+                        PitchClass::A => "A",
+                        PitchClass::Bb => "Bb",
+                        PitchClass::B => "B",
+                    };
+                    let family_name = match family {
+                        StringFamilyId::Violin => "violin",
+                        StringFamilyId::Viola => "viola",
+                        StringFamilyId::Cello => "cello",
+                        StringFamilyId::Contrabass => "contrabass",
+                    };
+                    write!(
+                        f,
+                        "requested {pc} string is not an open string on {family_name}; \
+                         the physical string constraint cannot be realized"
+                    )
+                }
+                StringPlanRejection::ImpossibleChord { tone_ids, at } => {
+                    let count = tone_ids.len();
+                    write!(
+                        f,
+                        "{count} simultaneous note{} at {} cannot be played together within physical string and bow constraints",
+                        if count == 1 { "" } else { "s" },
+                        ArgUnit::Seconds.show(at.0),
+                    )
+                }
+                StringPlanRejection::InvalidMeasuredSubdivision { value, .. } => write!(
+                    f,
+                    "invalid tremolo subdivision '{value}'; expected an integer from 1 to 64 for measured subdivisions, or 0 (or omitted) for unmeasured tremolo",
+                ),
+            },
             Self::InClause { error, .. } => error.fmt(f),
             Self::Fault { fault, .. } => write!(f, "performance function: {fault}"),
             Self::OnsetBeforeStart {
@@ -685,6 +772,7 @@ pub enum PerformWarning {
         end_s: f64,
         explicit_tail: bool,
     },
+    StringPlan { tone_id: DefId, warning: StringPlanWarning },
 }
 
 impl PerformWarning {
@@ -693,6 +781,14 @@ impl PerformWarning {
             Self::ClampedAtStart { .. } => DiagCode::W0358,
             Self::VoiceStolen { .. } => DiagCode::W0359,
             Self::PastEnd { .. } => DiagCode::W0357,
+            Self::StringPlan {
+                warning: StringPlanWarning::BowBudget { .. },
+                ..
+            } => DiagCode::W0355,
+            Self::StringPlan {
+                warning: StringPlanWarning::ComfortableReach { .. },
+                ..
+            } => DiagCode::W0356,
             Self::InClause { warning, .. } => warning.code(),
         }
     }
@@ -722,6 +818,24 @@ impl std::fmt::Display for PerformWarning {
                 crate::DEFAULT_MAX_VOICES
             ),
             Self::InClause { warning, .. } => warning.fmt(f),
+            Self::StringPlan { warning, .. } => match warning {
+                StringPlanWarning::BowBudget { budget_s } => write!(
+                    f,
+                    "slurred bow span exceeds the physical bow budget of {}",
+                    ArgUnit::Seconds.show(*budget_s),
+                ),
+                StringPlanWarning::ComfortableReach {
+                    string_idx,
+                    position,
+                    max_reach,
+                } => write!(
+                    f,
+                    "left-hand position {} semitones above open on string index {string_idx} \
+                     exceeds comfortable physical reach ({} semitones)",
+                    muz_score::readable_number(*position),
+                    muz_score::readable_number(*max_reach),
+                ),
+            },
             Self::PastEnd {
                 notes,
                 end_s,
@@ -1651,8 +1765,7 @@ pub struct PerformedPart {
     pub tone_meta: BTreeMap<DefId, TonePerformanceMeta>,
     pub extra_gestures: Vec<(Seconds, GestureKind)>,
     pub extra_string_ramps: Vec<TimedStringLaneRamp>,
-    /// The target interpolates per-voice expression ramps between breakpoints.
-    pub supports_voice_expression_ramps: bool,
+    pub string_target: Option<StringPlanTarget>,
     /// Changes the performance layer made that the score did not ask for.
     pub warnings: Vec<PerformWarning>,
 }
@@ -1681,7 +1794,7 @@ pub fn apply_part_performance_with(
     perf: &PartPerformanceData,
     part_id: &str,
     spine: &FormSpine,
-    suppress_pitch_bend_vibrato: bool,
+    string_targeted: bool,
 ) -> Result<PerformanceOutcome, PerformError> {
     let clock = PartClock::new(spine, part_id);
     let mut outcome = PerformanceOutcome::default();
@@ -1691,7 +1804,7 @@ pub fn apply_part_performance_with(
                        scope: Option<usize>|
      -> Result<(), (Option<usize>, PerformError)> {
         let program =
-            lower_modifiers_located(modifiers, ordinal_base, suppress_pitch_bend_vibrato)?;
+            lower_modifiers_located(modifiers, ordinal_base, string_targeted)?;
         if program.ops.is_empty() {
             return Ok(());
         }
@@ -1763,7 +1876,7 @@ pub fn apply_part_performance_with(
             for &(cc, value) in &meta.cc {
                 extra_gestures.push((t.onset, GestureKind::ControlChange { cc, value }));
             }
-            if let Some(st) = meta.bend_semitones {
+            if !string_targeted && let Some(st) = meta.bend_semitones {
                 extra_gestures.push((t.onset, GestureKind::PitchBend { semitones: st }));
                 extra_gestures.push((t.release, GestureKind::PitchBend { semitones: 0.0 }));
             }

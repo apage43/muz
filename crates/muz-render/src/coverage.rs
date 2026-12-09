@@ -297,7 +297,13 @@ fn analyse(profile: &InstrumentProfile, performed: &PerformedPart, spine: &FormS
     let mut switch = None;
     for event in events {
         match event.kind {
-            GestureKind::VoiceExpression { param, .. } => {
+            GestureKind::VoiceExpression { param, .. }
+            | GestureKind::VoiceExpressionRamp { param, .. }
+            | GestureKind::StringLaneRamp {
+                target: muz_types::StringLaneTarget::ToneExpression(_),
+                param,
+                ..
+            } => {
                 used.insert(param.0);
             }
             GestureKind::Keyswitch { key } => {

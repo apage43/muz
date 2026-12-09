@@ -123,6 +123,7 @@ fn slur(glide_frames: u32) -> [GestureEvent; 2] {
                 voice_slot: 0,
                 voicing_id: DefId(2),
                 tone_id: DefId(2),
+                predecessor_tone_id: DefId(1),
                 target_pitch_midi: 76.,
                 glide_frames,
                 velocity: 1.,

@@ -7,23 +7,20 @@
 //! Responsibilities:
 //! 1. Parse `TonePerformanceMeta.articulation` token strings (e.g.
 //!    `"spiccato+down+sul_g+harm(2)"`) into typed [`StringTechnique`] values.
-//! 2. Solve ergonomic string & hand-position assignments over phrase windows
-//!    using a bounded Viterbi DP over each family's physical open strings,
-//!    avoiding impossible same-string double stops and honoring `@open`,
-//!    `@stopped`, and `@sul_*` constraints.
+//! 2. Solve ergonomic assignments over the physically occupied strings, honoring
+//!    the written constraints on each note.
 //! 3. Plan `BowSpan` IDs across slurred/tied groups (`TieFrom`) and alternate
 //!    `Down`/`Up` bow directions across detached strokes, honoring explicit
 //!    `@down`/`@up`/`@retake` overrides and mid-hold bow reversals (`d3~ d3@up`).
-//! 4. Unify `with vibrato(...)` onto per-string `StringLaneRamp` gestures
-//!    (`VIBRATO_RATE` / `VIBRATO_DEPTH`) instead of global `PitchBend` LFOs.
+//! 4. Lower measured bow turns on the score clock and vibrato on the owning tone.
 
-use crate::{PerformedPart, PerformedTone};
+use crate::{PerformWarning, PerformedPart, PerformedTone, TempoMap};
 use muz_score::{PartPerformanceData, PerformModifier, TonePerformanceMeta};
 use muz_types::devices::param::synth_string_instrument as p;
 use muz_types::{
-    BowDirection, DefId, DeviceInstanceSpec, GestureKind, ParamIdx, Seconds, StringConstraint,
-    StringContactZone, StringHarmonic, StringLaneTarget, StringMuteState, StringStroke,
-    StringTechnique, StringVibratoMode,
+    BowDirection, CANONICAL_PPQ, DefId, DeviceInstanceSpec, FormSpine, GestureKind, ParamIdx, PitchClass,
+    ScoreTick, Seconds, StringConstraint, StringContactZone, StringHarmonic, StringLaneTarget,
+    StringMuteState, StringStroke, StringTechnique, StringVibratoMode,
 };
 use std::collections::BTreeMap;
 
@@ -128,14 +125,40 @@ pub struct PlannedStringNote {
     pub bow_dir: BowDirection,
     pub bow_span_id: u32,
     pub technique: StringTechnique,
-    pub warnings: Vec<String>,
 }
 
-/// Complete marked-up plan report produced by [`plan_string_performance`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StringPlanReport {
     pub notes: Vec<PlannedStringNote>,
-    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StringPlanRejection {
+    ImpossibleConstraint {
+        tone_id: DefId,
+        pitch_midi: f64,
+        constraint: StringConstraint,
+        harmonic: StringHarmonic,
+    },
+    UnavailableString {
+        tone_id: DefId,
+        pitch_class: PitchClass,
+        family: StringFamilyId,
+    },
+    ImpossibleChord {
+        tone_ids: Vec<DefId>,
+        at: Seconds,
+    },
+    InvalidMeasuredSubdivision {
+        tone_id: DefId,
+        value: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StringPlanWarning {
+    BowBudget { budget_s: f64 },
+    ComfortableReach { string_idx: u8, position: f64, max_reach: f64 },
 }
 
 /// Parsed articulation payload from a `+`-joined `TonePerformanceMeta.articulation` string.
@@ -143,7 +166,9 @@ pub struct StringPlanReport {
 pub struct ParsedStringArticulation {
     pub technique: StringTechnique,
     pub mute_grams: Option<f32>,
-    pub warnings: Vec<String>,
+    pub measured_subdivision: Option<u8>,
+    invalid_subdivision: Option<String>,
+    pub unavailable_string: Option<PitchClass>,
 }
 
 /// Parses a `+`-joined articulation string (e.g. `"spiccato+down+sul_g+harm(2)"`)
@@ -184,11 +209,23 @@ pub fn parse_string_technique(
             }
             "loure" | "portato" | "tenuto" => out.technique.stroke = Some(StringStroke::Loure),
             "tremolo" => {
-                if arg.is_some_and(|a| !a.is_empty() && a != "0") {
-                    out.technique.stroke = Some(StringStroke::TremoloMeasured);
-                } else {
-                    out.technique.stroke = Some(StringStroke::TremoloUnmeasured);
-                }
+                out.measured_subdivision = None;
+                out.invalid_subdivision = None;
+                let stroke = match arg.filter(|a| !a.is_empty()) {
+                    None => StringStroke::TremoloUnmeasured,
+                    Some(a) => match a.parse::<u8>() {
+                        Ok(0) => StringStroke::TremoloUnmeasured,
+                        Ok(n @ 1..=64) => {
+                            out.measured_subdivision = Some(n);
+                            StringStroke::TremoloMeasured
+                        }
+                        _ => {
+                            out.invalid_subdivision = Some(a.into());
+                            StringStroke::TremoloMeasured
+                        }
+                    },
+                };
+                out.technique.stroke = Some(stroke);
             }
             "col_legno" | "clb" => out.technique.stroke = Some(StringStroke::ColLegnoBattuto),
             "clt" => out.technique.stroke = Some(StringStroke::ColLegnoTratto),
@@ -216,24 +253,25 @@ pub fn parse_string_technique(
             "flautando" => out.technique.contact_zone = StringContactZone::Flautando,
 
             // String constraints
-            "open" => out.technique.string_constraint = StringConstraint::Open,
-            "stopped" => out.technique.string_constraint = StringConstraint::Stopped,
+            "open" | "stopped" => {
+                out.technique.string_constraint = if base == "open" {
+                    StringConstraint::Open
+                } else {
+                    StringConstraint::Stopped
+                };
+                out.unavailable_string = None;
+            }
             "sul_c" | "sul_g" | "sul_d" | "sul_a" | "sul_e" => {
                 let pc = match base {
-                    "sul_c" => 0,
-                    "sul_g" => 7,
-                    "sul_d" => 2,
-                    "sul_a" => 9,
-                    _ => 4,
+                    "sul_c" => PitchClass::C,
+                    "sul_g" => PitchClass::G,
+                    "sul_d" => PitchClass::D,
+                    "sul_a" => PitchClass::A,
+                    _ => PitchClass::E,
                 };
-                if let Some(s) = find_string_pc(pc) {
-                    out.technique.string_constraint = StringConstraint::Required(s);
-                } else {
-                    out.warnings.push(format!(
-                        "`@{base}` is not an open string on {:?}; ignoring string constraint",
-                        family
-                    ));
-                }
+                let string = find_string_pc(pc.semitone());
+                out.technique.string_constraint = string.map_or(StringConstraint::Auto, StringConstraint::Required);
+                out.unavailable_string = string.is_none().then_some(pc);
             }
 
             // Harmonics
@@ -273,235 +311,365 @@ pub fn parse_string_technique(
             _ => {}
         }
     }
+    if out.technique.stroke != Some(StringStroke::TremoloMeasured) {
+        out.measured_subdivision = None;
+        out.invalid_subdivision = None;
+    }
     out
 }
 
-/// Rest gap separating independent phrase windows for the Viterbi solver.
+/// Rest gap after which the previous hand position no longer affects the next attack.
 const PHRASE_BREAK_S: f64 = 0.35;
-/// Maximum phrase window length for bounded DP.
-const MAX_PHRASE_WINDOW: usize = 64;
 /// Nominal finite bow duration in seconds at mf before a forced bow reversal note.
 const MAX_BOW_SECONDS: f64 = 4.5;
 
-fn string_cost(
-    pitch: f64,
-    string_idx: usize,
-    open_strings: &[u8],
-    max_reach: f64,
-    constraint: StringConstraint,
-    harmonic: StringHarmonic,
-) -> (f64, Option<String>) {
-    let open = f64::from(open_strings[string_idx]);
-    // For natural harmonics, the written sounding pitch sits 12*log2(n) above open.
-    let effective_pitch = match harmonic {
-        StringHarmonic::None => pitch,
-        StringHarmonic::Natural(n) => pitch - 12.0 * f64::from(n.max(2)).log2(),
-        StringHarmonic::Artificial(_) => pitch - 24.0,
-    };
-    let pos = effective_pitch - open;
-    let is_open = pos.abs() < 0.05;
-    let mut cost = 0.0;
-    let mut warn = None;
-
-    if pos < -0.05 {
-        // Pitch lies below this string's open pitch!
-        cost += 1000.0 + (-pos) * 50.0;
-        if matches!(constraint, StringConstraint::Required(s) if usize::from(s) == string_idx) {
-            warn = Some(format!(
-                "pitch MIDI {pitch:.1} is below required string {string_idx} (open MIDI {open})"
-            ));
-        }
-    } else if pos > max_reach {
-        cost += 200.0 + (pos - max_reach) * 20.0;
-        if matches!(constraint, StringConstraint::Required(s) if usize::from(s) == string_idx) {
-            warn = Some(format!(
-                "pitch MIDI {pitch:.1} exceeds comfortable reach on string {string_idx}"
-            ));
-        }
-    } else {
-        // Mild preference for lower hand positions (1st-4th position).
-        cost += if pos <= 7.0 {
-            pos * 0.08
-        } else if pos <= 14.0 {
-            0.56 + (pos - 7.0) * 0.25
-        } else {
-            2.31 + (pos - 14.0) * 0.65
-        };
-    }
-
-    match constraint {
-        StringConstraint::Required(req) => {
-            if usize::from(req) != string_idx {
-                cost += 5000.0;
-            }
-        }
-        StringConstraint::Prefer(pref) => {
-            if usize::from(pref) != string_idx {
-                cost += 6.0;
-            }
-        }
-        StringConstraint::Open => {
-            if is_open {
-                cost -= 2.0;
-            } else {
-                cost += 500.0;
-            }
-        }
-        StringConstraint::Stopped => {
-            if is_open {
-                cost += 120.0;
-            }
-        }
-        StringConstraint::Auto => {
-            // Slight preference for stopped notes on non-lowest strings when vibrato is usual,
-            // while keeping open strings cheap when ergonomic.
-            if is_open && string_idx > 0 {
-                cost += 0.35;
-            }
-        }
-    }
-    (cost, warn)
+#[derive(Clone, Copy)]
+struct Candidate {
+    string: u8,
+    position: f64,
+    cost: f64,
 }
 
-/// Solves optimal string assignments over a single phrase slice using Viterbi DP.
-fn solve_phrase_strings(
+fn candidate(
+    fundamental: f64,
+    string: u8,
+    open: u8,
+    max_reach: f64,
+    tech: StringTechnique,
+) -> Option<Candidate> {
+    let pos = fundamental - f64::from(open);
+    let natural = matches!(tech.harmonic, StringHarmonic::Natural(_));
+    let is_open = pos.abs() <= if natural { 0.45 } else { 0.0001 };
+    if (natural && !is_open) || (!natural && pos < -0.0001) {
+        return None;
+    }
+    let position = if natural { 0.0 } else { pos.max(0.0) };
+    let unary = if position > max_reach {
+        200.0 + (position - max_reach) * 20.0
+    } else if position <= 7.0 {
+        position * 0.08
+    } else if position <= 14.0 {
+        0.56 + (position - 7.0) * 0.25
+    } else {
+        2.31 + (position - 14.0) * 0.65
+    };
+    let bias = match tech.string_constraint {
+        StringConstraint::Required(req) if req != string => return None,
+        StringConstraint::Open if !is_open => return None,
+        StringConstraint::Stopped if is_open => return None,
+        StringConstraint::Open => -2.0,
+        StringConstraint::Prefer(pref) if pref != string => 6.0,
+        StringConstraint::Auto if is_open && string > 0 => 0.35,
+        _ => 0.0,
+    };
+    Some(Candidate { string, position, cost: unary + bias })
+}
+
+fn share_bow(stroke: Option<StringStroke>) -> bool {
+    matches!(stroke, None | Some(
+        StringStroke::Legato | StringStroke::Detache | StringStroke::Martele |
+        StringStroke::Marcato | StringStroke::Loure | StringStroke::TremoloMeasured |
+        StringStroke::TremoloUnmeasured
+    ))
+}
+
+fn is_left_pizz(stroke: Option<StringStroke>) -> bool {
+    stroke == Some(StringStroke::LeftHandPizzicato)
+}
+
+const MAX_STRINGS: usize = 5;
+const WHOLE_NOTE_TICKS: i64 = CANONICAL_PPQ * 4;
+
+#[derive(Clone, Copy)]
+struct MeasuredGrid {
+    subdivision: i64,
+    start: ScoreTick,
+    offset_s: f64,
+}
+
+impl MeasuredGrid {
+    fn new(tempo: &TempoMap, at: Seconds, subdivision: u8) -> Self {
+        let start = tempo.seconds_to_tick(at);
+        Self {
+            subdivision: i64::from(subdivision),
+            start,
+            offset_s: at.0 - tempo.seconds_at_tick(start).0,
+        }
+    }
+
+    fn agrees(self, other: Self) -> bool {
+        self.subdivision == other.subdivision
+            && ((self.start.0 - other.start.0) * self.subdivision) % WHOLE_NOTE_TICKS == 0
+            && (self.offset_s - other.offset_s).abs() <= 1e-12
+    }
+
+    fn turn_at(self, tempo: &TempoMap, turn: i64) -> Seconds {
+        // Round each score position independently instead of accumulating
+        // rounding error for subdivisions that don't divide the canonical ticks.
+        let ticks = (turn * WHOLE_NOTE_TICKS + self.subdivision / 2) / self.subdivision;
+        Seconds(tempo.seconds_at_tick(ScoreTick(self.start.0 + ticks)).0 + self.offset_s)
+    }
+
+    /// Turns through `at` when including the boundary; otherwise strictly before it.
+    fn turns(self, tempo: &TempoMap, at: Seconds, inclusive: bool) -> i64 {
+        let tick = tempo.seconds_to_tick(Seconds(at.0 - self.offset_s));
+        let mut n = ((tick.0 - self.start.0) * self.subdivision / WHOLE_NOTE_TICKS).max(0);
+        let before = |n| {
+            let turn = self.turn_at(tempo, n).0;
+            turn < at.0 || (inclusive && turn == at.0)
+        };
+        while n > 0 && !before(n) {
+            n -= 1;
+        }
+        while before(n + 1) {
+            n += 1;
+        }
+        n
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MeasuredPhase {
+    grid: MeasuredGrid,
+    start_dir: BowDirection,
+    end: Seconds,
+    owner: DefId,
+}
+
+impl MeasuredPhase {
+    fn direction(self, turn: i64) -> BowDirection {
+        if turn % 2 == 0 { self.start_dir } else { opposite(self.start_dir) }
+    }
+
+    fn direction_at(self, tempo: &TempoMap, at: Seconds) -> BowDirection {
+        let held = at.0 < self.end.0;
+        self.direction(self.grid.turns(tempo, if held { at } else { self.end }, held))
+    }
+
+    fn emit(self, tempo: &TempoMap, from: i64, gestures: &mut Vec<(Seconds, GestureKind)>) {
+        for turn in from.. {
+            let at = self.grid.turn_at(tempo, turn);
+            if at.0 >= self.end.0 {
+                break;
+            }
+            gestures.push((at, GestureKind::StringBowTurn {
+                tone_id: self.owner,
+                direction: self.direction(turn),
+            }));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Lifetime {
+    end: Seconds,
+    successor: Option<usize>,
+    predecessor: Option<usize>,
+}
+
+// A glide replaces its predecessor even if the written gate has not ended.
+fn lifetimes(performed: &PerformedPart) -> Vec<Lifetime> {
+    let mut lifetimes: Vec<_> = performed.tones.iter().map(|tone| Lifetime {
+        end: tone.release,
+        successor: None,
+        predecessor: None,
+    }).collect();
+    let by_tone: BTreeMap<_, _> = performed.tones.iter().enumerate()
+        .map(|(i, t)| (t.tone_id, i)).collect();
+    for (i, (tone, &(_, glide))) in performed.tones.iter().zip(&performed.allocations).enumerate() {
+        if glide && let Some(tie) = tone.tie_from && let Some(&prev) = by_tone.get(&tie.prev_tone) {
+            lifetimes[prev].end = tone.onset;
+            lifetimes[prev].successor = Some(i);
+            lifetimes[i].predecessor = Some(prev);
+        }
+    }
+    lifetimes
+}
+
+fn opposite(dir: BowDirection) -> BowDirection {
+    match dir {
+        BowDirection::Down | BowDirection::Retake => BowDirection::Up,
+        BowDirection::Up | BowDirection::Auto => BowDirection::Down,
+    }
+}
+
+/// Every frontier state fixes the string of *every* occupied tone. Equivalent
+/// frontiers retain only their cheapest path, so long drones do not require
+/// splitting the phrase or forgetting an earlier assignment.
+fn solve_strings(
     tones: &[PerformedTone],
     parsed: &[ParsedStringArticulation],
     target: StringPlanTarget,
-) -> (Vec<u8>, Vec<Vec<String>>) {
+    lifetimes: &[Lifetime],
+    tempo: Option<&TempoMap>,
+) -> Result<Vec<Candidate>, StringPlanRejection> {
+    #[derive(Clone, Copy)]
+    struct State {
+        strings: [u8; MAX_STRINGS],
+        previous: usize,
+        pose: Candidate,
+        cost: f64,
+    }
+
+    if tones.is_empty() {
+        return Ok(Vec::new());
+    }
     let open = target.family.open_strings(target.low_extension);
     let max_reach = target.family.max_reach_semitones();
-    let n_str = open.len();
-    let n = tones.len();
-    if n == 0 {
-        return (Vec::new(), Vec::new());
-    }
 
-    // DP tables: dp[i][s] = min cost ending on tone i using string s.
-    let mut dp = vec![vec![f64::INFINITY; n_str]; n];
-    let mut back = vec![vec![0usize; n_str]; n];
-    let mut warnings = vec![Vec::new(); n];
-
-    // Check feasibility of @open globally per tone.
-    for i in 0..n {
-        if parsed[i].technique.string_constraint == StringConstraint::Open
-            && !open.iter().any(|&o| (tones[i].pitch_midi - f64::from(o)).abs() < 0.05)
-        {
-            warnings[i].push(format!(
-                "`@open` requested on MIDI {:.1}, which is not an open string on {:?}",
-                tones[i].pitch_midi, target.family
-            ));
+    let initial = State {
+        strings: [0; MAX_STRINGS],
+        previous: 0,
+        pose: Candidate { string: 0, position: 0.0, cost: 0.0 },
+        cost: 0.0,
+    };
+    let mut history = Vec::with_capacity(tones.len());
+    history.push(initial);
+    let mut previous = 0..1;
+    let mut occupied: Vec<usize> = Vec::with_capacity(open.len());
+    let measured_grid = |i: usize| parsed[i].measured_subdivision
+        .map(|n| MeasuredGrid::new(tempo.unwrap(), tones[i].onset, n));
+    for (i, tone) in tones.iter().enumerate() {
+        let p = &parsed[i];
+        let tech = p.technique;
+        let fundamental = tone.pitch_midi - 12.0 * f64::from(tech.harmonic.partial()).log2();
+        if let Some(pitch_class) = p.unavailable_string {
+            return Err(StringPlanRejection::UnavailableString {
+                tone_id: tone.tone_id, pitch_class, family: target.family,
+            });
         }
-    }
-
-    for (s, cell) in dp[0].iter_mut().enumerate().take(n_str) {
-        let (c, w) = string_cost(
-            tones[0].pitch_midi,
-            s,
-            open,
-            max_reach,
-            parsed[0].technique.string_constraint,
-            parsed[0].technique.harmonic,
-        );
-        *cell = c;
-        if let Some(msg) = w {
-            warnings[0].push(msg);
+        if let Some(value) = &p.invalid_subdivision {
+            return Err(StringPlanRejection::InvalidMeasuredSubdivision {
+                tone_id: tone.tone_id,
+                value: value.clone(),
+            });
         }
-    }
+        let candidates: [Option<Candidate>; MAX_STRINGS] = std::array::from_fn(|s| {
+            candidate(fundamental, s as u8, *open.get(s)?, max_reach, tech)
+        });
+        if candidates.iter().all(Option::is_none) {
+            return Err(StringPlanRejection::ImpossibleConstraint {
+                tone_id: tone.tone_id, pitch_midi: tone.pitch_midi,
+                constraint: tech.string_constraint, harmonic: tech.harmonic,
+            });
+        }
 
-    for i in 1..n {
-        let same_voicing = tones[i].voicing_id == tones[i - 1].voicing_id
-            || (tones[i].onset.0 - tones[i - 1].onset.0).abs() < 0.002;
-        let is_tied = tones[i].tie_from.is_some();
-
-        for s in 0..n_str {
-            let (unary, w) = string_cost(
-                tones[i].pitch_midi,
-                s,
-                open,
-                max_reach,
-                parsed[i].technique.string_constraint,
-                parsed[i].technique.harmonic,
+        // Expire untied releases before attacks. A tied predecessor occupies its
+        // register until the corresponding glide, even if a modifier shortened its gate.
+        let mut retained = [0; MAX_STRINGS];
+        let mut count = 0;
+        for (s, &k) in occupied.iter().enumerate() {
+            let prev = &tones[k];
+            let survives = lifetimes[k].successor.map_or_else(
+                || lifetimes[k].end.0 > tone.onset.0 || prev.onset == tone.onset,
+                |next| next > i,
             );
-            if let Some(msg) = w {
-                warnings[i].push(msg);
+            if target.players == 1 && survives {
+                retained[count] = s;
+                count += 1;
             }
-            let pos_cur = (tones[i].pitch_midi - f64::from(open[s])).max(0.0);
-
-            let mut best_cost = f64::INFINITY;
-            let mut best_prev = 0usize;
-            for ps in 0..n_str {
-                let pos_prev = (tones[i - 1].pitch_midi - f64::from(open[ps])).max(0.0);
-                let mut trans = 0.0;
-                if same_voicing && target.players == 1 {
-                    // Soloist cannot stop two different simultaneous pitches on the same string!
-                    if s == ps && (tones[i].pitch_midi - tones[i - 1].pitch_midi).abs() > 0.05 {
-                        trans += 2000.0;
-                    }
-                    // Adjacent strings are natural for double stops; skipping strings is harder.
-                    let s_diff = s.abs_diff(ps);
-                    if s_diff > 1 {
-                        trans += 4.0 * (s_diff - 1) as f64;
-                    }
-                } else {
-                    let s_diff = s.abs_diff(ps) as f64;
-                    let shift = (pos_cur - pos_prev).abs();
-                    // String crossing cost + hand shift cost.
-                    trans += s_diff * 0.65 + shift * 0.45;
-                    if s_diff > 1.0 {
-                        // Skipping across a string costs extra.
-                        trans += (s_diff - 1.0) * 1.2;
-                    }
-                    if is_tied && s == ps && (tones[i].pitch_midi - tones[i - 1].pitch_midi).abs() > 0.05 {
-                        // Fingered slurs on the same string feel very natural when within a 4th.
-                        trans -= 0.35;
-                    }
-                }
-                let total = dp[i - 1][ps] + trans + unary;
-                if total < best_cost {
-                    best_cost = total;
-                    best_prev = ps;
-                }
-            }
-            dp[i][s] = best_cost;
-            back[i][s] = best_prev;
         }
-    }
-
-    // Backtrack best terminal state.
-    let mut best_s = 0usize;
-    let mut best_val = f64::INFINITY;
-    for (s, &val) in dp[n - 1].iter().enumerate().take(n_str) {
-        if val < best_val {
-            best_val = val;
-            best_s = s;
+        let reject_chord = || StringPlanRejection::ImpossibleChord {
+            tone_ids: retained[..count].iter().map(|&s| tones[occupied[s]].tone_id)
+                .chain(std::iter::once(tone.tone_id)).collect(),
+            at: tone.onset,
+        };
+        if count == open.len() {
+            return Err(reject_chord());
         }
-    }
-
-    let mut assigned = vec![0u8; n];
-    assigned[n - 1] = best_s as u8;
-    for i in (1..n).rev() {
-        assigned[i - 1] = back[i][assigned[i] as usize] as u8;
-    }
-
-    // Warn on impossible solo same-string double stops if DP had no choice.
-    if target.players == 1 {
-        for i in 1..n {
-            let same_voicing = tones[i].voicing_id == tones[i - 1].voicing_id
-                || (tones[i].onset.0 - tones[i - 1].onset.0).abs() < 0.002;
-            if same_voicing
-                && assigned[i] == assigned[i - 1]
-                && (tones[i].pitch_midi - tones[i - 1].pitch_midi).abs() > 0.05
+        let bowed = retained[..count]
+            .iter()
+            .filter(|&&s| !is_left_pizz(parsed[occupied[s]].technique.stroke))
+            .count();
+        let shares_hair = |old: usize| {
+            !is_left_pizz(tech.stroke) && !is_left_pizz(parsed[old].technique.stroke)
+        };
+        for old in retained[..count].iter().map(|&s| occupied[s]).filter(|&k| shares_hair(k)) {
+            let old_tech = parsed[old].technique;
+            let simultaneous = tones[old].onset == tone.onset;
+            let dir_matches = if simultaneous {
+                !matches!(
+                    (old_tech.bow_dir, tech.bow_dir),
+                    (BowDirection::Down | BowDirection::Retake, BowDirection::Up)
+                        | (BowDirection::Up, BowDirection::Down | BowDirection::Retake)
+                )
+            } else {
+                tech.bow_dir != BowDirection::Retake
+            };
+            let contacts_match = old_tech.contact_zone == StringContactZone::Auto
+                || tech.contact_zone == StringContactZone::Auto
+                || old_tech.contact_zone == tech.contact_zone;
+            let rhythm_matches = match (measured_grid(old), measured_grid(i)) {
+                (Some(a), Some(b)) => a.agrees(b),
+                (Some(_), None) => tech.stroke != Some(StringStroke::TremoloUnmeasured),
+                (None, Some(_)) => old_tech.stroke != Some(StringStroke::TremoloUnmeasured),
+                (None, None) => true,
+            };
+            if bowed >= 2 || !share_bow(old_tech.stroke) || !share_bow(tech.stroke)
+                || !dir_matches || !rhythm_matches || !contacts_match
             {
-                warnings[i].push(format!(
-                    "simultaneous tones MIDI {:.1} and {:.1} forced onto same string {}",
-                    tones[i - 1].pitch_midi, tones[i].pitch_midi, assigned[i]
-                ));
+                return Err(reject_chord());
             }
         }
+        let compatible = |old: usize, old_string: u8, new_string: u8| {
+            old_string != new_string && (!shares_hair(old) || old_string.abs_diff(new_string) == 1)
+        };
+
+        let mut next = BTreeMap::<[u8; MAX_STRINGS], State>::new();
+        for prev_idx in previous.clone() {
+            let prev = &history[prev_idx];
+            let mut strings = [0; MAX_STRINGS];
+            for (j, &s) in retained[..count].iter().enumerate() {
+                strings[j] = prev.strings[s];
+            }
+            for &c in candidates.iter().flatten() {
+                if !retained[..count].iter()
+                    .all(|&s| compatible(occupied[s], prev.strings[s], c.string))
+                {
+                    continue;
+                }
+                let mut cost = prev.cost + c.cost;
+                if i > 0 && count == 0 && tone.onset.0 - lifetimes[i - 1].end.0 <= PHRASE_BREAK_S {
+                    let cross = f64::from(c.string.abs_diff(prev.pose.string));
+                    cost += cross * 0.65 + (prev.pose.position - c.position).abs() * 0.45
+                        + (cross - 1.0).max(0.0) * 1.2;
+                }
+                if c.string == prev.pose.string && i > 0
+                    && lifetimes[i].predecessor == Some(i - 1)
+                    && tone.pitch_midi != tones[i - 1].pitch_midi
+                {
+                    cost -= 0.35;
+                }
+                strings[count] = c.string;
+                let state = State { strings, pose: c, previous: prev_idx, cost };
+                let cheapest = next.entry(strings).or_insert(state);
+                if cost < cheapest.cost {
+                    *cheapest = state;
+                }
+            }
+        }
+        if next.is_empty() {
+            return Err(reject_chord());
+        }
+        for (j, &s) in retained[..count].iter().enumerate() {
+            occupied[j] = occupied[s];
+        }
+        occupied.truncate(count);
+        occupied.push(i);
+        let start = history.len();
+        history.extend(next.into_values());
+        previous = start..history.len();
     }
 
-    (assigned, warnings)
+    let mut state = previous.min_by(|&a, &b| history[a].cost.total_cmp(&history[b].cost)).unwrap();
+    let mut assignment = Vec::with_capacity(tones.len());
+    for _ in tones {
+        let chosen = &history[state];
+        assignment.push(chosen.pose);
+        state = chosen.previous;
+    }
+    assignment.reverse();
+    Ok(assignment)
 }
 
 fn is_plucked(stroke: Option<StringStroke>) -> bool {
@@ -511,20 +679,14 @@ fn is_plucked(stroke: Option<StringStroke>) -> bool {
     )
 }
 
-/// Runs the phrase-bounded string performance planner over a [`PerformedPart`],
-/// appending `StringTechniqueSet` and `StringLaneRamp` gestures into
-/// `performed.extra_gestures` and returning the inspectable [`StringPlanReport`].
+/// Assigns physical strings and writes the authored tone's instrument gestures.
 pub fn plan_string_performance(
     performed: &mut PerformedPart,
     perf: Option<&PartPerformanceData>,
     target: StringPlanTarget,
-) -> StringPlanReport {
-    performed.supports_voice_expression_ramps = true;
+    spine: &FormSpine,
+) -> Result<StringPlanReport, StringPlanRejection> {
     let mut report = StringPlanReport::default();
-    let n = performed.tones.len();
-    if n == 0 {
-        return report;
-    }
 
     // 1. Parse per-tone articulation strings.
     let parsed: Vec<ParsedStringArticulation> = performed
@@ -540,71 +702,64 @@ pub fn plan_string_performance(
         })
         .collect();
 
-    // 2. Partition tones into phrase windows and solve string assignments via Viterbi DP.
-    let mut assigned_strings = vec![0u8; n];
-    let mut per_note_warnings: Vec<Vec<String>> = parsed.iter().map(|p| p.warnings.clone()).collect();
-
-    let mut start = 0usize;
-    while start < n {
-        let mut end = start + 1;
-        while end < n && (end - start) < MAX_PHRASE_WINDOW {
-            let gap = performed.tones[end].onset.0 - performed.tones[end - 1].release.0;
-            if gap > PHRASE_BREAK_S {
-                break;
-            }
-            end += 1;
-        }
-        let (strings, warns) = solve_phrase_strings(
-            &performed.tones[start..end],
-            &parsed[start..end],
-            target,
-        );
-        for (k, s) in strings.into_iter().enumerate() {
-            assigned_strings[start + k] = s;
-        }
-        for (k, w) in warns.into_iter().enumerate() {
-            per_note_warnings[start + k].extend(w);
-        }
-        start = end;
-    }
-
-    // 3. Plan BowSpans, finite bow-length budget, and alternating Down/Up directions.
-    let open = target.family.open_strings(target.low_extension);
+    let lifetimes = lifetimes(performed);
+    let tempo = parsed.iter().any(|p| p.measured_subdivision.is_some()).then(|| TempoMap::new(spine));
+    let assignment = solve_strings(&performed.tones, &parsed, target, &lifetimes, tempo.as_ref())?;
+    let gestures = &mut performed.extra_gestures;
+    let warnings = &mut performed.warnings;
+    let initial_gestures = gestures.len();
+    let initial_warnings = warnings.len();
+    let max_reach = target.family.max_reach_semitones();
+    let mut bowed_until: f64 = 0.0;
+    let mut measured_phase: Option<MeasuredPhase> = None;
     let mut current_bow_dir = BowDirection::Down;
     let mut current_span_id = 0u32;
+    let mut next_span_id = 1;
     let mut span_elapsed_s = 0.0f64;
     let mut last_bowed_voicing: Option<DefId> = None;
     let mut last_bowed_onset: Option<f64> = None;
 
-    // Index tones by DefId so we can check tied predecessors.
-    let tone_index: BTreeMap<DefId, usize> = performed
-        .tones
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (t.tone_id, i))
-        .collect();
-
-    for i in 0..n {
+    for (i, (placement, lifetime)) in assignment.into_iter().zip(&lifetimes).enumerate() {
         let tone = &performed.tones[i];
+        let end = lifetime.end;
         let mut tech = parsed[i].technique;
-        let string_idx = assigned_strings[i];
-        let hand_position = (tone.pitch_midi - f64::from(open[usize::from(string_idx)])).max(0.0);
-        let dur_s = (tone.release.0 - tone.onset.0).max(0.0);
+        let Candidate { string: string_idx, position: hand_position, .. } = placement;
+        let dur_s = (end.0 - tone.onset.0).max(0.0);
+        tech.string_constraint = StringConstraint::Required(string_idx);
+        if hand_position > max_reach {
+            warnings.push(PerformWarning::StringPlan {
+                tone_id: tone.tone_id,
+                warning: StringPlanWarning::ComfortableReach { string_idx, position: hand_position, max_reach },
+            });
+        }
+        if let Some(phase) = measured_phase {
+            current_bow_dir = phase.direction_at(tempo.as_ref().unwrap(), tone.onset);
+            if tone.onset.0 >= phase.end.0 {
+                measured_phase = None;
+            }
+        }
 
-        // Apply resolved string index when constraint was Auto/Open/Stopped/Prefer.
-        if matches!(
-            tech.string_constraint,
-            StringConstraint::Auto | StringConstraint::Open | StringConstraint::Stopped | StringConstraint::Prefer(_)
-        ) {
-            tech.string_constraint = StringConstraint::Required(string_idx);
+        // A simultaneous explicit direction applies to both registers,
+        // regardless of which attack comes first in the score's iteration order.
+        if target.players == 1 && share_bow(tech.stroke) && tech.bow_dir == BowDirection::Auto
+            && tone.onset.0 >= bowed_until
+        {
+            tech.bow_dir = performed.tones[i + 1..].iter().zip(&parsed[i + 1..])
+                .take_while(|(t, _)| t.onset == tone.onset)
+                .map(|(_, p)| p.technique)
+                .find(|t| share_bow(t.stroke) && t.bow_dir != BowDirection::Auto)
+                .map_or(BowDirection::Auto, |t| t.bow_dir);
         }
 
         let explicit_bow_change = tech.bow_dir == BowDirection::Retake
             || (tech.bow_dir != BowDirection::Auto
                 && (current_span_id == 0 || tech.bow_dir != current_bow_dir));
-        let same_voicing_bowed = current_span_id > 0
-            && (last_bowed_voicing == Some(tone.voicing_id)
-                || last_bowed_onset.is_some_and(|t0| (tone.onset.0 - t0).abs() < 0.002));
+        let shared_bow = current_span_id > 0 && if target.players == 1 {
+            tone.onset.0 < bowed_until || last_bowed_onset == Some(tone.onset.0)
+        } else {
+            last_bowed_voicing == Some(tone.voicing_id) || last_bowed_onset == Some(tone.onset.0)
+        };
+        let mut shared_turn = None;
 
         if tech.stroke == Some(StringStroke::LeftHandPizzicato) {
             // Left-hand pizzicato plucks its string without interrupting an active bow.
@@ -616,17 +771,36 @@ pub fn plan_string_performance(
             span_elapsed_s = 0.0;
             last_bowed_voicing = None;
             last_bowed_onset = None;
+            bowed_until = 0.0;
+            measured_phase = None;
             tech.bow_span_id = 0;
             tech.bow_dir = BowDirection::Auto;
-        } else if same_voicing_bowed {
-            // Simultaneous bowed chord tones share the same bow span & direction.
+        } else if shared_bow && (target.players == 1 || !explicit_bow_change || last_bowed_onset == Some(tone.onset.0)) {
+            let requested_dir = tech.bow_dir;
+            // A joining note cannot reverse a bow whose measured phase is already
+            // in force. Its marking describes the direction *at this onset*.
+            if let Some(phase) = measured_phase
+                && explicit_bow_change && last_bowed_onset != Some(tone.onset.0)
+            {
+                gestures.truncate(initial_gestures);
+                warnings.truncate(initial_warnings);
+                return Err(StringPlanRejection::ImpossibleChord {
+                    tone_ids: vec![phase.owner, tone.tone_id],
+                    at: tone.onset,
+                });
+            }
             tech.bow_span_id = current_span_id;
             tech.bow_dir = current_bow_dir;
+            if explicit_bow_change && last_bowed_onset != Some(tone.onset.0) {
+                current_bow_dir = requested_dir;
+                shared_turn = Some(current_bow_dir);
+            }
+            span_elapsed_s += (end.0 - bowed_until).max(0.0);
+            bowed_until = bowed_until.max(end.0);
+            last_bowed_onset = Some(tone.onset.0);
         } else {
-            let tied_to_prev = tone
-                .tie_from
-                .and_then(|tf| tone_index.get(&tf.prev_tone).copied())
-                .is_some();
+            let tied_to_prev = lifetime.predecessor
+                .is_some_and(|prev| !is_plucked(parsed[prev].technique.stroke));
             let prev_legato_slur = i > 0
                 && !is_plucked(parsed[i - 1].technique.stroke)
                 && matches!(tech.stroke, Some(StringStroke::Legato | StringStroke::Loure))
@@ -646,28 +820,21 @@ pub fn plan_string_performance(
                 span_elapsed_s += dur_s;
             } else {
                 // Start a fresh BowSpan.
-                current_span_id = current_span_id.wrapping_add(1).max(1);
+                current_span_id = next_span_id;
+                next_span_id += 1;
                 span_elapsed_s = dur_s;
                 let dir = match tech.bow_dir {
-                    BowDirection::Down => BowDirection::Down,
-                    BowDirection::Up => BowDirection::Up,
-                    BowDirection::Retake => BowDirection::Retake,
-                    BowDirection::Auto => {
-                        if last_bowed_onset.is_none() {
-                            BowDirection::Down
-                        } else {
-                            match current_bow_dir {
-                                BowDirection::Down | BowDirection::Retake => BowDirection::Up,
-                                BowDirection::Up | BowDirection::Auto => BowDirection::Down,
-                            }
-                        }
-                    }
+                    BowDirection::Auto if last_bowed_onset.is_none() => BowDirection::Down,
+                    BowDirection::Auto => opposite(current_bow_dir),
+                    explicit => explicit,
                 };
                 if over_budget && (tied_to_prev || prev_legato_slur) {
-                    per_note_warnings[i].push(format!(
-                        "slurred span exceeded finite bow length ({budget:.1}s); inserted bow change"
-                    ));
+                    warnings.push(PerformWarning::StringPlan {
+                        tone_id: tone.tone_id,
+                        warning: StringPlanWarning::BowBudget { budget_s: budget },
+                    });
                 }
+                measured_phase = None;
                 tech.bow_dir = dir;
                 tech.bow_span_id = current_span_id;
                 current_bow_dir = match dir {
@@ -677,14 +844,15 @@ pub fn plan_string_performance(
             }
             last_bowed_voicing = Some(tone.voicing_id);
             last_bowed_onset = Some(tone.onset.0);
+            bowed_until = bowed_until.max(end.0);
         }
 
         // Emit explicit mute_grams ramp if `@sordino(g)` specified a mass.
         if let Some(grams) = parsed[i].mute_grams {
-            performed.extra_gestures.push((
+            gestures.push((
                 tone.onset,
                 GestureKind::StringLaneRamp {
-                    target: StringLaneTarget::AllPlayers,
+                    target: StringLaneTarget::Tone(tone.tone_id),
                     param: ParamIdx(p::MUTE_GRAMS as u16),
                     value: grams,
                     duration_frames: 0,
@@ -693,17 +861,42 @@ pub fn plan_string_performance(
         }
 
         // Emit typed StringTechniqueSet gesture right at tone onset.
-        performed.extra_gestures.push((
+        gestures.push((
             tone.onset,
             GestureKind::StringTechniqueSet {
-                player_id: u16::MAX,
-                string_idx: Some(string_idx),
+                tone_id: tone.tone_id,
                 technique: tech,
             },
         ));
 
-        for w in &per_note_warnings[i] {
-            report.warnings.push(w.clone());
+        if let Some(subdivision) = parsed[i].measured_subdivision {
+            let tempo = tempo.as_ref().unwrap();
+            if let Some(previous) = measured_phase {
+                if end.0 > previous.end.0 {
+                    // The first tone owns the overlapping turns. Transfer only
+                    // the suffix after its release to the later held tone.
+                    let phase = MeasuredPhase { end, owner: tone.tone_id, ..previous };
+                    phase.emit(tempo, previous.grid.turns(tempo, previous.end, false) + 1, gestures);
+                    measured_phase = Some(phase);
+                }
+            } else {
+                let phase = MeasuredPhase {
+                    grid: MeasuredGrid::new(tempo, tone.onset, subdivision),
+                    start_dir: current_bow_dir,
+                    end,
+                    owner: tone.tone_id,
+                };
+                phase.emit(tempo, 1, gestures);
+                if target.players == 1 {
+                    measured_phase = Some(phase);
+                }
+            }
+        }
+        if let Some(direction) = shared_turn {
+            gestures.push((tone.onset, GestureKind::StringBowTurn {
+                tone_id: tone.tone_id,
+                direction,
+            }));
         }
         report.notes.push(PlannedStringNote {
             tone_id: tone.tone_id,
@@ -712,17 +905,16 @@ pub fn plan_string_performance(
             bow_dir: tech.bow_dir,
             bow_span_id: tech.bow_span_id,
             technique: tech,
-            warnings: std::mem::take(&mut per_note_warnings[i]),
         });
     }
+    performed.string_target = Some(target);
 
-    // 4. Unify `with vibrato(rate, depth, delay)` onto per-string StringLaneRamp
-    //    gestures (rate + delayed depth ramp) instead of global PitchBend LFOs.
+    // Native vibrato controls follow the logical note, including a delayed swell.
     if let Some(perf_data) = perf {
-        emit_unified_string_vibrato(performed, perf_data, &report.notes);
+        emit_unified_string_vibrato(performed, perf_data, &report.notes, &lifetimes);
     }
 
-    report
+    Ok(report)
 }
 
 fn find_vibrato_modifier(modifiers: &[PerformModifier]) -> Option<(f64, f64, f64)> {
@@ -740,6 +932,7 @@ fn emit_unified_string_vibrato(
     performed: &mut PerformedPart,
     perf: &PartPerformanceData,
     planned: &[PlannedStringNote],
+    lifetimes: &[Lifetime],
 ) {
     let part_vib = find_vibrato_modifier(&perf.modifiers);
     let mut tone_scope_vib: BTreeMap<DefId, (f64, f64, f64)> = BTreeMap::new();
@@ -754,7 +947,7 @@ fn emit_unified_string_vibrato(
         return;
     }
 
-    for (tone, plan) in performed.tones.iter().zip(planned) {
+    for ((tone, plan), lifetime) in performed.tones.iter().zip(planned).zip(lifetimes) {
         let Some((rate_hz, depth_cents, delay_s)) =
             tone_scope_vib.get(&tone.tone_id).copied().or(part_vib)
         else {
@@ -763,11 +956,8 @@ fn emit_unified_string_vibrato(
         if plan.technique.vibrato_mode == StringVibratoMode::Senza {
             continue;
         }
-        let target = StringLaneTarget::String {
-            player: 0,
-            string: plan.string_idx,
-        };
-        let dur_s = (tone.release.0 - tone.onset.0).max(0.0);
+        let target = StringLaneTarget::Tone(tone.tone_id);
+        let dur_s = (lifetime.end.0 - tone.onset.0).max(0.0);
         performed.extra_gestures.push((
             tone.onset,
             GestureKind::StringLaneRamp {
@@ -777,7 +967,7 @@ fn emit_unified_string_vibrato(
                 duration_frames: 0,
             },
         ));
-        if delay_s > 0.005 && dur_s > delay_s {
+        if delay_s > 0.005 {
             performed.extra_gestures.push((
                 tone.onset,
                 GestureKind::StringLaneRamp {
@@ -787,6 +977,9 @@ fn emit_unified_string_vibrato(
                     duration_frames: 0,
                 },
             ));
+            if dur_s <= delay_s {
+                continue;
+            }
             let swell_s = (dur_s - delay_s).clamp(0.02, 0.15);
             performed
                 .extra_string_ramps
@@ -811,6 +1004,7 @@ fn emit_unified_string_vibrato(
     }
 }
 
+
 /// Checks if any tone metadata in `tone_meta` carries a non-empty articulation string.
 pub fn has_string_articulations(tone_meta: &BTreeMap<DefId, TonePerformanceMeta>) -> bool {
     tone_meta
@@ -821,7 +1015,44 @@ pub fn has_string_articulations(tone_meta: &BTreeMap<DefId, TonePerformanceMeta>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use muz_types::{ScoreTick, TickSpan, TieFrom};
+    use muz_score::{PartScore, PitchSpec, ScoreEvent, ToneAtom};
+    use muz_types::{Meter, SectionSpine, TempoCurve, TickSpan, TieFrom};
+
+    const CELLO: StringPlanTarget = StringPlanTarget {
+        family: StringFamilyId::Cello,
+        players: 1,
+        low_extension: false,
+    };
+
+    fn metadata(id: u64, articulation: &str) -> (DefId, TonePerformanceMeta) {
+        (DefId(id), TonePerformanceMeta {
+            articulation: Some(articulation.into()),
+            ..Default::default()
+        })
+    }
+
+    fn example(tones: Vec<PerformedTone>, marks: &[(u64, &str)]) -> PerformedPart {
+        PerformedPart {
+            allocations: crate::allocate_voices(&tones),
+            tones,
+            tone_meta: marks.iter().map(|&(id, name)| metadata(id, name)).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn clock(tempo: TempoCurve) -> FormSpine {
+        FormSpine {
+            sections: vec![SectionSpine {
+                id: "s".into(),
+                span: TickSpan { start: ScoreTick(0), end: ScoreTick(CANONICAL_PPQ * 4) },
+                meter: Meter { beats: 4, unit: 4 },
+                tempo,
+                harmony: Vec::new(),
+                meter_changes: Vec::new(),
+            }],
+            ..Default::default()
+        }
+    }
 
     fn tone(id: u64, voicing: u64, onset: f64, release: f64, midi: f64, tie: Option<u64>) -> PerformedTone {
         PerformedTone {
@@ -851,7 +1082,7 @@ mod tests {
             StringFamilyId::Violin,
             false,
         );
-        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        assert_eq!(p.unavailable_string, None);
         assert_eq!(p.technique.stroke, Some(StringStroke::Spiccato));
         assert_eq!(p.technique.bow_dir, BowDirection::Down);
         assert_eq!(p.technique.string_constraint, StringConstraint::Required(0));
@@ -864,11 +1095,11 @@ mod tests {
         let art = parse_string_technique("ricochet(4)+harm(5st)+sul_e", StringFamilyId::Cello, false);
         assert_eq!(art.technique.stroke, Some(StringStroke::Ricochet(4)));
         assert_eq!(art.technique.harmonic, StringHarmonic::Artificial(5));
-        assert!(!art.warnings.is_empty(), "cello has no E string");
+        assert_eq!(art.unavailable_string, Some(PitchClass::E));
     }
 
     #[test]
-    fn viterbi_respects_open_stopped_sul_and_avoids_same_string_double_stops() {
+    fn respects_open_stopped_sul_and_avoids_same_string_double_stops() {
         let mut part = PerformedPart {
             tones: vec![
                 // Open D3 on cello (string 2 = MIDI 50)
@@ -890,12 +1121,9 @@ mod tests {
         let report = plan_string_performance(
             &mut part,
             None,
-            StringPlanTarget {
-                family: StringFamilyId::Cello,
-                players: 1,
-                low_extension: false,
-            },
-        );
+            CELLO,
+            &FormSpine::default(),
+        ).unwrap();
         assert_eq!(report.notes[0].string_idx, 2); // open D3
         assert_eq!(report.notes[1].string_idx, 1); // stopped D3 on G
         assert_ne!(report.notes[2].string_idx, report.notes[3].string_idx); // double stop on distinct strings
@@ -923,12 +1151,9 @@ mod tests {
         let report = plan_string_performance(
             &mut part,
             None,
-            StringPlanTarget {
-                family: StringFamilyId::Cello,
-                players: 1,
-                low_extension: false,
-            },
-        );
+            CELLO,
+            &FormSpine::default(),
+        ).unwrap();
         assert_eq!(report.notes[0].bow_dir, BowDirection::Down);
         assert_eq!(report.notes[0].bow_span_id, report.notes[1].bow_span_id);
         assert_ne!(report.notes[1].bow_span_id, report.notes[2].bow_span_id);
@@ -959,12 +1184,9 @@ mod tests {
             let report = plan_string_performance(
                 &mut part,
                 None,
-                StringPlanTarget {
-                    family: StringFamilyId::Violin,
-                    players: 1,
-                    low_extension: false,
-                },
-            );
+                StringPlanTarget::default(),
+                &FormSpine::default(),
+            ).unwrap();
             assert_ne!(report.notes[0].string_idx, report.notes[1].string_idx);
             assert!(report.notes[bowed_idx].bow_span_id >= 1);
             assert_eq!(report.notes[pizz_idx].bow_span_id, 0);
@@ -992,12 +1214,9 @@ mod tests {
         let _ = plan_string_performance(
             &mut part,
             Some(&perf),
-            StringPlanTarget {
-                family: StringFamilyId::Cello,
-                players: 1,
-                low_extension: false,
-            },
-        );
+            CELLO,
+            &FormSpine::default(),
+        ).unwrap();
         assert_eq!(part.extra_string_ramps.len(), 1);
         let spine = muz_types::FormSpine::default();
         for sr in [44_100u32, 48_000, 96_000] {
@@ -1009,5 +1228,245 @@ mod tests {
             let expected = (0.15 * f64::from(sr)).round() as u32;
             assert!((i64::from(swell) - i64::from(expected)).abs() <= 1, "sr={sr}: {swell} vs {expected}");
         }
+    }
+
+    #[test]
+    fn a_held_register_stays_assigned_across_staggered_onsets() {
+        let mut tones = vec![tone(1, 1, 0.0, 8.0, 50.0, None)];
+        let mut marks = Vec::new();
+        for i in 0..70 {
+            let start = (i + 1) as f64 / 10.0;
+            tones.push(tone(i + 2, i + 2, start, start + 0.05, 52.0, None));
+            marks.push((i + 2, "sul_d"));
+        }
+        // To play with D and then C, the already-held drone must be on G,
+        // even though D is a cheaper choice when its first attack is considered alone.
+        tones.push(tone(72, 72, 7.2, 7.8, 40.0, None));
+        marks.push((72, "sul_c"));
+        let mut part = example(tones, &marks);
+        let report = plan_string_performance(&mut part, None, CELLO, &FormSpine::default()).unwrap();
+        assert_eq!(report.notes[0].string_idx, 1);
+        assert!(report.notes[1..71].iter().all(|n| n.string_idx == 2));
+        assert_eq!(report.notes[71].string_idx, 0);
+        assert_eq!(report.notes[0].bow_span_id, report.notes[71].bow_span_id);
+    }
+
+    #[test]
+    fn a_same_pitch_open_and_stopped_pair_gets_distinct_registers() {
+        let a = tone(1, 1, 0.0, 1.0, 50.0, None);
+        let b = tone(2, 1, 0.0, 1.0, 50.0, None);
+        for tones in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+            let mut part = example(tones, &[(1, "open"), (2, "stopped+up")]);
+            plan_string_performance(&mut part, None, CELLO, &FormSpine::default()).unwrap();
+            let techniques: BTreeMap<_, _> = part.extra_gestures.iter().filter_map(|&(_, event)| {
+                match event {
+                    GestureKind::StringTechniqueSet { tone_id, technique } => Some((tone_id, technique)),
+                    _ => None,
+                }
+            }).collect();
+            assert_eq!(techniques[&DefId(1)].string_constraint, StringConstraint::Required(2));
+            assert_eq!(techniques[&DefId(2)].string_constraint, StringConstraint::Required(1));
+            assert!(techniques.values().all(|t| t.bow_dir == BowDirection::Up));
+            assert_eq!(techniques[&DefId(1)].bow_span_id, techniques[&DefId(2)].bow_span_id);
+        }
+    }
+
+    #[test]
+    fn measured_strokes_schedule_the_exact_turns_across_tempo_changes() {
+        for (tempo, expected, release) in [
+            (TempoCurve::ConstantBpm(120.0), [125, 250, 375, 500, 625, 750, 875], 1.0),
+            (TempoCurve::ConstantBpm(60.0), [250, 500, 750, 1000, 1250, 1500, 1750], 2.0),
+            (
+                TempoCurve::PiecewisePoints(vec![
+                    (ScoreTick(0), 120.0, false), (ScoreTick(CANONICAL_PPQ), 60.0, false),
+                ]),
+                [125, 250, 375, 500, 750, 1000, 1250],
+                1.5,
+            ),
+            (
+                TempoCurve::LinearRamp { start_bpm: 120.0, end_bpm: 60.0 },
+                std::array::from_fn(|i| (-4000.0 * (1.0 - (i + 1) as f64 / 32.0).ln()).round() as u32),
+                -4.0 * 0.75f64.ln() - 1e-6,
+            ),
+        ] {
+            let mut part = example(vec![tone(5, 1, 0.0, release, 52.0, None)], &[(5, "down+tremolo(16)")]);
+            let spine = clock(tempo);
+            plan_string_performance(&mut part, None, CELLO, &spine).unwrap();
+            let events = crate::lower_performed_to_gestures(&part, &[], None, &spine, 1000, 0, 2100);
+            let turns: Vec<_> = events.iter().filter_map(|event| match event.kind {
+                GestureKind::StringBowTurn { tone_id: DefId(5), direction } => {
+                    Some((event.sample_offset, direction))
+                }
+                _ => None,
+            }).collect();
+            let expected = expected.into_iter().enumerate().map(|(i, frame)| {
+                (frame, if i % 2 == 0 { BowDirection::Up } else { BowDirection::Down })
+            }).collect::<Vec<_>>();
+            assert_eq!(turns, expected);
+        }
+    }
+
+    #[test]
+    fn one_bow_rejects_incompatible_rhythms_contact_zones_and_nonadjacent_strings() {
+        let spine = clock(TempoCurve::ConstantBpm(120.0));
+        let a = tone(1, 1, 0.0, 1.0, 50.0, None);
+        let b = tone(2, 2, 0.0, 1.0, 64.0, None);
+        for marks in [
+            [(1, "sul_g"), (2, "sul_a")],
+            [(1, "sul_d+tremolo(16)"), (2, "sul_a+tremolo(32)")],
+            [(1, "sul_d+pont"), (2, "sul_a+tasto")],
+        ] {
+            let mut part = example(vec![a.clone(), b.clone()], &marks);
+            assert_eq!(
+                plan_string_performance(&mut part, None, CELLO, &spine),
+                Err(StringPlanRejection::ImpossibleChord {
+                    tone_ids: vec![DefId(1), DefId(2)],
+                    at: Seconds(0.0),
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn staggered_measured_dyad_keeps_one_timed_bow_phase_through_release() {
+        let spine = clock(TempoCurve::ConstantBpm(120.0));
+        for (at, authored, direction) in [
+            (0.125, "up", BowDirection::Up),
+            (0.250, "down", BowDirection::Down),
+        ] {
+            let mut part = example(
+                vec![tone(1, 1, 0.0, 0.5, 50.0, None), tone(2, 2, at, 1.0, 64.0, None)],
+                &[(1, "sul_d+tremolo(16)+down"), (2, &format!("sul_a+tremolo(16)+{authored}"))],
+            );
+            let report = plan_string_performance(&mut part, None, CELLO, &spine).unwrap();
+            assert_eq!(report.notes[0].bow_span_id, report.notes[1].bow_span_id);
+            assert_eq!(report.notes[1].bow_dir, direction);
+            let events = crate::lower_performed_to_gestures(&part, &[], None, &spine, 1000, 0, 1000);
+            let turns: Vec<_> = events.iter().filter_map(|e| match e.kind {
+                GestureKind::StringBowTurn { tone_id, direction } => Some((e.sample_offset, tone_id, direction)),
+                _ => None,
+            }).collect();
+            assert_eq!(turns, [
+                (125, DefId(1), BowDirection::Up),
+                (250, DefId(1), BowDirection::Down),
+                (375, DefId(1), BowDirection::Up),
+                (500, DefId(2), BowDirection::Down),
+                (625, DefId(2), BowDirection::Up),
+                (750, DefId(2), BowDirection::Down),
+                (875, DefId(2), BowDirection::Up),
+            ]);
+        }
+        for (at, authored) in [(0.125, "down"), (0.250, "up")] {
+            let mut part = example(
+                vec![tone(1, 1, 0.0, 0.5, 50.0, None), tone(2, 2, at, 1.0, 64.0, None)],
+                &[(1, "sul_d+tremolo(16)"), (2, &format!("sul_a+tremolo(16)+{authored}"))],
+            );
+            assert_eq!(
+                plan_string_performance(&mut part, None, CELLO, &spine),
+                Err(StringPlanRejection::ImpossibleChord {
+                    tone_ids: vec![DefId(1), DefId(2)],
+                    at: Seconds(at),
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn natural_and_artificial_touches_use_real_fundamentals() {
+        let stopped = 51.0;
+        let sounding = stopped + 12.0 * 3.0f64.log2();
+        let mut part = example(
+            vec![tone(4, 1, 0.0, 0.8, 62.0, None), tone(9, 2, 1.0, 1.8, sounding, None)],
+            &[(4, "harm(2)"), (9, "sul_d+harm(7st)")],
+        );
+        let report = plan_string_performance(&mut part, None, CELLO, &FormSpine::default()).unwrap();
+        assert_eq!((report.notes[0].string_idx, report.notes[0].hand_position), (2, 0.0));
+        assert!((report.notes[1].hand_position - 1.0).abs() < 1e-6);
+        assert!(part.extra_gestures.iter().any(|&(_, kind)| matches!(
+            kind,
+            GestureKind::StringTechniqueSet { tone_id: DefId(9), technique }
+                if technique.harmonic == StringHarmonic::Artificial(7)
+        )));
+    }
+
+    #[test]
+    fn lowering_retains_authored_ids_in_constraint_chord_and_reach_diagnostics() {
+        let spine = clock(TempoCurve::ConstantBpm(120.0));
+        let atom = |id, midi| ToneAtom {
+            id: DefId(id), pitch: PitchSpec::Midi(midi), velocity: 0.8, tie_from: None,
+        };
+        let voicing = |id, at, dur, tones| ScoreEvent::Voicing {
+            voicing_id: DefId(id),
+            at: ScoreTick(at),
+            dur: ScoreTick(dur),
+            tones,
+            gate: 1.0,
+        };
+        let mut score = PartScore {
+            part_id: "strings".into(),
+            events: vec![voicing(31, 0, CANONICAL_PPQ, vec![atom(41, 45.0)])],
+            syllables: Vec::new(),
+        };
+        let mut perf = PartPerformanceData {
+            tone_meta: [metadata(41, "sul_d")].into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            crate::lower_part_performed_for(&score, Some(&perf), &spine, Some(CELLO)),
+            Err(crate::PerformError::StringPlan(StringPlanRejection::ImpossibleConstraint {
+                tone_id: DefId(41), constraint: StringConstraint::Required(2), ..
+            }))
+        ));
+        perf.tone_meta = [metadata(41, "sul_e")].into();
+        assert!(matches!(
+            crate::lower_part_performed_for(&score, Some(&perf), &spine, Some(CELLO)),
+            Err(crate::PerformError::StringPlan(StringPlanRejection::UnavailableString {
+                tone_id: DefId(41), pitch_class: PitchClass::E, ..
+            }))
+        ));
+        perf.tone_meta = [metadata(41, "tremolo(65)")].into();
+        assert_eq!(
+            crate::lower_part_performed_for(&score, Some(&perf), &spine, Some(CELLO)),
+            Err(crate::PerformError::StringPlan(StringPlanRejection::InvalidMeasuredSubdivision {
+                tone_id: DefId(41), value: "65".into(),
+            })),
+        );
+
+        score.events = vec![
+            voicing(31, 0, 2 * CANONICAL_PPQ, vec![atom(41, 50.0), atom(42, 56.0)]),
+            voicing(32, CANONICAL_PPQ, CANONICAL_PPQ, vec![atom(43, 60.0)]),
+        ];
+        perf.tone_meta = [metadata(41, "sul_g"), metadata(42, "sul_d"), metadata(43, "sul_a")].into();
+        assert_eq!(
+            crate::lower_part_performed_for(&score, Some(&perf), &spine, Some(CELLO)),
+            Err(crate::PerformError::StringPlan(StringPlanRejection::ImpossibleChord {
+                tone_ids: vec![DefId(41), DefId(42), DefId(43)], at: Seconds(0.5),
+            }))
+        );
+
+        score.events = vec![voicing(31, 0, CANONICAL_PPQ, vec![atom(41, 89.0)])];
+        perf.tone_meta = [metadata(41, "sul_d")].into();
+        let performed = crate::lower_part_performed_for(&score, Some(&perf), &spine, Some(CELLO)).unwrap();
+        assert!(performed.warnings.contains(&PerformWarning::StringPlan {
+            tone_id: DefId(41),
+            warning: StringPlanWarning::ComfortableReach { string_idx: 2, position: 39.0, max_reach: 30.0 },
+        }));
+
+        let mut continuation = atom(43, 53.0);
+        continuation.tie_from = Some(TieFrom { prev_tone: DefId(41), glide: Seconds(0.01) });
+        score.events = vec![
+            voicing(31, 0, 2 * CANONICAL_PPQ, vec![atom(41, 52.0)]),
+            voicing(32, 2 * CANONICAL_PPQ, 2 * CANONICAL_PPQ, vec![continuation]),
+        ];
+        let performed = crate::lower_part_performed_for(
+            &score, None, &clock(TempoCurve::ConstantBpm(30.0)), Some(CELLO),
+        ).unwrap();
+        assert!(performed.warnings.iter().any(|w| matches!(
+            w,
+            PerformWarning::StringPlan {
+                tone_id: DefId(43),
+                warning: StringPlanWarning::BowBudget { .. },
+            }
+        )));
     }
 }

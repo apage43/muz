@@ -1,10 +1,13 @@
 // Standard Library: Bowed & Plucked Strings + Wooden Plate Body IRs (`std/strings.mz`)
-// EXPERIMENTAL: the physically modeled string instruments here (`synth.string_instrument`
-// and `concert_harp`) are still experimental and have not yet reached production solo /
-// orchestral parity with sampled libraries. Prefer sampled orchestral strings
-// (`packs/sonatina.mz`, `packs/vsco2.mz`) for finished pieces.
+// NOTE: `synth.string_instrument` and its persistent bowed/plucked string wrappers here
+// are worth trying, especially for articulations that are awkward with samples
+// (continuous glides, bow changes, scoped vibrato, measured tremolo, harmonics).
+// Audition them in context and keep sampled strings (`packs/sonatina.mz`,
+// `packs/vsco2.mz`) as an option.
+// EXPERIMENTAL: `concert_harp` is a separate plucked-string model and remains
+// experimental; prefer sampled libraries for finished harp parts.
 // The body IR, sympathy IR, scoring-stage, and keyswitch-free articulation helpers are
-// not covered by this warning.
+// general-purpose utilities.
 //
 // Persistent 4-string (5-string bass) physically modeled bowed & plucked orchestral
 // strings (`synth.string_instrument`), declarative player profiles, keyswitch-free

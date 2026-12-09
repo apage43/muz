@@ -1,8 +1,8 @@
 use super::{PerformedPart, PerformedTone};
 use muz_score::{ExpressCurve, expression_lane_slot};
 use muz_types::{
-    AutomationSegment, DefId, FormSpine, GestureEvent, GestureKind, NodeId, ParamIdx, ScoreTick,
-    Seconds, TransportSlice,
+    AutomationSegment, BowDirection, DefId, FormSpine, GestureEvent, GestureKind, NodeId, ParamIdx,
+    ScoreTick, Seconds, StringLaneTarget, StringTechnique, TransportSlice,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -180,6 +180,21 @@ impl TempoMap {
                 }
             }
         }
+    }
+
+    pub(crate) fn seconds_at_tick(&self, tick: ScoreTick) -> Seconds {
+        let i = self.segments.partition_point(|s| s.end < tick);
+        let Some(s) = self.segments.get(i) else {
+            return Seconds(Tail::of(self.segments.last()).seconds_at(tick));
+        };
+        let offset = (tick.0 - s.start.0) as f64 / muz_types::CANONICAL_PPQ as f64;
+        let slope = s.delta / ((s.end.0 - s.start.0) as f64 / muz_types::CANONICAL_PPQ as f64);
+        Seconds(s.seconds + match s.law {
+            TempoLaw::IntegratedRamp if s.delta.abs() >= 1e-9 => {
+                60.0 * (offset * slope / s.bpm).ln_1p() / slope
+            }
+            _ => offset * 60.0 / s.bpm,
+        })
     }
 
     pub fn seconds_to_tick(&self, target: Seconds) -> ScoreTick {
@@ -407,15 +422,14 @@ fn emit_tones(
         let velocity = t.velocity;
         emit(
             onset,
-            if is_glide {
+            if let Some(tie) = t.tie_from.filter(|_| is_glide) {
                 GestureKind::NoteGlide {
                     voice_slot,
                     voicing_id,
                     tone_id,
+                    predecessor_tone_id: tie.prev_tone,
                     target_pitch_midi: t.pitch_midi,
-                    glide_frames: t
-                        .tie_from
-                        .map_or(0, |tie| frame(tie.glide).min(u32::MAX.into()) as u32),
+                    glide_frames: frame(tie.glide).min(u32::MAX.into()) as u32,
                     velocity,
                 }
             } else {
@@ -444,13 +458,15 @@ fn emit_tones(
 fn gesture_priority(kind: &GestureKind) -> u8 {
     match kind {
         GestureKind::Keyswitch { .. } | GestureKind::StringTechniqueSet { .. } => 0,
-        GestureKind::ControlChange { .. }
-        | GestureKind::PitchBend { .. }
-        | GestureKind::StringLaneRamp { .. } => 1,
+        GestureKind::ControlChange { .. } | GestureKind::PitchBend { .. } => 1,
+        GestureKind::StringLaneRamp { target, .. } if string_tone(*target).is_none() => 1,
         GestureKind::ParamSet { .. } | GestureKind::ParamLinearRamp { .. } => 2,
         GestureKind::NoteOff { .. } => 3,
-        GestureKind::NoteOn { .. } | GestureKind::NoteGlide { .. } => 4,
-        GestureKind::VoiceExpression { .. } | GestureKind::VoiceExpressionRamp { .. } => 5,
+        GestureKind::StringLaneRamp { .. } => 4,
+        GestureKind::NoteOn { .. } | GestureKind::NoteGlide { .. } => 5,
+        GestureKind::VoiceExpression { .. }
+        | GestureKind::VoiceExpressionRamp { .. }
+        | GestureKind::StringBowTurn { .. } => 6,
     }
 }
 
@@ -522,10 +538,21 @@ fn emit_performed(
         .rev()
         .map(|(tone, &(slot, _))| next_onset.insert(slot, frame(tone.onset)))
         .collect();
+    let string_expression = performed.string_target.is_some();
     for (t, &(voice_slot, _)) in performed.tones.iter().zip(&performed.allocations) {
         let end = curve_ends.pop().flatten();
-        let mut emit_lane = |at, kind| {
+        let mut emit_lane = |at, param, target, duration_frames| {
             if end.is_none_or(|end| at < end) {
+                let kind = if string_expression {
+                    GestureKind::StringLaneRamp {
+                        target: StringLaneTarget::ToneExpression(t.tone_id),
+                        param,
+                        value: target,
+                        duration_frames,
+                    }
+                } else {
+                    GestureKind::VoiceExpression { voice_slot, param, value: target }
+                };
                 emit(at, kind);
             }
         };
@@ -533,47 +560,30 @@ fn emit_performed(
             continue;
         };
         let dur_s = (t.release.0 - t.onset.0).max(0.0);
+        let bend = if string_expression { meta.bend_semitones.unwrap_or(0.0) } else { 0.0 };
+        if bend != 0.0 && !meta.express.keys().any(|lane| expression_lane_slot(lane) == Some(3)) {
+            emit_lane(frame(t.onset), ParamIdx(3), bend, 0);
+        }
         for (lane_name, curve) in &meta.express {
             let Some(slot) = expression_lane_slot(lane_name) else {
                 continue;
             };
+            let param = ParamIdx(slot);
+            let bias = if slot == 3 { bend } else { 0.0 };
             match curve {
-                ExpressCurve::Scalar(v) => {
-                    emit_lane(
-                        frame(t.onset),
-                        GestureKind::VoiceExpression {
-                            voice_slot,
-                            param: ParamIdx(slot),
-                            value: *v,
-                        },
-                    );
-                }
-                ExpressCurve::Piecewise(_) if !performed.supports_voice_expression_ramps => {
+                ExpressCurve::Scalar(v) => emit_lane(frame(t.onset), param, *v + bias, 0),
+                ExpressCurve::Piecewise(_) if !string_expression => {
                     let steps = ((dur_s / 0.015).ceil() as usize).clamp(2, 64);
                     for s in 0..=steps {
                         let u = s as f32 / steps as f32;
                         let at_s = Seconds(t.onset.0 + dur_s * u as f64);
-                        emit_lane(
-                            frame(at_s),
-                            GestureKind::VoiceExpression {
-                                voice_slot,
-                                param: ParamIdx(slot),
-                                value: curve.sample(u),
-                            },
-                        );
+                        emit_lane(frame(at_s), param, curve.sample(u), 0);
                     }
                 }
                 ExpressCurve::Piecewise(pts) => {
                     let onset_frame = frame(t.onset);
                     let start_val = curve.sample(0.0);
-                    emit_lane(
-                        onset_frame,
-                        GestureKind::VoiceExpression {
-                            voice_slot,
-                            param: ParamIdx(slot),
-                            value: start_val,
-                        },
-                    );
+                    emit_lane(onset_frame, param, start_val + bias, 0);
                     if pts.is_empty() || dur_s <= 0.0 {
                         continue;
                     }
@@ -595,38 +605,15 @@ fn emit_performed(
                                 let frac = (limit - prev_frame) as f32
                                     / (next_frame - prev_frame).max(1) as f32;
                                 let interp = prev_val + (v - prev_val) * frac;
-                                emit_lane(
-                                    prev_frame,
-                                    GestureKind::VoiceExpressionRamp {
-                                        voice_slot,
-                                        param: ParamIdx(slot),
-                                        target: interp,
-                                        duration_frames: (limit - prev_frame) as u32,
-                                    },
-                                );
+                                emit_lane(prev_frame, param, interp + bias, (limit - prev_frame) as u32);
                                 break;
                             }
                         }
                         if next_frame > prev_frame {
-                            emit_lane(
-                                prev_frame,
-                                GestureKind::VoiceExpressionRamp {
-                                    voice_slot,
-                                    param: ParamIdx(slot),
-                                    target: v,
-                                    duration_frames: (next_frame - prev_frame) as u32,
-                                },
-                            );
+                            emit_lane(prev_frame, param, v + bias, (next_frame - prev_frame) as u32);
                         } else if (v - prev_val).abs() > 0.0 {
                             next_frame = prev_frame;
-                            emit_lane(
-                                next_frame,
-                                GestureKind::VoiceExpression {
-                                    voice_slot,
-                                    param: ParamIdx(slot),
-                                    value: v,
-                                },
-                            );
+                            emit_lane(next_frame, param, v + bias, 0);
                         }
                         prev_frame = next_frame;
                         prev_val = v;
@@ -650,11 +637,19 @@ pub struct GestureSchedule {
 struct HeldSpan {
     on: u64,
     off: u64,
+    ends_in_glide: bool,
     slot: u16,
     voicing: DefId,
     tone: DefId,
     pitch: f64,
     velocity: f32,
+}
+
+impl HeldSpan {
+    fn chase_end(&self) -> u64 {
+        // At a glide's first frame the scheduled successor needs its predecessor.
+        self.off.saturating_add(u64::from(self.ends_in_glide))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -678,23 +673,28 @@ impl ChaseRampPoint {
     }
 }
 
-/// Index of everything a part sends besides automation, so that a seek can restore what
-/// is in force at the new position without allocating: held notes, controller values,
-/// pitch bend, the latched keyswitch, string techniques, string lanes, and per-voice expression.
-type StringTechniqueHistory = BTreeMap<(u16, Option<u8>), Vec<(u64, muz_types::StringTechnique)>>;
+type StringLaneHistory = BTreeMap<(StringLaneTarget, ParamIdx), Vec<ChaseRampPoint>>;
+
+#[derive(Default)]
+struct NoteStringChase {
+    technique: Option<(u64, StringTechnique)>,
+    turns: Vec<(u64, BowDirection)>,
+    lanes: StringLaneHistory,
+}
 
 #[derive(Default)]
 struct PartChase {
     /// Sorted by `on`.
     spans: Vec<HeldSpan>,
-    /// `latest_off[i]` is the latest `off` among `spans[..=i]`.
+    /// `latest_off[i]` is the latest exclusive chase boundary among `spans[..=i]`.
     latest_off: Vec<u64>,
     controllers: BTreeMap<u8, Vec<(u64, f32)>>,
     bends: Vec<(u64, f32)>,
     keyswitches: Vec<(u64, u8)>,
     expressions: BTreeMap<(u16, ParamIdx), Vec<ChaseRampPoint>>,
-    string_techniques: StringTechniqueHistory,
-    string_lanes: BTreeMap<(u64, ParamIdx), (muz_types::StringLaneTarget, Vec<ChaseRampPoint>)>,
+    string_notes: BTreeMap<DefId, NoteStringChase>,
+    string_lanes: StringLaneHistory,
+    shared_bow_turns: BTreeMap<u32, Vec<(u64, BowDirection)>>,
     /// Most events a chase can append.
     capacity: usize,
 }
@@ -719,22 +719,36 @@ fn default_string_lane_value(param: ParamIdx) -> f32 {
     }
 }
 
-fn lane_target_key(target: muz_types::StringLaneTarget) -> u64 {
+fn string_tone(target: StringLaneTarget) -> Option<DefId> {
     match target {
-        muz_types::StringLaneTarget::AllPlayers => 0,
-        muz_types::StringLaneTarget::Player(p) => 1u64 | (u64::from(p) << 8),
-        muz_types::StringLaneTarget::String { player, string } => {
-            2u64 | (u64::from(player) << 8) | (u64::from(string) << 24)
+        StringLaneTarget::Tone(tone) | StringLaneTarget::ToneExpression(tone) => Some(tone),
+        _ => None,
+    }
+}
+
+fn lane_target_key(target: StringLaneTarget) -> (u8, u64) {
+    match target {
+        StringLaneTarget::AllPlayers => (0, 0),
+        StringLaneTarget::Player(p) => (1, u64::from(p)),
+        StringLaneTarget::String { player, string } => {
+            (2, u64::from(player) | (u64::from(string) << 16))
         }
+        StringLaneTarget::Tone(id) => (3, id.0),
+        StringLaneTarget::ToneExpression(id) => (4, id.0),
     }
 }
 
 impl PartChase {
     /// Builds the index from a node's events, sorted by frame.
-    fn new(events: &[(u64, GestureKind)]) -> Self {
+    fn new(events: &[(u64, GestureKind)], shared_bow: bool) -> Self {
         let mut chase = Self::default();
         let mut open: BTreeMap<u16, usize> = BTreeMap::new();
         for &(frame, kind) in events {
+            if let GestureKind::NoteGlide { voice_slot, predecessor_tone_id, .. } = kind
+                && open.get(&voice_slot).is_none_or(|&i| chase.spans[i].tone != predecessor_tone_id)
+            {
+                continue;
+            }
             match kind {
                 GestureKind::NoteOn {
                     voice_slot,
@@ -751,13 +765,15 @@ impl PartChase {
                     velocity,
                     ..
                 } => {
-                    // A glide or a stolen slot ends whatever the slot was sounding.
+                    // A valid continuation or a stolen slot ends the former owner's span.
                     if let Some(prev) = open.insert(voice_slot, chase.spans.len()) {
                         chase.spans[prev].off = frame;
+                        chase.spans[prev].ends_in_glide = matches!(kind, GestureKind::NoteGlide { .. });
                     }
                     chase.spans.push(HeldSpan {
                         on: frame,
                         off: u64::MAX,
+                        ends_in_glide: false,
                         slot: voice_slot,
                         voicing: voicing_id,
                         tone: tone_id,
@@ -820,31 +836,42 @@ impl PartChase {
                         duration: duration_frames,
                     });
                 }
-                GestureKind::StringTechniqueSet {
-                    player_id,
-                    string_idx,
-                    technique,
-                } => chase
-                    .string_techniques
-                    .entry((player_id, string_idx))
-                    .or_default()
-                    .push((frame, technique)),
+                GestureKind::StringTechniqueSet { tone_id, technique } => {
+                    chase.string_notes.entry(tone_id).or_default().technique = Some((frame, technique));
+                }
+                GestureKind::StringBowTurn { tone_id, direction } => {
+                    if !open.values().any(|&i| chase.spans[i].tone == tone_id) {
+                        continue;
+                    }
+                    let note = chase.string_notes.entry(tone_id).or_default();
+                    if shared_bow && let Some((_, technique)) = note.technique
+                        && technique.bow_span_id != 0
+                    {
+                        chase.shared_bow_turns.entry(technique.bow_span_id).or_default().push((frame, direction));
+                    } else {
+                        note.turns.push((frame, direction));
+                    }
+                }
                 GestureKind::StringLaneRamp {
                     target,
                     param,
                     value,
                     duration_frames,
                 } => {
-                    let key = (lane_target_key(target), param);
-                    let entry = chase
-                        .string_lanes
-                        .entry(key)
-                        .or_insert_with(|| (target, Vec::new()));
-                    let start_value = entry
-                        .1
-                        .last()
-                        .map_or_else(|| default_string_lane_value(param), |prev| prev.value_at(frame).0);
-                    entry.1.push(ChaseRampPoint {
+                    let lanes = if let Some(id) = string_tone(target) {
+                        &mut chase.string_notes.entry(id).or_default().lanes
+                    } else {
+                        &mut chase.string_lanes
+                    };
+                    let entries = lanes.entry((target, param)).or_default();
+                    let start_value = entries.last().map_or_else(
+                        || match target {
+                            StringLaneTarget::ToneExpression(_) => default_voice_expr_value(param),
+                            _ => default_string_lane_value(param),
+                        },
+                        |prev| prev.value_at(frame).0,
+                    );
+                    entries.push(ChaseRampPoint {
                         frame,
                         start_value,
                         target: value,
@@ -859,14 +886,16 @@ impl PartChase {
             .spans
             .iter()
             .map(|s| {
-                latest = latest.max(s.off);
+                latest = latest.max(s.chase_end());
                 latest
             })
             .collect();
         // Most spans sounding at once: +1 at each start, -1 at each end, ends first.
+        // Empty spans (a same-frame replacement) never contribute to a chase.
         let mut edges: Vec<(u64, i32)> = chase
             .spans
             .iter()
+            .filter(|s| s.on < s.off)
             .flat_map(|s| [(s.on, 1), (s.off, -1)])
             .collect();
         edges.sort_unstable();
@@ -876,11 +905,14 @@ impl PartChase {
             most = most.max(sounding);
         }
         let lanes: BTreeSet<ParamIdx> = chase.expressions.keys().map(|k| k.1).collect();
+        let note_string_capacity = chase.string_notes.values()
+            .map(|note| usize::from(note.technique.is_some()) + note.lanes.len() * 2)
+            .max()
+            .unwrap_or(0);
         chase.capacity = chase.controllers.len()
             + 2
-            + chase.string_techniques.len()
             + chase.string_lanes.len() * 2
-            + most as usize * (1 + lanes.len() * 2);
+            + most as usize * (1 + lanes.len() * 2 + note_string_capacity);
         chase
     }
 
@@ -896,6 +928,17 @@ impl PartChase {
                 .last()
                 .copied()
         }
+        fn append_string_lanes(lanes: &StringLaneHistory, frame: u64, push: &mut impl FnMut(GestureKind)) {
+            for (&(target, param), points) in lanes {
+                if let Some(p) = last_ramp_before(points, frame) {
+                    let (cur, rem) = p.value_at(frame);
+                    push(GestureKind::StringLaneRamp { target, param, value: cur, duration_frames: 0 });
+                    if rem > 0 {
+                        push(GestureKind::StringLaneRamp { target, param, value: p.target, duration_frames: rem });
+                    }
+                }
+            }
+        }
         let mut push = |kind| {
             out.push(GestureEvent {
                 sample_offset: 0,
@@ -905,32 +948,25 @@ impl PartChase {
         if let Some((_, key)) = last_before(&self.keyswitches, frame) {
             push(GestureKind::Keyswitch { key });
         }
-        for (&(player_id, string_idx), points) in &self.string_techniques {
-            if let Some((_, technique)) = last_before(points, frame) {
-                push(GestureKind::StringTechniqueSet {
-                    player_id,
-                    string_idx,
-                    technique,
-                });
+        let started = self.spans.partition_point(|s| s.on < frame);
+        let first = self.latest_off[..started].partition_point(|&off| off <= frame);
+        let held = || self.spans[first..started].iter().filter(|s| s.chase_end() > frame);
+        for s in held() {
+            if let Some(note) = self.string_notes.get(&s.tone)
+                && let Some((at, mut technique)) = note.technique
+                && at >= s.on && at < frame
+            {
+                let turns = self.shared_bow_turns.get(&technique.bow_span_id).unwrap_or(&note.turns);
+                if let Some((_, direction)) = last_before(turns, frame) {
+                    technique.bow_dir = direction;
+                }
+                push(GestureKind::StringTechniqueSet { tone_id: s.tone, technique });
             }
         }
-        for (&(_, param), &(target, ref points)) in &self.string_lanes {
-            if let Some(p) = last_ramp_before(points, frame) {
-                let (cur, rem) = p.value_at(frame);
-                push(GestureKind::StringLaneRamp {
-                    target,
-                    param,
-                    value: cur,
-                    duration_frames: 0,
-                });
-                if rem > 0 {
-                    push(GestureKind::StringLaneRamp {
-                        target,
-                        param,
-                        value: p.target,
-                        duration_frames: rem,
-                    });
-                }
+        append_string_lanes(&self.string_lanes, frame, &mut push);
+        for s in held() {
+            if let Some(note) = self.string_notes.get(&s.tone) {
+                append_string_lanes(&note.lanes, frame, &mut push);
             }
         }
         for (&cc, points) in &self.controllers {
@@ -941,16 +977,6 @@ impl PartChase {
         if let Some((_, semitones)) = last_before(&self.bends, frame) {
             push(GestureKind::PitchBend { semitones });
         }
-        let started = self.spans.partition_point(|s| s.on < frame);
-        let held = || {
-            self.spans[..started]
-                .iter()
-                .zip(&self.latest_off[..started])
-                .rev()
-                .take_while(|(_, latest)| **latest > frame)
-                .filter(|(s, _)| s.off > frame)
-                .map(|(s, _)| s)
-        };
         for s in held() {
             push(GestureKind::NoteOn {
                 voice_slot: s.slot,
@@ -1042,7 +1068,8 @@ impl GestureSchedule {
         let list = self.events.entry(node).or_default();
         emit_performed(part, self.rate, |frame, kind| list.push((frame, kind)));
         list.sort_by_key(|(frame, kind)| (*frame, gesture_priority(kind)));
-        self.chase.insert(node, PartChase::new(list));
+        let shared_bow = part.string_target.is_some_and(|t| t.players == 1);
+        self.chase.insert(node, PartChase::new(list, shared_bow));
     }
 
     pub fn last_event_frame(&self) -> Option<u64> {
@@ -1087,6 +1114,7 @@ impl GestureSchedule {
                         voice_slot,
                         voicing_id,
                         tone_id,
+                        predecessor_tone_id,
                         target_pitch_midi,
                         glide_frames,
                         velocity,
@@ -1095,6 +1123,7 @@ impl GestureSchedule {
                         mix(&mut h, &voice_slot.to_le_bytes());
                         mix(&mut h, &voicing_id.0.to_le_bytes());
                         mix(&mut h, &tone_id.0.to_le_bytes());
+                        mix(&mut h, &predecessor_tone_id.0.to_le_bytes());
                         mix(&mut h, &target_pitch_midi.to_bits().to_le_bytes());
                         mix(&mut h, &glide_frames.to_le_bytes());
                         mix(&mut h, &velocity.to_bits().to_le_bytes());
@@ -1157,14 +1186,9 @@ impl GestureSchedule {
                         mix(&mut h, &target.to_bits().to_le_bytes());
                         mix(&mut h, &duration_frames.to_le_bytes());
                     }
-                    GestureKind::StringTechniqueSet {
-                        player_id,
-                        string_idx,
-                        technique,
-                    } => {
+                    GestureKind::StringTechniqueSet { tone_id, technique } => {
                         mix(&mut h, &[11]);
-                        mix(&mut h, &player_id.to_le_bytes());
-                        mix(&mut h, &[string_idx.unwrap_or(0xFF)]);
+                        mix(&mut h, &tone_id.0.to_le_bytes());
                         let stroke_tag: (u8, u8) = match technique.stroke {
                             None => (0, 0),
                             Some(muz_types::StringStroke::Legato) => (1, 0),
@@ -1230,10 +1254,22 @@ impl GestureSchedule {
                         duration_frames,
                     } => {
                         mix(&mut h, &[12]);
-                        mix(&mut h, &lane_target_key(target).to_le_bytes());
+                        let (tag, id) = lane_target_key(target);
+                        mix(&mut h, &[tag]);
+                        mix(&mut h, &id.to_le_bytes());
                         mix(&mut h, &param.0.to_le_bytes());
                         mix(&mut h, &value.to_bits().to_le_bytes());
                         mix(&mut h, &duration_frames.to_le_bytes());
+                    }
+                    GestureKind::StringBowTurn { tone_id, direction } => {
+                        let dir = match direction {
+                            BowDirection::Auto => 0,
+                            BowDirection::Down => 1,
+                            BowDirection::Up => 2,
+                            BowDirection::Retake => 3,
+                        };
+                        mix(&mut h, &[13, dir]);
+                        mix(&mut h, &tone_id.0.to_le_bytes());
                     }
                 }
             }
@@ -1437,6 +1473,7 @@ mod tests {
             events[0].kind,
             GestureKind::NoteGlide {
                 glide_frames: 38,
+                predecessor_tone_id: DefId(1),
                 ..
             }
         ));

@@ -1609,6 +1609,7 @@ fn glide_to(at_s: f64, voice_slot: u16, midi: f64) -> (usize, GestureKind) {
     let kind = GestureKind::NoteGlide {
         voice_slot,
         voicing_id: DefId(1),
+        predecessor_tone_id: DefId(1 + u64::from(voice_slot)),
         tone_id: DefId(100),
         target_pitch_midi: midi,
         glide_frames: 0,
@@ -1617,14 +1618,8 @@ fn glide_to(at_s: f64, voice_slot: u16, midi: f64) -> (usize, GestureKind) {
     (frames(at_s), kind)
 }
 
-/// A technique for whichever player gets the next note, the way a
-/// performance sends one ahead of every note.
-fn technique(at_s: f64, technique: StringTechnique) -> (usize, GestureKind) {
-    let string_idx = match technique.string_constraint {
-        StringConstraint::Required(string) => Some(string),
-        _ => None,
-    };
-    (frames(at_s), GestureKind::StringTechniqueSet { player_id: u16::MAX, string_idx, technique })
+fn technique(at_s: f64, tone: u64, technique: StringTechnique) -> (usize, GestureKind) {
+    (frames(at_s), GestureKind::StringTechniqueSet { tone_id: DefId(tone), technique })
 }
 
 fn bowed(string: usize, bow_dir: BowDirection, bow_span_id: u32) -> StringTechnique {
@@ -1650,10 +1645,10 @@ fn a_glide_takes_the_string_its_technique_asks_for() {
     let run = |onto: usize| {
         let mut kernel = cello_kernel(&PLAIN);
         let events = [
-            technique(0.0, bowed(G_STRING, BowDirection::Down, 1)),
+            technique(0.0, 1, bowed(G_STRING, BowDirection::Down, 1)),
             note_on(0.0, 0, A3),
             // The same bow goes on: only the string is said again.
-            technique(AT, bowed(onto, BowDirection::Auto, 1)),
+            technique(AT, 100, bowed(onto, BowDirection::Auto, 1)),
             glide_to(AT, 0, B3),
         ];
         Session::play(&mut kernel, 1.8, &events)
@@ -1698,9 +1693,9 @@ fn a_glide_turns_the_bow_where_its_technique_begins_a_new_one() {
     const AT: f64 = 0.8;
     let run = |then: Option<StringTechnique>| {
         let mut kernel = cello_kernel(&PLAIN);
-        let mut events = vec![technique(0.0, bowed(D_STRING, BowDirection::Down, 1)), note_on(0.0, 0, A3)];
+        let mut events = vec![technique(0.0, 1, bowed(D_STRING, BowDirection::Down, 1)), note_on(0.0, 0, A3)];
         if let Some(then) = then {
-            events.push(technique(AT, then));
+            events.push(technique(AT, 100, then));
             events.push(glide_to(AT, 0, A3));
         }
         Session::play(&mut kernel, 1.8, &events)
@@ -1763,7 +1758,7 @@ fn a_bowed_note_and_a_left_hand_pluck_at_once_are_both_played() {
     let (bowed_hz, plucked_hz) = (midi_hz(E3), midi_hz(A3));
     let alone_bowed = {
         let mut kernel = cello_kernel(&PLAIN);
-        Session::play(&mut kernel, 1.6, &[technique(0.0, arco), note_on(0.0, 0, E3)])
+        Session::play(&mut kernel, 1.6, &[technique(0.0, 1, arco), note_on(0.0, 0, E3)])
     };
 
     // Both notes at the same frame, in either order, and the pluck beside a
@@ -1777,17 +1772,17 @@ fn a_bowed_note_and_a_left_hand_pluck_at_once_are_both_played() {
         (
             "bowed first",
             0.0,
-            both(&[technique(0.0, arco), technique(0.0, pluck), note_on(0.0, 0, E3), note_on(0.0, 1, A3), note_off(0.3, 1)]),
+            both(&[technique(0.0, 2, pluck), technique(0.0, 1, arco), note_on(0.0, 0, E3), note_on(0.0, 1, A3), note_off(0.3, 1)]),
         ),
         (
             "plucked first",
             0.0,
-            both(&[technique(0.0, pluck), technique(0.0, arco), note_on(0.0, 1, A3), note_on(0.0, 0, E3), note_off(0.3, 1)]),
+            both(&[technique(0.0, 1, arco), technique(0.0, 2, pluck), note_on(0.0, 1, A3), note_on(0.0, 0, E3), note_off(0.3, 1)]),
         ),
         (
             "plucked beside a sounding bow",
             0.6,
-            both(&[technique(0.0, arco), note_on(0.0, 0, E3), technique(0.6, pluck), note_on(0.6, 1, A3), note_off(0.9, 1)]),
+            both(&[technique(0.0, 1, arco), note_on(0.0, 0, E3), technique(0.6, 2, pluck), note_on(0.6, 1, A3), note_off(0.9, 1)]),
         ),
     ];
     for (name, at, session) in &cases {
@@ -1843,7 +1838,7 @@ fn a_string_lane_set_before_a_note_is_that_notes_vibrato() {
             value: depth,
             duration_frames: 0,
         };
-        let events = [(0, lane), technique(0.0, bowed(D_STRING, BowDirection::Down, 1)), note_on(0.0, 0, F3)];
+        let events = [(0, lane), technique(0.0, 1, bowed(D_STRING, BowDirection::Down, 1)), note_on(0.0, 0, F3)];
         let session = Session::play(&mut kernel, 2.4, &events);
         analyze_vibrato(session.audio(0.9, 2.4), SR, hz).extent_cents_pp
     };
@@ -1878,15 +1873,15 @@ fn a_tuning_ramp_is_followed_inside_the_deadline() {
     let hz = midi_hz(F3);
     let ramp = GestureEvent {
         sample_offset: 0,
-        kind: GestureKind::VoiceExpressionRamp {
-            voice_slot: 0,
+        kind: GestureKind::StringLaneRamp {
+            target: StringLaneTarget::ToneExpression(DefId(1)),
             // The tuning lane of a voice, in semitones.
             param: ParamIdx(3),
-            target: 1.0,
+            value: 1.0,
             duration_frames: (RAMP_BLOCKS * BLOCK) as u32,
         },
     };
-    let start = [technique(0.0, bowed(D_STRING, BowDirection::Down, 1)), note_on(0.0, 0, F3)]
+    let start = [technique(0.0, 1, bowed(D_STRING, BowDirection::Down, 1)), note_on(0.0, 0, F3)]
         .map(|(_, kind)| GestureEvent { sample_offset: 0, kind });
     let silence = [0.0f32; BLOCK];
     let total = RAMP_AT + (RAMP_BLOCKS + 12) * BLOCK;

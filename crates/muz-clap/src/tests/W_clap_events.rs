@@ -68,11 +68,12 @@ fn kinds(gestures: &[GestureEvent]) -> Vec<GestureKind> {
     gestures.iter().map(|g| g.kind).collect()
 }
 
-fn lane(voice_slot: u16, param: u16, value: f32) -> GestureKind {
-    GestureKind::VoiceExpression {
-        voice_slot,
+fn lane(tone_id: DefId, param: u16, value: f32) -> GestureKind {
+    GestureKind::StringLaneRamp {
+        target: StringLaneTarget::ToneExpression(tone_id),
         param: ParamIdx(param),
         value,
+        duration_frames: 0,
     }
 }
 
@@ -270,19 +271,67 @@ fn note_expressions_reach_the_lane_of_the_same_name() {
             ),
         ],
     );
+    let GestureKind::NoteOn { tone_id, .. } = gestures[0].kind else {
+        panic!("an attack must precede its live expressions")
+    };
     assert_eq!(
         kinds(&gestures[1..]),
         [
             // Volume is the lane's linear gain, not folded into velocity.
-            lane(0, 0, 1.5),
+            lane(tone_id, 0, 1.5),
             // CLAP pans 0..1 about 0.5; the lane runs -1..1.
-            lane(0, 1, -0.5),
-            lane(0, 3, -0.5),
-            lane(0, 6, 0.75),
-            lane(0, 7, 0.5),
-            lane(0, 7, 1.),
+            lane(tone_id, 1, -0.5),
+            lane(tone_id, 3, -0.5),
+            lane(tone_id, 6, 0.75),
+            lane(tone_id, 7, 0.5),
+            lane(tone_id, 7, 1.),
         ]
     );
+}
+
+#[test]
+fn live_string_expression_follows_the_note_when_the_host_reuses_a_slot() {
+    use muz_types::devices::param::synth_string_instrument as string;
+    let address = |id| NoteAddress { note_id: id, ..key(62) };
+    let on = |note| Muz2EventKind::NoteOn { note, velocity: 0.72 };
+    let off = |note| Muz2EventKind::NoteOff { note, velocity: 0.0 };
+    let mut warmup = Vec::new();
+    for i in 0..MUZ2_VOICES as u32 {
+        let note = address(i as i32);
+        warmup.push((2 * i, on(note)));
+        warmup.push((2 * i + 1, off(note)));
+    }
+    let replacement = address(MUZ2_VOICES as i32);
+    let render = |expression_note| {
+        let mut plugin = plugin(&device(string::TYPE_ID, &[]));
+        let warmup_gestures = queue(&mut plugin, &warmup);
+        let GestureKind::NoteOn { voice_slot: original_slot, tone_id: original_id, .. } =
+            warmup_gestures[0].kind else { panic!("missing first attack") };
+        let frames = 4096;
+        plugin.push_event(Muz2Event { offset: 0, kind: on(replacement) }, frames);
+        if let Some(note) = expression_note {
+            plugin.push_event(Muz2Event {
+                offset: 0,
+                kind: Muz2EventKind::NoteExpression {
+                    note, expression: Muz2Expression::Volume, value: 0.05,
+                },
+            }, frames);
+        }
+        assert!(matches!(plugin.queued()[0].kind, GestureKind::NoteOn { voice_slot, tone_id, .. }
+            if voice_slot == original_slot && tone_id != original_id));
+        let mut left = vec![0.0; frames as usize];
+        let mut right = vec![0.0; frames as usize];
+        plugin.process(&[], None, None, [&mut left, &mut right]);
+        left
+    };
+    let baseline = render(None);
+    let stale = render(Some(address(0)));
+    let scoped = render(Some(replacement));
+    let energy = |signal: &[f32]| signal.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+    let normal = energy(&baseline);
+    assert!(normal > 1e-8, "replacement must sound");
+    assert_eq!(stale, baseline, "the released note's expression must not affect its replacement");
+    assert!(energy(&scoped) < 0.1 * normal, "the replacement's expression must attenuate it");
 }
 
 #[test]
@@ -315,6 +364,7 @@ fn tuning_glides_a_device_without_a_tuning_lane() {
                 voice_slot: 0,
                 voicing_id: tone_id,
                 tone_id,
+                predecessor_tone_id: tone_id,
                 target_pitch_midi: 64.,
                 glide_frames: 0,
                 velocity: 0.5,

@@ -131,6 +131,7 @@ fn every_voice_mode_matches_the_interpreter() {
                 voice_slot: 1,
                 voicing_id: DefId(1),
                 tone_id: DefId(2),
+                predecessor_tone_id: DefId(2),
                 target_pitch_midi: 69.,
                 glide_frames: 90,
                 velocity: 0.9,

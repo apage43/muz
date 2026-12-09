@@ -433,6 +433,7 @@ fn polyphony_glide_expression_and_sustained_slot_reuse() {
                 voice_slot: 2000,
                 voicing_id: DefId(0),
                 tone_id: DefId(9000),
+                predecessor_tone_id: DefId(2000),
                 target_pitch_midi: 67.,
                 glide_frames: 16,
                 velocity: 1.,

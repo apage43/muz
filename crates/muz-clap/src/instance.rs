@@ -11,9 +11,10 @@ use muz_interchange::{
 };
 use muz_kernels::{KernelError, instantiate_kernel};
 use muz_rt::{AudioBlock, AudioKernel, SnapshotError, SnapshotReader, SnapshotWriter};
+use muz_types::devices::param::synth_string_instrument as string;
 use muz_types::{
     CANONICAL_PPQ, DefId, DeviceCategory, DeviceInstanceSpec, DeviceSpec, GestureEvent,
-    GestureKind, NodeId, ParamIdx, ScoreTick, TransportSlice, VoiceMode,
+    GestureKind, NodeId, ParamIdx, ScoreTick, StringLaneTarget, TransportSlice, VoiceMode,
 };
 use std::fmt;
 
@@ -291,30 +292,38 @@ const SILENT_VOICE: Voice = Voice {
     released: 0,
 };
 
-/// Same-frame order of gestures, as the renderer sorts them
-/// (`muz_perform::gestures`): keyswitches, controllers, parameters,
-/// releases, attacks, then per-note expression.
+// Live expression follows its note attack, so the instrument can bind it to
+// that pending tone. An authored score may stage these lanes before attack.
 fn gesture_priority(kind: &GestureKind) -> u8 {
     match kind {
         GestureKind::Keyswitch { .. } | GestureKind::StringTechniqueSet { .. } => 0,
-        GestureKind::ControlChange { .. }
-        | GestureKind::PitchBend { .. }
-        | GestureKind::StringLaneRamp { .. } => 1,
+        GestureKind::ControlChange { .. } | GestureKind::PitchBend { .. } => 1,
+        GestureKind::StringLaneRamp {
+            target: StringLaneTarget::Tone(_),
+            ..
+        } => 4,
         GestureKind::ParamSet { .. } | GestureKind::ParamLinearRamp { .. } => 2,
         GestureKind::NoteOff { .. } => 3,
-        GestureKind::NoteOn { .. } | GestureKind::NoteGlide { .. } => 4,
-        GestureKind::VoiceExpression { .. } | GestureKind::VoiceExpressionRamp { .. } => 5,
+        GestureKind::NoteOn { .. } | GestureKind::NoteGlide { .. } => 5,
+        GestureKind::VoiceExpression { .. }
+        | GestureKind::VoiceExpressionRamp { .. }
+        | GestureKind::StringLaneRamp { target: StringLaneTarget::ToneExpression(_), .. }
+        | GestureKind::StringBowTurn { .. } => 6,
+        GestureKind::StringLaneRamp { .. } => 1,
     }
 }
 
-fn voice_slot(kind: &GestureKind) -> Option<u16> {
+fn gesture_voice(kind: &GestureKind) -> (Option<u16>, Option<DefId>) {
     match *kind {
-        GestureKind::NoteOn { voice_slot, .. }
-        | GestureKind::NoteGlide { voice_slot, .. }
-        | GestureKind::NoteOff { voice_slot, .. }
-        | GestureKind::VoiceExpression { voice_slot, .. }
-        | GestureKind::VoiceExpressionRamp { voice_slot, .. } => Some(voice_slot),
-        _ => None,
+        GestureKind::NoteOn { voice_slot, tone_id, .. }
+        | GestureKind::NoteGlide { voice_slot, tone_id, .. }
+        | GestureKind::NoteOff { voice_slot, tone_id, .. } => (Some(voice_slot), Some(tone_id)),
+        GestureKind::VoiceExpression { voice_slot, .. }
+        | GestureKind::VoiceExpressionRamp { voice_slot, .. } => (Some(voice_slot), None),
+        GestureKind::StringLaneRamp { target: StringLaneTarget::ToneExpression(tone_id), .. } => {
+            (None, Some(tone_id))
+        }
+        _ => (None, None),
     }
 }
 
@@ -378,6 +387,7 @@ pub struct Muz2ClapInstance {
     chunk: Vec<GestureEvent>,
     /// Tuning expressions reach the device as its `tuning` lane.
     tuning_lane: bool,
+    string_instrument: bool,
     controllers: Controllers,
 }
 
@@ -451,6 +461,7 @@ impl Muz2ClapInstance {
         params.sort_by_key(|p| p.index);
         params.dedup_by_key(|p| p.index);
         let tuning_lane = state.tuning_is_lane();
+        let string_instrument = instance.spec.type_id == string::TYPE_ID;
         Ok(Self {
             kind,
             document: state,
@@ -465,6 +476,7 @@ impl Muz2ClapInstance {
             pending: Vec::with_capacity(EVENT_CAPACITY),
             chunk: Vec::with_capacity(EVENT_CAPACITY),
             tuning_lane,
+            string_instrument,
             controllers: Controllers::DEFAULT,
         })
     }
@@ -799,15 +811,15 @@ impl Muz2ClapInstance {
             return;
         }
         let priority = gesture_priority(&kind);
-        let slot = voice_slot(&kind);
+        let (slot, tone) = gesture_voice(&kind);
         let mut at = self.pending.len();
         while at > 0 {
             let before = &self.pending[at - 1];
-            let same_voice = slot.is_some() && voice_slot(&before.kind) == slot;
-            if before.sample_offset < offset
-                || gesture_priority(&before.kind) <= priority
-                || same_voice
-            {
+            if before.sample_offset < offset || gesture_priority(&before.kind) <= priority {
+                break;
+            }
+            let (before_slot, before_tone) = gesture_voice(&before.kind);
+            if (slot.is_some() && slot == before_slot) || (tone.is_some() && tone == before_tone) {
                 break;
             }
             at -= 1;
@@ -830,14 +842,17 @@ impl Muz2ClapInstance {
             if !v.held || !note.selects(v.note) || self.pending.len() >= EVENT_SOFT_LIMIT {
                 continue;
             }
-            self.emit(
-                offset,
-                GestureKind::VoiceExpression {
-                    voice_slot: slot as u16,
+            let kind = if self.string_instrument {
+                GestureKind::StringLaneRamp {
+                    target: StringLaneTarget::ToneExpression(DefId(v.tone)),
                     param: lane,
                     value,
-                },
-            );
+                    duration_frames: 0,
+                }
+            } else {
+                GestureKind::VoiceExpression { voice_slot: slot as u16, param: lane, value }
+            };
+            self.emit(offset, kind);
         }
     }
 
@@ -920,6 +935,7 @@ impl Muz2ClapInstance {
                             voice_slot: slot as u16,
                             voicing_id: DefId(v.tone),
                             tone_id: DefId(v.tone),
+                            predecessor_tone_id: DefId(v.tone),
                             target_pitch_midi: v.pitch,
                             glide_frames: 0,
                             velocity: v.velocity,

@@ -430,6 +430,7 @@ fn transport_expression_and_note_state_are_sample_accurate() {
                     voice_slot: 0,
                     voicing_id: DefId(1),
                     tone_id: DefId(2),
+                    predecessor_tone_id: DefId(1),
                     target_pitch_midi: 81.,
                     glide_frames: 20,
                     velocity: 0.8,

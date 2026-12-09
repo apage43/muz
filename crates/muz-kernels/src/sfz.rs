@@ -1160,12 +1160,14 @@ impl Sfz {
                     && let Some(s) = self.legato_source(voicing_id.0, pitch_midi)
                 {
                     // The overlapping note continues the sounding voice without a new attack.
+                    let predecessor_tone_id = DefId(self.held[s].tone);
                     self.held[s].slot = voice_slot.into();
                     self.held[s].voicing = voicing_id.0;
                     self.apply_event(
                         GestureKind::NoteGlide {
                             voice_slot,
                             tone_id,
+                            predecessor_tone_id,
                             voicing_id,
                             target_pitch_midi: pitch_midi,
                             glide_frames: overlap_glide_frames(rate),
@@ -1321,6 +1323,7 @@ impl Sfz {
                 glide_frames,
                 velocity,
                 voicing_id,
+                ..
             } => {
                 let Some(s) = self.held_index(voice_slot) else {
                     self.apply_event(
@@ -1524,6 +1527,7 @@ impl Unit for Sfz {
             target_pitch_midi,
             glide_frames,
             velocity,
+            ..
         } = routed
             && self.mode == VoiceMode::Mono
             && !matches!(event, NoteGlide { .. })

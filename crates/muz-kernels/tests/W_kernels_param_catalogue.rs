@@ -73,6 +73,7 @@ fn events(type_id: &str, param: &str) -> Vec<GestureEvent> {
                 voice_slot: 0,
                 voicing_id: DefId(1),
                 tone_id: DefId(100),
+                predecessor_tone_id: DefId(100),
                 target_pitch_midi: 65.,
                 glide_frames: 0,
                 velocity: 0.8,

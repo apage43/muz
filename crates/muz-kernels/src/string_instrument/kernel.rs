@@ -10,13 +10,14 @@
 use muz_rt::{AudioBlock, SnapshotError, SnapshotReader, SnapshotWriter};
 use muz_types::devices::param::synth_string_instrument as p;
 use muz_types::{
-    BowDirection, GestureKind, NodeId, StringConstraint, StringContactZone, StringHarmonic,
+    BowDirection, DefId, GestureKind, NodeId, StringConstraint, StringContactZone, StringHarmonic,
     StringLaneTarget, StringMuteState, StringStroke, StringTechnique, StringVibratoMode,
 };
 
+use super::player_instrument::ResolvedPose;
 use super::unit::{
-    BowDir, Harmonic, MAX_PLAYERS, Mute, PlayerLane, Shading, Stroke, StringEvent,
-    StringInstrumentUnit, StringLane, StringParamValues,
+    MAX_PLAYERS, PlayerLane, Shading, Stroke, StringInstrumentUnit, StringLane,
+    StringParamValues, ToneVibrato,
 };
 use crate::engine::{Engine, Unit, onset_seed};
 use crate::expression_lanes::pan_gains;
@@ -24,9 +25,6 @@ use crate::processor::Ramp;
 use crate::state::State;
 
 const MAX_VOICES: usize = 32;
-/// Techniques that can wait for their notes at once.
-const TECH_QUEUE: usize = 16;
-const LANE_COUNT: usize = 8;
 
 const LANE_VOLUME: usize = 0;
 const LANE_PAN: usize = 1;
@@ -36,8 +34,15 @@ const LANE_LEVEL: usize = 4;
 const LANE_VIBRATO: usize = 5;
 const LANE_BRIGHTNESS: usize = 6;
 const LANE_PRESSURE: usize = 7;
+const LANE_DYNAMIC: usize = 8;
+const LANE_COLOR: usize = 9;
+const LANE_CONTACT: usize = 10;
+const LANE_VIBRATO_DEPTH: usize = 11;
+const LANE_VIBRATO_RATE: usize = 12;
+const LANE_MUTE: usize = 13;
+const LANE_COUNT: usize = 14;
 
-const KERNEL_MAGIC: u32 = 0x5354_524B;
+const KERNEL_MAGIC: u32 = 0x5354_524C;
 /// Smoothing ramp for dynamic shading across slurs and tied bow reversals, s:
 /// long enough for a bow turn to cross zero and establish Helmholtz lock before
 /// a pp -> ff dynamic surge arrives, yet responsive for expressive phrasing.
@@ -90,19 +95,13 @@ impl ExprLane {
         }
     }
 
-    fn advance(&mut self) -> bool {
-        if self.remaining > 0 {
-            self.remaining -= 1;
-            if self.remaining == 0 {
-                self.value = self.target;
-                self.step = 0.0;
-            } else {
-                self.value += self.step;
-            }
-            true
-        } else {
-            false
+    fn advance(&mut self, frames: u32) -> bool {
+        if self.remaining == 0 {
+            return false;
         }
+        self.remaining = self.remaining.saturating_sub(frames);
+        self.value = self.target - self.step * self.remaining as f32;
+        true
     }
 }
 
@@ -139,12 +138,16 @@ fn default_lanes() -> [ExprLane; LANE_COUNT] {
 struct VoiceState {
     active: bool,
     voice_slot: u16,
+    tone_id: DefId,
     pitch_midi: f64,
     velocity: f32,
     player_mask: u16,
+    started_mask: u16,
+    poses: [ResolvedPose; MAX_PLAYERS],
     stroke: Stroke,
-    bow_span_id: u32,
-    onset_order: u64,
+    technique: StoredTech,
+    direction: BowDirection,
+    frame: u64,
     lanes: [ExprLane; LANE_COUNT],
 }
 
@@ -153,20 +156,29 @@ impl Default for VoiceState {
         Self {
             active: false,
             voice_slot: 0,
+            tone_id: DefId(0),
             pitch_midi: 60.0,
             velocity: 0.8,
             player_mask: 0,
+            started_mask: 0,
+            poses: [ResolvedPose::default(); MAX_PLAYERS],
             stroke: Stroke::Legato,
-            bow_span_id: 0,
-            onset_order: 0,
+            technique: StoredTech::default(),
+            direction: BowDirection::Auto,
+            frame: 0,
             lanes: default_lanes(),
         }
     }
 }
 
 impl VoiceState {
-    fn has_active_ramp(&self) -> bool {
-        self.active && self.lanes.iter().any(|l| l.remaining > 0)
+    fn has_pending_work(&self) -> bool {
+        self.active && (self.player_mask != self.started_mask
+            || self.lanes.iter().enumerate().any(|(i, l)| i != LANE_TUNING && l.remaining > 0))
+    }
+
+    fn lane(&self, lane: usize) -> Option<f32> {
+        self.lanes[lane].set.then_some(self.lanes[lane].value)
     }
 }
 
@@ -249,27 +261,36 @@ fn keyswitch_to_stroke(key: u8) -> Option<Stroke> {
 }
 
 impl State for VoiceState {
-    const SIZE: usize = 4 * 5 + 8 * 2 + LANE_COUNT * ExprLane::SIZE;
+    const SIZE: usize = 4 * 6 + 8 * 3 + <[ResolvedPose; MAX_PLAYERS]>::SIZE
+        + StoredTech::SIZE + <[ExprLane; LANE_COUNT]>::SIZE;
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
         w.write_u32(u32::from(self.active))?;
-        w.write_u32((u32::from(self.voice_slot) << 16) | u32::from(self.player_mask))?;
+        w.write_u32(u32::from(self.voice_slot))?;
+        w.write_u32((u32::from(self.started_mask) << 16) | u32::from(self.player_mask))?;
+        w.write_u64(self.tone_id.0)?;
         w.write_f32(self.velocity)?;
         w.write_u32(encode_stroke(self.stroke))?;
-        w.write_u32(self.bow_span_id)?;
+        w.write_u32(direction_code(self.direction))?;
         w.write_f64(self.pitch_midi)?;
-        w.write_u64(self.onset_order)?;
+        w.write_u64(self.frame)?;
+        self.poses.encode(w)?;
+        self.technique.encode(w)?;
         self.lanes.encode(w)
     }
     fn decode(&mut self, r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError> {
         self.active = r.read_u32()? != 0;
+        self.voice_slot = r.read_u32()? as u16;
         let packed = r.read_u32()?;
-        self.voice_slot = (packed >> 16) as u16;
-        self.player_mask = (packed & 0xFFFF) as u16;
+        self.started_mask = (packed >> 16) as u16;
+        self.player_mask = packed as u16;
+        self.tone_id = DefId(r.read_u64()?);
         self.velocity = r.read_f32()?;
         self.stroke = decode_stroke(r.read_u32()?)?;
-        self.bow_span_id = r.read_u32()?;
+        self.direction = decode_direction(r.read_u32()?)?;
         self.pitch_midi = r.read_f64()?;
-        self.onset_order = r.read_u64()?;
+        self.frame = r.read_u64()?;
+        self.poses.decode(r)?;
+        self.technique.decode(r)?;
         self.lanes.decode(r)
     }
 }
@@ -277,15 +298,16 @@ impl State for VoiceState {
 #[derive(Clone, Copy, Debug)]
 struct PendingNote {
     voice_slot: u16,
+    tone_id: DefId,
     pitch_midi: f64,
     velocity: f32,
     frame: u64,
-    is_glide: bool,
+    predecessor: Option<DefId>,
     glide_frames: u32,
 }
 
 impl State for Option<PendingNote> {
-    const SIZE: usize = 4 * 3 + 8 * 2;
+    const SIZE: usize = 4 * 3 + 8 * 4;
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
         match *self {
             None => {
@@ -293,14 +315,18 @@ impl State for Option<PendingNote> {
                 w.write_u32(0)?;
                 w.write_u32(0)?;
                 w.write_f64(0.0)?;
+                w.write_u64(0)?;
+                w.write_u64(0)?;
                 w.write_u64(0)
             }
             Some(n) => {
-                let flags = 1u32 | (u32::from(n.is_glide) << 1) | (u32::from(n.voice_slot) << 16);
+                let flags = 1u32 | (u32::from(n.predecessor.is_some()) << 1) | (u32::from(n.voice_slot) << 16);
                 w.write_u32(flags)?;
                 w.write_f32(n.velocity)?;
                 w.write_u32(n.glide_frames)?;
                 w.write_f64(n.pitch_midi)?;
+                w.write_u64(n.tone_id.0)?;
+                w.write_u64(n.predecessor.map_or(0, |id| id.0))?;
                 w.write_u64(n.frame)
             }
         }
@@ -310,16 +336,19 @@ impl State for Option<PendingNote> {
         let velocity = r.read_f32()?;
         let glide_frames = r.read_u32()?;
         let pitch_midi = r.read_f64()?;
+        let tone_id = DefId(r.read_u64()?);
+        let predecessor = DefId(r.read_u64()?);
         let frame = r.read_u64()?;
         if (flags & 1) == 0 {
             *self = None;
         } else {
             *self = Some(PendingNote {
                 voice_slot: (flags >> 16) as u16,
+                tone_id,
                 pitch_midi,
                 velocity,
                 frame,
-                is_glide: (flags & 2) != 0,
+                predecessor: ((flags & 2) != 0).then_some(predecessor),
                 glide_frames,
             });
         }
@@ -327,46 +356,57 @@ impl State for Option<PendingNote> {
     }
 }
 
+/// Same-frame messages can precede their onset, including chased lanes.
+/// An unmatched message never outlives the frame; an old ramp therefore
+/// cannot become the initial expression of a new occupant.
 #[derive(Clone, Copy, Debug)]
-struct PendingSlotLanes {
+struct StagedTone {
     occupied: bool,
-    voice_slot: u16,
+    tone_id: DefId,
+    legacy_slot: u16,
+    technique: StoredTech,
+    has_technique: bool,
+    direction: BowDirection,
     lanes: [ExprLane; LANE_COUNT],
 }
 
-impl Default for PendingSlotLanes {
+impl Default for StagedTone {
     fn default() -> Self {
         Self {
             occupied: false,
-            voice_slot: 0,
+            tone_id: DefId(0),
+            legacy_slot: u16::MAX,
+            technique: StoredTech::default(),
+            has_technique: false,
+            direction: BowDirection::Auto,
             lanes: default_lanes(),
         }
     }
 }
 
-impl State for PendingSlotLanes {
-    const SIZE: usize = 4 + LANE_COUNT * ExprLane::SIZE;
+impl State for StagedTone {
+    const SIZE: usize = 4 * 2 + 8 + StoredTech::SIZE + <[ExprLane; LANE_COUNT]>::SIZE;
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
-        w.write_u32(u32::from(self.occupied) | (u32::from(self.voice_slot) << 16))?;
+        w.write_u32(u32::from(self.occupied) | (u32::from(self.has_technique) << 1) | (u32::from(self.legacy_slot) << 16))?;
+        w.write_u64(self.tone_id.0)?;
+        w.write_u32(direction_code(self.direction))?;
+        self.technique.encode(w)?;
         self.lanes.encode(w)
     }
     fn decode(&mut self, r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError> {
         let packed = r.read_u32()?;
         self.occupied = (packed & 1) != 0;
-        self.voice_slot = (packed >> 16) as u16;
+        self.has_technique = (packed & 2) != 0;
+        self.legacy_slot = (packed >> 16) as u16;
+        self.tone_id = DefId(r.read_u64()?);
+        self.direction = decode_direction(r.read_u32()?)?;
+        self.technique.decode(r)?;
         self.lanes.decode(r)
     }
 }
 
-/// A technique waiting for the note it was sent ahead of.
 #[derive(Clone, Copy, Debug, Default)]
 struct StoredTech {
-    present: bool,
-    /// The player it is for; `u16::MAX` leaves it to whoever gets the note.
-    player: u16,
-    /// The frame it arrived at.
-    frame: u64,
-    string_idx: Option<u8>,
     tech: StringTechnique,
 }
 
@@ -404,31 +444,9 @@ impl NoteShade {
     }
 }
 
-impl State for NoteShade {
-    const SIZE: usize = 12;
-    fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
-        w.write_f32(self.contact.unwrap_or(f32::NAN))?;
-        w.write_f32(self.color.unwrap_or(f32::NAN))?;
-        w.write_f32(self.vibrato)
-    }
-    fn decode(&mut self, r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError> {
-        let (contact, color) = (r.read_f32()?, r.read_f32()?);
-        self.contact = (!contact.is_nan()).then_some(contact);
-        self.color = (!color.is_nan()).then_some(color);
-        self.vibrato = r.read_f32()?;
-        Ok(())
-    }
-}
 
 fn encode_stored_tech(t: &StoredTech, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
-    let flags = u32::from(t.present)
-        | (t.string_idx.map_or(0xFFu32, u32::from) << 8)
-        | (match t.tech.bow_dir {
-            BowDirection::Auto => 0,
-            BowDirection::Down => 1,
-            BowDirection::Up => 2,
-            BowDirection::Retake => 3,
-        } << 16)
+    let flags = (direction_code(t.tech.bow_dir) << 16)
         | (match t.tech.contact_zone {
             StringContactZone::Auto => 0,
             StringContactZone::Ordinario => 1,
@@ -463,8 +481,7 @@ fn encode_stored_tech(t: &StoredTech, w: &mut SnapshotWriter<'_>) -> Result<(), 
     w.write_u32(stroke_code)?;
     w.write_u32((constraint_code & 0xFFFF) | ((harm_code & 0xFFFF) << 16))?;
     w.write_u32(t.tech.bow_span_id)?;
-    w.write_u32(u32::from(t.player))?;
-    w.write_u64(t.frame)
+    Ok(())
 }
 
 fn decode_string_stroke(v: u32) -> Result<Option<StringStroke>, SnapshotError> {
@@ -496,25 +513,13 @@ fn decode_stored_tech(t: &mut StoredTech, r: &mut SnapshotReader<'_>) -> Result<
     let stroke_code = r.read_u32()?;
     let ch = r.read_u32()?;
     let bow_span_id = r.read_u32()?;
-    let player = r.read_u32()? as u16;
-    let frame = r.read_u64()?;
-    let sidx = (flags >> 8) & 0xFF;
+    let direction = decode_direction((flags >> 16) & 0xF)?;
     let constraint_code = ch & 0xFFFF;
     let harm_code = (ch >> 16) & 0xFFFF;
     *t = StoredTech {
-        present: (flags & 1) != 0,
-        player,
-        frame,
-        string_idx: if sidx == 0xFF { None } else { Some(sidx as u8) },
         tech: StringTechnique {
             stroke: decode_string_stroke(stroke_code)?,
-            bow_dir: match (flags >> 16) & 0xF {
-                0 => BowDirection::Auto,
-                1 => BowDirection::Down,
-                2 => BowDirection::Up,
-                3 => BowDirection::Retake,
-                _ => return Err(SnapshotError::CorruptPayload),
-            },
+            bow_dir: direction,
             contact_zone: match (flags >> 20) & 0xF {
                 0 => StringContactZone::Auto,
                 1 => StringContactZone::Ordinario,
@@ -559,12 +564,31 @@ fn decode_stored_tech(t: &mut StoredTech, r: &mut SnapshotReader<'_>) -> Result<
 }
 
 impl State for StoredTech {
-    const SIZE: usize = 28;
+    const SIZE: usize = 16;
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
         encode_stored_tech(self, w)
     }
     fn decode(&mut self, r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError> {
         decode_stored_tech(self, r)
+    }
+}
+
+fn direction_code(direction: BowDirection) -> u32 {
+    match direction {
+        BowDirection::Auto => 0,
+        BowDirection::Down => 1,
+        BowDirection::Up => 2,
+        BowDirection::Retake => 3,
+    }
+}
+
+fn decode_direction(code: u32) -> Result<BowDirection, SnapshotError> {
+    match code {
+        0 => Ok(BowDirection::Auto),
+        1 => Ok(BowDirection::Down),
+        2 => Ok(BowDirection::Up),
+        3 => Ok(BowDirection::Retake),
+        _ => Err(SnapshotError::CorruptPayload),
     }
 }
 
@@ -596,25 +620,18 @@ pub struct StringInstrumentUnitAdapter {
     sample_rate: u32,
     voices: [VoiceState; MAX_VOICES],
     pending_notes: [Option<PendingNote>; MAX_VOICES],
-    pending_lanes: [PendingSlotLanes; MAX_VOICES],
+    staged: [StagedTone; MAX_VOICES],
     latched_stroke: Stroke,
     pending_ks_stroke: Option<Stroke>,
     pending_ks_frame: u64,
-    /// Techniques that have arrived and not met their notes, oldest first
-    /// and with no gaps.
-    pending_tech: [StoredTech; TECH_QUEUE],
-    note_shade: [NoteShade; MAX_PLAYERS],
-    active_bow_span: [u32; MAX_PLAYERS],
     cc_mod: f32,
     cc_expr: f32,
     cc_bright: f32,
     pitch_bend: f32,
     last_params: [f32; p::COUNT],
     params_initialized: bool,
-    onset_counter: u64,
+    regroup: bool,
     current_frame: u64,
-    voice_gain_l: f32,
-    voice_gain_r: f32,
     span_scratch: [[f32; 64]; 2],
 }
 
@@ -664,23 +681,18 @@ impl StringInstrumentUnitAdapter {
             sample_rate,
             voices: [VoiceState::default(); MAX_VOICES],
             pending_notes: [None; MAX_VOICES],
-            pending_lanes: [PendingSlotLanes::default(); MAX_VOICES],
+            staged: [StagedTone::default(); MAX_VOICES],
             latched_stroke: Stroke::Legato,
             pending_ks_stroke: None,
             pending_ks_frame: 0,
-            pending_tech: [StoredTech::default(); TECH_QUEUE],
-            note_shade: [NoteShade::default(); MAX_PLAYERS],
-            active_bow_span: [0; MAX_PLAYERS],
             cc_mod: -1.0,
             cc_expr: 1.0,
             cc_bright: -1.0,
             pitch_bend: 0.0,
             last_params: initial_slice,
             params_initialized: false,
-            onset_counter: 0,
+            regroup: false,
             current_frame: 0,
-            voice_gain_l: 1.0,
-            voice_gain_r: 1.0,
             span_scratch: [[0.0; 64]; 2],
         };
         adapter.apply_params_to_unit(&initial_slice, true);
@@ -747,689 +759,639 @@ impl StringInstrumentUnitAdapter {
         self.params_initialized = true;
     }
 
-    fn find_or_alloc_pending_lanes(&mut self, voice_slot: u16) -> Option<&mut PendingSlotLanes> {
-        if let Some(pos) = self
-            .pending_lanes
-            .iter()
-            .position(|p| p.occupied && p.voice_slot == voice_slot)
-        {
-            return Some(&mut self.pending_lanes[pos]);
+    fn stage(&mut self, tone_id: DefId, legacy_slot: u16) -> Option<&mut StagedTone> {
+        let index = self.staged.iter().position(|s| {
+            s.occupied && s.tone_id == tone_id && s.legacy_slot == legacy_slot
+        }).or_else(|| self.staged.iter().position(|s| !s.occupied))?;
+        let staged = &mut self.staged[index];
+        if !staged.occupied {
+            *staged = StagedTone { occupied: true, tone_id, legacy_slot, ..StagedTone::default() };
         }
-        let pos = self.pending_lanes.iter().position(|p| !p.occupied)?;
-        self.pending_lanes[pos] = PendingSlotLanes {
-            occupied: true,
-            voice_slot,
-            lanes: default_lanes(),
-        };
-        Some(&mut self.pending_lanes[pos])
+        Some(staged)
     }
 
-    fn take_pending_lanes(&mut self, voice_slot: u16) -> Option<[ExprLane; LANE_COUNT]> {
-        let pos = self
-            .pending_lanes
-            .iter()
-            .position(|p| p.occupied && p.voice_slot == voice_slot)?;
-        let lanes = self.pending_lanes[pos].lanes;
-        self.pending_lanes[pos].occupied = false;
-        Some(lanes)
+    fn stage_index(&self, note: PendingNote) -> Option<usize> {
+        self.staged.iter().position(|s| s.occupied && s.tone_id == note.tone_id
+            && (s.legacy_slot == u16::MAX || s.legacy_slot == note.voice_slot))
     }
 
-    fn active_voice_index_for_slot(&self, voice_slot: u16) -> Option<usize> {
-        self.voices
-            .iter()
-            .position(|v| v.active && v.voice_slot == voice_slot)
+    fn active_slot(&self, slot: u16) -> Option<usize> {
+        self.voices.iter().position(|v| v.active && v.voice_slot == slot)
     }
 
-    fn alloc_voice_index(&self, voice_slot: u16) -> usize {
-        if let Some(i) = self.active_voice_index_for_slot(voice_slot) {
-            return i;
-        }
-        if let Some(i) = self.voices.iter().position(|v| !v.active) {
-            return i;
-        }
-        // Steal oldest active voice.
-        self.voices
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, v)| v.onset_order)
-            .map_or(0, |(i, _)| i)
+    fn addressed(&self, tone_id: DefId, legacy_slot: u16) -> Option<usize> {
+        self.voices.iter().position(|v| v.active && v.tone_id == tone_id
+            && (legacy_slot == u16::MAX || v.voice_slot == legacy_slot))
     }
 
-    fn update_output_gain_and_pan(&mut self) {
-        // Compute composite linear gain & pan from the most recently struck active voice
-        // (or unity when no active voices have volume/level/pan overrides).
-        let mut best: Option<&VoiceState> = None;
-        for v in &self.voices {
-            if v.active && best.is_none_or(|b| v.onset_order > b.onset_order) {
-                best = Some(v);
-            }
-        }
-        if let Some(v) = best {
-            let vol = v.lanes[LANE_VOLUME].value.max(0.0);
-            let lvl = v.lanes[LANE_LEVEL].value.max(0.0);
-            let pan = v.lanes[LANE_PAN].value;
-            let [pl, pr] = pan_gains(pan);
-            self.voice_gain_l = vol * lvl * pl;
-            self.voice_gain_r = vol * lvl * pr;
-        } else {
-            self.voice_gain_l = 1.0;
-            self.voice_gain_r = 1.0;
-        }
-    }
-
-    /// How hard a voice is played, against the dynamic its players are set to.
     fn dynamic_scale(&self, voice: &VoiceState) -> f64 {
-        let vel_scale = (f64::from(voice.velocity) / 0.8).clamp(0.15, 1.35);
-        let expr = f64::from(voice.lanes[LANE_EXPRESSION].value.max(0.0));
-        let cc_scale = f64::from(self.cc_expr.clamp(0.0, 1.5))
-            * if self.cc_mod >= 0.0 {
-                0.3 + 0.9 * f64::from(self.cc_mod.clamp(0.0, 1.0))
-            } else {
-                1.0
-            };
-        vel_scale * expr * cc_scale
+        let velocity = (f64::from(voice.velocity) / 0.8).clamp(0.15, 1.35);
+        let expression = f64::from(voice.lanes[LANE_EXPRESSION].value.max(0.0));
+        let modulation = if self.cc_mod >= 0.0 { 0.3 + 0.9 * f64::from(self.cc_mod) } else { 1.0 };
+        velocity * expression * modulation * f64::from(self.cc_expr)
     }
 
-    /// Shades the lanes of a voice's players with what the voice and its
-    /// technique ask for. `dynamic_ramp_frames` is `Some(0)` for fresh attacks
-    /// (snap immediately), `Some(n)` for slurs/tied rebows (smooth 35 ms ramp),
-    /// or `None` for continuous lane updates (preserve any in-flight ramp).
-    fn apply_voice_lanes_to_players(&mut self, voice_idx: usize, dynamic_ramp_frames: Option<u32>) {
-        let v = self.voices[voice_idx];
-        if !v.active || v.stroke == Stroke::LeftHandPizzicato {
-            return;
-        }
-        let lane = |l: usize| v.lanes[l].set.then(|| f64::from(v.lanes[l].value));
-        let dynamic = self.dynamic_scale(&v);
-        let color = lane(LANE_PRESSURE).map(|c| c.clamp(0.0, 1.0));
-        let contact = lane(LANE_BRIGHTNESS)
-            .or((self.cc_bright >= 0.0).then(|| f64::from(self.cc_bright)))
-            .map(|c| c.clamp(0.0, 1.0));
-        let vibrato_depth = lane(LANE_VIBRATO).map(|d| d.clamp(0.0, 2.0) * 60.0);
-        for player in 0..self.unit.players() {
-            if (v.player_mask & (1u16 << player)) != 0 {
-                let note = self.note_shade[player];
-                let shading = Shading {
-                    dynamic,
-                    color: note.color.map(f64::from).or(color),
-                    contact: note.contact.map(f64::from).or(contact),
-                    vibrato_depth,
-                    vibrato: f64::from(note.vibrato),
-                };
-                match dynamic_ramp_frames {
-                    Some(frames) => self.unit.shade_over(player, shading, frames),
-                    None => self.unit.shade_continue(player, shading),
-                }
-            }
-        }
-        self.update_output_gain_and_pan();
-    }
-
-    /// Where the players of a voice stop their strings: at once to where the
-    /// tuning lane is, and from there along with it if it is on its way.
-    fn retune_voice(&mut self, voice_idx: usize) {
-        let v = self.voices[voice_idx];
-        if !v.active || v.stroke == Stroke::LeftHandPizzicato {
-            return;
-        }
-        let tuned = v.pitch_midi + f64::from(v.lanes[LANE_TUNING].value) + f64::from(self.pitch_bend);
-        for player in 0..self.unit.players() {
-            if (v.player_mask & (1u16 << player)) != 0 {
-                self.unit.retune_player(player, tuned);
-            }
-        }
-        self.glide_voice_tuning(voice_idx);
-    }
-
-    /// Sends the stopping fingers of a voice after a tuning lane that is on
-    /// its way: one slide to where the lane ends, as long as the lane takes.
-    fn glide_voice_tuning(&mut self, voice_idx: usize) {
-        let v = self.voices[voice_idx];
-        let lane = v.lanes[LANE_TUNING];
-        if !v.active || v.stroke == Stroke::LeftHandPizzicato || lane.remaining == 0 {
-            return;
-        }
-        let midi = v.pitch_midi + f64::from(lane.target) + f64::from(self.pitch_bend);
-        for player in 0..self.unit.players() {
-            if (v.player_mask & (1u16 << player)) != 0 {
-                self.unit.dispatch_to(player, StringEvent::Retune { midi, glide_frames: lane.remaining });
-            }
-        }
-    }
-
-    /// The players a lane ramp addressed to `player` is for: `u16::MAX` is
-    /// every one of them.
-    fn players_for(&self, player: u16) -> std::ops::Range<usize> {
-        let players = self.unit.players();
-        if player == u16::MAX {
-            0..players
-        } else {
-            let player = usize::from(player);
-            player.min(players)..(player + 1).min(players)
-        }
-    }
-
-    fn push_tech(&mut self, stored: StoredTech) {
-        if let Some(slot) = self.pending_tech.iter_mut().find(|t| !t.present) {
-            *slot = stored;
-        } else {
-            // The oldest has waited longest for a note that never came.
-            self.pending_tech.rotate_left(1);
-            self.pending_tech[TECH_QUEUE - 1] = stored;
-        }
-    }
-
-    fn remove_tech(&mut self, index: usize) -> StoredTech {
-        let taken = self.pending_tech[index];
-        self.pending_tech[index..].rotate_left(1);
-        self.pending_tech[TECH_QUEUE - 1] = StoredTech::default();
-        taken
-    }
-
-    /// The oldest technique waiting for a note of `player` alone.
-    fn take_player_tech(&mut self, player: usize) -> Option<StoredTech> {
-        let index = self
-            .pending_tech
-            .iter()
-            .position(|t| t.present && usize::from(t.player) == player)?;
-        Some(self.remove_tech(index))
-    }
-
-    /// Pairs the techniques sent to no player in particular with the
-    /// `notes` notes of this frame: the first technique sent is the first
-    /// note's, the second the second's. Techniques left over from earlier
-    /// frames give way to this frame's; with none from this frame the newest
-    /// of them is the first note's. Notes beyond the techniques are played
-    /// the way of the last one, on whatever string suits them.
-    fn take_shared_techs(&mut self, notes: usize) -> [Option<StoredTech>; MAX_VOICES] {
-        let mut out = [None; MAX_VOICES];
-        let now = self.current_frame;
-        let shared = |t: &StoredTech| t.present && t.player == u16::MAX;
-        let fresh = self.pending_tech.iter().any(|t| shared(t) && t.frame == now);
-        let mut given = 0;
-        let mut index = 0;
-        while index < TECH_QUEUE && self.pending_tech[index].present {
-            if !shared(&self.pending_tech[index]) {
-                index += 1;
+    /// An instrument has one bridge and one bow arm. String controls are
+    /// independent; where two notes share the arm, the first bowed string
+    /// takes the arm's intent until its owner releases it.
+    fn sync_seat(&mut self, seat: usize, ramp: Option<u32>) {
+        let bit = 1u16 << seat;
+        let primary = self.unit.natively_bowed_string(seat);
+        let mut driving = None;
+        let mut contact = None;
+        for (index, v) in self.voices.iter().enumerate() {
+            if v.started_mask & bit == 0 {
                 continue;
             }
-            let tech = self.remove_tech(index);
-            if !fresh {
-                out[0] = Some(tech);
-                given = 1;
-            } else if tech.frame == now && given < notes.min(MAX_VOICES) {
-                out[given] = Some(tech);
-                given += 1;
+            let string = v.poses[seat].string();
+            let note = NoteShade::of(&v.technique.tech);
+            if !v.stroke.is_plucked() {
+                contact = contact.or(note.contact);
+            }
+            let depth = v.lane(LANE_VIBRATO_DEPTH)
+                .or_else(|| v.lane(LANE_VIBRATO).map(|d| 60.0 * d.clamp(0.0, 2.0)));
+            self.unit.set_tone_vibrato(seat, string, ToneVibrato {
+                depth: depth.unwrap_or(f32::NAN),
+                rate: v.lane(LANE_VIBRATO_RATE).unwrap_or(f32::NAN),
+                scale: note.vibrato,
+            });
+            if primary == Some(string) || driving.is_none()
+                || primary.is_none() && v.stroke != Stroke::LeftHandPizzicato
+            {
+                driving = Some(index);
             }
         }
-        if given > 0
-            && let Some(mut last) = out[given - 1]
-        {
-            last.string_idx = None;
-            last.tech.string_constraint = StringConstraint::Auto;
-            for slot in &mut out[given..notes.min(MAX_VOICES)] {
-                *slot = Some(last);
+        let Some(index) = driving else {
+            self.unit.set_note_gain(seat, [1.0; 2]);
+            self.unit.shade_native(seat, Shading::default(), f32::NAN, Some(0));
+            self.unit.set_note_mute(seat, StringMuteState::Inherit, None);
+            return;
+        };
+        let v = &self.voices[index];
+        let note = NoteShade::of(&v.technique.tech);
+        let dynamic = self.dynamic_scale(v);
+        let color = v.lane(LANE_COLOR).or(note.color).or(v.lane(LANE_PRESSURE));
+        let contact = v.lane(LANE_CONTACT).or(contact).or(v.lane(LANE_BRIGHTNESS))
+            .or((self.cc_bright >= 0.0).then_some(self.cc_bright));
+        let shade = Shading {
+            dynamic,
+            color: color.map(|v| f64::from(v.clamp(0.0, 1.0))),
+            contact: contact.map(|v| f64::from(v.clamp(0.0, 1.0))),
+            ..Shading::default()
+        };
+        self.unit.shade_native(seat, shade, v.lane(LANE_DYNAMIC).unwrap_or(f32::NAN), ramp);
+        let volume = v.lanes[LANE_VOLUME].value.max(0.0) * v.lanes[LANE_LEVEL].value.max(0.0);
+        let [left, right] = pan_gains(v.lanes[LANE_PAN].value);
+        self.unit.set_note_gain(seat, [volume * left, volume * right]);
+        self.unit.set_note_mute(seat, v.technique.tech.mute, v.lane(LANE_MUTE));
+    }
+
+    fn sync_mask(&mut self, mask: u16, ramp: Option<u32>) {
+        for seat in seats(mask) {
+            self.sync_seat(seat, ramp);
+        }
+    }
+
+    fn drop_seat(&mut self, index: usize, seat: usize) {
+        let bit = 1 << seat;
+        let v = &mut self.voices[index];
+        v.player_mask &= !bit;
+        if v.started_mask & bit != 0 {
+            v.started_mask &= !bit;
+            let promoted = self.unit.native_off(seat, v.poses[seat].string(), v.stroke);
+            self.sync_seat(seat, Some(0));
+            if promoted
+                && let Some(string) = self.unit.natively_bowed_string(seat)
+                && let Some(voice) = self.voices.iter().find(|v| {
+                    v.started_mask & bit != 0 && !v.stroke.is_plucked() && v.poses[seat].string() == string
+                })
+            {
+                self.unit.reschedule_native(seat, voice.stroke);
             }
         }
-        out
     }
 
-    /// The stroke of a note that `lead` was sent ahead of.
-    fn stroke_for(&self, lead: Option<StoredTech>, keyswitch: Option<Stroke>) -> Stroke {
-        lead.and_then(|t| t.tech.stroke)
-            .map_or(keyswitch.unwrap_or(self.latched_stroke), map_stroke)
+    fn end_voice(&mut self, index: usize) {
+        let mask = self.voices[index].player_mask;
+        let section = self.unit.players() > 1 && self.voices[index].stroke != Stroke::LeftHandPizzicato;
+        self.voices[index].active = false;
+        for seat in seats(mask) {
+            self.drop_seat(index, seat);
+        }
+        self.regroup |= section;
     }
 
-    /// Hands a player everything a technique says about the note to come,
-    /// short of the stroke itself.
-    fn prepare_player(&mut self, player: usize, tuned: f64, stored: StoredTech) {
-        let tech = stored.tech;
-        self.note_shade[player] = NoteShade::of(&tech);
-        let string = self.resolve_string_for_constraint(player, tuned, tech.string_constraint, stored.string_idx);
-        self.unit.dispatch_to(player, StringEvent::StringConstraint(string));
-        let harmonic = match tech.harmonic {
-            StringHarmonic::None => Harmonic::None,
-            StringHarmonic::Natural(n) => Harmonic::Natural(n),
-            StringHarmonic::Artificial(_) => Harmonic::Artificial,
-        };
-        self.unit.dispatch_to(player, StringEvent::Harmonic(harmonic));
-        let mute = match tech.mute {
-            StringMuteState::Inherit => Mute::Inherit,
-            StringMuteState::Off => Mute::Off,
-            StringMuteState::On => Mute::On,
-        };
-        self.unit.dispatch_to(player, StringEvent::Mute(mute));
+    fn tuning(&self, voice: &VoiceState, target: bool) -> f64 {
+        let lane = voice.lanes[LANE_TUNING];
+        f64::from(self.pitch_bend) + f64::from(if target { lane.target } else { lane.value })
     }
 
-    /// A finger of `player`'s stopping hand plucks a note beside whatever
-    /// the bow is playing.
-    fn pluck_beside(&mut self, player: usize, tuned: f64, stored: Option<StoredTech>, dynamic: f64) {
-        let string = stored.and_then(|st| {
-            self.resolve_string_for_constraint(player, tuned, st.tech.string_constraint, st.string_idx)
+    /// Resolves only against other owners of this seat. Excluding the
+    /// predecessor allows a slur to keep or cross its own position.
+    fn pose_for(&self, voice: &VoiceState, seat: usize, exclude: Option<usize>, stay: Option<usize>) -> Option<ResolvedPose> {
+        self.pose_excluding(voice, seat, exclude, stay, 0)
+    }
+
+    fn pose_excluding(
+        &self, voice: &VoiceState, seat: usize, exclude: Option<usize>, stay: Option<usize>, mut occupied: u8,
+    ) -> Option<ResolvedPose> {
+        let mut beside = None;
+        for (index, other) in self.voices.iter().enumerate() {
+            if Some(index) == exclude || other.player_mask & (1 << seat) == 0 {
+                continue;
+            }
+            let pose = other.poses[seat];
+            let string = pose.string();
+            occupied |= 1 << string;
+            if voice.stroke == Stroke::LeftHandPizzicato || other.stroke == Stroke::LeftHandPizzicato {
+                continue;
+            }
+            if self.unit.players() > 1 || beside.is_some() || !compatible_bow(voice, other)
+            {
+                return None;
+            }
+            beside = Some(pose);
+        }
+        let tech = voice.technique.tech;
+        let pose = self.unit.resolve(seat, voice.pitch_midi, self.tuning(voice, false), tech.string_constraint,
+            tech.harmonic, occupied, beside.map(ResolvedPose::string), stay)?;
+        beside.is_none_or(|other| self.unit.can_share_contact(seat, pose, other)).then_some(pose)
+    }
+
+    fn grant(&mut self, index: usize, seat: usize, pose: ResolvedPose) {
+        self.voices[index].poses[seat] = pose;
+        self.voices[index].player_mask |= 1 << seat;
+    }
+
+    /// Find both stops before committing the first of two new bowed notes.
+    /// An already-held note cannot be re-fingered to accommodate a newcomer.
+    fn try_pair(&mut self, index: usize, mate: &VoiceState) -> Option<ResolvedPose> {
+        let voice = &self.voices[index];
+        if !compatible_bow(voice, mate) {
+            return None;
+        }
+        let mut tried = 0;
+        while let Some(first) = self.pose_excluding(&self.voices[index], 0, None, None, tried) {
+            self.grant(index, 0, first);
+            if let Some(second) = self.pose_for(mate, 0, None, None) {
+                return Some(second);
+            }
+            self.voices[index].player_mask = 0;
+            tried |= 1 << first.string;
+        }
+        None
+    }
+
+    fn seat_owner(&self, seat: usize) -> Option<usize> {
+        self.voices.iter().position(|v| v.player_mask & (1 << seat) != 0 && v.stroke != Stroke::LeftHandPizzicato)
+    }
+
+    /// Divisi: consume a free seat first. If all are occupied, only a
+    /// desk with more than one player may donate. At saturation keep all
+    /// already admitted notes rather than zeroing an arbitrary held voice.
+    fn admit(&mut self, index: usize) {
+        let voice = &self.voices[index];
+        let players = self.unit.players();
+        if players == 1 || voice.stroke == Stroke::LeftHandPizzicato {
+            for seat in 0..players {
+                if let Some(pose) = self.pose_for(&self.voices[index], seat, None, None) {
+                    self.grant(index, seat, pose);
+                }
+            }
+            return;
+        }
+        let mut free = [None; MAX_PLAYERS];
+        let mut count = 0;
+        for seat in 0..players {
+            let donor = self.seat_owner(seat);
+            let size = donor.map_or(0, |d| self.voices[d].player_mask.count_ones());
+            if donor != Some(index) && size != 1 {
+                free[count] = Some((seat, donor, size));
+                count += 1;
+            }
+        }
+        free[..count].sort_unstable_by_key(|entry| {
+            let (seat, _, size) = entry.unwrap();
+            (size != 0, std::cmp::Reverse(size), if size == 0 { seat } else { MAX_PLAYERS - seat })
         });
-        // The mute is the instrument's, whichever note asks for it.
-        match stored.map(|st| st.tech.mute) {
-            Some(StringMuteState::On) => self.unit.dispatch_to(player, StringEvent::Mute(Mute::On)),
-            Some(StringMuteState::Off) => self.unit.dispatch_to(player, StringEvent::Mute(Mute::Off)),
-            Some(StringMuteState::Inherit) | None => {}
+        for (seat, donor, _) in free.into_iter().take(count).flatten() {
+            if let Some(pose) = self.pose_for(&self.voices[index], seat, donor, None) {
+                if let Some(donor) = donor {
+                    self.drop_seat(donor, seat);
+                }
+                self.grant(index, seat, pose);
+                self.regroup = true;
+                break;
+            }
         }
-        self.unit
-            .dispatch_to(player, StringEvent::LeftHandPluck { midi: tuned, string, dynamic });
     }
 
-    fn resolve_string_for_constraint(
-        &mut self,
-        player: usize,
-        midi: f64,
-        constraint: StringConstraint,
-        explicit_string: Option<u8>,
-    ) -> Option<u8> {
-        let instr = self.unit.player(player);
-        let n_strings = instr.string_count();
-        match constraint {
-            StringConstraint::Required(s) | StringConstraint::Prefer(s) => {
-                Some(s.min(n_strings.saturating_sub(1) as u8))
-            }
-            StringConstraint::Open => {
-                let hz = 440.0 * 2f64.powf((midi - 69.0) / 12.0);
-                let cal = instr.calibration();
-                for (i, spec) in cal.strings.iter().enumerate() {
-                    if (hz / spec.f0_hz - 1.0).abs() < 0.015 {
-                        return Some(i as u8);
+    fn rebalance_section(&mut self) {
+        // A free seat costs nothing; a transferred seat must reduce the
+        // size difference. At most this fixed number of transfers is
+        // needed to balance a section of MAX_PLAYERS seats.
+        for _ in 0..MAX_PLAYERS {
+            let mut changed = false;
+            for seat in (0..self.unit.players()).rev() {
+                let donor = self.seat_owner(seat);
+                let size = donor.map_or(u32::MAX, |d| self.voices[d].player_mask.count_ones());
+                let mut best = None;
+                for (i, v) in self.voices.iter().enumerate() {
+                    let count = v.player_mask.count_ones();
+                    if v.active && v.stroke != Stroke::LeftHandPizzicato && Some(i) != donor
+                        && count + 1 < size
+                        && best.as_ref().is_none_or(|&(best_key, _, _)| (count, v.voice_slot, v.tone_id.0) < best_key)
+                        && let Some(pose) = self.pose_for(v, seat, donor, None)
+                    {
+                        best = Some(((count, v.voice_slot, v.tone_id.0), i, pose));
                     }
                 }
-                explicit_string
-            }
-            StringConstraint::Stopped => {
-                let hz = 440.0 * 2f64.powf((midi - 69.0) / 12.0);
-                let cal = instr.calibration();
-                let (default_s, _) = instr.fingering(midi, explicit_string.map(usize::from));
-                if (hz / cal.strings[default_s].f0_hz - 1.0).abs() < 0.015 && default_s > 0 {
-                    Some((default_s - 1) as u8)
-                } else {
-                    explicit_string.or(Some(default_s as u8))
+                if let Some((_, i, pose)) = best {
+                    if let Some(donor) = donor {
+                        self.drop_seat(donor, seat);
+                    }
+                    self.grant(i, seat, pose);
+                    changed = true;
                 }
             }
-            StringConstraint::Auto => explicit_string,
+            if !changed {
+                break;
+            }
+        }
+        self.regroup = false;
+    }
+
+    fn start_due(&mut self) {
+        for index in 0..MAX_VOICES {
+            self.start_due_voice(index);
+        }
+    }
+
+    fn start_due_voice(&mut self, index: usize) {
+        let waiting = self.voices[index].player_mask & !self.voices[index].started_mask;
+        for seat in seats(waiting) {
+            let v = &self.voices[index];
+            if self.current_frame < v.frame + self.unit.seat_delay(seat) {
+                continue;
+            }
+            let mut pose = v.poses[seat];
+            let lane = v.lanes[LANE_TUNING];
+            if lane.set && self.current_frame != v.frame
+                && let Some(current) = self.tuning_pose(index, seat, false)
+            {
+                pose = current;
+            }
+            let stroke = v.stroke;
+            let direction = v.direction;
+            let dynamic = self.dynamic_scale(v);
+            if stroke != Stroke::LeftHandPizzicato && self.unit.natively_bowed_string(seat).is_none() {
+                let seed = onset_seed(v.pitch_midi, v.frame) ^ (seat as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                self.unit.reseed_player(seat, seed);
+            }
+            self.voices[index].started_mask |= 1 << seat;
+            self.sync_seat(seat, Some(0));
+            if !stroke.is_plucked() {
+                turn(self.unit.player(seat), direction);
+            }
+            self.unit.native_on(seat, pose, stroke, dynamic);
+            if lane.remaining != 0 && !stroke.is_plucked() {
+                self.retune_seat(index, seat);
+            }
+        }
+    }
+
+    fn glide(&mut self, index: usize, mut next: VoiceState, frames: u32) {
+        let previous = &self.voices[index];
+        let old_span = previous.technique.tech.bow_span_id;
+        let old_stroke = previous.stroke;
+        let span = next.technique.tech.bow_span_id;
+        let restart = next.direction == BowDirection::Retake || !next.stroke.shares_bow();
+        let mut old_strings = [0; MAX_PLAYERS];
+        for seat in seats(previous.player_mask) {
+            let from = previous.poses[seat].string();
+            if let Some(pose) = self.pose_for(&next, seat, Some(index), Some(from)) {
+                old_strings[seat] = from;
+                next.poses[seat] = pose;
+                next.player_mask |= 1 << seat;
+                next.started_mask |= previous.started_mask & (1 << seat);
+            }
+        }
+        let lost_seats = previous.player_mask & !next.player_mask;
+        self.regroup |= lost_seats != 0 && self.unit.players() > 1;
+        for seat in seats(lost_seats) {
+            self.drop_seat(index, seat);
+        }
+        if next.player_mask == 0 {
+            self.voices[index] = next;
+            self.admit(index);
+            self.voices[index].active = self.voices[index].player_mask != 0;
+            self.regroup |= self.unit.players() > 1;
+            return;
+        }
+        self.voices[index] = next;
+        let ramp = (GLIDE_DYNAMIC_RAMP_S * f64::from(self.sample_rate)).round() as u32;
+        for seat in seats(next.started_mask) {
+            let pose = next.poses[seat];
+            let from = old_strings[seat];
+            if next.direction == BowDirection::Retake {
+                self.unit.native_off(seat, from, old_stroke);
+                self.unit.player(seat).set_next_bow(true);
+            } else if next.direction != BowDirection::Auto {
+                turn(self.unit.player(seat), next.direction);
+            } else if span != 0 && span != old_span {
+                self.unit.player(seat).rebow();
+            }
+            self.unit.native_glide(seat, from, pose, next.stroke, frames, restart);
+            if next.lanes[LANE_TUNING].remaining != 0 {
+                self.retune_seat(index, seat);
+            }
+            self.sync_seat(seat, Some(ramp));
+        }
+    }
+
+    fn tuning_pose(&self, index: usize, seat: usize, target: bool) -> Option<ResolvedPose> {
+        let v = &self.voices[index];
+        let tech = v.technique.tech;
+        let string = v.poses[seat].string as u8;
+        let constraint = if tech.string_constraint == StringConstraint::Open {
+            StringConstraint::Open
+        } else {
+            StringConstraint::Required(string)
+        };
+        self.unit.resolve(seat, v.pitch_midi, self.tuning(v, target), constraint,
+            tech.harmonic, 0, None, Some(usize::from(string)))
+    }
+
+    fn retune_seat(&mut self, index: usize, seat: usize) {
+        if let Some(pose) = self.tuning_pose(index, seat, true) {
+            let frames = self.voices[index].lanes[LANE_TUNING].remaining;
+            self.unit.player(seat).retune_pose(pose, frames);
+        }
+    }
+
+    fn retune_voice(&mut self, index: usize) {
+        if !self.voices[index].active || self.voices[index].stroke.is_plucked() {
+            return;
+        }
+        for seat in seats(self.voices[index].started_mask) {
+            self.retune_seat(index, seat);
+        }
+        let waiting = self.voices[index].player_mask & !self.voices[index].started_mask;
+        for seat in seats(waiting) {
+            if let Some(pose) = self.tuning_pose(index, seat, false) {
+                self.voices[index].poses[seat] = pose;
+            }
+        }
+    }
+
+    fn lane_event(&mut self, tone_id: DefId, legacy_slot: u16, lane: usize, value: f32, frames: u32) {
+        if !value.is_finite() {
+            return;
+        }
+        if let Some(index) = self.addressed(tone_id, legacy_slot) {
+            self.voices[index].lanes[lane].set_ramp(value, frames);
+            if lane == LANE_TUNING {
+                self.retune_voice(index);
+            } else {
+                self.sync_mask(self.voices[index].started_mask, None);
+            }
+        } else if let Some(staged) = self.stage(tone_id, legacy_slot) {
+            staged.lanes[lane].set_ramp(value, frames);
+        }
+    }
+
+    fn prepare(&self, n: PendingNote, fallback: Stroke) -> VoiceState {
+        let staged = self.stage_index(n).map_or_else(StagedTone::default, |i| self.staged[i]);
+        let continuing = (n.predecessor == Some(n.tone_id))
+            .then(|| self.addressed(n.tone_id, n.voice_slot)).flatten().map(|i| &self.voices[i]);
+        let inherited = continuing.and_then(|v| (!staged.has_technique).then_some(v.technique));
+        let technique = inherited.unwrap_or(staged.technique);
+        let tech = technique.tech;
+        let stroke = tech.stroke.map_or_else(|| continuing.map_or(fallback, |v| v.stroke), map_stroke);
+        let direction = if staged.direction != BowDirection::Auto {
+            staged.direction
+        } else if let Some(v) = continuing.filter(|_| inherited.is_some()) {
+            v.direction
+        } else {
+            tech.bow_dir
+        };
+        let mut lanes = staged.lanes;
+        if let Some(v) = continuing {
+            for (lane, previous) in lanes.iter_mut().zip(&v.lanes) {
+                if !lane.set {
+                    *lane = *previous;
+                }
+            }
+        }
+        VoiceState {
+            active: true, voice_slot: n.voice_slot, tone_id: n.tone_id, pitch_midi: n.pitch_midi,
+            velocity: n.velocity, stroke, technique, direction, frame: n.frame, lanes,
+            ..VoiceState::default()
         }
     }
 
     fn flush_pending(&mut self, params: &[f32]) {
-        let count = self.pending_notes.iter().flatten().count();
-        // If a keyswitch arrived on an earlier frame with no NoteOn, latch it now.
-        if count == 0 {
-            if let Some(stroke) = self.pending_ks_stroke
-                && self.current_frame > self.pending_ks_frame
-            {
-                self.latched_stroke = stroke;
-                self.pending_ks_stroke = None;
-            }
-            return;
-        }
-
-        // Pull pending notes out so we can borrow `&mut self` freely.
-        let notes = self.pending_notes;
-        self.pending_notes = [None; MAX_VOICES];
-        let ks_for_frame = self.pending_ks_stroke.take();
-
-        // Each note takes the technique that was sent in its place in line,
-        // glides and new notes alike.
-        let shared = self.take_shared_techs(count);
-        let own = self.pending_tech[0].present.then_some(self.pending_tech[0]);
-        let mut plan = [(None::<StoredTech>, false); MAX_VOICES];
-        let mut bowed_ons = 0usize;
-        for (order, (i, n)) in notes.iter().enumerate().filter_map(|(i, n)| Some((i, (*n)?))).enumerate() {
-            let tech = shared[order];
-            let plucked = self.stroke_for(tech.or(own), ks_for_frame) == Stroke::LeftHandPizzicato;
-            plan[i] = (tech, plucked);
-            if !n.is_glide && !plucked {
-                bowed_ons += 1;
-            }
-        }
-
-        // First process NoteGlides (slurs/portamento on existing voices).
-        for (i, n) in notes.iter().enumerate() {
-            if let Some(n) = n
-                && n.is_glide
-            {
-                self.glide_note(params, *n, plan[i].0, ks_for_frame, plan[i].1);
-            }
-        }
-
-        // Now process all NoteOns at this sample offset (with divisi when
-        // players > 1). A note plucked by the stopping hand takes no player
-        // from the bowed ones.
-        let mut ord = 0;
-        for (i, n) in notes.iter().enumerate() {
-            if let Some(n) = n
-                && !n.is_glide
-            {
-                let (tech, plucked) = plan[i];
-                if plucked {
-                    self.start_note_on(*n, tech, ks_for_frame, true, 0, 1);
-                } else {
-                    self.start_note_on(*n, tech, ks_for_frame, false, ord, bowed_ons);
-                    ord += 1;
+        if self.pending_notes.iter().any(Option::is_some) {
+            let mut original = std::mem::replace(&mut self.pending_notes, [None; MAX_VOICES]);
+            for i in 0..original.len() {
+                if let Some(n) = original[i] && let Some(predecessor) = n.predecessor {
+                    let owner = original[..i].iter().rev().flatten().find(|prior| prior.voice_slot == n.voice_slot)
+                        .map(|prior| prior.tone_id)
+                        .or_else(|| self.active_slot(n.voice_slot).map(|owner| self.voices[owner].tone_id));
+                    if owner != Some(predecessor) {
+                        original[i] = None;
+                    }
                 }
             }
-        }
-        self.update_output_gain_and_pan();
-    }
-
-    /// Carries a sounding voice on to another note: the fingers move, the
-    /// bow crosses to the string the note is asked on, and turns where the
-    /// technique of the note begins a new bow.
-    fn glide_note(
-        &mut self,
-        params: &[f32],
-        n: PendingNote,
-        shared: Option<StoredTech>,
-        ks_for_frame: Option<Stroke>,
-        plucked: bool,
-    ) {
-        let v_idx = self.alloc_voice_index(n.voice_slot);
-        let existing = self.voices[v_idx];
-        let sounding = existing.active
-            && existing.voice_slot == n.voice_slot
-            && existing.player_mask != 0
-            && existing.stroke != Stroke::LeftHandPizzicato;
-        if !sounding || plucked {
-            // Nothing bowed to glide from, or nothing bowed to glide to.
-            return self.start_note_on(n, shared, ks_for_frame, plucked, 0, 1);
-        }
-        let pending_l = self.take_pending_lanes(n.voice_slot);
-        let v = &mut self.voices[v_idx];
-        v.pitch_midi = n.pitch_midi;
-        v.velocity = n.velocity;
-        if let Some(pl) = pending_l {
-            for (dst, src) in v.lanes.iter_mut().zip(pl) {
-                if src.set {
-                    *dst = src;
-                }
-            }
-        }
-        let glide_frames = if n.glide_frames > 0 {
-            n.glide_frames
-        } else {
-            let ms = params[p::GLIDE_MS].clamp(0.0, 500.0);
-            if ms > 0.0 {
-                (f64::from(ms) * 1e-3 * f64::from(self.sample_rate)).round() as u32
+            let fallback = if original.iter().any(Option::is_some) {
+                self.pending_ks_stroke.take().unwrap_or(self.latched_stroke)
             } else {
-                0
-            }
-        };
-        let tuned = n.pitch_midi
-            + f64::from(self.voices[v_idx].lanes[LANE_TUNING].value)
-            + f64::from(self.pitch_bend);
-        let mask = existing.player_mask;
-        for player in 0..self.unit.players() {
-            if (mask & (1u16 << player)) == 0 {
-                continue;
-            }
-            let Some(stored) = self.take_player_tech(player).or(shared) else {
-                // Nobody said how: the same bow goes on, on whatever string
-                // reaches the note.
-                self.unit.dispatch_to(player, StringEvent::StringConstraint(None));
-                self.unit
-                    .dispatch_to(player, StringEvent::SlurTo { midi: tuned, glide_frames });
-                continue;
+                self.latched_stroke
             };
-            let tech = stored.tech;
-            let stroke = tech.stroke.map(map_stroke);
-            // A stroke that is struck, thrown or plucked cannot be slurred
-            // into, nor can a bow that is taken off the string and back.
-            let again = tech.bow_dir == BowDirection::Retake
-                || stroke.is_some_and(|s| !matches!(s, Stroke::Legato | Stroke::Loure | Stroke::Detache));
-            let new_bow = tech.bow_span_id != 0 && tech.bow_span_id != self.active_bow_span[player];
-            self.active_bow_span[player] = tech.bow_span_id;
-            self.voices[v_idx].bow_span_id = tech.bow_span_id;
-            if let Some(stroke) = stroke {
-                self.voices[v_idx].stroke = stroke;
+            // A chase can put the predecessor's NoteOn and its transition on
+            // the same frame. Order slots canonically but retain each slot's
+            // exact event order, including multi-step ties within one frame.
+            let mut ordered = [(None, (true, true, true, true, u16::MAX, usize::MAX)); MAX_VOICES];
+            for (i, n) in original.iter().enumerate().filter_map(|(i, n)| Some((i, (*n)?))) {
+                let head = original[..i].iter().flatten().find(|first| first.voice_slot == n.voice_slot).copied();
+                let first = head.unwrap_or(n);
+                let technique = self.stage_index(first).map_or(StringTechnique::default(), |i| self.staged[i].technique.tech);
+                let stroke = technique.stroke.map_or(fallback, map_stroke);
+                let flexible = !matches!(technique.string_constraint, StringConstraint::Required(_) | StringConstraint::Open);
+                ordered[i] = (Some(n), (false, first.predecessor.is_none(), stroke == Stroke::LeftHandPizzicato, flexible, n.voice_slot, i));
             }
-            if tech.bow_dir == BowDirection::Retake {
-                self.unit.dispatch_to(player, StringEvent::NoteOff);
-            }
-            self.prepare_player(player, tuned, stored);
-            let direction = match tech.bow_dir {
-                BowDirection::Down | BowDirection::Retake => Some(BowDir::Down),
-                BowDirection::Up => Some(BowDir::Up),
-                BowDirection::Auto => None,
-            };
-            if again {
-                if let Some(direction) = direction {
-                    self.unit.dispatch_to(player, StringEvent::BowDir(direction));
+            ordered.sort_unstable_by_key(|(_, key)| *key);
+            let notes = ordered.map(|(note, _)| note);
+            let mut reserved = 0u32;
+            for (order, note) in notes.iter().enumerate() {
+                let Some(n) = *note else { break };
+                if reserved & (1 << order) != 0 {
+                    continue;
                 }
-                let stroke = self.voices[v_idx].stroke;
-                self.unit
-                    .dispatch_to(player, StringEvent::NoteOn { midi: tuned, stroke });
-                continue;
-            }
-            if new_bow {
-                // A new bow is a turn of the bow, whichever way it was going.
-                self.unit.dispatch_to(player, StringEvent::Rebow);
-            } else if let Some(direction) = direction {
-                self.unit.dispatch_to(player, StringEvent::TurnTo(direction));
-            }
-            self.unit
-                .dispatch_to(player, StringEvent::SlurTo { midi: tuned, glide_frames });
-        }
-        let ramp = (GLIDE_DYNAMIC_RAMP_S * f64::from(self.sample_rate)).round() as u32;
-        self.apply_voice_lanes_to_players(v_idx, Some(ramp));
-        self.glide_voice_tuning(v_idx);
-    }
-
-    fn start_note_on(
-        &mut self,
-        n: PendingNote,
-        shared: Option<StoredTech>,
-        ks_for_frame: Option<Stroke>,
-        plucked: bool,
-        simultaneous_ord: usize,
-        simultaneous_count: usize,
-    ) {
-        let players = self.unit.players();
-        let v_idx = self.alloc_voice_index(n.voice_slot);
-        // Any lanes staged specifically for this voice_slot on this frame belong to this note;
-        // lanes from any previous note on the same slot do NOT carry over.
-        let lanes = self.take_pending_lanes(n.voice_slot).unwrap_or_else(default_lanes);
-        let bowed = |v: &VoiceState| v.active && v.player_mask != 0 && v.stroke != Stroke::LeftHandPizzicato;
-
-        // Assign player bitmask:
-        // - a note plucked by the stopping hand: every player plucks it, and
-        //   goes on bowing whatever they were bowing.
-        // - `players == 1`: always player 0 (mask = 1).
-        // - `players > 1`: if multiple simultaneous notes arrive together, split players
-        //   round-robin (`p % simultaneous_count == simultaneous_ord`); if a 2nd note arrives
-        //   while another voice is already active, split off half of the held players so both
-        //   pitches sound simultaneously (divisi!).
-        let player_mask: u16 = if plucked {
-            (1u32 << players).saturating_sub(1) as u16
-        } else if players == 1 {
-            1
-        } else if simultaneous_count > 1 {
-            let mut m = 0u16;
-            for p_idx in 0..players {
-                if p_idx % simultaneous_count == simultaneous_ord {
-                    m |= 1u16 << p_idx;
+                let next = self.prepare(n, fallback);
+                let stroke = next.stroke;
+                let previous = self.active_slot(n.voice_slot);
+                if let Some(predecessor) = n.predecessor
+                    && previous.is_none_or(|i| self.voices[i].tone_id != predecessor)
+                {
+                    continue;
                 }
-            }
-            if m == 0 { 1u16 << (simultaneous_ord % players) } else { m }
-        } else {
-            // Check if any other voice is currently bowed.
-            let mut active_others = 0usize;
-            for (idx, v) in self.voices.iter().enumerate() {
-                if idx != v_idx && bowed(v) {
-                    active_others += 1;
-                }
-            }
-            if active_others == 0 {
-                (1u32 << players).saturating_sub(1) as u16
-            } else {
-                // Take players matching this new voice's divisi slice from existing voices.
-                let slice = active_others % players;
-                let mut m = 0u16;
-                for p_idx in 0..players {
-                    if p_idx % (active_others + 1) == slice {
-                        m |= 1u16 << p_idx;
+                if let Some(index) = previous {
+                    if n.predecessor.is_some() && !stroke.is_plucked() && !self.voices[index].stroke.is_plucked() {
+                        let frames = if n.glide_frames > 0 { n.glide_frames } else {
+                            (f64::from(params[p::GLIDE_MS].clamp(0.0, 500.0)) * 1e-3 * f64::from(self.sample_rate)).round() as u32
+                        };
+                        if self.voices[index].started_mask != self.voices[index].player_mask {
+                            self.start_due_voice(index);
+                        }
+                        self.glide(index, next, frames);
+                        continue;
                     }
+                    self.end_voice(index);
                 }
-                if m == 0 {
-                    m = 1u16 << slice;
-                }
-                for (idx, v) in self.voices.iter_mut().enumerate() {
-                    if idx != v_idx && bowed(v) {
-                        v.player_mask &= !m;
+                if let Some(index) = self.voices.iter().position(|v| !v.active) {
+                    self.voices[index] = next;
+                    if self.unit.players() == 1 && stroke.shares_bow() && self.seat_owner(0).is_none()
+                        && let Some(mate_index) = self.voices.iter().position(|v| !v.active)
+                    {
+                        for (mate_order, other) in notes.iter().enumerate().skip(order + 1) {
+                            let Some(other) = *other else { break };
+                            if other.predecessor.is_some() || other.voice_slot == n.voice_slot || self.active_slot(other.voice_slot).is_some() {
+                                continue;
+                            }
+                            let mate = self.prepare(other, fallback);
+                            if let Some(pose) = self.try_pair(index, &mate) {
+                                // Reserve both physical positions before
+                                // moving either slot through its chase/ties.
+                                self.voices[mate_index] = mate;
+                                self.grant(mate_index, 0, pose);
+                                reserved |= 1 << mate_order;
+                                break;
+                            }
+                        }
                     }
-                }
-                m
-            }
-        };
-
-        self.onset_counter += 1;
-        let base_stroke = if plucked {
-            Stroke::LeftHandPizzicato
-        } else {
-            ks_for_frame.unwrap_or(self.latched_stroke)
-        };
-        self.voices[v_idx] = VoiceState {
-            active: true,
-            voice_slot: n.voice_slot,
-            pitch_midi: n.pitch_midi,
-            velocity: n.velocity,
-            player_mask,
-            stroke: base_stroke,
-            bow_span_id: 0,
-            onset_order: self.onset_counter,
-            lanes,
-        };
-
-        let tuned = n.pitch_midi
-            + f64::from(lanes[LANE_TUNING].value)
-            + f64::from(self.pitch_bend);
-
-        let mut all_same_span = true;
-        // Dispatch to each assigned player, incorporating any pending StringTechniqueSet.
-        let seed_base = onset_seed(n.pitch_midi, n.frame);
-        for player in 0..players {
-            if (player_mask & (1u16 << player)) == 0 {
-                continue;
-            }
-            let stored = self.take_player_tech(player).or(shared);
-            if plucked {
-                let dynamic = self.dynamic_scale(&self.voices[v_idx]);
-                self.pluck_beside(player, tuned, stored, dynamic);
-                continue;
-            }
-
-            let mut stroke = base_stroke;
-            let mut bow_span_id = 0u32;
-            let mut retake = false;
-            if let Some(st) = stored {
-                let tech = st.tech;
-                if let Some(s) = tech.stroke {
-                    stroke = map_stroke(s);
-                }
-                bow_span_id = tech.bow_span_id;
-                match tech.bow_dir {
-                    BowDirection::Down => {
-                        self.unit.dispatch_to(player, StringEvent::BowDir(BowDir::Down));
+                    if self.voices[index].player_mask == 0 {
+                        self.admit(index);
                     }
-                    BowDirection::Up => {
-                        self.unit.dispatch_to(player, StringEvent::BowDir(BowDir::Up));
-                    }
-                    BowDirection::Retake => {
-                        retake = true;
-                        self.unit.dispatch_to(player, StringEvent::NoteOff);
-                        self.unit.dispatch_to(player, StringEvent::BowDir(BowDir::Down));
-                    }
-                    BowDirection::Auto => {}
+                    self.voices[index].active = self.voices[index].player_mask != 0;
                 }
-                self.prepare_player(player, tuned, st);
-            } else {
-                // Reset transient per-note string constraint, harmonic and shading.
-                self.note_shade[player] = NoteShade::default();
-                self.unit.dispatch_to(player, StringEvent::StringConstraint(None));
-                self.unit.dispatch_to(player, StringEvent::Harmonic(Harmonic::None));
-            }
-
-            // Mix onset-frame seed (independent of tone_id, varies with onset frame & player).
-            let p_seed = seed_base ^ (u64::from(player as u16).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            self.unit.reseed_player(player, p_seed);
-
-            let same_span = !retake
-                && bow_span_id != 0
-                && bow_span_id == self.active_bow_span[player]
-                && matches!(stroke, Stroke::Legato | Stroke::Loure);
-            if !same_span {
-                all_same_span = false;
-            }
-            self.active_bow_span[player] = bow_span_id;
-            self.voices[v_idx].stroke = stroke;
-            self.voices[v_idx].bow_span_id = bow_span_id;
-
-            if same_span {
-                self.unit.dispatch_to(
-                    player,
-                    StringEvent::SlurTo {
-                        midi: tuned,
-                        glide_frames: 0,
-                    },
-                );
-            } else {
-                self.unit
-                    .dispatch_to(player, StringEvent::NoteOn { midi: tuned, stroke });
             }
         }
-
-        // The lanes of the voice shade its players' own, in place before any
-        // of them acts on the note. Fresh attacks snap immediately; slurred
-        // same-span continuations ramp smoothly over 35 ms.
-        let dyn_ramp = if all_same_span && !plucked {
-            (GLIDE_DYNAMIC_RAMP_S * f64::from(self.sample_rate)).round() as u32
-        } else {
-            0
-        };
-        self.apply_voice_lanes_to_players(v_idx, Some(dyn_ramp));
-        // A tuning lane already on its way takes the fingers along.
-        self.glide_voice_tuning(v_idx);
+        if self.current_frame > self.pending_ks_frame
+            && let Some(stroke) = self.pending_ks_stroke.take()
+        {
+            self.latched_stroke = stroke;
+        }
+        for stage in &mut self.staged {
+            stage.occupied = false;
+        }
+        if self.regroup {
+            self.rebalance_section();
+        }
+        self.start_due();
     }
 
     fn advance_voice_ramps(&mut self) {
-        let mut any_changed = false;
-        let mut expr_changed = [false; MAX_VOICES];
-        for (idx, v) in self.voices.iter_mut().enumerate() {
-            if !v.active {
-                continue;
-            }
-            for (l_idx, lane) in v.lanes.iter_mut().enumerate() {
-                if lane.advance() {
-                    any_changed = true;
-                    // A tuning lane on its way needs nothing here: the
-                    // fingers were sent after it when it set out.
-                    if matches!(
-                        l_idx,
-                        LANE_EXPRESSION | LANE_VIBRATO | LANE_BRIGHTNESS | LANE_PRESSURE
-                    ) {
-                        expr_changed[idx] = true;
-                    }
+        let mut changed = 0u16;
+        for v in self.voices.iter_mut().filter(|v| v.active) {
+            for (index, lane) in v.lanes.iter_mut().enumerate() {
+                if lane.advance(1) && index != LANE_TUNING {
+                    changed |= v.started_mask;
                 }
             }
         }
-        if !any_changed {
-            return;
-        }
-        for (idx, changed) in expr_changed.into_iter().enumerate() {
-            if changed {
-                self.apply_voice_lanes_to_players(idx, None);
-            }
-        }
-        self.update_output_gain_and_pan();
+        self.sync_mask(changed, None);
     }
 
     fn has_pending_work(&self) -> bool {
-        self.pending_notes.iter().any(Option::is_some)
-            || self.pending_ks_stroke.is_some()
-            || self.voices.iter().any(VoiceState::has_active_ramp)
+        self.regroup || self.pending_ks_stroke.is_some() || self.pending_notes.iter().any(Option::is_some)
+            || self.staged.iter().any(|s| s.occupied) || self.voices.iter().any(VoiceState::has_pending_work)
+    }
+}
+
+fn seats(mut mask: u16) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let seat = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        Some(seat)
+    })
+}
+
+fn compatible_bow(a: &VoiceState, b: &VoiceState) -> bool {
+    let (a_contact, b_contact) = (a.technique.tech.contact_zone, b.technique.tech.contact_zone);
+    a.stroke.shares_bow() && b.stroke.shares_bow()
+        && a.direction != BowDirection::Retake && b.direction != BowDirection::Retake
+        && (a.direction == BowDirection::Auto || b.direction == BowDirection::Auto || a.direction == b.direction)
+        && (a_contact == StringContactZone::Auto || b_contact == StringContactZone::Auto || a_contact == b_contact)
+}
+
+fn turn(player: &mut super::player_instrument::PlayerInstrument, direction: BowDirection) {
+    match direction {
+        BowDirection::Auto => {}
+        BowDirection::Down | BowDirection::Retake => player.turn_bow_to(true),
+        BowDirection::Up => player.turn_bow_to(false),
+    }
+}
+
+fn tone_lane(param: usize, value: f32) -> Option<(usize, f32)> {
+    Some(match param {
+        p::DYNAMIC => (LANE_DYNAMIC, value.clamp(0.0, 1.0)),
+        p::COLOR => (LANE_COLOR, value.clamp(0.0, 1.0)),
+        p::CONTACT => (LANE_CONTACT, value.clamp(0.0, 1.0)),
+        p::VIBRATO_DEPTH => (LANE_VIBRATO_DEPTH, value.clamp(0.0, 60.0)),
+        p::VIBRATO_RATE => (LANE_VIBRATO_RATE, value.clamp(2.0, 9.0)),
+        p::MUTE_GRAMS => (LANE_MUTE, value.clamp(0.0, 15.0)),
+        _ => return None,
+    })
+}
+
+impl StringInstrumentUnitAdapter {
+    fn physical_lane(&mut self, target: StringLaneTarget, lane: usize, value: f32, frames: u32) {
+        let (seat, string) = match target {
+            StringLaneTarget::AllPlayers => (None, None),
+            StringLaneTarget::Player(seat) => ((seat != u16::MAX).then_some(usize::from(seat)), None),
+            StringLaneTarget::String { player, string } => (
+                (player != u16::MAX).then_some(usize::from(player)), Some(usize::from(string)),
+            ),
+            _ => return,
+        };
+        let v = f64::from(value);
+        let player_lane = match lane {
+            LANE_DYNAMIC => Some(PlayerLane::Dynamic),
+            LANE_COLOR => Some(PlayerLane::Color),
+            LANE_CONTACT => Some(PlayerLane::Contact),
+            _ => None,
+        };
+        let string_lane = match lane {
+            LANE_VIBRATO_DEPTH => Some(StringLane::VibratoDepth),
+            LANE_VIBRATO_RATE => Some(StringLane::VibratoRate),
+            _ => None,
+        };
+        if let Some(lane) = player_lane {
+            if let Some(seat) = seat {
+                self.unit.set_player_lane(seat, lane, v, frames);
+            } else {
+                self.unit.set_all_player_lanes(lane, v, frames);
+            }
+        } else if let Some(lane) = string_lane {
+            match (seat, string) {
+                (Some(seat), Some(string)) => self.unit.set_player_string_lane(seat, string, lane, v, frames),
+                (Some(seat), None) => self.unit.set_player_string_lanes(seat, lane, v, frames),
+                (None, Some(string)) => self.unit.set_string_lane(string, lane, v, frames),
+                _ => self.unit.set_all_string_lanes(lane, v, frames),
+            }
+        } else if lane == LANE_MUTE {
+            if let Some(seat) = seat {
+                self.unit.set_physical_mute(seat, value);
+            } else {
+                let mut params = *self.unit.params();
+                params.mute_grams = value;
+                self.unit.set_params(params);
+            }
+        }
     }
 }
 
@@ -1440,47 +1402,38 @@ impl State for StringInstrumentUnitAdapter {
         self.unit.bytes()
             + self.voices.bytes()
             + self.pending_notes.bytes()
-            + self.pending_lanes.bytes()
+            + self.staged.bytes()
             + 4 * 2 // latched_stroke, pending_ks_stroke
             + 8 // pending_ks_frame
-            + self.pending_tech.bytes()
-            + self.note_shade.bytes()
-            + self.active_bow_span.bytes()
             + 4 * 4 // cc_mod, cc_expr, cc_bright, pitch_bend
             + self.last_params.bytes()
-            + 4 // params_initialized
-            + 8 * 2 // onset_counter, current_frame
-            + 4 * 2 // voice_gain_l, voice_gain_r
+            + 4 * 2 // params_initialized, regroup
+            + 8 // current_frame
     }
 
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
         self.unit.encode(w)?;
         self.voices.encode(w)?;
         self.pending_notes.encode(w)?;
-        self.pending_lanes.encode(w)?;
+        self.staged.encode(w)?;
         w.write_u32(encode_stroke(self.latched_stroke))?;
         w.write_u32(self.pending_ks_stroke.map_or(u32::MAX, encode_stroke))?;
         w.write_u64(self.pending_ks_frame)?;
-        self.pending_tech.encode(w)?;
-        self.note_shade.encode(w)?;
-        self.active_bow_span.encode(w)?;
         w.write_f32(self.cc_mod)?;
         w.write_f32(self.cc_expr)?;
         w.write_f32(self.cc_bright)?;
         w.write_f32(self.pitch_bend)?;
         self.last_params.encode(w)?;
         w.write_u32(u32::from(self.params_initialized))?;
-        w.write_u64(self.onset_counter)?;
-        w.write_u64(self.current_frame)?;
-        w.write_f32(self.voice_gain_l)?;
-        w.write_f32(self.voice_gain_r)
+        w.write_u32(u32::from(self.regroup))?;
+        w.write_u64(self.current_frame)
     }
 
     fn decode(&mut self, r: &mut SnapshotReader<'_>) -> Result<(), SnapshotError> {
         self.unit.decode(r)?;
         self.voices.decode(r)?;
         self.pending_notes.decode(r)?;
-        self.pending_lanes.decode(r)?;
+        self.staged.decode(r)?;
         self.latched_stroke = decode_stroke(r.read_u32()?)?;
         let ks_code = r.read_u32()?;
         self.pending_ks_stroke = if ks_code == u32::MAX {
@@ -1489,19 +1442,14 @@ impl State for StringInstrumentUnitAdapter {
             Some(decode_stroke(ks_code)?)
         };
         self.pending_ks_frame = r.read_u64()?;
-        self.pending_tech.decode(r)?;
-        self.note_shade.decode(r)?;
-        self.active_bow_span.decode(r)?;
         self.cc_mod = r.read_f32()?;
         self.cc_expr = r.read_f32()?;
         self.cc_bright = r.read_f32()?;
         self.pitch_bend = r.read_f32()?;
         self.last_params.decode(r)?;
         self.params_initialized = r.read_u32()? != 0;
-        self.onset_counter = r.read_u64()?;
+        self.regroup = r.read_u32()? != 0;
         self.current_frame = r.read_u64()?;
-        self.voice_gain_l = r.read_f32()?;
-        self.voice_gain_r = r.read_f32()?;
         Ok(())
     }
 }
@@ -1518,229 +1466,93 @@ impl Unit for StringInstrumentUnitAdapter {
         }
         self.voices = [VoiceState::default(); MAX_VOICES];
         self.pending_notes = [None; MAX_VOICES];
-        self.pending_lanes = [PendingSlotLanes::default(); MAX_VOICES];
+        self.staged = [StagedTone::default(); MAX_VOICES];
         self.latched_stroke = Stroke::Legato;
         self.pending_ks_stroke = None;
         self.pending_ks_frame = 0;
-        self.pending_tech = [StoredTech::default(); TECH_QUEUE];
-        self.note_shade = [NoteShade::default(); MAX_PLAYERS];
-        self.active_bow_span = [0; MAX_PLAYERS];
         self.cc_mod = -1.0;
         self.cc_expr = 1.0;
         self.cc_bright = -1.0;
         self.pitch_bend = 0.0;
-        self.onset_counter = 0;
+        self.regroup = false;
         self.current_frame = 0;
-        self.voice_gain_l = 1.0;
-        self.voice_gain_r = 1.0;
         self.apply_params_to_unit(&self.initial_param_slice.clone(), true);
     }
 
     fn event(&mut self, event: GestureKind, frame: u64, _rate: u32) {
         self.current_frame = frame;
         match event {
-            GestureKind::NoteOn {
-                voice_slot,
-                pitch_midi,
-                velocity,
-                ..
-            } => {
-                if let Some(slot) = self.pending_notes.iter_mut().find(|s| s.is_none()) {
-                    *slot = Some(PendingNote {
-                        voice_slot,
-                        pitch_midi,
-                        velocity,
-                        frame,
-                        is_glide: false,
-                        glide_frames: 0,
-                    });
+            GestureKind::NoteOn { voice_slot, tone_id, pitch_midi, velocity, .. } => {
+                if pitch_midi.is_finite() && velocity.is_finite()
+                    && let Some(slot) = self.pending_notes.iter_mut().find(|s| s.is_none())
+                {
+                    *slot = Some(PendingNote { voice_slot, tone_id, pitch_midi, velocity, frame, predecessor: None, glide_frames: 0 });
                 }
             }
-            GestureKind::NoteGlide {
-                voice_slot,
-                target_pitch_midi,
-                glide_frames,
-                velocity,
-                ..
-            } => {
-                if let Some(slot) = self.pending_notes.iter_mut().find(|s| s.is_none()) {
-                    *slot = Some(PendingNote {
-                        voice_slot,
-                        pitch_midi: target_pitch_midi,
-                        velocity,
-                        frame,
-                        is_glide: true,
-                        glide_frames,
-                    });
+            GestureKind::NoteGlide { voice_slot, predecessor_tone_id, tone_id, target_pitch_midi, glide_frames, velocity, .. } => {
+                if target_pitch_midi.is_finite() && velocity.is_finite()
+                    && let Some(slot) = self.pending_notes.iter_mut().find(|s| s.is_none())
+                {
+                    *slot = Some(PendingNote { voice_slot, tone_id, pitch_midi: target_pitch_midi, velocity,
+                        frame, predecessor: Some(predecessor_tone_id), glide_frames });
                 }
             }
-            GestureKind::NoteOff { voice_slot, .. } => {
-                // Cancel any unflushed pending note on this slot if it arrived on the same frame.
-                for pslot in &mut self.pending_notes {
-                    if pslot.is_some_and(|n| n.voice_slot == voice_slot) {
-                        *pslot = None;
+            GestureKind::NoteOff { voice_slot, tone_id, .. } => {
+                for entry in &mut self.pending_notes {
+                    if entry.is_some_and(|n| n.voice_slot == voice_slot && n.tone_id == tone_id) {
+                        *entry = None;
                     }
                 }
-                if let Some(idx) = self.active_voice_index_for_slot(voice_slot) {
-                    let ended = self.voices[idx];
-                    self.voices[idx].active = false;
-                    self.voices[idx].player_mask = 0;
-                    // A note the stopping hand plucked rings on, and the bow
-                    // that played beside it has its own note to end.
-                    let plucked = |v: &VoiceState| v.stroke == Stroke::LeftHandPizzicato;
-                    if !plucked(&ended) {
-                        // Check if any other bowed voice still owns players.
-                        for player in 0..self.unit.players() {
-                            if (ended.player_mask & (1u16 << player)) != 0 {
-                                let still_used = self.voices.iter().any(|v| {
-                                    v.active && !plucked(v) && (v.player_mask & (1u16 << player)) != 0
-                                });
-                                if !still_used {
-                                    self.unit.dispatch_to(player, StringEvent::NoteOff);
-                                    self.active_bow_span[player] = 0;
-                                }
-                            }
+                if let Some(index) = self.addressed(tone_id, voice_slot) {
+                    self.end_voice(index);
+                }
+            }
+            GestureKind::VoiceExpression { voice_slot, param, value } => {
+                if usize::from(param.0) <= LANE_PRESSURE {
+                    self.lane_event(DefId(0), voice_slot, usize::from(param.0), value, 0);
+                }
+            }
+            GestureKind::VoiceExpressionRamp { voice_slot, param, target, duration_frames } => {
+                if usize::from(param.0) <= LANE_PRESSURE {
+                    self.lane_event(DefId(0), voice_slot, usize::from(param.0), target, duration_frames);
+                }
+            }
+            GestureKind::StringTechniqueSet { tone_id, technique } => {
+                if let Some(stage) = self.stage(tone_id, u16::MAX) {
+                    stage.technique = StoredTech { tech: technique };
+                    stage.has_technique = true;
+                }
+            }
+            GestureKind::StringBowTurn { tone_id, direction } => {
+                if let Some(index) = self.addressed(tone_id, u16::MAX) {
+                    self.voices[index].direction = direction;
+                    for seat in seats(self.voices[index].started_mask) {
+                        turn(self.unit.player(seat), direction);
+                    }
+                } else if let Some(stage) = self.stage(tone_id, u16::MAX) {
+                    stage.direction = direction;
+                }
+            }
+            GestureKind::StringLaneRamp { target, param, value, duration_frames } if value.is_finite() => {
+                let param = usize::from(param.0);
+                match target {
+                    StringLaneTarget::ToneExpression(tone_id) if param <= LANE_PRESSURE => {
+                        self.lane_event(tone_id, u16::MAX, param, value, duration_frames);
+                    }
+                    StringLaneTarget::ToneExpression(_) => {}
+                    StringLaneTarget::Tone(tone_id) => {
+                        if let Some((lane, value)) = tone_lane(param, value) {
+                            self.lane_event(tone_id, u16::MAX, lane, value, duration_frames);
                         }
                     }
-                    self.update_output_gain_and_pan();
-                }
-            }
-            GestureKind::VoiceExpression {
-                voice_slot,
-                param,
-                value,
-            } => {
-                let l_idx = param.0 as usize;
-                if l_idx >= LANE_COUNT || !value.is_finite() {
-                    return;
-                }
-                let has_pending = self
-                    .pending_notes
-                    .iter()
-                    .any(|s| s.is_some_and(|n| n.voice_slot == voice_slot));
-                if has_pending {
-                    if let Some(pl) = self.find_or_alloc_pending_lanes(voice_slot) {
-                        pl.lanes[l_idx].set_immediate(value);
-                    }
-                    return;
-                }
-                if let Some(v_idx) = self.active_voice_index_for_slot(voice_slot) {
-                    self.voices[v_idx].lanes[l_idx].set_immediate(value);
-                    self.apply_voice_lanes_to_players(v_idx, None);
-                    if l_idx == LANE_TUNING {
-                        self.retune_voice(v_idx);
-                    }
-                } else if let Some(pl) = self.find_or_alloc_pending_lanes(voice_slot) {
-                    pl.lanes[l_idx].set_immediate(value);
-                }
-            }
-            GestureKind::VoiceExpressionRamp {
-                voice_slot,
-                param,
-                target,
-                duration_frames,
-            } => {
-                let l_idx = param.0 as usize;
-                if l_idx >= LANE_COUNT || !target.is_finite() {
-                    return;
-                }
-                let has_pending = self
-                    .pending_notes
-                    .iter()
-                    .any(|s| s.is_some_and(|n| n.voice_slot == voice_slot));
-                if has_pending {
-                    if let Some(pl) = self.find_or_alloc_pending_lanes(voice_slot) {
-                        pl.lanes[l_idx].set_ramp(target, duration_frames);
-                    }
-                    return;
-                }
-                if let Some(v_idx) = self.active_voice_index_for_slot(voice_slot) {
-                    self.voices[v_idx].lanes[l_idx].set_ramp(target, duration_frames);
-                    if duration_frames == 0 {
-                        self.apply_voice_lanes_to_players(v_idx, None);
-                        if l_idx == LANE_TUNING {
-                            self.retune_voice(v_idx);
-                        }
-                    } else if l_idx == LANE_TUNING {
-                        // The place the fingers end on is found once, here.
-                        self.glide_voice_tuning(v_idx);
-                    }
-                } else if let Some(pl) = self.find_or_alloc_pending_lanes(voice_slot) {
-                    pl.lanes[l_idx].set_ramp(target, duration_frames);
-                }
-            }
-            GestureKind::StringTechniqueSet {
-                player_id,
-                string_idx,
-                technique,
-            } => {
-                let shared = player_id == u16::MAX || usize::from(player_id) >= self.unit.players();
-                self.push_tech(StoredTech {
-                    present: true,
-                    player: if shared { u16::MAX } else { player_id },
-                    frame,
-                    string_idx,
-                    tech: technique,
-                });
-            }
-            GestureKind::StringLaneRamp {
-                target,
-                param,
-                value,
-                duration_frames,
-            } => {
-                if !value.is_finite() {
-                    return;
-                }
-                let idx = param.0 as usize;
-                let v = f64::from(value);
-                let player_lane = |unit: &mut StringInstrumentUnit, range: Option<std::ops::Range<usize>>, lane, v| {
-                    match range {
-                        None => unit.set_all_player_lanes(lane, v, duration_frames),
-                        Some(range) => {
-                            for player in range {
-                                unit.set_player_lane(player, lane, v, duration_frames);
-                            }
+                    physical => {
+                        if let Some((lane, value)) = tone_lane(param, value) {
+                            self.physical_lane(physical, lane, value, duration_frames);
                         }
                     }
-                };
-                // A lane of one string of one player is that string's and
-                // that player's alone.
-                let string_lane = |adapter: &mut Self, lane, v| match target {
-                    StringLaneTarget::AllPlayers => adapter.unit.set_all_string_lanes(lane, v, duration_frames),
-                    StringLaneTarget::Player(pid) => {
-                        for player in adapter.players_for(pid) {
-                            adapter.unit.set_player_string_lanes(player, lane, v, duration_frames);
-                        }
-                    }
-                    StringLaneTarget::String { player: pid, string } => {
-                        for player in adapter.players_for(pid) {
-                            adapter
-                                .unit
-                                .set_player_string_lane(player, usize::from(string), lane, v, duration_frames);
-                        }
-                    }
-                };
-                let range = match target {
-                    StringLaneTarget::AllPlayers => None,
-                    StringLaneTarget::Player(pid) | StringLaneTarget::String { player: pid, .. } => {
-                        Some(self.players_for(pid))
-                    }
-                };
-                match idx {
-                    p::DYNAMIC => player_lane(&mut self.unit, range, PlayerLane::Dynamic, v.clamp(0.0, 1.0)),
-                    p::COLOR => player_lane(&mut self.unit, range, PlayerLane::Color, v.clamp(0.0, 1.0)),
-                    p::CONTACT => player_lane(&mut self.unit, range, PlayerLane::Contact, v.clamp(0.0, 1.0)),
-                    p::VIBRATO_DEPTH => string_lane(self, StringLane::VibratoDepth, v.clamp(0.0, 60.0)),
-                    p::VIBRATO_RATE => string_lane(self, StringLane::VibratoRate, v.clamp(2.0, 9.0)),
-                    p::MUTE_GRAMS => {
-                        let mut sp = *self.unit.params();
-                        sp.mute_grams = value.clamp(0.0, 15.0);
-                        self.unit.set_params(sp);
-                    }
-                    _ => {}
                 }
             }
+            GestureKind::StringLaneRamp { .. } => {}
             GestureKind::ControlChange { cc, value } => {
                 if !value.is_finite() {
                     return;
@@ -1752,9 +1564,8 @@ impl Unit for StringInstrumentUnitAdapter {
                     74 => self.cc_bright = v,
                     _ => return,
                 }
-                for idx in 0..MAX_VOICES {
-                    self.apply_voice_lanes_to_players(idx, None);
-                }
+                let mask = self.voices.iter().fold(0, |mask, v| mask | v.started_mask);
+                self.sync_mask(mask, None);
             }
             GestureKind::PitchBend { semitones } => {
                 if !semitones.is_finite() {
@@ -1791,25 +1602,22 @@ impl Unit for StringInstrumentUnitAdapter {
             self.apply_params_to_unit(params, false);
         }
         let frames = audio.frames;
-        let gl = self.voice_gain_l;
-        let gr = self.voice_gain_r;
         let mut done = 0;
         while done < frames {
             let n = (frames - done).min(64);
             let [sl, sr] = &mut self.span_scratch;
             self.unit.process(&mut sl[..n], &mut sr[..n]);
             for (ch, out) in audio.outputs.iter_mut().enumerate() {
-                if ch % 2 == 0 {
-                    for i in 0..n {
-                        out[done + i] = sl[i] * gl;
-                    }
-                } else {
-                    for i in 0..n {
-                        out[done + i] = sr[i] * gr;
-                    }
+                let source = if ch % 2 == 0 { &sl[..n] } else { &sr[..n] };
+                let available = n.min(out.len().saturating_sub(done));
+                if available > 0 {
+                    out[done..done + available].copy_from_slice(&source[..available]);
                 }
             }
             done += n;
+        }
+        for v in self.voices.iter_mut().filter(|v| v.active) {
+            v.lanes[LANE_TUNING].advance(frames as u32);
         }
         self.current_frame += frames as u64;
         true
@@ -1827,6 +1635,6 @@ impl Unit for StringInstrumentUnitAdapter {
         let mut r = [0.0f32; 1];
         self.unit.process(&mut l, &mut r);
         self.current_frame += 1;
-        [l[0] * self.voice_gain_l, r[0] * self.voice_gain_r]
+        [l[0], r[0]]
     }
 }

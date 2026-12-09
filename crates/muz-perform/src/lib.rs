@@ -175,7 +175,8 @@ pub fn lower_part_performed_for(
         ..Default::default()
     };
     if let Some(target) = string_target {
-        let _report = string_plan::plan_string_performance(&mut performed, perf, target);
+        string_plan::plan_string_performance(&mut performed, perf, target, spine)
+            .map_err(PerformError::StringPlan)?;
     }
     Ok(performed)
 }
@@ -223,32 +224,37 @@ pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_typ
         }
     };
     let mut out = Vec::new();
+    let mut string_targets = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for track in &ws.topology.tracks {
+        if let (Some(part), Some(node)) = (&track.part_id, track.instrument_node)
+            && let Some(device) = ws.topology.devices.iter().find(|d| d.node_id == node)
+            && let Some(target) = string_target_for_device(device)
+        {
+            let targets = string_targets.entry(part.as_str()).or_default();
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    }
     for (part_id, part) in &ws.parts {
         let perf = ws.part_performance.get(part_id);
-        match lower_part_performed(part, perf, &ws.topology.spine) {
-            Ok(performed) => out.extend(performed.warnings.iter().map(|w| {
-                let at = perf
-                    .and_then(|p| warning_source(w, p))
-                    .unwrap_or_else(|| (target.clone(), ByteSpan::default()));
-                diagnostic(
-                    w.code(),
-                    DiagnosticSeverity::Warning,
-                    at,
-                    part_id,
-                    w.to_string(),
-                )
-            })),
-            Err(e) => {
-                let at = perf
-                    .and_then(|p| e.written_at(p))
-                    .unwrap_or_else(|| (target.clone(), ByteSpan::default()));
-                out.push(diagnostic(
-                    e.code(),
-                    DiagnosticSeverity::Error,
-                    at,
-                    part_id,
-                    e.to_string(),
-                ));
+        let targets = string_targets.get(part_id.as_str());
+        let passes = targets.into_iter().flatten().copied().map(Some)
+            .chain(targets.is_none().then_some(None));
+        for string_target in passes {
+            match lower_part_performed_for(part, perf, &ws.topology.spine, string_target) {
+                Ok(performed) => out.extend(performed.warnings.iter().map(|w| {
+                    let at = perf
+                        .and_then(|p| warning_source(w, p))
+                        .unwrap_or_else(|| (target.clone(), ByteSpan::default()));
+                    diagnostic(w.code(), DiagnosticSeverity::Warning, at, part_id, w.to_string())
+                })),
+                Err(e) => {
+                    let at = perf
+                        .and_then(|p| e.written_at(p))
+                        .unwrap_or_else(|| (target.clone(), ByteSpan::default()));
+                    out.push(diagnostic(e.code(), DiagnosticSeverity::Error, at, part_id, e.to_string()));
+                }
             }
         }
     }
@@ -271,7 +277,8 @@ fn warning_source(
             .get(*scope)
             .and_then(|s| Some((s.file.clone(), *s.item_spans.get(*m)?))),
         PerformWarning::InClause { warning, .. } => warning_source(warning, perf),
-        PerformWarning::ClampedAtStart { tone_id, .. } => {
+        PerformWarning::ClampedAtStart { tone_id, .. }
+        | PerformWarning::StringPlan { tone_id, .. } => {
             perf.source_of(*tone_id).map(|s| (s.file.clone(), s.span))
         }
         PerformWarning::VoiceStolen { tone_id, by, .. } => perf
@@ -538,6 +545,7 @@ pub use gestures::*;
 pub use program::*;
 pub use string_plan::{
     ParsedStringArticulation, PlannedStringNote, StringFamilyId, StringPlanReport,
-    StringPlanTarget, parse_string_technique, plan_string_performance, string_target_for_device,
+    StringPlanRejection, StringPlanTarget, StringPlanWarning, parse_string_technique,
+    plan_string_performance, string_target_for_device,
 };
 pub use table::*;

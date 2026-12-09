@@ -313,8 +313,8 @@ fn a_seek_chases_held_notes_controllers_bend_keyswitch_and_expression() {
                 target: 4.0,
                 duration_frames: 3250
             },
-            note_on(1, 2, 64.0),
             note_on(0, 1, 60.0),
+            note_on(1, 2, 64.0),
             GestureKind::VoiceExpression {
                 voice_slot: 0,
                 param: ParamIdx(7),
@@ -390,7 +390,7 @@ fn the_chase_fits_the_reserved_block_capacity_and_reaches_a_render_from_mid_piec
 }
 
 #[test]
-fn chase_interpolates_first_ramps_from_defaults_and_tracks_per_string_techniques() {
+fn chase_interpolates_lanes_and_preserves_held_tone_identity() {
     use muz_types::{
         BowDirection, StringConstraint, StringLaneTarget, StringStroke, StringTechnique,
         devices::param::synth_string_instrument as sp,
@@ -406,32 +406,72 @@ fn chase_interpolates_first_ramps_from_defaults_and_tracks_per_string_techniques
         string_constraint: StringConstraint::Required(1),
         ..Default::default()
     };
+    let companion = StringTechnique {
+        stroke: Some(StringStroke::Legato),
+        string_constraint: StringConstraint::Required(2),
+        ..bowed_tech
+    };
     let pizz_tech = StringTechnique {
         stroke: Some(StringStroke::LeftHandPizzicato),
         bow_dir: BowDirection::Auto,
         bow_span_id: 0,
-        string_constraint: StringConstraint::Required(2),
+        string_constraint: StringConstraint::Required(1),
         ..Default::default()
     };
     let part = PerformedPart {
-        tones: vec![tone(1, 0.0, 2.0, 62.0), tone(2, 0.0, 2.0, 69.0)],
-        allocations: vec![(0, false), (1, false)],
+        tones: vec![
+            tone(1, 0.0, 1.0, 62.0),
+            tone(2, 0.0, 2.0, 69.0),
+            tone(3, 1.0, 2.0, 62.0),
+        ],
+        allocations: vec![(0, false), (1, false), (0, false)],
         extra_gestures: vec![
             (
                 Seconds(0.0),
-                GestureKind::StringTechniqueSet {
-                    player_id: u16::MAX,
-                    string_idx: Some(1),
-                    technique: bowed_tech,
-                },
+                GestureKind::StringTechniqueSet { tone_id: DefId(2), technique: companion },
             ),
             (
                 Seconds(0.0),
-                GestureKind::StringTechniqueSet {
-                    player_id: u16::MAX,
-                    string_idx: Some(2),
-                    technique: pizz_tech,
+                GestureKind::StringTechniqueSet { tone_id: DefId(1), technique: bowed_tech },
+            ),
+            (
+                Seconds(1.0),
+                GestureKind::StringTechniqueSet { tone_id: DefId(3), technique: pizz_tech },
+            ),
+            (
+                Seconds(0.25),
+                GestureKind::StringBowTurn { tone_id: DefId(1), direction: BowDirection::Up },
+            ),
+            (
+                Seconds(0.0),
+                GestureKind::StringLaneRamp {
+                    target: StringLaneTarget::Tone(DefId(1)),
+                    param: ParamIdx(sp::VIBRATO_DEPTH as u16),
+                    value: 0.0,
+                    duration_frames: 0,
                 },
+            ),
+            (
+                Seconds(0.25),
+                GestureKind::StringLaneRamp {
+                    target: StringLaneTarget::Tone(DefId(1)),
+                    param: ParamIdx(sp::VIBRATO_DEPTH as u16),
+                    value: 40.0,
+                    duration_frames: 500,
+                },
+            ),
+            (
+                Seconds(1.1),
+                GestureKind::StringLaneRamp {
+                    target: StringLaneTarget::Tone(DefId(1)),
+                    param: ParamIdx(sp::VIBRATO_DEPTH as u16),
+                    value: 55.0,
+                    duration_frames: 250,
+                },
+            ),
+            (
+                Seconds(1.15),
+                GestureKind::StringBowTurn { tone_id: DefId(1), direction: BowDirection::Down },
             ),
             // First StringLaneRamp on DYNAMIC (catalogue default 0.62 -> 1.0 over 1000 frames)
             (
@@ -454,24 +494,43 @@ fn chase_interpolates_first_ramps_from_defaults_and_tracks_per_string_techniques
                 },
             ),
         ],
+        string_target: Some(muz_perform::StringPlanTarget::default()),
         ..Default::default()
     };
     schedule.add_part(node, &part);
 
-    let at_500 = schedule.initial_state_at(node, 500);
-    // Both per-string techniques must be restored.
-    let techs: Vec<_> = at_500
-        .iter()
-        .filter_map(|e| match e.kind {
-            GestureKind::StringTechniqueSet {
-                string_idx,
-                technique,
-                ..
-            } => Some((string_idx, technique)),
+    let mut at_500 = Vec::with_capacity(schedule.block_capacity(node, 32));
+    let capacity = at_500.capacity();
+    schedule.append_initial_state(node, 500, &mut at_500);
+    schedule.events_for_block(node, 500, 32, &mut at_500);
+    assert_eq!(at_500.capacity(), capacity);
+    let techs = |events: &[GestureEvent]| {
+        events.iter().filter_map(|e| match e.kind {
+            GestureKind::StringTechniqueSet { tone_id, technique } => Some((tone_id, technique)),
             _ => None,
-        })
-        .collect();
-    assert_eq!(techs, vec![(Some(1), bowed_tech), (Some(2), pizz_tech)]);
+        }).collect::<BTreeMap<_, _>>()
+    };
+    let turned = StringTechnique { bow_dir: BowDirection::Up, ..bowed_tech };
+    let turned_companion = StringTechnique { bow_dir: BowDirection::Up, ..companion };
+    assert_eq!(techs(&at_500), BTreeMap::from([(DefId(1), turned), (DefId(2), turned_companion)]));
+    let note_lanes = |events: &[GestureEvent]| {
+        events.iter().filter_map(|e| match e.kind {
+            GestureKind::StringLaneRamp { target: StringLaneTarget::Tone(id), value, duration_frames, .. } => {
+                Some((id, value, duration_frames))
+            }
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    assert_eq!(note_lanes(&at_500), [(DefId(1), 20.0, 0), (DefId(1), 40.0, 250)]);
+    let first_note = at_500.iter().position(|e| matches!(e.kind, GestureKind::NoteOn { .. })).unwrap();
+    assert_eq!(note_lanes(&at_500[..first_note]), note_lanes(&at_500));
+    assert!(at_500.iter().any(|e| e.kind == note_on(0, 1, 62.0)));
+    assert!(at_500.iter().any(|e| e.kind == note_on(1, 2, 69.0)));
+
+    let reused = schedule.initial_state_at(node, 1250);
+    assert_eq!(techs(&reused), BTreeMap::from([(DefId(2), turned_companion), (DefId(3), pizz_tech)]));
+    assert!(reused.iter().any(|e| e.kind == note_on(0, 3, 62.0)));
+    assert!(note_lanes(&reused).is_empty());
 
     // Halfway through the first DYNAMIC ramp: 0.62 + 0.5 * (1.0 - 0.62) = 0.81 (NOT 1.0!)
     let dyn_now = at_500
@@ -527,40 +586,96 @@ track t = lead -> synth.studio() -> master
         let events = lower_performed_to_gestures(&part, &[], None, &topo.spine, RATE, 0, RATE + 1);
         let tone = &part.tones[0];
         let midpoint = ((tone.release.0 - tone.onset.0) * 0.5 * f64::from(RATE)).round() as u32;
-        let points: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e.kind {
-                GestureKind::VoiceExpression {
+        if target.is_some() {
+            let tuning: Vec<_> = events.iter().filter_map(|event| match event.kind {
+                GestureKind::StringLaneRamp {
+                    target: muz_types::StringLaneTarget::ToneExpression(id),
                     param: ParamIdx(3),
                     value,
-                    ..
-                } => Some((e.sample_offset, value)),
-                _ => None,
-            })
-            .collect();
-        let ramps: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e.kind {
-                GestureKind::VoiceExpressionRamp {
-                    param: ParamIdx(3),
-                    target,
                     duration_frames,
-                    ..
-                } => Some((e.sample_offset, target, duration_frames)),
+                } if id == tone.tone_id => Some((event.sample_offset, value, duration_frames)),
                 _ => None,
-            })
-            .collect();
-        assert_eq!(points.first(), Some(&(0, -2.0)));
-        if target.is_some() {
-            assert!(ramps.contains(&(0, 0.0, midpoint)), "{ramps:?}");
+            }).collect();
+            assert_eq!(tuning[..2], [(0, -2.0, 0), (0, 0.0, midpoint)]);
+            let attack = events.iter().position(|e| matches!(e.kind, GestureKind::NoteOn { .. })).unwrap();
+            assert!(events[..attack].iter().filter(|e| matches!(
+                e.kind, GestureKind::StringLaneRamp { target: muz_types::StringLaneTarget::ToneExpression(_), .. }
+            )).count() >= 2);
         } else {
-            assert!(ramps.is_empty());
-            assert!(
-                points
-                    .iter()
-                    .any(|&(f, v)| f > 0 && f < midpoint && v > -2.0 && v < 0.0)
-            );
+            let points: Vec<_> = events.iter().filter_map(|e| match e.kind {
+                GestureKind::VoiceExpression { param: ParamIdx(3), value, .. } => Some((e.sample_offset, value)),
+                _ => None,
+            }).collect();
+            assert_eq!(points.first(), Some(&(0, -2.0)));
+            assert!(points.iter().any(|&(f, v)| f > 0 && f < midpoint && v > -2.0 && v < 0.0));
             assert!(points.iter().any(|&(f, v)| f >= midpoint && v == 0.0));
         }
     }
+}
+
+#[test]
+fn repeated_placements_keep_distinct_tone_and_voicing_ids_through_string_lowering() {
+    let src = HEAD.replace("form a:2", "form a:2 a:2");
+    let ws = compile_source_str("auto.mz", &src).unwrap();
+    let part = muz_perform::lower_part_performed_for(
+        &ws.parts["lead"],
+        ws.part_performance.get("lead"),
+        &ws.topology.spine,
+        Some(muz_perform::StringPlanTarget::default()),
+    ).unwrap();
+    let authored: Vec<_> = ws.parts["lead"].events.iter().flat_map(|ev| {
+        let muz_score::ScoreEvent::Voicing { voicing_id, tones, .. } = ev;
+        tones.iter().map(|tone| (*voicing_id, tone.id))
+    }).collect();
+    assert_eq!(authored.len(), 4);
+    assert_ne!(authored[0], authored[2]);
+    assert_ne!(authored[1], authored[3]);
+    let mut schedule = GestureSchedule::new(&[], &ws.topology.spine, RATE);
+    let node = NodeId(7);
+    schedule.add_part(node, &part);
+    let at_4500 = schedule.initial_state_at(node, 4500);
+    assert!(at_4500.iter().any(|event| matches!(
+        event.kind,
+        GestureKind::NoteOn { voicing_id, tone_id, .. } if (voicing_id, tone_id) == authored[2]
+    )));
+    assert!(at_4500.iter().any(|event| matches!(
+        event.kind, GestureKind::StringTechniqueSet { tone_id, .. } if tone_id == authored[2].1
+    )));
+}
+
+#[test]
+fn seek_does_not_resurrect_a_stale_glide_on_an_empty_or_reused_slot() {
+    let spine = compile("").topology.spine;
+    let node = NodeId(22);
+    let glide = |predecessor_tone_id, tone_id, pitch| GestureKind::NoteGlide {
+        voice_slot: 0, voicing_id: DefId(100 + tone_id), tone_id: DefId(tone_id),
+        predecessor_tone_id: DefId(predecessor_tone_id), target_pitch_midi: pitch,
+        glide_frames: 10, velocity: 0.75,
+    };
+    let mut schedule = GestureSchedule::new(&[], &spine, RATE);
+    schedule.add_part(node, &PerformedPart {
+        tones: vec![tone(1, 0.0, 0.25, 60.0), tone(2, 0.5, 1.5, 64.0)],
+        allocations: vec![(0, false), (0, false)],
+        extra_gestures: vec![
+            (Seconds(0.3), glide(1, 3, 69.0)),
+            (Seconds(0.8), glide(1, 4, 71.0)),
+            (Seconds(1.0), glide(2, 5, 65.0)),
+        ],
+        ..Default::default()
+    });
+    let held = |at| schedule.initial_state_at(node, at).into_iter().filter_map(|e| {
+        match e.kind {
+            kind @ GestureKind::NoteOn { .. } => Some(kind),
+            _ => None,
+        }
+    }).collect::<Vec<_>>();
+    assert!(held(400).is_empty());
+    assert_eq!(held(900), [note_on(0, 2, 64.0)]);
+    let mut at_glide = schedule.initial_state_at(node, 1000);
+    schedule.events_for_block(node, 1000, 1, &mut at_glide);
+    assert_eq!(
+        at_glide.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        [note_on(0, 2, 64.0), glide(2, 5, 65.0)],
+    );
+    assert_eq!(held(1001), [note_on(0, 5, 65.0)]);
 }

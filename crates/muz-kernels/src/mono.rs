@@ -51,9 +51,10 @@ impl HeldNotes {
     pub(crate) fn route(&mut self, event: GestureKind, rate: u32) -> Option<GestureKind> {
         use GestureKind::*;
         let overlap_glide = overlap_glide_frames(rate);
-        let glide = |n: HeldNote, frames| NoteGlide {
+        let glide = |n: HeldNote, predecessor_tone_id, frames| NoteGlide {
             voice_slot: 0,
             tone_id: DefId(n.tone),
+            predecessor_tone_id,
             voicing_id: DefId(n.voicing),
             target_pitch_midi: n.pitch,
             velocity: n.velocity,
@@ -75,7 +76,7 @@ impl HeldNotes {
                 velocity,
                 ..
             } => {
-                let had_note = self.count > 0;
+                let predecessor = self.current().map(|n| DefId(n.tone));
                 let tied = matches!(event, NoteGlide { .. });
                 let mut expression = [f32::NAN; 8];
                 if let Some(i) = self.notes[..self.count as usize]
@@ -100,10 +101,15 @@ impl HeldNotes {
                 };
                 self.notes[self.count as usize] = note;
                 self.count += 1;
-                Some(match event {
-                    NoteGlide { glide_frames, .. } => glide(note, glide_frames),
-                    _ if had_note => glide(note, overlap_glide),
-                    _ => NoteOn {
+                Some(match (predecessor, event) {
+                    (Some(predecessor), NoteGlide { glide_frames, .. }) => {
+                        glide(note, predecessor, glide_frames)
+                    }
+                    (Some(predecessor), _) => glide(note, predecessor, overlap_glide),
+                    (None, NoteGlide { predecessor_tone_id, glide_frames, .. }) => {
+                        glide(note, predecessor_tone_id, glide_frames)
+                    }
+                    (None, _) => NoteOn {
                         voice_slot: 0,
                         tone_id,
                         voicing_id,
@@ -131,7 +137,7 @@ impl HeldNotes {
                         tone_id,
                         release_velocity,
                     },
-                    |n| glide(*n, overlap_glide),
+                    |n| glide(*n, tone_id, overlap_glide),
                 ))
             }
             VoiceExpression {
