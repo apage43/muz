@@ -108,3 +108,6 @@ fn humanize_accent(pattern, bar_beats = 4beats, downbeat = 1.12, backbeat = 1.04
     { velocity: clamp(n.velocity * scale, 0.05, 1.0) }
   })
 }
+
+// Predicate checking whether a note record carries `tag` in its `tags` list.
+fn has_tag(n, tag) = has(n, "tags") && n.tags != null && n.tags.contains(tag)

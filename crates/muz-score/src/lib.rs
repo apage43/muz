@@ -2529,6 +2529,7 @@ automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
             slur,
             tie: false,
             express: BTreeMap::new(),
+            meta: BTreeMap::new(),
             cc: Vec::new(),
             bend: None,
             ks,

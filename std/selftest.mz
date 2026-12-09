@@ -59,3 +59,41 @@ check _shifted[0].at == 0.25beats, "shift_by must offset note onset via callback
 let _rels = notes(perf.release_notes(note(60, 1beats, velocity = 0.8).gate(1.0), 0.15beats, 0.5))
 check len(_rels) == 1 && _rels[0].at == 1beats, "release_notes must trigger at note sounding end"
 check abs(_rels[0].velocity - 0.4) < 0.001, "release_notes must scale velocity"
+
+// --- collections, tags, metadata, sorting, grouping, strings, velocity & ticks --------
+check [1, 2, 3].contains(2) && ![1, 2, 3].contains(9), "list.contains must test membership"
+check pat.has_tag(_sung[0], "grace") && has_tag(_sung[0], "grace"), "has_tag must match note tags"
+check !has_tag(_sung[1], "grace"), "has_tag must reject absent tags"
+
+let _meta_note = notes(note(c4, 1beats, tags = ["a", "b"], tag = "a", meta = { string: 2, fret: 5, ring: true }))[0]
+check _meta_note.tags == ["b", "a"], "tag must deterministically land last after tags without duplicates"
+check _meta_note.meta.string == 2 && _meta_note.meta.fret == 5 && _meta_note.meta.ring, "note meta must preserve typed fields"
+
+let _clipped = from_notes([
+  { at: 0beats, pitch: c4, dur: 1beats },
+  { at: 0.75beats, pitch: e4, dur: 1beats },
+  { at: 1beats, pitch: g4, dur: 0.25beats }
+], 1beats, clip = true)
+check len(notes(_clipped)) == 2 && span(_clipped) == 1beats, "from_notes clip=true must drop boundary/overflowing notes"
+check notes(_clipped)[1].dur == 0.25beats, "from_notes clip=true must clip duration to span end"
+
+check sort_by(["pear", "apple", "fig"], fn(s) => s) == ["apple", "fig", "pear"], "sort_by must accept string keys"
+let _ge = group_entries([
+  { k: "b", v: 1 },
+  { k: "a", v: 2 },
+  { k: "b", v: 3 }
+], fn(x) => x.k)
+check len(_ge) == 2 && _ge[0].key == "b" && len(_ge[0].items) == 2 && _ge[1].key == "a", "group_entries must preserve keys in first-seen order"
+
+let _ml = """
+  line 1
+    line 2
+"""
+check _ml == "line 1\n  line 2", "triple-quoted string must dedent cleanly"
+let _raw = r#"a\nb "c""#
+check _raw == "a\\nb \"c\"", "raw string must preserve escapes and quotes verbatim"
+
+check abs(clamp_vel(1.35) - 1.0) < 0.0001 && abs(clamp_vel(-0.2) - 0.0) < 0.0001, "clamp_vel must clamp into 0..1"
+check abs(notes(note(c4, 1beats, vel = 0.8).vel_scale(1.5, clamp = true))[0].velocity - 1.0) < 0.0001, "vel_scale must clamp into 0..1"
+check ticks(0.25beats) == 240000, "ticks must return integer ScoreTick count"
+check rand(0.25beats) == rand(ticks(0.25beats)), "rand must accept ScoreTick directly matching ticks()"

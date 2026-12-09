@@ -62,6 +62,7 @@ pub const BUILTINS: &[Sig] = &[
     sig!("reduce", ["_list:list", "_init:any", "_fn:fn"], 3),
     sig!("sort_by", ["_list:list", "_fn:fn"], 2),
     sig!("group_by", ["_list:list", "_fn:fn"], 2),
+    sig!("group_entries", ["_list:list", "_fn:fn"], 2),
     sig!("index_by", ["_list:list", "_fn:fn"], 2),
     sig!("flatten", ["_list:list"], 1),
     sig!("concat", [], 0, rest "any"),
@@ -74,6 +75,8 @@ pub const BUILTINS: &[Sig] = &[
     sig!("any", ["_list:list", "_fn:fn"], 2),
     sig!("all", ["_list:list", "_fn:fn"], 2),
     sig!("find", ["_list:list", "_fn:fn"], 2),
+    sig!("contains", ["_collection:any", "_item:any"], 2),
+    sig!("has_tag", ["_note:record", "_tag:str"], 2),
     sig!("sum", ["_list:list"], 1),
     sig!("join", ["_list:list", "_separator:str"], 1),
     sig!("memo", ["_value:any"], 1),
@@ -86,6 +89,7 @@ pub const BUILTINS: &[Sig] = &[
     sig!("int", ["_value:num"], 1),
     sig!("float", ["_value:num"], 1),
     sig!("num", ["_value:num"], 1),
+    sig!("ticks", ["_time:num"], 1),
     sig!("format", ["_template:str"], 1, rest "any"),
     // Diagnostics and deterministic randomness
     sig!("warn", ["_message:str"], 1),
@@ -96,6 +100,7 @@ pub const BUILTINS: &[Sig] = &[
     sig!("max", ["_a:num", "_b:num"], 2, rest "num"),
     sig!("abs", ["_x:num"], 1),
     sig!("clamp", ["_x:num", "_lo:num", "_hi:num"], 1),
+    sig!("clamp_vel", ["_v:num", "_lo:num", "_hi:num"], 1),
     sig!("sin", ["_x:num"], 1),
     sig!("cos", ["_x:num"], 1),
     sig!("tan", ["_x:num"], 1),
@@ -161,7 +166,7 @@ pub const BUILTINS: &[Sig] = &[
     ),
     // Pattern builders and queries
     sig!("note", ["pitch:pitch", "dur:num", "velocity|vel:num"], 1, named [
-        "gate:num", "tag:str", "articulation:str", "express:record", "slur:any"
+        "gate:num", "tag:str", "tags:list", "articulation:str", "express:record", "meta:record", "slur:any", "clamp:bool"
     ]),
     sig!("rest", ["dur:num"], 0),
     sig!(
@@ -195,7 +200,7 @@ pub const BUILTINS: &[Sig] = &[
     sig!("part_lyrics", ["part|pattern:pattern"], 1),
     sig!("span", ["_pattern:pattern"], 1),
     sig!("notes", ["_pattern:pattern"], 1),
-    sig!("from_notes", ["_notes:list", "span:num"], 1),
+    sig!("from_notes", ["_notes:list", "span:num", "clip:bool"], 1),
     sig!("disjoint", ["_a:pattern", "_b:pattern"], 2),
     sig!(
         "no_notes_in",
@@ -257,6 +262,7 @@ pub const DEVICE_CONSTRUCTORS: &[&str] = &[
 pub const PATTERN_METHODS: &[Sig] = &[
     sig!("gate", ["ratio:num"], 1),
     sig!("express", ["_curves:record"], 0, open),
+    sig!("meta", ["_fields:record"], 0, open),
     sig!("tag", ["_tag:str"], 1),
     sig!("transpose", ["semitones:num"], 1),
     sig!("repeat", ["n:num"], 1),
@@ -264,9 +270,10 @@ pub const PATTERN_METHODS: &[Sig] = &[
     sig!("shift", ["_offset:num"], 1),
     sig!("lane", ["name:str", "curve:curve"], 2),
     sig!("at", ["_offset:num"], 1),
-    sig!("scale_vel", ["_factor:num"], 1),
-    sig!("vel", ["_velocity:num"], 1),
-    sig!("velocity", ["_velocity:num"], 1),
+    sig!("scale_vel", ["_factor:num"], 1, named["clamp:bool"]),
+    sig!("vel_scale", ["_factor:num"], 1, named["clamp:bool"]),
+    sig!("vel", ["_velocity:num"], 1, named["clamp:bool"]),
+    sig!("velocity", ["_velocity:num"], 1, named["clamp:bool"]),
     sig!("map_notes", ["_fn:fn"], 1),
     sig!("flat_map_notes", ["_fn:fn"], 1),
     sig!("filter_notes", ["_fn:fn"], 1),
@@ -303,7 +310,10 @@ pub const PATTERN_FUNCTION_FORMS: &[&str] = &[
     "transpose",
     "repeat",
     "express",
+    "meta",
     "tag",
+    "scale_vel",
+    "vel_scale",
     "map_notes",
     "flat_map_notes",
     "filter_notes",
@@ -369,6 +379,7 @@ pub fn params_of_kind(sig: &Sig, kind: &str) -> Vec<(usize, Vec<&'static str>)> 
 
 fn kind_matches(kind: &str, v: &Value) -> bool {
     match kind {
+        "bool" => matches!(v, Value::Bool(_)),
         "num" => matches!(v, Value::Num { .. } | Value::Bool(_)),
         "str" => matches!(v, Value::Str(_)),
         "list" => matches!(v, Value::List(_)),
@@ -392,6 +403,7 @@ fn kind_matches(kind: &str, v: &Value) -> bool {
 
 fn kind_label(kind: &str) -> &'static str {
     match kind {
+        "bool" => "a bool",
         "num" => "a number",
         "str" => "a string",
         "list" => "a list",
@@ -527,6 +539,7 @@ mod S_eval_tests {
         // One argument of the right kind per required parameter, so the call
         // gets past the signature check and reaches the implementation.
         let sample = |kind: &str| match kind {
+            "bool" => Value::Bool(false),
             "str" | "str_or_record" => Value::Str("a".to_owned()),
             "list" | "sized" | "list_or_record" | "modifiers" => Value::list(Vec::new()),
             "record" => Value::record(BTreeMap::new()),

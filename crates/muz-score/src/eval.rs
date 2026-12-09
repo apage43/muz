@@ -472,6 +472,75 @@ impl CurveVal {
     }
 }
 
+/// Free-form typed user metadata value stored on a note's `meta` record,
+/// distinct from `express` instrument lanes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NoteMetaValue {
+    Null,
+    Bool(bool),
+    Num { value: f64, dim: DimHint },
+    Str(String),
+    List(Vec<NoteMetaValue>),
+    Record(BTreeMap<String, NoteMetaValue>),
+}
+
+impl NoteMetaValue {
+    pub fn from_value(v: &Value, callee: &str, field: &str) -> Result<Self, EvalErrorKind> {
+        match v {
+            Value::Null => Ok(Self::Null),
+            Value::Bool(b) => Ok(Self::Bool(*b)),
+            Value::Num { value, dim } => Ok(Self::Num {
+                value: *value,
+                dim: *dim,
+            }),
+            Value::Str(s) => Ok(Self::Str(s.clone())),
+            Value::List(xs) => xs
+                .iter()
+                .map(|x| Self::from_value(x, callee, field))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Self::List),
+            Value::Record(m) => m
+                .iter()
+                .map(|(k, val)| Ok((k.clone(), Self::from_value(val, callee, field)?)))
+                .collect::<Result<BTreeMap<_, _>, _>>()
+                .map(Self::Record),
+            other => Err(EvalErrorKind::ArgumentType {
+                callee: callee.to_owned(),
+                name: field.to_owned(),
+                expected: "a metadata value (null, bool, number, string, list, or record)",
+                found: other.type_name(),
+            }),
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::Bool(b) => Value::Bool(*b),
+            Self::Num { value, dim } => Value::Num {
+                value: *value,
+                dim: *dim,
+            },
+            Self::Str(s) => Value::Str(s.clone()),
+            Self::List(xs) => Value::list(xs.iter().map(Self::to_value).collect()),
+            Self::Record(m) => {
+                Value::record(m.iter().map(|(k, v)| (k.clone(), v.to_value())).collect())
+            }
+        }
+    }
+}
+
+fn parse_meta_record(
+    rec: &BTreeMap<String, Value>,
+    callee: &str,
+) -> Result<BTreeMap<String, NoteMetaValue>, EvalErrorKind> {
+    let mut out = BTreeMap::new();
+    for (k, v) in rec {
+        out.insert(k.clone(), NoteMetaValue::from_value(v, callee, "meta")?);
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatternNote {
     pub source: Option<muz_types::SourceLocation>,
@@ -489,6 +558,8 @@ pub struct PatternNote {
     pub slur: bool,
     pub tie: bool,
     pub express: BTreeMap<String, ExpressCurve>,
+    /// Free-form typed user metadata (distinct from `express` instrument lanes).
+    pub meta: BTreeMap<String, NoteMetaValue>,
     pub cc: Vec<(u8, f32)>,
     pub bend: Option<f32>,
     pub ks: Option<u8>,
@@ -629,6 +700,12 @@ impl PatternNote {
             expr_rec.insert(k.clone(), val);
         }
         m.insert("express".into(), Value::record(expr_rec));
+        let meta_rec = self
+            .meta
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_value()))
+            .collect();
+        m.insert("meta".into(), Value::record(meta_rec));
         m.insert(
             "cc".into(),
             Value::list(
@@ -688,6 +765,7 @@ impl PatternNote {
             slur: false,
             tie: false,
             express: BTreeMap::new(),
+            meta: BTreeMap::new(),
             cc: Vec::new(),
             bend: None,
             ks: None,
@@ -776,6 +854,10 @@ impl PatternNote {
             )?;
             out.gate = (f as f32).clamp(0.01, 2.0);
         }
+        // `tags` replaces the tag list first (preserving order). When `tag` is
+        // also given, it is applied strictly after `tags` and moved/appended to
+        // the end without duplicates so `tag` deterministically holds last-tag
+        // semantics. Neither `tags` nor `tag` is ever a lyric.
         if let Some(v) = given("tags") {
             let Value::List(xs) = v else {
                 return Err(wrong_kind("tags", "a list of strings", v));
@@ -788,12 +870,12 @@ impl PatternNote {
                 })
                 .collect::<Result<_, _>>()?;
         }
-        // `tag` adds one label; it is never a lyric.
         if let Some(v) = given("tag") {
             let Value::Str(s) = v else {
                 return Err(wrong_kind("tag", "a string", v));
             };
-            if !s.is_empty() && !out.tags.contains(s) {
+            if !s.is_empty() {
+                out.tags.retain(|t| t != s);
                 out.tags.push(s.clone());
             }
         }
@@ -879,6 +961,15 @@ impl PatternNote {
             };
             out.express = parse_express_record(em);
         }
+        if let Some(v) = rec.get("meta") {
+            match v {
+                Value::Null => out.meta.clear(),
+                Value::Record(mm) => {
+                    out.meta = parse_meta_record(mm, callee)?;
+                }
+                other => return Err(wrong_kind("meta", "a record of user metadata", other)),
+            }
+        }
         if let Some(v) = given("cc") {
             let pair = |item: &Value| match item {
                 Value::List(pair) if pair.len() == 2 => {
@@ -926,7 +1017,10 @@ impl PatternNote {
 }
 
 /// Fields a note record may carry (`velocity`/`vel` and `glide_s`/`glide`
-/// are aliases). `tag` is written only: it adds one label to `tags`.
+/// are aliases). `meta` holds free-form typed user metadata distinct from
+/// `express` instrument lanes. `tag` is written only: when combined with
+/// `tags`, `tags` sets the list first and `tag` is deterministically placed
+/// last without duplicates.
 const NOTE_FIELDS: &[&str] = &[
     "articulation",
     "at",
@@ -941,6 +1035,7 @@ const NOTE_FIELDS: &[&str] = &[
     "group",
     "ks",
     "lyric",
+    "meta",
     "pitch",
     "prompt",
     "seed",
@@ -1881,22 +1976,33 @@ impl Evaluator {
     }
 
     /// The `velocity` (0 to 1) and `gate` (0.01 to 2) of `note` or `chord`.
-    /// Values outside those ranges are errors, not clamped.
+    /// Values outside those ranges are errors unless `clamp` is true for velocity.
     fn velocity_and_gate(
         &mut self,
         callee: &str,
         pos: &[Value],
         named: &BTreeMap<String, Value>,
+        clamp_vel: bool,
     ) -> Result<(f32, f32), String> {
+        let vel_range = if clamp_vel {
+            Arg::Ratio(f64::MIN, f64::MAX)
+        } else {
+            Arg::Ratio(0.0, 1.0)
+        };
         let velocity = self.modifier_value(
             callee,
             pos,
             named,
             Some(2),
             &["velocity", "vel"],
-            Arg::Ratio(0.0, 1.0),
+            vel_range,
             0.8,
         )?;
+        let velocity = if clamp_vel {
+            velocity.clamp(0.0, 1.0)
+        } else {
+            velocity
+        };
         let gate = self.modifier_value(
             callee,
             pos,
@@ -3307,13 +3413,36 @@ impl Evaluator {
                     }
                     Ok(Value::Pattern(p_rc))
                 }
+                "meta" => {
+                    let parsed = if let Some(Value::Record(mm)) = pos.first() {
+                        match parse_meta_record(mm, &callee) {
+                            Ok(m) => m,
+                            Err(kind) => return self.fail(kind),
+                        }
+                    } else if !named.is_empty() {
+                        match parse_meta_record(&named, &callee) {
+                            Ok(m) => m,
+                            Err(kind) => return self.fail(kind),
+                        }
+                    } else {
+                        BTreeMap::new()
+                    };
+                    let p = Rc::make_mut(&mut p_rc);
+                    for n in &mut p.notes {
+                        for (k, v) in &parsed {
+                            n.meta.insert(k.clone(), v.clone());
+                        }
+                    }
+                    Ok(Value::Pattern(p_rc))
+                }
                 "tag" => {
                     let p = Rc::make_mut(&mut p_rc);
-                    if let Some(t) = pos.first().and_then(Value::as_str) {
+                    if let Some(t) = pos.first().and_then(Value::as_str)
+                        && !t.is_empty()
+                    {
                         for n in &mut p.notes {
-                            if !n.tags.iter().any(|x| x == t) {
-                                n.tags.push(t.to_owned());
-                            }
+                            n.tags.retain(|x| x != t);
+                            n.tags.push(t.to_owned());
                         }
                     }
                     Ok(Value::Pattern(p_rc))
@@ -3427,7 +3556,7 @@ impl Evaluator {
                     p.span_ticks = (p.span_ticks + delta).max(0);
                     Ok(Value::Pattern(p_rc))
                 }
-                "scale_vel" => {
+                "scale_vel" | "vel_scale" => {
                     let f = self.modifier_value(
                         &callee,
                         &pos,
@@ -3437,22 +3566,70 @@ impl Evaluator {
                         Arg::Ratio(0.0, 100.0),
                         1.0,
                     )? as f32;
+                    let clamp_opt = match named.get("clamp") {
+                        None | Some(Value::Null) => true,
+                        Some(Value::Bool(b)) => *b,
+                        Some(other) => {
+                            return self.fail(EvalErrorKind::ArgumentType {
+                                callee,
+                                name: "clamp".to_owned(),
+                                expected: "a bool",
+                                found: other.type_name(),
+                            });
+                        }
+                    };
                     let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
-                        n.velocity = (n.velocity * f).clamp(0.0, 1.0);
+                        let scaled = f64::from(n.velocity) * f64::from(f);
+                        if clamp_opt {
+                            n.velocity = (scaled as f32).clamp(0.0, 1.0);
+                        } else if !(0.0..=1.0).contains(&scaled) {
+                            return self.fail(EvalErrorKind::ArgumentRange {
+                                callee,
+                                name: "velocity".to_owned(),
+                                value: scaled,
+                                min: 0.0,
+                                max: 1.0,
+                                unit: crate::perf_meta::ArgUnit::Plain,
+                            });
+                        } else {
+                            n.velocity = scaled as f32;
+                        }
                     }
                     Ok(Value::Pattern(p_rc))
                 }
                 "vel" | "velocity" => {
+                    let clamp_opt = match named.get("clamp") {
+                        None | Some(Value::Null) => false,
+                        Some(Value::Bool(b)) => *b,
+                        Some(other) => {
+                            return self.fail(EvalErrorKind::ArgumentType {
+                                callee,
+                                name: "clamp".to_owned(),
+                                expected: "a bool",
+                                found: other.type_name(),
+                            });
+                        }
+                    };
+                    let range = if clamp_opt {
+                        Arg::Ratio(f64::MIN, f64::MAX)
+                    } else {
+                        Arg::Ratio(0.0, 1.0)
+                    };
                     let v = self.modifier_value(
                         &callee,
                         &pos,
                         &named,
                         Some(0),
                         &["velocity"],
-                        Arg::Ratio(0.0, 1.0),
+                        range,
                         0.8,
-                    )? as f32;
+                    )?;
+                    let v = if clamp_opt {
+                        v.clamp(0.0, 1.0) as f32
+                    } else {
+                        v as f32
+                    };
                     let p = Rc::make_mut(&mut p_rc);
                     for n in &mut p.notes {
                         n.velocity = v;
@@ -3950,16 +4127,43 @@ impl Evaluator {
                     (Some(Value::List(xs)), Some(f)) => (xs.clone(), f.clone()),
                     _ => unreachable!("the signature requires a list and a function"),
                 };
-                let mut keyed: Vec<(f64, Value)> = Vec::with_capacity(xs.len());
+                enum SortKey {
+                    Num(f64),
+                    Str(String),
+                }
+                let mut keyed: Vec<(SortKey, Value)> = Vec::with_capacity(xs.len());
+                let mut expect_str: Option<bool> = None;
                 for item in xs.iter() {
                     let key = self.invoke_callback(func.clone(), vec![item.clone()])?;
-                    let Some(k) = key.as_f64() else {
-                        let kind = wrong_type(name, "key", "a number", &key);
-                        return self.fail(kind);
+                    let sk = match (&key, expect_str) {
+                        (Value::Str(s), None | Some(true)) => {
+                            expect_str = Some(true);
+                            SortKey::Str(s.clone())
+                        }
+                        (Value::Str(_), Some(false)) => {
+                            let kind = wrong_type(name, "key", "a number", &key);
+                            return self.fail(kind);
+                        }
+                        (k, None | Some(false)) if k.as_f64().is_some() => {
+                            expect_str = Some(false);
+                            SortKey::Num(k.as_f64().unwrap())
+                        }
+                        (_, Some(true)) => {
+                            let kind = wrong_type(name, "key", "a string", &key);
+                            return self.fail(kind);
+                        }
+                        (_, None | Some(false)) => {
+                            let kind = wrong_type(name, "key", "a number or string", &key);
+                            return self.fail(kind);
+                        }
                     };
-                    keyed.push((k, item.clone()));
+                    keyed.push((sk, item.clone()));
                 }
-                keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+                keyed.sort_by(|a, b| match (&a.0, &b.0) {
+                    (SortKey::Num(x), SortKey::Num(y)) => x.total_cmp(y),
+                    (SortKey::Str(x), SortKey::Str(y)) => x.cmp(y),
+                    _ => std::cmp::Ordering::Equal,
+                });
                 return Ok(Value::list(keyed.into_iter().map(|(_, v)| v).collect()));
             }
             "group_by" => {
@@ -3980,6 +4184,34 @@ impl Evaluator {
                     groups[slot].push(item.clone());
                 }
                 return Ok(Value::list(groups.into_iter().map(Value::list).collect()));
+            }
+            "group_entries" => {
+                let (xs, func) = match (pos.first(), pos.get(1)) {
+                    (Some(Value::List(xs)), Some(f)) => (xs.clone(), f.clone()),
+                    _ => unreachable!("the signature requires a list and a function"),
+                };
+                // Like `group_by`, in first-seen key order, but each group is a
+                // `{ key, items }` record preserving the original typed key value.
+                let mut slots: BTreeMap<String, usize> = BTreeMap::new();
+                let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
+                for item in xs.iter() {
+                    let kv = self.invoke_callback(func.clone(), vec![item.clone()])?;
+                    let slot = *slots.entry(value_to_key(&kv)).or_insert_with(|| {
+                        groups.push((kv.clone(), Vec::new()));
+                        groups.len() - 1
+                    });
+                    groups[slot].1.push(item.clone());
+                }
+                let out = groups
+                    .into_iter()
+                    .map(|(k, items)| {
+                        let mut rec = BTreeMap::new();
+                        rec.insert("key".into(), k);
+                        rec.insert("items".into(), Value::list(items));
+                        Value::record(rec)
+                    })
+                    .collect();
+                return Ok(Value::list(out));
             }
             "index_by" => {
                 let (xs, func) = match (pos.first(), pos.get(1)) {
@@ -4120,6 +4352,43 @@ impl Evaluator {
                 }
                 return Ok(Value::Null);
             }
+            "contains" => {
+                let item = pos.get(1).unwrap_or(&Value::Null);
+                match pos.first() {
+                    Some(Value::List(xs)) => {
+                        return Ok(Value::Bool(xs.iter().any(|x| x.eq_val(item))));
+                    }
+                    Some(Value::Str(s)) => {
+                        let Some(sub) = item.as_str() else {
+                            let kind = wrong_type(name, "item", "a string", item);
+                            return self.fail(kind);
+                        };
+                        return Ok(Value::Bool(s.contains(sub)));
+                    }
+                    Some(other) => {
+                        let kind = wrong_type(name, "collection", "a list or string", other);
+                        return self.fail(kind);
+                    }
+                    None => unreachable!("the signature requires two arguments"),
+                }
+            }
+            "has_tag" => {
+                let (Some(Value::Record(rec)), Some(Value::Str(tag))) = (pos.first(), pos.get(1))
+                else {
+                    unreachable!("the signature requires a note record and a tag string");
+                };
+                match rec.get("tags") {
+                    None | Some(Value::Null) => return Ok(Value::Bool(false)),
+                    Some(Value::List(xs)) => {
+                        let found = xs.iter().any(|v| matches!(v, Value::Str(s) if s == tag));
+                        return Ok(Value::Bool(found));
+                    }
+                    Some(other) => {
+                        let kind = wrong_type(name, "tags", "a list of strings", other);
+                        return self.fail(kind);
+                    }
+                }
+            }
             "memo" => {
                 return Ok(pos.into_iter().next().unwrap_or(Value::Null));
             }
@@ -4197,6 +4466,32 @@ impl Evaluator {
                     magnitude
                 }));
             }
+            // Exact integer `ScoreTick` count as a plain number (for RNG seeds, hashing, etc.).
+            "ticks" => match pos.first() {
+                Some(v @ Value::Num { dim, .. })
+                    if matches!(dim, DimHint::Ticks | DimHint::None) =>
+                {
+                    return Ok(Value::num(v.as_ticks().unwrap_or(0) as f64));
+                }
+                Some(Value::Num { dim, .. }) => {
+                    return self.fail(EvalErrorKind::ArgumentUnit {
+                        callee: name.to_owned(),
+                        name: "time".to_owned(),
+                        expected: "score time (`beats`, `ticks`) or a plain number of beats",
+                        found: dim.label(),
+                    });
+                }
+                Some(other) => {
+                    let kind = wrong_type(
+                        name,
+                        "time",
+                        "score time (`beats`, `ticks`) or a plain number of beats",
+                        other,
+                    );
+                    return self.fail(kind);
+                }
+                None => unreachable!("the signature requires a time argument"),
+            },
             "join" => {
                 let sep = pos.get(1).and_then(Value::as_str).unwrap_or("");
                 let parts: Vec<String> = match pos.first() {
@@ -4226,7 +4521,16 @@ impl Evaluator {
                 for v in &pos {
                     let word = match v {
                         // `+ 0.0` folds `-0.0` into `0.0` so equal keys hash alike.
-                        Value::Num { value, .. } if value.is_finite() => (*value + 0.0).to_bits(),
+                        // `ScoreTick` values round to exact integer ticks so `rand(n.at)`
+                        // matches `rand(ticks(n.at))` identically.
+                        Value::Num { value, dim } if value.is_finite() => {
+                            let n = if *dim == DimHint::Ticks {
+                                value.round()
+                            } else {
+                                *value
+                            };
+                            (n + 0.0).to_bits()
+                        }
                         Value::Bool(b) => u64::from(*b),
                         Value::Str(text) => text.bytes().fold(0xCBF2_9CE4_8422_2325_u64, |h, b| {
                             (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3)
@@ -4326,6 +4630,37 @@ impl Evaluator {
                 if lo > hi || lo.is_nan() || hi.is_nan() {
                     return self.fail(EvalErrorKind::ClampBounds { lo, hi });
                 }
+                return Ok(Value::Num {
+                    value: x.clamp(lo, hi),
+                    dim,
+                });
+            }
+            "clamp_vel" => {
+                for (i, v) in pos.iter().enumerate() {
+                    if let Value::Num { dim, .. } = v
+                        && !matches!(dim, DimHint::None | DimHint::Ratio)
+                    {
+                        return self.fail(EvalErrorKind::ArgumentUnit {
+                            callee: name.to_owned(),
+                            name: format!("argument {}", i + 1),
+                            expected: "a ratio (`%`) or a plain number",
+                            found: dim.label(),
+                        });
+                    }
+                }
+                let x = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
+                let lo = pos.get(1).and_then(Value::as_f64).unwrap_or(0.0);
+                let hi = pos.get(2).and_then(Value::as_f64).unwrap_or(1.0);
+                if lo > hi || lo.is_nan() || hi.is_nan() {
+                    return self.fail(EvalErrorKind::ClampBounds { lo, hi });
+                }
+                let lo = lo.clamp(0.0, 1.0);
+                let hi = hi.clamp(0.0, 1.0);
+                let dim = if matches!(val_dim(pos.first()), DimHint::Ratio) {
+                    DimHint::Ratio
+                } else {
+                    DimHint::None
+                };
                 return Ok(Value::Num {
                     value: x.clamp(lo, hi),
                     dim,
@@ -4841,12 +5176,42 @@ impl Evaluator {
                     None => 60.0,
                 };
                 let dur_ticks = self.duration_arg(name, &pos, &named, 1, true)?;
-                let (vel, gate) = self.velocity_and_gate(name, &pos, &named)?;
+                let clamp_vel = match named.get("clamp") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(other) => {
+                        return self.fail(wrong_type(name, "clamp", "a bool", other));
+                    }
+                };
+                let (vel, gate) = self.velocity_and_gate(name, &pos, &named, clamp_vel)?;
+                let mut tags = Vec::new();
+                if let Some(v) = named.get("tags").filter(|v| !matches!(v, Value::Null)) {
+                    let Value::List(xs) = v else {
+                        return self.fail(wrong_type(name, "tags", "a list of strings", v));
+                    };
+                    for x in xs.iter() {
+                        match x {
+                            Value::Str(s) => tags.push(s.clone()),
+                            other => {
+                                return self.fail(wrong_type(
+                                    name,
+                                    "tags",
+                                    "a list of strings",
+                                    other,
+                                ));
+                            }
+                        }
+                    }
+                }
                 let tag = named
                     .get("tag")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
+                if !tag.is_empty() {
+                    tags.retain(|t| t != &tag);
+                    tags.push(tag);
+                }
                 let articulation = named
                     .get("articulation")
                     .and_then(Value::as_str)
@@ -4859,10 +5224,20 @@ impl Evaluator {
                         _ => None,
                     })
                     .unwrap_or_default();
-                let tags = if tag.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![tag.clone()]
+                let meta = match named.get("meta") {
+                    None | Some(Value::Null) => BTreeMap::new(),
+                    Some(Value::Record(r)) => match parse_meta_record(r, name) {
+                        Ok(m) => m,
+                        Err(kind) => return self.fail(kind),
+                    },
+                    Some(other) => {
+                        return self.fail(wrong_type(
+                            name,
+                            "meta",
+                            "a record of user metadata",
+                            other,
+                        ));
+                    }
                 };
                 // A slurred note continues the note before it without a new attack.
                 let slur = match named.get("slur") {
@@ -4888,6 +5263,7 @@ impl Evaluator {
                         slur,
                         tie: false,
                         express,
+                        meta,
                         cc: Vec::new(),
                         bend: None,
                         ks: None,
@@ -4921,7 +5297,7 @@ impl Evaluator {
                     }
                 }
                 let dur_ticks = self.duration_arg(name, &pos, &named, 1, true)?;
-                let (vel, gate) = self.velocity_and_gate(name, &pos, &named)?;
+                let (vel, gate) = self.velocity_and_gate(name, &pos, &named, false)?;
                 let vg = self.alloc_group();
                 let notes = pitches
                     .into_iter()
@@ -4939,6 +5315,7 @@ impl Evaluator {
                         slur: false,
                         tie: false,
                         express: BTreeMap::new(),
+                        meta: BTreeMap::new(),
                         cc: Vec::new(),
                         bend: None,
                         ks: None,
@@ -5097,6 +5474,7 @@ impl Evaluator {
                                 slur: false,
                                 tie: false,
                                 express: BTreeMap::new(),
+                                meta: BTreeMap::new(),
                                 cc: Vec::new(),
                                 bend: None,
                                 ks: None,
@@ -5512,9 +5890,28 @@ impl Evaluator {
             }
             "from_notes" => {
                 let mut notes = Vec::new();
-                // Notes that shared a group (a chord) share a fresh one, so
-                // `from_notes(notes(p), ...)` keeps chords together for `strum`.
-                let mut groups: BTreeMap<u64, u64> = BTreeMap::new();
+                // Notes that shared a group, onset, and duration (a chord) share a fresh
+                // voicing group so `from_notes(notes(p), ...)` keeps chords together for
+                // `strum`. Notes inheriting a template `group` via `merge(proto, ...)` with
+                // different durations (or onsets) receive distinct groups so longer sustains
+                // are never silently truncated when lowered into single-duration voicings.
+                let mut groups: BTreeMap<(u64, i64, i64), u64> = BTreeMap::new();
+                let explicit_span = pos
+                    .get(1)
+                    .or_else(|| named.get("span"))
+                    .filter(|v| !matches!(v, Value::Null))
+                    .and_then(Value::as_ticks);
+                let clip = match pos
+                    .get(2)
+                    .or_else(|| named.get("clip"))
+                    .filter(|v| !matches!(v, Value::Null))
+                {
+                    None => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(other) => {
+                        return self.fail(wrong_type(name, "clip", "a bool", other));
+                    }
+                };
                 if let Some(Value::List(xs)) = pos.first() {
                     for x in xs.iter() {
                         let Value::Record(rec) = x else {
@@ -5525,13 +5922,30 @@ impl Evaluator {
                             Ok(n) => n,
                             Err(kind) => return self.fail(kind),
                         };
+                        if clip && let Some(limit) = explicit_span {
+                            let limit = limit.max(0);
+                            if n.at_ticks >= limit {
+                                continue;
+                            }
+                            if n.at_ticks < 0 {
+                                let end = n.at_ticks + n.dur_ticks;
+                                if end <= 0 {
+                                    continue;
+                                }
+                                n.at_ticks = 0;
+                                n.dur_ticks = end.min(limit).max(1);
+                            } else if n.at_ticks + n.dur_ticks > limit {
+                                n.dur_ticks = (limit - n.at_ticks).max(1);
+                            }
+                        }
                         let written = rec.get("group").is_some_and(|g| !matches!(g, Value::Null));
                         n.voicing_group = if written && n.voicing_group != 0 {
-                            match groups.get(&n.voicing_group) {
+                            let key = (n.voicing_group, n.at_ticks, n.dur_ticks);
+                            match groups.get(&key) {
                                 Some(g) => *g,
                                 None => {
                                     let fresh = self.alloc_group();
-                                    groups.insert(n.voicing_group, fresh);
+                                    groups.insert(key, fresh);
                                     fresh
                                 }
                             }
@@ -5544,17 +5958,15 @@ impl Evaluator {
                 notes.sort_by_key(|n| n.at_ticks);
                 let mut p = PatternVal {
                     notes,
-                    span_ticks: pos
-                        .get(1)
-                        .or_else(|| named.get("span"))
-                        .and_then(Value::as_ticks)
-                        .unwrap_or(0),
+                    span_ticks: explicit_span.map(|s| s.max(0)).unwrap_or(0),
                     gestures: Vec::new(),
                     modifiers: Vec::new(),
                     scopes: Vec::new(),
                     notation: Default::default(),
                 };
-                p.recompute_span();
+                if !(clip && explicit_span.is_some()) {
+                    p.recompute_span();
+                }
                 return Ok(Value::pattern(p));
             }
             "disjoint" => {
@@ -7386,6 +7798,7 @@ impl Evaluator {
                                             slur: in_slur,
                                             tie: false,
                                             express: BTreeMap::new(),
+                                            meta: BTreeMap::new(),
                                             cc: Vec::new(),
                                             bend: None,
                                             ks: None,
@@ -7746,6 +8159,7 @@ impl Evaluator {
                                 slur: false,
                                 tie: false,
                                 express: BTreeMap::new(),
+                                meta: BTreeMap::new(),
                                 cc: Vec::new(),
                                 bend: None,
                                 ks: None,
@@ -8035,14 +8449,22 @@ impl Evaluator {
                                 continue;
                             };
                             match (lower.as_str(), &v) {
-                                ("harm" | "harmonic", Value::Num { value, dim: DimHint::Semitones })
-                                    if value.is_finite() =>
-                                {
+                                (
+                                    "harm" | "harmonic",
+                                    Value::Num {
+                                        value,
+                                        dim: DimHint::Semitones,
+                                    },
+                                ) if value.is_finite() => {
                                     format!("harm({}st)", value.round() as i32)
                                 }
-                                ("harm" | "harmonic", Value::Num { value, dim: DimHint::None })
-                                    if value.is_finite() =>
-                                {
+                                (
+                                    "harm" | "harmonic",
+                                    Value::Num {
+                                        value,
+                                        dim: DimHint::None,
+                                    },
+                                ) if value.is_finite() => {
                                     format!("harm({})", value.round() as i32)
                                 }
                                 ("ricochet", Value::Num { value, .. }) if value.is_finite() => {
@@ -8060,9 +8482,13 @@ impl Evaluator {
                                         format!("sordino({value})")
                                     }
                                 }
-                                (_, Value::Num { value, dim: DimHint::Semitones })
-                                    if value.is_finite() =>
-                                {
+                                (
+                                    _,
+                                    Value::Num {
+                                        value,
+                                        dim: DimHint::Semitones,
+                                    },
+                                ) if value.is_finite() => {
                                     format!("{lower}({}st)", value.round() as i32)
                                 }
                                 (_, Value::Num { value, .. }) if value.is_finite() => {
@@ -8081,7 +8507,11 @@ impl Evaluator {
                                         .unwrap_or("articulation");
                                     frame.bind(
                                         a.value.span,
-                                        wrong(canon, "a numeric or string argument", value_kind(&v)),
+                                        wrong(
+                                            canon,
+                                            "a numeric or string argument",
+                                            value_kind(&v),
+                                        ),
                                     )?;
                                     continue;
                                 }
@@ -8188,6 +8618,7 @@ impl Evaluator {
                 slur: in_slur || ann.slur,
                 tie: false,
                 express: BTreeMap::new(),
+                meta: BTreeMap::new(),
                 cc: ann.cc.clone(),
                 bend: ann.bend,
                 ks: ann.ks,

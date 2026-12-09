@@ -314,13 +314,21 @@ impl<'a> Parser<'a> {
 
     fn push_token(&mut self, kind: SyntaxKind, start: usize, end: usize) -> SyntaxToken {
         if kind == SyntaxKind::StringLit && !string_lit_terminated(&self.src[start..end]) {
+            let text = &self.src[start..end];
+            let msg = if text.starts_with("\"\"\"") {
+                "unterminated multi-line string literal; close it with `\"\"\"`"
+            } else if raw_string_hashes(text).is_some() {
+                "unterminated raw string literal"
+            } else {
+                "unterminated string literal; close it with `\"` before the end of the line"
+            };
             self.error(
                 DiagCode::E0130,
                 ByteSpan {
                     start: start as u32,
                     end: end as u32,
                 },
-                "unterminated string literal; close it with `\"` before the end of the line",
+                msg,
             );
         }
         let tok = SyntaxToken {
@@ -568,6 +576,51 @@ impl<'a> Parser<'a> {
         }
         if rem.starts_with("||") {
             return Some((SyntaxKind::PipePipe, "||", start, start + 2));
+        }
+
+        // Raw string literal: `r"..."`, `r#"..."#`, `r##"..."##`, etc.
+        // May span lines; no escape sequences or dedent are processed.
+        if bytes[0] == b'r' {
+            let mut hashes = 0usize;
+            while 1 + hashes < bytes.len() && bytes[1 + hashes] == b'#' {
+                hashes += 1;
+            }
+            if bytes.get(1 + hashes) == Some(&b'"') {
+                let mut i = 1 + hashes + 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"'
+                        && i + 1 + hashes <= bytes.len()
+                        && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+                    {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    i += 1;
+                }
+                return Some((SyntaxKind::StringLit, &rem[..i], start, start + i));
+            }
+        }
+
+        // Triple-quoted multi-line string literal: `"""..."""`.
+        // May span lines; supports standard escapes and dedents block literals.
+        if rem.starts_with("\"\"\"") {
+            let mut i = 3;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if i + 3 <= bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
+                    // Allow up to 2 trailing literal quotes immediately before the closing `"""`.
+                    let mut extra = 0usize;
+                    while extra < 2 && i + 3 + extra < bytes.len() && bytes[i + 3 + extra] == b'"' {
+                        extra += 1;
+                    }
+                    i += extra + 3;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            return Some((SyntaxKind::StringLit, &rem[..i], start, start + i));
         }
 
         // String literal. A string cannot span lines: an unterminated literal ends at the end
@@ -5526,9 +5579,49 @@ fn dynamic_velocity(name: &str) -> Option<f32> {
     }
 }
 
-/// True when a lexed string token ends with its closing (unescaped) quote.
+/// If `text` begins with a raw string opener (`r"`, `r#"`, `r##"`, ...), returns the number
+/// of `#` characters in the delimiter.
+fn raw_string_hashes(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'r') {
+        return None;
+    }
+    let mut hashes = 0usize;
+    while 1 + hashes < bytes.len() && bytes[1 + hashes] == b'#' {
+        hashes += 1;
+    }
+    (bytes.get(1 + hashes) == Some(&b'"')).then_some(hashes)
+}
+
+/// True when a lexed string token ends with its closing delimiter.
 fn string_lit_terminated(text: &str) -> bool {
     let bytes = text.as_bytes();
+    if let Some(hashes) = raw_string_hashes(text) {
+        let open_len = 1 + hashes + 1;
+        let close_len = 1 + hashes;
+        if bytes.len() < open_len + close_len {
+            return false;
+        }
+        let close_start = bytes.len() - close_len;
+        return bytes[close_start] == b'"' && bytes[close_start + 1..].iter().all(|&b| b == b'#');
+    }
+    if text.starts_with("\"\"\"") {
+        let mut i = 3;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+            } else if i + 3 <= bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
+                let mut extra = 0usize;
+                while extra < 2 && i + 3 + extra < bytes.len() && bytes[i + 3 + extra] == b'"' {
+                    extra += 1;
+                }
+                return i + extra + 3 == bytes.len();
+            } else {
+                i += 1;
+            }
+        }
+        return false;
+    }
     let mut i = 1;
     while i < bytes.len() {
         match bytes[i] {
@@ -5540,13 +5633,8 @@ fn string_lit_terminated(text: &str) -> bool {
     false
 }
 
-fn unquote_string(raw: &str) -> String {
-    let body = raw.strip_prefix('"').unwrap_or(raw);
-    let inner = if string_lit_terminated(raw) {
-        body.strip_suffix('"').unwrap_or(body)
-    } else {
-        body
-    };
+/// Unescapes standard `.mz` string escapes (`\n`, `\r`, `\t`, `\"`, `\\`).
+fn decode_string_escapes(inner: &str) -> String {
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
@@ -5568,6 +5656,82 @@ fn unquote_string(raw: &str) -> String {
         }
     }
     out
+}
+
+/// Strips the opening newline, closing-delimiter indentation line, and shared leading
+/// indentation from a triple-quoted block string before escape decoding.
+fn dedent_triple_quoted(inner: &str) -> String {
+    let normalized;
+    let body = if inner.contains("\r\n") {
+        normalized = inner.replace("\r\n", "\n");
+        normalized.as_str()
+    } else {
+        inner
+    };
+    let Some(mut body) = body.strip_prefix('\n') else {
+        return body.to_owned();
+    };
+    if let Some((before_last, after_last)) = body.rsplit_once('\n') {
+        if after_last.bytes().all(|b| b == b' ' || b == b'\t') {
+            body = before_last;
+        }
+    } else if body.bytes().all(|b| b == b' ' || b == b'\t') {
+        return String::new();
+    }
+    let min_indent = body
+        .split('\n')
+        .filter(|line| !line.bytes().all(|b| b == b' ' || b == b'\t'))
+        .map(|line| {
+            line.bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count()
+        })
+        .min()
+        .unwrap_or(0);
+    if min_indent == 0 {
+        return body.to_owned();
+    }
+    let mut out = String::with_capacity(body.len());
+    for (idx, line) in body.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if line.bytes().all(|b| b == b' ' || b == b'\t') {
+            // Blank lines stay empty instead of keeping stray spaces.
+        } else {
+            out.push_str(&line[min_indent.min(line.len())..]);
+        }
+    }
+    out
+}
+
+fn unquote_string(raw: &str) -> String {
+    if let Some(hashes) = raw_string_hashes(raw) {
+        let open_len = 1 + hashes + 1;
+        let close_len = 1 + hashes;
+        let end = if string_lit_terminated(raw) {
+            raw.len() - close_len
+        } else {
+            raw.len()
+        };
+        return raw[open_len..end].to_owned();
+    }
+    if let Some(rest) = raw.strip_prefix("\"\"\"") {
+        let inner = if string_lit_terminated(raw) {
+            rest.strip_suffix("\"\"\"").unwrap_or(rest)
+        } else {
+            rest
+        };
+        let dedented = dedent_triple_quoted(inner);
+        return decode_string_escapes(&dedented);
+    }
+    let body = raw.strip_prefix('"').unwrap_or(raw);
+    let inner = if string_lit_terminated(raw) {
+        body.strip_suffix('"').unwrap_or(body)
+    } else {
+        body
+    };
+    decode_string_escapes(inner)
 }
 
 fn unwrap_fx_list(expr: Expr) -> Vec<Expr> {
