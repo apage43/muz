@@ -917,19 +917,35 @@ pub fn plan_string_performance(
     Ok(report)
 }
 
-fn find_vibrato_modifier(modifiers: &[PerformModifier]) -> Option<(f64, f64, f64)> {
-    fn extract(m: &PerformModifier) -> Option<(f64, f64, f64)> {
+fn find_vibrato_modifier_for_tone(
+    modifiers: &[PerformModifier],
+    meta: Option<&TonePerformanceMeta>,
+) -> Option<(f64, f64, f64)> {
+    fn extract(
+        m: &PerformModifier,
+        meta: Option<&TonePerformanceMeta>,
+    ) -> Option<(f64, f64, f64)> {
         match m {
             PerformModifier::Vibrato {
                 rate_hz,
                 depth_cents,
                 delay_s,
             } => Some((*rate_hz, *depth_cents, *delay_s)),
-            PerformModifier::Filtered { modifier, .. } => extract(modifier),
+            PerformModifier::Filtered {
+                modifier,
+                except,
+                only,
+            } => {
+                if crate::program::tone_passes_filter(meta, except, only) {
+                    extract(modifier, meta)
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
-    modifiers.iter().rev().find_map(extract)
+    modifiers.iter().rev().find_map(|m| extract(m, meta))
 }
 
 fn emit_unified_string_vibrato(
@@ -938,32 +954,30 @@ fn emit_unified_string_vibrato(
     planned: &[PlannedStringNote],
     lifetimes: &[Lifetime],
 ) {
-    let part_vib = find_vibrato_modifier(&perf.modifiers);
-    let mut tone_scope_vib: BTreeMap<DefId, (f64, f64, f64)> = BTreeMap::new();
+    let mut tone_scope_idx: BTreeMap<DefId, usize> = BTreeMap::new();
     for (idx, scope) in perf.scopes.iter().enumerate() {
-        let mut cur = Some(idx);
-        let mut vib = None;
-        while let Some(s_idx) = cur {
-            let s = &perf.scopes[s_idx];
-            if let Some(found) = find_vibrato_modifier(&s.modifiers) {
-                vib = Some(found);
-            }
-            cur = s.parent;
+        for &tid in &scope.tones {
+            tone_scope_idx.insert(tid, idx);
         }
-        if let Some(vib) = vib {
-            for &tid in &scope.tones {
-                tone_scope_vib.insert(tid, vib);
-            }
-        }
-    }
-    if part_vib.is_none() && tone_scope_vib.is_empty() {
-        return;
     }
 
     for ((tone, plan), lifetime) in performed.tones.iter().zip(planned).zip(lifetimes) {
-        let Some((rate_hz, depth_cents, delay_s)) =
-            tone_scope_vib.get(&tone.tone_id).copied().or(part_vib)
-        else {
+        let meta = perf.tone_meta.get(&tone.tone_id);
+        let mut vib = None;
+        if let Some(&start_idx) = tone_scope_idx.get(&tone.tone_id) {
+            let mut cur = Some(start_idx);
+            while let Some(s_idx) = cur {
+                let s = &perf.scopes[s_idx];
+                if let Some(found) = find_vibrato_modifier_for_tone(&s.modifiers, meta) {
+                    vib = Some(found);
+                }
+                cur = s.parent;
+            }
+        }
+        if let Some(found) = find_vibrato_modifier_for_tone(&perf.modifiers, meta) {
+            vib = Some(found);
+        }
+        let Some((rate_hz, depth_cents, delay_s)) = vib else {
             continue;
         };
         if plan.technique.vibrato_mode == StringVibratoMode::Senza {

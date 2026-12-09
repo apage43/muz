@@ -1894,7 +1894,7 @@ fn tone_matches_class(meta: Option<&TonePerformanceMeta>, class: &str) -> bool {
 }
 
 /// Whether a tone passes a [`PerformModifier::Filtered`] `except` / `only` predicate.
-fn tone_passes_filter(
+pub(crate) fn tone_passes_filter(
     meta: Option<&TonePerformanceMeta>,
     except: &[String],
     only: &[String],

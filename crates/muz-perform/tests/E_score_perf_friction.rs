@@ -7,10 +7,11 @@
 #![allow(non_snake_case)]
 
 use muz_perform::{
-    PerformWarning, lower_part_performed, lower_performed_to_gestures, performance_diagnostics,
+    PerformWarning, StringFamilyId, StringPlanTarget, lower_part_performed,
+    lower_part_performed_for, lower_performed_to_gestures, performance_diagnostics,
 };
 use muz_score::{compile_source_str, compile_target};
-use muz_types::GestureKind;
+use muz_types::{GestureKind, ParamIdx, StringLaneTarget};
 
 fn compile_ok(src: &str) -> muz_score::CompiledWorkspace {
     compile_source_str("test.mz", src).unwrap_or_else(|diags| panic!("compile failed: {diags:#?}"))
@@ -321,3 +322,65 @@ part lead in a : Poly {
         off.sample_offset
     );
 }
+
+#[test]
+fn string_plan_respects_per_tone_filtered_vibrato_except_and_only() {
+    use muz_types::devices::param::synth_string_instrument as p;
+    let src = r#"
+piece string_vib_filter
+meter 4/4
+tempo 120bpm
+form a:1
+let slow = score { | g4:q r:q r:h | }.tag("slow_vib")
+let fast = score { | r:q a4:q r:h | }.tag("fast_vib")
+let plain = score { | r:h b4:q r:q | }.tag("no_vib")
+part vln : Poly with vibrato(rate = 4.5Hz, depth = 18c, delay = 100ms, only = "slow_vib"), vibrato(rate = 6.5Hz, depth = 30c, delay = 100ms, only = "fast_vib"), vibrato(rate = 5.0Hz, depth = 22c, delay = 100ms, except = ["slow_vib", "fast_vib", "no_vib"])
+part vln in a : Poly = stack([slow, fast, plain])
+"#;
+    let ws = compile_ok(src);
+    let target = StringPlanTarget {
+        family: StringFamilyId::Violin,
+        players: 1,
+        low_extension: false,
+    };
+    let perf = lower_part_performed_for(
+        &ws.parts["vln"],
+        ws.part_performance.get("vln"),
+        &ws.topology.spine,
+        Some(target),
+    )
+    .unwrap();
+    assert!(
+        !perf
+            .warnings
+            .iter()
+            .any(|w| matches!(w.cause(), PerformWarning::StackedVibrato { .. })),
+        "disjoint filtered vibratos on string part must not warn W0370: {:?}",
+        perf.warnings
+    );
+
+    let rate_for_pitch = |midi: f64| -> Option<f32> {
+        let tone = perf
+            .tones
+            .iter()
+            .find(|t| (t.pitch_midi - midi).abs() < 1e-6)
+            .expect("tone");
+        perf.extra_gestures.iter().find_map(|&(_, kind)| match kind {
+            GestureKind::StringLaneRamp {
+                target: StringLaneTarget::Tone(tid),
+                param,
+                value,
+                ..
+            } if tid == tone.tone_id && param == ParamIdx(p::VIBRATO_RATE as u16) => Some(value),
+            _ => None,
+        })
+    };
+    assert_eq!(rate_for_pitch(67.0), Some(4.5), "slow_vib note gets 4.5 Hz");
+    assert_eq!(rate_for_pitch(69.0), Some(6.5), "fast_vib note gets 6.5 Hz");
+    assert_eq!(
+        rate_for_pitch(71.0),
+        None,
+        "no_vib exempted note must emit zero vibrato rate ramps"
+    );
+}
+
