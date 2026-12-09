@@ -624,7 +624,10 @@ fn build_kernel(instance: &DeviceInstanceSpec, sample_rate: u32) -> Result<Built
                 let mut k = SampleZoneKernel::with_voice_mode(
                     id,
                     sample_rate,
-                    zones.iter().cloned().map(|z| (z, 0.)),
+                    zones.iter().cloned().map(|z| {
+                        let pan = z.pan;
+                        (z, pan)
+                    }),
                     instance.voice_mode.clone(),
                 )
                 .map_err(|(zone, err)| KernelError::ZoneLoad {

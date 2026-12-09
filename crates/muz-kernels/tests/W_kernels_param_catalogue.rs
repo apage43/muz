@@ -45,6 +45,8 @@ fn context(type_id: &str, param: &str) -> Vec<(&'static str, f32)> {
         ("fx.transient", "fast_ms" | "slow_ms" | "mix") => {
             vec![("attack", 12.), ("sustain", -12.)]
         }
+        // Band-limited detector at default 1 kHz needs in-band energy to reach the -6 dB ceiling.
+        ("fx.dynamic_eq", "max_cut_db") => vec![("frequency_hz", 220.)],
         // Hold, release and ratio act once the loud burst gives way to the -6 dB one.
         ("fx.gate", "ratio" | "hold_ms" | "release_ms") => vec![("threshold_db", -3.)],
         _ => vec![],

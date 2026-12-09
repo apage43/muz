@@ -1672,6 +1672,8 @@ mod schema {
         pub path: String,
         #[serde(default)]
         pub gain_db: f32,
+        #[serde(default)]
+        pub pan: f32,
         #[serde(default = "default_root_midi")]
         pub root_midi: f64,
         #[serde(default)]
@@ -1707,6 +1709,7 @@ mod schema {
             Self {
                 path: String::new(),
                 gain_db: 0.0,
+                pan: 0.0,
                 root_midi: default_root_midi(),
                 lokey: 0,
                 hikey: default_midi_hi(),

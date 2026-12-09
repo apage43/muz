@@ -404,7 +404,14 @@ impl SampleZoneKernel {
         self.0.unit.unanswered.clone()
     }
     pub fn new(id: NodeId, rate: u32, zones: Vec<SampleZoneSpec>) -> io::Result<Self> {
-        Self::with_pans(id, rate, zones.into_iter().map(|z| (z, 0.)))
+        Self::with_pans(
+            id,
+            rate,
+            zones.into_iter().map(|z| {
+                let pan = z.pan;
+                (z, pan)
+            }),
+        )
     }
     /// Pan is normalized from -1 (left) to 1 (right).
     pub fn with_pans(
@@ -753,7 +760,7 @@ impl Unit for Zones {
     }
     fn tick(&mut self, p: &[f32], rate: f32, _: [f32; 2]) -> [f32; 2] {
         let mut out = [0.; 2];
-        let attack = 1. / (p[sampler_zones::ATTACK_MS].clamp(0., 500.) * rate / 1000.).max(1.);
+        let attack = 1. / (p[sampler_zones::ATTACK_MS].clamp(0., 10000.) * rate / 1000.).max(1.);
         let tracking = p[sampler_zones::VELOCITY_TRACK].clamp(0., 2.);
         for &i in &self.timeline {
             let z = &self.zones[i];
@@ -892,6 +899,7 @@ mod tests {
             hivel: 127,
             root_midi: 60.0,
             gain_db: 0.0,
+            pan: 0.0,
             offset_s: 0.0,
             end_s: None,
             loop_bounds_s: None,

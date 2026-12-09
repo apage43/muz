@@ -178,6 +178,7 @@ pub fn param_names(type_id: &str, param: &str) -> &'static [(&'static str, f32)]
         ("standard", 1.0),
         ("hq", 2.0),
     ];
+    const DETECT_MODE: &[(&str, f32)] = &[("band", 0.0), ("broadband", 1.0)];
     match (type_id, param) {
         ("synth.studio" | "sampler.clean_strat" | "vocal.synth", "waveform") => WAVEFORM,
         ("synth.studio" | "sampler.clean_strat" | "vocal.synth", "filter_mode") => FILTER,
@@ -187,6 +188,7 @@ pub fn param_names(type_id: &str, param: &str) -> &'static [(&'static str, f32)]
         ("fx.eq", "mode") => EQ,
         // The dynamic EQ has no notch.
         ("fx.dynamic_eq", "mode") => &EQ[..6],
+        ("fx.dynamic_eq", "detect_mode") => DETECT_MODE,
         ("fx.drive", "mode") => DRIVE,
         ("fx.morph_filter", "preset") => MORPH,
         _ => &[],

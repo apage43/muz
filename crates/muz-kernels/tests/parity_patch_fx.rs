@@ -1726,7 +1726,7 @@ fn stutter_slice_shrink_keeps_the_initial_capture_onset() {
 #[test]
 fn dynamic_eq_follows_linear_broadband_peak_into_the_soft_knee() {
     let mut d = instance("fx.dynamic_eq");
-    parameters(&mut d, &[(2, -18.), (3, 4.), (5, 1.)]);
+    parameters(&mut d, &[(2, -18.), (3, 4.), (5, 1.), (8, 1.)]);
     let mut k = instantiate_kernel(&d, RATE).unwrap();
     let attack = (-1. / (0.001 * f64::from(RATE))).exp();
     let key = [(10f64.powf(-18. / 20.) / (1. - attack)) as f32];

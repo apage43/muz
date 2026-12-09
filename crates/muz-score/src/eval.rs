@@ -7335,6 +7335,11 @@ impl Evaluator {
                     });
                 }
             }
+            if let Some(pan) = r.get("pan")
+                && !matches!(pan, Value::Null)
+            {
+                self.pan_value(&format!("sampler.zones zone {index}"), "pan", pan)?;
+            }
             zones.push(record_to_sample_zone(r));
         }
         base.extra
@@ -9334,6 +9339,7 @@ const ZONE_FIELDS: &[&str] = &[
     "path",
     "gain_db",
     "gain",
+    "pan",
     "root_midi",
     "root",
     "keys",
@@ -9372,6 +9378,9 @@ pub fn record_to_sample_zone(r: &BTreeMap<String, Value>) -> SampleZoneSpec {
         .and_then(Value::as_f64)
     {
         z.gain_db = g as f32;
+    }
+    if let Some(p) = r.get("pan").and_then(Value::as_f64) {
+        z.pan = p.clamp(-1.0, 1.0) as f32;
     }
     if let Some(root) = r
         .get("root_midi")

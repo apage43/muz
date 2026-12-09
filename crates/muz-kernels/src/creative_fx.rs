@@ -783,46 +783,109 @@ impl Drive {
     }
 }
 
+const TAPE_OS_LATENCY: u32 = 16;
+
 #[derive(Default)]
 struct Tape {
+    up: Fir,
+    down: Fir,
+    dry: DelayLine,
     delay: DelayLine,
     phase: [f64; 2],
     low: [f32; 2],
     rng: u32,
+    initial_center_ms: f32,
+    initial_center_frames: u32,
 }
-payload!(Tape, delay, phase, low, rng);
-effect!(Tape, 0x54415032, s, rate, {
-    s.delay.reset(frames(40., rate) + 3);
-    s.phase = [0.; 2];
-    s.low = [0.; 2];
-    s.rng = 0xdd1f4831;
-});
+payload!(Tape, up, down, dry, delay, phase, low, rng);
+effect!(
+    Tape,
+    0x54415033,
+    s,
+    rate,
+    {
+        s.up = Fir::default();
+        s.down = Fir::default();
+        s.initial_center_frames =
+            (f64::from(s.initial_center_ms) * 0.001 * f64::from(rate)).round() as u32;
+        s.dry.reset(TAPE_OS_LATENCY as usize + frames(20., rate) + 4);
+        s.delay.reset(frames(40., rate) + 4);
+        s.phase = [0.; 2];
+        s.low = [0.; 2];
+        s.rng = 0xdd1f4831;
+    },
+    fn latency_frames(&self) -> u32 {
+        TAPE_OS_LATENCY + self.initial_center_frames
+    }
+);
 impl Tape {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
-        let wow = TAU * phase_step(&mut self.phase[0], p[fx_tape::WOW_HZ].clamp(0., 20.), rate);
-        let flutter = TAU
-            * phase_step(
-                &mut self.phase[1],
-                p[fx_tape::FLUTTER_HZ].clamp(0., 150.),
-                rate,
-            );
+        let wow_hz = p[fx_tape::WOW_HZ].clamp(0., 20.);
+        let flutter_hz = p[fx_tape::FLUTTER_HZ].clamp(0., 150.);
+        let wow = if wow_hz > 0. {
+            TAU * phase_step(&mut self.phase[0], wow_hz, rate)
+        } else {
+            0.
+        };
+        let flutter = if flutter_hz > 0. {
+            TAU * phase_step(&mut self.phase[1], flutter_hz, rate)
+        } else {
+            0.
+        };
         let depth = [
             p[fx_tape::WOW_DEPTH].clamp(0., 10.),
             p[fx_tape::FLUTTER_DEPTH].clamp(0., 5.),
         ];
+        let mod_active = depth[0] > 0. || depth[1] > 0.;
+        let center_frames = if mod_active {
+            (1. + depth[0] + depth[1]) * rate * 0.001
+        } else {
+            0.
+        };
+
+        // Delay-compensate the dry branch for 2x oversampler latency plus center tape delay.
+        let dry = self.dry.read(TAPE_OS_LATENCY as f32 + center_frames);
+        self.dry.push(x);
+
+        // 2x halfband oversampling around the nonlinear tanh tape saturator.
         let drive = p[fx_tape::DRIVE].clamp(0.01, 64.);
-        self.delay
-            .push(x.map(|v| (drive * v).tanh() / drive.tanh().max(0.01)));
+        let norm = drive.tanh().max(0.01);
+        let taps = halfband_taps();
+        let up = self
+            .up
+            .upsample(x, taps)
+            .map(|pair| pair.map(|v| (drive * v).tanh() / norm));
+        let saturated = self.down.decimate(up, taps);
+        self.delay.push(saturated);
+
         let noise = db_gain(p[fx_tape::HISS_DB].clamp(-160., -12.));
+        let tone_hz = p[fx_tape::TONE_HZ];
         let wet = std::array::from_fn(|ch| {
-            let jitter = depth[0] * (wow + ch as f32 * 0.19).sin()
-                + depth[1] * (flutter + ch as f32 * 0.4).sin();
-            let back = (1. + (1. + depth[0] + depth[1] + jitter) * rate * 0.001).max(1.);
-            let dry = self.delay.read(back)[ch];
-            lowpass(&mut self.low[ch], dry, p[fx_tape::TONE_HZ], rate)
-                + noise * (2. * random(&mut self.rng) - 1.)
+            let tapped = if mod_active {
+                let wow_j = if wow_hz > 0. {
+                    depth[0] * (wow + ch as f32 * 0.19).sin()
+                } else {
+                    0.
+                };
+                let flutter_j = if flutter_hz > 0. {
+                    depth[1] * (flutter + ch as f32 * 0.4).sin()
+                } else {
+                    0.
+                };
+                let back = (1. + center_frames + (wow_j + flutter_j) * rate * 0.001).max(1.);
+                self.delay.read(back)[ch]
+            } else {
+                saturated[ch]
+            };
+            let shaped = if tone_hz < 19500. {
+                lowpass(&mut self.low[ch], tapped, tone_hz, rate)
+            } else {
+                self.low[ch] = tapped;
+                tapped
+            };
+            shaped + noise * (2. * random(&mut self.rng) - 1.)
         });
-        wet_mix(x, wet, p[fx_tape::MIX])
+        wet_mix(dry, wet, p[fx_tape::MIX])
     }
 }
 
@@ -1001,11 +1064,12 @@ impl Bitcrusher {
 state!(
     struct DynamicEq {
         eq: [Biquad; 2],
+        det_filter: [FilterState; 2],
         envelope: f64,
     }
 );
 impl Dsp for DynamicEq {
-    const MAGIC: u32 = 0x44595134;
+    const MAGIC: u32 = 0x44595135;
     const SIDECHAIN_CHANNELS: usize = 2;
     fn sample(
         &mut self,
@@ -1015,7 +1079,20 @@ impl Dsp for DynamicEq {
         key: [f32; 2],
     ) -> [f32; 2] {
         let x = x.map(safe);
-        let detector = f64::from(peak(key.map(safe)));
+        let key_safe = key.map(safe);
+        let freq = p[fx_dynamic_eq::FREQUENCY_HZ];
+        let q = p[fx_dynamic_eq::Q].clamp(0.1, 30.);
+        let mode = (p[fx_dynamic_eq::MODE].round() as u32).min(3);
+        let broadband = p[fx_dynamic_eq::DETECT_MODE] >= 0.5;
+        let filtered_key = std::array::from_fn(|ch| match mode {
+            // LowShelf: 2-pole SVF lowpass detector
+            1 => self.det_filter[ch].filter(key_safe[ch], freq, q.clamp(0.4, 1.414), 0, rate),
+            // HighShelf: 2-pole SVF highpass detector
+            2 => self.det_filter[ch].filter(key_safe[ch], freq, q.clamp(0.4, 1.414), 1, rate),
+            // Bell / Peak: unity-peak-gain 2-pole SVF bandpass detector (band / q)
+            _ => self.det_filter[ch].filter(key_safe[ch], freq, q, 2, rate) / q,
+        });
+        let detector = f64::from(peak(if broadband { key_safe } else { filtered_key }));
         let ms = if detector > self.envelope {
             p[fx_dynamic_eq::ATTACK_MS]
         } else {
@@ -1036,15 +1113,7 @@ impl Dsp for DynamicEq {
         };
         let cut = (knee * (1. - f64::from(p[fx_dynamic_eq::RATIO].clamp(1., 40.)).recip()))
             .min(f64::from(p[fx_dynamic_eq::MAX_CUT_DB].abs().min(60.)));
-        let q = p[fx_dynamic_eq::Q].clamp(0.1, 30.);
-        let mode = (p[fx_dynamic_eq::MODE].round() as u32).min(3);
-        let coeff = eq_coeff(
-            p[fx_dynamic_eq::FREQUENCY_HZ],
-            q,
-            -(cut as f32),
-            if mode == 3 { 0 } else { mode },
-            rate,
-        );
+        let coeff = eq_coeff(freq, q, -(cut as f32), if mode == 3 { 0 } else { mode }, rate);
         std::array::from_fn(|ch| safe(self.eq[ch].tick(x[ch], coeff)))
     }
 }
@@ -1592,7 +1661,21 @@ pub(crate) fn create(
             unit.reset(rate);
             Box::new(Engine::build(id, rate, unit, params))
         }
-        "fx.tape" => boxed!(Tape),
+        "fx.tape" => {
+            let wow_depth = params[fx_tape::WOW_DEPTH].clamp(0., 10.);
+            let flutter_depth = params[fx_tape::FLUTTER_DEPTH].clamp(0., 5.);
+            let initial_center_ms = if wow_depth == 0. && flutter_depth == 0. {
+                0.
+            } else {
+                1. + wow_depth + flutter_depth
+            };
+            let mut unit = Tape {
+                initial_center_ms,
+                ..Tape::default()
+            };
+            unit.reset(rate);
+            Box::new(Engine::build(id, rate, unit, params))
+        }
         "fx.spring" => boxed!(Spring),
         "fx.rotary" => boxed!(Rotary),
         "fx.envelope_filter" => boxed!(EnvelopeFilter),

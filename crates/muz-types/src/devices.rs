@@ -324,7 +324,7 @@ catalogue! {
         // Override every region's `ampeg_release` / `ampeg_attack` when the
         // program is loaded; a negative value keeps the program's own.
         RELEASE_S = "release_s": -1., linear(-1., 20.), fixed;
-        ATTACK_MS = "attack_ms": -1., linear(-1., 500.), fixed;
+        ATTACK_MS = "attack_ms": -1., linear(-1., 10000.), fixed;
     }
     sampler_dir = "sampler.dir", Instrument, sidechain 0 {
         GAIN_DB = "gain_db": 0., DB;
@@ -388,7 +388,7 @@ catalogue! {
         TIME_S = "time_s": 0.25, linear(0., 2.);
         FEEDBACK = "feedback": 0.35, PAN;
         MIX = "mix": 0.3, MIX;
-        PING_PONG = "ping_pong": 0., TOGGLE;
+        PING_PONG = "ping_pong": 0., MIX;
         DAMPING = "damping": 0., MIX;
     }
     fx_eq = "fx.eq", InsertFx, sidechain 0 {
@@ -410,7 +410,7 @@ catalogue! {
         PAN = "pan": 0., PAN;
         RELEASE_S = "release_s": 0.035, linear(0., 20.);
         VELOCITY_TRACK = "velocity_track": 1., linear(0., 2.);
-        ATTACK_MS = "attack_ms": 2., linear(0., 500.);
+        ATTACK_MS = "attack_ms": 2., linear(0., 10000.);
     }
     fx_limiter = "fx.limiter", InsertFx, sidechain 0 {
         CEILING_DB = "ceiling_db": -1., DB;
@@ -471,9 +471,9 @@ catalogue! {
     }
     fx_tape = "fx.tape", InsertFx, sidechain 0 {
         DRIVE = "drive": 0.35, MIX;
-        WOW_HZ = "wow_hz": 0.6, linear(0.05, 4.);
+        WOW_HZ = "wow_hz": 0.6, linear(0., 4.);
         WOW_DEPTH = "wow_depth": 0.15, MIX;
-        FLUTTER_HZ = "flutter_hz": 6., linear(2., 20.);
+        FLUTTER_HZ = "flutter_hz": 6., linear(0., 20.);
         FLUTTER_DEPTH = "flutter_depth": 0.08, MIX;
         HISS_DB = "hiss_db": -60., DB;
         TONE_HZ = "tone_hz": 12000., HZ;
@@ -516,6 +516,7 @@ catalogue! {
         ATTACK_MS = "attack_ms": 10., linear(0.5, 250.);
         RELEASE_MS = "release_ms": 100., linear(5., 2000.);
         MODE = "mode": 0., stepped(3);
+        DETECT_MODE = "detect_mode": 0., stepped(2);
     }
     fx_transient = "fx.transient", InsertFx, sidechain 0 {
         ATTACK = "attack": 0., decibel(-36., 36.);
