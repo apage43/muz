@@ -4682,7 +4682,7 @@ fn tempo_spec_to_curve(
             let unknown = TempoCurve::ConstantBpm(120.0);
             match spine_eval("tempo", mod_key, expr, eval, issues) {
                 Some(Value::Curve(c)) => {
-                    let smooth = c.interp != CurveInterp::Step;
+                    let smooth = !matches!(c.interp, CurveInterp::Step | CurveInterp::SmoothStep);
                     let pts = c
                         .points
                         .iter()

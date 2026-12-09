@@ -413,6 +413,7 @@ pub enum CurveInterp {
     Linear,
     Smooth,
     Step,
+    SmoothStep,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -439,7 +440,9 @@ impl CurveVal {
             let (x0, y0) = pair[0];
             let (x1, y1) = pair[1];
             if x <= x1 {
-                if self.interp == CurveInterp::Step || (x1 - x0).abs() < 1e-12 {
+                if matches!(self.interp, CurveInterp::Step | CurveInterp::SmoothStep)
+                    || (x1 - x0).abs() < 1e-12
+                {
                     return y0;
                 }
                 let t = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
@@ -4583,11 +4586,12 @@ impl Evaluator {
                     "linear" => CurveInterp::Linear,
                     "smooth" => CurveInterp::Smooth,
                     "step" => CurveInterp::Step,
+                    "smooth_step" => CurveInterp::SmoothStep,
                     _ => {
                         return self.fail(EvalErrorKind::ArgumentType {
                             callee: name.to_owned(),
                             name: "interp".to_owned(),
-                            expected: "`linear`, `smooth` or `step`",
+                            expected: "`linear`, `smooth`, `step` or `smooth_step`",
                             found: "an unrecognized string",
                         });
                     }

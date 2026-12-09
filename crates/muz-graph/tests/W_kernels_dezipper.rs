@@ -471,3 +471,95 @@ fn X_kernels_scheduled_automation_steps_exactly_and_keeps_ramps_on_every_path() 
     assert!((out.0[71_999] - db(-6.)).abs() < 1e-6, "{}", out.0[71_999]);
     assert!((out.0[72_000] - db(-20.)).abs() < 1e-6, "{}", out.0[72_000]);
 }
+
+/// De-clicked `smooth_step` automation (`smooth: true` with `ramp = false` waypoints)
+/// eliminates instantaneous single-sample gain jumps while preserving held step plateaus
+/// and clamping micro-ramps cleanly on ultra-short segments.
+#[test]
+fn X_kernels_smooth_step_automation_eliminates_clicks_and_clamps_short_segments() {
+    let beat = |b: f64| ScoreTick((b * CANONICAL_PPQ as f64).round() as i64);
+    let gain = ParamIdx(bus_stereo::GAIN_DB as u16);
+    let make = |smooth: bool, waypoints: Vec<(ScoreTick, f32, bool)>| AutomationSegment {
+        target_node: FADER,
+        node_path: "t.out".into(),
+        param: gain,
+        span: TickSpan {
+            start: waypoints.first().unwrap().0,
+            end: waypoints.last().unwrap().0,
+        },
+        from_value: waypoints.first().unwrap().1,
+        to_value: waypoints.last().unwrap().1,
+        smooth,
+        waypoints,
+    };
+
+    // At 120 bpm and 48 kHz: 1 beat = 24,000 frames; 4 ms glide = 192 frames.
+    // Include both normal half-beat holds and an ultra-short 2 ms (96-frame = 0.004 beat) segment.
+    let waypoints = vec![
+        (beat(0.0), -24.0, false),
+        (beat(0.5), 0.0, false),
+        (beat(1.0), -24.0, false),
+        (beat(1.004), 0.0, false), // 96 frames after beat 1.0 -> clamps 192-frame glide to 96
+        (beat(1.5), -18.0, false),
+    ];
+
+    let spine = spine();
+    let frames = 48_000;
+
+    let hard_sched =
+        muz_perform::GestureSchedule::new(&[make(false, waypoints.clone())], &spine, RATE);
+    let hard = executor()
+        .try_render_scheduled(&hard_sched, RATE, 0, frames)
+        .unwrap();
+
+    let smooth_sched = muz_perform::GestureSchedule::new(&[make(true, waypoints)], &spine, RATE);
+    let smooth = executor()
+        .try_render_scheduled(&smooth_sched, RATE, 0, frames)
+        .unwrap();
+    let smooth_block = executor()
+        .try_render_with_events(
+            &smooth_sched.tempo,
+            RATE,
+            0,
+            frames,
+            |id, slice, out| {
+                smooth_sched.events_for_block(id, slice.start_frame, slice.frames, out)
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(smooth, smooth_block, "scheduled and block paths must match");
+
+    let max_step_delta = |samples: &[f32]| -> f32 {
+        samples
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max)
+    };
+
+    // Hard `"step"` produces a massive instantaneous jump at beat 0.5 (frame 12,000).
+    let hard_jump = (hard.0[12_000] - hard.0[11_999]).abs();
+    assert!(
+        hard_jump > 0.90 * (LEVEL - db(-24.0)),
+        "expected hard step discontinuity, got {hard_jump}"
+    );
+
+    // `"smooth_step"` must have zero instantaneous jump anywhere across all transitions
+    // (including the 2 ms clamped segment at frame 24,000..24,096).
+    let smooth_peak_delta = max_step_delta(&smooth.0);
+    assert!(
+        smooth_peak_delta < 0.04 * LEVEL,
+        "smooth_step must eliminate single-sample gain clicks (max delta = {smooth_peak_delta}, LEVEL = {LEVEL})"
+    );
+
+    // Holds exact -24 dB right up to beat 0.5 (frame 11,999), is mid-ramp at +96 frames,
+    // and reaches exact 0 dB by +200 frames (~4 ms).
+    assert!((smooth.0[11_999] - db(-24.0)).abs() < 1e-5);
+    assert!(smooth.0[12_096] > db(-24.0) * 1.2 && smooth.0[12_096] < LEVEL * 0.9);
+    assert!((smooth.0[12_200] - LEVEL).abs() < 1e-5);
+
+    // Short 2 ms segment [24,000..24,096) clamps cleanly and lands on -24 dB before stepping back up.
+    assert!((smooth.0[24_095] - db(-24.0)).abs() < 0.05 * LEVEL);
+    // Final plateau settles cleanly at -18 dB after its 4 ms ramp.
+    assert!((smooth.0[36_250] - db(-18.0)).abs() < 1e-5);
+}

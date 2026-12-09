@@ -3986,8 +3986,9 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Optional shape word after an `automate` ramp: `linear`, `smooth` or `step`.
-    /// `step` is read by position, so it stays usable as an ordinary name elsewhere.
+    /// Optional shape word after an `automate` ramp: `linear`, `smooth`, `step`,
+    /// or `smooth_step`. `step` and `smooth_step` are read by position, so they
+    /// stay usable as ordinary names elsewhere.
     fn parse_ramp_shape(&mut self) -> RampShape {
         if self.eat_normal(SyntaxKind::KwSmooth).is_some() {
             return RampShape::Smooth;
@@ -3996,11 +3997,18 @@ impl<'a> Parser<'a> {
             return RampShape::Linear;
         }
         // A shape word shares the ramp's line; a name on a later line starts the next item.
-        if !self.peek_is_newline_before_token()
-            && matches!(self.peek_normal(), Some((SyntaxKind::Ident, "step", _, _)))
-        {
-            self.bump_normal();
-            return RampShape::Step;
+        if !self.peek_is_newline_before_token() {
+            match self.peek_normal() {
+                Some((SyntaxKind::Ident, "step", _, _)) => {
+                    self.bump_normal();
+                    return RampShape::Step;
+                }
+                Some((SyntaxKind::Ident, "smooth_step", _, _)) => {
+                    self.bump_normal();
+                    return RampShape::SmoothStep;
+                }
+                _ => {}
+            }
         }
         RampShape::Linear
     }

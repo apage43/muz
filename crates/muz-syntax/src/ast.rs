@@ -380,6 +380,8 @@ pub enum RampShape {
     Smooth,
     /// Holds `a` for the span and jumps to `b` at its end.
     Step,
+    /// Holds `a` for the span and transitions to `b` with a short de-clicked micro-ramp.
+    SmoothStep,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

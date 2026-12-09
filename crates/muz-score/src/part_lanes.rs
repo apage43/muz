@@ -123,9 +123,11 @@ pub(crate) fn lower_part_lanes(
                         dim: crate::eval::lane_dim(lane.unit),
                     };
                     match eval.automation_value(&dev.spec, param, &lane.name, None, &v) {
-                        Ok(y) if y.is_finite() => {
-                            waypoints.push((tick, y, lane.shape != LaneShape::Step))
-                        }
+                        Ok(y) if y.is_finite() => waypoints.push((
+                            tick,
+                            y,
+                            !matches!(lane.shape, LaneShape::Step | LaneShape::SmoothStep),
+                        )),
                         Ok(_) | Err(_) => {
                             let message = format!(
                                 "lane `{}` of part `{part_id}` cannot drive `{}.{}`",
@@ -158,7 +160,7 @@ pub(crate) fn lower_part_lanes(
                     },
                     from_value: first.1,
                     to_value: last.1,
-                    smooth: lane.shape == LaneShape::Smooth,
+                    smooth: matches!(lane.shape, LaneShape::Smooth | LaneShape::SmoothStep),
                     waypoints,
                 };
                 lowered.push((

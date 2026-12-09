@@ -1142,8 +1142,9 @@ pub(crate) fn build_session_topology(
                 let (Some(from_value), Some(to_value)) = (from_value, to_value) else {
                     continue;
                 };
-                // `linear` and `smooth` ramp across the span; `step` holds and jumps at its end.
-                let ramps = *shape != RampShape::Step;
+                // `linear` and `smooth` ramp across the span; `step` holds and jumps at its end;
+                // `smooth_step` holds and transitions with a short click-free micro-ramp.
+                let ramps = !matches!(*shape, RampShape::Step | RampShape::SmoothStep);
                 for &span in &windows {
                     automations.push(AutomationSegment {
                         target_node,
@@ -1152,7 +1153,7 @@ pub(crate) fn build_session_topology(
                         span,
                         from_value,
                         to_value,
-                        smooth: *shape == RampShape::Smooth,
+                        smooth: matches!(*shape, RampShape::Smooth | RampShape::SmoothStep),
                         waypoints: vec![
                             (span.start, from_value, ramps),
                             (span.end, to_value, ramps),
@@ -1203,8 +1204,8 @@ pub(crate) fn build_session_topology(
                     ));
                     continue;
                 }
-                let ramp = c.interp != CurveInterp::Step;
-                let is_smooth = c.interp == CurveInterp::Smooth;
+                let ramp = !matches!(c.interp, CurveInterp::Step | CurveInterp::SmoothStep);
+                let is_smooth = matches!(c.interp, CurveInterp::Smooth | CurveInterp::SmoothStep);
                 // Positions are score time: beats, or plain numbers of beats.
                 if !matches!(c.x_dim, DimHint::Ticks | DimHint::None) {
                     diagnostics.push(automation_diagnostic(

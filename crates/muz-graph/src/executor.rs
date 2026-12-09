@@ -270,6 +270,8 @@ struct NodeBlock {
     micros: u32,
     total_us: u64,
     peak_us: u32,
+    /// Number of audio frames processed by `kernel.process()` since the last reset.
+    frames_processed: u64,
     needed: bool,
     chain_gain: f32,
     /// The gain `route_previous` applies, gliding to `chain_gain`.
@@ -410,6 +412,7 @@ impl NodeBlock {
                         frames: range.len(),
                     },
                 );
+                self.frames_processed = self.frames_processed.saturating_add(range.len() as u64);
                 self.silent = status.tail == Tail::Silent;
                 self.latency_changed |= status.latency_changed;
             }
@@ -819,6 +822,7 @@ impl GraphExecutor {
                             micros: 0,
                             total_us: 0,
                             peak_us: 0,
+                            frames_processed: 0,
                             needed: true,
                             chain_gain: inputs.first().map_or(1., |e| e.gain),
                             chain_level: Level::new(inputs.first().map_or(1., |e| e.gain)),
@@ -1164,6 +1168,37 @@ impl GraphExecutor {
         self.indices
             .get(&id)
             .is_some_and(|&slot| self.slots[slot].needed)
+    }
+
+    /// Whether `id` currently replays a frozen output stem instead of executing its kernel.
+    pub fn is_stem_frozen(&self, id: NodeId) -> bool {
+        self.indices.get(&id).is_some_and(|&slot| {
+            self.slots[slot]
+                .node
+                .as_ref()
+                .is_some_and(|node| matches!(node.frozen, Some(FrozenNode::Output(_))))
+        })
+    }
+
+    /// Whether `id`'s kernel reported [`Tail::Silent`] on its most recent processed block.
+    pub fn is_node_silent(&self, id: NodeId) -> bool {
+        self.indices.get(&id).is_some_and(|&slot| {
+            self.slots[slot]
+                .node
+                .as_ref()
+                .is_some_and(|node| node.silent)
+        })
+    }
+
+    /// Total audio frames processed by `id`'s underlying `AudioKernel::process` since the last
+    /// reset. Nodes replaying a frozen stem report `0`.
+    pub fn node_processed_frames(&self, id: NodeId) -> u64 {
+        self.indices.get(&id).map_or(0, |&slot| {
+            self.slots[slot]
+                .node
+                .as_ref()
+                .map_or(0, |node| node.frames_processed)
+        })
     }
 
     /// Mute specific directed audio edges `(from, to)` during live mixing (e.g. suppressing
@@ -1913,7 +1948,13 @@ impl GraphExecutor {
     /// a new sample rate), so compensation is refreshed as well.
     pub fn reset_all(&mut self, sample_rate: u32) {
         for node in self.nodes_mut() {
-            node.kernel.reset(sample_rate);
+            node.frames_processed = 0;
+            if matches!(node.frozen, Some(FrozenNode::Output(_))) {
+                node.needs_reset = true;
+            } else {
+                node.kernel.reset(sample_rate);
+                node.needs_reset = false;
+            }
             node.silent = false;
         }
         for delay in &mut self.delays {
@@ -1935,6 +1976,7 @@ impl GraphExecutor {
     /// mid-playback while keeping its instrument & FX live for noodling).
     pub fn reset_node(&mut self, node_id: NodeId, sample_rate: u32) {
         if let Some(node) = self.nodes_mut().find(|node| node.id == node_id) {
+            node.frames_processed = 0;
             node.kernel.reset(sample_rate);
             node.silent = false;
         }

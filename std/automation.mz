@@ -109,3 +109,8 @@ fn blackout(base_curve, windows, floor_db = -76dB, ramp = 0.08beats) {
   })
   curve(out_pts, "linear")
 }
+
+// Construct a de-clicked step automation curve: each breakpoint holds its value
+// and transitions to the next with a short click-free micro-ramp (~4 ms, clamped
+// to segment length).
+fn smooth_step(points) = curve(points, "smooth_step")

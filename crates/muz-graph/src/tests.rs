@@ -405,3 +405,91 @@ fn frozen_downstream_stem_prunes_upstream_slot_needed() {
     exec.clear_frozen_stem(NodeId(1));
     assert!(exec.is_slot_needed(NodeId(0)));
 }
+
+#[test]
+fn cacheable_stem_nodes_includes_string_instrument_and_custom_predicate() {
+    let mut t = session();
+    t.devices[0].spec.type_id = "synth.string_instrument".into();
+    t.devices[0].spec.category = DeviceCategory::Instrument;
+    t.devices[0].spec.supports_exact_checkpoint = true;
+    t.devices[1].spec.type_id = "synth.studio".into();
+    t.devices[1].spec.category = DeviceCategory::Instrument;
+    t.devices[1].spec.supports_exact_checkpoint = true;
+    t.devices[2].spec.category = DeviceCategory::ExternalPlugin;
+    t.devices[2].spec.supports_exact_checkpoint = false;
+
+    let graph = CompiledGraph::from_topology(&t).unwrap();
+    let default_nodes = graph.cacheable_stem_nodes();
+    assert_eq!(default_nodes.len(), 2);
+    assert_eq!(default_nodes[0].node_id, NodeId(0));
+    assert_eq!(default_nodes[0].kind, StemCacheKind::Native);
+    assert_eq!(default_nodes[1].node_id, NodeId(2));
+    assert_eq!(default_nodes[1].kind, StemCacheKind::Opaque);
+
+    // Custom predicates allow other expensive native synths to opt in cleanly.
+    let custom_nodes = graph.cacheable_stem_nodes_matching(|node| {
+        is_cacheable_native_stem_type(&node.spec.type_id) || node.spec.type_id == "synth.studio"
+    });
+    assert_eq!(custom_nodes.len(), 3);
+    assert_eq!(custom_nodes[1].node_id, NodeId(1));
+    assert_eq!(custom_nodes[1].kind, StemCacheKind::Native);
+}
+
+#[test]
+fn node_input_digest_survives_node_id_renumbering_from_downstream_mix_edits() {
+    let mut base = session();
+    base.devices[0].spec.type_id = "synth.string_instrument".into();
+    base.devices[0].path = "strings.string_instrument".into();
+    let g_base = CompiledGraph::from_topology_with_sources(
+        &base,
+        &BTreeMap::from([(NodeId(0), 42)]),
+    )
+    .unwrap();
+    let d_base = g_base.node_input_digest(NodeId(0)).unwrap();
+
+    // Simulate adding a downstream bus/insert that renumbers every NodeId.
+    let mut shifted = base.clone();
+    shifted.devices[0].node_id = NodeId(5);
+    shifted.devices[1].node_id = NodeId(6);
+    shifted.devices[2].node_id = NodeId(7);
+    shifted.edges = vec![
+        AudioEdge {
+            from: NodeId(5),
+            to: NodeId(7),
+            gain_db: -3.0,
+            is_sidechain: false,
+        },
+        AudioEdge {
+            from: NodeId(6),
+            to: NodeId(7),
+            gain_db: 0.0,
+            is_sidechain: false,
+        },
+    ];
+    let g_shifted = CompiledGraph::from_topology_with_sources(
+        &shifted,
+        &BTreeMap::from([(NodeId(5), 42)]),
+    )
+    .unwrap();
+    assert_eq!(
+        g_shifted.node_input_digest(NodeId(5)).unwrap(),
+        d_base,
+        "renumbering NodeIds or changing downstream mix gains must not invalidate upstream stem digest"
+    );
+
+    // Mutating an upstream parameter or event digest must invalidate immediately.
+    let g_event_change = CompiledGraph::from_topology_with_sources(
+        &shifted,
+        &BTreeMap::from([(NodeId(5), 43)]),
+    )
+    .unwrap();
+    assert_ne!(g_event_change.node_input_digest(NodeId(5)).unwrap(), d_base);
+
+    shifted.devices[0].param_values.push((ParamIdx(2), 0.75));
+    let g_param_change = CompiledGraph::from_topology_with_sources(
+        &shifted,
+        &BTreeMap::from([(NodeId(5), 42)]),
+    )
+    .unwrap();
+    assert_ne!(g_param_change.node_input_digest(NodeId(5)).unwrap(), d_base);
+}

@@ -15,6 +15,37 @@
 use muz_types::{DeviceSpec, NodeId, RenderHorizon};
 use serde::{Deserialize, Serialize};
 
+/// Whether a native (non-opaque) device `type_id` is expensive enough that its
+/// full-piece stereo output should be memoized in the on-disk stem cache across
+/// downstream mix edits.
+pub fn is_cacheable_native_stem_type(type_id: &str) -> bool {
+    matches!(type_id, "synth.string_instrument")
+}
+
+/// Classification of a node whose full-piece stereo output may be memoized in
+/// the on-disk stem cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StemCacheKind {
+    /// External plugin (`RenderHorizon::OpaqueCachedStem`): cannot be
+    /// checkpointed, so partial renders pre-render the full piece on miss.
+    Opaque,
+    /// Expensive native instrument (for example `synth.string_instrument`):
+    /// replayed from cache on hit in both full and partial renders, populated
+    /// during full renders (or when an opaque plugin already forces a full
+    /// pass), and falls back to exact checkpoints or preview pre-roll on
+    /// partial miss.
+    Native,
+}
+
+/// A graph node eligible for on-disk stem caching, paired with its propagated
+/// content digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheableStemNode {
+    pub node_id: NodeId,
+    pub input_digest: u64,
+    pub kind: StemCacheKind,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GraphNode {
     pub id: NodeId,
@@ -352,12 +383,29 @@ impl CompiledGraph {
         let transport = Sha256::digest(format!("{:?}", topology.spine).as_bytes());
         for &id in self.waves.iter().flatten() {
             let mut hash = Sha256::new();
-            // v2: stems and node captures are timeline-aligned (latency trimmed).
-            hash.update(b"muz-graph-v2");
+            // v3: stems and node captures are timeline-aligned (latency trimmed),
+            // and per-node digests are independent of numeric `NodeId` assignment
+            // so adding downstream buses or inserts does not invalidate upstream
+            // instrument stems.
+            hash.update(b"muz-graph-v3");
             hash.update(transport);
-            hash.update(format!("{:?}", devices[&id]).as_bytes());
+            let dev = devices[&id];
+            hash.update(dev.path.as_bytes());
+            hash.update(format!("{:?}", dev.spec).as_bytes());
+            hash.update(format!("{:?}", dev.param_values).as_bytes());
+            hash.update(format!("{:?}", dev.voice_mode).as_bytes());
+            hash.update(format!("{:?}", dev.patch).as_bytes());
+            hash.update(format!("{:?}", dev.asset_path).as_bytes());
+            hash.update(format!("{:?}", dev.plugin_bundle_id).as_bytes());
+            hash.update(format!("{:?}", dev.extra).as_bytes());
             for automation in topology.automations.iter().filter(|a| a.target_node == id) {
-                hash.update(format!("{automation:?}").as_bytes());
+                hash.update(automation.node_path.as_bytes());
+                hash.update(automation.param.0.to_le_bytes());
+                hash.update(format!("{:?}", automation.span).as_bytes());
+                hash.update(automation.from_value.to_bits().to_le_bytes());
+                hash.update(automation.to_value.to_bits().to_le_bytes());
+                hash.update([u8::from(automation.smooth)]);
+                hash.update(format!("{:?}", automation.waypoints).as_bytes());
             }
             if let Some(seed) = sources.get(&id) {
                 hash.update(seed.to_le_bytes());
@@ -380,20 +428,24 @@ impl CompiledGraph {
     fn propagate_digests(&mut self) {
         use sha2::{Digest, Sha256};
         for &id in self.waves.iter().flatten() {
-            let (Some(local), Some(node)) = (self.local_digests.get(&id), self.nodes.get_mut(&id))
-            else {
+            let Some(local) = self.local_digests.get(&id) else {
                 continue;
             };
             let mut hash = Sha256::new();
             hash.update(local);
             for &i in &self.incoming[&id] {
                 let edge = &self.edges[i];
-                hash.update(edge.from.0.to_le_bytes());
+                if let Some(upstream) = self.nodes.get(&edge.from) {
+                    hash.update(upstream.path.as_bytes());
+                }
                 hash.update(self.input_digests[&edge.from].to_le_bytes());
                 hash.update(edge.gain_db.to_bits().to_le_bytes());
                 hash.update([edge.is_sidechain as u8]);
                 hash.update(self.edge_compensation_frames[i].to_le_bytes());
             }
+            let Some(node) = self.nodes.get_mut(&id) else {
+                continue;
+            };
             // A derived horizon digest is hashed as zero so a recomputation
             // reproduces the digest of a freshly compiled graph.
             let derived = self.derived_horizons.contains(&id);
@@ -413,6 +465,11 @@ impl CompiledGraph {
             self.input_digests.insert(id, digest);
         }
     }
+    /// Returns the graph node metadata for `id`, if present.
+    pub fn node(&self, id: NodeId) -> Option<&GraphNode> {
+        self.nodes.get(&id)
+    }
+
     /// Returns the propagated content digest for `id`, including upstream topology,
     /// device configuration, automations, and caller-supplied source digests.
     pub fn node_input_digest(&self, id: NodeId) -> Option<u64> {
@@ -421,19 +478,51 @@ impl CompiledGraph {
 
     /// Returns `(node_id, input_digest)` for all `OpaqueCachedStem` nodes in topological order.
     pub fn opaque_stem_nodes(&self) -> Vec<(NodeId, u64)> {
+        self.cacheable_stem_nodes_matching(|_| false)
+            .into_iter()
+            .filter(|entry| entry.kind == StemCacheKind::Opaque)
+            .map(|entry| (entry.node_id, entry.input_digest))
+            .collect()
+    }
+
+    /// Returns all nodes eligible for on-disk stem caching in topological order:
+    /// every `OpaqueCachedStem` plugin plus expensive native instruments selected
+    /// by [`is_cacheable_native_stem_type`].
+    pub fn cacheable_stem_nodes(&self) -> Vec<CacheableStemNode> {
+        self.cacheable_stem_nodes_matching(|node| is_cacheable_native_stem_type(&node.spec.type_id))
+    }
+
+    /// Returns all `OpaqueCachedStem` nodes and any non-opaque nodes matching
+    /// `is_cacheable_native`, in topological order.
+    pub fn cacheable_stem_nodes_matching(
+        &self,
+        is_cacheable_native: impl Fn(&GraphNode) -> bool,
+    ) -> Vec<CacheableStemNode> {
         self.waves
             .iter()
             .flatten()
-            .filter_map(|&id| match self.nodes.get(&id)?.horizon {
-                RenderHorizon::OpaqueCachedStem { input_digest } => {
-                    let digest = if input_digest != 0 {
-                        input_digest
-                    } else {
-                        self.input_digests.get(&id).copied().unwrap_or(0)
-                    };
-                    Some((id, digest))
+            .filter_map(|&id| {
+                let node = self.nodes.get(&id)?;
+                match node.horizon {
+                    RenderHorizon::OpaqueCachedStem { input_digest } => {
+                        let digest = if input_digest != 0 {
+                            input_digest
+                        } else {
+                            self.input_digests.get(&id).copied().unwrap_or(0)
+                        };
+                        Some(CacheableStemNode {
+                            node_id: id,
+                            input_digest: digest,
+                            kind: StemCacheKind::Opaque,
+                        })
+                    }
+                    _ if is_cacheable_native(node) => Some(CacheableStemNode {
+                        node_id: id,
+                        input_digest: self.input_digests.get(&id).copied().unwrap_or(0),
+                        kind: StemCacheKind::Native,
+                    }),
+                    _ => None,
                 }
-                _ => None,
             })
             .collect()
     }

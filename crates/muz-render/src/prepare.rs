@@ -259,6 +259,11 @@ pub struct PreparedRender {
     pub plugin_modes: Vec<(NodeId, Option<RenderMode>)>,
     /// Plugin reference (bundle id or path) of each external plugin node.
     pub(crate) plugin_labels: BTreeMap<NodeId, String>,
+    /// Cache key label (`native:<type_id>:<snapshot_fingerprint>`) of each
+    /// cacheable native instrument node.
+    pub(crate) native_stem_labels: BTreeMap<NodeId, String>,
+    /// Nodes served from the on-disk stem cache on the most recent render.
+    pub(crate) last_stem_cache_hits: BTreeSet<NodeId>,
     /// Restart request flag of each active hosted plugin.
     pub(crate) restart_signals: BTreeMap<NodeId, Arc<AtomicBool>>,
     /// Failure state of each plugin hosted out of process.
@@ -280,6 +285,33 @@ fn plugin_reference_label(dev: &DeviceInstanceSpec) -> &str {
         .filter(|s| !s.is_empty())
         .or_else(|| dev.asset_path.as_deref().filter(|s| !s.is_empty()))
         .unwrap_or(&dev.spec.type_id)
+}
+
+/// Computes a deterministic stem-cache identity label for a freshly-reset
+/// native instrument kernel, binding `type_id`, sample rate, snapshot format
+/// magic/version, and initial calibrated state.
+fn native_stem_cache_label(type_id: &str, kernel: &dyn AudioKernel, rate: u32) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"mz-native-stem-v1");
+    hash.update(type_id.as_bytes());
+    hash.update(rate.to_le_bytes());
+    let len = kernel.snapshot_byte_len();
+    hash.update((len as u64).to_le_bytes());
+    if len > 0 {
+        let mut buf = vec![0u8; len];
+        match kernel.write_snapshot(rate, &mut buf) {
+            Ok(written) => {
+                hash.update((written as u64).to_le_bytes());
+                hash.update(&buf[..written]);
+            }
+            Err(_) => {
+                hash.update(b"no-snapshot");
+            }
+        }
+    }
+    let digest = u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap());
+    format!("native:{type_id}:{digest:016x}")
 }
 
 pub(crate) fn combine_digest(a: u64, b: u64) -> u64 {
@@ -422,6 +454,7 @@ impl PreparedRender {
         };
         let mut isolated: BTreeMap<NodeId, IsolatedPluginKernel> = BTreeMap::new();
         let mut plugin_labels = BTreeMap::new();
+        let mut native_stem_labels = BTreeMap::new();
         let mut resolved_devs: BTreeMap<NodeId, DeviceInstanceSpec> = BTreeMap::new();
         // External plugins load first so their parameter tables exist before
         // automation targets on them are resolved.
@@ -630,6 +663,12 @@ impl PreparedRender {
             }
             let mut kernel = built.kernel;
             kernel.reset(rate);
+            if muz_graph::is_cacheable_native_stem_type(&dev.spec.type_id) {
+                native_stem_labels.insert(
+                    dev.node_id,
+                    native_stem_cache_label(&dev.spec.type_id, &*kernel, rate),
+                );
+            }
             kernels.insert(dev.node_id, kernel);
         }
 
@@ -668,6 +707,8 @@ impl PreparedRender {
             warnings,
             plugin_modes,
             plugin_labels,
+            native_stem_labels,
+            last_stem_cache_hits: BTreeSet::new(),
             restart_signals,
             plugin_health,
             vocal_nodes,
@@ -687,6 +728,12 @@ impl PreparedRender {
                 failure: PluginFailure::Isolated(failure),
             })
         })
+    }
+
+    /// Nodes whose outputs were replayed from the on-disk stem cache during the
+    /// most recent render call.
+    pub fn last_stem_cache_hits(&self) -> &BTreeSet<NodeId> {
+        &self.last_stem_cache_hits
     }
 
     /// Device path of `node`, or its number when it has none.

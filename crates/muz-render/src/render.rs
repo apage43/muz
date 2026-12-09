@@ -8,8 +8,8 @@ use crate::{
     resolve_section, song_end_frame, total_piece_frames,
 };
 use muz_graph::{
-    CheckpointStore, GraphError, GraphOutput, RangeRender, RangeRequest, RangeStart, StereoBuffer,
-    TailPolicy,
+    CacheableStemNode, CheckpointStore, GraphError, GraphOutput, RangeRender, RangeRequest,
+    RangeStart, StemCacheKind, StereoBuffer, TailPolicy,
 };
 use muz_plugins::stem_cache::DEFAULT_STEM_CACHE_BYTES;
 use muz_plugins::{StemCache, StemKey};
@@ -325,36 +325,49 @@ impl PreparedRender {
             TailPolicy::UntilSilent { max_frames, .. } => max_frames,
         });
 
-        // External plugins render once into the stem cache; later renders
-        // play the cached stem.
+        // External plugins and expensive native instruments render once into the
+        // stem cache; later renders replay the cached stem directly.
         let full_frames = total_piece_frames(&self.topology, rate);
         let (stem_cache, mut missed) =
             self.freeze_cached_stems(&request.stem_cache, request.fresh_stem_cache, full_frames);
-        if !missed.is_empty() && partial {
-            let router = RefCell::new(Router::keeping(missed.iter().map(|(id, _)| *id)));
-            self.run(
-                0..full_frames,
-                TailPolicy::None,
-                SectionMode::Exact,
-                None,
-                Some(&router),
-                &|frame| {
-                    monitor(RenderProgress {
-                        frame: 0,
-                        last_frame: last_frame.max(frame),
-                    })
-                },
-            )?;
-            let mut kept = router.into_inner().keep;
-            for (node, key) in std::mem::take(&mut missed) {
-                if let Some(mut stem) = kept.remove(&node) {
-                    stem.0.resize(key.frames, 0.0);
-                    stem.1.resize(key.frames, 0.0);
-                    if let Some(cache) = &stem_cache {
-                        let _ = cache.put(&key, &stem);
+        let has_missed_opaque = missed
+            .iter()
+            .any(|(_, _, kind)| *kind == StemCacheKind::Opaque);
+        if partial {
+            if has_missed_opaque {
+                let mut captured: BTreeMap<NodeId, StereoBuffer> = missed
+                    .iter()
+                    .map(|(id, _, _)| (*id, Default::default()))
+                    .collect();
+                self.run(
+                    0..full_frames,
+                    TailPolicy::None,
+                    SectionMode::Exact,
+                    None,
+                    None,
+                    Some(&mut captured),
+                    &|frame| {
+                        monitor(RenderProgress {
+                            frame: 0,
+                            last_frame: last_frame.max(frame),
+                        })
+                    },
+                )?;
+                for (node, key, _) in std::mem::take(&mut missed) {
+                    if let Some(mut stem) = captured.remove(&node) {
+                        stem.0.resize(key.frames, 0.0);
+                        stem.1.resize(key.frames, 0.0);
+                        if let Some(cache) = &stem_cache {
+                            let _ = cache.put(&key, &stem);
+                        }
+                        self.executor.set_frozen_stem(node, Arc::new(stem));
                     }
-                    self.executor.set_frozen_stem(node, Arc::new(stem));
                 }
+            } else {
+                // Native `ExactCheckpoint` instruments that miss on a partial render
+                // run normally (via checkpoints or preview pre-roll) instead of
+                // forcing a full-piece pre-render.
+                missed.clear();
             }
         }
 
@@ -380,20 +393,24 @@ impl PreparedRender {
             tracks: tracks.into_iter().collect(),
             buses: bus_nodes,
             requested: request.nodes.iter().copied().collect(),
-            ..Router::keeping(missed.iter().map(|(id, _)| *id))
+            sink: Some(sink),
+            error: None,
         });
-        router.borrow_mut().sink = Some(sink);
+        let mut stem_captures: BTreeMap<NodeId, StereoBuffer> = missed
+            .iter()
+            .map(|(id, _, _)| (*id, Default::default()))
+            .collect();
         let rendered = self.run(
             range.clone(),
             tail,
             mode,
             store.as_ref(),
             Some(&router),
+            (!stem_captures.is_empty()).then_some(&mut stem_captures),
             &|frame| monitor(RenderProgress { frame, last_frame }),
         )?;
-        let mut kept = router.into_inner().keep;
-        for (node, key) in &missed {
-            if let (Some(cache), Some((mut l, mut r))) = (&stem_cache, kept.remove(node)) {
+        for (node, key, _) in &missed {
+            if let (Some(cache), Some((mut l, mut r))) = (&stem_cache, stem_captures.remove(node)) {
                 l.resize(key.frames, 0.0);
                 r.resize(key.frames, 0.0);
                 let _ = cache.put(key, &(l, r));
@@ -460,17 +477,24 @@ impl PreparedRender {
         }
     }
 
-    /// Freezes every external plugin node whose stem is cached; returns the
-    /// cache and the nodes still to render with their keys.
+    /// Freezes every external plugin or cacheable native instrument node whose
+    /// stem is cached; returns the cache and the nodes still to render with
+    /// their keys and cache kinds.
     fn freeze_cached_stems(
         &mut self,
         caching: &StemCaching,
         fresh: bool,
         full_frames: u64,
-    ) -> (Option<StemCache>, Vec<(NodeId, StemKey)>) {
-        let opaque = self.executor.graph().opaque_stem_nodes();
-        if opaque.is_empty() {
+    ) -> (Option<StemCache>, Vec<(NodeId, StemKey, StemCacheKind)>) {
+        self.last_stem_cache_hits.clear();
+        let cacheable = self.executor.graph().cacheable_stem_nodes();
+        if cacheable.is_empty() {
             return (None, Vec::new());
+        }
+        // Clear any frozen stems from a previous render on this `PreparedRender`
+        // so `--fresh` or `StemCaching::Off` always recomputes live.
+        for entry in &cacheable {
+            self.executor.clear_frozen_stem(entry.node_id);
         }
         let cache = match caching {
             StemCaching::Default => StemCache::open_default(DEFAULT_STEM_CACHE_BYTES).ok(),
@@ -478,13 +502,33 @@ impl PreparedRender {
             StemCaching::Off => return (None, Vec::new()),
         };
         let mut missed = Vec::new();
-        for (node, input_digest) in opaque {
-            let key = StemKey {
-                plugin_bundle_id: self
+        for CacheableStemNode {
+            node_id,
+            input_digest,
+            kind,
+        } in cacheable
+        {
+            let plugin_bundle_id = match kind {
+                StemCacheKind::Opaque => self
                     .plugin_labels
-                    .get(&node)
+                    .get(&node_id)
                     .cloned()
-                    .unwrap_or_else(|| format!("node-{}", node.0)),
+                    .unwrap_or_else(|| format!("node-{}", node_id.0)),
+                StemCacheKind::Native => self
+                    .native_stem_labels
+                    .get(&node_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let ty = self
+                            .executor
+                            .graph()
+                            .node(node_id)
+                            .map_or("native", |n| n.spec.type_id.as_str());
+                        format!("native:{ty}:node-{}", node_id.0)
+                    }),
+            };
+            let key = StemKey {
+                plugin_bundle_id,
                 input_digest,
                 sample_rate: self.sample_rate,
                 frames: full_frames as usize,
@@ -493,14 +537,15 @@ impl PreparedRender {
                 && let Some(cache) = &cache
                 && let Ok(Some(stem)) = cache.get(&key)
             {
-                self.executor.set_frozen_stem(node, Arc::new(stem));
+                self.executor.set_frozen_stem(node_id, Arc::new(stem));
+                self.last_stem_cache_hits.insert(node_id);
             } else {
-                missed.push((node, key));
+                missed.push((node_id, key, kind));
             }
         }
         // A node shielded behind a downstream frozen stem is not processed,
         // so its (silent) output must not be cached.
-        missed.retain(|(id, _)| self.executor.is_slot_needed(*id));
+        missed.retain(|(id, _, _)| self.executor.is_slot_needed(*id));
         (cache, missed)
     }
 
@@ -510,6 +555,7 @@ impl PreparedRender {
     /// one abandons the attempt there, the plugin is reactivated (or, when
     /// all it did was announce a new latency, left running and its latency
     /// read), the graph is recompensated and the render starts again.
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         range: Range<u64>,
@@ -517,6 +563,7 @@ impl PreparedRender {
         mode: SectionMode,
         store: Option<&CheckpointStore>,
         router: Option<&RefCell<Router<'_>>>,
+        mut stem_captures: Option<&mut BTreeMap<NodeId, StereoBuffer>>,
         monitor: &dyn Fn(u64) -> bool,
     ) -> Result<RangeRender, RenderError> {
         let rate = self.sample_rate;
@@ -546,6 +593,10 @@ impl PreparedRender {
                 if router.nodes().is_empty() {
                     nodes = None;
                 }
+            }
+            if let Some(captures) = stem_captures.as_deref_mut() {
+                captures.values_mut().for_each(|b| *b = Default::default());
+                request = request.stem_captures(captures);
             }
             if let Some(stems) = stems.as_mut() {
                 request = request.stems(stems);
@@ -605,8 +656,7 @@ impl PreparedRender {
 }
 
 /// Routes the executor's stems and node outputs while a render runs: the
-/// selected stems, bus outputs and requested nodes to the caller's sink, and
-/// the outputs of external plugins rendered for the stem cache into memory.
+/// selected stems, bus outputs and requested nodes to the caller's sink.
 struct Router<'s> {
     /// Track stems to hand on.
     tracks: BTreeSet<String>,
@@ -614,35 +664,20 @@ struct Router<'s> {
     buses: Vec<(String, NodeId)>,
     /// Nodes whose outputs to hand on as [`Capture::Node`].
     requested: BTreeSet<NodeId>,
-    /// Nodes whose whole output is kept here.
-    keep: BTreeMap<NodeId, StereoBuffer>,
     sink: Option<&'s mut dyn CaptureSink>,
     /// The first capture the sink refused, and why.
     error: Option<(Capture, std::io::Error)>,
 }
 
 impl<'s> Router<'s> {
-    fn keeping(nodes: impl IntoIterator<Item = NodeId>) -> Self {
-        Self {
-            tracks: BTreeSet::new(),
-            buses: Vec::new(),
-            requested: BTreeSet::new(),
-            keep: nodes.into_iter().map(|n| (n, Default::default())).collect(),
-            sink: None,
-            error: None,
-        }
-    }
-
     fn nodes(&self) -> Vec<NodeId> {
-        let mut nodes: BTreeSet<NodeId> = self.keep.keys().copied().collect();
-        nodes.extend(self.buses.iter().map(|(_, n)| *n));
+        let mut nodes: BTreeSet<NodeId> = self.buses.iter().map(|(_, n)| *n).collect();
         nodes.extend(self.requested.iter().copied());
         nodes.into_iter().collect()
     }
 
     /// Starts every capture over, for a new attempt at the render.
     fn restart(&mut self) -> Result<(), RenderError> {
-        self.keep.values_mut().for_each(|b| *b = Default::default());
         self.error = None;
         match self.sink.as_deref_mut().map(|sink| sink.restart()) {
             Some(Err(error)) => Err(RenderError::Capture {
@@ -694,10 +729,6 @@ impl muz_graph::CaptureSink for NodeView<'_, '_> {
             return true;
         };
         let mut router = self.0.borrow_mut();
-        if let Some(buffer) = router.keep.get_mut(node) {
-            buffer.0.extend_from_slice(left);
-            buffer.1.extend_from_slice(right);
-        }
         let buses: Vec<String> = router
             .buses
             .iter()

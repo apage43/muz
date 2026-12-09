@@ -91,6 +91,7 @@ impl Evaluator {
                 CurveInterp::Linear => LaneShape::Linear,
                 CurveInterp::Smooth => LaneShape::Smooth,
                 CurveInterp::Step => LaneShape::Step,
+                CurveInterp::SmoothStep => LaneShape::SmoothStep,
             },
         })
     }

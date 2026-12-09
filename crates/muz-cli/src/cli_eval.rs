@@ -125,6 +125,7 @@ fn interp_name(interp: CurveInterp) -> &'static str {
         CurveInterp::Linear => "linear",
         CurveInterp::Smooth => "smooth",
         CurveInterp::Step => "step",
+        CurveInterp::SmoothStep => "smooth_step",
     }
 }
 

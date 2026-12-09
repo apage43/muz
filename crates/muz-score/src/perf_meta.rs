@@ -646,6 +646,9 @@ pub enum LaneShape {
     Smooth,
     /// Each breakpoint's value holds until the next one.
     Step,
+    /// Each breakpoint's value holds until the next one, then glides across a
+    /// short click-free micro-ramp at each transition.
+    SmoothStep,
 }
 
 /// The unit a [`PartLane`]'s values are written in. They are read in the unit of the
@@ -693,7 +696,7 @@ impl PartLane {
         }
         let i = self.points.partition_point(|p| p.0 <= tick);
         let ((t0, v0), (t1, v1)) = (self.points[i - 1], self.points[i]);
-        if self.shape == LaneShape::Step || t1 <= t0 {
+        if matches!(self.shape, LaneShape::Step | LaneShape::SmoothStep) || t1 <= t0 {
             return Some(v0);
         }
         let u = (tick.0 - t0.0) as f64 / (t1.0 - t0.0) as f64;

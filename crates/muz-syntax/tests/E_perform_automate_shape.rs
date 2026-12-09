@@ -21,13 +21,14 @@ fn shapes(src: &str) -> Vec<RampShape> {
 
 #[test]
 fn ramp_shape_words_are_read_and_default_to_linear() {
-    let src = "piece p\nautomate t.g.gain_db: -40 -> 0 linear\nautomate t.g.gain_db: -40 -> 0 smooth\nautomate t.g.gain_db: -40 -> 0 step\nautomate t.g.gain_db: -40 -> 0\n";
+    let src = "piece p\nautomate t.g.gain_db: -40 -> 0 linear\nautomate t.g.gain_db: -40 -> 0 smooth\nautomate t.g.gain_db: -40 -> 0 step\nautomate t.g.gain_db: -40 -> 0 smooth_step\nautomate t.g.gain_db: -40 -> 0\n";
     assert_eq!(
         shapes(src),
         [
             RampShape::Linear,
             RampShape::Smooth,
             RampShape::Step,
+            RampShape::SmoothStep,
             RampShape::Linear
         ]
     );
@@ -35,6 +36,9 @@ fn ramp_shape_words_are_read_and_default_to_linear() {
 
 #[test]
 fn step_remains_an_ordinary_name_elsewhere() {
-    let src = "piece p\nlet step = 0.25\nfn spread(pattern, step = 0.02) = pattern\nautomate t.g.gain_db: -40 -> step\nautomate t.g.gain_db: step -> 0 step\n";
-    assert_eq!(shapes(src), [RampShape::Linear, RampShape::Step]);
+    let src = "piece p\nlet step = 0.25\nlet smooth_step = 0.5\nfn spread(pattern, step = 0.02) = pattern\nautomate t.g.gain_db: -40 -> step\nautomate t.g.gain_db: step -> 0 step\nautomate t.g.gain_db: smooth_step -> 0 smooth_step\n";
+    assert_eq!(
+        shapes(src),
+        [RampShape::Linear, RampShape::Step, RampShape::SmoothStep]
+    );
 }

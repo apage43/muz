@@ -271,15 +271,18 @@ pub fn frame_to_transport_slice(
     spine.block(rate, start, frames)
 }
 
+/// Default de-click micro-ramp duration for `smooth_step` automation transitions.
+/// Short enough to preserve crisp per-note step timing while eliminating
+/// single-sample gain discontinuities/clicks; clamped to the available segment length.
+pub const STEP_GLIDE_SECONDS: f64 = 0.004;
+
 fn emit_automations(
     automations: &[AutomationSegment],
     target_node: Option<NodeId>,
     spine: &FormSpine,
     sample_rate: u32,
-    mut emit: impl FnMut(u64, GestureKind),
+    emit: impl FnMut(u64, GestureKind),
 ) {
-    let clock = TailClock::new(spine);
-    let frame = |tick: ScoreTick| (clock.seconds(tick).0 * sample_rate as f64).round() as u64;
     // In time order, so that where one segment ends as the next begins, the earlier one's
     // final value comes first and the later one's ramp is the last word at that frame.
     let mut ordered: Vec<&AutomationSegment> = automations
@@ -287,7 +290,22 @@ fn emit_automations(
         .filter(|a| target_node.is_none_or(|id| id == a.target_node))
         .collect();
     ordered.sort_by_key(|a| a.span.start);
-    for a in ordered {
+    emit_automations_ordered(&ordered, spine, sample_rate, emit);
+}
+
+fn emit_automations_ordered(
+    ordered: &[&AutomationSegment],
+    spine: &FormSpine,
+    sample_rate: u32,
+    mut emit: impl FnMut(u64, GestureKind),
+) {
+    let clock = TailClock::new(spine);
+    let frame = |tick: ScoreTick| (clock.seconds(tick).0 * sample_rate as f64).round() as u64;
+    let glide_frames = (STEP_GLIDE_SECONDS * f64::from(sample_rate))
+        .round()
+        .max(1.0) as u64;
+    let mut last_val: BTreeMap<(NodeId, ParamIdx), (u64, f32)> = BTreeMap::new();
+    for &a in ordered {
         // With no breakpoints the segment is the two-point ramp across its span.
         let two_point = [
             (a.span.start, a.from_value, true),
@@ -300,13 +318,75 @@ fn emit_automations(
         };
         for (idx, &(tick, val, ramp)) in waypoints.iter().enumerate() {
             let t0 = frame(tick);
-            emit(
-                t0,
-                GestureKind::ParamSet {
-                    param: a.param,
-                    value: val,
-                },
-            );
+            let mut glided = false;
+            if idx > 0 {
+                let (prev_tick, prev_val, prev_ramp) = waypoints[idx - 1];
+                if !prev_ramp && a.smooth {
+                    let prev_t = frame(prev_tick);
+                    if t0 > prev_t && (val - prev_val).abs() > 1e-7 {
+                        let limit = waypoints
+                            .get(idx + 1)
+                            .map_or(t0 - prev_t, |&(nt, _, _)| frame(nt).saturating_sub(t0));
+                        if limit > 0 {
+                            let dur = glide_frames.min(limit).max(1).min(u32::MAX.into()) as u32;
+                            emit(
+                                t0,
+                                GestureKind::ParamSet {
+                                    param: a.param,
+                                    value: prev_val,
+                                },
+                            );
+                            emit(
+                                t0,
+                                GestureKind::ParamLinearRamp {
+                                    param: a.param,
+                                    target: val,
+                                    duration_frames: dur,
+                                },
+                            );
+                            glided = true;
+                        }
+                    }
+                }
+            } else if !ramp
+                && a.smooth
+                && let Some(&(prev_f, prev_v)) = last_val.get(&(a.target_node, a.param))
+                && t0 >= prev_f
+                && (val - prev_v).abs() > 1e-7
+            {
+                let limit = waypoints
+                    .get(1)
+                    .map_or(glide_frames, |&(nt, _, _)| frame(nt).saturating_sub(t0));
+                if limit > 0 {
+                    let dur = glide_frames.min(limit).max(1).min(u32::MAX.into()) as u32;
+                    emit(
+                        t0,
+                        GestureKind::ParamSet {
+                            param: a.param,
+                            value: prev_v,
+                        },
+                    );
+                    emit(
+                        t0,
+                        GestureKind::ParamLinearRamp {
+                            param: a.param,
+                            target: val,
+                            duration_frames: dur,
+                        },
+                    );
+                    glided = true;
+                }
+            }
+            if !glided {
+                emit(
+                    t0,
+                    GestureKind::ParamSet {
+                        param: a.param,
+                        value: val,
+                    },
+                );
+            }
+            last_val.insert((a.target_node, a.param), (t0, val));
             // A breakpoint that does not ramp holds its value until the next one sets it.
             let Some(&(next_tick, next_val, _)) = waypoints.get(idx + 1).filter(|_| ramp) else {
                 continue;
@@ -1027,13 +1107,14 @@ impl GestureSchedule {
             tempo: TempoMap::new(spine),
             ..Self::default()
         };
-        let mut ordered: Vec<&AutomationSegment> = automations.iter().collect();
-        ordered.sort_by_key(|a| a.span.start);
-        for a in ordered {
-            let list = schedule.events.entry(a.target_node).or_default();
-            emit_automations(std::slice::from_ref(a), None, spine, rate, |f, k| {
-                list.push((f, k))
-            });
+        let mut by_node: BTreeMap<NodeId, Vec<&AutomationSegment>> = BTreeMap::new();
+        for a in automations {
+            by_node.entry(a.target_node).or_default().push(a);
+        }
+        for (node, mut segs) in by_node {
+            segs.sort_by_key(|a| a.span.start);
+            let list = schedule.events.entry(node).or_default();
+            emit_automations_ordered(&segs, spine, rate, |f, k| list.push((f, k)));
         }
         for (&id, list) in &mut schedule.events {
             list.sort_by_key(|e| e.0);
