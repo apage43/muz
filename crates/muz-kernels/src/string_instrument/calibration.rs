@@ -518,7 +518,7 @@ const VIOLIN_MODES: [ModeRow; 14] = [
     mode(2620.0, 9.5, 12.0, 102.887159, true, Hill, 4),
     mode(3080.0, 11.0, 20.0, 71.87964, true, Hill, 5),
     mode(4150.0, 16.0, 40.0, 29.334621, false, Hill, 12),
-    mode(5400.0, 18.0, 45.0, 15.079644, false, Corpus, 13),
+    mode(5400.0, 12.0, 45.0, 13.8, false, Corpus, 13),
 ];
 const VIOLA_MODES: [ModeRow; 12] = [
     mode(220.0, 16.0, 28.0, 3.110177, true, Air, 0),
@@ -647,14 +647,14 @@ const CELLO_BANDS: [DirectionalBand; 26] = [
     band(80.0, -0.21, -0.65, 0.8079),
     band(100.0, -0.58, -0.29, 0.3499),
     band(125.0, -0.55, -0.35, 0.8399),
-    band(160.0, -0.47, -0.13, 0.7213),
-    band(200.0, -0.43, -0.08, 0.6234),
-    band(250.0, 0.14, 0.54, 0.5927),
-    band(315.0, 0.27, -1.26, 0.2696),
-    band(400.0, 0.74, 1.48, 0.0159),
-    band(500.0, 0.69, -1.5, 0.062),
-    band(630.0, 2.51, 2.05, 0.1797),
-    band(800.0, 1.74, 3.07, 0.2665),
+    band(160.0, -0.15, 0.15, 0.76),
+    band(200.0, -0.10, 0.20, 0.68),
+    band(250.0, 0.30, 0.60, 0.64),
+    band(315.0, 0.27, -1.00, 0.36),
+    band(400.0, 0.60, 1.15, 0.14),
+    band(500.0, 0.55, -1.10, 0.12),
+    band(630.0, 1.70, 1.40, 0.20),
+    band(800.0, 1.20, 2.20, 0.26),
     band(1000.0, -0.02, -2.62, 0.0021),
     band(1250.0, 0.06, -0.63, 0.0183),
     band(1600.0, -1.23, -0.61, 0.0866),
@@ -943,9 +943,10 @@ fn in_phase_share(monopole: f64) -> f64 {
 }
 
 /// Gains and phases with which the two channels hear a mode at `hz` whose
-/// radiated level is `level`: the measured side-lobe levels, in phase with
-/// each other as often as the measured monopole share makes them
-/// ([`in_phase_share`]) and opposed otherwise.
+/// radiated level is `level`: near-monopole and in-phase below the body's
+/// diffraction transition (`2.8 * A0`) so a single instrument does not smear
+/// low-mid chest across L/R, transitioning smoothly to the measured directional
+/// lobes above `5.5 * A0`.
 fn channel_response(
     family: StringFamily,
     hz: f64,
@@ -953,15 +954,23 @@ fn channel_response(
     rng: &mut SeedStream,
 ) -> (f64, f64, f64, f64) {
     let (left_db, right_db, monopole) = directional_at(family, hz);
-    let gain_l = level * 10f64.powf(left_db / 20.0);
-    let gain_r = level * 10f64.powf(right_db / 20.0);
+    let a0_hz = family_modes(family)[0].freq_hz;
+    let mono_lo = 2.8 * a0_hz;
+    let mono_hi = 5.5 * a0_hz;
+    let stereo_t = ((hz - mono_lo) / (mono_hi - mono_lo)).clamp(0.0, 1.0);
+    let mean_db = 0.5 * (left_db + right_db);
+    let diff_db = 0.5 * (left_db - right_db) * (0.12 + 0.88 * stereo_t);
+    let gain_l = level * 10f64.powf((mean_db + diff_db) / 20.0);
+    let gain_r = level * 10f64.powf((mean_db - diff_db) / 20.0);
     // Sign of the mode among its neighbours, and a tilt off pure velocity.
     let polarity = if rng.unit() < 0.5 { 0.0 } else { PI };
     let phase_l = polarity + 0.5 * rng.bipolar();
-    let coherent = rng.unit() < in_phase_share(monopole);
+    let eff_monopole = monopole + (1.0 - monopole) * (1.0 - stereo_t);
+    let roll = rng.unit();
+    let coherent = hz <= mono_lo || roll < in_phase_share(eff_monopole);
     let spread = 0.5 * rng.bipolar();
     let phase_r = if coherent {
-        phase_l + 0.3 * spread
+        phase_l + (0.06 + 0.24 * stereo_t) * spread
     } else {
         phase_l + PI + spread
     };
@@ -1018,11 +1027,17 @@ impl InstrumentCalibration {
         };
 
         // Radiated level at resonance of a mode of each class, over the prior.
-        let class_level = |radiator: Radiator| match radiator {
-            Air => 1.0,
-            Weak => 0.3,
-            Corpus => 1.0,
-            Hill => 1.35,
+        // Cello favors warm lower-corpus wooden chest (`173-320 Hz`) over the
+        // `980-1480 Hz` Hill formant, and Violin softens its upper Hill slightly
+        // so high-register sustains stay singing rather than whistling.
+        let class_level = |radiator: Radiator, hz: f64| match (family, radiator) {
+            (_, Air) => 1.0,
+            (_, Weak) => 0.3,
+            (StringFamily::Cello, Corpus) if hz < 350.0 => 1.08,
+            (StringFamily::Cello, Hill) => 1.18,
+            (StringFamily::Violin, Hill) => 1.22,
+            (_, Corpus) => 1.0,
+            (_, Hill) => 1.35,
         };
 
         let mut in_loop = Vec::new();
@@ -1083,7 +1098,7 @@ impl InstrumentCalibration {
                 .clamp(2.0, 88.0)
                 .to_radians();
             let level = envelope(family, freq_hz)
-                * class_level(r.radiator)
+                * class_level(r.radiator, freq_hz)
                 * if is_hill {
                     ratio_jitter(&mut vary, level_spread)
                 } else {
@@ -1772,5 +1787,27 @@ mod tests {
         }
         assert_ne!(a.residual, b.residual);
         assert_ne!(a.residual_fir(48_000.0), b.residual_fir(48_000.0));
+    }
+
+    #[test]
+    fn low_mid_corpus_radiation_stays_phase_coherent_for_soloists() {
+        for family in StringFamily::ALL {
+            let a0_hz = family_modes(family)[0].freq_hz;
+            let mono_lo = 2.8 * a0_hz;
+            for seed in [0, 1, 4, 7] {
+                let cal = InstrumentCalibration::build(family, QualityTier::Hq, seed, false);
+                for m in &cal.radiation {
+                    if m.freq_hz <= mono_lo {
+                        let dphi = (m.phase_l - m.phase_r).sin().abs();
+                        let cos_dphi = (m.phase_l - m.phase_r).cos();
+                        assert!(
+                            cos_dphi > 0.95 && dphi < 0.30,
+                            "{family:?} seed={seed} mode {} Hz broke low-mid phase coherence: cos={cos_dphi}",
+                            m.freq_hz
+                        );
+                    }
+                }
+            }
+        }
     }
 }

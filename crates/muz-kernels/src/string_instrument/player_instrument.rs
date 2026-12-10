@@ -346,6 +346,15 @@ state! {
         mute_target: f64,
         ticks: u64,
         bridge_force: [f64; 2],
+        // Stochastic 4.0-12.5 kHz horsehair-on-rosin broadband air radiation state.
+        air_rng: u64,
+        air_hp_in: [f64; 2],
+        air_hp_out: [f64; 2],
+        air_lp_out: [f64; 2],
+        air_env: f64,
+        air_bite: f64,
+        air_prev_speed: f64,
+        air_prev_normal: f64,
     }
 }
 
@@ -454,7 +463,7 @@ impl Bowing {
                 beta_tasto: 0.19,
                 beta_ponticello: 0.04,
                 start_share: (0.45, 0.7, 0.95),
-                pull_m: (0.0008, 0.005),
+                pull_m: (0.0011, 0.0065),
                 fingerboard_gap_m: 0.006,
                 depth: (0.10, 0.62, 0.80),
                 turn_leave_cap: None,
@@ -465,7 +474,7 @@ impl Bowing {
                 beta_tasto: 0.19,
                 beta_ponticello: 0.045,
                 start_share: (0.42, 0.7, 0.90),
-                pull_m: (0.001, 0.007),
+                pull_m: (0.0020, 0.0110),
                 fingerboard_gap_m: 0.008,
                 depth: (0.04, 0.62, 0.78),
                 turn_leave_cap: Some((0.85, 0.48)),
@@ -741,6 +750,7 @@ impl PlayerInstrument {
             direction: -1.0,
             rng: SeedStream::new(self.config.player_seed, 1).0,
             drift_rng: SeedStream::new(self.config.player_seed, 2).0,
+            air_rng: SeedStream::new(self.config.player_seed, 9).0,
             per_stroke: [1.0; 4],
             open_detune_cents: 0.0,
             intonation_drift_cents: if self.config.player_seed != 0 { 1.5 } else { 0.0 },
@@ -1482,6 +1492,17 @@ impl PlayerInstrument {
             self.perform();
         }
         let normal = self.move_bow();
+        // Detect bow touchdown or direction reversal on the fixed control grid
+        // so stochastic rosin onset catch is bit-exact across all block sizes.
+        {
+            let p = &mut self.performer;
+            let engaged = p.normal > 0.0 && p.wood == 0 && p.roughness > 0.0;
+            if engaged && (p.air_prev_normal <= 0.0 || p.speed * p.air_prev_speed < -1e-6) {
+                p.air_bite = 1.0;
+            }
+            p.air_prev_speed = p.speed;
+            p.air_prev_normal = p.normal;
+        }
         let shares = ribbon_shares(self.config.tier.bow_sites(), self.performer.tilt);
         let step = 1.0 / (self.interval * self.oversampling) as f64;
         let coarse = self.config.tier.coarse_nut();
@@ -1640,6 +1661,74 @@ impl PlayerInstrument {
             &mut left[heard..n],
             &mut right[heard..n],
         );
+        self.add_rosin_air(&mut left[..n], &mut right[..n]);
+    }
+
+    /// Radiates broadband stochastic horsehair-on-rosin friction air (`~4-12 kHz`)
+    /// directly from the bow-string contact when the bow hair is engaged on a string.
+    /// Strictly zero during pizzicato, col legno, rests, or when `roughness == 0.0`.
+    fn add_rosin_air(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let p = &mut self.performer;
+        let engaged = p.normal > 0.0 && p.wood == 0 && p.roughness > 0.0;
+        if !engaged && p.air_env < 1e-9 && p.air_bite < 1e-9 {
+            p.air_env = 0.0;
+            p.air_bite = 0.0;
+            return;
+        }
+        let rate = f64::from(self.config.sample_rate);
+        let (speed_ref, normal_ref, base_gain) = match self.config.family {
+            StringFamily::Violin => (0.28, 0.85, 0.0042),
+            StringFamily::Viola => (0.28, 1.05, 0.0038),
+            StringFamily::Cello => (0.26, 1.60, 0.0036),
+            StringFamily::Contrabass => (0.24, 2.80, 0.0028),
+        };
+
+        let target_env = if engaged {
+            let spd = (p.speed.abs() / speed_ref).clamp(0.0, 2.2).powf(0.80);
+            let frc = (p.normal / normal_ref).clamp(0.0, 2.4).sqrt();
+            // Closer to bridge (`smaller beta`) radiates slightly crisper hair friction.
+            let pos = (0.11 / p.beta.clamp(0.04, 0.22)).sqrt().clamp(0.75, 1.45);
+            // Bridge mute damps upper-air radiation gently alongside the corpus.
+            let mute_atten = 1.0 / (1.0 + 0.08 * p.mute_grams);
+            p.roughness.min(2.0) * spd * frc * pos * mute_atten
+        } else {
+            0.0
+        };
+
+        let env_atk = 1.0 - (-1.0 / (0.006 * rate)).exp();
+        let env_rel = 1.0 - (-1.0 / (0.022 * rate)).exp();
+        let bite_dec = (-1.0 / (0.032 * rate)).exp();
+        // Band-shape stochastic hair grain to ~4.0-11.5 kHz (1-pole HP + 1-pole LP).
+        let hp_a = (-std::f64::consts::TAU * 4200.0 / rate).exp();
+        let lp_a = 1.0 - (-std::f64::consts::TAU * 11_200.0 / rate).exp();
+
+        let mut rng = SeedStream(p.air_rng);
+        for (ol, or) in left.iter_mut().zip(right.iter_mut()) {
+            let coef = if target_env > p.air_env { env_atk } else { env_rel };
+            p.air_env += (target_env - p.air_env) * coef;
+            p.air_bite *= bite_dec;
+
+            let amp = base_gain * p.air_env * (1.0 + 1.55 * p.air_bite);
+            if amp < 1e-10 {
+                continue;
+            }
+            // 76% center-correlated + 24% stereo hair micro-grain so soloists stay mono-focused.
+            let c = rng.bipolar();
+            let xl = 0.76 * c + 0.24 * rng.bipolar();
+            let xr = 0.76 * c + 0.24 * rng.bipolar();
+
+            let hpl = hp_a * (p.air_hp_out[0] + xl - p.air_hp_in[0]);
+            let hpr = hp_a * (p.air_hp_out[1] + xr - p.air_hp_in[1]);
+            p.air_hp_in = [xl, xr];
+            p.air_hp_out = [hpl, hpr];
+
+            p.air_lp_out[0] += (hpl - p.air_lp_out[0]) * lp_a;
+            p.air_lp_out[1] += (hpr - p.air_lp_out[1]) * lp_a;
+
+            *ol += (amp * p.air_lp_out[0]) as f32;
+            *or += (amp * p.air_lp_out[1]) as f32;
+        }
+        p.air_rng = rng.0;
     }
 
     /// Puts every vibrating thing at rest without touching the player.
@@ -1650,6 +1739,11 @@ impl PlayerInstrument {
         self.bridge.clear();
         self.decimator.clear();
         self.corpus.clear();
+        self.performer.air_hp_in = [0.0; 2];
+        self.performer.air_hp_out = [0.0; 2];
+        self.performer.air_lp_out = [0.0; 2];
+        self.performer.air_env = 0.0;
+        self.performer.air_bite = 0.0;
     }
 
     /// A sound that has died away far below anything representable in the
@@ -1660,6 +1754,7 @@ impl PlayerInstrument {
         if idle
             && self.stored_energy() < REST_ENERGY
             && self.corpus.is_quiet(REST_ENERGY.sqrt())
+            && self.performer.air_env < 1e-7
             && self.strings.iter().all(|s| !s.any_non_finite())
         {
             self.silence();
@@ -1767,17 +1862,24 @@ impl PlayerInstrument {
                 let age = hand.vibrato_age as f64 / rate;
                 let delay_s = VIBRATO_DELAY_S
                     * (1.0 + p.humanize.min(1.0) * (self.vibrato_delay_scale - 1.0));
-                let swell = ((age - delay_s) / VIBRATO_SWELL_S).clamp(0.0, 1.0);
+                let u = ((age - delay_s) / VIBRATO_SWELL_S).clamp(0.0, 1.0);
+                let swell = u * u * (3.0 - 2.0 * u);
                 let depth_wander = if self.config.player_seed != 0 {
-                    (1.0 + 0.18 * p.humanize.min(1.0) * p.drift[4]).clamp(0.65, 1.35)
+                    (1.0 + 0.26 * p.humanize.min(1.0) * p.drift[4]).clamp(0.58, 1.40)
                 } else {
                     1.0
                 };
-                let cents = hand.vibrato_cents * depth_wander * swell * hand.vibrato_phase.sin();
+                let wave = if self.config.player_seed != 0 && p.humanize > 0.0 {
+                    let phi = hand.vibrato_phase;
+                    (phi.sin() + 0.07 * (2.0 * phi + 0.45).sin()) / 1.04
+                } else {
+                    hand.vibrato_phase.sin()
+                };
+                let cents = hand.vibrato_cents * depth_wander * swell * wave;
                 ratio *= 2f64.powf(-cents / 1200.0);
             }
             let h = p.humanize;
-            let scale = 1.0 + h.min(1.0) * self.vibrato_rate_bias + 0.04 * h * p.drift[2];
+            let scale = 1.0 + h.min(1.0) * self.vibrato_rate_bias + 0.095 * h * p.drift[2];
             hand.vibrato_phase = (hand.vibrato_phase + std::f64::consts::TAU * hand.vibrato_rate * scale
                 * f64::from(passed) / rate) % std::f64::consts::TAU;
             hand.vibrato_age += u64::from(passed);
@@ -2512,8 +2614,8 @@ const OWN_BOW: u32 = u32::MAX;
 const PLUCK_RING_S: f64 = 6.0;
 /// Time a string the player has let go takes to come down to listening, s.
 const LET_GO_NOTCH_S: f64 = 0.5;
-const VIBRATO_DELAY_S: f64 = 0.04;
-const VIBRATO_SWELL_S: f64 = 0.15;
+const VIBRATO_DELAY_S: f64 = 0.065;
+const VIBRATO_SWELL_S: f64 = 0.26;
 const DRIFT_HZ: f64 = 1.0;
 const DRIFT_INTONATION_HZ: f64 = 0.35;
 const DRIFT_VIB_DEPTH_HZ: f64 = 0.45;
@@ -2758,5 +2860,58 @@ impl StringInstrumentBank {
                 right.fill(0.0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stochastic_rosin_air_activates_on_bowing_and_stays_silent_on_pizz() {
+        let mut cfg = PlayerConfig::new(StringFamily::Cello, QualityTier::Standard, 48_000);
+        cfg.instrument_seed = 4;
+        cfg.player_seed = 11;
+        // Bowed note with rosin = 1.0 vs rosin = 0.0 must differ via stochastic air + roughness.
+        let mut p_on = PlayerInstrument::new(cfg);
+        p_on.set_roughness(1.0);
+        p_on.bow_note(48.0, None);
+        let mut l_on = vec![0.0f32; 12_000];
+        let mut r_on = vec![0.0f32; 12_000];
+        p_on.process(&mut l_on, &mut r_on);
+
+        let mut p_off = PlayerInstrument::new(cfg);
+        p_off.set_roughness(0.0);
+        p_off.bow_note(48.0, None);
+        let mut l_off = vec![0.0f32; 12_000];
+        let mut r_off = vec![0.0f32; 12_000];
+        p_off.process(&mut l_off, &mut r_off);
+
+        let diff_rms = (l_on
+            .iter()
+            .zip(&l_off)
+            .map(|(a, b)| f64::from(a - b).powi(2))
+            .sum::<f64>()
+            / l_on.len() as f64)
+            .sqrt();
+        assert!(diff_rms > 1e-4, "expected measurable rosin air difference, got {diff_rms}");
+
+        // Pizzicato with bow lifted must be bit-identical regardless of rosin setting.
+        let mut z_on = PlayerInstrument::new(cfg);
+        z_on.set_roughness(1.0);
+        z_on.pluck_note(43.0, None, false);
+        let mut zl_on = vec![0.0f32; 8_000];
+        let mut zr_on = vec![0.0f32; 8_000];
+        z_on.process(&mut zl_on, &mut zr_on);
+
+        let mut z_off = PlayerInstrument::new(cfg);
+        z_off.set_roughness(0.0);
+        z_off.pluck_note(43.0, None, false);
+        let mut zl_off = vec![0.0f32; 8_000];
+        let mut zr_off = vec![0.0f32; 8_000];
+        z_off.process(&mut zl_off, &mut zr_off);
+
+        assert_eq!(zl_on, zl_off);
+        assert_eq!(zr_on, zr_off);
     }
 }

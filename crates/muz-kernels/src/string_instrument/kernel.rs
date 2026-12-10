@@ -775,13 +775,22 @@ impl StringInstrumentUnitAdapter {
             && (s.legacy_slot == u16::MAX || s.legacy_slot == note.voice_slot))
     }
 
+    fn legacy_stage_index(&self, note: PendingNote) -> Option<usize> {
+        self.staged.iter().position(|s| {
+            s.occupied && s.tone_id == DefId(0) && s.legacy_slot == note.voice_slot
+        })
+    }
+
     fn active_slot(&self, slot: u16) -> Option<usize> {
         self.voices.iter().position(|v| v.active && v.voice_slot == slot)
     }
 
     fn addressed(&self, tone_id: DefId, legacy_slot: u16) -> Option<usize> {
-        self.voices.iter().position(|v| v.active && v.tone_id == tone_id
-            && (legacy_slot == u16::MAX || v.voice_slot == legacy_slot))
+        self.voices.iter().position(|v| {
+            v.active
+                && (tone_id == DefId(0) || v.tone_id == tone_id)
+                && (legacy_slot == u16::MAX || v.voice_slot == legacy_slot)
+        })
     }
 
     fn dynamic_scale(&self, voice: &VoiceState) -> f64 {
@@ -1160,7 +1169,15 @@ impl StringInstrumentUnitAdapter {
         if !value.is_finite() {
             return;
         }
-        if let Some(index) = self.addressed(tone_id, legacy_slot) {
+        let pending_for_slot = tone_id == DefId(0)
+            && legacy_slot != u16::MAX
+            && self
+                .pending_notes
+                .iter()
+                .any(|n| n.is_some_and(|n| n.voice_slot == legacy_slot));
+        if !pending_for_slot
+            && let Some(index) = self.addressed(tone_id, legacy_slot)
+        {
             self.voices[index].lanes[lane].set_ramp(value, frames);
             if lane == LANE_TUNING {
                 self.retune_voice(index);
@@ -1173,7 +1190,8 @@ impl StringInstrumentUnitAdapter {
     }
 
     fn prepare(&self, n: PendingNote, fallback: Stroke) -> VoiceState {
-        let staged = self.stage_index(n).map_or_else(StagedTone::default, |i| self.staged[i]);
+        let stage_idx = self.stage_index(n);
+        let staged = stage_idx.map_or_else(StagedTone::default, |i| self.staged[i]);
         let continuing = (n.predecessor == Some(n.tone_id))
             .then(|| self.addressed(n.tone_id, n.voice_slot)).flatten().map(|i| &self.voices[i]);
         let inherited = continuing.and_then(|v| (!staged.has_technique).then_some(v.technique));
@@ -1188,6 +1206,15 @@ impl StringInstrumentUnitAdapter {
             tech.bow_dir
         };
         let mut lanes = staged.lanes;
+        if let Some(li) = self.legacy_stage_index(n)
+            && Some(li) != stage_idx
+        {
+            for (lane, legacy) in lanes.iter_mut().zip(&self.staged[li].lanes) {
+                if !lane.set && legacy.set {
+                    *lane = *legacy;
+                }
+            }
+        }
         if let Some(v) = continuing {
             for (lane, previous) in lanes.iter_mut().zip(&v.lanes) {
                 if !lane.set {
