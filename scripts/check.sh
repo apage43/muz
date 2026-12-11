@@ -133,7 +133,9 @@ fi
 step "cargo build"
 run cargo build --workspace --all-targets
 
-step "cargo test"
+# X_cli_examples enumerates every module, directory and standalone part.
+# Its JSON judge also checks the exit status and stderr for each invocation.
+step "cargo test (including shipped sources and acoustic examples)"
 run cargo test --workspace --no-fail-fast
 
 step "python vocal worker tests"
@@ -145,30 +147,6 @@ target_dir="$(
 )"
 mz="$target_dir/debug/mz"
 [[ -x "$mz" ]] || { echo "check.sh: $mz was not built" >&2; false; }
-
-step "mz check"
-# Every std and pack module, every example file and directory, and each part
-# file of a multi-file example on its own. A target passes when `mz check`
-# exits 0 and prints no warning or error diagnostic.
-targets=(std/*.mz packs/*.mz examples/*.mz)
-for dir in examples/*/; do
-    targets+=("$dir"*.mz "${dir%/}")
-done
-for target in "${targets[@]}"; do
-    current_step="mz check $target"
-    if ! run "$mz" check --no-daemon "$target" >"$scratch/check.out" 2>"$scratch/check.err"; then
-        cat "$scratch/check.out" "$scratch/check.err"
-        false
-    fi
-    if grep -qE '^(warning|error|Error)' "$scratch/check.err"; then
-        cat "$scratch/check.err"
-        echo "check.sh: mz check $target printed diagnostics" >&2
-        false
-    fi
-    echo "ok  $target"
-done
-current_step="mz check"
-echo "checked ${#targets[@]} targets"
 
 step "mz fmt --check"
 run "$mz" fmt --check std packs examples

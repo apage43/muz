@@ -63,6 +63,7 @@ fn X_cli_every_shipped_module_passes_static_check() {
         targets.len() >= 30,
         "expected every shipped module, found {targets:?}"
     );
+    eprintln!("checking {} shipped targets", targets.len());
     let p = Project::new();
     let failures: Vec<String> = targets
         .iter()
@@ -101,6 +102,44 @@ fn X_cli_the_judge_flags_warnings_and_failing_rules() {
         ),
     );
     assert_eq!(check_problems(&p, &clean, &[], &[]), None);
+}
+
+#[test]
+fn X_cli_judge_requires_a_successful_process_and_a_clean_report() {
+    use X_cli_shipped::report_problems;
+    use muz_types::{GateMetric, GateSeverity};
+
+    let judge = |ok, stdout: &str, stderr: &str, expected: &[&str]| {
+        let run = W_cli_common::Run {
+            ok,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        };
+        report_problems(&run, expected)
+    };
+    let row = |severity| GateMetric::new("check", "lead", 1.0, severity);
+    let report = |severity| serde_json::to_string(&[row(severity)]).unwrap();
+    let clean = report(GateSeverity::Pass);
+    let warn = report(GateSeverity::Warn);
+    let fail = report(GateSeverity::Fail);
+
+    for stdout in ["[]", &clean, &report(GateSeverity::Info)] {
+        assert_eq!(judge(true, stdout, "", &[]), None);
+    }
+    for bad in ["", "garbage", "{}", "[null]", r#"[{"severity":"Pass"}]"#] {
+        assert!(judge(true, bad, "", &[]).is_some(), "{bad}");
+    }
+    assert!(judge(false, &clean, "", &[]).is_some());
+    assert!(judge(true, &warn, "", &[]).is_some());
+    assert!(judge(true, &clean, " warning[W0301]: short bar", &[]).is_some());
+    assert!(judge(true, &clean, "error[E0558]: impossible", &[]).is_some());
+    let allowed = ["W0363", "check"];
+    assert_eq!(
+        judge(true, &warn, "warning[W0363]: fallback", &allowed),
+        None
+    );
+    assert!(judge(true, &fail, "", &allowed).is_some());
+    assert!(judge(true, &warn, "warning[W03630]: unrelated", &allowed).is_some());
 }
 
 /// Runs `mz check --audio` on one example and requires every rule to pass.

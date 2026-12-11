@@ -5,7 +5,8 @@
 
 #![allow(dead_code)]
 
-use crate::W_cli_common::Project;
+use crate::W_cli_common::{Project, Run};
+use muz_types::{GateMetric, GateSeverity};
 use std::path::{Path, PathBuf};
 
 /// The repository root.
@@ -20,7 +21,7 @@ pub fn repo_root() -> PathBuf {
 pub fn mz_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
-        .flatten()
+        .map(|entry| entry.expect("read shipped target"))
         .map(|entry| entry.path())
         .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "mz"))
         .collect();
@@ -32,7 +33,7 @@ pub fn mz_files(dir: &Path) -> Vec<PathBuf> {
 pub fn subdirs(dir: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
-        .flatten()
+        .map(|entry| entry.expect("read shipped target"))
         .map(|entry| entry.path())
         .filter(|p| p.is_dir())
         .collect();
@@ -54,13 +55,19 @@ pub fn check_problems(
     let mut args = vec!["check", "--no-daemon", "--json"];
     args.extend_from_slice(extra);
     args.push(target_text);
-    let run = project.mz(&args);
+    report_problems(&project.mz(&args), expected)
+}
+
+/// A valid empty array means the target had no checks. Missing output means
+/// we never saw a report, even when the process succeeded.
+pub fn report_problems(run: &Run, expected: &[&str]) -> Option<String> {
     let mut problems = Vec::new();
     if !run.ok {
         problems.push("`mz check` exited with failure".to_string());
     }
     let mut lines = run.stderr.lines().peekable();
     while let Some(line) = lines.next() {
+        let line = line.trim_start();
         let diagnostic =
             line.starts_with("error") || line.starts_with("warning") || line.starts_with("Error");
         let tolerated = expected
@@ -76,25 +83,21 @@ pub fn check_problems(
             }
         }
     }
-    match serde_json::from_str::<serde_json::Value>(run.stdout.trim()) {
-        Ok(serde_json::Value::Array(rows)) => {
+    match serde_json::from_str::<Vec<GateMetric>>(&run.stdout) {
+        Ok(rows) => {
             for row in rows {
-                let severity = row["severity"].as_str().unwrap_or("<none>");
-                let gate = row["gate_id"].as_str().unwrap_or("?");
-                if !matches!(severity, "Pass" | "Info") && !expected.contains(&gate) {
-                    problems.push(format!(
-                        "{severity} {} on `{}`: value {}, threshold {}, detail {}",
-                        row["gate_id"].as_str().unwrap_or("?"),
-                        row["target"].as_str().unwrap_or("?"),
-                        row["value"],
-                        row["threshold"],
-                        row["detail"],
-                    ));
+                match row.severity {
+                    GateSeverity::Info | GateSeverity::Pass => continue,
+                    GateSeverity::Warn if expected.contains(&row.gate_id.as_str()) => continue,
+                    GateSeverity::Warn | GateSeverity::Fail => problems.push(format!(
+                        "{:?} {} on `{}`: value {}, threshold {:?}, detail {:?}",
+                        row.severity, row.gate_id, row.target, row.value, row.threshold, row.detail
+                    )),
                 }
             }
         }
-        _ => problems.push(format!(
-            "no JSON report on stdout:\n{}\n{}",
+        Err(error) => problems.push(format!(
+            "invalid or missing JSON report on stdout ({error}):\n{}\n{}",
             run.stdout, run.stderr
         )),
     }
