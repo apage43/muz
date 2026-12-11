@@ -141,8 +141,11 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
 
     let (topo, section) =
         run_check_render(&ws, topo, opts, daemon.as_mut(), &references, &mut metrics)?;
-    apply_baselines(opts, &mut metrics)?;
-    let failed = metrics.iter().any(|m| m.severity == GateSeverity::Fail);
+    let comparison = apply_baselines(opts, &ws, &mut metrics);
+    if let Err(error) = &comparison {
+        eprintln!("error: {error:#}");
+    }
+    let failed = comparison.is_err() || metrics.iter().any(|m| m.severity == GateSeverity::Fail);
     if opts.json {
         metrics.extend(check_report::diagnostic_metrics(&compile_warnings));
         return Ok((check_report::metrics_json_string(&metrics)?, failed));
@@ -348,23 +351,49 @@ fn run_check_render(
     Ok((topo, section_id))
 }
 
-/// `--baseline` adds each metric's change from the saved run;
-/// `--save-baseline` writes this run's metrics.
-fn apply_baselines(opts: &CheckOptions<'_>, metrics: &mut [GateMetric]) -> Result<()> {
+/// Source and executable hashes identify the run. They may differ across a
+/// comparison, whereas the declared piece and measurement settings must agree.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Baseline<T> {
+    piece: String,
+    source_sha256: String,
+    engine_sha256: String,
+    metrics: Vec<T>,
+}
+
+fn apply_baselines(
+    opts: &CheckOptions<'_>,
+    ws: &CompiledWorkspace,
+    metrics: &mut [GateMetric],
+) -> Result<()> {
+    let piece = &ws.topology.piece_name;
     if let Some(bp) = opts.baseline {
         let raw = std::fs::read_to_string(bp)
             .with_context(|| format!("failed reading baseline `{}`", bp.display()))?;
-        let prev = check_report::metrics_from_json(&raw)
-            .with_context(|| format!("failed reading baseline `{}`", bp.display()))?;
-        attach_baseline_deltas(metrics, &prev);
+        let saved: Baseline<serde_json::Value> = serde_json::from_str(&raw)
+            .with_context(|| format!("invalid baseline `{}`. Run --save-baseline on the original score to create a new file", bp.display()))?;
+        let prev = check_report::decode_rows(saved.metrics)?;
+        attach_baseline_deltas(piece, metrics, &saved.piece, &prev)?;
     }
     if let Some(sp) = opts.save_baseline {
+        use sha2::{Digest, Sha256};
+        let mut engine = Sha256::new();
+        std::io::copy(
+            &mut std::fs::File::open(std::env::current_exe()?)?,
+            &mut engine,
+        )?;
+        let saved = Baseline {
+            piece: piece.clone(),
+            source_sha256: muz_workspace::attach::source_digest(ws),
+            engine_sha256: format!("{:x}", engine.finalize()),
+            metrics: metrics.iter().map(check_report::MetricRow::from).collect(),
+        };
         if let Some(parent) = sp.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(sp, check_report::metrics_json_string(metrics)?)?;
+        std::fs::write(sp, serde_json::to_vec_pretty(&saved)?)?;
     }
     Ok(())
 }
@@ -411,6 +440,7 @@ fn measure_check_render(
     metrics: &mut Vec<GateMetric>,
 ) {
     let RenderOutput {
+        start_frame,
         master: (master_l, master_r),
         mut stems,
         buses,
@@ -421,6 +451,7 @@ fn measure_check_render(
 
     metrics.extend(evaluate_acoustic_checks(&AcousticCheckInput {
         topology: topo,
+        start_frame,
         section: resolved_section,
         sample_rate: DEFAULT_SAMPLE_RATE,
         master: (&master_l, &master_r),
@@ -447,6 +478,12 @@ fn measure_check_render(
         {
             let mut row = GateMetric::new(gate_id, "master", value, GateSeverity::Info);
             row.section = resolved_section.map(str::to_owned);
+            row.analysis = Some(muz_types::GateAnalysis {
+                sample_rate: DEFAULT_SAMPLE_RATE,
+                start_frame,
+                frames: master_l.len() as u64,
+                settings: muz_types::AnalysisSettings::Standard,
+            });
             metrics.push(row);
         }
     }

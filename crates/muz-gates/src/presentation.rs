@@ -1,7 +1,17 @@
 //! The unit each [`GateMetric`] value and threshold is measured in, so
 //! front ends can print numbers with units instead of bare floats.
 
-use muz_types::GateMetric;
+use muz_types::{AnalysisSettings, GateMetric};
+
+/// Keep the machine-readable gate ID stable while distinguishing cutoff rules visually.
+pub fn metric_label(metric: &GateMetric) -> std::borrow::Cow<'_, str> {
+    if let Some(AnalysisSettings::SubMono { cutoff_hz }) =
+        metric.analysis.as_ref().map(|a| &a.settings)
+    {
+        return format!("{}({cutoff_hz} Hz)", metric.gate_id).into();
+    }
+    (&metric.gate_id).into()
+}
 
 /// Unit of a metric's `value`, `threshold` and `baseline_delta`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

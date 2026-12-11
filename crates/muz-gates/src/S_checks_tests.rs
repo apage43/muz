@@ -434,6 +434,7 @@ fn stem_null_compares_with_the_reference_signal() {
     let run = |references: &BTreeMap<String, StereoSignal>| {
         evaluate_acoustic_checks(&AcousticCheckInput {
             topology: &piece.topology,
+            start_frame: 0,
             section: None,
             sample_rate: RATE,
             master: (&wave, &wave),
@@ -496,6 +497,7 @@ fn acoustic_rules_run_on_buses_and_fail_on_targets_without_a_signal() {
     ]);
     let metrics = evaluate_acoustic_checks(&AcousticCheckInput {
         topology: &piece.topology,
+        start_frame: 0,
         section: None,
         sample_rate: RATE,
         master: (&quiet, &quiet),
@@ -887,6 +889,7 @@ fn metrics_carry_the_location_of_their_rule() {
     let stems = BTreeMap::from([("keys_trk".to_owned(), (wave.clone(), wave.clone()))]);
     let acoustic = evaluate_acoustic_checks(&AcousticCheckInput {
         topology: &piece.topology,
+        start_frame: 0,
         section: None,
         sample_rate: RATE,
         master: (&wave, &wave),

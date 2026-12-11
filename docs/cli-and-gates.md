@@ -132,7 +132,22 @@ An external vocal backend renders a track one phrase at a time at 48 kHz. A phra
 
 - **Static `mz check <path>`** compiles the piece, lowers performed tones, verifies devices/patches, and runs static rules without rendering audio. On a desktop machine, the shipped examples check well under a second.
 - **Warnings:** Compile, performance, and device warnings (`W0301` bar-length mismatch, `W0302` lyric/note count mismatch, `W0350` missing external asset or plugin, `W0351` ignored expression lane, `W0352` keyswitch selecting nothing, `W0353` unanswered keys, `W0357` notes past explicit tail, `W0358` note clamped at start, `W0359` voice stolen, etc.) print as diagnostics and do not fail a command on their own. `mz check --json` lists compile/perform/device warnings as `compile.<code>` rows.
-- **Acoustic `mz check --audio <path>`** renders the piece (or `--section <sec#k>`, always exact—never `--preview`), evaluates both static and acoustic checks, and appends master `telemetry.*` `INFO` rows. `--save-baseline <path>` writes metrics JSON; `--baseline <path>` attaches per-metric `Delta` values.
+- **Acoustic `mz check --audio <path>`** renders the piece (or `--section <sec#k>`, always exact—never `--preview`), evaluates both static and acoustic checks, and appends master `telemetry.*` `INFO` rows.
+
+### Compare two renders
+
+Save the original run, edit the score, then compare the new run with the saved one. Both commands render audio. Keep the original file until you finish the comparison.
+
+```sh
+mz check . --save-baseline before.json
+mz check . --baseline before.json --json
+```
+
+The saved object contains the declared piece name, SHA-256 digests of the compiled sources and checking executable, and a `metrics` array. The digests tell you which run produced the file. They can change between runs. The ordinary `--json` report remains an array.
+
+A delta is the current measurement minus its previous value. The piece, target, measurement, section and analysis settings must match. Audio rows record the sample rate, first frame and length of the measured window. Frequency bands and correlation cutoffs are part of the measurement. Stem null checks identify the decoded reference samples, so moving the same WAV is safe. Changing a limit can change the verdict without losing the comparison.
+
+A dash (`null` in JSON) means there is no comparable finite value. Assertions, diagnostics and unevaluated checks have no delta. Repeated checks of the same measurement may use different limits. If their values disagree, or the baseline belongs to another piece, the command fails and prints the absolute results without deltas. For older files containing only an array, rerun the original source with `--save-baseline` at a new path. Keep archived files intact.
 
 ### Targets, Comparators, Units, & `scope`
 

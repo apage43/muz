@@ -1124,6 +1124,24 @@ mod schema {
         Notes(Vec<GateNote>),
     }
 
+    /// Inputs that change what a gate measures, independent of the acceptance bound.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub enum AnalysisSettings {
+        Standard,
+        SubMono { cutoff_hz: f32 },
+        Ltas { low_hz: f32, high_hz: f32 },
+        StemNull { reference_sha256: String },
+    }
+
+    /// The actual signal window, including any rendered tail.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct GateAnalysis {
+        pub sample_rate: u32,
+        pub start_frame: u64,
+        pub frames: u64,
+        pub settings: AnalysisSettings,
+    }
+
     /// Structured metric record emitted by `muz-gates`; human formatting lives in `muz-cli` / `docs`.
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     pub struct GateMetric {
@@ -1132,6 +1150,8 @@ mod schema {
         pub section: Option<String>,
         pub value: f64,
         pub baseline_delta: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub analysis: Option<GateAnalysis>,
         pub threshold: Option<f64>,
         pub severity: GateSeverity,
         /// Where the rule or assertion that produced this metric was declared.
@@ -1155,6 +1175,7 @@ mod schema {
                 section: None,
                 value,
                 baseline_delta: None,
+                analysis: None,
                 threshold: None,
                 severity,
                 location: None,

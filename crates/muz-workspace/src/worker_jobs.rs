@@ -145,6 +145,7 @@ fn execute_with(
     let topo = prepared.topology.clone();
     drop(prepared);
     let RenderOutput {
+        start_frame,
         section,
         master: (left, right),
         mut stems,
@@ -155,6 +156,7 @@ fn execute_with(
         stems.extend(buses);
         metrics.extend(evaluate_acoustic_checks(&AcousticCheckInput {
             topology: &topo,
+            start_frame,
             section: section.as_deref(),
             sample_rate: DEFAULT_SAMPLE_RATE,
             master: (&left, &right),

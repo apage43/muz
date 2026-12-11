@@ -389,7 +389,7 @@ fn baseline_deltas_match_gate_target_and_section_exactly() {
         make("lra", "mix", Some("verse"), 1.75),
     ];
     current[2].baseline_delta = Some(99.0);
-    attach_baseline_deltas(&mut current, &baseline);
+    attach_baseline_deltas("piece", &mut current, "piece", &baseline).unwrap();
     assert_eq!(
         current.map(|m| m.baseline_delta),
         [Some(-0.5), Some(2.5), None, Some(0.75)]
@@ -693,4 +693,83 @@ mod X_cli_timing {
         assert!(!metrics.is_empty());
         assert!(elapsed < Duration::from_millis(10), "{elapsed:?}");
     }
+}
+
+#[test]
+fn baselines_identify_windows_rates_and_reference_audio() {
+    let wave = sine(220.0, 0.2, 4800);
+    let other = sine(440.0, 0.2, 4800);
+    let rules = [GateDecl::new(
+        "mix",
+        vec![GateRule::StemNull {
+            bound: GateBound::at_most(-120.0),
+            scope: GateScope::Any,
+        }],
+    )];
+    let run = |reference: &[f32]| {
+        evaluate_acoustic_gates(
+            &rules,
+            "mix",
+            None,
+            &wave,
+            &wave,
+            RATE,
+            Some((reference, reference)),
+        )
+    };
+    let saved = run(&wave);
+    let mut same = run(&wave);
+    attach_baseline_deltas("p", &mut same, "p", &saved).unwrap();
+    assert_eq!(same[0].baseline_delta, Some(0.0));
+    let mut changed = run(&other);
+    for field in [0, 1, 2] {
+        let mut m = same[0].clone();
+        let analysis = m.analysis.as_mut().unwrap();
+        match field {
+            0 => analysis.start_frame += 1,
+            1 => analysis.frames += 1,
+            _ => analysis.sample_rate = 44_100,
+        }
+        changed.push(m);
+    }
+    attach_baseline_deltas("p", &mut changed, "p", &saved).unwrap();
+    assert!(changed.iter().all(|m| m.baseline_delta.is_none()));
+}
+
+#[test]
+fn repeated_measurements_must_agree_and_missing_values_cannot_compare() {
+    let m = GateMetric::new("crest", "mix", 8.0, GateSeverity::Pass);
+    let mut another = m.clone();
+    another.threshold = Some(11.0);
+    another.severity = GateSeverity::Fail;
+    let mut current = [m.clone(), another.clone()];
+    let mut saved = current.clone();
+    attach_baseline_deltas("p", &mut current, "p", &saved).unwrap();
+    assert!(current.iter().all(|r| r.baseline_delta == Some(0.0)));
+    saved[1].value = 9.0;
+    assert!(matches!(
+        attach_baseline_deltas("p", &mut current, "p", &saved),
+        Err(ComparisonError::Ambiguous {
+            run: "baseline",
+            ..
+        })
+    ));
+    assert!(
+        current
+            .iter()
+            .all(|r| r.baseline_delta.is_none() && r.value == 8.0)
+    );
+    assert!(matches!(
+        attach_baseline_deltas("p", &mut saved, "p", &current),
+        Err(ComparisonError::Ambiguous { run: "current", .. })
+    ));
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        another.value = value;
+        attach_baseline_deltas("p", &mut current, "p", &[another.clone()]).unwrap();
+        assert!(current.iter().all(|r| r.baseline_delta.is_none()));
+    }
+    another.value = 0.0;
+    another.detail = Some(GateDetail::Unevaluated(GateUnevaluated::NoReference));
+    attach_baseline_deltas("p", &mut current, "p", &[another]).unwrap();
+    assert!(current.iter().all(|r| r.baseline_delta.is_none()));
 }

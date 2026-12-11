@@ -8,8 +8,9 @@ use anyhow::{Context, Result, bail};
 use muz_gates::{GateUnit, StereoSignal, metric_unit};
 use muz_score::CheckAssertionResult;
 use muz_types::{
-    CANONICAL_PPQ, Diagnostic, DiagnosticSeverity, GateBound, GateCompareOp, GateDetail,
-    GateMetric, GateRule, GateSeverity, GateUnevaluated, SessionTopology, SourceLocation,
+    CANONICAL_PPQ, Diagnostic, DiagnosticSeverity, GateAnalysis, GateBound, GateCompareOp,
+    GateDetail, GateMetric, GateRule, GateSeverity, GateUnevaluated, SessionTopology,
+    SourceLocation,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -375,7 +376,8 @@ pub(crate) fn metrics_table(
         };
         table.push_str(&format!(
             "| {badge:<4} | {} | {} | {value} | {delta} | {threshold} |\n",
-            m.target, m.gate_id,
+            m.target,
+            muz_gates::metric_label(m),
         ));
     }
     // Then why each warning or failure that carries a reason happened.
@@ -410,6 +412,7 @@ pub(crate) fn diagnostic_metrics(diags: &[Diagnostic]) -> Vec<GateMetric> {
                 section: None,
                 value: 1.0,
                 baseline_delta: None,
+                analysis: None,
                 threshold: Some(0.0),
                 severity,
                 location: Some(SourceLocation {
@@ -423,6 +426,8 @@ pub(crate) fn diagnostic_metrics(diags: &[Diagnostic]) -> Vec<GateMetric> {
 }
 
 mod decode;
+pub(crate) use decode::decode_rows;
+#[cfg(test)]
 pub(crate) use decode::metrics_from_json;
 
 /// A number that JSON can hold, or its non-finite spelling.
@@ -445,6 +450,8 @@ pub(crate) struct MetricRow<'a> {
     section: &'a Option<String>,
     value: JsonNumber,
     baseline_delta: Option<JsonNumber>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    analysis: Option<&'a GateAnalysis>,
     threshold: Option<JsonNumber>,
     severity: GateSeverity,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -462,6 +469,7 @@ impl<'a> From<&'a GateMetric> for MetricRow<'a> {
             section,
             value,
             baseline_delta,
+            analysis,
             threshold,
             severity,
             location,
@@ -473,6 +481,7 @@ impl<'a> From<&'a GateMetric> for MetricRow<'a> {
             section,
             value: JsonNumber(*value),
             baseline_delta: baseline_delta.map(JsonNumber),
+            analysis: analysis.as_ref(),
             threshold: threshold.map(JsonNumber),
             severity: *severity,
             location: location.as_ref(),

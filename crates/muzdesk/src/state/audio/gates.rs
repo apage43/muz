@@ -129,7 +129,7 @@ fn gates_report(
                     .unwrap_or_default(),
             };
             DeskGateMetric {
-                id: metric.gate_id,
+                id: muz_gates::metric_label(&metric).into_owned(),
                 target: metric.target,
                 section: metric.section,
                 passed: matches!(metric.severity, GateSeverity::Pass | GateSeverity::Info),
@@ -221,6 +221,7 @@ fn measure_acoustic_gates(
                 output.stems.extend(output.buses);
                 metrics.extend(muz_gates::evaluate_acoustic_checks(&AcousticCheckInput {
                     topology: &measurement_topology,
+                    start_frame: output.start_frame,
                     section,
                     sample_rate: rate,
                     master: (&output.master.0, &output.master.1),

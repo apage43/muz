@@ -14,6 +14,7 @@
 //! in `muz-cli` and `docs/`.
 
 pub mod acoustic;
+mod baseline;
 pub mod phys_lint;
 pub mod presentation;
 pub mod prosody;
@@ -23,15 +24,17 @@ pub mod strings;
 mod zones;
 
 pub use acoustic::{AudioMeasurements, DB_FLOOR, FrameCountMismatch, stem_null_diff_db};
-pub use presentation::{GateUnit, metric_unit};
+pub use baseline::{ComparisonError, attach_baseline_deltas};
+pub use presentation::{GateUnit, metric_label, metric_unit};
 pub use prosody::{check_part_prosody, check_pitch_range, lookup_word_phones, word_syllables};
 pub use samples::sample_seconds;
 
 use muz_perform::{PerformedTone, allocate_voices};
 use muz_score::{CheckAssertionResult, PartScore};
 use muz_types::{
-    FormSpine, GateBound, GateDecl, GateDetail, GateMetric, GateRule, GateSeverity,
-    GateUnevaluated, Seconds, SessionTopology, SourceLocation, TrackBinding,
+    AnalysisSettings, FormSpine, GateAnalysis, GateBound, GateDecl, GateDetail, GateMetric,
+    GateRule, GateSeverity, GateUnevaluated, Seconds, SessionTopology, SourceLocation,
+    TrackBinding,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -164,6 +167,7 @@ fn metric(
         section: section.map(str::to_owned),
         value,
         baseline_delta: None,
+        analysis: None,
         threshold,
         severity,
         location: None,
@@ -686,6 +690,23 @@ pub fn evaluate_static_gates(
     evaluate_static_gates_with_tracks(decls, &[], parts, performed, spine)
 }
 
+/// Hash decoded samples, independent of the WAV path and header metadata.
+fn reference_digest(left: &[f32], right: &[f32]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for channel in [left, right] {
+        digest.update((channel.len() as u64).to_le_bytes());
+        let mut buffer = [0u8; 4096];
+        for chunk in channel.chunks(1024) {
+            for (bytes, sample) in buffer.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+                bytes.copy_from_slice(&sample.to_le_bytes());
+            }
+            digest.update(&buffer[..chunk.len() * 4]);
+        }
+    }
+    format!("{:x}", digest.finalize())
+}
+
 /// Measures the acoustic rules of one declaration against one render. Rules
 /// outside `section`'s scope and score rules produce nothing; every other rule
 /// produces exactly one metric.
@@ -694,10 +715,12 @@ fn measure_acoustic_rules(
     section: Option<&str>,
     (left, right): (&[f32], &[f32]),
     sample_rate: u32,
+    start_frame: u64,
     reference: Option<(&[f32], &[f32])>,
     metrics: &mut Vec<GateMetric>,
 ) {
     let target = decl.target.as_str();
+    let reference_hash = std::cell::OnceCell::new();
     let measurements = std::cell::OnceCell::new();
     let audio = || measurements.get_or_init(|| AudioMeasurements::new(left, right, sample_rate));
     for (index, rule) in decl.rules.iter().enumerate() {
@@ -775,7 +798,33 @@ fn measure_acoustic_rules(
             | GateRule::Monophonic { .. }
             | GateRule::ZoneCoverage => continue,
         };
+        let settings = match rule {
+            GateRule::SubMonoCorr { cutoff_hz, .. } => AnalysisSettings::SubMono {
+                cutoff_hz: *cutoff_hz,
+            },
+            GateRule::LtasBand {
+                low_hz, high_hz, ..
+            } => AnalysisSettings::Ltas {
+                low_hz: *low_hz,
+                high_hz: *high_hz,
+            },
+            GateRule::StemNull { .. } => AnalysisSettings::StemNull {
+                reference_sha256: reference_hash
+                    .get_or_init(|| {
+                        let (l, r) = reference.expect("stem null was measured");
+                        reference_digest(l, r)
+                    })
+                    .clone(),
+            },
+            _ => AnalysisSettings::Standard,
+        };
         let mut m = bound_metric(id, target, section, value, bound);
+        m.analysis = Some(GateAnalysis {
+            sample_rate,
+            start_frame,
+            frames: left.len() as u64,
+            settings,
+        });
         if !audio().is_valid() {
             m.severity = GateSeverity::Fail;
             m.detail = Some(GateDetail::Unevaluated(GateUnevaluated::InvalidAudio));
@@ -806,6 +855,7 @@ pub fn evaluate_acoustic_gates(
             section,
             (left, right),
             sample_rate,
+            0,
             reference_stem,
             &mut metrics,
         );
@@ -820,6 +870,7 @@ pub struct AcousticCheckInput<'a> {
     /// The rendered section occurrence, or `None` for the whole piece.
     pub section: Option<&'a str>,
     pub sample_rate: u32,
+    pub start_frame: u64,
     pub master: (&'a [f32], &'a [f32]),
     /// Rendered outputs by track id and by bus id.
     pub stems: &'a BTreeMap<String, StereoSignal>,
@@ -886,6 +937,7 @@ pub fn evaluate_acoustic_checks(input: &AcousticCheckInput<'_>) -> Vec<GateMetri
                     input.section,
                     signal,
                     input.sample_rate,
+                    input.start_frame,
                     reference,
                     &mut metrics,
                 );
@@ -894,20 +946,6 @@ pub fn evaluate_acoustic_checks(input: &AcousticCheckInput<'_>) -> Vec<GateMetri
         }
     }
     metrics
-}
-
-pub fn attach_baseline_deltas(current: &mut [GateMetric], baseline: &[GateMetric]) {
-    fn key(metric: &GateMetric) -> (&str, &str, Option<&str>) {
-        (&metric.gate_id, &metric.target, metric.section.as_deref())
-    }
-
-    let mut values = BTreeMap::new();
-    for metric in baseline {
-        values.entry(key(metric)).or_insert(metric.value);
-    }
-    for metric in current {
-        metric.baseline_delta = values.get(&key(metric)).map(|prior| metric.value - prior);
-    }
 }
 
 #[cfg(test)]

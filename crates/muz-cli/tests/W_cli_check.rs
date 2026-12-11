@@ -163,11 +163,7 @@ fn json_keeps_non_finite_measurements_and_baselines_read_them_back() {
         "{}",
         again.stdout
     );
-    assert!(
-        again.stdout.contains("| NaN | NaN | - |"),
-        "{}",
-        again.stdout
-    );
+    assert!(again.stdout.contains("| NaN | - | - |"), "{}", again.stdout);
 }
 
 #[test]
@@ -204,4 +200,116 @@ fn a_window_limit_prints_both_ends() {
         "{}",
         run.all()
     );
+}
+
+#[test]
+fn baseline_tracks_measurements_across_edits_and_rejects_conflicts() {
+    let p = Project::new();
+    let score = r#"piece shared
+tempo 120bpm
+form first:5 second:2 last:1
+let level = -12dB
+part one : Poly { score { | c2:w | * 8 } }
+part two : Poly { score { | g4:w | * 8 } }
+track left = one -> synth.studio() -> master @ level, pan = -1
+track right = two -> synth.studio() -> master @ level, pan = 1
+"#;
+    let rules = "check master: ltas(2kHz..4kHz, < 0dB), ltas(4kHz..8kHz, < 0dB), sub_mono_corr(35Hz, > -1), sub_mono_corr(150Hz, > -1)\n";
+    let path = p.write("piece.mz", &format!("{score}{rules}"));
+    let saved = p.mz(&[
+        "check",
+        "--no-daemon",
+        "--save-baseline",
+        "base.json",
+        "piece.mz",
+    ]);
+    assert!(saved.ok, "{}", saved.all());
+    let mut base: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(p.path("base.json")).unwrap()).unwrap();
+    assert_eq!(base["piece"], "shared");
+    for field in ["source_sha256", "engine_sha256"] {
+        assert_eq!(base[field].as_str().unwrap().len(), 64);
+    }
+    let compare = || {
+        let run = p.mz(&[
+            "check",
+            "--no-daemon",
+            "--baseline",
+            "base.json",
+            "--json",
+            "piece.mz",
+        ]);
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{}", run.all()));
+        (run, rows)
+    };
+    let (run, original) = compare();
+    assert!(run.ok, "{}", run.all());
+    assert!(
+        original.iter().all(|row| row["baseline_delta"] == 0.0),
+        "{}",
+        run.all()
+    );
+    assert_ne!(original[2]["value"], original[3]["value"]);
+    assert_eq!(
+        original[2]["analysis"]["settings"]["SubMono"]["cutoff_hz"],
+        35.0
+    );
+    assert_eq!(
+        original[3]["analysis"]["settings"]["SubMono"]["cutoff_hz"],
+        150.0
+    );
+
+    let reordered = "check master: sub_mono_corr(150Hz, > -1), sub_mono_corr(35Hz, > 0.99), sub_mono_corr(35Hz, > -1), sub_mono_corr(80Hz, > -1), ltas(4kHz..8kHz, < 0dB), ltas(2kHz..4kHz, < 0dB)\n";
+    std::fs::write(&path, format!("{score}// moved\n{reordered}")).unwrap();
+    let (run, rows) = compare();
+    assert!(!run.ok);
+    assert_eq!(rows[1]["severity"], "Fail");
+    assert_eq!(rows[2]["severity"], "Pass");
+    for i in [0, 1, 2, 4, 5] {
+        assert_eq!(rows[i]["baseline_delta"], 0.0, "{}", run.all());
+    }
+    assert!(rows[3]["baseline_delta"].is_null());
+    let report = p.mz(&[
+        "check",
+        "--no-daemon",
+        "--baseline",
+        "base.json",
+        "piece.mz",
+    ]);
+    assert!(
+        report.stdout.contains("sub_mono_corr(35 Hz)")
+            && report.stdout.contains("sub_mono_corr(150 Hz)")
+    );
+
+    std::fs::write(
+        &path,
+        format!("{score}{rules}").replace("piece shared", "piece another"),
+    )
+    .unwrap();
+    let (run, rows) = compare();
+    assert!(!run.ok && run.stderr.contains("another"), "{}", run.all());
+    assert!(rows.iter().all(|row| row["baseline_delta"].is_null()));
+
+    std::fs::write(&path, format!("{score}{rules}")).unwrap();
+    let mut duplicate = base["metrics"][2].clone();
+    duplicate["value"] = 0.75.into();
+    base["metrics"].as_array_mut().unwrap().push(duplicate);
+    p.write("base.json", &base.to_string());
+    let (run, rows) = compare();
+    assert!(
+        !run.ok && run.stderr.contains("conflicting baseline values"),
+        "{}",
+        run.all()
+    );
+    assert!(rows.iter().all(|row| row["baseline_delta"].is_null()));
+    assert_eq!(rows[2]["value"], original[2]["value"]);
+    p.write("base.json", &base["metrics"].to_string());
+    let (run, rows) = compare();
+    assert!(
+        !run.ok && run.stderr.contains("--save-baseline"),
+        "{}",
+        run.all()
+    );
+    assert_eq!(rows[2]["value"], original[2]["value"]);
 }

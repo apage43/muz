@@ -146,7 +146,7 @@ track lead_trk = lead -> synth.studio() -> [fx.gain()] -> bus_a @ -3dB
 track bass_trk = bass -> synth.studio() -> master @ -8dB
 bus bus_a = [fx.gain(gain_db = -2.0dB)] -> master
 
-check master: true_peak(< -1dBTP)
+check master: true_peak(< -1dBTP), sub_mono_corr(35Hz, > -1), sub_mono_corr(150Hz, > -1)
 check bus_a: true_peak(< 0dBTP)
 "#;
 
@@ -364,31 +364,67 @@ fn stems_and_audio_checks_through_the_daemon_match_in_process() -> Result<()> {
     ensure!(d.stdout.replace("sd", "X") == l.stdout.replace("sl", "X"));
 
     for extra in [&[][..], &["--section", "a#1"][..]] {
-        let d = p.mz(
-            &[&["check", "p.mz", "--audio", "--json", "--daemon"], extra].concat(),
-            &[],
-        )?;
-        let l = p.mz(
+        let saved = p.mz(
             &[
-                &["check", "p.mz", "--audio", "--json", "--no-daemon"],
+                &[
+                    "check",
+                    "p.mz",
+                    "--no-daemon",
+                    "--save-baseline",
+                    "base.json",
+                ],
                 extra,
             ]
             .concat(),
             &[],
         )?;
-        ensure!(d.ok == l.ok, "{}\n---\n{}", d.all(), l.all());
-        ensure!(
-            d.stdout.contains("true_peak") && d.stdout.contains("bus_a"),
-            "{}",
-            d.all()
-        );
-        ensure!(d.stdout == l.stdout, "{}\n---\n{}", d.stdout, l.stdout);
-        ensure!(d.stderr == l.stderr, "{}\n---\n{}", d.stderr, l.stderr);
+        ensure!(p.root.join("base.json").exists(), "{}", saved.all());
+        for format in [&[][..], &["--json"][..]] {
+            let run = |mode| {
+                p.mz(
+                    &[
+                        &["check", "p.mz", "--baseline", "base.json", mode],
+                        extra,
+                        format,
+                    ]
+                    .concat(),
+                    &[],
+                )
+            };
+            let d = run("--daemon")?;
+            let l = run("--no-daemon")?;
+            ensure!(d.ok == l.ok, "{}\n---\n{}", d.all(), l.all());
+            ensure!(
+                d.stdout.contains("true_peak") && d.stdout.contains("bus_a"),
+                "{}",
+                d.all()
+            );
+            ensure!(d.stdout == l.stdout, "{}\n---\n{}", d.stdout, l.stdout);
+            ensure!(d.stderr == l.stderr, "{}\n---\n{}", d.stderr, l.stderr);
+            if format.is_empty() {
+                ensure!(
+                    d.stdout.contains("sub_mono_corr(35 Hz)")
+                        && d.stdout.contains("sub_mono_corr(150 Hz)")
+                );
+            } else {
+                let rows: Vec<serde_json::Value> = serde_json::from_str(&d.stdout)?;
+                let correlations: Vec<_> = rows
+                    .iter()
+                    .filter(|r| r["gate_id"] == "sub_mono_corr")
+                    .collect();
+                ensure!(
+                    correlations.len() == 2
+                        && correlations.iter().all(|row| row["baseline_delta"] == 0.0),
+                    "{}",
+                    d.all()
+                );
+            }
+        }
     }
-    ensure!(p.jobs() == before + 3);
+    ensure!(p.jobs() == before + 5);
     // A static check renders nothing, so it sends the daemon no job.
     p.ok(&["check", "p.mz", "--daemon"], &[])?;
-    ensure!(p.jobs() == before + 3);
+    ensure!(p.jobs() == before + 5);
     Ok(())
 }
 

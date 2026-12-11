@@ -16,8 +16,12 @@ fn non_finite_from_word(word: &str) -> Option<f64> {
 
 /// Reads the JSON report emitted by `mz check`, turning
 /// the non-finite spellings back into numbers.
+#[cfg(test)]
 pub(crate) fn metrics_from_json(raw: &str) -> Result<Vec<GateMetric>> {
-    let rows: Vec<serde_json::Value> = serde_json::from_str(raw)?;
+    decode_rows(serde_json::from_str(raw)?)
+}
+
+pub(crate) fn decode_rows(rows: Vec<serde_json::Value>) -> Result<Vec<GateMetric>> {
     let mut metrics = Vec::with_capacity(rows.len());
     for (i, mut row) in rows.into_iter().enumerate() {
         let mut restored: Vec<(&str, f64)> = Vec::new();
