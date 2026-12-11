@@ -6,8 +6,11 @@
 #![allow(dead_code)]
 
 use crate::W_cli_common::{Project, Run};
-use muz_types::{GateMetric, GateSeverity};
+use muz_types::GateSeverity;
 use std::path::{Path, PathBuf};
+
+#[path = "../../src/check_report/decode.rs"]
+mod decode;
 
 /// The repository root.
 pub fn repo_root() -> PathBuf {
@@ -83,7 +86,7 @@ pub fn report_problems(run: &Run, expected: &[&str]) -> Option<String> {
             }
         }
     }
-    match serde_json::from_str::<Vec<GateMetric>>(&run.stdout) {
+    match decode::metrics_from_json(&run.stdout) {
         Ok(rows) => {
             for row in rows {
                 match row.severity {

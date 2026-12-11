@@ -422,7 +422,8 @@ pub(crate) fn diagnostic_metrics(diags: &[Diagnostic]) -> Vec<GateMetric> {
         .collect()
 }
 
-const NUMBER_FIELDS: [&str; 3] = ["value", "threshold", "baseline_delta"];
+mod decode;
+pub(crate) use decode::metrics_from_json;
 
 /// A number that JSON can hold, or its non-finite spelling.
 struct JsonNumber(f64);
@@ -487,47 +488,6 @@ impl<'a> From<&'a GateMetric> for MetricRow<'a> {
 pub(crate) fn metrics_json_string(metrics: &[GateMetric]) -> Result<String> {
     let rows: Vec<MetricRow<'_>> = metrics.iter().map(MetricRow::from).collect();
     Ok(serde_json::to_string_pretty(&rows)?)
-}
-
-fn non_finite_from_word(word: &str) -> Option<f64> {
-    match word {
-        "NaN" | "nan" => Some(f64::NAN),
-        "+inf" | "inf" | "Infinity" => Some(f64::INFINITY),
-        "-inf" | "-Infinity" => Some(f64::NEG_INFINITY),
-        _ => None,
-    }
-}
-
-/// Reads metrics written by [`metrics_json_string`] (a saved baseline), turning
-/// the non-finite spellings back into numbers.
-pub(crate) fn metrics_from_json(raw: &str) -> Result<Vec<GateMetric>> {
-    let rows: Vec<serde_json::Value> = serde_json::from_str(raw)?;
-    let mut metrics = Vec::with_capacity(rows.len());
-    for (i, mut row) in rows.into_iter().enumerate() {
-        let mut restored: Vec<(&str, f64)> = Vec::new();
-        if let Some(obj) = row.as_object_mut() {
-            for field in NUMBER_FIELDS {
-                if let Some(serde_json::Value::String(word)) = obj.get(field) {
-                    let number = non_finite_from_word(word).with_context(|| {
-                        format!("metric {i}: `{field}` is `{word}`, not a number")
-                    })?;
-                    restored.push((field, number));
-                    obj.insert(field.to_owned(), serde_json::Value::from(0.0));
-                }
-            }
-        }
-        let mut m: GateMetric =
-            serde_json::from_value(row).with_context(|| format!("metric {i} is malformed"))?;
-        for (field, number) in restored {
-            match field {
-                "value" => m.value = number,
-                "threshold" => m.threshold = Some(number),
-                _ => m.baseline_delta = Some(number),
-            }
-        }
-        metrics.push(m);
-    }
-    Ok(metrics)
 }
 
 /// Parses a `--reference TARGET=WAV` argument.

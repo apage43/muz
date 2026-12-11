@@ -129,6 +129,12 @@ fn X_cli_judge_requires_a_successful_process_and_a_clean_report() {
     for bad in ["", "garbage", "{}", "[null]", r#"[{"severity":"Pass"}]"#] {
         assert!(judge(true, bad, "", &[]).is_some(), "{bad}");
     }
+    // Silence has a valid non-finite representation in the CLI report.
+    let mut telemetry = serde_json::to_value(row(GateSeverity::Info)).unwrap();
+    telemetry["value"] = "-inf".into();
+    assert_eq!(judge(true, &format!("[{telemetry}]"), "", &[]), None);
+    telemetry["value"] = "loud".into();
+    assert!(judge(true, &format!("[{telemetry}]"), "", &[]).is_some());
     assert!(judge(false, &clean, "", &[]).is_some());
     assert!(judge(true, &warn, "", &[]).is_some());
     assert!(judge(true, &clean, " warning[W0301]: short bar", &[]).is_some());

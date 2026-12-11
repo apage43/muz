@@ -1,40 +1,6 @@
 #!/usr/bin/env bash
-# Local check gate for the muz2 workspace. There is no hosted CI: run this
-# before pushing.
-#
-#   scripts/check.sh           full gate (fmt, clippy, build, tests, python
-#                              worker tests, mz check / mz fmt --check over
-#                              std/, packs/ and examples/)
-#   scripts/check.sh --quick   fmt, clippy, and the tests of the crates that
-#                              differ from `main` (committed, staged, unstaged
-#                              or untracked)
-#
-# Environment knobs (all optional):
-#   CARGO_BUILD_JOBS         default: one job per ~3 GB of MemAvailable, 1..16
-#   CARGO_PROFILE_DEV_DEBUG  default: 0
-#   CHECK_NICE               niceness for every step, default: 10
-#   CHECK_BASE               ref that --quick diffs against, default: main
-#
-# Every step runs headless with a private XDG_RUNTIME_DIR and XDG_CACHE_HOME,
-# so the check never touches the user's daemon sockets, shared memory or
-# render caches.
-
-set -Eeuo pipefail
-
-usage() {
-    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
-}
-
-quick=0
-for arg in "$@"; do
-    case "$arg" in
-        --quick) quick=1 ;;
-        -h | --help) usage; exit 0 ;;
-        *) echo "check.sh: unknown argument '$arg'" >&2; usage >&2; exit 2 ;;
-    esac
-done
-
-# Git hooks run with GIT_DIR (and friends) set; cargo must never see them.
+# Keep hook variables away from Cargo, and checks away from the live daemon.
+set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -54,103 +20,12 @@ nice_level="${CHECK_NICE:-10}"
 
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/mz-check.XXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
-mkdir -p -m 700 "$scratch/runtime" "$scratch/cache"
+for dir in runtime cache config data; do
+    mkdir -m 700 "$scratch/$dir"
+done
 export XDG_RUNTIME_DIR="$scratch/runtime"
 export XDG_CACHE_HOME="$scratch/cache"
+export XDG_CONFIG_HOME="$scratch/config"
+export XDG_DATA_HOME="$scratch/data"
 
-current_step=""
-on_error() {
-    echo >&2
-    echo "check.sh: FAILED at step: $current_step" >&2
-}
-trap on_error ERR
-
-step() {
-    current_step="$1"
-    echo
-    echo "==> [$current_step]"
-}
-
-run() {
-    nice -n "$nice_level" "$@"
-}
-
-echo "check.sh: root=$root jobs=$CARGO_BUILD_JOBS nice=$nice_level mode=$([[ $quick == 1 ]] && echo quick || echo full)"
-
-step "cargo fmt"
-run cargo fmt --all -- --check
-
-step "cargo clippy"
-run cargo clippy --workspace --all-targets -- -D warnings
-
-if [[ $quick == 1 ]]; then
-    step "changed crates"
-    base_ref="${CHECK_BASE:-main}"
-    base="$(git merge-base "$base_ref" HEAD)"
-    changed_files="$(
-        {
-            git diff --name-only "$base"
-            git ls-files --others --exclude-standard
-        } | sort -u
-    )"
-    whole_workspace=0
-    declare -A packages=()
-    while IFS= read -r file; do
-        [[ -z "$file" ]] && continue
-        case "$file" in
-            Cargo.toml | Cargo.lock | rust-toolchain* | .cargo/*) whole_workspace=1 ;;
-            crates/*/*)
-                dir="${file#crates/}"
-                dir="crates/${dir%%/*}"
-                if [[ -f "$dir/Cargo.toml" ]]; then
-                    name="$(sed -n 's/^name *= *"\(.*\)"/\1/p' "$dir/Cargo.toml" | head -n 1)"
-                    [[ -n "$name" ]] && packages["$name"]=1
-                fi
-                ;;
-        esac
-    done <<< "$changed_files"
-
-    if [[ $whole_workspace == 1 ]]; then
-        echo "workspace manifest or lockfile changed since $base_ref: testing every crate"
-        step "cargo test (workspace)"
-        run cargo test --workspace
-    elif (( ${#packages[@]} == 0 )); then
-        echo "no crate differs from $base_ref: no tests to run"
-    else
-        args=()
-        for name in $(printf '%s\n' "${!packages[@]}" | sort); do
-            args+=(-p "$name")
-        done
-        echo "crates changed since $base_ref: ${args[*]}"
-        step "cargo test (changed crates)"
-        run cargo test "${args[@]}"
-    fi
-    echo
-    echo "check.sh: quick checks passed"
-    exit 0
-fi
-
-step "cargo build"
-run cargo build --workspace --all-targets
-
-# X_cli_examples enumerates every module, directory and standalone part.
-# Its JSON judge also checks the exit status and stderr for each invocation.
-step "cargo test (including shipped sources and acoustic examples)"
-run cargo test --workspace --no-fail-fast
-
-step "python vocal worker tests"
-run python3 scripts/test_mz_vocal_worker.py
-
-target_dir="$(
-    cargo metadata --format-version 1 --no-deps |
-        python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'
-)"
-mz="$target_dir/debug/mz"
-[[ -x "$mz" ]] || { echo "check.sh: $mz was not built" >&2; false; }
-
-step "mz fmt --check"
-run "$mz" fmt --check std packs examples
-
-current_step=""
-echo
-echo "check.sh: all checks passed"
+nice -n "$nice_level" python3 -B scripts/check.py "$@"
