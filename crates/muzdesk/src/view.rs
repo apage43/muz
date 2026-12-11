@@ -29,7 +29,10 @@ use crate::widgets::{
 };
 use muz_kb::ui::{StripBindings, StripOptions, view_strip};
 use muz_types::{CANONICAL_PPQ, ScoreTick};
-use rune::{Cursor, Cx, Drag, El, Phase, PointerEvent, ScrollSpec, Tx, col, el, row, text};
+use rune::{
+    Cursor, Cx, Drag, El, LineCap, Phase, PointerEvent, ScrollSpec, Shape, Tx, canvas, col, el, row,
+    text,
+};
 use std::sync::atomic::Ordering;
 
 /// Top-level `rune` view for `mz desk`.
@@ -266,8 +269,7 @@ pub fn playback_source_selector(s: &DeskState, key_prefix: &str, tight: bool) ->
         ))
 }
 
-/// Non-blocking top-of-stage inline prompts for audio underruns (`Use Bounce | Dismiss`)
-/// and mix edits while hearing a cached bounce (`Update bounce | Back to live`).
+/// Non-blocking playback prompts for audio underruns and stale bounces.
 fn playback_notice_chrome(s: &DeskState, stage_w: f32) -> Option<El> {
     let pill_max_w = (stage_w - 24.0).clamp(220.0, 480.0);
     let compact = pill_max_w < 340.0;
@@ -322,48 +324,43 @@ fn playback_notice_chrome(s: &DeskState, stage_w: f32) -> Option<El> {
     if s.suggest_bounce_prompt {
         return Some(
             row()
-                .key("underrun-prompt-wrap")
-                .pin(Some(0.0), Some(0.0), None, Some(8.0))
-                .justify_center()
+                .key("underrun-bounce-prompt")
+                .pin(None, None, Some(10.0), Some(10.0))
+                .max_w(pill_max_w)
+                .h(32.0)
+                .px(if compact { 8.0 } else { 12.0 })
+                .gap(if compact { 6.0 } else { 8.0 })
+                .items_center()
+                .radius(999.0)
+                .fill(theme::panel())
+                .border(1.5, theme::warn())
+                .child(dot(6.0, theme::warn()))
                 .child(
-                    row()
-                        .key("underrun-bounce-prompt")
-                        .max_w(pill_max_w)
-                        .px(if compact { 8.0 } else { 12.0 })
-                        .py(5.0)
-                        .gap(if compact { 6.0 } else { 8.0 })
-                        .items_center()
-                        .radius(999.0)
-                        .fill(theme::panel())
-                        .border(1.5, theme::warn())
-                        .child(dot(6.0, theme::warn()))
-                        .child(
-                            meta_bold("Audio dropouts", theme::text())
-                                .min_w(0.0)
-                                .truncate(),
-                        )
-                        .child(
-                            compact_button(
-                                "underrun-use-bounce",
-                                "Use Bounce",
-                                "Render and play a cached offline bounce for dropout-free listening",
-                            )
-                            .h(22.0)
-                            .px(7.0)
-                            .fill(theme::frozen_fill())
-                            .border(1.0, theme::frozen())
-                            .on_press(|st: &mut DeskState| {
-                                st.set_playback_source_mode(PlaybackSourceMode::Bounce);
-                            }),
-                        )
-                        .child(
-                            link(
-                                "underrun-dismiss",
-                                "Dismiss",
-                                "Keep live playback and dismiss this notice",
-                            )
-                            .on_press(|st: &mut DeskState| st.dismiss_bounce_prompt()),
-                        ),
+                    meta_bold("Audio dropouts", theme::text())
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    compact_button(
+                        "underrun-use-bounce",
+                        "Use Bounce",
+                        "Render and play a cached offline bounce for dropout-free listening",
+                    )
+                    .h(22.0)
+                    .px(7.0)
+                    .fill(theme::frozen_fill())
+                    .border(1.0, theme::frozen())
+                    .on_press(|st: &mut DeskState| {
+                        st.set_playback_source_mode(PlaybackSourceMode::Bounce);
+                    }),
+                )
+                .child(
+                    link(
+                        "underrun-dismiss",
+                        "Dismiss",
+                        "Keep live playback and dismiss this notice",
+                    )
+                    .on_press(|st: &mut DeskState| st.dismiss_bounce_prompt()),
                 ),
         );
     }
@@ -661,9 +658,17 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         .child(piece_btn);
 
     // ---- Center Zone: Rewind, Play/Pause, Loop, Big Clock, Readout, Master Meter ----
-    let home_btn = compact_button("transport-home", "|<", "Jump to bar 1")
-        .h(28.0)
-        .px(if ultra_narrow { 6.0 } else { 8.0 })
+    let ink = theme::text();
+    let home_icon = Shape::new()
+        .line([2.0, 2.0], [2.0, 12.0], 1.5, LineCap::Butt, ink)
+        .fill(vec![[4.0, 7.0], [12.0, 2.0], [12.0, 12.0]], ink);
+    let home_btn = widgets::compact_button_with_content(
+        "transport-home",
+        canvas(home_icon).size(14.0, 14.0),
+        "Jump to bar 1",
+    )
+        .size(28.0, 28.0)
+        .px(0.0)
         .help_keys(["Home"])
         .on_press(|st: &mut DeskState| st.jump_home());
 

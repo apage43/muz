@@ -92,6 +92,14 @@ pub fn compact_button(
     label: impl Into<String>,
     help: impl Into<String>,
 ) -> El {
+    compact_button_with_content(key, control_text(label, theme::text()), help)
+}
+
+pub(crate) fn compact_button_with_content(
+    key: impl Into<String>,
+    content: El,
+    help: impl Into<String>,
+) -> El {
     row()
         .key(key)
         .h(24.0)
@@ -106,7 +114,7 @@ pub fn compact_button(
         .press(theme::press())
         .cursor(Cursor::Default)
         .help(help)
-        .child(control_text(label, theme::text()))
+        .child(content)
 }
 
 /// Positive / confirm action button (e.g. Apply to source, Send answer).

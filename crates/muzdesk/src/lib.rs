@@ -4185,6 +4185,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
                 artifact: None,
             },
         ];
+        st.seek_to_tick(ScoreTick(CANONICAL_PPQ * 4));
         st.sync_live_bindings();
 
         let mut rt = Runtime::new(st, view::desk_view, (1280.0, 800.0), Env::new(true, 1.0));
@@ -4214,6 +4215,32 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         }
         assert!(elems.iter().any(|e| e.text.as_deref() == Some("Cached")));
         assert!(elems.iter().any(|e| e.text.as_deref() == Some("1:14")));
+
+        let rect = |key| {
+            elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let [sx, sy, sw, sh] = rect("arr-stage-wrap");
+        let [px, py, pw, ph] = rect("underrun-bounce-prompt");
+        assert!(ph <= 36.0 && pw < 300.0, "oversized notice: {pw}×{ph}");
+        assert!(
+            (sx + sw - px - pw - 10.0).abs() < 1.0,
+            "notice not right-aligned"
+        );
+        assert!(
+            (sy + sh - py - ph - 10.0).abs() < 1.0,
+            "notice not bottom-aligned"
+        );
+
+        assert_eq!(rt.state.playhead_tick(), ScoreTick(CANONICAL_PPQ * 4));
+        let (hx, hy) = rt.find("transport-home").expect("transport-home");
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(0.016);
+        assert_eq!(rt.state.playhead_tick(), ScoreTick::ZERO);
 
         // Dismiss underrun prompt
         let (dx, dy) = rt.find("underrun-dismiss").expect("underrun-dismiss");
