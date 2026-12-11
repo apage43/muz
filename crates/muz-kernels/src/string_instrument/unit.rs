@@ -146,18 +146,33 @@ pub enum BowDir {
 
 impl Stroke {
     pub(crate) fn is_plucked(self) -> bool {
-        matches!(self, Self::Pizzicato | Self::SnapPizzicato | Self::LeftHandPizzicato)
+        matches!(
+            self,
+            Self::Pizzicato | Self::SnapPizzicato | Self::LeftHandPizzicato
+        )
     }
 
     pub(crate) fn shares_bow(self) -> bool {
-        matches!(self, Self::Legato | Self::Detache | Self::Martele | Self::Marcato
-            | Self::Loure | Self::TremoloMeasured | Self::TremoloUnmeasured)
+        matches!(
+            self,
+            Self::Legato
+                | Self::Detache
+                | Self::Martele
+                | Self::Marcato
+                | Self::Loure
+                | Self::TremoloMeasured
+                | Self::TremoloUnmeasured
+        )
     }
 
     fn technique(self, previous: Technique) -> Technique {
         match self {
             Self::Legato => Technique::Legato,
-            Self::Detache | Self::Staccato | Self::Loure | Self::TremoloMeasured | Self::TremoloUnmeasured => Technique::Detache,
+            Self::Detache
+            | Self::Staccato
+            | Self::Loure
+            | Self::TremoloMeasured
+            | Self::TremoloUnmeasured => Technique::Detache,
             Self::Martele | Self::Marcato => Technique::Marcato,
             Self::Spiccato | Self::Sautille | Self::Ricochet(_) => Technique::Spiccato,
             Self::ColLegnoBattuto => Technique::ColLegno,
@@ -176,13 +191,22 @@ pub enum Mute {
 /// What a host tells a unit to do, now.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StringEvent {
-    NoteOn { midi: f64, stroke: Stroke },
+    NoteOn {
+        midi: f64,
+        stroke: Stroke,
+    },
     /// Continues onto another pitch in the same bow stroke, sliding over
     /// `glide_frames` output frames (`0` = crisp fingered slur).
-    SlurTo { midi: f64, glide_frames: u32 },
+    SlurTo {
+        midi: f64,
+        glide_frames: u32,
+    },
     /// Bends the sounding note to `midi`, the finger sliding there over
     /// `glide_frames` output frames at an even rate in cents (`0` = at once).
-    Retune { midi: f64, glide_frames: u32 },
+    Retune {
+        midi: f64,
+        glide_frames: u32,
+    },
     /// Reverses the bow on the currently sounding note.
     Rebow,
     /// Sends the bow this way: a bow sounding a note the other way turns on
@@ -191,7 +215,11 @@ pub enum StringEvent {
     /// A finger of the stopping hand plucks `midi` on `string` (`None`
     /// leaves the string to the player) while the bow goes on with whatever
     /// it is doing. `dynamic` scales the player's dynamic lane for the pluck.
-    LeftHandPluck { midi: f64, string: Option<u8>, dynamic: f64 },
+    LeftHandPluck {
+        midi: f64,
+        string: Option<u8>,
+        dynamic: f64,
+    },
     /// The bow leaves the string, or stops repeating; a plucked note rings.
     NoteOff,
     /// Direction of the next stroke that starts from rest.
@@ -202,7 +230,10 @@ pub enum StringEvent {
     StringConstraint(Option<u8>),
     Mute(Mute),
     /// Damps (`true`) or releases (`false`) a ringing string without bowing.
-    DampString { string: u8, damp: bool },
+    DampString {
+        string: u8,
+        damp: bool,
+    },
 }
 
 /// The lanes each player has.
@@ -261,7 +292,11 @@ state! {
 }
 opaque_debug!(ToneVibrato);
 
-const INHERIT_VIBRATO: ToneVibrato = ToneVibrato { depth: f32::NAN, rate: f32::NAN, scale: 1.0 };
+const INHERIT_VIBRATO: ToneVibrato = ToneVibrato {
+    depth: f32::NAN,
+    rate: f32::NAN,
+    scale: 1.0,
+};
 
 impl PlayerLane {
     fn index(self) -> usize {
@@ -296,7 +331,12 @@ struct Ramp {
 
 impl Ramp {
     fn at(value: f64) -> Self {
-        Self { value, goal: value, step: 0.0, left: 0 }
+        Self {
+            value,
+            goal: value,
+            step: 0.0,
+            left: 0,
+        }
     }
 
     fn set(&mut self, goal: f64, frames: u32) {
@@ -367,7 +407,13 @@ pub struct Shading {
 
 impl Default for Shading {
     fn default() -> Self {
-        Self { dynamic: 1.0, color: None, contact: None, vibrato_depth: None, vibrato: 1.0 }
+        Self {
+            dynamic: 1.0,
+            color: None,
+            contact: None,
+            vibrato_depth: None,
+            vibrato: 1.0,
+        }
     }
 }
 
@@ -454,7 +500,9 @@ pub struct StringInstrumentUnit {
 
 impl std::fmt::Debug for StringInstrumentUnit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StringInstrumentUnit").field("params", &self.params).finish_non_exhaustive()
+        f.debug_struct("StringInstrumentUnit")
+            .field("params", &self.params)
+            .finish_non_exhaustive()
     }
 }
 
@@ -485,7 +533,11 @@ impl StringInstrumentUnit {
             // the others fan out to either side by turns.
             let side = if k % 2 == 1 { 1.0 } else { -1.0 };
             let rank = k.div_ceil(2) as f64 / (players / 2).max(1) as f64;
-            let (late, sharp) = if k == 0 { (0.0, 0.0) } else { (places.unit(), places.bipolar()) };
+            let (late, sharp) = if k == 0 {
+                (0.0, 0.0)
+            } else {
+                (places.unit(), places.bipolar())
+            };
             Seat {
                 lanes,
                 strings: resting_strings(),
@@ -550,7 +602,11 @@ impl StringInstrumentUnit {
         for (k, seat) in self.seats.iter_mut().enumerate() {
             let side = if k % 2 == 1 { 1.0 } else { -1.0 };
             let rank = k.div_ceil(2) as f64 / (players / 2).max(1) as f64;
-            let (late, sharp) = if k == 0 { (0.0, 0.0) } else { (places.unit(), places.bipolar()) };
+            let (late, sharp) = if k == 0 {
+                (0.0, 0.0)
+            } else {
+                (places.unit(), places.bipolar())
+            };
             *seat = Seat {
                 lanes,
                 strings: resting_strings(),
@@ -606,14 +662,16 @@ impl StringInstrumentUnit {
 
     fn retune_bow(&mut self, player: usize, midi: f64, frames: u32) {
         let harmonic = self.seats[player].active_harmonic;
-        let constraint = StringConstraint::Required(self.bank.players_slice()[player].bowed_pose().string as u8);
+        let constraint =
+            StringConstraint::Required(self.bank.players_slice()[player].bowed_pose().string as u8);
         if let Some(pose) = self.resolve(player, midi, 0.0, constraint, harmonic, 0, None, None) {
             self.bank.player(player).retune_pose(pose, frames);
         }
     }
 
     pub(crate) fn seat_delay_for(&self, seat: usize, onset_frame: u64) -> u64 {
-        let spread = 1e-3 * f64::from(self.params.ensemble_timing_ms.max(0.0)) * f64::from(self.sample_rate);
+        let spread =
+            1e-3 * f64::from(self.params.ensemble_timing_ms.max(0.0)) * f64::from(self.sample_rate);
         let late = if self.bank.len() > 1 && seat > 0 {
             let mut s = SeedStream::new(
                 self.params.seed ^ onset_frame.wrapping_mul(0x9e37_79b9_7f4a_7c15),
@@ -643,8 +701,15 @@ impl StringInstrumentUnit {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve(
-        &self, player: usize, midi: f64, tuning: f64, constraint: StringConstraint,
-        harmonic: Harmonic, occupied: u8, beside: Option<usize>, stay: Option<usize>,
+        &self,
+        player: usize,
+        midi: f64,
+        tuning: f64,
+        constraint: StringConstraint,
+        harmonic: Harmonic,
+        occupied: u8,
+        beside: Option<usize>,
+        stay: Option<usize>,
     ) -> Option<ResolvedPose> {
         let seat = &self.seats[player];
         let partial = f64::from(harmonic.partial());
@@ -659,15 +724,31 @@ impl StringInstrumentUnit {
         self.bank.players_slice()[player].resolve_pose(
             midi - 12.0 * partial.log2(),
             |s, open| {
-                let detune = if open { 0.0 } else { f64::from(self.params.ensemble_detune) * seat.sharp };
+                let detune = if open {
+                    0.0
+                } else {
+                    f64::from(self.params.ensemble_detune) * seat.sharp
+                };
                 let cents = seat.strings[s][StringLane::Tuning.index()].value + detune;
                 tuning + 0.01 * cents
             },
-            node, partial, constraint, natural, vibrato, occupied, beside, stay,
+            node,
+            partial,
+            constraint,
+            natural,
+            vibrato,
+            occupied,
+            beside,
+            stay,
         )
     }
 
-    pub(crate) fn can_share_contact(&self, player: usize, a: ResolvedPose, b: ResolvedPose) -> bool {
+    pub(crate) fn can_share_contact(
+        &self,
+        player: usize,
+        a: ResolvedPose,
+        b: ResolvedPose,
+    ) -> bool {
         self.bank.players_slice()[player].can_share_contact(a, b)
     }
 
@@ -675,22 +756,35 @@ impl StringInstrumentUnit {
         let seat = &mut self.seats[player];
         seat.tone_vibrato[string] = value;
         let (depth, rate) = seat.vibrato(string);
-        self.bank.player(player).set_string_vibrato(string, depth, rate);
+        self.bank
+            .player(player)
+            .set_string_vibrato(string, depth, rate);
     }
 
     pub(crate) fn set_note_gain(&mut self, player: usize, gain: [f32; 2]) {
         self.seats[player].note_gain = gain;
     }
 
-    pub(crate) fn set_note_mute(&mut self, player: usize, mute: StringMuteState, grams: Option<f32>) {
+    pub(crate) fn set_note_mute(
+        &mut self,
+        player: usize,
+        mute: StringMuteState,
+        grams: Option<f32>,
+    ) {
         let family = self.params.family();
         let seat = &mut self.seats[player];
-        let mode = match mute { StringMuteState::Inherit => 0, StringMuteState::Off => 1, StringMuteState::On => 2 };
+        let mode = match mute {
+            StringMuteState::Inherit => 0,
+            StringMuteState::Off => 1,
+            StringMuteState::On => 2,
+        };
         let grams = grams.unwrap_or(f32::NAN);
         if seat.tone_mute.to_bits() != grams.to_bits() || seat.tone_mute_mode != mode {
             seat.tone_mute = grams;
             seat.tone_mute_mode = mode;
-            self.bank.player(player).set_mute_grams(seat.mute_mass(self.params.mute_grams, family));
+            self.bank
+                .player(player)
+                .set_mute_grams(seat.mute_mass(self.params.mute_grams, family));
         }
     }
 
@@ -698,11 +792,19 @@ impl StringInstrumentUnit {
         let family = self.params.family();
         if let Some(seat) = self.seats[..self.bank.len()].get_mut(player) {
             seat.physical_mute = grams;
-            self.bank.player(player).set_mute_grams(seat.mute_mass(self.params.mute_grams, family));
+            self.bank
+                .player(player)
+                .set_mute_grams(seat.mute_mass(self.params.mute_grams, family));
         }
     }
 
-    pub(crate) fn shade_native(&mut self, player: usize, shading: Shading, dynamic: f32, frames: Option<u32>) {
+    pub(crate) fn shade_native(
+        &mut self,
+        player: usize,
+        shading: Shading,
+        dynamic: f32,
+        frames: Option<u32>,
+    ) {
         self.seats[player].dynamic_override = dynamic;
         match frames {
             Some(frames) => self.shade_over(player, shading, frames),
@@ -711,13 +813,25 @@ impl StringInstrumentUnit {
     }
 
     pub(crate) fn natively_bowed_string(&self, player: usize) -> Option<usize> {
-        self.seats[player].bowing.then(|| self.bank.players_slice()[player].bowed_pose().string())
+        self.seats[player]
+            .bowing
+            .then(|| self.bank.players_slice()[player].bowed_pose().string())
     }
 
-    pub(crate) fn native_on(&mut self, player: usize, pose: ResolvedPose, stroke: Stroke, dynamic: f64) {
+    pub(crate) fn native_on(
+        &mut self,
+        player: usize,
+        pose: ResolvedPose,
+        stroke: Stroke,
+        dynamic: f64,
+    ) {
         if stroke == Stroke::LeftHandPizzicato {
             let lane = self.seats[player].lanes[PlayerLane::Dynamic.index()].value;
-            self.bank.player(player).pluck_pose(pose, false, f64::from(LEFT_HAND_PLUCK) * (dynamic * lane).clamp(0.0, 1.0));
+            self.bank.player(player).pluck_pose(
+                pose,
+                false,
+                f64::from(LEFT_HAND_PLUCK) * (dynamic * lane).clamp(0.0, 1.0),
+            );
         } else if !stroke.is_plucked() && self.seats[player].bowing {
             self.bank.player(player).join_pose(pose);
         } else {
@@ -726,8 +840,13 @@ impl StringInstrumentUnit {
     }
 
     pub(crate) fn native_glide(
-        &mut self, player: usize, from: usize, pose: ResolvedPose, stroke: Stroke,
-        glide_frames: u32, restart: bool,
+        &mut self,
+        player: usize,
+        from: usize,
+        pose: ResolvedPose,
+        stroke: Stroke,
+        glide_frames: u32,
+        restart: bool,
     ) {
         if from != pose.string() {
             self.seats[player].tone_vibrato[from] = INHERIT_VIBRATO;
@@ -800,7 +919,13 @@ impl StringInstrumentUnit {
 
     /// Sends a string lane on every string of `player` to `value` over
     /// `ramp_frames`.
-    pub fn set_player_string_lanes(&mut self, player: usize, lane: StringLane, value: f64, ramp_frames: u32) {
+    pub fn set_player_string_lanes(
+        &mut self,
+        player: usize,
+        lane: StringLane,
+        value: f64,
+        ramp_frames: u32,
+    ) {
         if let Some(seat) = self.seats[..self.bank.len()].get_mut(player) {
             for lanes in &mut seat.strings {
                 lanes[lane.index()].set(value, ramp_frames);
@@ -835,7 +960,8 @@ impl StringInstrumentUnit {
     pub fn shade_over(&mut self, player: usize, shading: Shading, dynamic_ramp_frames: u32) {
         if let Some(seat) = self.seats[..self.bank.len()].get_mut(player) {
             seat.shading = shading;
-            seat.shading_dynamic.set(shading.dynamic, dynamic_ramp_frames);
+            seat.shading_dynamic
+                .set(shading.dynamic, dynamic_ramp_frames);
         }
     }
 
@@ -896,7 +1022,8 @@ impl StringInstrumentUnit {
         let family = self.params.family();
         let players = self.bank.len();
         let detune = f64::from(self.params.ensemble_detune.max(0.0));
-        let section_intonation = (players > 1 && detune > 0.0).then(|| (2.0 + 0.25 * detune).clamp(2.0, 3.5));
+        let section_intonation =
+            (players > 1 && detune > 0.0).then(|| (2.0 + 0.25 * detune).clamp(2.0, 3.5));
         for (player, seat) in self.bank.players().iter_mut().zip(&self.seats) {
             player.set_mute_grams(seat.mute_mass(self.params.mute_grams, family));
             player.set_roughness(rosin);
@@ -910,7 +1037,13 @@ impl StringInstrumentUnit {
     }
 
     /// Sends a player lane of `player` to `value` over `ramp_frames`.
-    pub fn set_player_lane(&mut self, player: usize, lane: PlayerLane, value: f64, ramp_frames: u32) {
+    pub fn set_player_lane(
+        &mut self,
+        player: usize,
+        lane: PlayerLane,
+        value: f64,
+        ramp_frames: u32,
+    ) {
         if let Some(seat) = self.seats[..self.bank.len()].get_mut(player) {
             seat.lanes[lane.index()].set(value, ramp_frames);
         }
@@ -918,7 +1051,13 @@ impl StringInstrumentUnit {
 
     /// Sends a lane of `string` of every player to `value` over
     /// `ramp_frames`.
-    pub fn set_string_lane(&mut self, string: usize, lane: StringLane, value: f64, ramp_frames: u32) {
+    pub fn set_string_lane(
+        &mut self,
+        string: usize,
+        lane: StringLane,
+        value: f64,
+        ramp_frames: u32,
+    ) {
         for player in 0..self.bank.len() {
             self.set_player_string_lane(player, string, lane, value, ramp_frames);
         }
@@ -959,7 +1098,8 @@ impl StringInstrumentUnit {
         if player >= players {
             return;
         }
-        let spread = 1e-3 * f64::from(self.params.ensemble_timing_ms.max(0.0)) * f64::from(self.sample_rate);
+        let spread =
+            1e-3 * f64::from(self.params.ensemble_timing_ms.max(0.0)) * f64::from(self.sample_rate);
         let seat = &mut self.seats[player];
         if players > 1 && player > 0 && matches!(event, StringEvent::NoteOn { .. }) {
             let mut s = SeedStream(seat.rng);
@@ -967,7 +1107,11 @@ impl StringInstrumentUnit {
             seat.rng = s.0;
         }
         let at = self.now + (seat.onset_late * spread) as u64;
-        seat.push(Pending { at, note: seat.note, act: Act::Event(event) });
+        seat.push(Pending {
+            at,
+            note: seat.note,
+            act: Act::Event(event),
+        });
     }
 
     /// Renders the players, mixed.
@@ -1069,7 +1213,11 @@ impl StringInstrumentUnit {
                     tilt: lane(PlayerLane::BowTilt).clamp(0.0, 1.0),
                     bow_point: lane(PlayerLane::BowPoint).clamp(0.0, 1.0),
                     string_angle: lane(PlayerLane::BowAngle).clamp(0.0, (strings - 1) as f64),
-                    hair_mode: if seat.stroke == Stroke::ColLegnoTratto { HairMode::ColLegno } else { HairMode::Hair },
+                    hair_mode: if seat.stroke == Stroke::ColLegnoTratto {
+                        HairMode::ColLegno
+                    } else {
+                        HairMode::Hair
+                    },
                     ..RawBowCommand::default()
                 }));
                 continue;
@@ -1093,9 +1241,13 @@ impl StringInstrumentUnit {
             Act::Event(StringEvent::SlurTo { midi, glide_frames }) => {
                 let seat = &self.seats[player];
                 let from = self.bank.players_slice()[player].bowed_pose().string();
-                let constraint = seat.constraint.map_or(StringConstraint::Auto, StringConstraint::Required);
+                let constraint = seat
+                    .constraint
+                    .map_or(StringConstraint::Auto, StringConstraint::Required);
                 let harmonic = seat.harmonic;
-                if let Some(pose) = self.resolve(player, midi, 0.0, constraint, harmonic, 0, None, Some(from)) {
+                if let Some(pose) =
+                    self.resolve(player, midi, 0.0, constraint, harmonic, 0, None, Some(from))
+                {
                     let seat = &mut self.seats[player];
                     seat.bowing = true;
                     seat.active_harmonic = harmonic;
@@ -1106,15 +1258,23 @@ impl StringInstrumentUnit {
                     instrument.set_string_vibrato(pose.string(), depth, rate);
                 }
             }
-            Act::Event(StringEvent::Retune { midi, glide_frames }) => self.retune_bow(player, midi, glide_frames),
+            Act::Event(StringEvent::Retune { midi, glide_frames }) => {
+                self.retune_bow(player, midi, glide_frames)
+            }
             Act::Event(StringEvent::Rebow) => {
                 self.bank.player(player).rebow();
             }
             Act::Event(StringEvent::TurnTo(direction)) => {
                 self.seats[player].auto_bow_dir = false;
-                self.bank.player(player).turn_bow_to(direction == BowDir::Down);
+                self.bank
+                    .player(player)
+                    .turn_bow_to(direction == BowDir::Down);
             }
-            Act::Event(StringEvent::LeftHandPluck { midi, string, dynamic }) => {
+            Act::Event(StringEvent::LeftHandPluck {
+                midi,
+                string,
+                dynamic,
+            }) => {
                 self.left_hand_pluck(player, midi, string, dynamic);
             }
             Act::Event(StringEvent::NoteOff) => {
@@ -1128,10 +1288,14 @@ impl StringInstrumentUnit {
                 instrument.leave_pose(instrument.bowed_pose().string());
             }
             Act::Event(StringEvent::BowDir(direction)) => {
-                self.bank.player(player).set_next_bow(direction == BowDir::Down);
+                self.bank
+                    .player(player)
+                    .set_next_bow(direction == BowDir::Down);
             }
             Act::Event(StringEvent::Harmonic(harmonic)) => self.seats[player].harmonic = harmonic,
-            Act::Event(StringEvent::StringConstraint(string)) => self.seats[player].constraint = string,
+            Act::Event(StringEvent::StringConstraint(string)) => {
+                self.seats[player].constraint = string
+            }
             Act::Event(StringEvent::Mute(mute)) => {
                 self.seats[player].mute_mode = match mute {
                     Mute::Inherit => 0,
@@ -1141,7 +1305,9 @@ impl StringInstrumentUnit {
                 self.settle();
             }
             Act::Event(StringEvent::DampString { string, damp }) => {
-                self.bank.player(player).damp_string(usize::from(string), damp);
+                self.bank
+                    .player(player)
+                    .damp_string(usize::from(string), damp);
             }
             // What a note left waiting is dropped once the note is over.
             _ if pending.note != self.seats[player].note => {}
@@ -1156,14 +1322,23 @@ impl StringInstrumentUnit {
                 } else {
                     even
                 };
-                seat.push(Pending { at: now + wait.max(1), note: seat.note, act: Act::Turn });
+                seat.push(Pending {
+                    at: now + wait.max(1),
+                    note: seat.note,
+                    act: Act::Turn,
+                });
                 self.bank.player(player).rebow();
             }
             Act::Bounce(more) => {
                 let seat = &mut self.seats[player];
                 if more > 0 {
-                    let wait = RICOCHET_S * RICOCHET_QUICKEN.powi(i32::from(seat.bounces_done(more)));
-                    seat.push(Pending { at: now + (wait * rate) as u64, note: seat.note, act: Act::Bounce(more - 1) });
+                    let wait =
+                        RICOCHET_S * RICOCHET_QUICKEN.powi(i32::from(seat.bounces_done(more)));
+                    seat.push(Pending {
+                        at: now + (wait * rate) as u64,
+                        note: seat.note,
+                        act: Act::Bounce(more - 1),
+                    });
                 }
                 let instrument = self.bank.player(player);
                 instrument.bow_pose(instrument.bowed_pose());
@@ -1202,11 +1377,28 @@ impl StringInstrumentUnit {
     /// note it is on.
     fn left_hand_pluck(&mut self, player: usize, midi: f64, string: Option<u8>, dynamic: f64) {
         let seat = &self.seats[player];
-        let occupied = if seat.bowing { 1 << self.bank.players_slice()[player].bowed_pose().string } else { 0 };
+        let occupied = if seat.bowing {
+            1 << self.bank.players_slice()[player].bowed_pose().string
+        } else {
+            0
+        };
         let constraint = string.map_or(StringConstraint::Auto, StringConstraint::Required);
         let lane = seat.lanes[PlayerLane::Dynamic.index()].value;
-        if let Some(pose) = self.resolve(player, midi, 0.0, constraint, Harmonic::None, occupied, None, None) {
-            self.bank.player(player).pluck_pose(pose, false, f64::from(LEFT_HAND_PLUCK) * (lane * dynamic).clamp(0.0, 1.0));
+        if let Some(pose) = self.resolve(
+            player,
+            midi,
+            0.0,
+            constraint,
+            Harmonic::None,
+            occupied,
+            None,
+            None,
+        ) {
+            self.bank.player(player).pluck_pose(
+                pose,
+                false,
+                f64::from(LEFT_HAND_PLUCK) * (lane * dynamic).clamp(0.0, 1.0),
+            );
         }
     }
 
@@ -1217,7 +1409,9 @@ impl StringInstrumentUnit {
             return self.left_hand_pluck(player, midi, seat.constraint, seat.shading_dynamic.value);
         }
         let seat = &self.seats[player];
-        let constraint = seat.constraint.map_or(StringConstraint::Auto, StringConstraint::Required);
+        let constraint = seat
+            .constraint
+            .map_or(StringConstraint::Auto, StringConstraint::Required);
         let harmonic = seat.harmonic;
         if let Some(pose) = self.resolve(player, midi, 0.0, constraint, harmonic, 0, None, None) {
             self.seats[player].active_harmonic = harmonic;
@@ -1225,7 +1419,14 @@ impl StringInstrumentUnit {
         }
     }
 
-    fn begin_pose(&mut self, player: usize, pose: ResolvedPose, stroke: Stroke, owned: bool, slur: bool) {
+    fn begin_pose(
+        &mut self,
+        player: usize,
+        pose: ResolvedPose,
+        stroke: Stroke,
+        owned: bool,
+        slur: bool,
+    ) {
         let rate = f64::from(self.sample_rate);
         let now = self.now;
         let players = self.bank.len();
@@ -1287,8 +1488,11 @@ impl Seat {
         let (vibrato_depth, vibrato_rate) = self.vibrato(string);
         let shade = &self.shading;
         MusicalIntent {
-            dynamic: ((if self.dynamic_override.is_nan() { lane(PlayerLane::Dynamic) } else { f64::from(self.dynamic_override) })
-                * self.shading_dynamic.value) as f32,
+            dynamic: ((if self.dynamic_override.is_nan() {
+                lane(PlayerLane::Dynamic)
+            } else {
+                f64::from(self.dynamic_override)
+            }) * self.shading_dynamic.value) as f32,
             color: shade.color.unwrap_or(lane(PlayerLane::Color)) as f32,
             contact: shade.contact.unwrap_or(lane(PlayerLane::Contact)) as f32,
             technique: self.technique,
@@ -1305,7 +1509,11 @@ impl Seat {
         } else {
             base.clamp(0.0, 15.0)
         };
-        let mode = if self.tone_mute_mode != 0 { self.tone_mute_mode } else { u32::from(self.mute_mode) };
+        let mode = if self.tone_mute_mode != 0 {
+            self.tone_mute_mode
+        } else {
+            u32::from(self.mute_mode)
+        };
         let family_idx = match family {
             StringFamily::Violin => 0,
             StringFamily::Viola => 1,
@@ -1324,12 +1532,24 @@ impl Seat {
         if self.owned_bow {
             let v = self.tone_vibrato[string];
             (
-                (if v.depth.is_nan() { at(StringLane::VibratoDepth) } else { v.depth }) * v.scale,
-                if v.rate.is_nan() { at(StringLane::VibratoRate) } else { v.rate },
+                (if v.depth.is_nan() {
+                    at(StringLane::VibratoDepth)
+                } else {
+                    v.depth
+                }) * v.scale,
+                if v.rate.is_nan() {
+                    at(StringLane::VibratoRate)
+                } else {
+                    v.rate
+                },
             )
         } else {
             (
-                (self.shading.vibrato_depth.unwrap_or(f64::from(at(StringLane::VibratoDepth))) * self.shading.vibrato) as f32,
+                (self
+                    .shading
+                    .vibrato_depth
+                    .unwrap_or(f64::from(at(StringLane::VibratoDepth)))
+                    * self.shading.vibrato) as f32,
                 at(StringLane::VibratoRate),
             )
         }
@@ -1351,7 +1571,9 @@ impl Seat {
     fn schedule(&mut self, now: u64, rate: f64, measured_hz: Option<f64>, players: usize) {
         let (delay, act) = match self.stroke {
             Stroke::Staccato => (STACCATO_S, Act::Leave),
-            Stroke::Ricochet(bounces) if bounces > 1 => (RICOCHET_S, Act::Bounce(bounces.min(12) - 2)),
+            Stroke::Ricochet(bounces) if bounces > 1 => {
+                (RICOCHET_S, Act::Bounce(bounces.min(12) - 2))
+            }
             Stroke::TremoloMeasured => {
                 let Some(hz) = measured_hz else { return };
                 (1.0 / hz, Act::Turn)
@@ -1367,7 +1589,11 @@ impl Seat {
             _ => return,
         };
         let at = now + ((delay * rate) as u64).max(1);
-        self.push(Pending { at, note: self.note, act });
+        self.push(Pending {
+            at,
+            note: self.note,
+            act,
+        });
     }
 
     fn push(&mut self, pending: Pending) {
@@ -1529,11 +1755,17 @@ impl State for Option<Pending> {
             }
             Some(p) => {
                 let (tag, arg0, arg1, arg2) = match p.act {
-                    Act::Event(StringEvent::NoteOn { midi, stroke }) => (1, encode_stroke(stroke), midi, 0.0),
-                    Act::Event(StringEvent::SlurTo { midi, glide_frames }) => (2, glide_frames, midi, 0.0),
+                    Act::Event(StringEvent::NoteOn { midi, stroke }) => {
+                        (1, encode_stroke(stroke), midi, 0.0)
+                    }
+                    Act::Event(StringEvent::SlurTo { midi, glide_frames }) => {
+                        (2, glide_frames, midi, 0.0)
+                    }
                     Act::Event(StringEvent::Rebow) => (3, 0, 0.0, 0.0),
                     Act::Event(StringEvent::NoteOff) => (4, 0, 0.0, 0.0),
-                    Act::Event(StringEvent::BowDir(d)) => (5, u32::from(d == BowDir::Down), 0.0, 0.0),
+                    Act::Event(StringEvent::BowDir(d)) => {
+                        (5, u32::from(d == BowDir::Down), 0.0, 0.0)
+                    }
                     Act::Event(StringEvent::Harmonic(h)) => (6, encode_harmonic(h), 0.0, 0.0),
                     Act::Event(StringEvent::StringConstraint(s)) => {
                         (7, s.map_or(u32::MAX, u32::from), 0.0, 0.0)
@@ -1552,11 +1784,17 @@ impl State for Option<Pending> {
                     Act::Turn => (10, 0, 0.0, 0.0),
                     Act::Bounce(more) => (11, u32::from(more), 0.0, 0.0),
                     Act::Leave => (12, 0, 0.0, 0.0),
-                    Act::Event(StringEvent::Retune { midi, glide_frames }) => (13, glide_frames, midi, 0.0),
-                    Act::Event(StringEvent::TurnTo(d)) => (14, u32::from(d == BowDir::Down), 0.0, 0.0),
-                    Act::Event(StringEvent::LeftHandPluck { midi, string, dynamic }) => {
-                        (15, string.map_or(u32::MAX, u32::from), midi, dynamic)
+                    Act::Event(StringEvent::Retune { midi, glide_frames }) => {
+                        (13, glide_frames, midi, 0.0)
                     }
+                    Act::Event(StringEvent::TurnTo(d)) => {
+                        (14, u32::from(d == BowDir::Down), 0.0, 0.0)
+                    }
+                    Act::Event(StringEvent::LeftHandPluck {
+                        midi,
+                        string,
+                        dynamic,
+                    }) => (15, string.map_or(u32::MAX, u32::from), midi, dynamic),
                     Act::FreeRebow => (16, 0, 0.0, 0.0),
                 };
                 w.write_u32(tag)?;
@@ -1593,12 +1831,24 @@ impl State for Option<Pending> {
                     glide_frames: arg0,
                 }),
             }),
-            3 => Some(Pending { at, note, act: Act::Event(StringEvent::Rebow) }),
-            4 => Some(Pending { at, note, act: Act::Event(StringEvent::NoteOff) }),
+            3 => Some(Pending {
+                at,
+                note,
+                act: Act::Event(StringEvent::Rebow),
+            }),
+            4 => Some(Pending {
+                at,
+                note,
+                act: Act::Event(StringEvent::NoteOff),
+            }),
             5 => Some(Pending {
                 at,
                 note,
-                act: Act::Event(StringEvent::BowDir(if arg0 != 0 { BowDir::Down } else { BowDir::Up })),
+                act: Act::Event(StringEvent::BowDir(if arg0 != 0 {
+                    BowDir::Down
+                } else {
+                    BowDir::Up
+                })),
             }),
             6 => Some(Pending {
                 at,
@@ -1632,29 +1882,56 @@ impl State for Option<Pending> {
                     damp: (arg0 & 1) != 0,
                 }),
             }),
-            10 => Some(Pending { at, note, act: Act::Turn }),
-            11 => Some(Pending { at, note, act: Act::Bounce(arg0 as u8) }),
-            12 => Some(Pending { at, note, act: Act::Leave }),
+            10 => Some(Pending {
+                at,
+                note,
+                act: Act::Turn,
+            }),
+            11 => Some(Pending {
+                at,
+                note,
+                act: Act::Bounce(arg0 as u8),
+            }),
+            12 => Some(Pending {
+                at,
+                note,
+                act: Act::Leave,
+            }),
             13 => Some(Pending {
                 at,
                 note,
-                act: Act::Event(StringEvent::Retune { midi: arg1, glide_frames: arg0 }),
+                act: Act::Event(StringEvent::Retune {
+                    midi: arg1,
+                    glide_frames: arg0,
+                }),
             }),
             14 => Some(Pending {
                 at,
                 note,
-                act: Act::Event(StringEvent::TurnTo(if arg0 != 0 { BowDir::Down } else { BowDir::Up })),
+                act: Act::Event(StringEvent::TurnTo(if arg0 != 0 {
+                    BowDir::Down
+                } else {
+                    BowDir::Up
+                })),
             }),
             15 => Some(Pending {
                 at,
                 note,
                 act: Act::Event(StringEvent::LeftHandPluck {
                     midi: arg1,
-                    string: if arg0 == u32::MAX { None } else { Some(arg0 as u8) },
+                    string: if arg0 == u32::MAX {
+                        None
+                    } else {
+                        Some(arg0 as u8)
+                    },
                     dynamic: arg2,
                 }),
             }),
-            16 => Some(Pending { at, note, act: Act::FreeRebow }),
+            16 => Some(Pending {
+                at,
+                note,
+                act: Act::FreeRebow,
+            }),
             _ => return Err(SnapshotError::CorruptPayload),
         };
         Ok(())
@@ -1678,7 +1955,8 @@ impl State for Seat {
         + QUEUE * <Option<Pending> as State>::SIZE
         + 4 * 7
         + 8 * 5
-        + 32 + MAX_STRINGS * ToneVibrato::SIZE;
+        + 32
+        + MAX_STRINGS * ToneVibrato::SIZE;
 
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
         self.lanes.encode(w)?;
@@ -1763,13 +2041,7 @@ impl State for StringInstrumentUnit {
         let bank_bytes: usize = self.bank.players_slice().iter().map(State::bytes).sum();
         // 7 dynamic f32 params + bank + players * Seat + fingered (u32 bitmask)
         // + tremolo_hz (f64) + gain (Ramp) + now (u64)
-        7 * 4
-            + bank_bytes
-            + players * Seat::SIZE
-            + 4
-            + 8
-            + Ramp::SIZE
-            + 8
+        7 * 4 + bank_bytes + players * Seat::SIZE + 4 + 8 + Ramp::SIZE + 8
     }
 
     fn encode(&self, w: &mut SnapshotWriter<'_>) -> Result<(), SnapshotError> {
@@ -1874,19 +2146,35 @@ mod tests {
     }
 
     fn level(signal: &[f32]) -> f64 {
-        let power = signal.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / signal.len() as f64;
+        let power = signal
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            / signal.len() as f64;
         10.0 * power.max(1e-30).log10()
     }
 
     fn monitor(family: u8, players: u8) -> StringParamValues {
-        StringParamValues { family, tier: 0, players, ..StringParamValues::default() }
+        StringParamValues {
+            family,
+            tier: 0,
+            players,
+            ..StringParamValues::default()
+        }
     }
 
     #[test]
     fn a_unit_of_one_is_that_player_bit_for_bit() {
-        let params = StringParamValues { body_variant: 3, seed: 7, ..monitor(2, 1) };
+        let params = StringParamValues {
+            body_variant: 3,
+            seed: 7,
+            ..monitor(2, 1)
+        };
         let mut unit = StringInstrumentUnit::new(params, SR);
-        unit.dispatch(StringEvent::NoteOn { midi: 50.0, stroke: Stroke::Legato });
+        unit.dispatch(StringEvent::NoteOn {
+            midi: 50.0,
+            stroke: Stroke::Legato,
+        });
         let (left, right) = render(&mut unit, 0.4, 100);
 
         let mut player = PlayerInstrument::new(PlayerConfig {
@@ -1905,14 +2193,22 @@ mod tests {
         }
         assert!(level(&left[9_600..]) > -60.0, "{}", level(&left));
         assert!(left.iter().zip(&l).all(|(a, b)| a.to_bits() == b.to_bits()));
-        assert!(right.iter().zip(&r).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(
+            right
+                .iter()
+                .zip(&r)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
     }
 
     #[test]
     fn the_block_size_does_not_change_what_a_section_plays() {
         let play = |block: usize| {
             let mut unit = StringInstrumentUnit::new(monitor(0, 3), SR);
-            unit.dispatch(StringEvent::NoteOn { midi: 69.0, stroke: Stroke::TremoloUnmeasured });
+            unit.dispatch(StringEvent::NoteOn {
+                midi: 69.0,
+                stroke: Stroke::TremoloUnmeasured,
+            });
             unit.set_player_lane(1, PlayerLane::Dynamic, 0.9, 4_800);
             let mut out = render(&mut unit, 0.3, block);
             unit.dispatch(StringEvent::NoteOff);
@@ -1922,7 +2218,11 @@ mod tests {
         };
         let (even, odd) = (play(64), play(37));
         assert!(level(&even) > -60.0);
-        assert!(even.iter().zip(&odd).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(
+            even.iter()
+                .zip(&odd)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
     }
 
     #[test]
@@ -1953,9 +2253,20 @@ mod tests {
                 let (left, _) = render(&mut unit, 0.6, 128);
                 unit.dispatch(StringEvent::NoteOff);
                 let (tail, _) = render(&mut unit, 0.2, 128);
-                assert!(left.iter().chain(&tail).all(|x| x.is_finite()), "{family} {stroke:?}");
-                assert!(level(&left) > -75.0, "{family} {stroke:?}: {} dB", level(&left));
-                assert_eq!(unit.diagnostics(), Diagnostics::default(), "{family} {stroke:?}");
+                assert!(
+                    left.iter().chain(&tail).all(|x| x.is_finite()),
+                    "{family} {stroke:?}"
+                );
+                assert!(
+                    level(&left) > -75.0,
+                    "{family} {stroke:?}: {} dB",
+                    level(&left)
+                );
+                assert_eq!(
+                    unit.diagnostics(),
+                    Diagnostics::default(),
+                    "{family} {stroke:?}"
+                );
             }
         }
     }
@@ -1963,7 +2274,10 @@ mod tests {
     #[test]
     fn a_ricochet_bounces_as_often_as_it_is_asked_to() {
         let mut unit = StringInstrumentUnit::new(monitor(0, 1), SR);
-        unit.dispatch(StringEvent::NoteOn { midi: 69.0, stroke: Stroke::Ricochet(3) });
+        unit.dispatch(StringEvent::NoteOn {
+            midi: 69.0,
+            stroke: Stroke::Ricochet(3),
+        });
         let mut touches = 0;
         let mut down = false;
         let (mut l, mut r) = ([0.0f32; 16], [0.0f32; 16]);
@@ -1980,10 +2294,17 @@ mod tests {
     fn players_spread_come_in_apart_and_a_mute_dulls_them() {
         let section = |spread: f32, timing: f32, only: Option<usize>| {
             let mut unit = StringInstrumentUnit::new(
-                StringParamValues { ensemble_spread: spread, ensemble_timing_ms: timing, ..monitor(2, 4) },
+                StringParamValues {
+                    ensemble_spread: spread,
+                    ensemble_timing_ms: timing,
+                    ..monitor(2, 4)
+                },
                 SR,
             );
-            let note = StringEvent::NoteOn { midi: 50.0, stroke: Stroke::Detache };
+            let note = StringEvent::NoteOn {
+                midi: 50.0,
+                stroke: Stroke::Detache,
+            };
             match only {
                 Some(player) => unit.dispatch_to(player, note),
                 None => unit.dispatch(note),
@@ -1994,19 +2315,32 @@ mod tests {
         // when the section is spread its widest.
         let (wide_l, wide_r) = section(1.0, 0.0, Some(3));
         let (narrow_l, narrow_r) = section(0.0, 0.0, Some(3));
-        assert!(level(&wide_r) > level(&wide_l) + 20.0, "{} {}", level(&wide_r), level(&wide_l));
+        assert!(
+            level(&wide_r) > level(&wide_l) + 20.0,
+            "{} {}",
+            level(&wide_r),
+            level(&wide_l)
+        );
         assert!((level(&narrow_r) - level(&narrow_l)).abs() < 6.0);
         // With the players a tenth of a second apart, the last is not in
         // yet when the first already sounds.
         let (together, _) = section(0.0, 0.0, None);
         let (late, _) = section(0.0, 100.0, None);
         let early = |signal: &[f32]| level(&signal[960..2_400]);
-        assert!(early(&late) < early(&together) - 2.0, "{} {}", early(&late), early(&together));
+        assert!(
+            early(&late) < early(&together) - 2.0,
+            "{} {}",
+            early(&late),
+            early(&together)
+        );
 
         let bright = |mute: Mute| {
             let mut unit = StringInstrumentUnit::new(monitor(0, 1), SR);
             unit.dispatch(StringEvent::Mute(mute));
-            unit.dispatch(StringEvent::NoteOn { midi: 69.0, stroke: Stroke::Legato });
+            unit.dispatch(StringEvent::NoteOn {
+                midi: 69.0,
+                stroke: Stroke::Legato,
+            });
             let (left, _) = render(&mut unit, 0.6, 128);
             // Level of the changes from one sample to the next: the treble.
             let edges: Vec<f32> = left[14_400..].windows(2).map(|w| w[1] - w[0]).collect();
@@ -2020,7 +2354,10 @@ mod tests {
         let mut unit = StringInstrumentUnit::new(monitor(2, 1), SR);
         unit.dispatch(StringEvent::Harmonic(Harmonic::Natural(2)));
         unit.dispatch(StringEvent::StringConstraint(Some(2)));
-        unit.dispatch(StringEvent::NoteOn { midi: 62.0, stroke: Stroke::Legato });
+        unit.dispatch(StringEvent::NoteOn {
+            midi: 62.0,
+            stroke: Stroke::Legato,
+        });
         let (left, _) = render(&mut unit, 1.0, 128);
         // The octave of the open D: the period of 293.7 Hz repeats, and
         // half of the open string's period does too.

@@ -307,7 +307,10 @@ fn gesture_priority(kind: &GestureKind) -> u8 {
         GestureKind::NoteOn { .. } | GestureKind::NoteGlide { .. } => 5,
         GestureKind::VoiceExpression { .. }
         | GestureKind::VoiceExpressionRamp { .. }
-        | GestureKind::StringLaneRamp { target: StringLaneTarget::ToneExpression(_), .. }
+        | GestureKind::StringLaneRamp {
+            target: StringLaneTarget::ToneExpression(_),
+            ..
+        }
         | GestureKind::StringBowTurn { .. } => 6,
         GestureKind::StringLaneRamp { .. } => 1,
     }
@@ -315,14 +318,27 @@ fn gesture_priority(kind: &GestureKind) -> u8 {
 
 fn gesture_voice(kind: &GestureKind) -> (Option<u16>, Option<DefId>) {
     match *kind {
-        GestureKind::NoteOn { voice_slot, tone_id, .. }
-        | GestureKind::NoteGlide { voice_slot, tone_id, .. }
-        | GestureKind::NoteOff { voice_slot, tone_id, .. } => (Some(voice_slot), Some(tone_id)),
+        GestureKind::NoteOn {
+            voice_slot,
+            tone_id,
+            ..
+        }
+        | GestureKind::NoteGlide {
+            voice_slot,
+            tone_id,
+            ..
+        }
+        | GestureKind::NoteOff {
+            voice_slot,
+            tone_id,
+            ..
+        } => (Some(voice_slot), Some(tone_id)),
         GestureKind::VoiceExpression { voice_slot, .. }
         | GestureKind::VoiceExpressionRamp { voice_slot, .. } => (Some(voice_slot), None),
-        GestureKind::StringLaneRamp { target: StringLaneTarget::ToneExpression(tone_id), .. } => {
-            (None, Some(tone_id))
-        }
+        GestureKind::StringLaneRamp {
+            target: StringLaneTarget::ToneExpression(tone_id),
+            ..
+        } => (None, Some(tone_id)),
         _ => (None, None),
     }
 }
@@ -850,7 +866,11 @@ impl Muz2ClapInstance {
                     duration_frames: 0,
                 }
             } else {
-                GestureKind::VoiceExpression { voice_slot: slot as u16, param: lane, value }
+                GestureKind::VoiceExpression {
+                    voice_slot: slot as u16,
+                    param: lane,
+                    value,
+                }
             };
             self.emit(offset, kind);
         }

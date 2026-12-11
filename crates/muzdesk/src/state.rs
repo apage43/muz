@@ -549,7 +549,11 @@ impl PreparedSource {
         let audio_source = PreparedAudioSource::new(&ws, &topology);
         let strips = build_strips_from_topology(&topology);
         let drum_tracks = detect_drum_tracks(&ws, &topology);
-        let (clips, contours, pitch_ranges) = build_timeline_clips(&ws, &topology, &drum_tracks);
+        let TimelineClips {
+            clips,
+            contours,
+            pitch_ranges,
+        } = build_timeline_clips(&ws, &topology, &drum_tracks);
         let timeline_clips_by_track = index_timeline_clips(&clips, topology.tracks.len());
         let bus_groups = build_bus_groups(&topology, &strips);
         let automation_lanes = build_automation_lanes(&ws, &topology);
@@ -2023,8 +2027,11 @@ impl DeskState {
 
         let strips = build_strips_from_topology(&topo);
         let drum_tracks = detect_drum_tracks(&ws, &topo);
-        let (timeline_clips, clip_contours, track_pitch_ranges) =
-            build_timeline_clips(&ws, &topo, &drum_tracks);
+        let TimelineClips {
+            clips: timeline_clips,
+            contours: clip_contours,
+            pitch_ranges: track_pitch_ranges,
+        } = build_timeline_clips(&ws, &topo, &drum_tracks);
         let timeline_clips_by_track = index_timeline_clips(&timeline_clips, topo.tracks.len());
         let bus_groups = build_bus_groups(&topo, &strips);
         let automation_lanes = build_automation_lanes(&ws, &topo);
@@ -3026,15 +3033,14 @@ impl DeskState {
                 self.play();
             }
             self.set_status("Cancelled piece switch");
-        } else if self.engine_loading_piece.is_some() {
-            if let (Some(engine), Some(seq)) = (&self.services.engine, self.loading_seq)
-                && matches!(
-                    self.pending_source_load,
-                    Some(PendingSourceLoad::Switch { .. })
-                )
-            {
-                engine.cancel_load(seq);
-            }
+        } else if self.engine_loading_piece.is_some()
+            && let (Some(engine), Some(seq)) = (&self.services.engine, self.loading_seq)
+            && matches!(
+                self.pending_source_load,
+                Some(PendingSourceLoad::Switch { .. })
+            )
+        {
+            engine.cancel_load(seq);
         }
     }
 
@@ -3226,10 +3232,10 @@ impl DeskState {
         let old_target = self.compile_target_path.clone();
         let switching_piece = old_target.as_deref() != Some(path);
         if switching_piece {
-            if let Some(eng) = &self.services.engine {
-                if self.abx.compare_active {
-                    eng.send(EngineCmd::SetAbxCompareActive(false));
-                }
+            if let Some(eng) = &self.services.engine
+                && self.abx.compare_active
+            {
+                eng.send(EngineCmd::SetAbxCompareActive(false));
             }
             self.sync_sketch_draft();
             self.sketch_view.kept_draft_target =
@@ -5159,12 +5165,9 @@ impl DeskState {
             || self.sketch_view.pinned_notice.is_some()
             || self.sketch_view.kept_draft_target.is_some();
         let notice_h = if has_notice { 28.0_f32 } else { 0.0 };
-        let viewport_h = (dock_h
-            - pad * 2.0
-            - header_h
-            - notice_h
-            - if has_notice { 10.0 } else { 6.0 })
-        .max(72.0);
+        let viewport_h =
+            (dock_h - pad * 2.0 - header_h - notice_h - if has_notice { 10.0 } else { 6.0 })
+                .max(72.0);
         let show_hscroll = !self.sketch_geometry_for(base_grid_w).is_fit();
         let bar_ruler_h = 20.0_f32;
         let hscroll_h = if show_hscroll { 12.0 } else { 0.0 };
@@ -8606,11 +8609,17 @@ fn index_timeline_clips(clips: &[TimelineClip], track_count: usize) -> Vec<std::
     ranges
 }
 
+struct TimelineClips {
+    clips: Vec<TimelineClip>,
+    contours: Vec<Vec<NoteContourPt>>,
+    pitch_ranges: Vec<(f32, f32)>,
+}
+
 fn build_timeline_clips(
     ws: &CompiledWorkspace,
     topo: &SessionTopology,
     drum_tracks: &[bool],
-) -> (Vec<TimelineClip>, Vec<Vec<NoteContourPt>>, Vec<(f32, f32)>) {
+) -> TimelineClips {
     let mut clips = Vec::new();
     let mut contours: Vec<Vec<NoteContourPt>> = Vec::new();
     let mut track_pitch_ranges = vec![(48.0_f32, 72.0_f32); topo.tracks.len()];
@@ -8798,7 +8807,11 @@ fn build_timeline_clips(
             });
         }
     }
-    (clips, contours, track_pitch_ranges)
+    TimelineClips {
+        clips,
+        contours,
+        pitch_ranges: track_pitch_ranges,
+    }
 }
 
 /// Sample a compact performed contour `(t, pitch_offset_st, thickness, brightness)` for a note
@@ -9695,6 +9708,56 @@ fn classify_change_lens(rec: &ChangeRecord) -> LensKind {
     }
 }
 
+fn compatible_bars(old: &muz_types::FormSpine, new: &muz_types::FormSpine) -> bool {
+    old.pickup_ticks == new.pickup_ticks
+        && !old.sections.is_empty()
+        && old.sections.len() == new.sections.len()
+        && old
+            .sections
+            .iter()
+            .zip(&new.sections)
+            .all(|(a, b)| a.id == b.id && a.span == b.span && a.bars() == b.bars())
+}
+
+fn compiled_local_spine(ws: &CompiledWorkspace) -> Option<PathBuf> {
+    let spine = ws.root_dir.join("spine.mz").canonicalize().ok()?;
+    ws.loaded_files
+        .iter()
+        .filter(|file| file.file_name().is_some_and(|name| name == "spine.mz"))
+        .any(|file| file.canonicalize().ok().as_ref() == Some(&spine))
+        .then_some(spine)
+}
+
+fn target_spine(target: &Path) -> Option<PathBuf> {
+    let dir = if target.is_dir() {
+        target
+    } else {
+        target.parent()?
+    };
+    dir.join("spine.mz").canonicalize().ok()
+}
+
+fn same_piece_root(active: Option<&Path>, target: &Path) -> bool {
+    fn piece_root(path: &Path) -> Option<&Path> {
+        let dir = if path.is_dir() { path } else { path.parent()? };
+        if let Some(root) = dir.ancestors().find_map(|ancestor| {
+            (ancestor.file_name().is_some_and(|name| name == "revisions"))
+                .then(|| ancestor.parent())
+                .flatten()
+        }) {
+            return Some(root);
+        }
+        // A folder containing independent standalone .mz files is a library.
+        // Structured piece markers and revision folders identify a project root.
+        (path.is_dir() || crate::library::is_piece_dir(dir) || dir.join("revisions").is_dir())
+            .then_some(dir)
+    }
+    active == Some(target)
+        || active
+            .and_then(piece_root)
+            .is_some_and(|root| Some(root) == piece_root(target))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9908,54 +9971,4 @@ mod tests {
                 .is_some_and(|message| message.contains("render problem"))
         );
     }
-}
-
-fn compatible_bars(old: &muz_types::FormSpine, new: &muz_types::FormSpine) -> bool {
-    old.pickup_ticks == new.pickup_ticks
-        && !old.sections.is_empty()
-        && old.sections.len() == new.sections.len()
-        && old
-            .sections
-            .iter()
-            .zip(&new.sections)
-            .all(|(a, b)| a.id == b.id && a.span == b.span && a.bars() == b.bars())
-}
-
-fn compiled_local_spine(ws: &CompiledWorkspace) -> Option<PathBuf> {
-    let spine = ws.root_dir.join("spine.mz").canonicalize().ok()?;
-    ws.loaded_files
-        .iter()
-        .filter(|file| file.file_name().is_some_and(|name| name == "spine.mz"))
-        .any(|file| file.canonicalize().ok().as_ref() == Some(&spine))
-        .then_some(spine)
-}
-
-fn target_spine(target: &Path) -> Option<PathBuf> {
-    let dir = if target.is_dir() {
-        target
-    } else {
-        target.parent()?
-    };
-    dir.join("spine.mz").canonicalize().ok()
-}
-
-fn same_piece_root(active: Option<&Path>, target: &Path) -> bool {
-    fn piece_root(path: &Path) -> Option<&Path> {
-        let dir = if path.is_dir() { path } else { path.parent()? };
-        if let Some(root) = dir.ancestors().find_map(|ancestor| {
-            (ancestor.file_name().is_some_and(|name| name == "revisions"))
-                .then(|| ancestor.parent())
-                .flatten()
-        }) {
-            return Some(root);
-        }
-        // A folder containing independent standalone .mz files is a library.
-        // Structured piece markers and revision folders identify a project root.
-        (path.is_dir() || crate::library::is_piece_dir(dir) || dir.join("revisions").is_dir())
-            .then_some(dir)
-    }
-    active == Some(target)
-        || active
-            .and_then(piece_root)
-            .is_some_and(|root| Some(root) == piece_root(target))
 }

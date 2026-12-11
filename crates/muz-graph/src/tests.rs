@@ -440,11 +440,9 @@ fn node_input_digest_survives_node_id_renumbering_from_downstream_mix_edits() {
     let mut base = session();
     base.devices[0].spec.type_id = "synth.string_instrument".into();
     base.devices[0].path = "strings.string_instrument".into();
-    let g_base = CompiledGraph::from_topology_with_sources(
-        &base,
-        &BTreeMap::from([(NodeId(0), 42)]),
-    )
-    .unwrap();
+    let g_base =
+        CompiledGraph::from_topology_with_sources(&base, &BTreeMap::from([(NodeId(0), 42)]))
+            .unwrap();
     let d_base = g_base.node_input_digest(NodeId(0)).unwrap();
 
     // Simulate adding a downstream bus/insert that renumbers every NodeId.
@@ -466,11 +464,9 @@ fn node_input_digest_survives_node_id_renumbering_from_downstream_mix_edits() {
             is_sidechain: false,
         },
     ];
-    let g_shifted = CompiledGraph::from_topology_with_sources(
-        &shifted,
-        &BTreeMap::from([(NodeId(5), 42)]),
-    )
-    .unwrap();
+    let g_shifted =
+        CompiledGraph::from_topology_with_sources(&shifted, &BTreeMap::from([(NodeId(5), 42)]))
+            .unwrap();
     assert_eq!(
         g_shifted.node_input_digest(NodeId(5)).unwrap(),
         d_base,
@@ -478,18 +474,14 @@ fn node_input_digest_survives_node_id_renumbering_from_downstream_mix_edits() {
     );
 
     // Mutating an upstream parameter or event digest must invalidate immediately.
-    let g_event_change = CompiledGraph::from_topology_with_sources(
-        &shifted,
-        &BTreeMap::from([(NodeId(5), 43)]),
-    )
-    .unwrap();
+    let g_event_change =
+        CompiledGraph::from_topology_with_sources(&shifted, &BTreeMap::from([(NodeId(5), 43)]))
+            .unwrap();
     assert_ne!(g_event_change.node_input_digest(NodeId(5)).unwrap(), d_base);
 
     shifted.devices[0].param_values.push((ParamIdx(2), 0.75));
-    let g_param_change = CompiledGraph::from_topology_with_sources(
-        &shifted,
-        &BTreeMap::from([(NodeId(5), 42)]),
-    )
-    .unwrap();
+    let g_param_change =
+        CompiledGraph::from_topology_with_sources(&shifted, &BTreeMap::from([(NodeId(5), 42)]))
+            .unwrap();
     assert_ne!(g_param_change.node_input_digest(NodeId(5)).unwrap(), d_base);
 }

@@ -245,7 +245,9 @@ impl Output<'_, '_> {
     }
     /// Appends only `stem_captures` for frames `range` of `chunk`.
     fn extend_stem_captures(&mut self, chunk: &Pcm, range: Range<usize>) {
-        if let (Some(captures), Some(source)) = (self.stem_captures.as_deref_mut(), chunk.nodes.as_ref()) {
+        if let (Some(captures), Some(source)) =
+            (self.stem_captures.as_deref_mut(), chunk.nodes.as_ref())
+        {
             for (id, dst) in captures.iter_mut() {
                 if let Some(buffer) = source.get(id) {
                     let (l, r) = Self::slice(buffer, &range);
@@ -660,8 +662,13 @@ impl GraphExecutor {
                     break;
                 }
                 let frames = (tail_end - stream_pos).min(TAIL_CHUNK);
-                let chunk =
-                    self.render_chunk(schedule, rate, stream_pos, stream_pos + frames, &stem_template)?;
+                let chunk = self.render_chunk(
+                    schedule,
+                    rate,
+                    stream_pos,
+                    stream_pos + frames,
+                    &stem_template,
+                )?;
                 output.extend_stem_captures(&chunk, 0..frames as usize);
                 stream_pos = stream_pos.saturating_add(frames);
             }

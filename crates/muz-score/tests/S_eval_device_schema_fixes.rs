@@ -31,7 +31,8 @@ let d = sampler.zones([
 
 #[test]
 fn sampler_zones_rejects_out_of_range_zone_pan() {
-    let (res, err) = eval_src(r#"let d = sampler.zones([{ path: "kick.wav", key: C2, pan: 1.5 }])"#);
+    let (res, err) =
+        eval_src(r#"let d = sampler.zones([{ path: "kick.wav", key: C2, pan: 1.5 }])"#);
     assert!(res.is_err() && err.is_some(), "pan=1.5 should be rejected");
 }
 
@@ -43,7 +44,8 @@ fn sampler_sfz_accepts_extended_attack_ms() {
 
 #[test]
 fn fx_delay_fractional_ping_pong_and_fx_tape_zero_hz_and_dynamic_eq_detect_mode() {
-    let dly_src = r#"let d = fx("fx.delay", { time: 0.25s, feedback: 0.3, ping_pong: 0.25, mix: 0.4 })"#;
+    let dly_src =
+        r#"let d = fx("fx.delay", { time: 0.25s, feedback: 0.3, ping_pong: 0.25, mix: 0.4 })"#;
     assert!((param(dly_src, "ping_pong") - 0.25).abs() < 1e-4);
 
     let dly_bool = r#"let d = fx("fx.delay", { time: 0.25s, ping_pong: true })"#;
@@ -53,7 +55,8 @@ fn fx_delay_fractional_ping_pong_and_fx_tape_zero_hz_and_dynamic_eq_detect_mode(
     assert_eq!(param(tape_src, "wow_hz"), 0.0);
     assert_eq!(param(tape_src, "flutter_hz"), 0.0);
 
-    let deq_band = r#"let d = fx("fx.dynamic_eq", { frequency_hz: 3000Hz, q: 2.0, detect_mode: "band" })"#;
+    let deq_band =
+        r#"let d = fx("fx.dynamic_eq", { frequency_hz: 3000Hz, q: 2.0, detect_mode: "band" })"#;
     assert_eq!(param(deq_band, "detect_mode"), 0.0);
 
     let deq_bb = r#"let d = fx("fx.dynamic_eq", { frequency_hz: 3000Hz, q: 2.0, detect_mode: "broadband" })"#;

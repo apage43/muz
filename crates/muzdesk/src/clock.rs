@@ -235,7 +235,7 @@ impl LiveBindings {
         let peak_pct = snap.peak_load_permille.max(snap.cpu_load_permille) as f32 / 10.0;
         let sr = snap.sample_rate.max(48_000);
         if compact_cpu {
-            let sr_k = if sr % 1000 == 0 {
+            let sr_k = if sr.is_multiple_of(1000) {
                 format!("{}k", sr / 1000)
             } else {
                 format!("{:.1}k", sr as f32 / 1000.0)

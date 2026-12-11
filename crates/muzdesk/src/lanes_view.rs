@@ -818,7 +818,8 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
                                     } else {
-                                        let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
+                                        let bar =
+                                            st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
                                         ScoreTick(((raw + bar / 2) / bar) * bar)
                                     };
                                     if snapped < cur.end {
@@ -872,7 +873,8 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
                                     } else {
-                                        let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
+                                        let bar =
+                                            st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
                                         ScoreTick((((raw + bar / 2) / bar) * bar).min(total_t))
                                     };
                                     if snapped > cur.start {
@@ -1810,8 +1812,8 @@ fn arrangement_hscroll(s: &DeskState, f: &ArrangementFrame) -> Option<El> {
     show_hscroll.then(|| {
         let total_b = geom.total_beats.max(1.0);
         let vis_b = geom.visible_beats().min(total_b);
-        let thumb_w =
-            ((vis_b / total_b) as f32 * timeline_w).clamp(28.0_f32.min(timeline_w.max(0.0)), timeline_w.max(0.0));
+        let thumb_w = ((vis_b / total_b) as f32 * timeline_w)
+            .clamp(28.0_f32.min(timeline_w.max(0.0)), timeline_w.max(0.0));
         let max_scroll = geom.max_scroll_beat().max(1e-6);
         let max_thumb_x = (timeline_w - thumb_w).max(0.0);
         let thumb_x =
@@ -2244,11 +2246,7 @@ fn lane_timeline_body(
                                     let cur_end = st.sketch.span.end.0;
                                     let min_len = if tx.mods().alt { CANONICAL_PPQ } else { bar };
                                     let raw = clamp_span_left_drag(
-                                        origin,
-                                        dx_ticks,
-                                        cur_start,
-                                        cur_end,
-                                        min_len,
+                                        origin, dx_ticks, cur_start, cur_end, min_len,
                                     );
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
@@ -2300,12 +2298,7 @@ fn lane_timeline_body(
                                     let total_t = st.total_ticks().0.max(0);
                                     let min_len = if tx.mods().alt { CANONICAL_PPQ } else { bar };
                                     let raw = clamp_span_right_drag(
-                                        origin,
-                                        dx_ticks,
-                                        cur_start,
-                                        cur_end,
-                                        total_t,
-                                        min_len,
+                                        origin, dx_ticks, cur_start, cur_end, total_t, min_len,
                                     );
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)

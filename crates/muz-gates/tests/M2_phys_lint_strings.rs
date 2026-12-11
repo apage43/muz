@@ -166,7 +166,7 @@ fn lane_ramp(at_s: f64, sr: u32, param: usize, value: f32, dur_s: f64) -> Gestur
 }
 
 /// 1. Multi-gesture Violin phrase: cantabile + portamento shift + tied `pp -> ff`
-/// bow reversal + mute toggle.
+///    bow reversal + mute toggle.
 #[test]
 fn violin_multi_gesture_phrase_passes_phys_lint() {
     let sr = SR_48K;
@@ -295,7 +295,7 @@ fn violin_multi_gesture_phrase_passes_phys_lint() {
 }
 
 /// 2. Viola `marcato@ff` + high `color` (`0.92`) phrase — asserts zero
-/// unintended sustained raucous scrape.
+///    unintended sustained raucous scrape.
 #[test]
 fn viola_marcato_ff_high_color_has_no_raucous_scrape() {
     let sr = SR_48K;
@@ -371,7 +371,7 @@ fn viola_marcato_ff_high_color_has_no_raucous_scrape() {
 }
 
 /// 3. Cello & Contrabass (`C1/D1/E1/D2`) low-register phrases — asserts clean
-/// pitch lock and continuity.
+///    pitch lock and continuity.
 #[test]
 fn cello_and_contrabass_low_register_pitch_lock_and_continuity() {
     let sr = SR_48K;
@@ -401,9 +401,22 @@ fn cello_and_contrabass_low_register_pitch_lock_and_continuity() {
                 ..StringTechnique::default()
             },
         ));
-        cello_events.push(note_glide(t, (idx - 1) as f64 * 0.9, sr, 0, midi, 0.04, 0.72));
+        cello_events.push(note_glide(
+            t,
+            (idx - 1) as f64 * 0.9,
+            sr,
+            0,
+            midi,
+            0.04,
+            0.72,
+        ));
     }
-    cello_events.push(note_off(cello_notes.len() as f64 * 0.9, (cello_notes.len() - 1) as f64 * 0.9, sr, 0));
+    cello_events.push(note_off(
+        cello_notes.len() as f64 * 0.9,
+        (cello_notes.len() - 1) as f64 * 0.9,
+        sr,
+        0,
+    ));
 
     let cello_stereo = render_kernel(
         &[
@@ -461,9 +474,22 @@ fn cello_and_contrabass_low_register_pitch_lock_and_continuity() {
                 ..StringTechnique::default()
             },
         ));
-        bass_events.push(note_glide(t, (idx - 1) as f64 * note_dur, sr, 0, midi, 0.05, 0.72));
+        bass_events.push(note_glide(
+            t,
+            (idx - 1) as f64 * note_dur,
+            sr,
+            0,
+            midi,
+            0.05,
+            0.72,
+        ));
     }
-    bass_events.push(note_off(bass_notes.len() as f64 * note_dur, (bass_notes.len() - 1) as f64 * note_dur, sr, 0));
+    bass_events.push(note_off(
+        bass_notes.len() as f64 * note_dur,
+        (bass_notes.len() - 1) as f64 * note_dur,
+        sr,
+        0,
+    ));
 
     let bass_stereo = render_kernel(
         &[
@@ -540,7 +566,7 @@ fn cello_and_contrabass_low_register_pitch_lock_and_continuity() {
 }
 
 /// 4. `48 kHz` vs `96 kHz` sample-rate parity check on Cello & Violin, plus
-/// slow-modulation sweep zipper check.
+///    slow-modulation sweep zipper check.
 #[test]
 fn sample_rate_parity_48k_vs_96k_on_cello_and_violin() {
     for (name, family, midi) in [("Cello D3", 2.0, 50.0), ("Violin A4", 0.0, 69.0)] {
@@ -587,8 +613,8 @@ fn sample_rate_parity_48k_vs_96k_on_cello_and_violin() {
             parity.resonance_peak_shift_pct,
         );
 
-        let verdict = PhysLintVerdict::new(PhysLintThresholds::default())
-            .with_sample_rate_parity(parity);
+        let verdict =
+            PhysLintVerdict::new(PhysLintThresholds::default()).with_sample_rate_parity(parity);
         let failed = verdict.failed_metrics(name);
         assert!(
             failed.is_empty(),
@@ -621,7 +647,7 @@ fn sample_rate_parity_48k_vs_96k_on_cello_and_violin() {
             player.damp_string(s, s != sounding);
         }
     }
-    let sweep_events = vec![
+    let sweep_events = [
         tech(
             0.0,
             SR_48K,
@@ -688,7 +714,7 @@ fn sample_rate_parity_48k_vs_96k_on_cello_and_violin() {
 }
 
 /// 5. 1-player vs 8-player section comb-spike decorrelation check: verifies
-/// section `peak_to_median_db <= solo` (no coherent comb-filter spiking).
+///    section `peak_to_median_db <= solo` (no coherent comb-filter spiking).
 #[test]
 fn eight_player_section_decorrelates_below_solo_prominence() {
     let sr = SR_48K;

@@ -285,7 +285,9 @@ part onset_ann in a : Poly {
         assert_eq!(dur0.0, 1, "{name}");
         assert_eq!(at1.0, 1, "{name}");
         assert_eq!(dur1.0, 2 * CANONICAL_PPQ - 1, "{name}");
-        let tf = tones1[0].tie_from.expect("onset glide must tie from predecessor");
+        let tf = tones1[0]
+            .tie_from
+            .expect("onset glide must tie from predecessor");
         assert!((tf.glide.0 - 0.038).abs() < 1e-6, "{name}");
     }
 }
@@ -377,21 +379,20 @@ part reply in chorus [pickup = 1beats] : Poly = score { | c5:q d5:w | }
         .iter()
         .filter(|d| d.severity == DiagnosticSeverity::Error)
         .collect();
-    assert!(errors.is_empty(), "expected zero errors with [spill]/[pickup]: {errors:#?}");
+    assert!(
+        errors.is_empty(),
+        "expected zero errors with [spill]/[pickup]: {errors:#?}"
+    );
 
     // `lead` placed in verse (0..4beats) spills its 2nd note to beat 4 (in chorus), where
     // `^1_4` resolves against chorus's `G` chord (G4 = 67)!
     let lead_evs = &ws.parts["lead"].events;
     assert_eq!(lead_evs.len(), 2);
     let ScoreEvent::Voicing {
-        at: at0,
-        tones: t0,
-        ..
+        at: at0, tones: t0, ..
     } = &lead_evs[0];
     let ScoreEvent::Voicing {
-        at: at1,
-        tones: t1,
-        ..
+        at: at1, tones: t1, ..
     } = &lead_evs[1];
     assert_eq!(at0.0, 0);
     assert_eq!(t0[0].pitch, PitchSpec::Midi(60.0)); // C4 in verse
@@ -426,7 +427,10 @@ fn articulation_effect_aligns_pizz_and_marcato_with_string_tuning() {
     let (pizz_gate, pizz_vel, _) = articulation_effect("pizz");
     assert!((pizz_gate - 0.90).abs() < 1e-6);
     assert!((pizz_vel - 0.95).abs() < 1e-6);
-    assert_eq!(articulation_effect("pizzicato"), articulation_effect("pizz"));
+    assert_eq!(
+        articulation_effect("pizzicato"),
+        articulation_effect("pizz")
+    );
 
     let (marc_gate, marc_vel, _) = articulation_effect("marcato");
     assert!((marc_gate - 0.84).abs() < 1e-6);

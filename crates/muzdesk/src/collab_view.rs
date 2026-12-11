@@ -251,8 +251,10 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                         ),
                 )
                 .child(
-                    row().w_full().items_center().child(
-                        if s.abx.compare_active {
+                    row()
+                        .w_full()
+                        .items_center()
+                        .child(if s.abx.compare_active {
                             compact_button(
                                 "abx-back-live",
                                 "Back to live",
@@ -270,8 +272,7 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                             .grow(1.0)
                             .h(26.0)
                             .on_press(|st: &mut DeskState| st.toggle_abx_compare())
-                        },
-                    ),
+                        }),
                 ),
         );
     }
@@ -722,9 +723,12 @@ fn changes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                 .justify_between()
                 .gap(6.0)
                 .child(
-                    body_bold(format!("Pending edits ({})", s.changes.len()), theme::text())
-                        .min_w(0.0)
-                        .truncate(),
+                    body_bold(
+                        format!("Pending edits ({})", s.changes.len()),
+                        theme::text(),
+                    )
+                    .min_w(0.0)
+                    .truncate(),
                 )
                 .child(
                     row()

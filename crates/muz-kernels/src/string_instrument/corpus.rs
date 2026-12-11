@@ -44,7 +44,8 @@ struct Group<T> {
 /// small share with the phase the channel listens at.
 fn heard(w: f64, r: f64, phase: f64) -> f64 {
     let with = Complex64::from_polar(1.0, -phase);
-    let against = Complex64::from_polar(1.0 - r, phase) / (1.0 - Complex64::from_polar(r, -2.0 * w));
+    let against =
+        Complex64::from_polar(1.0 - r, phase) / (1.0 - Complex64::from_polar(r, -2.0 * w));
     0.5 * (with + against).norm()
 }
 
@@ -59,8 +60,10 @@ macro_rules! bank {
                 // Under a turning drive at the mode's own frequency the
                 // state stands at 1 / (1 - r) per unit drive.
                 let level = 1.0 - r;
-                let (gain_l, gain_r) =
-                    (m.gain_l / heard(w, r, m.phase_l), m.gain_r / heard(w, r, m.phase_r));
+                let (gain_l, gain_r) = (
+                    m.gain_l / heard(w, r, m.phase_l),
+                    m.gain_r / heard(w, r, m.phase_r),
+                );
                 group.cos[k] = (r * w.cos()) as $float;
                 group.sin[k] = (r * w.sin()) as $float;
                 group.along[k] = (level * m.drive_angle.cos()) as $float;
@@ -112,7 +115,10 @@ bank!(f32, build_coarse, run_coarse);
 #[inline(always)]
 fn dot(window: &[f32], taps: &[f32]) -> f32 {
     let mut acc = [0.0f32; FIR_LANES];
-    let (window, taps) = (window.as_chunks::<FIR_LANES>().0, taps.as_chunks::<FIR_LANES>().0);
+    let (window, taps) = (
+        window.as_chunks::<FIR_LANES>().0,
+        taps.as_chunks::<FIR_LANES>().0,
+    );
     for (h, a) in window.iter().zip(taps) {
         for lane in 0..FIR_LANES {
             acc[lane] += h[lane] * a[lane];
@@ -147,7 +153,15 @@ pub struct DirectionalCorpus {
     dc_out: [f64; 2],
 }
 
-payload!(DirectionalCorpus, bank, bank_coarse, history, at, dc_in, dc_out);
+payload!(
+    DirectionalCorpus,
+    bank,
+    bank_coarse,
+    history,
+    at,
+    dc_in,
+    dc_out
+);
 
 impl DirectionalCorpus {
     /// The body of `calibration` at an output rate of `rate` Hz.
@@ -215,8 +229,12 @@ impl DirectionalCorpus {
                 l += bl;
                 r += br;
             } else {
-                let [bl, br] =
-                    run_coarse(&self.coarse, &mut self.bank_coarse, along as f32, across as f32);
+                let [bl, br] = run_coarse(
+                    &self.coarse,
+                    &mut self.bank_coarse,
+                    along as f32,
+                    across as f32,
+                );
                 l += f64::from(bl);
                 r += f64::from(br);
             }
@@ -243,7 +261,11 @@ impl DirectionalCorpus {
 
     /// Whether everything the body still holds is below `floor`.
     pub(crate) fn is_quiet(&self, floor: f64) -> bool {
-        self.bank.iter().flatten().flatten().all(|x| x.abs() < floor)
+        self.bank
+            .iter()
+            .flatten()
+            .flatten()
+            .all(|x| x.abs() < floor)
             && (self.bank_coarse.iter().flatten().flatten()).all(|x| f64::from(x.abs()) < floor)
             && self.history.iter().all(|x| f64::from(x.abs()) < floor)
             && self.dc_out.iter().all(|x| x.abs() < floor)
@@ -286,7 +308,10 @@ mod tests {
                 }
             }
             let level = (2.0 * l / 48_000.0).sqrt() / cal.output_gain;
-            assert!(level > 0.1 * mode.gain_l && level < 6.0 * mode.gain_l.max(1.0), "{level}");
+            assert!(
+                level > 0.1 * mode.gain_l && level < 6.0 * mode.gain_l.max(1.0),
+                "{level}"
+            );
             assert!(lr.abs() / (l * r).sqrt() < 0.9999);
             assert!(!corpus.is_quiet(1e-30));
         }
@@ -306,12 +331,16 @@ mod tests {
                 r += f64::from(out[1]).powi(2);
             }
         }
-        [(2.0 * l / settle as f64).sqrt(), (2.0 * r / settle as f64).sqrt()]
+        [
+            (2.0 * l / settle as f64).sqrt(),
+            (2.0 * r / settle as f64).sqrt(),
+        ]
     }
 
     #[test]
     fn a_mode_alone_is_heard_at_its_gain_at_every_rate() {
-        let cal = InstrumentCalibration::build(StringFamily::Cello, QualityTier::Standard, 0, false);
+        let cal =
+            InstrumentCalibration::build(StringFamily::Cello, QualityTier::Standard, 0, false);
         for rate in [44_100.0, 48_000.0, 96_000.0] {
             // A mode of the bank with nothing else in the body.
             for index in [0, cal.radiation.len() / 2, cal.radiation.len() - 1] {
@@ -324,8 +353,18 @@ mod tests {
                 };
                 let mut corpus = DirectionalCorpus::new(&alone, rate);
                 let [l, r] = heard_at(&mut corpus, rate, mode.freq_hz, mode.drive_angle);
-                assert!((l / mode.gain_l - 1.0).abs() < 0.01, "{rate} Hz, {} Hz: left {l} of {}", mode.freq_hz, mode.gain_l);
-                assert!((r / mode.gain_r - 1.0).abs() < 0.01, "{rate} Hz, {} Hz: right {r} of {}", mode.freq_hz, mode.gain_r);
+                assert!(
+                    (l / mode.gain_l - 1.0).abs() < 0.01,
+                    "{rate} Hz, {} Hz: left {l} of {}",
+                    mode.freq_hz,
+                    mode.gain_l
+                );
+                assert!(
+                    (r / mode.gain_r - 1.0).abs() < 0.01,
+                    "{rate} Hz, {} Hz: right {r} of {}",
+                    mode.freq_hz,
+                    mode.gain_r
+                );
             }
             // A mode of the residual with nothing else in the body: the
             // same frequency and the same level whatever the rate.
@@ -339,11 +378,25 @@ mod tests {
                 };
                 let mut corpus = DirectionalCorpus::new(&alone, rate);
                 let [l, r] = heard_at(&mut corpus, rate, mode.freq_hz, 0.0);
-                assert!((l / mode.gain_l - 1.0).abs() < 0.06, "{rate} Hz, {} Hz: left {l} of {}", mode.freq_hz, mode.gain_l);
-                assert!((r / mode.gain_r - 1.0).abs() < 0.06, "{rate} Hz, {} Hz: right {r} of {}", mode.freq_hz, mode.gain_r);
+                assert!(
+                    (l / mode.gain_l - 1.0).abs() < 0.06,
+                    "{rate} Hz, {} Hz: left {l} of {}",
+                    mode.freq_hz,
+                    mode.gain_l
+                );
+                assert!(
+                    (r / mode.gain_r - 1.0).abs() < 0.06,
+                    "{rate} Hz, {} Hz: right {r} of {}",
+                    mode.freq_hz,
+                    mode.gain_r
+                );
                 // Off the mode by a third of an octave it has all but gone.
                 let [off, _] = heard_at(&mut corpus, rate, 1.26 * mode.freq_hz, 0.0);
-                assert!(off < 0.35 * l, "{rate} Hz, {} Hz: {off} beside {l}", mode.freq_hz);
+                assert!(
+                    off < 0.35 * l,
+                    "{rate} Hz, {} Hz: {off} beside {l}",
+                    mode.freq_hz
+                );
             }
         }
     }
@@ -355,7 +408,12 @@ mod tests {
             let frames: Vec<[f64; 4]> = (0..2000)
                 .map(|n| {
                     let t = n as f64;
-                    [0.0, 0.0, (0.05 * t).sin() + (0.9 * t).sin(), (0.31 * t).cos()]
+                    [
+                        0.0,
+                        0.0,
+                        (0.05 * t).sin() + (0.9 * t).sin(),
+                        (0.31 * t).cos(),
+                    ]
                 })
                 .collect();
             let mut whole = DirectionalCorpus::new(&cal, 48_000.0);

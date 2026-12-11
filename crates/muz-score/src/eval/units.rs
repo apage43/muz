@@ -82,7 +82,11 @@ const UNIT_OVERRIDES: &[(&str, &str, ParamUnit)] = &[
     ("fx.morph_filter", "drive", ParamUnit::Db),
     ("synth.string_instrument", "vibrato_rate", ParamUnit::Hz),
     ("synth.string_instrument", "vibrato_depth", ParamUnit::Cents),
-    ("synth.string_instrument", "ensemble_detune", ParamUnit::Cents),
+    (
+        "synth.string_instrument",
+        "ensemble_detune",
+        ParamUnit::Cents,
+    ),
 ];
 
 /// The unit of a catalogue parameter, or of a patch parameter when its
@@ -173,11 +177,7 @@ pub fn param_names(type_id: &str, param: &str) -> &'static [(&'static str, f32)]
         ("contrabass", 3.0),
         ("bass", 3.0),
     ];
-    const STRING_TIER: &[(&str, f32)] = &[
-        ("monitor", 0.0),
-        ("standard", 1.0),
-        ("hq", 2.0),
-    ];
+    const STRING_TIER: &[(&str, f32)] = &[("monitor", 0.0), ("standard", 1.0), ("hq", 2.0)];
     const DETECT_MODE: &[(&str, f32)] = &[("band", 0.0), ("broadband", 1.0)];
     match (type_id, param) {
         ("synth.studio" | "sampler.clean_strat" | "vocal.synth", "waveform") => WAVEFORM,

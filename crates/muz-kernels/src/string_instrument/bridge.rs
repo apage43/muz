@@ -162,7 +162,15 @@ pub struct CoupledBridge {
     listening: f64,
 }
 
-payload!(CoupledBridge, mode_state, pad_state, mute_momentum, mute_stretch, sounding, coupling);
+payload!(
+    CoupledBridge,
+    mode_state,
+    pad_state,
+    mute_momentum,
+    mute_stretch,
+    sounding,
+    coupling
+);
 
 /// Ratio of the compliant mute-clip resonance frequency to the body's Bridge Hill.
 const MUTE_CLIP_RATIO: f64 = 1.75;
@@ -311,7 +319,11 @@ impl CoupledBridge {
     }
 
     fn refresh(&mut self) {
-        self.loaded_total = self.ports.iter().map(|p| p.coupling * p.coupling * p.loaded).sum();
+        self.loaded_total = self
+            .ports
+            .iter()
+            .map(|p| p.coupling * p.coupling * p.loaded)
+            .sum();
         if self.mute_kg > 0.0 {
             let wm = self.mute_warped_omega();
             let k = self.mute_kg * wm * wm;
@@ -399,7 +411,12 @@ impl CoupledBridge {
     /// it was taken with, and the mute it was taken with is on, its momentum
     /// untouched.
     pub(crate) fn restore(&mut self, mute_kg: f64) {
-        for ((port, alpha), coupling) in self.ports.iter_mut().zip(&self.sounding).zip(&self.coupling) {
+        for ((port, alpha), coupling) in self
+            .ports
+            .iter_mut()
+            .zip(&self.sounding)
+            .zip(&self.coupling)
+        {
             port.set_alpha(*alpha, self.dt);
             port.coupling = *coupling;
         }
@@ -650,7 +667,8 @@ mod tests {
     use crate::string_instrument::calibration::{InstrumentCalibration, QualityTier, StringFamily};
 
     fn cello(rate: f64) -> CoupledBridge {
-        let cal = InstrumentCalibration::build(StringFamily::Cello, QualityTier::Standard, 0, false);
+        let cal =
+            InstrumentCalibration::build(StringFamily::Cello, QualityTier::Standard, 0, false);
         CoupledBridge::new(&cal.in_loop, &cal.strings, &cal.notch_angles, rate)
     }
 
@@ -674,11 +692,15 @@ mod tests {
                 bridge.step(&arriving, &mut leaving);
                 for i in 0..4 {
                     for pol in 0..2 {
-                        taken += z[i] * bridge.dt * (arriving[i][pol].powi(2) - leaving[i][pol].powi(2));
+                        taken +=
+                            z[i] * bridge.dt * (arriving[i][pol].powi(2) - leaving[i][pol].powi(2));
                     }
                 }
                 let stored = bridge.stored_energy();
-                assert!(stored <= taken * (1.0 + 1e-9) + 1e-18, "{step}: {stored} > {taken}");
+                assert!(
+                    stored <= taken * (1.0 + 1e-9) + 1e-18,
+                    "{step}: {stored} > {taken}"
+                );
             }
             assert!(bridge.stored_energy() < 1e-3 * taken);
         }
@@ -728,6 +750,9 @@ mod tests {
         let (open, open_above) = hill(0.0);
         let (muted, muted_above) = hill(0.005);
         assert!(muted < 0.97 * open, "{open} -> {muted}");
-        assert!(muted_above < 0.7 * open_above, "{open_above} -> {muted_above}");
+        assert!(
+            muted_above < 0.7 * open_above,
+            "{open_above} -> {muted_above}"
+        );
     }
 }

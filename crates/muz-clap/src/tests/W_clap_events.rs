@@ -292,9 +292,18 @@ fn note_expressions_reach_the_lane_of_the_same_name() {
 #[test]
 fn live_string_expression_follows_the_note_when_the_host_reuses_a_slot() {
     use muz_types::devices::param::synth_string_instrument as string;
-    let address = |id| NoteAddress { note_id: id, ..key(62) };
-    let on = |note| Muz2EventKind::NoteOn { note, velocity: 0.72 };
-    let off = |note| Muz2EventKind::NoteOff { note, velocity: 0.0 };
+    let address = |id| NoteAddress {
+        note_id: id,
+        ..key(62)
+    };
+    let on = |note| Muz2EventKind::NoteOn {
+        note,
+        velocity: 0.72,
+    };
+    let off = |note| Muz2EventKind::NoteOff {
+        note,
+        velocity: 0.0,
+    };
     let mut warmup = Vec::new();
     for i in 0..MUZ2_VOICES as u32 {
         let note = address(i as i32);
@@ -305,20 +314,39 @@ fn live_string_expression_follows_the_note_when_the_host_reuses_a_slot() {
     let render = |expression_note| {
         let mut plugin = plugin(&device(string::TYPE_ID, &[]));
         let warmup_gestures = queue(&mut plugin, &warmup);
-        let GestureKind::NoteOn { voice_slot: original_slot, tone_id: original_id, .. } =
-            warmup_gestures[0].kind else { panic!("missing first attack") };
+        let GestureKind::NoteOn {
+            voice_slot: original_slot,
+            tone_id: original_id,
+            ..
+        } = warmup_gestures[0].kind
+        else {
+            panic!("missing first attack")
+        };
         let frames = 4096;
-        plugin.push_event(Muz2Event { offset: 0, kind: on(replacement) }, frames);
-        if let Some(note) = expression_note {
-            plugin.push_event(Muz2Event {
+        plugin.push_event(
+            Muz2Event {
                 offset: 0,
-                kind: Muz2EventKind::NoteExpression {
-                    note, expression: Muz2Expression::Volume, value: 0.05,
+                kind: on(replacement),
+            },
+            frames,
+        );
+        if let Some(note) = expression_note {
+            plugin.push_event(
+                Muz2Event {
+                    offset: 0,
+                    kind: Muz2EventKind::NoteExpression {
+                        note,
+                        expression: Muz2Expression::Volume,
+                        value: 0.05,
+                    },
                 },
-            }, frames);
+                frames,
+            );
         }
-        assert!(matches!(plugin.queued()[0].kind, GestureKind::NoteOn { voice_slot, tone_id, .. }
-            if voice_slot == original_slot && tone_id != original_id));
+        assert!(
+            matches!(plugin.queued()[0].kind, GestureKind::NoteOn { voice_slot, tone_id, .. }
+            if voice_slot == original_slot && tone_id != original_id)
+        );
         let mut left = vec![0.0; frames as usize];
         let mut right = vec![0.0; frames as usize];
         plugin.process(&[], None, None, [&mut left, &mut right]);
@@ -330,8 +358,14 @@ fn live_string_expression_follows_the_note_when_the_host_reuses_a_slot() {
     let energy = |signal: &[f32]| signal.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
     let normal = energy(&baseline);
     assert!(normal > 1e-8, "replacement must sound");
-    assert_eq!(stale, baseline, "the released note's expression must not affect its replacement");
-    assert!(energy(&scoped) < 0.1 * normal, "the replacement's expression must attenuate it");
+    assert_eq!(
+        stale, baseline,
+        "the released note's expression must not affect its replacement"
+    );
+    assert!(
+        energy(&scoped) < 0.1 * normal,
+        "the replacement's expression must attenuate it"
+    );
 }
 
 #[test]

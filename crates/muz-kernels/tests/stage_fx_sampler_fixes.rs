@@ -513,11 +513,7 @@ fn fx_tape_flat_parallel_mix_aliasing_suppression_latency_and_zero_hz_rates() {
     // Modulated tape reports 16 + round((1 + wow_depth + flutter_depth) * sr / 1000).
     let tape_mod = make_device(
         "fx.tape",
-        &[
-            ("wow_depth", 0.15),
-            ("flutter_depth", 0.08),
-            ("mix", 0.5),
-        ],
+        &[("wow_depth", 0.15), ("flutter_depth", 0.08), ("mix", 0.5)],
     );
     let expected_mod_lat = 16 + ((1.0 + 0.15 + 0.08) * 0.001 * f64::from(SR)).round() as u32;
     assert_eq!(tape_mod.latency_frames(), expected_mod_lat);

@@ -370,7 +370,8 @@ impl Stage {
         // Common scalar direct arrival time (aligned across sub, Spot, and Direct Tree)
         let direct_s = ((avg_tree_d - 1.2) / c_sound).clamp(1.0 / r, 0.065);
         let max_sub_d = self.sub_delay.samples.len().saturating_sub(3).max(1) as f32;
-        g.direct_delay = ((direct_s * r) as f32).clamp(1.0, max_sub_d.min((STAGE_BUF_LEN - 64) as f32));
+        g.direct_delay =
+            ((direct_s * r) as f32).clamp(1.0, max_sub_d.min((STAGE_BUF_LEN - 64) as f32));
 
         // Direct arrival stays strictly phase-coherent (zero broadband L/R ITD):
         // applying sub-ms inter-channel delays to broadband Spot+Tree direct signals
@@ -385,10 +386,10 @@ impl Stage {
         g.out_gain = (d_ref / avg_out_d).powf(0.72).clamp(0.28, 1.35) as f32;
 
         // Diffused room-pickup arrival offsets beyond direct (allpass-scattered, never raw comb)
-        g.tree_diff_delay = (g.direct_delay + (0.0038 * s * r) as f32)
-            .clamp(2.0, (STAGE_BUF_LEN - 4) as f32);
-        g.out_diff_delay = (g.direct_delay + (0.0065 * s * r) as f32)
-            .clamp(2.0, (STAGE_BUF_LEN - 4) as f32);
+        g.tree_diff_delay =
+            (g.direct_delay + (0.0038 * s * r) as f32).clamp(2.0, (STAGE_BUF_LEN - 4) as f32);
+        g.out_diff_delay =
+            (g.direct_delay + (0.0065 * s * r) as f32).clamp(2.0, (STAGE_BUF_LEN - 4) as f32);
 
         // Physical distance-proportional air absorption LP cutoff
         let tree_cut =
@@ -417,10 +418,8 @@ impl Stage {
             let dr = dist3(img, ear_r).max(2.0);
             let t_l_s = (dl - 1.2) / c_sound;
             let t_r_s = (dr - 1.2) / c_sound;
-            g.early_delay_l[i] =
-                (t_l_s * r).clamp(4.0, (STAGE_BUF_LEN - 4) as f64) as f32;
-            g.early_delay_r[i] =
-                (t_r_s * r).clamp(4.0, (STAGE_BUF_LEN - 4) as f64) as f32;
+            g.early_delay_l[i] = (t_l_s * r).clamp(4.0, (STAGE_BUF_LEN - 4) as f64) as f32;
+            g.early_delay_r[i] = (t_r_s * r).clamp(4.0, (STAGE_BUF_LEN - 4) as f64) as f32;
             // Progressively damp taps arriving past 40 ms
             let damp_l = if t_l_s > 0.040 {
                 (-(t_l_s - 0.040) / 0.018).exp()
@@ -604,14 +603,10 @@ impl Unit for Stage {
         if tree_mix > 1e-4 {
             let tree_pan = (sx * 0.65).clamp(-0.88, 0.88);
             let tr_angle = (tree_pan + 1.0) * std::f32::consts::FRAC_PI_4;
-            let dir_l_raw = (hi_l_at_l * 0.72 + hi_r_at_l * 0.28)
-                * tr_angle.cos()
-                * 1.414
-                * g.tree_gain;
-            let dir_r_raw = (hi_r_at_r * 0.72 + hi_l_at_r * 0.28)
-                * tr_angle.sin()
-                * 1.414
-                * g.tree_gain;
+            let dir_l_raw =
+                (hi_l_at_l * 0.72 + hi_r_at_l * 0.28) * tr_angle.cos() * 1.414 * g.tree_gain;
+            let dir_r_raw =
+                (hi_r_at_r * 0.72 + hi_l_at_r * 0.28) * tr_angle.sin() * 1.414 * g.tree_gain;
             self.air_tree_dir[0] += (dir_l_raw - self.air_tree_dir[0]) * g.tree_air_a;
             self.air_tree_dir[1] += (dir_r_raw - self.air_tree_dir[1]) * g.tree_air_a;
 

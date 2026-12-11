@@ -728,13 +728,13 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
 
                 let mut gutter_bar = el().size(3.0, row_h).fill(bar_col);
                 if is_now_playing {
-                    gutter_bar = gutter_bar
-                        .key(format!("src-now-playing-{row_i}"))
-                        .help(if st.provenance_exact {
+                    gutter_bar = gutter_bar.key(format!("src-now-playing-{row_i}")).help(
+                        if st.provenance_exact {
                             "Now playing (exact note)"
                         } else {
                             "Now playing (part declaration)"
-                        });
+                        },
+                    );
                 }
 
                 row()

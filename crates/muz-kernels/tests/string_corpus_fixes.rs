@@ -95,10 +95,11 @@ fn render_solo_note(
         instrument_seed: seed,
         ..PlayerConfig::new(family, QualityTier::Standard, SR)
     });
-    let mut intent = MusicalIntent::default();
-    intent.dynamic = dynamic as f32;
-    intent.vibrato_depth = 0.0;
-    player.set_intent(intent);
+    player.set_intent(MusicalIntent {
+        dynamic: dynamic as f32,
+        vibrato_depth: 0.0,
+        ..MusicalIntent::default()
+    });
     player.set_humanize(0.0);
     player.bow_note(midi, None);
     let frames = (seconds * SR_F).round() as usize;
@@ -287,9 +288,17 @@ fn corpus_hf_slope_narrowband_ripple_and_lr_diversity() {
 fn ensemble_16_violin_bridge_hill_decorrelation_and_sqrt_n_scaling() {
     // 1. Verify calibration invariants: A0 & low Corpus stay phase-coherent while
     // in-loop Bridge-Hill modes decorrelate in polarity, frequency, Q, and level.
-    let nominal = InstrumentCalibration::build(StringFamily::Violin, QualityTier::Standard, 0, false);
+    let nominal =
+        InstrumentCalibration::build(StringFamily::Violin, QualityTier::Standard, 0, false);
     let seats: Vec<InstrumentCalibration> = (1u64..=16)
-        .map(|s| InstrumentCalibration::build(StringFamily::Violin, QualityTier::Standard, s * 37 + 1, false))
+        .map(|s| {
+            InstrumentCalibration::build(
+                StringFamily::Violin,
+                QualityTier::Standard,
+                s * 37 + 1,
+                false,
+            )
+        })
         .collect();
 
     // Index 0 is A0 (271 Hz): must remain strictly phase-coherent (0.0 rad) and tightly clustered.
@@ -321,7 +330,7 @@ fn ensemble_16_violin_bridge_hill_decorrelation_and_sqrt_n_scaling() {
             max_f = max_f.max(cal.in_loop[idx].freq_hz);
         }
         assert!(
-            flipped >= 3 && flipped <= 13,
+            (3..=13).contains(&flipped),
             "Hill mode {idx} polarity not balanced across 16 seeds: {flipped}/16 flipped"
         );
         let rel_span = (max_f - min_f) / nominal.in_loop[idx].freq_hz;
@@ -532,7 +541,10 @@ fn stopped_torsional_damping_and_high_position_violin_polish() {
         let (l, _) = render_solo_note(StringFamily::Violin, 0, midi, 0.80, 0.70);
         let steady = &l[(0.28 * SR_F) as usize..(0.65 * SR_F) as usize];
         let level = rms(steady);
-        assert!(level > 0.005, "violin midi {midi} failed to speak (rms={level:.5})");
+        assert!(
+            level > 0.005,
+            "violin midi {midi} failed to speak (rms={level:.5})"
+        );
         let n = 16_384usize;
         let win: Vec<f64> = steady
             .iter()

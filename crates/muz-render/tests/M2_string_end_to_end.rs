@@ -166,8 +166,14 @@ fn simultaneous_arco_and_lh_pizz_renders_both_in_both_orders() {
     // Lower pitch plucked + upper pitch bowed must also sustain the bow and pluck cleanly.
     let lp_early = rms(&lower_pizz[early]);
     let lp_late = rms(&lower_pizz[late]);
-    assert!(lp_early > 0.01, "[d4@lh_pizz a4@sul_a]: early RMS {lp_early:.5}");
-    assert!(lp_late > 0.01, "[d4@lh_pizz a4@sul_a]: late sustained RMS {lp_late:.5}");
+    assert!(
+        lp_early > 0.01,
+        "[d4@lh_pizz a4@sul_a]: early RMS {lp_early:.5}"
+    );
+    assert!(
+        lp_late > 0.01,
+        "[d4@lh_pizz a4@sul_a]: late sustained RMS {lp_late:.5}"
+    );
 }
 
 #[test]
@@ -234,11 +240,13 @@ fn adjacent_bowed_tones_and_either_survivor_are_audible_in_both_orders() {
     let held = 21_600..40_800;
     let surviving = 69_600..88_800;
     for (source, survivor) in [(DYAD_RELEASE_UPPER, 0), (DYAD_RELEASE_LOWER, 1)] {
-        let references = ["lower", "upper"].map(|voice| {
-            mono(&render_mz(&source.replace("stack(lower, upper)", voice)))
-        });
+        let references = ["lower", "upper"]
+            .map(|voice| mono(&render_mz(&source.replace("stack(lower, upper)", voice))));
         let reference_peaks = references.each_ref().map(|signal| {
-            assert!(rms(&signal[held.clone()]) > 0.01, "isolated reference is silent");
+            assert!(
+                rms(&signal[held.clone()]) > 0.01,
+                "isolated reference is silent"
+            );
             measure_partials(&signal[held.clone()], SR, &pitches, 6.0)
         });
         let surviving_reference = measure_partials(
@@ -270,12 +278,8 @@ fn adjacent_bowed_tones_and_either_survivor_are_audible_in_both_orders() {
                      detuning={detuning:.2} cents",
                 );
             }
-            let peak = measure_partials(
-                &signal[surviving.clone()],
-                SR,
-                &[pitches[survivor]],
-                6.0,
-            )[0];
+            let peak =
+                measure_partials(&signal[surviving.clone()], SR, &[pitches[survivor]], 6.0)[0];
             let detuning = 1200.0 * (peak.hz / pitches[survivor]).log2();
             assert!(
                 peak.amplitude > 0.25 * surviving_reference.amplitude && detuning.abs() < 25.0,
@@ -310,7 +314,10 @@ fn partial_pitch_extent(signal: &[f32], hz: f64) -> f64 {
     let mut high = f64::NEG_INFINITY;
     for start in (57_600..86_400).step_by(1_200) {
         let peak = measure_partials(&signal[start..start + 5_760], 48_000, &[hz], 20.0)[0];
-        assert!(peak.amplitude > 1e-5 && peak.hz.is_finite(), "missing partial at {hz}: {peak:?}");
+        assert!(
+            peak.amplitude > 1e-5 && peak.hz.is_finite(),
+            "missing partial at {hz}: {peak:?}"
+        );
         let cents = 1200.0 * (peak.hz / hz).log2();
         low = low.min(cents);
         high = high.max(cents);
@@ -321,7 +328,9 @@ fn partial_pitch_extent(signal: &[f32], hz: f64) -> f64 {
 #[test]
 fn delayed_written_vibrato_moves_only_the_reallocated_section_tone() {
     let wide = mono(&render_mz(SECTION_VIBRATO));
-    let flat = mono(&render_mz(&SECTION_VIBRATO.replace("depth = 40c", "depth = 0c")));
+    let flat = mono(&render_mz(
+        &SECTION_VIBRATO.replace("depth = 40c", "depth = 0c"),
+    ));
     assert_eq!(
         &wide[..42_240],
         &flat[..42_240],

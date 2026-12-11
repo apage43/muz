@@ -428,19 +428,31 @@ fn chase_interpolates_lanes_and_preserves_held_tone_identity() {
         extra_gestures: vec![
             (
                 Seconds(0.0),
-                GestureKind::StringTechniqueSet { tone_id: DefId(2), technique: companion },
+                GestureKind::StringTechniqueSet {
+                    tone_id: DefId(2),
+                    technique: companion,
+                },
             ),
             (
                 Seconds(0.0),
-                GestureKind::StringTechniqueSet { tone_id: DefId(1), technique: bowed_tech },
+                GestureKind::StringTechniqueSet {
+                    tone_id: DefId(1),
+                    technique: bowed_tech,
+                },
             ),
             (
                 Seconds(1.0),
-                GestureKind::StringTechniqueSet { tone_id: DefId(3), technique: pizz_tech },
+                GestureKind::StringTechniqueSet {
+                    tone_id: DefId(3),
+                    technique: pizz_tech,
+                },
             ),
             (
                 Seconds(0.25),
-                GestureKind::StringBowTurn { tone_id: DefId(1), direction: BowDirection::Up },
+                GestureKind::StringBowTurn {
+                    tone_id: DefId(1),
+                    direction: BowDirection::Up,
+                },
             ),
             (
                 Seconds(0.0),
@@ -471,7 +483,10 @@ fn chase_interpolates_lanes_and_preserves_held_tone_identity() {
             ),
             (
                 Seconds(1.15),
-                GestureKind::StringBowTurn { tone_id: DefId(1), direction: BowDirection::Down },
+                GestureKind::StringBowTurn {
+                    tone_id: DefId(1),
+                    direction: BowDirection::Down,
+                },
             ),
             // First StringLaneRamp on DYNAMIC (catalogue default 0.62 -> 1.0 over 1000 frames)
             (
@@ -505,30 +520,59 @@ fn chase_interpolates_lanes_and_preserves_held_tone_identity() {
     schedule.events_for_block(node, 500, 32, &mut at_500);
     assert_eq!(at_500.capacity(), capacity);
     let techs = |events: &[GestureEvent]| {
-        events.iter().filter_map(|e| match e.kind {
-            GestureKind::StringTechniqueSet { tone_id, technique } => Some((tone_id, technique)),
-            _ => None,
-        }).collect::<BTreeMap<_, _>>()
+        events
+            .iter()
+            .filter_map(|e| match e.kind {
+                GestureKind::StringTechniqueSet { tone_id, technique } => {
+                    Some((tone_id, technique))
+                }
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>()
     };
-    let turned = StringTechnique { bow_dir: BowDirection::Up, ..bowed_tech };
-    let turned_companion = StringTechnique { bow_dir: BowDirection::Up, ..companion };
-    assert_eq!(techs(&at_500), BTreeMap::from([(DefId(1), turned), (DefId(2), turned_companion)]));
+    let turned = StringTechnique {
+        bow_dir: BowDirection::Up,
+        ..bowed_tech
+    };
+    let turned_companion = StringTechnique {
+        bow_dir: BowDirection::Up,
+        ..companion
+    };
+    assert_eq!(
+        techs(&at_500),
+        BTreeMap::from([(DefId(1), turned), (DefId(2), turned_companion)])
+    );
     let note_lanes = |events: &[GestureEvent]| {
-        events.iter().filter_map(|e| match e.kind {
-            GestureKind::StringLaneRamp { target: StringLaneTarget::Tone(id), value, duration_frames, .. } => {
-                Some((id, value, duration_frames))
-            }
-            _ => None,
-        }).collect::<Vec<_>>()
+        events
+            .iter()
+            .filter_map(|e| match e.kind {
+                GestureKind::StringLaneRamp {
+                    target: StringLaneTarget::Tone(id),
+                    value,
+                    duration_frames,
+                    ..
+                } => Some((id, value, duration_frames)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
     };
-    assert_eq!(note_lanes(&at_500), [(DefId(1), 20.0, 0), (DefId(1), 40.0, 250)]);
-    let first_note = at_500.iter().position(|e| matches!(e.kind, GestureKind::NoteOn { .. })).unwrap();
+    assert_eq!(
+        note_lanes(&at_500),
+        [(DefId(1), 20.0, 0), (DefId(1), 40.0, 250)]
+    );
+    let first_note = at_500
+        .iter()
+        .position(|e| matches!(e.kind, GestureKind::NoteOn { .. }))
+        .unwrap();
     assert_eq!(note_lanes(&at_500[..first_note]), note_lanes(&at_500));
     assert!(at_500.iter().any(|e| e.kind == note_on(0, 1, 62.0)));
     assert!(at_500.iter().any(|e| e.kind == note_on(1, 2, 69.0)));
 
     let reused = schedule.initial_state_at(node, 1250);
-    assert_eq!(techs(&reused), BTreeMap::from([(DefId(2), turned_companion), (DefId(3), pizz_tech)]));
+    assert_eq!(
+        techs(&reused),
+        BTreeMap::from([(DefId(2), turned_companion), (DefId(3), pizz_tech)])
+    );
     assert!(reused.iter().any(|e| e.kind == note_on(0, 3, 62.0)));
     assert!(note_lanes(&reused).is_empty());
 
@@ -545,7 +589,10 @@ fn chase_interpolates_lanes_and_preserves_held_tone_identity() {
             _ => None,
         })
         .expect("dynamic chase point");
-    assert!((dyn_now - 0.81).abs() < 1e-4, "expected 0.81, got {dyn_now}");
+    assert!(
+        (dyn_now - 0.81).abs() < 1e-4,
+        "expected 0.81, got {dyn_now}"
+    );
 
     // Halfway through the first volume ramp: 1.0 + 0.5 * (0.0 - 1.0) = 0.5 (NOT 0.0!)
     let vol_now = at_500
@@ -587,27 +634,54 @@ track t = lead -> synth.studio() -> master
         let tone = &part.tones[0];
         let midpoint = ((tone.release.0 - tone.onset.0) * 0.5 * f64::from(RATE)).round() as u32;
         if target.is_some() {
-            let tuning: Vec<_> = events.iter().filter_map(|event| match event.kind {
-                GestureKind::StringLaneRamp {
-                    target: muz_types::StringLaneTarget::ToneExpression(id),
-                    param: ParamIdx(3),
-                    value,
-                    duration_frames,
-                } if id == tone.tone_id => Some((event.sample_offset, value, duration_frames)),
-                _ => None,
-            }).collect();
+            let tuning: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event.kind {
+                    GestureKind::StringLaneRamp {
+                        target: muz_types::StringLaneTarget::ToneExpression(id),
+                        param: ParamIdx(3),
+                        value,
+                        duration_frames,
+                    } if id == tone.tone_id => Some((event.sample_offset, value, duration_frames)),
+                    _ => None,
+                })
+                .collect();
             assert_eq!(tuning[..2], [(0, -2.0, 0), (0, 0.0, midpoint)]);
-            let attack = events.iter().position(|e| matches!(e.kind, GestureKind::NoteOn { .. })).unwrap();
-            assert!(events[..attack].iter().filter(|e| matches!(
-                e.kind, GestureKind::StringLaneRamp { target: muz_types::StringLaneTarget::ToneExpression(_), .. }
-            )).count() >= 2);
+            let attack = events
+                .iter()
+                .position(|e| matches!(e.kind, GestureKind::NoteOn { .. }))
+                .unwrap();
+            assert!(
+                events[..attack]
+                    .iter()
+                    .filter(|e| matches!(
+                        e.kind,
+                        GestureKind::StringLaneRamp {
+                            target: muz_types::StringLaneTarget::ToneExpression(_),
+                            ..
+                        }
+                    ))
+                    .count()
+                    >= 2
+            );
         } else {
-            let points: Vec<_> = events.iter().filter_map(|e| match e.kind {
-                GestureKind::VoiceExpression { param: ParamIdx(3), value, .. } => Some((e.sample_offset, value)),
-                _ => None,
-            }).collect();
+            let points: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e.kind {
+                    GestureKind::VoiceExpression {
+                        param: ParamIdx(3),
+                        value,
+                        ..
+                    } => Some((e.sample_offset, value)),
+                    _ => None,
+                })
+                .collect();
             assert_eq!(points.first(), Some(&(0, -2.0)));
-            assert!(points.iter().any(|&(f, v)| f > 0 && f < midpoint && v > -2.0 && v < 0.0));
+            assert!(
+                points
+                    .iter()
+                    .any(|&(f, v)| f > 0 && f < midpoint && v > -2.0 && v < 0.0)
+            );
             assert!(points.iter().any(|&(f, v)| f >= midpoint && v == 0.0));
         }
     }
@@ -622,11 +696,18 @@ fn repeated_placements_keep_distinct_tone_and_voicing_ids_through_string_lowerin
         ws.part_performance.get("lead"),
         &ws.topology.spine,
         Some(muz_perform::StringPlanTarget::default()),
-    ).unwrap();
-    let authored: Vec<_> = ws.parts["lead"].events.iter().flat_map(|ev| {
-        let muz_score::ScoreEvent::Voicing { voicing_id, tones, .. } = ev;
-        tones.iter().map(|tone| (*voicing_id, tone.id))
-    }).collect();
+    )
+    .unwrap();
+    let authored: Vec<_> = ws.parts["lead"]
+        .events
+        .iter()
+        .flat_map(|ev| {
+            let muz_score::ScoreEvent::Voicing {
+                voicing_id, tones, ..
+            } = ev;
+            tones.iter().map(|tone| (*voicing_id, tone.id))
+        })
+        .collect();
     assert_eq!(authored.len(), 4);
     assert_ne!(authored[0], authored[2]);
     assert_ne!(authored[1], authored[3]);
@@ -648,27 +729,38 @@ fn seek_does_not_resurrect_a_stale_glide_on_an_empty_or_reused_slot() {
     let spine = compile("").topology.spine;
     let node = NodeId(22);
     let glide = |predecessor_tone_id, tone_id, pitch| GestureKind::NoteGlide {
-        voice_slot: 0, voicing_id: DefId(100 + tone_id), tone_id: DefId(tone_id),
-        predecessor_tone_id: DefId(predecessor_tone_id), target_pitch_midi: pitch,
-        glide_frames: 10, velocity: 0.75,
+        voice_slot: 0,
+        voicing_id: DefId(100 + tone_id),
+        tone_id: DefId(tone_id),
+        predecessor_tone_id: DefId(predecessor_tone_id),
+        target_pitch_midi: pitch,
+        glide_frames: 10,
+        velocity: 0.75,
     };
     let mut schedule = GestureSchedule::new(&[], &spine, RATE);
-    schedule.add_part(node, &PerformedPart {
-        tones: vec![tone(1, 0.0, 0.25, 60.0), tone(2, 0.5, 1.5, 64.0)],
-        allocations: vec![(0, false), (0, false)],
-        extra_gestures: vec![
-            (Seconds(0.3), glide(1, 3, 69.0)),
-            (Seconds(0.8), glide(1, 4, 71.0)),
-            (Seconds(1.0), glide(2, 5, 65.0)),
-        ],
-        ..Default::default()
-    });
-    let held = |at| schedule.initial_state_at(node, at).into_iter().filter_map(|e| {
-        match e.kind {
-            kind @ GestureKind::NoteOn { .. } => Some(kind),
-            _ => None,
-        }
-    }).collect::<Vec<_>>();
+    schedule.add_part(
+        node,
+        &PerformedPart {
+            tones: vec![tone(1, 0.0, 0.25, 60.0), tone(2, 0.5, 1.5, 64.0)],
+            allocations: vec![(0, false), (0, false)],
+            extra_gestures: vec![
+                (Seconds(0.3), glide(1, 3, 69.0)),
+                (Seconds(0.8), glide(1, 4, 71.0)),
+                (Seconds(1.0), glide(2, 5, 65.0)),
+            ],
+            ..Default::default()
+        },
+    );
+    let held = |at| {
+        schedule
+            .initial_state_at(node, at)
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                kind @ GestureKind::NoteOn { .. } => Some(kind),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
     assert!(held(400).is_empty());
     assert_eq!(held(900), [note_on(0, 2, 64.0)]);
     let mut at_glide = schedule.initial_state_at(node, 1000);

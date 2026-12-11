@@ -340,7 +340,10 @@ pub struct StringTechnique {
 pub enum StringLaneTarget {
     AllPlayers,
     Player(u16),
-    String { player: u16, string: u8 },
+    String {
+        player: u16,
+        string: u8,
+    },
     /// A device parameter on the physical owner(s) of the named authored tone.
     Tone(DefId),
     /// A canonical note-expression parameter on the same owner(s).

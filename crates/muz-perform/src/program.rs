@@ -26,7 +26,10 @@ use muz_score::{
     ArgUnit, ModifierError, PartPerformanceData, PerformModifier, ScoreGesture, TonePerformanceMeta,
 };
 use muz_types::DiagCode;
-use muz_types::{DefId, FormSpine, GestureKind, PitchClass, ScoreTick, Seconds, StringConstraint, StringHarmonic, TieFrom};
+use muz_types::{
+    DefId, FormSpine, GestureKind, PitchClass, ScoreTick, Seconds, StringConstraint,
+    StringHarmonic, TieFrom,
+};
 use std::collections::BTreeMap;
 
 /// A slice of a program's constant pool: `len` values from `start`.
@@ -581,7 +584,8 @@ impl PerformError {
                     | StringPlanRejection::InvalidMeasuredSubdivision { tone_id, .. } => *tone_id,
                     StringPlanRejection::ImpossibleChord { tone_ids, .. } => *tone_ids.last()?,
                 };
-                perf.source_of(tone).map(|source| (source.file.clone(), source.span))
+                perf.source_of(tone)
+                    .map(|source| (source.file.clone(), source.span))
             }
             _ => None,
         }
@@ -676,7 +680,11 @@ impl std::fmt::Display for PerformError {
                         ": no playable physical fingering on this instrument satisfies the request",
                     )
                 }
-                StringPlanRejection::UnavailableString { pitch_class, family, .. } => {
+                StringPlanRejection::UnavailableString {
+                    pitch_class,
+                    family,
+                    ..
+                } => {
                     let pc = match pitch_class {
                         PitchClass::C => "C",
                         PitchClass::Cs => "C#",
@@ -772,13 +780,13 @@ pub enum PerformWarning {
         end_s: f64,
         explicit_tail: bool,
     },
-    StringPlan { tone_id: DefId, warning: StringPlanWarning },
+    StringPlan {
+        tone_id: DefId,
+        warning: StringPlanWarning,
+    },
     /// Multiple `vibrato` modifiers targeted the same note(s), which produces
     /// interleaved pitch-bend streams.
-    StackedVibrato {
-        tone_id: DefId,
-        count: usize,
-    },
+    StackedVibrato { tone_id: DefId, count: usize },
     /// Two simultaneous notes of the same pitch with different durations had to stay
     /// voiced independently (e.g. distinct articulation or tie dependency), so a
     /// pitch-keyed backend may cut off the longer sustain on the shorter note-off.
@@ -1790,13 +1798,13 @@ fn lower_modifiers_located(
                 let base = consts.len() as u32;
                 consts.extend(inner.consts);
                 for mut op in inner.ops {
-                    if base > 0 {
-                        if let PerformOp::Kernel(ref mut k) = op {
-                            for block in [&mut k.init, &mut k.row, &mut k.finish] {
-                                for insn in block.iter_mut() {
-                                    if let Insn::ConstAt { pool, .. } = insn {
-                                        pool.start += base;
-                                    }
+                    if base > 0
+                        && let PerformOp::Kernel(ref mut k) = op
+                    {
+                        for block in [&mut k.init, &mut k.row, &mut k.finish] {
+                            for insn in block.iter_mut() {
+                                if let Insn::ConstAt { pool, .. } = insn {
+                                    pool.start += base;
                                 }
                             }
                         }
@@ -1884,7 +1892,12 @@ fn tone_matches_class(meta: Option<&TonePerformanceMeta>, class: &str) -> bool {
     }
     if let Some(art) = &meta.articulation {
         for tok in art.split('+') {
-            let base = tok.split('(').next().unwrap_or(tok).trim().to_ascii_lowercase();
+            let base = tok
+                .split('(')
+                .next()
+                .unwrap_or(tok)
+                .trim()
+                .to_ascii_lowercase();
             if canonical_note_class(base.as_str()) == target {
                 return true;
             }

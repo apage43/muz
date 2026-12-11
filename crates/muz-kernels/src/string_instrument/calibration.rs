@@ -148,7 +148,9 @@ impl QualityTier {
     /// Taps of the residual at an output rate of `rate` Hz: as long in
     /// seconds as at 48 kHz, in whole groups of eight.
     pub fn residual_taps_at(self, rate: f64) -> usize {
-        let taps = (self.residual_taps() as f64 * rate / 48_000.0).round().max(8.0) as usize;
+        let taps = (self.residual_taps() as f64 * rate / 48_000.0)
+            .round()
+            .max(8.0) as usize;
         taps.next_multiple_of(8)
     }
 
@@ -1055,7 +1057,11 @@ impl InstrumentCalibration {
             0.0
         };
         let phase_offset = if varied { TAU * phase_rng.unit() } else { 0.0 };
-        let phase_delay_s = if varied { 0.00025 * phase_rng.unit() } else { 0.0 };
+        let phase_delay_s = if varied {
+            0.00025 * phase_rng.unit()
+        } else {
+            0.0
+        };
         let phase_shift = |hz: f64| -> f64 {
             if varied && hz > phase_decorrelate_hz {
                 let angle = phase_offset + TAU * phase_delay_s * (hz - phase_decorrelate_hz);
@@ -1449,7 +1455,9 @@ fn smooth_residual_ripple(
             let hz = (k as f64 * df).max(f_lo);
             let (left_db, right_db, _) = directional_at(family, hz);
             let dir_db = if is_right { right_db } else { left_db };
-            (envelope(family, hz) * 10f64.powf(dir_db / 20.0)).max(eps).ln()
+            (envelope(family, hz) * 10f64.powf(dir_db / 20.0))
+                .max(eps)
+                .ln()
         })
         .collect();
     let lo_pass = ((f_lo / df).ceil() as usize).max(1);
@@ -1480,10 +1488,8 @@ fn smooth_residual_ripple(
         if pass == 0 {
             let anchor_count = (hi_anchor.saturating_sub(lo_anchor) + 1).max(1) as f64;
             orig_anchor_pow = (pow_prefix[hi_anchor + 1] - pow_prefix[lo_anchor]) / anchor_count;
-            let target_anchor_log = (lo_anchor..=hi_anchor)
-                .map(|k| target_raw[k])
-                .sum::<f64>()
-                / anchor_count;
+            let target_anchor_log =
+                (lo_anchor..=hi_anchor).map(|k| target_raw[k]).sum::<f64>() / anchor_count;
             mean_offset = 0.5 * orig_anchor_pow.max(eps * eps).ln() - target_anchor_log;
         }
 
@@ -1503,15 +1509,16 @@ fn smooth_residual_ripple(
             let lo = ((hz / half_third / df).floor() as usize).max(1);
             let hi = ((hz * half_third / df).ceil() as usize).min(bins - 1);
             let count = (hi - lo + 1).max(1) as f64;
-            let smooth_log =
-                0.5 * ((pow_prefix[hi + 1] - pow_prefix[lo]) / count).max(eps * eps).ln();
+            let smooth_log = 0.5
+                * ((pow_prefix[hi + 1] - pow_prefix[lo]) / count)
+                    .max(eps * eps)
+                    .ln();
             let mag_log = spec[k].norm().max(eps).ln();
             let diff = mag_log - smooth_log;
             let target_log = target_raw[k] + mean_offset;
             let env_blend = ((hz - env_start_hz) / 1_200.0).clamp(0.0, 1.0);
             let band_err = smooth_log - target_log;
-            let clamped_smooth =
-                target_log + max_band_dev_np * (band_err / max_band_dev_np).tanh();
+            let clamped_smooth = target_log + max_band_dev_np * (band_err / max_band_dev_np).tanh();
             let desired_smooth = smooth_log + env_blend * (clamped_smooth - smooth_log);
             let hf_t = ((hz - 3_400.0) / 800.0).clamp(0.0, 1.0);
             let dev_knee_np = (2.3 - 0.6 * hf_t) * db_to_np;
@@ -1582,8 +1589,10 @@ fn smooth_residual_ripple(
             let lo = ((hz / half_third / df).floor() as usize).max(1);
             let hi = ((hz * half_third / df).ceil() as usize).min(bins - 1);
             let count = (hi - lo + 1).max(1) as f64;
-            let smooth_log =
-                0.5 * ((pow_prefix[hi + 1] - pow_prefix[lo]) / count).max(eps * eps).ln();
+            let smooth_log = 0.5
+                * ((pow_prefix[hi + 1] - pow_prefix[lo]) / count)
+                    .max(eps * eps)
+                    .ln();
             let mag = spec[k].norm();
             let floor_mag = (smooth_log + notch_floor_np).exp();
             let ceil_mag = (smooth_log + peak_ceil_np).exp();
@@ -1708,8 +1717,24 @@ impl InstrumentCalibration {
             }
         }
         if self.residual.len() > 1 {
-            smooth_residual_ripple(self.family, false, &mut left, rate, delay_samples, onset, fade);
-            smooth_residual_ripple(self.family, true, &mut right, rate, delay_samples, onset, fade);
+            smooth_residual_ripple(
+                self.family,
+                false,
+                &mut left,
+                rate,
+                delay_samples,
+                onset,
+                fade,
+            );
+            smooth_residual_ripple(
+                self.family,
+                true,
+                &mut right,
+                rate,
+                delay_samples,
+                onset,
+                fade,
+            );
             // Match the instrument's Bridge-Hill polarity flip so in-loop Hill
             // modes and the adjacent HF residual stay constructive inside each
             // solo body while flipping polarity together across section players.
@@ -1759,7 +1784,10 @@ mod tests {
                         assert!(m.freq_hz < RADIATION_SPLIT_HZ && (10.0..=60.5).contains(&m.q));
                     }
                     let [fir_l, fir_r] = cal.residual_fir(48_000.0);
-                    assert_eq!((fir_l.len(), fir_r.len()), (tier.residual_taps(), tier.residual_taps()));
+                    assert_eq!(
+                        (fir_l.len(), fir_r.len()),
+                        (tier.residual_taps(), tier.residual_taps())
+                    );
                 }
             }
         }

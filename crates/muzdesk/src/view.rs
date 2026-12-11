@@ -30,8 +30,8 @@ use crate::widgets::{
 use muz_kb::ui::{StripBindings, StripOptions, view_strip};
 use muz_types::{CANONICAL_PPQ, ScoreTick};
 use rune::{
-    Cursor, Cx, Drag, El, LineCap, Phase, PointerEvent, ScrollSpec, Shape, Tx, canvas, col, el, row,
-    text,
+    Cursor, Cx, Drag, El, LineCap, Phase, PointerEvent, ScrollSpec, Shape, Tx, canvas, col, el,
+    row, text,
 };
 use std::sync::atomic::Ordering;
 
@@ -292,11 +292,7 @@ fn playback_notice_chrome(s: &DeskState, stage_w: f32) -> Option<El> {
                         .fill(theme::panel())
                         .border(1.5, theme::frozen())
                         .child(dot(6.0, theme::frozen()))
-                        .child(
-                            meta_bold("Mix edited", theme::text())
-                                .min_w(0.0)
-                                .truncate(),
-                        )
+                        .child(meta_bold("Mix edited", theme::text()).min_w(0.0).truncate())
                         .child(
                             compact_button(
                                 "bounce-refresh-btn",
@@ -653,7 +649,13 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
 
     let left_group = row()
         .items_center()
-        .gap(if narrow { 4.0 } else if compact { 6.0 } else { 8.0 })
+        .gap(if narrow {
+            4.0
+        } else if compact {
+            6.0
+        } else {
+            8.0
+        })
         .child(library_btn)
         .child(piece_btn);
 
@@ -667,10 +669,10 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         canvas(home_icon).size(14.0, 14.0),
         "Jump to bar 1",
     )
-        .size(28.0, 28.0)
-        .px(0.0)
-        .help_keys(["Home"])
-        .on_press(|st: &mut DeskState| st.jump_home());
+    .size(28.0, 28.0)
+    .px(0.0)
+    .help_keys(["Home"])
+    .on_press(|st: &mut DeskState| st.jump_home());
 
     let play_btn = if let Some((target, phase)) = &loading_summary
         && !s.is_compatible_switch
@@ -774,7 +776,13 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
 
     let mut center_group = row()
         .items_center()
-        .gap(if narrow { 4.0 } else if compact { 5.0 } else { 7.0 })
+        .gap(if narrow {
+            4.0
+        } else if compact {
+            5.0
+        } else {
+            7.0
+        })
         .min_w(0.0)
         .clip_rounded(0.0)
         .child(home_btn)
@@ -969,7 +977,11 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         abx_pill = abx_pill.child(
             link(
                 "top-abx-back",
-                if compact_chips { "Live" } else { "Back to live" },
+                if compact_chips {
+                    "Live"
+                } else {
+                    "Back to live"
+                },
                 "Exit A/B render and return to live engine",
             )
             .on_press(|st: &mut DeskState| st.stop_abx_compare()),
@@ -1077,7 +1089,13 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
     row()
         .key("top-bar")
         .size(vw, l.bar_h)
-        .px(if narrow { 6.0 } else if compact { 8.0 } else { 12.0 })
+        .px(if narrow {
+            6.0
+        } else if compact {
+            8.0
+        } else {
+            12.0
+        })
         .gap(if narrow { 4.0 } else { 8.0 })
         .items_center()
         .justify_between()
@@ -1245,7 +1263,10 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
             None,
             format!("Rev {}", s.revision),
             theme::dim(),
-            Some(format!("Current compiled revision ({}) of this piece", s.revision)),
+            Some(format!(
+                "Current compiled revision ({}) of this piece",
+                s.revision
+            )),
         )
     });
 
@@ -1464,12 +1485,12 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
 
     let diag_count = s.compile_diagnostics.len();
     let job_err_count = s.bg_job_errors.len();
-    let diag_active = s.shell.show_diagnostics_popover
-        && s.shell.diagnostics_tab == DiagnosticsTab::Diagnostics;
+    let diag_active =
+        s.shell.show_diagnostics_popover && s.shell.diagnostics_tab == DiagnosticsTab::Diagnostics;
     let diag_badge = (diag_count > 0 || job_err_count > 0).then(|| {
         let is_compile_err = diag_count > 0;
         let lbl = match (diag_count, job_err_count) {
-            (c, 0) if c == 1 => "1 error".to_owned(),
+            (1, 0) => "1 error".to_owned(),
             (c, 0) => format!("{c} errors"),
             (0, 1) => "1 job issue".to_owned(),
             (0, j) => format!("{j} job issues"),
@@ -1696,10 +1717,9 @@ fn engine_popover(s: &DeskState, l: &DeskLayout) -> El {
                         .justify_between()
                         .child(heading_text("Engine options"))
                         .child(
-                            close_button("engine-popover-close", "Close engine options")
-                                .on_press(|st: &mut DeskState| {
-                                    st.shell.show_engine_popover = false
-                                }),
+                            close_button("engine-popover-close", "Close engine options").on_press(
+                                |st: &mut DeskState| st.shell.show_engine_popover = false,
+                            ),
                         ),
                 )
                 .child(source_row)
@@ -1713,7 +1733,10 @@ fn engine_popover(s: &DeskState, l: &DeskLayout) -> El {
                         .justify_between()
                         .items_center()
                         .pt(4.0)
-                        .child(meta_mono(format!("Revision {}", s.revision), theme::faint()))
+                        .child(meta_mono(
+                            format!("Revision {}", s.revision),
+                            theme::faint(),
+                        ))
                         .child(meta_text(
                             if s.silent {
                                 "Silent mode"
@@ -1883,9 +1906,9 @@ fn diagnostics_popover(s: &DeskState, l: &DeskLayout) -> El {
                                         "Dismiss",
                                         "Dismiss this background job error",
                                     )
-                                    .on_press(move |st: &mut DeskState| {
-                                        st.dismiss_bg_job_error(ei)
-                                    }),
+                                    .on_press(
+                                        move |st: &mut DeskState| st.dismiss_bg_job_error(ei),
+                                    ),
                                 ),
                         )
                         .child(
@@ -1950,19 +1973,14 @@ fn diagnostics_popover(s: &DeskState, l: &DeskLayout) -> El {
                             theme::warn(),
                         )
                     }))
-                    .children(
-                        s.gates_stale
-                            .then(|| tag("Stale", theme::warn_fill(), theme::warn()).key("gates-stale-pill")),
-                    )
+                    .children(s.gates_stale.then(|| {
+                        tag("Stale", theme::warn_fill(), theme::warn()).key("gates-stale-pill")
+                    }))
             } else {
-                row()
-                    .items_center()
-                    .gap(6.0)
-                    .min_w(0.0)
-                    .child(meta_text(
-                        "Check score and acoustic gates for this piece",
-                        theme::dim(),
-                    ))
+                row().items_center().gap(6.0).min_w(0.0).child(meta_text(
+                    "Check score and acoustic gates for this piece",
+                    theme::dim(),
+                ))
             };
 
             let action_el = if let Some(pct) = running_pct {
@@ -1971,14 +1989,10 @@ fn diagnostics_popover(s: &DeskState, l: &DeskLayout) -> El {
                     .gap(6.0)
                     .child(meta_mono(format!("Checking {pct}%"), theme::accent()))
                     .child(
-                        compact_button(
-                            "gates-cancel-btn",
-                            "Cancel",
-                            "Cancel running gate checks",
-                        )
-                        .on_press(|st: &mut DeskState| {
-                            st.cancel_bg_job_of_kind(&BgJobKind::Gates);
-                        }),
+                        compact_button("gates-cancel-btn", "Cancel", "Cancel running gate checks")
+                            .on_press(|st: &mut DeskState| {
+                                st.cancel_bg_job_of_kind(&BgJobKind::Gates);
+                            }),
                     )
             } else {
                 compact_button(
@@ -2071,8 +2085,7 @@ fn diagnostics_popover(s: &DeskState, l: &DeskLayout) -> El {
                                             ),
                                     )
                                     .children(
-                                        has_source
-                                            .then(|| meta_text("↗ Source", theme::accent())),
+                                        has_source.then(|| meta_text("↗ Source", theme::accent())),
                                     ),
                             )
                             .child(

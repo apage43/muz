@@ -2986,7 +2986,8 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             .map(|s| s.node_id)
             .unwrap_or(muz_types::NodeId(0));
         base.noodle.note_on(None, nid, 60, 108, ScoreTick(0));
-        base.noodle.note_off(None, nid, 60, ScoreTick(CANONICAL_PPQ));
+        base.noodle
+            .note_off(None, nid, 60, ScoreTick(CANONICAL_PPQ));
         base.noodle
             .note_on(None, nid, 64, 108, ScoreTick(CANONICAL_PPQ));
         base.noodle
@@ -3097,7 +3098,12 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             rt.invalidate();
             rt.frame(0.016);
             let arr_elems = rt.elements();
-            for key in ["arr-zoom-out", "arr-zoom-reset", "arr-zoom-in", "abx-back-live"] {
+            for key in [
+                "arr-zoom-out",
+                "arr-zoom-reset",
+                "arr-zoom-in",
+                "abx-back-live",
+            ] {
                 assert_unclipped_control(&arr_elems, key, vw, vh, &arr_ctx);
             }
 
@@ -3219,7 +3225,10 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         rt.invalidate();
         rt.frame(0.016);
 
-        let edited = format!("// PHASE2_UNIQUE_MARKER_777\n{}", original.lines().skip(1).collect::<Vec<_>>().join("\n"));
+        let edited = format!(
+            "// PHASE2_UNIQUE_MARKER_777\n{}",
+            original.lines().skip(1).collect::<Vec<_>>().join("\n")
+        );
         assert_eq!(
             edited.lines().count(),
             line_count,
@@ -3337,7 +3346,9 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         for e in &scan_elems {
             if let Some(txt) = &e.text {
                 assert!(
-                    txt != "Switching to " && txt != "Compiling …" && txt != "No .mz pieces discovered.",
+                    txt != "Switching to "
+                        && txt != "Compiling …"
+                        && txt != "No .mz pieces discovered.",
                     "no-arg scanning launch rendered forbidden placeholder `{txt}`"
                 );
             }
@@ -3392,8 +3403,16 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         assert!(rt.presented("diag-item-0").is_some());
         assert!(rt.presented("diag-item-1").is_some());
         assert!(rt.presented("bg-err-item-0").is_some());
-        assert!(diag_elems.iter().any(|e| e.text.as_deref() == Some("E0102")));
-        assert!(diag_elems.iter().any(|e| e.text.as_deref() == Some("E0201")));
+        assert!(
+            diag_elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some("E0102"))
+        );
+        assert!(
+            diag_elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some("E0201"))
+        );
         assert!(
             diag_elems
                 .iter()
@@ -3478,7 +3497,8 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         rt.state.shell.stage = Stage::Timeline;
         rt.state.shell.dock = Some(Dock::Sketch);
         rt.state.sketch_view.pinned_notice = None;
-        rt.state.sketch_view.kept_draft_target = Some(std::path::PathBuf::from("/proj/draft_take.mz"));
+        rt.state.sketch_view.kept_draft_target =
+            Some(std::path::PathBuf::from("/proj/draft_take.mz"));
         rt.invalidate();
         rt.frame(0.016);
         assert!(rt.presented("sketch-kept-draft-banner").is_some());
@@ -3514,9 +3534,10 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         rt.frame(0.016);
         let lib_elems = rt.elements();
         assert!(
-            lib_elems
-                .iter()
-                .any(|e| e.help.as_deref().is_some_and(|h| h.contains("Broken:") && h.contains("unexpected token"))),
+            lib_elems.iter().any(|e| e
+                .help
+                .as_deref()
+                .is_some_and(|h| h.contains("Broken:") && h.contains("unexpected token"))),
             "broken library row must surface error tooltip"
         );
         assert!(
@@ -3579,9 +3600,16 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         assert!(st.handle_escape_step()); // clears bar selection
         assert!(st.selection.bars.is_none());
         assert!(!st.handle_escape_step()); // stops cleanly!
-        assert!(st.library.drawer_open, "Esc must never close Library drawer");
+        assert!(
+            st.library.drawer_open,
+            "Esc must never close Library drawer"
+        );
         assert_eq!(st.shell.dock, Some(Dock::Mix), "Esc must never close dock");
-        assert_eq!(st.shell.rail, Some(Rail::Review), "Esc must never close rail");
+        assert_eq!(
+            st.shell.rail,
+            Some(Rail::Review),
+            "Esc must never close rail"
+        );
 
         // 3. Ctrl+4 and Shift+K toggle Keys strip reliably even while QWERTY is armed
         st.shell.keys_open = true;
@@ -3594,10 +3622,16 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             },
         };
         assert!(keys::on_key(&mut st, &ctrl_4, &mut tx));
-        assert!(!st.shell.keys_open, "Ctrl+4 must close Keys even when QWERTY armed");
+        assert!(
+            !st.shell.keys_open,
+            "Ctrl+4 must close Keys even when QWERTY armed"
+        );
         assert!(!st.qwerty_armed);
         assert!(keys::on_key(&mut st, &ctrl_4, &mut tx));
-        assert!(st.shell.keys_open && st.qwerty_armed, "Ctrl+4 must reopen Keys");
+        assert!(
+            st.shell.keys_open && st.qwerty_armed,
+            "Ctrl+4 must reopen Keys"
+        );
 
         let shift_k = rune::KeyEvent {
             key: rune::Key::Text("K".into()),
@@ -3607,7 +3641,10 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             },
         };
         assert!(keys::on_key(&mut st, &shift_k, &mut tx));
-        assert!(!st.shell.keys_open, "Shift+K must toggle Keys off even when QWERTY armed");
+        assert!(
+            !st.shell.keys_open,
+            "Shift+K must toggle Keys off even when QWERTY armed"
+        );
 
         // 4. Ctrl+` switches back to previous_target_path
         let tmp = tempfile::tempdir().unwrap();
@@ -3723,11 +3760,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         st.toggle_solo(0); // unsolo
 
         // Mute a non-master parent bus -> child tracks become inaudible
-        if let Some(bus_idx) = st
-            .strips
-            .iter()
-            .position(|s| s.is_bus && s.id != "master")
-        {
+        if let Some(bus_idx) = st.strips.iter().position(|s| s.is_bus && s.id != "master") {
             let bus_id = st.strips[bus_idx].id.clone();
             if let Some(child_ti) = st
                 .topology
@@ -3949,7 +3982,10 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             open_requests: reqs,
             health: library::EntryHealth::Playable,
         };
-        let entries = vec![make(deep_rel, 2), make("a_dir/b_dir/c_dir/d_dir/e_dir/symphony_strings_mix_a.mz", 0)];
+        let entries = vec![
+            make(deep_rel, 2),
+            make("a_dir/b_dir/c_dir/d_dir/e_dir/symphony_strings_mix_a.mz", 0),
+        ];
 
         // 1. Middle-truncation preserves trailing variant suffix `_mix_b.mz`
         let truncated = library_tree::middle_truncate_filename("symphony_strings_mix_b.mz", 18);
@@ -4004,7 +4040,9 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         st.library.entries = entries.clone();
         st.library.active_path = Some(alt_path.clone());
         st.pending_switch_target = Some(deep_path.clone());
-        st.library.tree.rebuild(&st.library.entries, &[], Some(&alt_path));
+        st.library
+            .tree
+            .rebuild(&st.library.entries, &[], Some(&alt_path));
         st.library.drawer_open = true;
         st.library.tree_focused = false;
         st.shell.drawer_width_override = Some(320.0);
@@ -4126,7 +4164,11 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         let elems = rt.elements();
         assert!(elems.iter().any(|e| e.text.as_deref() == Some("1 passed")));
         assert!(elems.iter().any(|e| e.text.as_deref() == Some("1 failed")));
-        assert!(elems.iter().any(|e| e.text.as_deref() == Some("1 warnings")));
+        assert!(
+            elems
+                .iter()
+                .any(|e| e.text.as_deref() == Some("1 warnings"))
+        );
         assert!(elems.iter().any(|e| e.text.as_deref() == Some("true_peak")));
 
         // Clicking gate-metric-1 jumps to Stage::Source line 7 (0-based 6) and closes popover
@@ -4288,7 +4330,10 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         rt.pointer_down(lx, ly);
         rt.pointer_up(lx, ly);
         rt.frame(0.016);
-        assert_eq!(rt.state.playback_source_mode, state::PlaybackSourceMode::Live);
+        assert_eq!(
+            rt.state.playback_source_mode,
+            state::PlaybackSourceMode::Live
+        );
         assert!(!rt.state.bounce_mix_stale);
 
         // Engine popover also exposes Auto / Live / Bounce selector
@@ -4401,7 +4446,10 @@ bus band = [] -> master @ -3dB
         rt.frame(0.0);
         rt.frame(0.016);
         assert!(rt.presented(&format!("fl-freeze-{band_idx}")).is_some());
-        assert!(rt.presented(&format!("insp-freeze-btn-{band_idx}")).is_some());
+        assert!(
+            rt.presented(&format!("insp-freeze-btn-{band_idx}"))
+                .is_some()
+        );
         assert!(
             rt.presented(&format!("insp-captured-inputs-{band_idx}"))
                 .is_some()
@@ -4422,7 +4470,9 @@ bus band = [] -> master @ -3dB
         );
         let unfreeze_key = format!("insp-unfreeze-bus-{lead_idx}");
         assert!(rt.presented(&unfreeze_key).is_some());
-        let (ux, uy) = rt.find(&unfreeze_key).expect("unfreeze bus & edit clickable");
+        let (ux, uy) = rt
+            .find(&unfreeze_key)
+            .expect("unfreeze bus & edit clickable");
         rt.pointer_down(ux, uy);
         rt.pointer_up(ux, uy);
         rt.frame(0.016);
@@ -4529,8 +4579,7 @@ track lead = lead -> synth.studio() -> master @ -6dB
         // 1. Direct clamp helper invariants on sub-beat pickup at tick 0, sub-beat coda at piece end,
         //    sub-beat whole piece, and normal multi-bar spans.
         for dx in [-CANONICAL_PPQ * 4, 0, half_beat, CANONICAL_PPQ * 4] {
-            let l_pickup =
-                lanes_view::clamp_span_left_drag(0, dx, 0, half_beat, CANONICAL_PPQ);
+            let l_pickup = lanes_view::clamp_span_left_drag(0, dx, 0, half_beat, CANONICAL_PPQ);
             assert!(l_pickup >= 0 && l_pickup < half_beat);
 
             let r_pickup = lanes_view::clamp_span_right_drag(
@@ -4544,13 +4593,8 @@ track lead = lead -> synth.studio() -> master @ -6dB
             assert!(r_pickup >= half_beat && r_pickup <= total);
 
             let coda_start = total - half_beat;
-            let l_coda = lanes_view::clamp_span_left_drag(
-                coda_start,
-                dx,
-                coda_start,
-                total,
-                CANONICAL_PPQ,
-            );
+            let l_coda =
+                lanes_view::clamp_span_left_drag(coda_start, dx, coda_start, total, CANONICAL_PPQ);
             assert!(l_coda >= 0 && l_coda <= coda_start);
 
             let r_coda = lanes_view::clamp_span_right_drag(
@@ -4563,8 +4607,7 @@ track lead = lead -> synth.studio() -> master @ -6dB
             );
             assert_eq!(r_coda, total);
 
-            let l_tiny =
-                lanes_view::clamp_span_left_drag(0, dx, 0, half_beat, CANONICAL_PPQ);
+            let l_tiny = lanes_view::clamp_span_left_drag(0, dx, 0, half_beat, CANONICAL_PPQ);
             let r_tiny = lanes_view::clamp_span_right_drag(
                 half_beat,
                 dx,
@@ -4631,7 +4674,10 @@ track lead = lead -> synth.studio() -> master @ -6dB
             rt.invalidate();
             rt.frame(0.016);
             drag_handle(&mut rt, "sel-handle-left", dx, alt);
-            let sp = rt.state.loop_span.expect("pickup loop span after left drag");
+            let sp = rt
+                .state
+                .loop_span
+                .expect("pickup loop span after left drag");
             assert!(
                 sp.start >= ScoreTick::ZERO && sp.start < sp.end && sp.end <= ScoreTick(total),
                 "invalid pickup span after left drag (alt={alt}, dx={dx}): {sp:?}"
@@ -4641,7 +4687,10 @@ track lead = lead -> synth.studio() -> master @ -6dB
             rt.invalidate();
             rt.frame(0.016);
             drag_handle(&mut rt, "sel-handle-right", dx, alt);
-            let sp = rt.state.loop_span.expect("pickup loop span after right drag");
+            let sp = rt
+                .state
+                .loop_span
+                .expect("pickup loop span after right drag");
             assert!(
                 sp.start >= ScoreTick::ZERO && sp.start < sp.end && sp.end <= ScoreTick(total),
                 "invalid pickup span after right drag (alt={alt}, dx={dx}): {sp:?}"
@@ -4707,7 +4756,10 @@ track lead = lead -> synth.studio() -> master @ -6dB
 
         let wait_bounce = |desk: &mut DeskState| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            while desk.active_bg_job_of_kind(&state::BgJobKind::Bounce).is_some() {
+            while desk
+                .active_bg_job_of_kind(&state::BgJobKind::Bounce)
+                .is_some()
+            {
                 desk.poll_background_jobs();
                 assert!(
                     std::time::Instant::now() < deadline,

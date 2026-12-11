@@ -62,7 +62,13 @@ pub fn mixer_dock_panel(
             s.shell.mix_filter == f,
             tip,
         )
-        .px(if very_tight { 5.0 } else if tight { 6.0 } else { 9.0 })
+        .px(if very_tight {
+            5.0
+        } else if tight {
+            6.0
+        } else {
+            9.0
+        })
         .on_press(move |st: &mut DeskState| st.shell.mix_filter = f)
     };
 
@@ -170,7 +176,13 @@ pub fn mixer_dock_panel(
                         s.shell.dock_maximized,
                         "Toggle full-height Mixer view",
                     )
-                    .px(if very_tight { 5.0 } else if tight { 6.0 } else { 9.0 })
+                    .px(if very_tight {
+                        5.0
+                    } else if tight {
+                        6.0
+                    } else {
+                        9.0
+                    })
                     .on_press(|st: &mut DeskState| {
                         st.shell.dock_maximized = !st.shell.dock_maximized;
                         st.sync_live_bindings();
@@ -212,13 +224,7 @@ pub fn mixer_dock_panel(
             for &ti in &grp.track_indices {
                 if let Some(st) = s.strips.get(ti) {
                     inner_row = inner_row.child(channel_strip_card(
-                        s,
-                        st,
-                        ti,
-                        strip_w,
-                        metrics,
-                        hue,
-                        compact,
+                        s, st, ti, strip_w, metrics, hue, compact,
                     ));
                 }
             }
@@ -522,7 +528,11 @@ fn channel_strip_card(
         .key(format!("strip-name-{idx}"))
         .w(inner_w)
         .px(4.0)
-        .py(if metrics.show_device_sublabel { 2.0 } else { 1.0 })
+        .py(if metrics.show_device_sublabel {
+            2.0
+        } else {
+            1.0
+        })
         .gap(1.0)
         .radius(4.0)
         .hover(theme::hover())
@@ -891,7 +901,8 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
             strip.mute.hash(&mut ver_hasher);
             strip.solo.hash(&mut ver_hasher);
             ((s.strip_cpu_pct(strip) * 10.0).round() as i32).hash(&mut ver_hasher);
-            s.frozen_bus_capturing_strip(&strip.id).hash(&mut ver_hasher);
+            s.frozen_bus_capturing_strip(&strip.id)
+                .hash(&mut ver_hasher);
             match s.freeze_status_for(&strip.id) {
                 FreezeStatus::Live => 0u8.hash(&mut ver_hasher),
                 FreezeStatus::Queued => 1u8.hash(&mut ver_hasher),
@@ -2886,10 +2897,14 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
             match &freeze_st {
                 FreezeStatus::Live => ("Live".to_owned(), theme::surface(), theme::dim()),
                 FreezeStatus::Queued => ("Queued".to_owned(), theme::accent_fill(), theme::text()),
-                FreezeStatus::Freezing(p) => {
-                    (format!("Freezing {p}%"), theme::accent_fill(), theme::text())
+                FreezeStatus::Freezing(p) => (
+                    format!("Freezing {p}%"),
+                    theme::accent_fill(),
+                    theme::text(),
+                ),
+                FreezeStatus::Frozen => {
+                    ("Frozen".to_owned(), theme::frozen_fill(), theme::frozen())
                 }
-                FreezeStatus::Frozen => ("Frozen".to_owned(), theme::frozen_fill(), theme::frozen()),
                 FreezeStatus::OutOfDate => {
                     ("Out of date".to_owned(), theme::warn_fill(), theme::warn())
                 }
@@ -2978,7 +2993,11 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
                             .items_center()
                             .gap(6.0)
                             .child(body_bold(
-                                if st.is_bus { "Bus freeze" } else { "Track freeze" },
+                                if st.is_bus {
+                                    "Bus freeze"
+                                } else {
+                                    "Track freeze"
+                                },
                                 theme::text(),
                             ))
                             .child(tag(status_lbl, status_bg, status_fg)),

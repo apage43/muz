@@ -1015,7 +1015,9 @@ pub(crate) fn build_session_topology(
                     let span = auto
                         .bars
                         .as_ref()
-                        .filter(|_| matches!(kind, crate::eval::EvalErrorKind::AutomationBars { .. }))
+                        .filter(|_| {
+                            matches!(kind, crate::eval::EvalErrorKind::AutomationBars { .. })
+                        })
                         .map(|b| b.span)
                         .or(auto.section.as_ref().map(|s| s.span))
                         .unwrap_or(auto.span);

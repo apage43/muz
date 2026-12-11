@@ -731,7 +731,7 @@ fn load_file_recursive(
             let is_self = neighbor_norm == norm;
             let is_active = active_spine_canon.is_some_and(|s| s == neighbor_norm);
             let already_explicit = explicit_imports.contains(&neighbor_norm);
-            let in_cycle = import_stack.iter().any(|p| *p == neighbor_norm);
+            let in_cycle = import_stack.contains(&neighbor_norm);
             if !is_self
                 && !is_active
                 && !already_explicit
@@ -3186,8 +3186,12 @@ fn lower_parts(
             let levels = part_levels.get(&name).unwrap_or(&no_levels);
             // Collect part-wide defaults (`part x : Poly with ...` or `part x : Poly { with ... }`).
             let mut default_voicing: Option<score_lower::DegreeVoicing> = None;
-            let mut part_defaults: Vec<(String, Vec<PerformModifier>, ModifierSource, VocalSynthOptions)> =
-                Vec::new();
+            let mut part_defaults: Vec<(
+                String,
+                Vec<PerformModifier>,
+                ModifierSource,
+                VocalSynthOptions,
+            )> = Vec::new();
             for (mod_key, p) in part_decls.iter() {
                 if p.name.name != name || !is_part_defaults_decl(p) {
                     continue;
@@ -3454,10 +3458,7 @@ fn compile_pass(
         .iter()
         .map(|(p, _)| p.to_string_lossy().to_string())
         .collect();
-    let module_canons: Vec<PathBuf> = analyses
-        .iter()
-        .map(|(p, _)| canonical_or_self(p))
-        .collect();
+    let module_canons: Vec<PathBuf> = analyses.iter().map(|(p, _)| canonical_or_self(p)).collect();
     let mut canonical_to_key: BTreeMap<PathBuf, String> = BTreeMap::new();
     for (canon, key) in module_canons.iter().zip(&module_keys) {
         canonical_to_key.insert(canon.clone(), key.clone());
@@ -3584,8 +3585,7 @@ fn compile_pass(
             let is_spine = spine_index == Some(i);
             let in_root = canon.starts_with(&root_canon);
             let is_target_file = !target_path.is_dir() && *canon == target_canon;
-            let is_aliased_only =
-                aliased_importers.contains(key) && !bare_importers.contains(key);
+            let is_aliased_only = aliased_importers.contains(key) && !bare_importers.contains(key);
             let is_aliased_helper = is_aliased_only
                 && !is_spine
                 && !is_target_file
@@ -3616,7 +3616,10 @@ fn compile_pass(
             ModuleInput {
                 key: key.clone(),
                 items: &analysis.ast.items,
-                uses: module_uses[i].iter().map(|(e, _, _, _)| e.clone()).collect(),
+                uses: module_uses[i]
+                    .iter()
+                    .map(|(e, _, _, _)| e.clone())
+                    .collect(),
                 is_project,
                 is_spine,
                 sees_piece_patches,
@@ -4593,7 +4596,12 @@ fn tempo_bpm_at(curve: &TempoCurve, tick: ScoreTick) -> f64 {
 }
 
 /// Evaluates a tempo ramp curve law at normalized beat progress `u` in `[0.0, 1.0]`.
-fn eval_tempo_ramp(start_bpm: f64, end_bpm: f64, curve: muz_syntax::ast::TempoRampCurve, u: f64) -> f64 {
+fn eval_tempo_ramp(
+    start_bpm: f64,
+    end_bpm: f64,
+    curve: muz_syntax::ast::TempoRampCurve,
+    u: f64,
+) -> f64 {
     use muz_syntax::ast::TempoRampCurve;
     let u = u.clamp(0.0, 1.0);
     match curve {
@@ -4797,11 +4805,14 @@ fn build_form_spine(
     // Tempo of each section: its own override, else the piece's tempo.
     let default_tempo = match tempo_decl.map(|(mk, t)| (mk, &t.default)) {
         None => DefaultTempo::Curve(TempoCurve::ConstantBpm(120.0)),
-        Some((_, &TempoSpec::Ramp {
-            start_bpm,
-            end_bpm,
-            curve,
-        })) => DefaultTempo::Ramp {
+        Some((
+            _,
+            &TempoSpec::Ramp {
+                start_bpm,
+                end_bpm,
+                curve,
+            },
+        )) => DefaultTempo::Ramp {
             start_bpm,
             end_bpm,
             curve,

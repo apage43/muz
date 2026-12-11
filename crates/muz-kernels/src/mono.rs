@@ -106,9 +106,14 @@ impl HeldNotes {
                         glide(note, predecessor, glide_frames)
                     }
                     (Some(predecessor), _) => glide(note, predecessor, overlap_glide),
-                    (None, NoteGlide { predecessor_tone_id, glide_frames, .. }) => {
-                        glide(note, predecessor_tone_id, glide_frames)
-                    }
+                    (
+                        None,
+                        NoteGlide {
+                            predecessor_tone_id,
+                            glide_frames,
+                            ..
+                        },
+                    ) => glide(note, predecessor_tone_id, glide_frames),
                     (None, _) => NoteOn {
                         voice_slot: 0,
                         tone_id,

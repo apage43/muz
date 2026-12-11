@@ -52,15 +52,13 @@ impl SoloString {
         let mut next = 0;
         let mut at = 0;
         while at < frames {
-            while next < actions.len()
-                && (actions[next].0 * f64::from(SR)).round() as usize <= at
-            {
+            while next < actions.len() && (actions[next].0 * f64::from(SR)).round() as usize <= at {
                 (actions[next].1)(&mut player);
                 next += 1;
             }
-            let until = actions
-                .get(next)
-                .map_or(frames, |a| ((a.0 * f64::from(SR)).round() as usize).min(frames));
+            let until = actions.get(next).map_or(frames, |a| {
+                ((a.0 * f64::from(SR)).round() as usize).min(frames)
+            });
             let end = until.min(at + BLOCK).max(at + 1);
             player.process(&mut left[at..end], &mut right[at..end]);
             at = end;
@@ -96,10 +94,7 @@ impl StringUnderTest for SoloString {
             // then fingered on the string below.
             ProbeGesture::Vibrato { midi, seconds } => self.play(
                 seconds,
-                vec![
-                    (0.0, intent(|i| i.vibrato_depth = 22.0)),
-                    (0.0, bow(midi)),
-                ],
+                vec![(0.0, intent(|i| i.vibrato_depth = 22.0)), (0.0, bow(midi))],
             ),
             ProbeGesture::Accent { midi, seconds } => self.play(
                 seconds,
@@ -125,7 +120,10 @@ impl StringUnderTest for SoloString {
             }
             ProbeGesture::Pluck { midi, seconds } => self.play(
                 seconds,
-                vec![(0.0, Box::new(move |player| player.pluck_note(midi, None, false)))],
+                vec![(
+                    0.0,
+                    Box::new(move |player| player.pluck_note(midi, None, false)),
+                )],
             ),
             ProbeGesture::Slur {
                 from_midi,
@@ -312,7 +310,11 @@ fn battery(family: StringFamily) -> StringBattery {
 
 fn passes_every_check(family: StringFamily, note: &str) {
     let name = format!("{family:?}").to_lowercase();
-    let scored = score(&format!("string_instrument, solo {name} {note}"), family, battery(family));
+    let scored = score(
+        &format!("string_instrument, solo {name} {note}"),
+        family,
+        battery(family),
+    );
     println!("{}", scored.scorecard);
     assert_solo_grade(&format!("solo {name}"), &scored.gates);
 }
@@ -358,15 +360,28 @@ fn drawn_instruments_stay_solo_grade(
             tier: QualityTier::Standard,
             instrument_seed,
         };
-        let scored = score_of(&format!("{family:?} {instrument_seed}"), &solo, battery(family));
+        let scored = score_of(
+            &format!("{family:?} {instrument_seed}"),
+            &solo,
+            battery(family),
+        );
         let missed: Vec<String> = scored
             .gates
             .failed()
             .iter()
-            .map(|m| format!("{} = {:.3}", m.gate_id.trim_start_matches("strings."), m.value))
+            .map(|m| {
+                format!(
+                    "{} = {:.3}",
+                    m.gate_id.trim_start_matches("strings."),
+                    m.value
+                )
+            })
             .collect();
         let count = scored.gates.outcomes.len();
-        println!("{family:?} instrument {instrument_seed}: {} of {count} {missed:?}", count - missed.len());
+        println!(
+            "{family:?} instrument {instrument_seed}: {} of {count} {missed:?}",
+            count - missed.len()
+        );
         passed.push(count - missed.len());
     }
     let sound = passed.iter().filter(|&&p| p + NEAR_MISSES >= 27).count();
@@ -424,7 +439,10 @@ fn dry_solo_stereo_image_stays_mid_dominant() {
                 if t == 0.0 {
                     actions.push((t, bow(midi)));
                 } else {
-                    actions.push((t, Box::new(move |p: &mut PlayerInstrument| p.slur_to(midi, None))));
+                    actions.push((
+                        t,
+                        Box::new(move |p: &mut PlayerInstrument| p.slur_to(midi, None)),
+                    ));
                 }
                 t += 0.6;
             }
@@ -432,6 +450,9 @@ fn dry_solo_stereo_image_stays_mid_dominant() {
         let (l, r) = SoloString::new(family).play(t, actions);
         let ms = mid_side_db(&l, &r);
         println!("{family:?} dry solo phrase mid/side: {ms:+.2} dB");
-        assert!(ms > 0.0, "{family:?} dry solo mid/side {ms:+.2} dB must be > 0 dB");
+        assert!(
+            ms > 0.0,
+            "{family:?} dry solo mid/side {ms:+.2} dB must be > 0 dB"
+        );
     }
 }

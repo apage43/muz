@@ -189,12 +189,15 @@ impl TempoMap {
         };
         let offset = (tick.0 - s.start.0) as f64 / muz_types::CANONICAL_PPQ as f64;
         let slope = s.delta / ((s.end.0 - s.start.0) as f64 / muz_types::CANONICAL_PPQ as f64);
-        Seconds(s.seconds + match s.law {
-            TempoLaw::IntegratedRamp if s.delta.abs() >= 1e-9 => {
-                60.0 * (offset * slope / s.bpm).ln_1p() / slope
-            }
-            _ => offset * 60.0 / s.bpm,
-        })
+        Seconds(
+            s.seconds
+                + match s.law {
+                    TempoLaw::IntegratedRamp if s.delta.abs() >= 1e-9 => {
+                        60.0 * (offset * slope / s.bpm).ln_1p() / slope
+                    }
+                    _ => offset * 60.0 / s.bpm,
+                },
+        )
     }
 
     pub fn seconds_to_tick(&self, target: Seconds) -> ScoreTick {
@@ -631,7 +634,11 @@ fn emit_performed(
                         duration_frames,
                     }
                 } else {
-                    GestureKind::VoiceExpression { voice_slot, param, value: target }
+                    GestureKind::VoiceExpression {
+                        voice_slot,
+                        param,
+                        value: target,
+                    }
                 };
                 emit(at, kind);
             }
@@ -640,8 +647,17 @@ fn emit_performed(
             continue;
         };
         let dur_s = (t.release.0 - t.onset.0).max(0.0);
-        let bend = if string_expression { meta.bend_semitones.unwrap_or(0.0) } else { 0.0 };
-        if bend != 0.0 && !meta.express.keys().any(|lane| expression_lane_slot(lane) == Some(3)) {
+        let bend = if string_expression {
+            meta.bend_semitones.unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        if bend != 0.0
+            && !meta
+                .express
+                .keys()
+                .any(|lane| expression_lane_slot(lane) == Some(3))
+        {
             emit_lane(frame(t.onset), ParamIdx(3), bend, 0);
         }
         for (lane_name, curve) in &meta.express {
@@ -668,10 +684,8 @@ fn emit_performed(
                         continue;
                     }
                     // Build sorted breakpoint list starting at u=0.0 and ending at u=1.0.
-                    let mut knots: Vec<(f32, f32)> = pts
-                        .iter()
-                        .map(|&(u, v)| (u.clamp(0.0, 1.0), v))
-                        .collect();
+                    let mut knots: Vec<(f32, f32)> =
+                        pts.iter().map(|&(u, v)| (u.clamp(0.0, 1.0), v)).collect();
                     knots.sort_by(|a, b| a.0.total_cmp(&b.0));
                     let mut prev_frame = onset_frame;
                     let mut prev_val = start_val;
@@ -685,12 +699,22 @@ fn emit_performed(
                                 let frac = (limit - prev_frame) as f32
                                     / (next_frame - prev_frame).max(1) as f32;
                                 let interp = prev_val + (v - prev_val) * frac;
-                                emit_lane(prev_frame, param, interp + bias, (limit - prev_frame) as u32);
+                                emit_lane(
+                                    prev_frame,
+                                    param,
+                                    interp + bias,
+                                    (limit - prev_frame) as u32,
+                                );
                                 break;
                             }
                         }
                         if next_frame > prev_frame {
-                            emit_lane(prev_frame, param, v + bias, (next_frame - prev_frame) as u32);
+                            emit_lane(
+                                prev_frame,
+                                param,
+                                v + bias,
+                                (next_frame - prev_frame) as u32,
+                            );
                         } else if (v - prev_val).abs() > 0.0 {
                             next_frame = prev_frame;
                             emit_lane(next_frame, param, v + bias, 0);
@@ -824,8 +848,14 @@ impl PartChase {
         let mut chase = Self::default();
         let mut open: BTreeMap<u16, usize> = BTreeMap::new();
         for &(frame, kind) in events {
-            if let GestureKind::NoteGlide { voice_slot, predecessor_tone_id, .. } = kind
-                && open.get(&voice_slot).is_none_or(|&i| chase.spans[i].tone != predecessor_tone_id)
+            if let GestureKind::NoteGlide {
+                voice_slot,
+                predecessor_tone_id,
+                ..
+            } = kind
+                && open
+                    .get(&voice_slot)
+                    .is_none_or(|&i| chase.spans[i].tone != predecessor_tone_id)
             {
                 continue;
             }
@@ -848,7 +878,8 @@ impl PartChase {
                     // A valid continuation or a stolen slot ends the former owner's span.
                     if let Some(prev) = open.insert(voice_slot, chase.spans.len()) {
                         chase.spans[prev].off = frame;
-                        chase.spans[prev].ends_in_glide = matches!(kind, GestureKind::NoteGlide { .. });
+                        chase.spans[prev].ends_in_glide =
+                            matches!(kind, GestureKind::NoteGlide { .. });
                     }
                     chase.spans.push(HeldSpan {
                         on: frame,
@@ -908,7 +939,10 @@ impl PartChase {
                     let start_value = list
                         .last()
                         .filter(|prev| prev.frame >= note_on)
-                        .map_or_else(|| default_voice_expr_value(param), |prev| prev.value_at(frame).0);
+                        .map_or_else(
+                            || default_voice_expr_value(param),
+                            |prev| prev.value_at(frame).0,
+                        );
                     list.push(ChaseRampPoint {
                         frame,
                         start_value,
@@ -917,17 +951,23 @@ impl PartChase {
                     });
                 }
                 GestureKind::StringTechniqueSet { tone_id, technique } => {
-                    chase.string_notes.entry(tone_id).or_default().technique = Some((frame, technique));
+                    chase.string_notes.entry(tone_id).or_default().technique =
+                        Some((frame, technique));
                 }
                 GestureKind::StringBowTurn { tone_id, direction } => {
                     if !open.values().any(|&i| chase.spans[i].tone == tone_id) {
                         continue;
                     }
                     let note = chase.string_notes.entry(tone_id).or_default();
-                    if shared_bow && let Some((_, technique)) = note.technique
+                    if shared_bow
+                        && let Some((_, technique)) = note.technique
                         && technique.bow_span_id != 0
                     {
-                        chase.shared_bow_turns.entry(technique.bow_span_id).or_default().push((frame, direction));
+                        chase
+                            .shared_bow_turns
+                            .entry(technique.bow_span_id)
+                            .or_default()
+                            .push((frame, direction));
                     } else {
                         note.turns.push((frame, direction));
                     }
@@ -985,7 +1025,9 @@ impl PartChase {
             most = most.max(sounding);
         }
         let lanes: BTreeSet<ParamIdx> = chase.expressions.keys().map(|k| k.1).collect();
-        let note_string_capacity = chase.string_notes.values()
+        let note_string_capacity = chase
+            .string_notes
+            .values()
             .map(|note| usize::from(note.technique.is_some()) + note.lanes.len() * 2)
             .max()
             .unwrap_or(0);
@@ -1008,13 +1050,27 @@ impl PartChase {
                 .last()
                 .copied()
         }
-        fn append_string_lanes(lanes: &StringLaneHistory, frame: u64, push: &mut impl FnMut(GestureKind)) {
+        fn append_string_lanes(
+            lanes: &StringLaneHistory,
+            frame: u64,
+            push: &mut impl FnMut(GestureKind),
+        ) {
             for (&(target, param), points) in lanes {
                 if let Some(p) = last_ramp_before(points, frame) {
                     let (cur, rem) = p.value_at(frame);
-                    push(GestureKind::StringLaneRamp { target, param, value: cur, duration_frames: 0 });
+                    push(GestureKind::StringLaneRamp {
+                        target,
+                        param,
+                        value: cur,
+                        duration_frames: 0,
+                    });
                     if rem > 0 {
-                        push(GestureKind::StringLaneRamp { target, param, value: p.target, duration_frames: rem });
+                        push(GestureKind::StringLaneRamp {
+                            target,
+                            param,
+                            value: p.target,
+                            duration_frames: rem,
+                        });
                     }
                 }
             }
@@ -1030,17 +1086,28 @@ impl PartChase {
         }
         let started = self.spans.partition_point(|s| s.on < frame);
         let first = self.latest_off[..started].partition_point(|&off| off <= frame);
-        let held = || self.spans[first..started].iter().filter(|s| s.chase_end() > frame);
+        let held = || {
+            self.spans[first..started]
+                .iter()
+                .filter(|s| s.chase_end() > frame)
+        };
         for s in held() {
             if let Some(note) = self.string_notes.get(&s.tone)
                 && let Some((at, mut technique)) = note.technique
-                && at >= s.on && at < frame
+                && at >= s.on
+                && at < frame
             {
-                let turns = self.shared_bow_turns.get(&technique.bow_span_id).unwrap_or(&note.turns);
+                let turns = self
+                    .shared_bow_turns
+                    .get(&technique.bow_span_id)
+                    .unwrap_or(&note.turns);
                 if let Some((_, direction)) = last_before(turns, frame) {
                     technique.bow_dir = direction;
                 }
-                push(GestureKind::StringTechniqueSet { tone_id: s.tone, technique });
+                push(GestureKind::StringTechniqueSet {
+                    tone_id: s.tone,
+                    technique,
+                });
             }
         }
         append_string_lanes(&self.string_lanes, frame, &mut push);

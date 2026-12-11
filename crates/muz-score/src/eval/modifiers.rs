@@ -701,15 +701,8 @@ impl Evaluator {
                         }
                     },
                 };
-                let phase_beats = self.modifier_value(
-                    n,
-                    pos,
-                    named,
-                    None,
-                    &["phase"],
-                    Arg::Beats,
-                    0.0,
-                )?;
+                let phase_beats =
+                    self.modifier_value(n, pos, named, None, &["phase"], Arg::Beats, 0.0)?;
                 PerformModifier::Swing {
                     ratio: self.modifier_value(
                         n,

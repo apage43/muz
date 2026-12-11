@@ -333,11 +333,7 @@ pub const PATTERN_METHODS: &[Sig] = &[
         ["center:pitch", "low:pitch", "high:pitch"],
         0
     ),
-    sig!(
-        "voice_lead",
-        ["center:pitch", "low:pitch", "high:pitch"],
-        0
-    ),
+    sig!("voice_lead", ["center:pitch", "low:pitch", "high:pitch"], 0),
 ];
 
 pub const CURVE_METHODS: &[Sig] = &[

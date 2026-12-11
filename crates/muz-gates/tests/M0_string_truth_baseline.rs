@@ -341,7 +341,10 @@ impl StringUnderTest for StringInstrumentKernelUnderTest {
             ProbeGesture::Pluck { midi, seconds } => self.play(
                 &[],
                 seconds,
-                &[stroke_event(0.0, StringStroke::Pizzicato), note_on(0.0, midi)],
+                &[
+                    stroke_event(0.0, StringStroke::Pizzicato),
+                    note_on(0.0, midi),
+                ],
             ),
             ProbeGesture::Slur {
                 from_midi,
@@ -412,7 +415,10 @@ fn measure_and_print(
     let measured = battery.capture(instrument).measure();
     let gates = StringGateSuite::solo_grade().evaluate(label, &measured);
     let passed = gates.outcomes.len() - gates.failed().len();
-    let mut scorecard = format!("\n{label}: {passed} of {} checks pass\n", gates.outcomes.len());
+    let mut scorecard = format!(
+        "\n{label}: {passed} of {} checks pass\n",
+        gates.outcomes.len()
+    );
     for (check, outcome) in StringGateSuite::solo_grade()
         .checks
         .iter()

@@ -276,7 +276,8 @@ fn reconcile_same_pitch_overlaps(
                         && tones[shorter].lyric == tones[longer].lyric
                         && tones[shorter].phones == tones[longer].phones;
                     if !opt_out && !tie_bound && compatible {
-                        tones[longer].velocity = tones[longer].velocity.max(tones[shorter].velocity);
+                        tones[longer].velocity =
+                            tones[longer].velocity.max(tones[shorter].velocity);
                         drop_mask[shorter] = true;
                         if shorter == a {
                             break;
@@ -362,7 +363,11 @@ pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_typ
     for (part_id, part) in &ws.parts {
         let perf = ws.part_performance.get(part_id);
         let targets = string_targets.get(part_id.as_str());
-        let passes = targets.into_iter().flatten().copied().map(Some)
+        let passes = targets
+            .into_iter()
+            .flatten()
+            .copied()
+            .map(Some)
             .chain(targets.is_none().then_some(None));
         for string_target in passes {
             match lower_part_performed_for(part, perf, &ws.topology.spine, string_target) {
@@ -370,13 +375,25 @@ pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_typ
                     let at = perf
                         .and_then(|p| warning_source(w, p))
                         .unwrap_or_else(|| (target.clone(), ByteSpan::default()));
-                    diagnostic(w.code(), DiagnosticSeverity::Warning, at, part_id, w.to_string())
+                    diagnostic(
+                        w.code(),
+                        DiagnosticSeverity::Warning,
+                        at,
+                        part_id,
+                        w.to_string(),
+                    )
                 })),
                 Err(e) => {
                     let at = perf
                         .and_then(|p| e.written_at(p))
                         .unwrap_or_else(|| (target.clone(), ByteSpan::default()));
-                    out.push(diagnostic(e.code(), DiagnosticSeverity::Error, at, part_id, e.to_string()));
+                    out.push(diagnostic(
+                        e.code(),
+                        DiagnosticSeverity::Error,
+                        at,
+                        part_id,
+                        e.to_string(),
+                    ));
                 }
             }
         }
@@ -676,8 +693,8 @@ pub use clock::*;
 pub use gestures::*;
 pub use program::*;
 pub use string_plan::{
-    ParsedStringArticulation, PlannedStringNote, StringFamilyId, StringPlanReport,
-    StringPlanRejection, StringPlanTarget, StringPlanWarning, parse_string_technique,
+    ParsedStringArticulation, PlannedStringNote, StringFamilyId, StringPlanRejection,
+    StringPlanReport, StringPlanTarget, StringPlanWarning, parse_string_technique,
     plan_string_performance, string_target_for_device,
 };
 pub use table::*;

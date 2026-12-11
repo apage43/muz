@@ -127,7 +127,14 @@ fn odd_even(x: &[f32], f0: f64) -> f64 {
     (sum([1., 3., 5.]) / sum([2., 4., 6.]).max(1e-18)).sqrt()
 }
 
-fn glide(frame: u32, slot: u16, predecessor: u64, tone: u64, target: f64, frames: u32) -> GestureEvent {
+fn glide(
+    frame: u32,
+    slot: u16,
+    predecessor: u64,
+    tone: u64,
+    target: f64,
+    frames: u32,
+) -> GestureEvent {
     at(
         frame,
         GestureKind::NoteGlide {
@@ -313,11 +320,8 @@ fn W_kernels_bowed_string_keyswitch_belongs_to_its_note() {
 #[test]
 fn W_kernels_bowed_string_expression_lanes_belong_to_their_note() {
     let plain = second_note_level(&[on(SECOND, 0, 2, 67.)]);
-    let after_normal = second_note_level(&[
-        on(0, 0, 1, 60.),
-        off(12_000, 0, 1),
-        on(SECOND, 0, 2, 67.),
-    ]);
+    let after_normal =
+        second_note_level(&[on(0, 0, 1, 60.), off(12_000, 0, 1), on(SECOND, 0, 2, 67.)]);
     // The first note is played quietly through its own volume lane; the second sets none.
     let after_soft = second_note_level(&[
         on(0, 0, 1, 60.),

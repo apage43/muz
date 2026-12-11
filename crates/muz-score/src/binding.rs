@@ -1270,7 +1270,10 @@ impl Scopes {
                 return None;
             };
             let target_scope = self.modules.get(target)?;
-            target_scope.own_parts.contains(field).then(|| field.clone())
+            target_scope
+                .own_parts
+                .contains(field)
+                .then(|| field.clone())
         })
     }
 

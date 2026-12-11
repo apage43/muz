@@ -2429,8 +2429,10 @@ impl<'a> Parser<'a> {
                     out.spill = true;
                     if self.eat_normal(SyntaxKind::Eq).is_some() {
                         if self.peek_normal().is_some_and(|(k, t, _, _)| {
-                            matches!(k, SyntaxKind::Ident | SyntaxKind::KwTrue | SyntaxKind::KwFalse)
-                                && (t == "true" || t == "false")
+                            matches!(
+                                k,
+                                SyntaxKind::Ident | SyntaxKind::KwTrue | SyntaxKind::KwFalse
+                            ) && (t == "true" || t == "false")
                         }) {
                             let (_, t, _, _) = self.peek_normal().unwrap();
                             out.spill = t == "true";
@@ -2487,7 +2489,10 @@ impl<'a> Parser<'a> {
         } else {
             PartKind::Poly
         };
-        if !boundary.spill && boundary.pickup.is_none() && self.peek_normal_kind() == Some(SyntaxKind::LBracket) {
+        if !boundary.spill
+            && boundary.pickup.is_none()
+            && self.peek_normal_kind() == Some(SyntaxKind::LBracket)
+        {
             boundary = self.parse_part_boundary();
         }
         let (body, pattern_expr) = if self.eat_normal(SyntaxKind::Eq).is_some() {
@@ -2731,7 +2736,11 @@ impl<'a> Parser<'a> {
                 let low = self.parse_voicing_pitch_lit()?;
                 self.expect_normal(SyntaxKind::Comma, "`,`")?;
                 let high = self.parse_voicing_pitch_lit()?;
-                let (low, high) = if low <= high { (low, high) } else { (high, low) };
+                let (low, high) = if low <= high {
+                    (low, high)
+                } else {
+                    (high, low)
+                };
                 Some(PartVoicingSpec::Window { low, high })
             }
             "closest" | "voice_lead" | "voicelead" => {

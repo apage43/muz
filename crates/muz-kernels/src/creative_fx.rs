@@ -808,7 +808,8 @@ effect!(
         s.down = Fir::default();
         s.initial_center_frames =
             (f64::from(s.initial_center_ms) * 0.001 * f64::from(rate)).round() as u32;
-        s.dry.reset(TAPE_OS_LATENCY as usize + frames(20., rate) + 4);
+        s.dry
+            .reset(TAPE_OS_LATENCY as usize + frames(20., rate) + 4);
         s.delay.reset(frames(40., rate) + 4);
         s.phase = [0.; 2];
         s.low = [0.; 2];
@@ -1113,7 +1114,13 @@ impl Dsp for DynamicEq {
         };
         let cut = (knee * (1. - f64::from(p[fx_dynamic_eq::RATIO].clamp(1., 40.)).recip()))
             .min(f64::from(p[fx_dynamic_eq::MAX_CUT_DB].abs().min(60.)));
-        let coeff = eq_coeff(freq, q, -(cut as f32), if mode == 3 { 0 } else { mode }, rate);
+        let coeff = eq_coeff(
+            freq,
+            q,
+            -(cut as f32),
+            if mode == 3 { 0 } else { mode },
+            rate,
+        );
         std::array::from_fn(|ch| safe(self.eq[ch].tick(x[ch], coeff)))
     }
 }

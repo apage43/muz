@@ -31,10 +31,7 @@ use std::f64::consts::{PI, SQRT_2, TAU};
 
 /// Converts planar `(left, right)` buffers into interleaved stereo frames.
 pub fn to_interleaved(left: &[f32], right: &[f32]) -> Vec<[f32; 2]> {
-    left.iter()
-        .zip(right)
-        .map(|(&l, &r)| [l, r])
-        .collect()
+    left.iter().zip(right).map(|(&l, &r)| [l, r]).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -361,9 +358,7 @@ fn measure_raucous_share(
     let mono: Vec<f32> = stereo.iter().map(|&[l, r]| 0.5 * (l + r)).collect();
     // Size the window to hold >= 3 periods of the lowest tracked pitch (e.g. C1 = 32.7 Hz).
     let min_hz = cfg.f0_search.min_hz.max(20.0);
-    let frame_len = ((3.1 / min_hz) * sr)
-        .round()
-        .max(0.064 * sr) as usize;
+    let frame_len = ((3.1 / min_hz) * sr).round().max(0.064 * sr) as usize;
     let frame_len = frame_len.min(mono.len());
     if frame_len < 64 {
         return (f64::NAN, 0, 0);
@@ -936,11 +931,7 @@ impl SweepZipperReport {
 
 /// Checks a slowly modulated mono sustain (e.g., slow vibrato or contact/gain
 /// sweep) for non-harmonic control-rate staircase sidebands above `1.5 kHz`.
-pub fn analyze_sweep_zipper(
-    mono: &[f32],
-    sample_rate: u32,
-    f0_hz: f64,
-) -> SweepZipperReport {
+pub fn analyze_sweep_zipper(mono: &[f32], sample_rate: u32, f0_hz: f64) -> SweepZipperReport {
     if sample_rate == 0
         || mono.len() < 256
         || !f0_hz.is_finite()
@@ -1329,9 +1320,7 @@ impl PhysLintVerdict {
 fn is_valid_stereo(stereo: &[[f32; 2]], sample_rate: u32) -> bool {
     sample_rate > 0
         && !stereo.is_empty()
-        && stereo
-            .iter()
-            .all(|&[l, r]| l.is_finite() && r.is_finite())
+        && stereo.iter().all(|&[l, r]| l.is_finite() && r.is_finite())
 }
 
 fn stereo_chunk_rms(chunk: &[[f32; 2]]) -> f64 {
@@ -1622,7 +1611,11 @@ mod tests {
         // inharmonic high-Q modes in 500–4000 Hz, minimal broadband energy).
         let n = SR as usize;
         let sr = f64::from(SR);
-        let modes = [(1180.0, 60.0, 0.35), (2140.0, 65.0, 0.40), (3290.0, 58.0, 0.25)];
+        let modes = [
+            (1180.0, 60.0, 0.35),
+            (2140.0, 65.0, 0.40),
+            (3290.0, 58.0, 0.25),
+        ];
         let mut stereo = Vec::with_capacity(n);
         for i in 0..n {
             let t = i as f64 / sr;

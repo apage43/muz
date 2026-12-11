@@ -124,7 +124,11 @@ fn X_syntax_pitches_take_double_accidentals() {
 fn chords_accept_per_tone_annotations() {
     let src = "piece t\npart p {\n  score {\n    | [d4@sul_d a4@lh_pizz]:h [a4@lh_pizz d4@sul_d@down]:h |\n  }\n}\n";
     let res = muz_syntax::parse("t.mz", src);
-    assert!(res.diagnostics.is_empty(), "diagnostics: {:?}", res.diagnostics);
+    assert!(
+        res.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        res.diagnostics
+    );
     let chords: Vec<_> = res
         .file
         .items

@@ -43,12 +43,21 @@ pub const SHORTCUT_ENTRIES: &[(&str, &str)] = &[
     ("Ctrl+B", "Toggle Library sidebar"),
     ("Ctrl+K", "Open Piece Switcher"),
     ("Ctrl+`", "Toggle previous piece / sibling mix"),
-    ("Ctrl+1..6", "Toggle Mix, Flow, Sketch, Keys, Source, Review"),
-    ("1 / 2..6 / K / Shift+K", "Listen / panels / toggle Keys (Shift+K when armed)"),
+    (
+        "Ctrl+1..6",
+        "Toggle Mix, Flow, Sketch, Keys, Source, Review",
+    ),
+    (
+        "1 / 2..6 / K / Shift+K",
+        "Listen / panels / toggle Keys (Shift+K when armed)",
+    ),
     ("G", "Jump to selected track in Source"),
     ("↑ / ↓ / ← / → / Enter", "Navigate focused Library tree"),
     ("Shift + drag", "Fine drag on faders, pans, and knobs"),
-    ("Alt + drag", "Unsnapped drag on timeline, loop handles, and Sketch"),
+    (
+        "Alt + drag",
+        "Unsnapped drag on timeline, loop handles, and Sketch",
+    ),
     ("?", "Show or hide keyboard shortcuts"),
     ("Esc", "Close popup -> disarm Keys -> clear selection"),
 ];

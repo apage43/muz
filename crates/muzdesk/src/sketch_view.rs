@@ -204,7 +204,9 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
         .hover(theme::hover())
         .press(theme::press())
         .cursor(Cursor::Default)
-        .help(format!("Choose which track to inspect in Sketch ({track_name})"))
+        .help(format!(
+            "Choose which track to inspect in Sketch ({track_name})"
+        ))
         .on_press(|st: &mut DeskState| {
             st.sketch_view.track_picker_open = !st.sketch_view.track_picker_open;
         })
@@ -317,11 +319,7 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
             .on_press(|st: &mut DeskState| st.sketch_load_selection()),
         );
     } else if !compact && inner_w >= 860.0 {
-        row1_left = row1_left.child(
-            meta_text(&summary_text, theme::dim())
-                .min_w(0.0)
-                .truncate(),
-        );
+        row1_left = row1_left.child(meta_text(&summary_text, theme::dim()).min_w(0.0).truncate());
     }
 
     let row1_right = row()
@@ -406,7 +404,13 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
             s.sketch_view.highlight == hl,
             tip,
         )
-        .px(if very_tight { 5.0 } else if tight { 6.0 } else { 9.0 })
+        .px(if very_tight {
+            5.0
+        } else if tight {
+            6.0
+        } else {
+            9.0
+        })
         .on_press(move |st: &mut DeskState| st.set_sketch_highlight(hl))
     };
 

@@ -238,7 +238,9 @@ pub fn solve_contact(
             cool(params, state, input, coefficient.abs() * rel.abs());
             rel
         }
-        FrictionLawKind::ElastoPlastic => bristle(params, state, input, d, a, mu_s, mu_d, diagnostics),
+        FrictionLawKind::ElastoPlastic => {
+            bristle(params, state, input, d, a, mu_s, mu_d, diagnostics)
+        }
         FrictionLawKind::ElastoPlasticThermal => {
             let soft = 1.0 / (1.0 + state.heat[0] + state.heat[1]);
             let level = mu_d + (mu_s - mu_d) * soft;
@@ -266,8 +268,8 @@ fn cool(params: &FrictionParams, state: &mut ContactState, input: &ContactInput,
     for layer in 0..2 {
         let rate = 1.0 / params.cool_time_s[layer] + renew;
         // Backward Euler: unconditionally stable for any cooling rate.
-        state.heat[layer] =
-            (state.heat[layer] + input.dt * params.heat_gain[layer] * power) / (1.0 + input.dt * rate);
+        state.heat[layer] = (state.heat[layer] + input.dt * params.heat_gain[layer] * power)
+            / (1.0 + input.dt * rate);
     }
 }
 
@@ -646,7 +648,8 @@ impl BowStickDynamics {
         let series = hair * params.stick_stiffness / (hair + params.stick_stiffness);
         let hand = grip.max(0.0) * params.grip_stiffness;
         let hair_damping = 0.1 * (hair * mass).sqrt();
-        let hand_damping = 2.0 * (0.12 + 0.88 * grip.clamp(0.0, 1.0)) * ((series + hand) * mass).sqrt();
+        let hand_damping =
+            2.0 * (0.12 + 0.88 * grip.clamp(0.0, 1.0)) * ((series + hand) * mass).sqrt();
         let stick_damping = 0.06 * (params.stick_stiffness * params.stick_mass).sqrt();
 
         let squeeze = self.position - self.flex;
@@ -666,7 +669,8 @@ impl BowStickDynamics {
         };
         // The hand aims where the commanded force would hold the bow still.
         let target = arm_force / series;
-        let push = arm_force.max(0.0) + hand * (target - self.position) - hand_damping * self.velocity;
+        let push =
+            arm_force.max(0.0) + hand * (target - self.position) - hand_damping * self.velocity;
         self.velocity += dt * (push - raw_normal) / mass;
         self.position += dt * self.velocity;
         let bend = normal - params.stick_stiffness * self.flex - stick_damping * self.flex_velocity;
@@ -724,14 +728,21 @@ mod tests {
             let mut rng = SeedStream::new(11, law.index().into());
             for step in 0..200_000 {
                 let v_free = 1.5 * rng.bipolar() * rng.unit();
-                let v_bow = if step % 3 == 0 { 0.2 } else { 0.4 * rng.bipolar() };
+                let v_bow = if step % 3 == 0 {
+                    0.2
+                } else {
+                    0.4 * rng.bipolar()
+                };
                 let normal = 3.0 * rng.unit() * rng.unit();
                 let i = input(v_free, v_bow, normal);
                 let force = solve_contact(law, &params, &mut state, &i, &mut diagnostics);
                 let rel = v_free + i.admittance * force - v_bow;
                 assert!(force.is_finite() && state.bristle.is_finite());
                 // Friction opposes the sliding, up to the bristle's stored spring.
-                if matches!(law, FrictionLawKind::Hyperbolic | FrictionLawKind::ThermalRateState) {
+                if matches!(
+                    law,
+                    FrictionLawKind::Hyperbolic | FrictionLawKind::ThermalRateState
+                ) {
                     assert!(force * rel <= 1e-12, "{law:?}: f {force} rel {rel}");
                     // The static limit, at the steepest the relief gets.
                     let top = params.mu_static * (1.0 + 3.0 * params.roughness);
@@ -775,8 +786,8 @@ mod tests {
         let e1 = 0.5 * n * s0 * after.bristle.powi(2);
         let normal_work = 0.5 * (n - previous_load) * s0 * before.bristle.powi(2);
         let work = -input.dt * force * rel;
-        let mut roundoff = 128.0 * f64::EPSILON
-            * (work.abs() + e0 + e1 + normal_work.abs() + f64::MIN_POSITIVE);
+        let mut roundoff =
+            128.0 * f64::EPSILON * (work.abs() + e0 + e1 + normal_work.abs() + f64::MIN_POSITIVE);
         if n == 0.0 {
             assert_eq!(force, 0.0);
             assert_eq!(after.bristle, 0.0);
@@ -793,19 +804,21 @@ mod tests {
             + 32.0 * f64::EPSILON * (rel.abs() + (a * coefficient).abs() + d.abs());
         // Reconstructing the injected port velocity and residual can lose
         // ulps of the free velocity when the normal load is very small.
-        roundoff += input.dt * rel.abs() / input.admittance * 32.0 * f64::EPSILON
+        roundoff += input.dt * rel.abs() / input.admittance
+            * 32.0
+            * f64::EPSILON
             * (rel.abs() + (a * coefficient).abs() + d.abs());
         assert!(residual.abs() <= residual_bound, "{residual} / {scale}");
         let dz = after.bristle - before.bristle;
         let plastic = rel - zdot;
-        let dissipation = n * (0.5 * s0 * dz * dz
-            + input.dt * coefficient * plastic
-            + input.dt * params.bristle_damping * zdot * zdot);
+        let dissipation = n
+            * (0.5 * s0 * dz * dz
+                + input.dt * coefficient * plastic
+                + input.dt * params.bristle_damping * zdot * zdot);
         let residual_work = input.dt * rel * residual / input.admittance;
         assert!(dissipation >= -roundoff, "{dissipation}");
         assert!(
-            (work + normal_work - (e1 - e0) - dissipation + residual_work).abs()
-                <= roundoff,
+            (work + normal_work - (e1 - e0) - dissipation + residual_work).abs() <= roundoff,
             "work {work}, normal {normal_work}, storage {}, dissipation {dissipation}",
             e1 - e0
         );
@@ -821,27 +834,36 @@ mod tests {
         let rel: f64 = 10.0;
         let mut i = input(0.0, 0.0, 1.0);
         i.admittance = 0.5;
-        let mu = params.mu_dynamic + (params.mu_static - params.mu_dynamic)
-            / (1.0 + (rel / params.stribeck_speed).powf(1.5));
+        let mu = params.mu_dynamic
+            + (params.mu_static - params.mu_dynamic)
+                / (1.0 + (rel / params.stribeck_speed).powf(1.5));
         let z1 = (z0 + i.dt * rel) / (1.0 + i.dt * rel * params.bristle_stiffness / mu);
         assert!(z0 * params.bristle_stiffness > mu);
-        let old_c = params.bristle_stiffness * z1
-            + params.bristle_damping * (z1 - z0) / i.dt;
+        let old_c = params.bristle_stiffness * z1 + params.bristle_damping * (z1 - z0) / i.dt;
         let storage_change = 0.5 * params.bristle_stiffness * (z1 * z1 - z0 * z0);
         // The old yielded step generated energy even after allowing all of
         // the spring energy it released.
         assert!(i.dt * old_c * rel - storage_change < -1e-5);
         let mobility = rel / mu;
-        let denominator = 1.0 + mobility * (params.bristle_damping + i.dt * params.bristle_stiffness);
+        let denominator =
+            1.0 + mobility * (params.bristle_damping + i.dt * params.bristle_stiffness);
         let z1 = (z0 * (1.0 + mobility * params.bristle_damping) + i.dt * rel) / denominator;
         let c = (params.bristle_stiffness * z0
-            + (i.dt * params.bristle_stiffness + params.bristle_damping) * rel) / denominator;
+            + (i.dt * params.bristle_stiffness + params.bristle_damping) * rel)
+            / denominator;
         i.v_free = rel + i.admittance * c;
-        let mut state = ContactState { bristle: z0, ..ContactState::default() };
+        let mut state = ContactState {
+            bristle: z0,
+            ..ContactState::default()
+        };
         let before = state;
         let mut diagnostics = Diagnostics::default();
         let force = solve_contact(
-            FrictionLawKind::ElastoPlastic, &params, &mut state, &i, &mut diagnostics,
+            FrictionLawKind::ElastoPlastic,
+            &params,
+            &mut state,
+            &i,
+            &mut diagnostics,
         );
         assert!((state.rel_velocity - rel).abs() < 2e-8);
         assert!((state.bristle - z1).abs() < 1e-12);
@@ -853,7 +875,11 @@ mod tests {
         i.v_free = rel + i.admittance * old_c;
         state = before;
         let force = solve_contact(
-            FrictionLawKind::ElastoPlastic, &params, &mut state, &i, &mut diagnostics,
+            FrictionLawKind::ElastoPlastic,
+            &params,
+            &mut state,
+            &i,
+            &mut diagnostics,
         );
         check_bristle_work(&params, before, state, &i, force, 1.0);
         assert_eq!(diagnostics, Diagnostics::default());
@@ -866,8 +892,9 @@ mod tests {
             params.roughness = 0.0;
             params.bristle_damping = damping;
             for rel in [-10.0_f64, -2.0, -0.2, 0.2, 2.0, 10.0] {
-                let mu = params.mu_dynamic + (params.mu_static - params.mu_dynamic)
-                    / (1.0 + (rel.abs() / params.stribeck_speed).powf(1.5));
+                let mu = params.mu_dynamic
+                    + (params.mu_static - params.mu_dynamic)
+                        / (1.0 + (rel.abs() / params.stribeck_speed).powf(1.5));
                 let coefficient = mu.copysign(rel);
                 let mut i = input(0.0, 0.0, 1.5);
                 i.v_free = rel + i.admittance * i.normal_force * coefficient;
@@ -879,9 +906,14 @@ mod tests {
                 let before = state;
                 let mut diagnostics = Diagnostics::default();
                 let force = solve_contact(
-                    FrictionLawKind::ElastoPlastic, &params, &mut state, &i, &mut diagnostics,
+                    FrictionLawKind::ElastoPlastic,
+                    &params,
+                    &mut state,
+                    &i,
+                    &mut diagnostics,
                 );
-                let force_error = 4.0 * RESIDUAL_TOLERANCE
+                let force_error = 4.0
+                    * RESIDUAL_TOLERANCE
                     * (i.v_free.abs() + i.admittance * i.normal_force * params.mu_static)
                     / i.admittance;
                 assert!((force + i.normal_force * coefficient).abs() <= force_error);
@@ -894,7 +926,10 @@ mod tests {
 
     #[test]
     fn reachable_bristle_reversal_load_lift_and_reengagement_keep_work_account() {
-        for law in [FrictionLawKind::ElastoPlastic, FrictionLawKind::ElastoPlasticThermal] {
+        for law in [
+            FrictionLawKind::ElastoPlastic,
+            FrictionLawKind::ElastoPlasticThermal,
+        ] {
             for roughness in [0.0, 0.07] {
                 let mut params = FrictionParams::rosin(0.8, 0.3);
                 params.roughness = roughness;
@@ -905,22 +940,30 @@ mod tests {
                 // Reach storage from rest before reversal, load changes,
                 // lift, and re-engagement; no injected initial bristle.
                 for (velocity, normal, steps) in [
-                    (0.04, 1.0, 32), (-0.01, 1.0, 4),
-                    (10.0, 0.15, 32), (0.3, 3.0, 32),
-                    (-10.0, 0.4, 32), (0.0, 0.0, 8),
-                    (-0.2, 1.2, 32), (0.2, 0.05, 32),
+                    (0.04, 1.0, 32),
+                    (-0.01, 1.0, 4),
+                    (10.0, 0.15, 32),
+                    (0.3, 3.0, 32),
+                    (-10.0, 0.4, 32),
+                    (0.0, 0.0, 8),
+                    (-0.2, 1.2, 32),
+                    (0.2, 0.05, 32),
                 ] {
                     for _ in 0..steps {
                         let i = input(velocity, 0.0, normal);
                         let before = state;
                         let force = solve_contact(law, &params, &mut state, &i, &mut diagnostics);
-                        let work = check_bristle_work(&params, before, state, &i, force, previous_load);
+                        let work =
+                            check_bristle_work(&params, before, state, &i, force, previous_load);
                         returned_energy |= work < 0.0;
                         previous_load = normal;
                         assert!(state.heat.iter().all(|t| t.is_finite() && *t >= 0.0));
                     }
                 }
-                assert!(returned_energy, "elastic reversal must be allowed to return energy");
+                assert!(
+                    returned_energy,
+                    "elastic reversal must be allowed to return energy"
+                );
                 assert!(state.bristle != 0.0);
                 assert_eq!(diagnostics, Diagnostics::default(), "{law:?}");
             }
@@ -939,11 +982,17 @@ mod tests {
                         for normal in [1e-6, 0.1, 3.0] {
                             let mut i = input(velocity, 0.0, normal);
                             i.dt = 1.0 / rate;
-                            let mut state = ContactState { bristle: z0, ..ContactState::default() };
+                            let mut state = ContactState {
+                                bristle: z0,
+                                ..ContactState::default()
+                            };
                             let before = state;
                             let mut diagnostics = Diagnostics::default();
                             let force = solve_contact(
-                                FrictionLawKind::ElastoPlastic, &params, &mut state, &i,
+                                FrictionLawKind::ElastoPlastic,
+                                &params,
+                                &mut state,
+                                &i,
                                 &mut diagnostics,
                             );
                             check_bristle_work(&params, before, state, &i, force, normal);

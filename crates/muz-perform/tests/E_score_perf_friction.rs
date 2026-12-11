@@ -80,7 +80,11 @@ part keys in a : Poly = stack([a, b])
         &ws_d.topology.spine,
     )
     .unwrap();
-    assert_eq!(perf_d.tones.len(), 2, "distinct articulations stay independent");
+    assert_eq!(
+        perf_d.tones.len(),
+        2,
+        "distinct articulations stay independent"
+    );
     assert!(
         perf_d
             .warnings
@@ -255,26 +259,51 @@ fn swing_anchor_and_phase_handle_odd_meter_7_8() {
     let bar_onsets = onsets_for("swing(66%, grid = 0.5beats, anchor = \"bar\")");
     let sec_onsets = onsets_for("swing(66%, grid = 0.5beats, anchor = \"section\")");
     let beat_onsets = onsets_for("swing(66%, grid = 0.5beats, anchor = \"beat\")");
-    let phased_onsets = onsets_for("swing(66%, grid = 0.5beats, anchor = \"bar\", phase = 0.5beats)");
+    let phased_onsets =
+        onsets_for("swing(66%, grid = 0.5beats, anchor = \"bar\", phase = 0.5beats)");
 
     assert_eq!(bar_onsets.len(), 14);
     // Bar 2 starts at eighth index 7 (written time = 7 * 0.25 = 1.75 s).
     // - `anchor = "bar"` resets at bar 2: index 7 is straight (1.75 s), index 8 is swung (2.08 s).
-    assert!((bar_onsets[7] - 1.75).abs() < 1e-4, "bar[7] = {}", bar_onsets[7]);
-    assert!((bar_onsets[8] - 2.08).abs() < 1e-4, "bar[8] = {}", bar_onsets[8]);
+    assert!(
+        (bar_onsets[7] - 1.75).abs() < 1e-4,
+        "bar[7] = {}",
+        bar_onsets[7]
+    );
+    assert!(
+        (bar_onsets[8] - 2.08).abs() < 1e-4,
+        "bar[8] = {}",
+        bar_onsets[8]
+    );
 
     // - `anchor = "section"` is continuous across the 7/8 barline:
     //   index 7 (odd eighth in section) IS swung (1.83 s), index 8 (even) is straight (2.00 s)!
-    assert!((sec_onsets[7] - 1.83).abs() < 1e-4, "sec[7] = {}", sec_onsets[7]);
-    assert!((sec_onsets[8] - 2.00).abs() < 1e-4, "sec[8] = {}", sec_onsets[8]);
+    assert!(
+        (sec_onsets[7] - 1.83).abs() < 1e-4,
+        "sec[7] = {}",
+        sec_onsets[7]
+    );
+    assert!(
+        (sec_onsets[8] - 2.00).abs() < 1e-4,
+        "sec[8] = {}",
+        sec_onsets[8]
+    );
 
     // - `anchor = "beat"` matches section on section starting at tick 0.
     assert!((beat_onsets[7] - 1.83).abs() < 1e-4);
 
     // - `phase = 0.5beats` flips which eighths are off-beat in bar 1:
     //   index 0 (0.00 s) is now swung (+0.08 s -> 0.08 s), index 1 (0.25 s) is straight (0.25 s)!
-    assert!((phased_onsets[0] - 0.08).abs() < 1e-4, "phased[0] = {}", phased_onsets[0]);
-    assert!((phased_onsets[1] - 0.25).abs() < 1e-4, "phased[1] = {}", phased_onsets[1]);
+    assert!(
+        (phased_onsets[0] - 0.08).abs() < 1e-4,
+        "phased[0] = {}",
+        phased_onsets[0]
+    );
+    assert!(
+        (phased_onsets[1] - 0.25).abs() < 1e-4,
+        "phased[1] = {}",
+        phased_onsets[1]
+    );
 }
 
 #[test]
@@ -307,7 +336,10 @@ part lead in a : Poly {
         .find(|g| matches!(g.kind, GestureKind::NoteGlide { target_pitch_midi, .. } if (target_pitch_midi - 66.0).abs() < 1e-6))
         .expect("NoteGlide(f#4)");
     assert_eq!(on.sample_offset, 24_000);
-    assert_eq!(glide.sample_offset, 24_000, "onset-aligned glide must start at exact written onset frame");
+    assert_eq!(
+        glide.sample_offset, 24_000,
+        "onset-aligned glide must start at exact written onset frame"
+    );
     if let GestureKind::NoteGlide { glide_frames, .. } = glide.kind {
         assert_eq!(glide_frames, (0.040 * sr as f64).round() as u32);
     }
@@ -365,15 +397,19 @@ part vln in a : Poly = stack([slow, fast, plain])
             .iter()
             .find(|t| (t.pitch_midi - midi).abs() < 1e-6)
             .expect("tone");
-        perf.extra_gestures.iter().find_map(|&(_, kind)| match kind {
-            GestureKind::StringLaneRamp {
-                target: StringLaneTarget::Tone(tid),
-                param,
-                value,
-                ..
-            } if tid == tone.tone_id && param == ParamIdx(p::VIBRATO_RATE as u16) => Some(value),
-            _ => None,
-        })
+        perf.extra_gestures
+            .iter()
+            .find_map(|&(_, kind)| match kind {
+                GestureKind::StringLaneRamp {
+                    target: StringLaneTarget::Tone(tid),
+                    param,
+                    value,
+                    ..
+                } if tid == tone.tone_id && param == ParamIdx(p::VIBRATO_RATE as u16) => {
+                    Some(value)
+                }
+                _ => None,
+            })
     };
     assert_eq!(rate_for_pitch(67.0), Some(4.5), "slow_vib note gets 4.5 Hz");
     assert_eq!(rate_for_pitch(69.0), Some(6.5), "fast_vib note gets 6.5 Hz");
@@ -383,4 +419,3 @@ part vln in a : Poly = stack([slow, fast, plain])
         "no_vib exempted note must emit zero vibrato rate ramps"
     );
 }
-

@@ -334,7 +334,11 @@ track bass = bass_part -> synth.studio()
         .iter()
         .filter(|e| e.is_sidechain)
         .collect();
-    assert_eq!(sc_edges.len(), 3, "expected 3 sidechain edges: {sc_edges:?}");
+    assert_eq!(
+        sc_edges.len(),
+        3,
+        "expected 3 sidechain edges: {sc_edges:?}"
+    );
     assert!(sc_edges.iter().any(|e| (e.gain_db - (-6.0)).abs() < 1e-4));
 
     // Also verify `<alias>.tracks.<name>` and `<alias>.buses.<name>` across modules.
@@ -552,8 +556,9 @@ fn spine_shadowing_core_builtin_warns_and_annotates_call_errors() {
     );
     let errs = compile_target(&dir.path().join("bad_part.mz")).unwrap_err();
     assert!(
-        errs.iter()
-            .any(|d| d.code == DiagCode::E0325 && d.message.contains("shadowed by") && d.message.contains("spine.mz")),
+        errs.iter().any(|d| d.code == DiagCode::E0325
+            && d.message.contains("shadowed by")
+            && d.message.contains("spine.mz")),
         "expected E0325 mentioning spine.mz shadowing, got: {errs:#?}"
     );
 }
@@ -595,7 +600,11 @@ track high_trk = high_part -> synth.studio() -> master
         .filter(|w| w.code == DiagCode::W0312)
         .map(|w| w.message.as_str())
         .collect();
-    assert_eq!(unrouted.len(), 1, "expected only truly_unused: {unrouted:?}");
+    assert_eq!(
+        unrouted.len(),
+        1,
+        "expected only truly_unused: {unrouted:?}"
+    );
     assert!(unrouted[0].contains("`truly_unused`"), "{unrouted:?}");
 
     // Consuming a source part through an aliased import also omits `W0312`.
@@ -623,7 +632,10 @@ track high_trk = high_part -> synth.studio() -> master
         "unexpected W0312: {:?}",
         ws.warnings
     );
-    assert_eq!(notes(&ws, "derived"), vec![(0.0, vec![72]), (2.0, vec![76])]);
+    assert_eq!(
+        notes(&ws, "derived"),
+        vec![(0.0, vec![72]), (2.0, vec![76])]
+    );
 }
 
 // ============================================================================
@@ -662,7 +674,11 @@ automate master.gain: -2dB -> 0dB
         .filter(|w| w.code == DiagCode::W0321)
         .map(|w| w.message.as_str())
         .collect();
-    assert_eq!(ambig.len(), 2, "expected W0321 for with_ins.gain and master.gain only: {ambig:?}");
+    assert_eq!(
+        ambig.len(),
+        2,
+        "expected W0321 for with_ins.gain and master.gain only: {ambig:?}"
+    );
     assert!(
         ambig
             .iter()

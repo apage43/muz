@@ -1170,8 +1170,7 @@ fn installing_a_frozen_input_keeps_live_transport_advancing() {
     assert_eq!(h.worker.current_frame, frame + ENGINE_BLOCK_FRAMES as u64);
     assert_eq!(h.consumer.pop().unwrap(), [0.125; 2]);
 
-    let _ = h
-        .retired_frozen
+    h.retired_frozen
         .pop()
         .unwrap_or_else(|_| panic!("initial slots"))
         .release();

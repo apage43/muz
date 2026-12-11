@@ -305,8 +305,11 @@ impl DeskState {
                         &ws,
                         topo,
                         mix,
-                        direct.is_some(),
-                        daemon.as_ref(),
+                        if direct.is_some() {
+                            RenderOrigin::Score(daemon.as_ref())
+                        } else {
+                            RenderOrigin::Modified
+                        },
                         &request,
                         rate,
                         entry,

@@ -55,8 +55,8 @@ pub use player_instrument::{
     StringInstrumentBank, StringLeftHandCommand, Technique, Telemetry,
 };
 pub use unit::{
-    BowDir, Harmonic, Mute, PlayerLane, Shading, Stroke, StringEvent, StringInstrumentUnit,
-    StringLane, StringParamValues,
+    BowDir, Harmonic, Mute, PlayerLane, Shading, StringEvent, StringInstrumentUnit, StringLane,
+    StringParamValues, Stroke,
 };
 pub use waveguide::{PhysicalString, PolyphaseDecimator};
 

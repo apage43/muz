@@ -379,20 +379,29 @@ fn background_monitor<'a>(
     }
 }
 
+/// Only an unmodified score can share the daemon render or its cached state.
+/// A saved score can still use local caches while disconnected.
+pub(crate) enum RenderOrigin<'a> {
+    Score(Option<&'a DaemonLink>),
+    Modified,
+}
+
 pub(crate) fn render_desk_audio(
     ws: &CompiledWorkspace,
     mut topology: SessionTopology,
     mix: OfflineMix,
-    daemon_compatible: bool,
-    daemon: Option<&DaemonLink>,
+    origin: RenderOrigin<'_>,
     request: &RenderRequest,
     sample_rate: u32,
     job: &BgJobEntry,
 ) -> Result<muz_render::RenderOutput> {
     ensure_render_running(&job.cancel)?;
-    let neutral = mix.is_neutral();
-    if daemon_compatible
-        && neutral
+    let origin = if mix.is_neutral() {
+        origin
+    } else {
+        RenderOrigin::Modified
+    };
+    if let RenderOrigin::Score(daemon) = origin
         && let Some(output) = daemon_render(
             daemon,
             ws,
@@ -434,7 +443,7 @@ pub(crate) fn render_desk_audio(
     };
     let mut prepared = PreparedRender::prepare(ws, topology, &options)?;
     let mut request = request.clone();
-    if !neutral || !daemon_compatible {
+    if matches!(origin, RenderOrigin::Modified) {
         prepared
             .executor
             .set_render_mix(mix.live.overrides, mix.live.muted_edges);

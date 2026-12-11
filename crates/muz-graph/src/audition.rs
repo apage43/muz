@@ -402,7 +402,9 @@ impl AudioKernel for CachedProcessor {
                         target,
                         duration_frames,
                     } => (voice_slot, param, target.to_bits(), duration_frames).hash(&mut hash),
-                    StringTechniqueSet { tone_id, technique } => (tone_id, technique).hash(&mut hash),
+                    StringTechniqueSet { tone_id, technique } => {
+                        (tone_id, technique).hash(&mut hash)
+                    }
                     StringLaneRamp {
                         target,
                         param,

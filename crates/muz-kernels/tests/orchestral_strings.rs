@@ -266,7 +266,10 @@ fn articulations_spiccato_marcato_legato_glide_tremolo_pizz_and_timbre() {
     );
 
     // 1. Spiccato: fast lock-in & clean decay after bow bounces off
-    let mut spicc = make_device("synth.string_instrument", &[("family", 0.0), ("players", 1.0)]);
+    let mut spicc = make_device(
+        "synth.string_instrument",
+        &[("family", 0.0), ("players", 1.0)],
+    );
     let ev_spicc = vec![tech_ev(StringStroke::Spiccato), note_a4];
     let (sl, _) = render_kernel(spicc.as_mut(), (SR as f64 * 0.45) as usize, &ev_spicc, None);
     let atk_rms = rms(&sl[(SR as f64 * 0.01) as usize..(SR as f64 * 0.12) as usize]);
@@ -324,7 +327,10 @@ fn articulations_spiccato_marcato_legato_glide_tremolo_pizz_and_timbre() {
     );
 
     // 3. Pizzicato: crisp plucked transient + free decay
-    let mut pizz = make_device("synth.string_instrument", &[("family", 2.0), ("players", 1.0)]);
+    let mut pizz = make_device(
+        "synth.string_instrument",
+        &[("family", 2.0), ("players", 1.0)],
+    );
     let ev_pizz = vec![
         tech_ev(StringStroke::Pizzicato),
         (

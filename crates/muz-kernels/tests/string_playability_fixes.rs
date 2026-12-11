@@ -3,6 +3,7 @@
 //! family-aware bridge muting.
 
 use muz_gates::strings::{F0Search, analyze_harmonics};
+use muz_kernels::builtin_device_specs;
 use muz_kernels::string_instrument::bridge::CoupledBridge;
 use muz_kernels::string_instrument::calibration::InstrumentCalibration;
 use muz_kernels::string_instrument::{
@@ -10,7 +11,6 @@ use muz_kernels::string_instrument::{
     StringFamily, StringInstrumentKernel, StringInstrumentUnit, StringParamValues, Stroke,
     Technique,
 };
-use muz_kernels::builtin_device_specs;
 use muz_rt::{AudioBlock, AudioKernel, SnapshotBlob};
 use muz_types::devices::param::synth_string_instrument as p;
 use muz_types::{
@@ -62,7 +62,11 @@ fn make_kernel(overrides: &[(usize, f32)]) -> StringInstrumentKernel {
         .into_iter()
         .find(|s| s.type_id == p::TYPE_ID)
         .unwrap();
-    let mut params: Vec<f32> = spec.params.iter().map(|param| param.default_value).collect();
+    let mut params: Vec<f32> = spec
+        .params
+        .iter()
+        .map(|param| param.default_value)
+        .collect();
     for &(idx, val) in overrides {
         params[idx] = val;
     }
@@ -83,15 +87,12 @@ fn render_kernel(
     while at < to {
         let n = (to - at).min(block);
         gestures.clear();
-        gestures.extend(
-            events
-                .iter()
-                .filter(|&&(t, _)| t >= at && t < at + n)
-                .map(|&(t, kind)| GestureEvent {
-                    sample_offset: (t - at) as u32,
-                    kind,
-                }),
-        );
+        gestures.extend(events.iter().filter(|&&(t, _)| t >= at && t < at + n).map(
+            |&(t, kind)| GestureEvent {
+                sample_offset: (t - at) as u32,
+                kind,
+            },
+        ));
         gestures.sort_by_key(|e| e.sample_offset);
         let slice_l = &mut out_l[at - from..at - from + n];
         let slice_r = &mut out_r[at - from..at - from + n];
@@ -132,7 +133,8 @@ fn marcato_schelleng_headroom_and_pressure_decoupling() {
     ];
     let dynamic = 0.92f32;
     for &(family, midi, label) in cases {
-        let mut player = PlayerInstrument::new(PlayerConfig::new(family, QualityTier::Standard, SR));
+        let mut player =
+            PlayerInstrument::new(PlayerConfig::new(family, QualityTier::Standard, SR));
         player.set_humanize(0.0);
         player.set_intent(MusicalIntent {
             dynamic,
@@ -165,7 +167,8 @@ fn marcato_schelleng_headroom_and_pressure_decoupling() {
                     in_wedge += 1;
                 }
             }
-            if locked_at_ms.is_none() && i >= frames(0.005) && (0.03..=0.40).contains(&t.slip_duty) {
+            if locked_at_ms.is_none() && i >= frames(0.005) && (0.03..=0.40).contains(&t.slip_duty)
+            {
                 locked_at_ms = Some(1e3 * i as f64 / f64::from(SR));
             }
         }
@@ -243,12 +246,23 @@ fn marcato_rapid_rearticulation_no_place_stick_teleport() {
     // 8 consecutive marcato 8th notes at 140 BPM (period = 0.2143 s, gate = 0.84 -> 34 ms gap)
     // and a second phrase with a 75 ms gap (airborne bow landing onto still-ringing string).
     for (label, period_s, gate) in [
-        ("140 BPM gate=0.84 (LIFTING on-string/short gap)", 60.0 / 140.0 / 2.0, 0.84),
-        ("airborne landing onto ringing string (75 ms gap)", 0.26, 0.71),
+        (
+            "140 BPM gate=0.84 (LIFTING on-string/short gap)",
+            60.0 / 140.0 / 2.0,
+            0.84,
+        ),
+        (
+            "airborne landing onto ringing string (75 ms gap)",
+            0.26,
+            0.71,
+        ),
     ] {
         for &(midi, note_name) in &[(69.0, "A4"), (76.0, "E5")] {
-            let mut player =
-                PlayerInstrument::new(PlayerConfig::new(StringFamily::Violin, QualityTier::Standard, SR));
+            let mut player = PlayerInstrument::new(PlayerConfig::new(
+                StringFamily::Violin,
+                QualityTier::Standard,
+                SR,
+            ));
             player.set_humanize(0.0);
             player.set_intent(MusicalIntent {
                 dynamic: 0.88,
@@ -288,7 +302,9 @@ fn marcato_rapid_rearticulation_no_place_stick_teleport() {
                     prev_normal = t.bow_normal_force_n;
                 }
             }
-            eprintln!("{label} Violin {note_name}: max single-sample jump = {max_jump_ratio:.4} * F_max");
+            eprintln!(
+                "{label} Violin {note_name}: max single-sample jump = {max_jump_ratio:.4} * F_max"
+            );
             assert_eq!(player.diagnostics(), Diagnostics::default());
             assert!(
                 max_jump_ratio <= 0.35,
@@ -344,16 +360,29 @@ fn spiccato_cross_register_bounce_ceiling_and_tonal_clarity() {
                     }
                 }
                 assert_eq!(player.diagnostics(), Diagnostics::default());
-                assert!(touched && lifted, "{family:?} midi {midi} dyn {dynamic}: bounce failed ({touched}, {lifted})");
+                assert!(
+                    touched && lifted,
+                    "{family:?} midi {midi} dyn {dynamic}: bounce failed ({touched}, {lifted})"
+                );
                 assert!(
                     max_ratio <= 0.92,
                     "{family:?} midi {midi} dyn {dynamic}: peak normal {max_ratio:.3} * F_max > 0.92"
                 );
-                assert!(rms(&audio) > 0.002, "{family:?} midi {midi} dyn {dynamic}: too quiet");
+                assert!(
+                    rms(&audio) > 0.002,
+                    "{family:?} midi {midi} dyn {dynamic}: too quiet"
+                );
 
                 // Check clean tonal clarity on Violin A4 & E5.
-                if family == StringFamily::Violin && (midi == 69.0 || midi == 76.0) && dynamic >= 0.85 {
-                    let tone = analyze_harmonics(&audio[frames(0.015)..frames(0.14)], SR, F0Search::default());
+                if family == StringFamily::Violin
+                    && (midi == 69.0 || midi == 76.0)
+                    && dynamic >= 0.85
+                {
+                    let tone = analyze_harmonics(
+                        &audio[frames(0.015)..frames(0.14)],
+                        SR,
+                        F0Search::default(),
+                    );
                     eprintln!(
                         "Spiccato Violin midi {midi} dyn {dynamic}: max_ratio={max_ratio:.3} HNR={:.1} dB clarity={:.3}",
                         tone.hnr_db, tone.f0.clarity
@@ -370,7 +399,11 @@ fn spiccato_cross_register_bounce_ceiling_and_tonal_clarity() {
     }
 
     // Col legno battuto remains crisp and uncapped by hair compliance.
-    let mut wood = PlayerInstrument::new(PlayerConfig::new(StringFamily::Violin, QualityTier::Standard, SR));
+    let mut wood = PlayerInstrument::new(PlayerConfig::new(
+        StringFamily::Violin,
+        QualityTier::Standard,
+        SR,
+    ));
     wood.set_humanize(0.0);
     wood.set_intent(MusicalIntent {
         dynamic: 0.90,
@@ -384,7 +417,10 @@ fn spiccato_cross_register_bounce_ceiling_and_tonal_clarity() {
         wood.process(&mut l, &mut r);
         peak_wood_force = peak_wood_force.max(wood.telemetry().bow_normal_force_n);
     }
-    assert!(peak_wood_force > 2.5, "col legno battuto impact was overly damped: {peak_wood_force:.2} N");
+    assert!(
+        peak_wood_force > 2.5,
+        "col legno battuto impact was overly damped: {peak_wood_force:.2} N"
+    );
 }
 
 #[test]
@@ -403,7 +439,11 @@ fn ensemble_open_string_micro_detune_drift_jitter_and_free_rebow() {
         },
         SR,
     );
-    section.set_all_string_lanes(muz_kernels::string_instrument::StringLane::VibratoDepth, 0.0, 0);
+    section.set_all_string_lanes(
+        muz_kernels::string_instrument::StringLane::VibratoDepth,
+        0.0,
+        0,
+    );
     section.dispatch(StringEvent::NoteOn {
         midi: 76.0, // Open E5
         stroke: Stroke::Legato,
@@ -430,7 +470,13 @@ fn ensemble_open_string_micro_detune_drift_jitter_and_free_rebow() {
             },
             SR,
         );
-        solo.dispatch_to(s, StringEvent::NoteOn { midi: 76.0, stroke: Stroke::Legato });
+        solo.dispatch_to(
+            s,
+            StringEvent::NoteOn {
+                midi: 76.0,
+                stroke: Stroke::Legato,
+            },
+        );
         let mut sl = vec![0.0f32; frames(0.55)];
         let mut sr = vec![0.0f32; frames(0.55)];
         solo.process(&mut sl, &mut sr);
@@ -495,7 +541,10 @@ fn ensemble_open_string_micro_detune_drift_jitter_and_free_rebow() {
     );
     let min_t = flip_times.iter().copied().fold(f64::INFINITY, f64::min);
     let max_t = flip_times.iter().copied().fold(0.0f64, f64::max);
-    assert!(min_t >= 1.75 && max_t - min_t >= 0.35, "free-bowing flips not staggered: {flip_times:?}");
+    assert!(
+        min_t >= 1.75 && max_t - min_t >= 0.35,
+        "free-bowing flips not staggered: {flip_times:?}"
+    );
 
     // Explicit BowDirection::Down suppresses automatic free-bowing.
     let mut fixed_bow = make_kernel(&[
@@ -504,7 +553,7 @@ fn ensemble_open_string_micro_detune_drift_jitter_and_free_rebow() {
         (p::PLAYERS, 6.0),
         (p::SEED, 101.0),
     ]);
-    let fixed_ev = vec![
+    let fixed_ev = [
         (
             0,
             GestureKind::StringTechniqueSet {
@@ -533,16 +582,19 @@ fn ensemble_open_string_micro_detune_drift_jitter_and_free_rebow() {
         let from = k * step;
         let evs = if k == 0 { &fixed_ev[..] } else { &[] };
         render_kernel(&mut fixed_bow, from, from + step, 128, evs);
-        for seat in 0..6 {
+        for (seat, initial) in fixed_init.iter_mut().enumerate() {
             let s = fixed_bow.section().player(seat).telemetry().bow_speed_m_s;
             if k == 4 {
-                fixed_init[seat] = s.signum();
-            } else if k > 4 && fixed_init[seat] != 0.0 && s.signum() == -fixed_init[seat] {
+                *initial = s.signum();
+            } else if k > 4 && *initial != 0.0 && s.signum() == -*initial {
                 fixed_flips += 1;
             }
         }
     }
-    assert_eq!(fixed_flips, 0, "explicit BowDirection::Down should not auto free-rebow");
+    assert_eq!(
+        fixed_flips, 0,
+        "explicit BowDirection::Down should not auto free-rebow"
+    );
 
     // 3. Per-onset seat.late jitter: distinct delays across consecutive onsets on seat > 0.
     let mut jitter_k = make_kernel(&[
@@ -580,11 +632,19 @@ fn ensemble_open_string_micro_detune_drift_jitter_and_free_rebow() {
         let mut started = None;
         for f in 0..frames(0.08) {
             render_kernel(&mut jitter_k, t0 + f, t0 + f + 1, 1, &evs);
-            if started.is_none() && jitter_k.section().player(2).telemetry().bow_normal_force_n > 0.0 {
+            if started.is_none()
+                && jitter_k.section().player(2).telemetry().bow_normal_force_n > 0.0
+            {
                 started = Some(f);
             }
         }
-        render_kernel(&mut jitter_k, t0 + frames(0.08), t0 + frames(0.25), 128, &evs);
+        render_kernel(
+            &mut jitter_k,
+            t0 + frames(0.08),
+            t0 + frames(0.25),
+            128,
+            &evs,
+        );
         delays.push(started.expect("seat 2 never started"));
     }
     eprintln!("Seat 2 per-onset jittered delays (frames @ 50ms spread): {delays:?}");
@@ -615,7 +675,11 @@ fn ensemble_open_string_micro_detune_drift_jitter_and_free_rebow() {
     let (tl, tr) = render_kernel(&mut restored, cut, frames(2.8), 211, &onset);
     assert_eq!(hl, wl[..cut]);
     assert_eq!(hr, wr[..cut]);
-    assert_eq!(tl, wl[cut..], "restored section diverged across free-rebow/drift");
+    assert_eq!(
+        tl,
+        wl[cut..],
+        "restored section diverged across free-rebow/drift"
+    );
     assert_eq!(tr, wr[cut..], "restored section right channel diverged");
 }
 
@@ -690,7 +754,8 @@ fn pizz_note_off_latches_gain_and_mute_while_ringing() {
         assert!(before > 1e-4, "{label} pizz was silent before NoteOff");
         // Verify LANE_VOLUME=0.5 actually scaled the note both before AND after NoteOff.
         assert!(
-            ((before / full_before) - 0.5).abs() < 0.05 && ((after / full_after) - 0.5).abs() < 0.05,
+            ((before / full_before) - 0.5).abs() < 0.05
+                && ((after / full_after) - 0.5).abs() < 0.05,
             "{label} pizz note_gain did not latch 0.5 across NoteOff: before_ratio={:.3}, after_ratio={:.3}",
             before / full_before,
             after / full_after
@@ -839,7 +904,9 @@ fn con_sordino_family_masses_and_compliant_bridge_drop() {
                 "{label:14} vel={vel:.2}: plain={plain_db:.1} dBFS muted={muted_db:.1} dBFS drop={drop_db:+.2} dB | hf_drop={hf_drop:+.2} dB"
             );
             if !(1.5..=7.5).contains(&drop_db) {
-                mute_faults.push(format!("{label} vel={vel}: drop={drop_db:.2} dB (hf_drop={hf_drop:.2} dB)"));
+                mute_faults.push(format!(
+                    "{label} vel={vel}: drop={drop_db:.2} dB (hf_drop={hf_drop:.2} dB)"
+                ));
             }
         }
     }

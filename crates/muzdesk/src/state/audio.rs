@@ -1,6 +1,6 @@
 use super::*;
 use crate::audio_cache::{self, CachedAudio};
-use crate::engine::{FrozenInput, render_desk_audio};
+use crate::engine::{FrozenInput, RenderOrigin, render_desk_audio};
 use anyhow::{Result, ensure};
 use muz_graph::LiveMixOverride;
 use muz_render::{RenderRequest, SectionMode};

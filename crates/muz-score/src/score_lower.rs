@@ -708,9 +708,7 @@ pub(crate) fn place(pat: &PatternVal, pl: &Placement) -> Placed {
                     let raw = degree_midi(chord, pl.spine.key_at(at), degree, accidental, octave)
                         + shift_st;
                     let folded = match voicing.or(pl.voicing) {
-                        Some(DegreeVoicing::Window { low, high }) => {
-                            fold_to_window(raw, low, high)
-                        }
+                        Some(DegreeVoicing::Window { low, high }) => fold_to_window(raw, low, high),
                         Some(DegreeVoicing::Closest { center, low, high }) => {
                             let target = prev_center.unwrap_or(center);
                             let p = fold_closest(raw, target, low, high);

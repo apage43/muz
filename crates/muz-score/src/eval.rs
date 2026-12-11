@@ -3818,7 +3818,11 @@ impl Evaluator {
                             name: "high".to_owned(),
                         });
                     };
-                    let (low, high) = if low <= high { (low, high) } else { (high, low) };
+                    let (low, high) = if low <= high {
+                        (low, high)
+                    } else {
+                        (high, low)
+                    };
                     let spec = crate::score_lower::DegreeVoicing::Window { low, high };
                     let mut p = (*p_rc).clone();
                     for n in &mut p.notes {
@@ -4550,9 +4554,12 @@ impl Evaluator {
             }
             // Exact integer `ScoreTick` count as a plain number (for RNG seeds, hashing, etc.).
             "ticks" => match pos.first() {
-                Some(v @ Value::Num { dim, .. })
-                    if matches!(dim, DimHint::Ticks | DimHint::None) =>
-                {
+                Some(
+                    v @ Value::Num {
+                        dim: DimHint::Ticks | DimHint::None,
+                        ..
+                    },
+                ) => {
                     return Ok(Value::num(v.as_ticks().unwrap_or(0) as f64));
                 }
                 Some(Value::Num { dim, .. }) => {
