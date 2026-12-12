@@ -1,11 +1,10 @@
-//! Shared projection of a part into voice-continuous notes and timed gestures,
-//! following the same performed lowering and voice allocation as `mz render`
-//! (`muz_perform::lower_part_performed`), so every `with` modifier, per-note
-//! gesture and expression curve reaches the exporters.
+//! Editable notes use the generic performance, including local modifiers,
+//! pitch bends and allocation. Device-directed playing belongs to rendered
+//! stems. Both views use the same plan and written tone identities.
 
 use crate::InterchangeError;
-use muz_perform::{PerformedPart, lower_part_performed, seconds_to_tick};
-use muz_score::{PartPerformanceData, PartScore, ScoreEvent, TonePerformanceMeta};
+use muz_perform::{PerformancePlan, seconds_to_tick};
+use muz_score::{ScoreEvent, TonePerformanceMeta};
 use muz_types::{CANONICAL_PPQ, DefId, FormSpine, GestureKind, ScoreTick, Seconds, TempoCurve};
 use std::collections::BTreeMap;
 
@@ -56,12 +55,12 @@ pub(crate) struct TimedGesture {
 }
 
 /// Everything a part contributes to an export.
-#[derive(Debug, Default)]
-pub(crate) struct PartTimeline {
+#[derive(Debug)]
+pub(crate) struct PartTimeline<'a> {
     pub notes: Vec<PerformedNote>,
     /// Gestures in emission order (stable for equal times).
     pub gestures: Vec<TimedGesture>,
-    pub tone_meta: BTreeMap<DefId, TonePerformanceMeta>,
+    pub tone_meta: &'a BTreeMap<DefId, TonePerformanceMeta>,
 }
 
 /// Maps performed times back to canonical ticks: a time that coincides with a
@@ -148,18 +147,19 @@ pub(crate) fn seconds_at_tick(spine: &FormSpine, tick: ScoreTick) -> Seconds {
     }
 }
 
-/// Lowers a part exactly as the renderer does and projects it onto ticks.
-pub(crate) fn perform_part(
-    part: &PartScore,
-    performance: Option<&PartPerformanceData>,
-    spine: &FormSpine,
-) -> Result<PartTimeline, InterchangeError> {
-    let performed: PerformedPart =
-        lower_part_performed(part, performance, spine).map_err(|reason| {
-            InterchangeError::Perform {
-                part_id: part.part_id.clone(),
-                reason,
-            }
+/// Map the part's generic realization to editable notes on the score clock.
+pub(crate) fn perform_part<'p>(
+    plan: &'p PerformancePlan<'_>,
+    part_id: &str,
+) -> Result<PartTimeline<'p>, InterchangeError> {
+    let generic = plan.generic(part_id).expect("checked bound part");
+    let part = &generic.written().score;
+    let spine = &plan.topology().spine;
+    let performed = generic
+        .performed()
+        .map_err(|reason| InterchangeError::Perform {
+            part_id: part_id.to_owned(),
+            reason: reason.clone(),
         })?;
 
     let mut mapper = TickMapper::new(spine);
@@ -173,11 +173,9 @@ pub(crate) fn perform_part(
             }
         }
     }
-    if let Some(perf) = performance {
-        for gesture in &perf.gestures {
-            for at in gesture.ticks() {
-                mapper.add(at);
-            }
+    for gesture in &generic.written().performance.gestures {
+        for at in gesture.ticks() {
+            mapper.add(at);
         }
     }
 
@@ -237,6 +235,6 @@ pub(crate) fn perform_part(
     Ok(PartTimeline {
         notes,
         gestures,
-        tone_meta: performed.tone_meta,
+        tone_meta: &performed.tone_meta,
     })
 }

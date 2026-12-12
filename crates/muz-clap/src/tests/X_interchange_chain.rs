@@ -209,8 +209,7 @@ fn chain_nulls(rate: u32) {
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("chain.dawproject");
     let report = export_dawproject(
-        &ws.topology,
-        &ws.parts,
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
         &DawProjectOptions {
             strict: true,
             audio_stems: None,

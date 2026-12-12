@@ -6,7 +6,7 @@ use crate::compile_or_report;
 use crate::errors::compile_failed;
 use anyhow::Result;
 use muz_kernels::write_wav_stereo;
-use muz_perform::lower_part_performed;
+use muz_perform::PerformancePlan;
 use muz_render::{VocalFallback, VocalPolicy, synthesize_vocal_part};
 use muz_types::{DeviceCategory, DeviceInstanceSpec, NodeId, VoiceMode};
 use muz_workspace::{CANONICAL_VOCAL_SAMPLE_RATE, build_vocal_synth_requests, vocal_piece_frames};
@@ -21,6 +21,9 @@ pub(crate) struct VocalsCmd {
     /// Output directory for synthesized vocal WAVs (default: `<piece_root>/vocals`)
     #[arg(short, long)]
     out_dir: Option<PathBuf>,
+    /// Select one vocal track, writing <track>.wav instead of <part>.wav
+    #[arg(long)]
+    track: Option<String>,
     /// Re-synthesize all vocal phrases instead of reading the vocal cache
     #[arg(long)]
     fresh: bool,
@@ -30,55 +33,87 @@ pub(crate) struct VocalsCmd {
 pub(crate) fn run(cmd: VocalsCmd) -> Result<()> {
     println!(
         "{}",
-        run_vocals(&cmd.path, cmd.out_dir.as_deref(), cmd.fresh)?
+        run_vocals(
+            &cmd.path,
+            cmd.out_dir.as_deref(),
+            cmd.fresh,
+            cmd.track.as_deref()
+        )?
     );
     Ok(())
 }
 
-pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<String> {
+pub fn run_vocals(
+    path: &Path,
+    out_dir: Option<&Path>,
+    fresh: bool,
+    track: Option<&str>,
+) -> Result<String> {
     let ws = compile_or_report(path)?;
     let vocals_dir = out_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| ws.source.root_dir.join("vocals"));
-    std::fs::create_dir_all(&vocals_dir)?;
+    let plan = PerformancePlan::new(&ws, &ws.topology);
 
     let total_frames = vocal_piece_frames(&ws.topology, CANONICAL_VOCAL_SAMPLE_RATE);
 
     let dev_by_id: BTreeMap<NodeId, &DeviceInstanceSpec> =
         ws.topology.devices.iter().map(|d| (d.node_id, d)).collect();
-    let dev_by_part: BTreeMap<&str, &DeviceInstanceSpec> = ws
-        .topology
-        .tracks
-        .iter()
-        .filter_map(|tr| {
-            let pid = tr.part_id.as_deref()?;
-            let dev = tr
+    // Select vocal devices before touching the backend. A mix layer using
+    // another instrument must never shadow a singer on the same part.
+    let mut singers = BTreeMap::<&str, BTreeMap<&str, &DeviceInstanceSpec>>::new();
+    for tr in &ws.topology.tracks {
+        if let Some(pid) = tr.part_id.as_deref()
+            && let Some(dev) = tr
                 .instrument_node
-                .and_then(|nid| dev_by_id.get(&nid).copied())?;
-            Some((pid, dev))
-        })
-        .collect();
-
+                .and_then(|nid| dev_by_id.get(&nid).copied())
+            && dev.spec.category == DeviceCategory::VocalSynth
+            && track.is_none_or(|id| id == tr.track_id)
+        {
+            singers.entry(pid).or_default().insert(&tr.track_id, dev);
+        }
+    }
+    if let Some(id) = track
+        && singers.is_empty()
+    {
+        anyhow::bail!("no vocal track named `{id}`");
+    }
+    for (part, layers) in &singers {
+        if layers.len() > 1 {
+            let names = layers.keys().copied().collect::<Vec<_>>().join(", ");
+            anyhow::bail!(
+                "part `{part}` has several vocal tracks ({names}). Select one with --track"
+            );
+        }
+    }
+    std::fs::create_dir_all(&vocals_dir)?;
     let mut rendered_count = 0usize;
     for (part_id, part) in &ws.parts {
-        let dev = dev_by_part.get(part_id.as_str()).copied();
+        let singer = singers
+            .get(part_id.as_str())
+            .and_then(|s| s.first_key_value());
+        if track.is_some() && singer.is_none() {
+            continue;
+        }
+        let dev = singer.map(|(_, dev)| *dev);
         let is_vocal_part = matches!(part.voice_mode, VoiceMode::Vocal { .. })
             || part
                 .section_voices
                 .iter()
                 .any(|s| matches!(s.voice_mode, VoiceMode::Vocal { .. }))
-            || dev.is_some_and(|d| {
-                d.spec.type_id == "vocal.synth" || d.spec.category == DeviceCategory::VocalSynth
-            })
+            || dev.is_some()
             || !part.score.syllables.is_empty();
         if !is_vocal_part {
             continue;
         }
-        let performed =
-            lower_part_performed(&part.score, Some(&part.performance), &ws.topology.spine)
-                .map_err(|e| {
-                    compile_failed(format!("failed to perform vocal part `{part_id}`: {e}"))
-                })?;
+        let version = match singer {
+            Some((id, _)) => plan.track(id),
+            None => plan.generic(part_id),
+        }
+        .expect("compiled vocal part");
+        let performed = version.performed().map_err(|e| {
+            compile_failed(format!("failed to perform vocal part `{part_id}`: {e}"))
+        })?;
         let has_lyrics = performed.tones.iter().any(|t| !t.lyric.trim().is_empty())
             || !part.score.syllables.is_empty();
         let reqs = build_vocal_synth_requests(
@@ -105,7 +140,7 @@ pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<St
         )
         .map_err(render_error)?;
         emit_render_warnings(&warnings);
-        let wav_path = vocals_dir.join(format!("{part_id}.wav"));
+        let wav_path = vocals_dir.join(format!("{}.wav", track.unwrap_or(part_id)));
         write_wav_stereo(&wav_path, out.sample_rate, &out.left, &out.right)?;
         rendered_count += 1;
     }

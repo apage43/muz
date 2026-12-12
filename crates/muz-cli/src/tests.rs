@@ -343,7 +343,10 @@ track vocal = vox -> vocal.synth() -> [hp(110Hz)] -> master
         "unchanged vocals must keep their stems"
     );
     sing(0.25);
-    run_vocals(&piece, None, true).unwrap();
+    run_vocals(&piece, None, true, None).unwrap();
+    let selected = dir.join("selected");
+    run_vocals(&piece, Some(&selected), false, Some("vocal")).unwrap();
+    assert!(selected.join("vocal.wav").exists());
     assert_ne!(
         master_digest(),
         before,
@@ -1441,4 +1444,39 @@ fn eval_reports_every_layer_without_choosing_the_first_instrument() {
     assert_eq!(violin["string_plan"]["notes"].as_array().unwrap().len(), 2);
     assert_eq!(first["performed"]["lead"]["tones"], violin["tones"]);
     assert_ne!(first["performed"]["lead"]["gestures"], violin["gestures"]);
+}
+
+#[test]
+fn vocal_export_rejects_an_ambiguous_choice_before_creating_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("layers.mz");
+    let out = dir.path().join("vocals");
+    std::fs::write(
+        &path,
+        r#"piece layers
+meter 4/4
+tempo 120bpm
+form a:1
+part line in a : Vocal(voice = "alto", mode = Melody) {
+  score { | c5:h d5:h | }
+  lyrics "hold on"
+}
+track second = line -> vocal.synth() -> master
+track first = line -> vocal.synth() -> master
+track keys = line -> synth.studio() -> master
+"#,
+    )
+    .unwrap();
+    let err = run_vocals(&path, Some(&out), false, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("first, second") && err.contains("--track"),
+        "{err}"
+    );
+    let err = run_vocals(&path, Some(&out), false, Some("keys"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no vocal track"), "{err}");
+    assert!(!out.exists());
 }

@@ -182,10 +182,10 @@ impl DeskState {
         self.restore_freeze_cache();
     }
 
-    pub(super) fn init_audio_source(&mut self) {
+    pub(super) fn init_audio_source(&mut self, source: PreparedAudioSource) {
         self.audio_backend.bounce_cache_dir =
             muz_workspace::xdg_cache_dir().map(|dir| dir.join("bounces"));
-        self.audio_backend.source = PreparedAudioSource::new(&self.workspace, &self.topology);
+        self.audio_backend.source = source;
         self.restore_freeze_cache();
     }
 

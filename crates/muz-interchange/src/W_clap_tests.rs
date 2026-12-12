@@ -20,8 +20,12 @@ type Elements = Vec<(String, BTreeMap<String, String>)>;
 fn export(ws: &CompiledWorkspace) -> (FidelityReport, Elements) {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("x.dawproject");
-    let report =
-        export_dawproject(&ws.topology, &ws.parts, &DawProjectOptions::default(), &out).unwrap();
+    let report = export_dawproject(
+        &muz_perform::PerformancePlan::new(ws, &ws.topology),
+        &DawProjectOptions::default(),
+        &out,
+    )
+    .unwrap();
     let xml = String::from_utf8(read_entry(&out, "project.xml")).unwrap();
     (report, parse_xml(&xml))
 }

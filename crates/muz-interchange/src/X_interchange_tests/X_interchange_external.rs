@@ -33,8 +33,12 @@ fn a_vst3_looking_type_id_is_not_an_external_plugin() {
     device.spec.type_id = "vst3:0123456789abcdef".into();
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("external.dawproject");
-    let report =
-        export_dawproject(&ws.topology, &ws.parts, &DawProjectOptions::default(), &out).unwrap();
+    let report = export_dawproject(
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
+        &DawProjectOptions::default(),
+        &out,
+    )
+    .unwrap();
     let codes: Vec<_> = report
         .issues
         .iter()

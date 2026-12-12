@@ -32,7 +32,12 @@ const TRACK: &str = "\ntrack lead_trk = lead -> synth.studio () -> master @ -3dB
 fn smf_notes(ws: &CompiledWorkspace, track: &str) -> (Vec<u8>, Vec<(i64, i64, u8, f32)>) {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("take.mid");
-    export_smf(&ws.topology, &ws.parts, &out, false).unwrap();
+    export_smf(
+        &muz_perform::PerformancePlan::new(ws, &ws.topology),
+        &out,
+        false,
+    )
+    .unwrap();
     let bytes = std::fs::read(&out).unwrap();
     let smf = read_smf(&bytes).unwrap();
     let track = smf

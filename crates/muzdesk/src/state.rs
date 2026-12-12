@@ -367,7 +367,8 @@ impl std::fmt::Debug for PreparedSource {
 impl PreparedSource {
     pub fn prepare(ws: CompiledWorkspace) -> Self {
         let topology = ensure_renderable_topology(&ws);
-        let audio_source = PreparedAudioSource::new(&ws, &topology);
+        let plan = muz_perform::PerformancePlan::new(&ws, &topology);
+        let audio_source = PreparedAudioSource::new(&plan);
         let strips = build_strips_from_topology(&topology);
         let drum_tracks = detect_drum_tracks(&ws, &topology);
         let TimelineClips {
@@ -378,7 +379,7 @@ impl PreparedSource {
         let timeline_clips_by_track = index_timeline_clips(&clips, topology.tracks.len());
         let bus_groups = build_bus_groups(&topology, &strips);
         let automation_lanes = build_automation_lanes(&ws, &topology);
-        let vocals = extract_vocals(&ws, &topology);
+        let vocals = extract_vocals(&plan);
         let stamp = SourceStamp {
             files: ws.source.files.clone(),
             values: source_values_of(&strips),
@@ -1934,7 +1935,9 @@ impl DeskState {
             pick_default_source_path(&ws, project_root.as_deref(), compile_target_path.as_deref());
 
         let first_sec_span = topo.spine.sections.first().map(|s| s.span);
-        let vocals = extract_vocals(&ws, &topo);
+        let plan = muz_perform::PerformancePlan::new(&ws, &topo);
+        let audio_source = PreparedAudioSource::new(&plan);
+        let vocals = extract_vocals(&plan);
         let freeze_states: BTreeMap<String, FreezeStatus> = topo
             .tracks
             .iter()
@@ -2148,7 +2151,7 @@ impl DeskState {
                 collapsed_source_groups,
             },
         };
-        st.init_audio_source();
+        st.init_audio_source(audio_source);
         st.sync_live_bindings();
         st
     }
@@ -3487,16 +3490,12 @@ impl DeskState {
             job,
             "mz-desk-vocals",
             move |entry| {
-                let count = synthesize_workspace_vocals_offline(
-                    &ws,
-                    DEFAULT_SAMPLE_RATE,
-                    fresh,
-                    &entry.cancel,
-                )
-                .map_err(|e| e.to_string())?;
+                let plan = muz_perform::PerformancePlan::new(&ws, &topology);
+                let count = synthesize_workspace_vocals_offline(&plan, fresh, &entry.cancel)
+                    .map_err(|e| e.to_string())?;
                 Ok(SynthesizedVocals {
                     count,
-                    vocals: extract_vocals(&ws, &topology),
+                    vocals: extract_vocals(&plan),
                     engine_copy: Box::new(ws),
                 })
             },

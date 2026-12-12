@@ -11,8 +11,7 @@ fn compile(source: &str) -> CompiledWorkspace {
 fn report(ws: &CompiledWorkspace) -> FidelityReport {
     let dir = tempfile::tempdir().unwrap();
     export_dawproject(
-        &ws.topology,
-        &ws.parts,
+        &muz_perform::PerformancePlan::new(ws, &ws.topology),
         &DawProjectOptions::default(),
         &dir.path().join("x.dawproject"),
     )

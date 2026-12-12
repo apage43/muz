@@ -17,7 +17,7 @@ Every public subcommand and option matches `mz <command> --help`:
 | `mz stems <path>` | Export per-track stems (and optional `bus_<id>` bus stems) to a directory (default `<piece_root>/stems`). | `-o`/`--out-dir <dir>`, `--buses` (conflicts with `--only`), `--only <ids>` (comma-separated or repeated track/bus ids), `--section <sec#k>`, `--format wav\|wavpack\|both` (default `both`), `--allow-vocal-fallback`, `--sample-rate <8000..=384000>` (default `48000`), `--bit-depth 16\|24\|32` (default `32`), `--daemon`, `--no-daemon` |
 | `mz dawproject <path> -o <file>` | Export a `.dawproject` session bundle—or a Standard MIDI File when `<file>` ends in `.mid`/`.midi`—with a per-item fidelity report. | `-o`/`--out <file>` (required), `--strict` (exits `1` on any `Approximated` or `Dropped` issue), `--stems` (render every track and embed stems as muted audio tracks; invalid with `.mid`/`.midi`) |
 | `mz import midi <file.mid> --part <name>` | Write one track and MIDI channel of a Standard MIDI File as a `.mz` part file for a piece (prints to stdout unless `-o` is given). | `--part <name>` (required), `--piece <path>` (default `.`), `--track <n>` (0-based; default: only track with notes), `--channel <1..=16>` (default: only channel with notes), `-o`/`--out <path>` (never overwrites an existing file) |
-| `mz vocals <path>` | Synthesize or warm cached vocal parts to WAV (default `<piece_root>/vocals`) via the configured JSON-stdio backend (`scripts/mz_vocal_worker.py`). | `-o`/`--out-dir <dir>`, `--fresh` |
+| `mz vocals <path>` | Synthesize or warm cached vocal parts to WAV (default `<piece_root>/vocals`) via the configured JSON-stdio backend (`scripts/mz_vocal_worker.py`). | `--track <id>`, `-o`/`--out-dir <dir>`, `--fresh` |
 | `mz devices list` | List all 42 built-in devices with categories, I/O layouts, and parameter names. | `--json` |
 | `mz devices inspect <alias_or_path>` | Inspect a built-in device ID or an external CLAP/VST3 plugin alias or path. | `--json`, `--daemon`, `--no-daemon` |
 | `mz devices state <alias_or_path> -o <file>` | Load an external CLAP/VST3 plugin headlessly and write its saved state (`clap.state` or VST3 `MZV3` frame) for a project `state = "..."` file. | `-o`/`--out <file>` (required), `--class <id>`, `--load <file>` (load and re-save through the plugin) |
@@ -132,6 +132,10 @@ Diagnostics print as `error[CODE]: message` or `warning[CODE]: message`, followe
 
 An external vocal backend renders a track one phrase at a time at 48 kHz. A phrase ends at a rest of at least `phrase_gap_s` (default `0.5 s`). A phrase longer than 22 s splits at its longest rest of at least 50 ms that keeps the first half within the limit (ties break to the latest rest; without such a rest, the cut falls at the latest note that fits). Slurs and hyphenated words are never split.
 
+By default `mz vocals` writes one WAV per part. If two vocal tracks play the same part, select one with `mz vocals piece.mz --track lead_double`. The file is then named `lead_double.wav`. An instrumental layer on the part has no effect on that choice. An unrouted vocal part uses the generic performance.
+
+Desk reads the syllables from the written score. It follows the active notes of each audible track using that track's performance and builds phrase requests with that singer's settings. The same chord can have fewer active notes on a rolling bow than on a keyboard.
+
 `mz vocals`, `mz render`, `mz stems`, `mz check --audio`, and `mz desk` share one request builder, one resolution order, and one phrase cache:
 
 - **Backend resolution:** `$MZ_VOCAL_BACKEND` -> `$MZ_VOCAL_CONFIG` (if it declares `default_backend` or `backends`) -> `<piece_root>/vocals.json` -> `$XDG_CONFIG_HOME/mz/vocals.json` (`~/.config/mz/vocals.json`) -> built-in formant voice when no backend is configured. Relative command paths in `vocals.json` resolve against the directory containing that file.
@@ -204,6 +208,8 @@ A dash (`null` in JSON) means there is no comparable finite value. Assertions, d
 ## 6. Session Interchange (`DAWProject`, SMF, `mz import midi`, & `Muz2.clap`)
 
 ### DAWProject & Standard MIDI Export (`mz dawproject`)
+
+Editable notes in both formats use the generic performance, including timing and velocity changes from `with`. Two tracks playing the same part get the same editable notes. Bow choices, string-specific releases and individual string control movements belong to the instrument performance. Use `--stems` on a DAWProject export to keep each track's rendered version alongside the editable notes.
 
 `mz dawproject <path> -o <file>` is export-only (there is no DAWProject import). Export is not full fidelity across all `.mz` constructs; instead, every item is audited and every loss is reported as a `FidelityIssue` graded `Exact`, `Approximated`, or `Dropped`:
 

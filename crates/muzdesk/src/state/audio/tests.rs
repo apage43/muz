@@ -761,7 +761,7 @@ fn provenance_relocates_memoized_inline_notes_when_lines_move() {
     let first = session.compile_target(&piece.target).unwrap();
     let locations = |workspace: &CompiledWorkspace| {
         let topology = ensure_renderable_topology(workspace);
-        provenance_index(workspace, &topology)[0]
+        provenance_index(&muz_perform::PerformancePlan::new(workspace, &topology))[0]
             .notes
             .iter()
             .map(|note| note.location.line)

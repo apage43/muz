@@ -232,8 +232,7 @@ fn strict_dawproject_bundle_for_multi_track_piece() {
     // glides the host's automated drive values (the live policy) where the
     // render applies automation exactly.
     let Err(InterchangeError::StrictFidelityRejected(rejected)) = export_dawproject(
-        &ws.topology,
-        &ws.parts,
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
         &DawProjectOptions {
             strict: true,
             audio_stems: Some(&stems),
@@ -256,8 +255,7 @@ fn strict_dawproject_bundle_for_multi_track_piece() {
     );
     assert!(!out.exists());
     let report = export_dawproject(
-        &ws.topology,
-        &ws.parts,
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
         &DawProjectOptions {
             strict: false,
             audio_stems: Some(&stems),
@@ -390,8 +388,7 @@ fn strict_dawproject_bundle_for_multi_track_piece() {
     // Reproducible bytes.
     let again = dir.path().join("again.dawproject");
     export_dawproject(
-        &ws.topology,
-        &ws.parts,
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
         &DawProjectOptions {
             strict: false,
             audio_stems: Some(&stems),
@@ -432,8 +429,7 @@ fn strict_dawproject_rejects_genuine_losses_without_writing() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("lossy.dawproject");
     let Err(InterchangeError::StrictFidelityRejected(rejected)) = export_dawproject(
-        &ws.topology,
-        &ws.parts,
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
         &DawProjectOptions {
             strict: true,
             audio_stems: None,
@@ -456,8 +452,12 @@ fn strict_dawproject_rejects_genuine_losses_without_writing() {
     assert!(has("edge.sidechain", FidelitySeverity::Dropped));
     assert!(has("transport.tempo_ramp", FidelitySeverity::Approximated));
 
-    let report =
-        export_dawproject(&ws.topology, &ws.parts, &DawProjectOptions::default(), &out).unwrap();
+    let report = export_dawproject(
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
+        &DawProjectOptions::default(),
+        &out,
+    )
+    .unwrap();
     assert_eq!(report, rejected);
     parse_xml(&String::from_utf8(read_entry(&out, "project.xml")).unwrap());
 }
@@ -486,7 +486,7 @@ fn voicing(id: u64, beat: i64, tones: Vec<ToneAtom>) -> ScoreEvent {
     }
 }
 
-fn bare_session(events: Vec<ScoreEvent>) -> (SessionTopology, muz_score::CompiledParts) {
+fn bare_session(events: Vec<ScoreEvent>) -> (SessionTopology, CompiledWorkspace) {
     let topology = SessionTopology {
         piece_name: "bare".into(),
         spine: FormSpine {
@@ -510,13 +510,14 @@ fn bare_session(events: Vec<ScoreEvent>) -> (SessionTopology, muz_score::Compile
         events,
         syllables: Vec::new(),
     };
-    (
-        topology,
-        BTreeMap::from([(
-            "keys".to_owned(),
-            muz_score::CompiledPart::from_score(part, muz_types::VoiceMode::Poly).into(),
-        )]),
-    )
+    let mut ws =
+        compile_source_str("bare.mz", "piece bare\nmeter 4/4\ntempo 120bpm\nform a:1\n").unwrap();
+    ws.parts.insert(
+        "keys".into(),
+        muz_score::CompiledPart::from_score(part, muz_types::VoiceMode::Poly).into(),
+    );
+    ws.topology = topology.clone().into();
+    (topology, ws)
 }
 
 /// `(tick, is_on, key)` for every note message in a track.
@@ -538,15 +539,17 @@ fn note_messages(smf: &Smf<'_>, track: usize) -> Vec<(u32, bool, u8)> {
 
 #[test]
 fn smf_flags_chord_glides_and_strict_rejects_them() {
-    let (topology, parts) = bare_session(vec![
+    let (topology, ws) = bare_session(vec![
         voicing(10, 0, vec![tone(1, 60., None), tone(2, 64., None)]),
         voicing(11, 1, vec![tone(3, 62., Some(1)), tone(4, 65., Some(2))]),
     ]);
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("glide.mid");
-    let Err(InterchangeError::StrictFidelityRejected(report)) =
-        export_smf(&topology, &parts, &out, true)
-    else {
+    let Err(InterchangeError::StrictFidelityRejected(report)) = export_smf(
+        &muz_perform::PerformancePlan::new(&ws, &topology),
+        &out,
+        true,
+    ) else {
         panic!("strict export must reject glides");
     };
     assert!(!out.exists());
@@ -554,7 +557,15 @@ fn smf_flags_chord_glides_and_strict_rejects_them() {
     assert_eq!(report.issues[0].code, "note.tie_glide");
     assert_eq!(report.issues[0].severity, FidelitySeverity::Approximated);
 
-    assert_eq!(export_smf(&topology, &parts, &out, false).unwrap(), report);
+    assert_eq!(
+        export_smf(
+            &muz_perform::PerformancePlan::new(&ws, &topology),
+            &out,
+            false
+        )
+        .unwrap(),
+        report
+    );
     let bytes = std::fs::read(&out).unwrap();
     let smf = Smf::parse(&bytes).unwrap();
     assert_eq!(smf.header.format, Format::Parallel);
@@ -591,14 +602,18 @@ fn smf_strict_accepts_lossless_scores_and_reports_microtones_and_graphs() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("plain.mid");
     // A same-pitch tie is a plain sustain.
-    let (topology, parts) = bare_session(vec![
+    let (topology, ws) = bare_session(vec![
         voicing(10, 0, vec![tone(1, 60., None)]),
         voicing(11, 1, vec![tone(2, 60., Some(1))]),
     ]);
     assert!(
-        export_smf(&topology, &parts, &out, true)
-            .unwrap()
-            .passes_strict()
+        export_smf(
+            &muz_perform::PerformancePlan::new(&ws, &topology),
+            &out,
+            true
+        )
+        .unwrap()
+        .passes_strict()
     );
     let bytes = std::fs::read(&out).unwrap();
     assert_eq!(
@@ -608,7 +623,7 @@ fn smf_strict_accepts_lossless_scores_and_reports_microtones_and_graphs() {
 
     let (_, microtonal) = bare_session(vec![voicing(10, 0, vec![tone(1, 60.5, None)])]);
     assert!(matches!(
-        export_smf(&topology, &microtonal,  &out, true),
+        export_smf(&muz_perform::PerformancePlan::new(&microtonal, &topology),  &out, true),
         Err(InterchangeError::StrictFidelityRejected(r))
             if r.issues.iter().any(|i| i.code == "note.microtonal")
     ));
@@ -616,7 +631,12 @@ fn smf_strict_accepts_lossless_scores_and_reports_microtones_and_graphs() {
     assert_eq!(std::fs::read(&out).unwrap(), bytes);
 
     let ws = band();
-    let report = export_smf(&ws.topology, &ws.parts, &out, false).unwrap();
+    let report = export_smf(
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
+        &out,
+        false,
+    )
+    .unwrap();
     // The glides are performance losses; the graph is outside the format.
     assert!(!report.passes_strict());
     assert!(report.issues.iter().any(|i| i.code == "note.tie_glide"));
@@ -641,7 +661,7 @@ fn interrupted_glides_continue_from_the_reached_pitch() {
     ];
     let ScoreEvent::Voicing { at, .. } = &mut events[2];
     *at = ScoreTick(BEAT + BEAT / 4);
-    let (mut topology, parts) = bare_session(events);
+    let (mut topology, ws) = bare_session(events);
     topology.tracks.push(TrackBinding {
         track_id: "keys_trk".into(),
         part_id: Some("keys".into()),
@@ -656,8 +676,7 @@ fn interrupted_glides_continue_from_the_reached_pitch() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("glide.dawproject");
     export_dawproject(
-        &topology,
-        &parts,
+        &muz_perform::PerformancePlan::new(&ws, &topology),
         &DawProjectOptions {
             strict: true,
             audio_stems: None,

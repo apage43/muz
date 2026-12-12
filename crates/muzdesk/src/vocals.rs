@@ -5,10 +5,11 @@
 //! - Vocal synthesis backend / cache status inspection and background synthesis requests.
 
 use crate::engine::{DEFAULT_SAMPLE_RATE, build_vocal_synth_requests_for_track};
+#[cfg(test)]
 use muz_perform::lower_part_performed;
 use muz_plugins::vocal_runner::{VocalBackend, VocalCache, plan_vocal_phrases_for_piece};
-use muz_score::{CompiledWorkspace, ScoreEvent, resolve_pitch};
-use muz_types::{DeviceCategory, NodeId, ScoreTick, SessionTopology, VocalMode, VoiceMode};
+use muz_score::{ScoreEvent, resolve_pitch};
+use muz_types::{DeviceCategory, NodeId, ScoreTick, VocalMode, VoiceMode};
 use std::collections::BTreeMap;
 
 /// Maximum characters displayed in the top-bar live lyric readout (matches v1).
@@ -197,7 +198,9 @@ fn vocal_mode_label(mode: VocalMode) -> &'static str {
 
 /// Extract vocal track metadata, breath-delimited phrases, inline syllable labels, and
 /// cache status from a compiled workspace & session topology.
-pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVocals {
+pub fn extract_vocals(plan: &muz_perform::PerformancePlan<'_>) -> DeskVocals {
+    let ws = plan.workspace();
+    let topo = plan.topology();
     let resolution = VocalBackend::resolve_for_piece(Some(&ws.source.root_dir));
     let (has_external_backend, backend_label) = match &resolution.backend {
         VocalBackend::Builtin => (false, "Builtin formant".to_owned()),
@@ -318,7 +321,8 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
         //    external phrases are present on disk).
         let mut phrases: Vec<DeskVocalPhrase> = Vec::new();
         if is_vocal_device
-            && let Ok(performed) = lower_part_performed(&part.score, Some(perf), &topo.spine)
+            && let Some(version) = plan.track(&tr.track_id)
+            && let Ok(performed) = version.performed()
             && let Ok(reqs) = build_vocal_synth_requests_for_track(
                 ws,
                 part_id,
@@ -501,7 +505,7 @@ part lead_vox in chorus : Vocal(voice = "tenor_bright", mode = Melody) {
 track vocal = lead_vox -> vocal.synth() -> master
 "#;
         let ws = muz_score::compile_source_str("desk_multi_voice.mz", src).unwrap();
-        let extracted = extract_vocals(&ws, &ws.topology);
+        let extracted = extract_vocals(&muz_perform::PerformancePlan::new(&ws, &ws.topology));
         assert_eq!(extracted.tracks.len(), 1);
         assert_eq!(extracted.tracks[0].voice, "alto_warm, tenor_bright");
     }
@@ -517,7 +521,7 @@ track vocal = lead_vox -> vocal.synth() -> master
         let ws = muz_score::compile_target(&piece_dir.join("piece.mz")).unwrap();
 
         // 1. Before synthesis: desk discovers piece-local backend and sees uncached phrases.
-        let before = extract_vocals(&ws, &ws.topology);
+        let before = extract_vocals(&muz_perform::PerformancePlan::new(&ws, &ws.topology));
         assert!(before.has_external_backend);
         assert_eq!(before.backend_label, "worker.sh");
         assert!(before.total_phrases() >= 1);
@@ -560,7 +564,7 @@ track vocal = lead_vox -> vocal.synth() -> master
         assert_eq!(out.source, muz_plugins::VocalSource::ExternalBackend);
 
         // 3. Now desk inspects the exact same piece with NO env overrides: 100% cache hit!
-        let after = extract_vocals(&ws, &ws.topology);
+        let after = extract_vocals(&muz_perform::PerformancePlan::new(&ws, &ws.topology));
         assert!(after.has_external_backend);
         assert_eq!(after.missing_phrases(), 0);
         assert_eq!(after.tracks[0].cached_count(), after.total_phrases());

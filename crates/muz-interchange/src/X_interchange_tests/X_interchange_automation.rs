@@ -47,8 +47,7 @@ fn smoothed_paths(path: &str, param: u16, at: i64, value: f32) -> Vec<String> {
         });
     let dir = tempfile::tempdir().unwrap();
     let report = export_dawproject(
-        &ws.topology,
-        &ws.parts,
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
         &DawProjectOptions::default(),
         &dir.path().join("automated.dawproject"),
     )

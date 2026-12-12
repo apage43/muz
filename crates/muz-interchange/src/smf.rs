@@ -515,12 +515,13 @@ fn write_gestures(
 /// Exports the performed timeline as a format-1 SMF at [`SMF_TICKS_PER_BEAT`].
 /// With `strict`, any non-`Exact` record rejects the export before writing.
 pub fn export_smf(
-    topology: &SessionTopology,
-    parts: &muz_score::CompiledParts,
+    plan: &muz_perform::PerformancePlan<'_>,
     out_mid_path: &Path,
     strict: bool,
 ) -> Result<FidelityReport, InterchangeError> {
     let mut report = FidelityReport::default();
+    let topology = plan.topology();
+    let parts = &plan.workspace().parts;
     report_graph(topology, &mut report);
     let spine = &topology.spine;
 
@@ -583,7 +584,7 @@ pub fn export_smf(
             notes,
             gestures,
             tone_meta,
-        } = perform_part(&part.score, Some(&part.performance), spine)?;
+        } = perform_part(plan, part_id)?;
         let sounding: BTreeSet<_> = notes
             .iter()
             .flat_map(|n| n.segments.iter().map(|s| s.tone_id))

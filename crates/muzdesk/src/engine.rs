@@ -23,7 +23,9 @@ use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use muz_graph::{AuditionCache, GraphError, GraphExecutor, LiveMixOverride, WorkerSetup};
 use muz_kernels::GainKernel;
-use muz_perform::{GestureSchedule, PerformedTone, lower_part_performed};
+#[cfg(test)]
+use muz_perform::lower_part_performed;
+use muz_perform::{GestureSchedule, PerformedTone};
 use muz_proto::{ShmTelemetrySnapshot, VocalSynthRequest};
 pub use muz_render::ensure_renderable_topology;
 use muz_render::{
@@ -261,14 +263,14 @@ pub(crate) fn build_vocal_synth_requests_for_track(
 /// disk `VocalCache` so reloading the audio engine and CLI renders share the exact
 /// synthesized audio immediately).
 pub fn synthesize_workspace_vocals_offline(
-    ws: &CompiledWorkspace,
-    _sample_rate: u32,
+    plan: &muz_perform::PerformancePlan<'_>,
     fresh: bool,
     cancel: &AtomicBool,
 ) -> Result<usize> {
-    let topo = ensure_renderable_topology(ws);
+    let ws = plan.workspace();
+    let topo = plan.topology();
     let dev_by_id: BTreeMap<NodeId, _> = topo.devices.iter().map(|d| (d.node_id, d)).collect();
-    let total_frames = vocal_piece_frames(&topo, CANONICAL_VOCAL_SAMPLE_RATE);
+    let total_frames = vocal_piece_frames(topo, CANONICAL_VOCAL_SAMPLE_RATE);
     let mut synthesized_tracks = 0usize;
     for tr in &topo.tracks {
         ensure_render_running(cancel)?;
@@ -284,11 +286,12 @@ pub fn synthesize_workspace_vocals_offline(
         let Some(part_id) = tr.part_id.as_deref() else {
             continue;
         };
-        let Some(part) = ws.parts.get(part_id) else {
+        let Some(version) = plan.track(&tr.track_id) else {
             continue;
         };
-        let perf = Some(&part.performance);
-        let performed = lower_part_performed(&part.score, perf, &topo.spine)
+        let part = version.written();
+        let performed = version
+            .performed()
             .map_err(|e| anyhow::anyhow!("vocal lower failed for `{part_id}`: {e}"))?;
         let reqs = build_vocal_synth_requests(
             ws,

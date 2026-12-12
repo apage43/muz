@@ -39,7 +39,12 @@ track keys_trk = keys -> synth.studio () -> master @ -3dB
     );
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("cc.mid");
-    let report = export_smf(&ws.topology, &ws.parts, &out, false).unwrap();
+    let report = export_smf(
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
+        &out,
+        false,
+    )
+    .unwrap();
     let codes: Vec<_> = report.non_exact().iter().map(|i| i.code.as_str()).collect();
     assert_eq!(codes, ["gesture.cc_quantized", "gesture.cc_reserved"]);
     let import = read_smf_file(&out).unwrap();
@@ -188,8 +193,12 @@ fn dawproject_notes_follow_the_performed_timeline() {
     let ws = compile(PERFORMED);
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("performed.dawproject");
-    let report =
-        export_dawproject(&ws.topology, &ws.parts, &DawProjectOptions::default(), &out).unwrap();
+    let report = export_dawproject(
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
+        &DawProjectOptions::default(),
+        &out,
+    )
+    .unwrap();
     // Everything is exact, the pad's pedal and vibrato included: Muz2.clap
     // hands the native synth the same controller and bend gestures.
     assert!(report.passes_strict(), "{report:?}");
@@ -235,7 +244,12 @@ fn dawproject_carries_pedal_and_vibrato_gestures() {
     let ws = compile(PERFORMED);
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("gestures.dawproject");
-    export_dawproject(&ws.topology, &ws.parts, &DawProjectOptions::default(), &out).unwrap();
+    export_dawproject(
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
+        &DawProjectOptions::default(),
+        &out,
+    )
+    .unwrap();
     let elements = project(&out);
     let pad = track_lane_elements(&elements, "pad_trk");
     let performed = lower_part_performed(
@@ -293,7 +307,12 @@ fn smf_notes_and_gestures_follow_the_performed_timeline() {
     let ws = compile(PERFORMED);
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("performed.mid");
-    let report = export_smf(&ws.topology, &ws.parts, &out, false).unwrap();
+    let report = export_smf(
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
+        &out,
+        false,
+    )
+    .unwrap();
     // Neither quantisation nor velocity resolution loses anything here.
     assert!(
         report.issues.iter().all(|i| !matches!(
@@ -420,11 +439,14 @@ track keys_trk = keys -> synth.studio () -> master @ -3dB
     for name in ["ks.dawproject", "ks.mid"] {
         let out = dir.path().join(name);
         let result = if name.ends_with(".mid") {
-            export_smf(&ws.topology, &ws.parts, &out, true)
+            export_smf(
+                &muz_perform::PerformancePlan::new(&ws, &ws.topology),
+                &out,
+                true,
+            )
         } else {
             export_dawproject(
-                &ws.topology,
-                &ws.parts,
+                &muz_perform::PerformancePlan::new(&ws, &ws.topology),
                 &DawProjectOptions {
                     strict: true,
                     audio_stems: None,
@@ -455,7 +477,12 @@ fn smf_strict_is_satisfiable_and_the_graph_is_listed_outside_the_format() {
 
     // Only a master bus: nothing to report at all.
     let empty = compile("piece empty\nmeter 4/4\ntempo 120bpm\nkey C major\nform a:2\n");
-    let report = export_smf(&empty.topology, &empty.parts, &out, true).unwrap();
+    let report = export_smf(
+        &muz_perform::PerformancePlan::new(&empty, &empty.topology),
+        &out,
+        true,
+    )
+    .unwrap();
     assert!(
         report.issues.is_empty() && report.outside_format.is_empty(),
         "{report:?}"
@@ -487,7 +514,12 @@ track keys_trk = keys -> synth.studio () -> master @ -3dB
 track perc_trk = perc -> synth.studio () -> [reverb()] -> master @ -6dB
 "#,
     );
-    let report = export_smf(&ws.topology, &ws.parts, &out, true).unwrap();
+    let report = export_smf(
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
+        &out,
+        true,
+    )
+    .unwrap();
     assert!(report.passes_strict(), "{report:?}");
     let outside = |code: &str, path: &str| {
         report
@@ -675,8 +707,7 @@ fn dawproject_pans_once_and_exports_aux_sends() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("routed.dawproject");
     let report = export_dawproject(
-        &ws.topology,
-        &ws.parts,
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
         &DawProjectOptions {
             strict: true,
             audio_stems: None,
@@ -742,8 +773,12 @@ track bass_trk = bass -> synth.studio () -> [vst3("/nonexistent/FakeFx.vst3", {}
     );
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("ext.dawproject");
-    let report =
-        export_dawproject(&ws.topology, &ws.parts, &DawProjectOptions::default(), &out).unwrap();
+    let report = export_dawproject(
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
+        &DawProjectOptions::default(),
+        &out,
+    )
+    .unwrap();
     let non_exact: Vec<_> = report
         .non_exact()
         .into_iter()
@@ -797,8 +832,7 @@ fn external_plugin_state_and_native_parameters_travel() {
     }));
     let out = dir.path().join("state.dawproject");
     let report = export_dawproject(
-        &ws.topology,
-        &ws.parts,
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
         &DawProjectOptions {
             strict: true,
             audio_stems: None,
@@ -834,8 +868,7 @@ fn external_plugin_state_and_native_parameters_travel() {
     // A missing state file is a reported loss, not a silent default.
     std::fs::remove_file(&state_file).unwrap();
     let Err(InterchangeError::StrictFidelityRejected(report)) = export_dawproject(
-        &ws.topology,
-        &ws.parts,
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
         &DawProjectOptions {
             strict: true,
             audio_stems: None,
@@ -887,8 +920,7 @@ fn dawproject_embeds_stems_and_multi_point_automation() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("stems.dawproject");
     export_dawproject(
-        &ws.topology,
-        &ws.parts,
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
         &DawProjectOptions {
             strict: false,
             audio_stems: Some(&stems),
@@ -922,4 +954,57 @@ fn dawproject_embeds_stems_and_multi_point_automation() {
             point("4", "2400", "hold"),
         ]
     );
+}
+
+#[test]
+fn both_editable_formats_use_one_generic_performance_across_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    for tracks in [
+        [
+            "track keys = lead -> synth.studio() -> master",
+            "track bow = lead -> synth.string_instrument() -> master",
+        ],
+        [
+            "track bow = lead -> synth.string_instrument() -> master",
+            "track keys = lead -> synth.studio() -> master",
+        ],
+    ] {
+        let ws = compile(&format!(
+            "piece layers\nmeter 4/4\ntempo 120bpm\nform a:1\npart lead in a : Poly {{\n score {{ | [g3 d4 a4]:h e5:h | }}\n with strum(down 10ms)\n}}\n{}\n",
+            tracks.join("\n")
+        ));
+        let plan = muz_perform::PerformancePlan::new(&ws, &ws.topology);
+        let midi = dir.path().join("layers.mid");
+        let daw = dir.path().join("layers.dawproject");
+        export_smf(&plan, &midi, false).unwrap();
+        export_dawproject(&plan, &DawProjectOptions::default(), &daw).unwrap();
+        assert_eq!(plan.lowering_count(), 1);
+        let smf = read_smf_file(&midi).unwrap();
+        let xml = project(&daw);
+        let generic = plan.generic("lead").unwrap().performed().unwrap().tones[0]
+            .release
+            .0;
+        let bowed = plan.track("bow").unwrap().performed().unwrap().tones[0]
+            .release
+            .0;
+        assert!(bowed < generic);
+        for id in ["keys", "bow"] {
+            let track = smf
+                .tracks
+                .iter()
+                .find(|t| t.name.as_deref() == Some(id))
+                .unwrap();
+            let end = track.notes.iter().map(|n| n.end).min().unwrap();
+            assert!((seconds_at_tick(&ws.topology.spine, end).0 - generic).abs() < 1.0 / 48000.0);
+            let end = track_lane_elements(&xml, id)
+                .into_iter()
+                .filter(|(n, _)| n == "Note")
+                .map(|(_, a)| {
+                    a["time"].parse::<f64>().unwrap() + a["duration"].parse::<f64>().unwrap()
+                })
+                .min_by(f64::total_cmp)
+                .unwrap();
+            assert!((beats_to_seconds(&ws.topology.spine, end) - generic).abs() < 2e-6);
+        }
+    }
 }

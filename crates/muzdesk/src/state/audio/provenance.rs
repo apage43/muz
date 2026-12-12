@@ -16,10 +16,10 @@ pub(in crate::state) struct PreparedAudioSource {
 }
 
 impl PreparedAudioSource {
-    pub(in crate::state) fn new(ws: &CompiledWorkspace, topology: &SessionTopology) -> Self {
+    pub(in crate::state) fn new(plan: &muz_perform::PerformancePlan<'_>) -> Self {
         Self {
-            key: audio_cache::workspace_key(ws),
-            provenance: provenance_index(ws, topology),
+            key: audio_cache::workspace_key(plan.workspace()),
+            provenance: provenance_index(plan),
         }
     }
 }
@@ -65,10 +65,9 @@ fn locate_note(
     })
 }
 
-pub(super) fn provenance_index(
-    ws: &CompiledWorkspace,
-    topo: &SessionTopology,
-) -> Vec<TrackProvenance> {
+pub(super) fn provenance_index(plan: &muz_perform::PerformancePlan<'_>) -> Vec<TrackProvenance> {
+    let ws = plan.workspace();
+    let topo = plan.topology();
     let line_starts = ws
         .source
         .files
@@ -81,16 +80,12 @@ pub(super) fn provenance_index(
     topo.tracks
         .iter()
         .map(|track| {
-            let Some(part_id) = &track.part_id else {
+            let Some(realization) = plan.track(&track.track_id) else {
                 return TrackProvenance::default();
             };
-            let Some(part) = ws.parts.get(part_id) else {
-                return TrackProvenance::default();
-            };
+            let part = realization.written();
             let perf = &part.performance;
-            let Ok(performed) =
-                muz_perform::lower_part_performed(&part.score, Some(perf), &topo.spine)
-            else {
+            let Ok(performed) = realization.performed() else {
                 return TrackProvenance::default();
             };
             let declarations: BTreeMap<_, _> = perf
@@ -253,5 +248,36 @@ impl DeskState {
         let exact_changed = self.provenance_exact != exact;
         self.provenance_exact = exact;
         lines_changed || exact_changed
+    }
+}
+
+#[test]
+fn rolled_stops_leave_the_active_source_before_the_synth_releases() {
+    let ws = muz_score::compile_source_str(
+        "layers.mz",
+        r#"piece layers
+meter 4/4
+tempo 120bpm
+form a:1
+part lead in a : Poly {
+ score { | [g3 d4 a4]:h e5:h | }
+ with strum(down 10ms)
+}
+track keys = lead -> synth.studio() -> master
+track bow = lead -> synth.string_instrument() -> master
+"#,
+    )
+    .unwrap();
+    let plan = muz_perform::PerformancePlan::new(&ws, &ws.topology);
+    let index = provenance_index(&plan);
+    assert_eq!(plan.lowering_count(), 2);
+    for (tr, row) in ws.topology.tracks.iter().zip(&index) {
+        let active = row
+            .notes
+            .iter()
+            .filter(|n| n.start <= 0.1 && n.end > 0.1)
+            .count();
+        assert_eq!(active, if tr.track_id == "bow" { 2 } else { 3 });
+        assert!(row.notes.iter().all(|n| n.location.exact_tone));
     }
 }

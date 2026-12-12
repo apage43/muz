@@ -339,8 +339,12 @@ fn replay(
         strict,
         ..DawProjectOptions::default()
     };
-    let report = export_dawproject(&ws.topology, &ws.parts, &options, &archive)
-        .expect("the export is written");
+    let report = export_dawproject(
+        &muz_perform::PerformancePlan::new(ws, &ws.topology),
+        &options,
+        &archive,
+    )
+    .expect("the export is written");
     let losses = report
         .non_exact()
         .iter()

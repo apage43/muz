@@ -41,7 +41,7 @@ pub(crate) fn run(cmd: DawprojectCmd) -> Result<()> {
 
 pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -> Result<String> {
     let ws = compile_or_report(path)?;
-    let topo = ensure_renderable_topology(&ws);
+    let plan = muz_perform::PerformancePlan::owned(&ws, ensure_renderable_topology(&ws));
     if let Some(parent) = out.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -54,7 +54,7 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
         ));
     }
     let res = if is_smf {
-        export_smf(&topo, &ws.parts, out, strict)
+        export_smf(&plan, out, strict)
     } else {
         let mut audio_stems = BTreeMap::new();
         if with_stems {
@@ -63,13 +63,8 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
                 fallback: VocalFallback::Error,
                 ..Default::default()
             };
-            let mut prepared = prepare_render(
-                muz_perform::PerformancePlan::new(&ws, &topo),
-                vocals,
-                true,
-                false,
-                DEFAULT_SAMPLE_RATE,
-            )?;
+            let mut prepared =
+                prepare_render(plan.clone(), vocals, true, false, DEFAULT_SAMPLE_RATE)?;
             let output = prepared
                 .render(&RenderRequest::full().stems(Selection::All))
                 .map_err(render_error)?;
@@ -85,7 +80,7 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
             strict,
             audio_stems: Some(&audio_stems),
         };
-        export_dawproject(&topo, &ws.parts, &options, out)
+        export_dawproject(&plan, &options, out)
     };
 
     let print_issue = |issue: &muz_types::FidelityIssue| {
@@ -108,7 +103,7 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
             }
             Ok(format!(
                 "exported `{}` -> {} (strict={}, {} non-exact fidelity issue(s), {} outside the format)",
-                topo.piece_name,
+                plan.topology().piece_name,
                 out.display(),
                 strict,
                 non_exact.len(),

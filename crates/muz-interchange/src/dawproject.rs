@@ -803,7 +803,12 @@ impl<'a> Builder<'a> {
 
     /// The clip content of one part: its notes (with per-note pitch, gain and
     /// expression timelines) and its controller and pitch-bend gestures.
-    fn clip_content(&mut self, timeline: &PartTimeline, part_id: &str, target: ClipTarget) -> El {
+    fn clip_content(
+        &mut self,
+        timeline: &PartTimeline<'_>,
+        part_id: &str,
+        target: ClipTarget,
+    ) -> El {
         let notes = self.note_elements(timeline, part_id, target);
         let gestures = self.gesture_lanes(timeline, part_id, target);
         if gestures.is_empty() {
@@ -815,7 +820,12 @@ impl<'a> Builder<'a> {
         lanes
     }
 
-    fn note_elements(&mut self, timeline: &PartTimeline, part_id: &str, target: ClipTarget) -> El {
+    fn note_elements(
+        &mut self,
+        timeline: &PartTimeline<'_>,
+        part_id: &str,
+        target: ClipTarget,
+    ) -> El {
         let spine = &self.topology.spine;
         let mut list = El::new("Notes").attr("id", self.ids.next());
         for note in &timeline.notes {
@@ -990,7 +1000,7 @@ impl<'a> Builder<'a> {
     /// renderer sends them.
     fn gesture_lanes(
         &mut self,
-        timeline: &PartTimeline,
+        timeline: &PartTimeline<'_>,
         part_id: &str,
         target: ClipTarget,
     ) -> Vec<El> {
@@ -1496,10 +1506,11 @@ fn stem_file_name(track_id: &str, used: &mut BTreeSet<String>) -> String {
 }
 
 fn build<'a>(
-    topology: &SessionTopology,
-    parts: &muz_score::CompiledParts,
+    plan: &muz_perform::PerformancePlan<'_>,
     audio_stems: &'a Stems,
 ) -> Result<Bundle<'a>, InterchangeError> {
+    let topology = plan.topology();
+    let parts = &plan.workspace().parts;
     let mut builder = Builder::new(topology);
     let channels = builder.plan_channels();
 
@@ -1533,7 +1544,7 @@ fn build<'a>(
         if !part.score.syllables.is_empty() {
             builder.report.dropped("note.lyrics", part_id);
         }
-        let timeline = perform_part(&part.score, Some(&part.performance), &topology.spine)?;
+        let timeline = perform_part(plan, part_id)?;
         if !timeline.notes.is_empty() || !timeline.gestures.is_empty() {
             let instrument = spec.devices.first().and_then(|n| builder.devices.get(n));
             let target = ClipTarget::of(instrument.copied());
@@ -1690,14 +1701,13 @@ fn stem_wav(rate: u32, left: &[f32], right: &[f32]) -> Result<Vec<u8>, Interchan
 /// `options.strict`, any non-`Exact` fidelity record rejects the export before
 /// anything is written.
 pub fn export_dawproject(
-    topology: &SessionTopology,
-    parts: &muz_score::CompiledParts,
+    plan: &muz_perform::PerformancePlan<'_>,
     options: &DawProjectOptions<'_>,
     out_zip_path: &Path,
 ) -> Result<FidelityReport, InterchangeError> {
     let no_stems = AudioStems::new();
     let audio_stems = options.audio_stems.unwrap_or(&no_stems);
-    let bundle = build(topology, parts, audio_stems)?;
+    let bundle = build(plan, audio_stems)?;
     if options.strict && !bundle.report.passes_strict() {
         return Err(InterchangeError::StrictFidelityRejected(bundle.report));
     }
