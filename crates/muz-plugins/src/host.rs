@@ -1596,110 +1596,84 @@ pub fn resolve_external_automations(
 }
 
 /// Computes a deterministic 64-bit fingerprint for an external plugin instance covering its
-/// resolved binary metadata, alias configuration, `.state` file bytes, `state_nih_json` bytes,
+/// resolved binary bytes, alias configuration, `.state` file bytes, `state_nih_json` bytes,
 /// initial parameters, bend/keyswitch/legato settings, sample rate, and render mode.
 pub fn plugin_input_fingerprint(
     instance: &DeviceInstanceSpec,
     sample_rate: u32,
     offline: bool,
 ) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |h: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *h ^= u64::from(b);
-            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    let mix_str = |h: &mut u64, s: &str| {
-        mix(h, &(s.len() as u64).to_le_bytes());
-        mix(h, s.as_bytes());
-    };
-    mix(&mut h, b"mz-plugin-fp-v1");
-    mix(&mut h, &sample_rate.to_le_bytes());
-    mix(&mut h, &[u8::from(offline)]);
-    mix_str(&mut h, &instance.spec.type_id);
-    if let Some(id) = &instance.plugin_bundle_id {
-        mix_str(&mut h, id);
-    }
-    if let Some(asset) = &instance.asset_path {
-        mix_str(&mut h, asset);
-    }
-    for &(idx, val) in &instance.param_values {
-        mix(&mut h, &idx.0.to_le_bytes());
-        mix(&mut h, &val.to_bits().to_le_bytes());
-    }
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"mz-plugin-v2");
+    let device = (
+        &instance.spec.type_id,
+        &instance.plugin_bundle_id,
+        &instance.asset_path,
+        &instance.extra,
+        instance
+            .param_values
+            .iter()
+            .map(|(id, v)| (*id, v.to_bits()))
+            .collect::<Vec<_>>(),
+        sample_rate,
+        offline,
+    );
+    serde_json::to_writer(&mut hash, &device).expect("plugin device schema");
     if let Ok(resolved) = device_reference(instance) {
         let canonical = resolved
             .path
             .canonicalize()
             .unwrap_or_else(|_| resolved.path.clone());
-        mix_str(&mut h, &canonical.to_string_lossy());
-        if let Some(bin) = bundle_binary(&canonical)
-            && let Ok(meta) = std::fs::metadata(&bin)
-        {
-            mix(&mut h, &meta.len().to_le_bytes());
-            if let Ok(modified) = meta.modified()
-                && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
-            {
-                mix(&mut h, &dur.as_secs().to_le_bytes());
-                mix(&mut h, &dur.subsec_nanos().to_le_bytes());
-            }
-        }
-        mix(&mut h, &[resolved.format as u8]);
-        if let Some(pid) = &resolved.plugin_id {
-            mix_str(&mut h, pid);
-        }
+        let binary = bundle_binary(&canonical).and_then(|path| {
+            let mut file = std::fs::File::open(path).ok()?;
+            let mut bytes = Sha256::new();
+            std::io::copy(&mut file, &mut bytes).ok()?;
+            Some(<[u8; 32]>::from(bytes.finalize()))
+        });
+        let format = match resolved.format {
+            PluginFormat::Clap => "clap",
+            PluginFormat::Vst3 => "vst3",
+        };
         let options = PluginDeviceOptions::from_instance(instance, &resolved);
-        mix(
-            &mut h,
-            &[
-                u8::from(options.offline_render),
-                u8::from(options.legato_notes),
-            ],
+        let state = if let Some(json) = &options.state_nih_json {
+            Some(("nih", <[u8; 32]>::from(Sha256::digest(json.as_bytes()))))
+        } else {
+            options
+                .state_path
+                .as_deref()
+                .filter(|p| !p.as_os_str().is_empty())
+                .and_then(|path| state::read_state_file(path).ok())
+                .map(|bytes| ("file", <[u8; 32]>::from(Sha256::digest(bytes))))
+        };
+        let config = (
+            canonical.as_os_str().as_encoded_bytes(),
+            binary,
+            format,
+            &resolved.plugin_id,
+            state,
+            options.offline_render,
+            options.legato_notes,
+            options.bend_range.up.to_bits(),
+            options.bend_range.down.to_bits(),
+            match options.keyswitch_mode {
+                KeyswitchMode::Transient => "transient",
+                KeyswitchMode::Latched => "latched",
+            },
+            options
+                .params
+                .iter()
+                .map(|(name, v)| (name, v.to_bits()))
+                .collect::<Vec<_>>(),
+            options
+                .native_params
+                .iter()
+                .map(|(id, v)| (*id, v.to_bits()))
+                .collect::<Vec<_>>(),
         );
-        mix(&mut h, &options.bend_range.up.to_bits().to_le_bytes());
-        mix(&mut h, &options.bend_range.down.to_bits().to_le_bytes());
-        mix(&mut h, &[options.keyswitch_mode as u8]);
-        if let Some(json) = &options.state_nih_json {
-            mix(&mut h, b"nih:");
-            mix_str(&mut h, json);
-        } else if let Some(path) = options
-            .state_path
-            .as_deref()
-            .filter(|p| !p.as_os_str().is_empty())
-        {
-            mix(&mut h, b"file:");
-            mix_str(&mut h, &path.to_string_lossy());
-            if let Ok(bytes) = state::read_state_file(path) {
-                mix(&mut h, &(bytes.len() as u64).to_le_bytes());
-                mix(&mut h, &bytes);
-            }
-        }
-        for (k, v) in &options.params {
-            mix_str(&mut h, k);
-            mix(&mut h, &v.to_bits().to_le_bytes());
-        }
-        for &(id, v) in &options.native_params {
-            mix(&mut h, &id.to_le_bytes());
-            mix(&mut h, &v.to_bits().to_le_bytes());
-        }
-    } else if let Some(extra) = &instance.extra {
-        if let Some(json) = &extra.plugin_state_nih_json {
-            mix_str(&mut h, json);
-        }
-        if let Some(path) = &extra.plugin_state_path {
-            mix_str(&mut h, path);
-        }
-        for (k, v) in &extra.plugin_named_params {
-            mix_str(&mut h, k);
-            mix(&mut h, &v.to_bits().to_le_bytes());
-        }
-        for &(id, v) in &extra.clap_param_values {
-            mix(&mut h, &id.to_le_bytes());
-            mix(&mut h, &v.to_bits().to_le_bytes());
-        }
+        serde_json::to_writer(&mut hash, &config).expect("plugin configuration schema");
     }
-    h
+    u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap())
 }
 
 // ============================================================================

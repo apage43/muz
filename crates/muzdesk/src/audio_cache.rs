@@ -53,7 +53,7 @@ pub(crate) fn asset_key(ws: &CompiledWorkspace, topology: &SessionTopology) -> [
 
 pub(crate) fn key(parts: &[&[u8]]) -> String {
     let mut hash = Sha256::new();
-    add(&mut hash, env!("CARGO_PKG_VERSION").as_bytes());
+    add(&mut hash, muz_graph::identity::AUDIO_BUILD_ID.as_bytes());
     add(&mut hash, &FORMAT.to_le_bytes());
     for part in parts {
         add(&mut hash, part);

@@ -485,3 +485,80 @@ fn node_input_digest_survives_node_id_renumbering_from_downstream_mix_edits() {
             .unwrap();
     assert_ne!(g_param_change.node_input_digest(NodeId(5)).unwrap(), d_base);
 }
+
+#[test]
+fn opaque_host_identity_cannot_hide_changed_upstream_audio() {
+    let mut topo = session();
+    topo.devices[0].spec.type_id = "synth.string_instrument".into();
+    topo.devices[2].spec.category = DeviceCategory::ExternalPlugin;
+    topo.devices[2].spec.supports_exact_checkpoint = false;
+
+    let keys = |topo: &SessionTopology, dsp: &str, build: &str, latency: u32| {
+        let inputs = BTreeMap::from([(NodeId(0), 987u64)]);
+        let mut graph = CompiledGraph::from_topology_with_sources(topo, &inputs).unwrap();
+        let id = NodeId(2);
+        graph.derived_horizons.remove(&id);
+        let host = graph.nodes.get_mut(&id).unwrap();
+        host.horizon = RenderHorizon::OpaqueCachedStem { input_digest: 42 };
+        host.latency_frames = latency;
+        let graph = graph.bind_build(topo, &inputs, build, dsp);
+        let opaque = graph.opaque_stem_nodes();
+        let native = graph.node_input_digest(NodeId(0)).unwrap();
+        (native, opaque[0].1)
+    };
+    // Changing a formula does not require changing a reset snapshot.
+    let reset = |gain: f32| {
+        let mut probe = Probe {
+            id: NodeId(0),
+            latency: 0,
+            counter: 0,
+        };
+        probe.reset(48000);
+        let mut bytes = vec![0; probe.snapshot_byte_len()];
+        probe.write_snapshot(48000, &mut bytes).unwrap();
+        let formula = format!("gain-{:08x}", gain.to_bits());
+        (bytes, keys(&topo, &formula, "build", 0))
+    };
+    let (before, a) = reset(1.);
+    let (after, b) = reset(0.5);
+    assert_eq!(before, after);
+    assert_ne!(a.0, b.0);
+    assert_ne!(a.1, b.1);
+
+    let base = keys(&topo, "a", "build", 0);
+    assert_eq!(base, keys(&topo, "a", "build", 0));
+    assert_ne!(base.1, keys(&topo, "a", "rebuilt", 0).1);
+    assert_ne!(base.1, keys(&topo, "a", "build", 512).1);
+    topo.devices[0].param_values.push((ParamIdx(1), 0.25));
+    assert_ne!(base.1, keys(&topo, "a", "build", 0).1);
+}
+
+#[test]
+fn audio_input_encoding_separates_fields_and_automation() {
+    use identity::audio_digest;
+    assert_ne!(
+        audio_digest("input", &("ab", "c")),
+        audio_digest("input", &("a", "bc"))
+    );
+    assert_ne!(audio_digest("input", &0u32), audio_digest("output", &0u32));
+    let mut topo = session();
+    topo.automations.push(AutomationSegment {
+        target_node: NodeId(0),
+        node_path: "0".into(),
+        param: ParamIdx(1),
+        span: topo.spine.sections[0].span,
+        from_value: 0.,
+        to_value: 1.,
+        smooth: false,
+        waypoints: vec![(ScoreTick(30), 0.6, true)],
+    });
+    let key = |t: &SessionTopology| {
+        CompiledGraph::from_topology_with_sources(t, &BTreeMap::new())
+            .unwrap()
+            .node_input_digest(NodeId(2))
+            .unwrap()
+    };
+    let a = key(&topo);
+    topo.automations[0].waypoints[0].1 = 0.7;
+    assert_ne!(key(&topo), a);
+}

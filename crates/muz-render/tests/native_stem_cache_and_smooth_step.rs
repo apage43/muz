@@ -389,3 +389,35 @@ automate t.gain.gain_db = curve([[0beats, -24dB], [0.5beats, 0dB], [1.0beats, -2
         "final plateau after second transition must match"
     );
 }
+
+#[test]
+fn native_stem_identity_tracks_the_executor_grid_and_ignores_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = RenderRequest::full().stem_cache(StemCaching::Dir(dir.path().join("stems")));
+    let src = string_eq_piece(
+        "a4:h r:h",
+        "family = 0, players = 1, tier = 0, vibrato_depth = 0",
+        "fx.gain(gain_db = 0dB)",
+        "tail 0.25s",
+    );
+    let mut original = prepare_ws(&compile_str(dir.path(), "score.mz", &src));
+    let before = original.render(&request).unwrap();
+    let mut updated = prepare_ws(&compile_str(
+        dir.path(),
+        "score.mz",
+        &format!("// same score\n{src}"),
+    ));
+    let id = find_device_node(&updated, "synth.string_instrument");
+    assert_eq!(before.master, updated.render(&request).unwrap().master);
+    assert!(updated.last_stem_cache_hits().contains(&id));
+    let other = if updated.executor.block_frames() == 128 {
+        64
+    } else {
+        128
+    };
+    updated.executor.set_block_frames(other).unwrap();
+    let changed = updated.render(&request).unwrap();
+    assert!(!updated.last_stem_cache_hits().contains(&id));
+    assert_eq!(changed.master, updated.render(&request).unwrap().master);
+    assert!(updated.last_stem_cache_hits().contains(&id));
+}

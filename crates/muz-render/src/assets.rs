@@ -57,7 +57,7 @@ fn identity(path: &Path, hash: &mut Sha256) {
         }
         Err(error) => {
             hash.update([0]);
-            hash.update(format!("{:?}", error.kind()).as_bytes());
+            hash.update(error.raw_os_error().unwrap_or_default().to_le_bytes());
         }
     }
 }

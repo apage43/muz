@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum FreezeTarget {
     Track(String),
     Bus(String),
@@ -180,7 +180,10 @@ fn freeze_cut(
             upstream.contains(&edge.from) && (edge.to == node || upstream.contains(&edge.to))
         })
         .collect();
-    let routing_key = format!("{node:?}{routes:?}");
+    let routing_key = audio_cache::key(&[&muz_graph::identity::audio_digest(
+        "desk-routes",
+        &(node, routes),
+    )]);
     Ok(FreezeCut {
         target,
         node,
@@ -201,8 +204,7 @@ fn freeze_key(
         b"freeze",
         workspace_key.as_bytes(),
         asset_key,
-        cut.target.id().as_bytes(),
-        format!("{:?}", cut.target).as_bytes(),
+        &muz_graph::identity::audio_digest("desk-freeze", &cut.target),
         cut.routing_key.as_bytes(),
         mix_signature.as_bytes(),
         &rate.to_le_bytes(),

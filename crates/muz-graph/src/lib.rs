@@ -14,6 +14,7 @@
 
 use muz_types::{DeviceSpec, NodeId, RenderHorizon};
 use serde::{Deserialize, Serialize};
+pub mod identity;
 
 /// Whether a native (non-opaque) device `type_id` is expensive enough that its
 /// full-piece stereo output should be memoized in the on-disk stem cache across
@@ -377,40 +378,74 @@ impl CompiledGraph {
         }
         changed
     }
-    fn bind_inputs(mut self, topology: &SessionTopology, sources: &BTreeMap<NodeId, u64>) -> Self {
-        use sha2::{Digest, Sha256};
-        let devices: BTreeMap<_, _> = topology.devices.iter().map(|d| (d.node_id, d)).collect();
-        let transport = Sha256::digest(format!("{:?}", topology.spine).as_bytes());
+    fn bind_inputs(self, topology: &SessionTopology, sources: &BTreeMap<NodeId, u64>) -> Self {
+        self.bind_build(
+            topology,
+            sources,
+            identity::AUDIO_BUILD_ID,
+            identity::DSP_ID,
+        )
+    }
+    fn bind_build(
+        mut self,
+        topology: &SessionTopology,
+        sources: &BTreeMap<NodeId, u64>,
+        build: &str,
+        dsp: &str,
+    ) -> Self {
+        let devices: BTreeMap<_, _> = topology
+            .devices
+            .iter()
+            .map(|dev| (dev.node_id, dev))
+            .collect();
+        let transport = identity::audio_digest("transport", &topology.spine);
         for &id in self.waves.iter().flatten() {
-            let mut hash = Sha256::new();
-            // v3: stems and node captures are timeline-aligned (latency trimmed),
-            // and per-node digests are independent of numeric `NodeId` assignment
-            // so adding downstream buses or inserts does not invalidate upstream
-            // instrument stems.
-            hash.update(b"muz-graph-v3");
-            hash.update(transport);
             let dev = devices[&id];
-            hash.update(dev.path.as_bytes());
-            hash.update(format!("{:?}", dev.spec).as_bytes());
-            hash.update(format!("{:?}", dev.param_values).as_bytes());
-            hash.update(format!("{:?}", dev.voice_mode).as_bytes());
-            hash.update(format!("{:?}", dev.patch).as_bytes());
-            hash.update(format!("{:?}", dev.asset_path).as_bytes());
-            hash.update(format!("{:?}", dev.plugin_bundle_id).as_bytes());
-            hash.update(format!("{:?}", dev.extra).as_bytes());
-            for automation in topology.automations.iter().filter(|a| a.target_node == id) {
-                hash.update(automation.node_path.as_bytes());
-                hash.update(automation.param.0.to_le_bytes());
-                hash.update(format!("{:?}", automation.span).as_bytes());
-                hash.update(automation.from_value.to_bits().to_le_bytes());
-                hash.update(automation.to_value.to_bits().to_le_bytes());
-                hash.update([u8::from(automation.smooth)]);
-                hash.update(format!("{:?}", automation.waypoints).as_bytes());
-            }
-            if let Some(seed) = sources.get(&id) {
-                hash.update(seed.to_le_bytes());
-            }
-            self.local_digests.insert(id, hash.finalize().into());
+            // Runtime node numbers can change when an unrelated strip is
+            // inserted. Use the path and the ordered automation on that path.
+            let lanes: Vec<_> = topology
+                .automations
+                .iter()
+                .filter(|a| a.target_node == id)
+                .map(|a| {
+                    (
+                        &a.node_path,
+                        a.param,
+                        a.span,
+                        a.from_value.to_bits(),
+                        a.to_value.to_bits(),
+                        a.smooth,
+                        a.waypoints
+                            .iter()
+                            .map(|(at, v, ramp)| (*at, v.to_bits(), *ramp))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            let params: Vec<_> = dev
+                .param_values
+                .iter()
+                .map(|(k, v)| (*k, v.to_bits()))
+                .collect();
+            let digest = identity::audio_digest(
+                "node-v4",
+                &(
+                    build,
+                    dsp,
+                    transport,
+                    &dev.path,
+                    &dev.spec,
+                    params,
+                    &dev.voice_mode,
+                    &dev.patch,
+                    &dev.asset_path,
+                    &dev.plugin_bundle_id,
+                    &dev.extra,
+                    lanes,
+                    sources.get(&id),
+                ),
+            );
+            self.local_digests.insert(id, digest);
             if matches!(
                 self.nodes[&id].horizon,
                 RenderHorizon::OpaqueCachedStem { input_digest: 0 }
@@ -432,10 +467,13 @@ impl CompiledGraph {
                 continue;
             };
             let mut hash = Sha256::new();
+            hash.update(b"mz-routes-v2");
             hash.update(local);
+            hash.update((self.incoming[&id].len() as u64).to_le_bytes());
             for &i in &self.incoming[&id] {
                 let edge = &self.edges[i];
                 if let Some(upstream) = self.nodes.get(&edge.from) {
+                    hash.update((upstream.path.len() as u64).to_le_bytes());
                     hash.update(upstream.path.as_bytes());
                 }
                 hash.update(self.input_digests[&edge.from].to_le_bytes());
@@ -459,7 +497,8 @@ impl CompiledGraph {
                 _ => {}
             };
             bind(node, 0);
-            hash.update(format!("{:?}", node.horizon).as_bytes());
+            hash.update(node.latency_frames.to_le_bytes());
+            hash.update(identity::audio_digest("horizon", &node.horizon));
             let digest = u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap());
             bind(node, digest);
             self.input_digests.insert(id, digest);
@@ -505,11 +544,9 @@ impl CompiledGraph {
                 let node = self.nodes.get(&id)?;
                 match node.horizon {
                     RenderHorizon::OpaqueCachedStem { input_digest } => {
-                        let digest = if input_digest != 0 {
-                            input_digest
-                        } else {
-                            self.input_digests.get(&id).copied().unwrap_or(0)
-                        };
+                        // A nonzero host fingerprint describes that plugin,
+                        // never the native graph feeding its input.
+                        let digest = self.input_digests.get(&id).copied().unwrap_or(input_digest);
                         Some(CacheableStemNode {
                             node_id: id,
                             input_digest: digest,

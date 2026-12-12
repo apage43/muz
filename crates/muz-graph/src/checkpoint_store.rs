@@ -68,16 +68,15 @@ impl CheckpointStore {
     pub const DEFAULT_MAX_BYTES: u64 = 1 << 30;
 
     /// Opens (creating it if needed) a store under `dir` holding at most
-    /// `max_bytes` of checkpoints. The salt defaults to the identity of the
-    /// running executable, so a rebuilt binary whose kernels may lay out
-    /// their state differently never reads another build's checkpoints.
+    /// `max_bytes` of checkpoints. The salt defaults to the content identity of
+    /// the DSP sources, toolchain and build settings.
     pub fn open(dir: impl Into<PathBuf>, max_bytes: u64) -> io::Result<Self> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
         Ok(Self {
             dir,
             max_bytes,
-            salt: executable_identity(),
+            salt: crate::identity::build_salt(),
             interval_frames: None,
         })
     }
@@ -258,26 +257,4 @@ impl CheckpointStore {
         }
         Ok(())
     }
-}
-
-/// Path, length and modification time of the running executable.
-fn executable_identity() -> u64 {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(b"muz-graph-build");
-    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-    if let Ok(exe) = std::env::current_exe() {
-        hash.update(exe.to_string_lossy().as_bytes());
-        if let Ok(meta) = fs::metadata(&exe) {
-            hash.update(meta.len().to_le_bytes());
-            if let Ok(since) = meta
-                .modified()
-                .unwrap_or(SystemTime::UNIX_EPOCH)
-                .duration_since(SystemTime::UNIX_EPOCH)
-            {
-                hash.update(since.as_nanos().to_le_bytes());
-            }
-        }
-    }
-    u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap_or_default())
 }

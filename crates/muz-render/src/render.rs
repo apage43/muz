@@ -557,9 +557,17 @@ impl PreparedRender {
                         format!("native:{ty}:node-{}", node_id.0)
                     }),
             };
+            let digest = muz_graph::identity::audio_digest(
+                "stem-execution-v1",
+                &(
+                    input_digest,
+                    self.executor.block_frames() as u64,
+                    self.sample_rate,
+                ),
+            );
             let key = StemKey {
                 plugin_bundle_id,
-                input_digest,
+                input_digest: u64::from_le_bytes(digest[..8].try_into().unwrap()),
                 sample_rate: self.sample_rate,
                 frames: full_frames as usize,
             };

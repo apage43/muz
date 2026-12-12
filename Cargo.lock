@@ -2311,6 +2311,7 @@ dependencies = [
  "muz-rt",
  "muz-types",
  "serde",
+ "serde_json",
  "sha2",
  "tempfile",
 ]

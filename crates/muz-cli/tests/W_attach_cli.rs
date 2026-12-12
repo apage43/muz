@@ -686,7 +686,7 @@ fn directory_piece_from_a_subdirectory_matches_in_process() -> Result<()> {
         let l = p.mz_in(
             &sub,
             &[&["render", ".", "-o", "../l.wav", "--no-daemon"], extra].concat(),
-            &[],
+            &[("XDG_CACHE_HOME", &p.xdg("local"))],
         )?;
         ensure!(l.ok, "{}", l.all());
         ensure!(
@@ -699,6 +699,22 @@ fn directory_piece_from_a_subdirectory_matches_in_process() -> Result<()> {
             d.stdout,
             l.stdout
         );
+        if extra == ["--section", "b#1"] {
+            // The worker and standalone binary have distinct executable
+            // paths but the same audio build. Reuse the worker's checkpoint.
+            ensure!(d.stdout.contains("rendered from the start"));
+            let warm = p.mz_in(
+                &sub,
+                &[&["render", ".", "-o", "../warm.wav", "--no-daemon"], extra].concat(),
+                &[],
+            )?;
+            ensure!(
+                warm.ok && warm.stdout.contains("resumed from the checkpoint"),
+                "{}",
+                warm.all()
+            );
+            ensure!(fs::read(p.root.join("d.wav"))? == fs::read(p.root.join("warm.wav"))?);
+        }
         ensure!(
             d.stderr == l.stderr,
             "{extra:?}:\n{}\n---\n{}",

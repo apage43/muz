@@ -302,3 +302,43 @@ fn a_crashing_isolated_plugin_fails_the_render_and_leaves_the_caller_running() {
 fn libc_sigabrt() -> i32 {
     6
 }
+
+#[test]
+fn opaque_inputs_identify_binary_and_state_bytes_even_with_unchanged_timestamps() {
+    let dir = tempfile::tempdir().unwrap();
+    let module = dir.path().join("probe.clap");
+    let state = dir.path().join("probe.state");
+    std::fs::write(&module, b"binary-1").unwrap();
+    std::fs::write(&state, b"state-1").unwrap();
+    let ws = piece_with_plugin_insert(dir.path(), &module);
+    let mut dev = ws
+        .topology
+        .devices
+        .iter()
+        .find(|d| d.is_external_plugin())
+        .unwrap()
+        .clone();
+    dev.extra
+        .get_or_insert_with(Default::default)
+        .plugin_state_path = Some(state.to_string_lossy().into_owned());
+    let key = |rate, offline| muz_plugins::plugin_input_fingerprint(&dev, rate, offline);
+    let before = key(48000, true);
+    assert_eq!(before, key(48000, true));
+    assert_ne!(before, key(96000, true));
+    assert_ne!(before, key(48000, false));
+    for (file, bytes) in [
+        (&module, b"binary-2".as_slice()),
+        (&state, b"state-2".as_slice()),
+    ] {
+        let original = std::fs::read(file).unwrap();
+        let modified = std::fs::metadata(file).unwrap().modified().unwrap();
+        std::fs::write(file, bytes).unwrap();
+        std::fs::File::open(file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_ne!(before, key(48000, true), "{}", file.display());
+        std::fs::write(file, original).unwrap();
+        assert_eq!(before, key(48000, true));
+    }
+}

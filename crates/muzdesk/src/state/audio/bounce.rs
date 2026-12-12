@@ -13,7 +13,7 @@ pub enum PlaybackSourceMode {
     Bounce,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum BounceScope {
     WholePiece,
     Loop(ScoreSpan),
@@ -328,7 +328,7 @@ impl DeskState {
                         workspace_key.as_bytes(),
                         &audio_cache::asset_key(&ws, &topo),
                         mix_signature.as_bytes(),
-                        format!("{scope:?}").as_bytes(),
+                        &muz_graph::identity::audio_digest("desk-bounce", &scope),
                         &rate.to_le_bytes(),
                     ]);
                     let dir = cache_dir

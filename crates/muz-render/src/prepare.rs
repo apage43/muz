@@ -295,7 +295,8 @@ fn plugin_reference_label(dev: &DeviceInstanceSpec) -> &str {
 fn native_stem_cache_label(type_id: &str, kernel: &dyn AudioKernel, rate: u32) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(b"mz-native-stem-v1");
+    hash.update(b"mz-native-stem-v2");
+    hash.update(muz_graph::identity::DSP_ID);
     hash.update(type_id.as_bytes());
     hash.update(rate.to_le_bytes());
     let len = kernel.snapshot_byte_len();
@@ -730,6 +731,18 @@ impl PreparedRender {
                 rate,
             )
         });
+        // The requested policy is in the plugin fingerprint. Also bind
+        // the mode the host actually accepted, including isolated hosts.
+        for &(id, mode) in &plugin_modes {
+            let tag = match mode {
+                None => 0,
+                Some(RenderMode::Realtime) => 1,
+                Some(RenderMode::Offline) => 2,
+                Some(RenderMode::RealtimeRequired) => 3,
+            };
+            let source = source_digests.entry(id).or_default();
+            *source = combine_digest(*source, tag);
+        }
         let mut executor = GraphExecutor::with_source_digests(&topology, kernels, &source_digests)
             .map_err(RenderError::Graph)?;
         executor.reserve_gestures(&schedule);

@@ -46,7 +46,29 @@ impl OfflineMix {
     }
 
     fn signature(&self) -> String {
-        format!("{:?}", self)
+        let levels = self
+            .live
+            .overrides
+            .iter()
+            .map(|(node, mix)| {
+                (
+                    *node,
+                    mix.gain_scale.to_bits(),
+                    mix.pan.to_bits(),
+                    mix.audible,
+                )
+            })
+            .collect::<Vec<_>>();
+        let params = self
+            .params
+            .iter()
+            .map(|(key, v)| (*key, v.to_bits()))
+            .collect::<Vec<_>>();
+        let hash = muz_graph::identity::audio_digest(
+            "desk-mix",
+            &(levels, &self.live.muted_edges, params, &self.score_muted),
+        );
+        audio_cache::key(&[&hash])
     }
 }
 
