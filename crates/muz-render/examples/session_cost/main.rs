@@ -2,7 +2,8 @@
 mod fixture;
 use anyhow::{Result, bail, ensure};
 use fixture::{Edit, Fixture, RATE};
-use muz_gates::{AcousticCheckInput, evaluate_acoustic_report};
+use muz_gates::StreamingChecks;
+use muz_render::{Capture, CaptureSink};
 use muz_render::{
     Checkpoints, PreparedRender, RenderRequest, Selection, StemCaching, song_end_frame,
 };
@@ -156,6 +157,33 @@ fn live(render: &mut PreparedRender) -> Result<Value> {
     }))
 }
 
+struct TimedAnalysis {
+    checks: StreamingChecks,
+    elapsed: Duration,
+    frames: usize,
+}
+impl CaptureSink for TimedAnalysis {
+    fn streams_master(&self) -> bool {
+        true
+    }
+    fn restart(&mut self) -> std::io::Result<()> {
+        self.frames = 0;
+        self.checks.restart()
+    }
+    fn append(&mut self, capture: &Capture, left: &[f32], right: &[f32]) -> std::io::Result<()> {
+        if *capture != Capture::Master {
+            return Err(std::io::Error::other(
+                "unexpected capture for master-only fixture",
+            ));
+        }
+        self.frames += left.len();
+        let start = Instant::now();
+        self.checks.append("master", left, right)?;
+        self.elapsed += start.elapsed();
+        Ok(())
+    }
+}
+
 fn capture(render: &mut PreparedRender) -> Result<Value> {
     let capture = muz_gates::AcousticCapture::for_render(&render.topology, None);
     let request = RenderRequest::full()
@@ -165,28 +193,33 @@ fn capture(render: &mut PreparedRender) -> Result<Value> {
         .stem_cache(StemCaching::Off);
     let prepared = rss_kib()?;
     let start = Instant::now();
-    let output = render.render(&request)?;
-    let render_ms = ms(start.elapsed());
+    let mut sink = TimedAnalysis {
+        checks: StreamingChecks::new(&render.topology, None, RATE, true, &BTreeMap::new())?,
+        elapsed: Duration::ZERO,
+        frames: 0,
+    };
+    sink.elapsed = start.elapsed();
+    let output = render.render_streamed(&request, &mut sink, &|_| true)?;
+    let render_ms = ms(start.elapsed().saturating_sub(sink.elapsed));
     let rendered = rss_kib()?;
-    let (left, right) = output.master;
-    let mut stems = output.stems;
-    stems.extend(output.buses);
-    let bytes = stems
+    ensure!(
+        output.master.0.capacity() == 0
+            && output.master.1.capacity() == 0
+            && output.stems.is_empty()
+            && output.buses.is_empty(),
+        "unexpected retained PCM"
+    );
+    ensure!(sink.frames as u64 == output.end_frame + output.tail_frames);
+    let bytes = output
+        .stems
         .values()
-        .map(|(l, r)| (l.len() + r.len()) * size_of::<f32>())
+        .chain(output.buses.values())
+        .map(|(l, r)| (l.capacity() + r.capacity()) * size_of::<f32>())
         .sum::<usize>();
     let start = Instant::now();
-    let metrics = evaluate_acoustic_report(&AcousticCheckInput {
-        topology: &render.topology,
-        section: None,
-        sample_rate: RATE,
-        start_frame: 0,
-        master: (&left, &right),
-        stems: &stems,
-        references: &BTreeMap::new(),
-    });
+    let metrics = sink.checks.finish(output.start_frame)?;
     let values: Vec<_> = metrics.iter().skip(1).map(|row| row.value).collect();
-    let check_ms = ms(start.elapsed());
+    let check_ms = ms(sink.elapsed + start.elapsed());
     ensure!(
         metrics.len() == 10
             && metrics[0].value == values[2]
@@ -194,14 +227,14 @@ fn capture(render: &mut PreparedRender) -> Result<Value> {
         "invalid acoustic fixture"
     );
     Ok(json!({
-        "frames": left.len(),
+        "frames": sink.frames,
         "stem_bytes": bytes,
-        "master_bytes": left.len() * 8,
+        "master_bytes": (output.master.0.capacity()+output.master.1.capacity())*size_of::<f32>(),
         "render_ms": render_ms,
         "check_ms": check_ms,
         "prepared_kib": prepared,
         "rendered_kib": rendered,
-        "peak_kib": rss_kib()?,
+        "peak_kib": rss_kib()?.max(prepared).max(rendered),
         "true_peak": metrics[0].value,
         "telemetry": values
     }))

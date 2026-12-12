@@ -1,6 +1,6 @@
 use super::*;
-use muz_gates::{AcousticCheckInput, GateUnit, StaticCheckInput, metric_unit};
-use muz_render::Selection;
+use muz_gates::{GateUnit, StaticCheckInput, metric_unit};
+use muz_render::{PrepareOptions, PreparedRender, VocalFallback, VocalPolicy};
 use muz_types::{GateBound, GateMetric, GateRule, GateScope, GateSeverity, GateStatus};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,50 +192,45 @@ fn measure_acoustic_gates(
         {
             continue;
         }
-        let (measurement_topology, request) = if let Some(section) = section {
-            let mut filtered = topology.clone();
-            for gate in &mut filtered.gates {
-                let mut index = 0;
-                gate.rule_locations.retain(|_| {
-                    let keep = include(&gate.rules[index]);
-                    index += 1;
-                    keep
-                });
-                gate.rules.retain(include);
-            }
-            (
-                filtered,
-                RenderRequest::section(section, SectionMode::Exact),
-            )
-        } else {
-            (topology.clone(), RenderRequest::full())
+        let request = match section {
+            Some(id) => RenderRequest::section(id, SectionMode::Exact),
+            None => RenderRequest::full(),
         };
-        let capture = muz_gates::AcousticCapture::for_render(&measurement_topology, section);
-        let request = request
-            .stems(Selection::Only(capture.tracks))
-            .buses(Selection::Only(capture.buses));
-        let rendered = render_desk_audio(
+        let rendered = if let Some(result) = crate::daemon_link::daemon_job(
+            daemon,
             ws,
-            topology.clone(),
-            OfflineMix::default(),
-            RenderOrigin::Score(daemon),
             &request,
             rate,
-            job,
-        );
+            &job.cancel,
+            &job.progress_pct,
+            Some(muz_proto::JobAnalysis::Desk),
+        ) {
+            result.map(|r| r.metrics)
+        } else {
+            let options = PrepareOptions {
+                sample_rate: rate,
+                vocals: VocalPolicy {
+                    fallback: VocalFallback::AllowBuiltin,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            PreparedRender::prepare(ws, topology.clone(), &options)
+                .and_then(|mut prepared| {
+                    muz_workspace::analysis::measure(
+                        &mut prepared,
+                        &request,
+                        &muz_proto::JobAnalysis::Desk,
+                        &crate::engine::background_monitor(&job.cancel, &job.progress_pct),
+                    )
+                })
+                .map(|(_, rows)| rows)
+                .map_err(anyhow::Error::new)
+        };
         match rendered {
-            Ok(mut output) => {
+            Ok(rows) => {
                 ensure!(!job.cancel.load(Ordering::Relaxed));
-                output.stems.extend(output.buses);
-                metrics.extend(muz_gates::evaluate_acoustic_checks(&AcousticCheckInput {
-                    topology: &measurement_topology,
-                    start_frame: output.start_frame,
-                    section,
-                    sample_rate: rate,
-                    master: (&output.master.0, &output.master.1),
-                    stems: &output.stems,
-                    references: &BTreeMap::new(),
-                }));
+                metrics.extend(rows);
             }
             Err(err) => metrics.push(render_failed_check(&err, section).ok_or(err)?),
         }

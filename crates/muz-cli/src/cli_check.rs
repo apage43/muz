@@ -12,19 +12,18 @@ use crate::errors::{check_failed, compile_failed};
 use crate::{compile_workspace, render_diagnostics};
 use anyhow::{Context, Result};
 use muz_gates::{
-    AcousticCapture, AcousticCheckInput, StaticCheckInput, StereoSignal, attach_baseline_deltas,
-    evaluate_acoustic_report, evaluate_static_checks,
+    AcousticCapture, StaticCheckInput, attach_baseline_deltas, evaluate_static_checks,
 };
 use muz_render::{
-    Checkpoints, DEFAULT_SAMPLE_RATE, RenderOutput, RenderRequest, SectionMode, Selection,
-    VocalFallback, VocalPolicy, ensure_renderable_topology,
+    Checkpoints, DEFAULT_SAMPLE_RATE, RenderRequest, SectionMode, VocalFallback, VocalPolicy,
+    ensure_renderable_topology,
 };
 use muz_score::CompiledWorkspace;
 use muz_types::{
     Diagnostic, DiagnosticSeverity, GateMetric, GateSeverity, GateStatus, SessionTopology,
 };
 use muz_workspace::{DaemonChoice, DaemonMode, Session};
-use std::collections::BTreeMap;
+
 use std::path::{Path, PathBuf};
 
 /// `mz check` arguments.
@@ -303,29 +302,28 @@ fn run_check_render(
         .transpose()
         .map_err(render_error)?;
     let capture = AcousticCapture::for_render(topo, section_id.as_deref());
-    let references =
-        check_report::load_references(&opts.references, topo, &capture, DEFAULT_SAMPLE_RATE)?;
+    let references = check_report::reference_paths(&opts.references, topo, &capture)?;
+    let analysis = muz_proto::JobAnalysis::Report { references };
     let request = match opts.section {
         Some(section) => RenderRequest::section(section, SectionMode::Exact),
         None => RenderRequest::full(),
     }
-    .stems(Selection::Only(capture.tracks))
-    .buses(Selection::Only(capture.buses))
     .checkpoints(opts.checkpoints.clone());
     let mut fallback_parts = 0;
     let (rendered, topo) = match daemon {
         Some(session) => {
-            let rendered = match cli_daemon::render(
+            let rendered = match cli_daemon::run_job(
                 session,
                 ws,
                 None,
                 vocals,
                 &request,
                 DEFAULT_SAMPLE_RATE,
+                Some(analysis),
             ) {
-                Ok((output, warnings)) => {
-                    fallback_parts = vocal_fallback_parts(warnings.iter().map(|w| w.code));
-                    Some(output)
+                Ok(result) => {
+                    fallback_parts = vocal_fallback_parts(result.warnings.iter().map(|w| w.code));
+                    Some((result.output, result.metrics))
                 }
                 Err(error) => match error.as_failed_check(section_id.as_deref()) {
                     Some(metric) => {
@@ -341,26 +339,29 @@ fn run_check_render(
         None => {
             let mut prepared = prepare_render(plan, vocals, true, false, DEFAULT_SAMPLE_RATE)?;
             fallback_parts = vocal_fallback_parts(prepared.warnings.iter().map(|w| w.code()));
-            let rendered = match prepared.render(&request) {
-                Ok(output) => Some(output),
-                Err(error) => match error.as_failed_check(section_id.as_deref()) {
-                    Some(metric) => {
-                        eprintln!("{}", render_diagnostics(&[error.to_diagnostic()]));
-                        metrics.push(metric);
-                        None
-                    }
-                    None => return Err(render_error(error)),
-                },
-            };
+            let rendered =
+                match muz_workspace::analysis::measure(&mut prepared, &request, &analysis, &|_| {
+                    true
+                }) {
+                    Ok(output) => Some(output),
+                    Err(error) => match error.as_failed_check(section_id.as_deref()) {
+                        Some(metric) => {
+                            eprintln!("{}", render_diagnostics(&[error.to_diagnostic()]));
+                            metrics.push(metric);
+                            None
+                        }
+                        None => return Err(render_error(error)),
+                    },
+                };
             (rendered, prepared.topology.clone())
         }
     };
     if fallback_parts > 0 {
         metrics.push(vocal_fallback_metric(fallback_parts, section_id.as_deref()));
     }
-    if let Some(output) = rendered {
+    if let Some((output, rows)) = rendered {
         emit_render_warnings(&output.warnings);
-        measure_check_render(output, &topo, section_id.as_deref(), &references, metrics);
+        metrics.extend(rows);
     }
     Ok((topo, section_id))
 }
@@ -429,34 +430,4 @@ pub(crate) fn static_check_metrics(
         assertions: &ws.check_assertions,
         root_dir: &ws.source.root_dir,
     }))
-}
-
-/// Runs the acoustic checks on a check render and appends the master's
-/// telemetry rows.
-fn measure_check_render(
-    output: RenderOutput,
-    topo: &SessionTopology,
-    resolved_section: Option<&str>,
-    references: &BTreeMap<String, StereoSignal>,
-    metrics: &mut Vec<GateMetric>,
-) {
-    let RenderOutput {
-        start_frame,
-        master: (master_l, master_r),
-        mut stems,
-        buses,
-        ..
-    } = output;
-    // Buses are measured under their bus ids.
-    stems.extend(buses);
-
-    metrics.extend(evaluate_acoustic_report(&AcousticCheckInput {
-        topology: topo,
-        start_frame,
-        section: resolved_section,
-        sample_rate: DEFAULT_SAMPLE_RATE,
-        master: (&master_l, &master_r),
-        stems: &stems,
-        references,
-    }));
 }

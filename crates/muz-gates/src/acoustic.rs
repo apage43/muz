@@ -1,3 +1,4 @@
+pub(crate) mod stream;
 use ebur128::{EbuR128, Mode};
 use realfft::RealFftPlanner;
 use std::cell::OnceCell;
@@ -22,75 +23,31 @@ pub struct AudioMeasurements<'a> {
     pub true_peak_dbtp: f64,
     pub crest_db: f64,
     pub mid_side_db: f64,
-    pub(super) left: &'a [f32],
-    pub(super) right: &'a [f32],
+    left: &'a [f32],
+    right: &'a [f32],
     pub(super) sample_rate: u32,
-    sub_150: OnceCell<f64>,
+    pub(super) frames: usize,
+    correlations: std::cell::RefCell<std::collections::BTreeMap<u32, f64>>,
     valid: bool,
     spectrum: OnceCell<Spectrum>,
 }
 
 impl<'a> AudioMeasurements<'a> {
     pub fn new(left: &'a [f32], right: &'a [f32], sample_rate: u32) -> Self {
-        let valid = sample_rate > 0
-            && !left.is_empty()
-            && left.len() == right.len()
-            && left.iter().chain(right).all(|sample| sample.is_finite());
-        let mut measurements = Self {
-            integrated_lufs: f64::NAN,
-            lra_lu: f64::NAN,
-            true_peak_dbtp: f64::NAN,
-            crest_db: f64::NAN,
-            mid_side_db: f64::NAN,
+        let mut meter = stream::Meter::new(
+            sample_rate,
+            &stream::Needs {
+                loudness: true,
+                peak: true,
+                ..Default::default()
+            },
+        );
+        meter.append(left, right);
+        Self {
             left,
             right,
-            sample_rate,
-            valid,
-            spectrum: OnceCell::new(),
-            sub_150: OnceCell::new(),
-        };
-        if !valid {
-            return measurements;
+            ..meter.finish()
         }
-        // True peak comes from `peak_4x` below, so the meter's own true-peak
-        // resampler is left off.
-        if let Ok(mut meter) = EbuR128::new(2, sample_rate, Mode::I | Mode::LRA)
-            && meter.add_frames_planar_f32(&[left, right]).is_ok()
-        {
-            measurements.integrated_lufs = meter.loudness_global().unwrap_or(f64::NAN);
-            measurements.lra_lu = meter.loudness_range().unwrap_or(f64::NAN);
-        }
-
-        let mut sample_peak: f64 = 0.0;
-        let mut mid_power = 0.0;
-        let mut side_power = 0.0;
-        for (&left, &right) in left.iter().zip(right) {
-            let (left, right) = (f64::from(left), f64::from(right));
-            sample_peak = sample_peak.max(left.abs()).max(right.abs());
-            mid_power += (0.5 * (left + right)).powi(2);
-            side_power += (0.5 * (left - right)).powi(2);
-        }
-        // Silence has no loudness range, crest or mid/side balance: those stay
-        // NaN so a rule on them fails rather than passing on a made-up value.
-        if !measurements.integrated_lufs.is_finite() {
-            measurements.lra_lu = f64::NAN;
-        }
-        let combined_power = mid_power + side_power;
-        measurements.crest_db = if combined_power == 0.0 {
-            f64::NAN
-        } else {
-            let rms = (combined_power / left.len() as f64).sqrt();
-            20.0 * (sample_peak / rms).log10()
-        };
-        measurements.mid_side_db = if combined_power == 0.0 {
-            f64::NAN
-        } else {
-            // A mono render has no side energy and an anti-phase one no mid energy.
-            (10.0 * (mid_power / side_power).log10()).clamp(DB_FLOOR, -DB_FLOOR)
-        };
-        measurements.true_peak_dbtp =
-            (20.0 * peak_4x(left, right, sample_peak).log10()).max(DB_FLOOR);
-        measurements
     }
 
     /// False when the render cannot be measured; every measurement is then NaN.
@@ -122,39 +79,19 @@ impl<'a> AudioMeasurements<'a> {
 
     /// Normalized inner product after independent second-order Butterworth low passes.
     pub fn sub_mono_correlation(&self, cutoff_hz: f32) -> f64 {
-        if cutoff_hz == 150. {
-            return *self.sub_150.get_or_init(|| self.correlation(cutoff_hz));
-        }
-        self.correlation(cutoff_hz)
-    }
-
-    fn correlation(&self, cutoff_hz: f32) -> f64 {
         if !self.valid || !cutoff_hz.is_finite() || cutoff_hz <= 0.0 {
             return f64::NAN;
         }
-
-        let (mut cross, mut left_power, mut right_power) = (0.0, 0.0, 0.0);
-        let cutoff = f64::from(cutoff_hz) / f64::from(self.sample_rate);
-        let low_pass = (cutoff < 0.5).then(|| Butterworth::new(cutoff));
-        let (mut left_filter, mut right_filter) = (low_pass, low_pass);
-        for (&left, &right) in self.left.iter().zip(self.right) {
-            let (left, right) = (f64::from(left), f64::from(right));
-            let left = left_filter
-                .as_mut()
-                .map_or(left, |filter| filter.process(left));
-            let right = right_filter
-                .as_mut()
-                .map_or(right, |filter| filter.process(right));
-            cross += left * right;
-            left_power += left * left;
-            right_power += right * right;
+        if let Some(&value) = self.correlations.borrow().get(&cutoff_hz.to_bits()) {
+            return value;
         }
-        // A silent channel has no correlation with anything.
-        if left_power == 0.0 || right_power == 0.0 {
-            f64::NAN
-        } else {
-            (cross / (left_power * right_power).sqrt()).clamp(-1.0, 1.0)
-        }
+        let mut filter = stream::Correlation::new(self.sample_rate, cutoff_hz);
+        filter.append(self.left, self.right);
+        let value = filter.value();
+        self.correlations
+            .borrow_mut()
+            .insert(cutoff_hz.to_bits(), value);
+        value
     }
 }
 
@@ -189,9 +126,9 @@ impl Butterworth {
     }
 }
 
-fn peak_4x(left: &[f32], right: &[f32], sample_peak: f64) -> f64 {
-    if sample_peak == 0.0 {
-        return 0.0;
+fn interpolated_peak(left: &[f32], right: &[f32], first: bool, last: bool) -> f64 {
+    if left.iter().chain(right).all(|&x| x == 0.) {
+        return 0.;
     }
     const RADIUS: usize = 16;
     const TAPS: usize = 2 * RADIUS;
@@ -213,7 +150,7 @@ fn peak_4x(left: &[f32], right: &[f32], sample_peak: f64) -> f64 {
         taps
     });
 
-    let mut peak = sample_peak;
+    let mut peak: f64 = 0.;
     let mut inspect = |left: &[f32], right: &[f32]| {
         for phase in &phases {
             let (mut l, mut r) = (0.0, 0.0);
@@ -225,19 +162,23 @@ fn peak_4x(left: &[f32], right: &[f32], sample_peak: f64) -> f64 {
         }
     };
     // The rest of each edge window is zero. Skip those taps without copying the render.
-    for padding in 1..TAPS {
-        let count = (TAPS - padding).min(left.len());
-        let mut l = [0.0; TAPS];
-        let mut r = [0.0; TAPS];
-        l[padding..padding + count].copy_from_slice(&left[..count]);
-        r[padding..padding + count].copy_from_slice(&right[..count]);
-        inspect(&l, &r);
+    if first {
+        for padding in 1..TAPS {
+            let count = (TAPS - padding).min(left.len());
+            let mut l = [0.0; TAPS];
+            let mut r = [0.0; TAPS];
+            l[padding..padding + count].copy_from_slice(&left[..count]);
+            r[padding..padding + count].copy_from_slice(&right[..count]);
+            inspect(&l, &r);
+        }
     }
     for (left, right) in left.windows(TAPS).zip(right.windows(TAPS)) {
         inspect(left, right);
     }
-    for start in left.len().saturating_sub(TAPS - 1)..left.len() {
-        inspect(&left[start..], &right[start..]);
+    if last {
+        for start in left.len().saturating_sub(TAPS - 1)..left.len() {
+            inspect(&left[start..], &right[start..]);
+        }
     }
     peak
 }
@@ -251,70 +192,9 @@ struct Spectrum {
 
 impl Spectrum {
     fn welch(left: &[f32], right: &[f32], sample_rate: u32) -> Self {
-        const MAX_WINDOW: usize = 8192;
-        let window_len = left.len().min(MAX_WINDOW);
-        let fft_len = window_len.next_power_of_two().max(2);
-        let bin_hz = f64::from(sample_rate) / fft_len as f64;
-        let nyquist = f64::from(sample_rate) / 2.0;
-        let mut power = vec![0.0; fft_len / 2 + 1];
-        if window_len == 0 {
-            return Self {
-                power,
-                total: 0.0,
-                bin_hz,
-                nyquist,
-            };
-        }
-
-        let window: Vec<_> = (0..window_len)
-            .map(|i| {
-                if window_len > 2 {
-                    let angle = TAU * i as f64 / window_len as f64;
-                    0.5 - 0.5 * angle.cos()
-                } else {
-                    1.0
-                }
-            })
-            .collect();
-        let fft = RealFftPlanner::new().plan_fft_forward(fft_len);
-        let mut input = fft.make_input_vec();
-        let mut output = fft.make_output_vec();
-        let mut scratch = fft.make_scratch_vec();
-        let hop = (window_len / 2).max(1);
-        let last = left.len() - window_len;
-        let mut start = 0;
-        loop {
-            for samples in [left, right] {
-                for ((value, &sample), &weight) in input
-                    .iter_mut()
-                    .zip(&samples[start..start + window_len])
-                    .zip(&window)
-                {
-                    *value = f64::from(sample) * weight;
-                }
-                input[window_len..].fill(0.0);
-                fft.process_with_scratch(&mut input, &mut output, &mut scratch)
-                    .expect("FFT buffers are sized by the plan");
-                for (sum, bin) in power.iter_mut().zip(&output) {
-                    *sum += bin.norm_sqr();
-                }
-            }
-            if start == last {
-                break;
-            }
-            start = (start + hop).min(last);
-        }
-        // The common normalization for window power and frame count cancels in band/total.
-        for bin in &mut power[1..fft_len / 2] {
-            *bin *= 2.0;
-        }
-        let total = power.iter().sum();
-        Self {
-            power,
-            total,
-            bin_hz,
-            nyquist,
-        }
+        let mut spectrum = stream::Welch::default();
+        spectrum.append(left, right);
+        spectrum.finish(sample_rate)
     }
 
     fn band_db(&self, low_hz: f64, high_hz: f64) -> f64 {
@@ -372,11 +252,15 @@ pub fn stem_null_diff_db(
         .chain(a_r.iter().zip(b_r))
         .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
         .sum();
+    Ok(residual_db(power, frames as u64))
+}
+
+pub(super) fn residual_db(power: f64, frames: u64) -> f64 {
     if !power.is_finite() {
-        return Ok(f64::INFINITY);
+        return f64::INFINITY;
     }
     let rms = (power / (2.0 * frames.max(1) as f64)).sqrt();
-    Ok(20.0 * rms.max(1e-12).log10())
+    20.0 * rms.max(1e-12).log10()
 }
 
 #[cfg(test)]

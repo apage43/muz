@@ -1,3 +1,4 @@
+pub mod analysis;
 pub mod attach;
 pub mod client;
 pub mod control;

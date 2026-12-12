@@ -572,6 +572,7 @@ pub fn render_job(
         StemCaching::Off => job_cache(None, false),
     };
     RenderJob {
+        analysis: None,
         path: ws.source.target_path.to_string_lossy().into_owned(),
         source_digest: source_digest(ws),
         tail_s,
@@ -705,6 +706,7 @@ pub(crate) fn write_captures(
     dir: &Path,
     output: &RenderOutput,
     warnings: Vec<JobWarning>,
+    analysis: Option<Vec<muz_types::GateMetric>>,
 ) -> io::Result<RenderedCaptures> {
     let write = |name: String, buffer: &StereoBuffer| -> io::Result<String> {
         let path = dir.join(name);
@@ -718,7 +720,12 @@ pub(crate) fn write_captures(
             .map(|(i, (id, buffer))| Ok((id.clone(), write(format!("{kind}-{i}.f32"), buffer)?)))
             .collect::<io::Result<Vec<_>>>()
     };
+    let result = match analysis {
+        Some(rows) => muz_proto::RenderedResult::Metrics(rows),
+        None => muz_proto::RenderedResult::Master(write("master.f32".into(), &output.master)?),
+    };
     Ok(RenderedCaptures {
+        result,
         section: output.section.clone(),
         start_frame: output.start_frame,
         end_frame: output.end_frame,
@@ -729,7 +736,7 @@ pub(crate) fn write_captures(
         },
         checkpoints_written: output.checkpoints_written as u64,
         warnings,
-        master: write("master.f32".into(), &output.master)?,
+
         stems: named("stem", &output.stems)?,
         buses: named("bus", &output.buses)?,
         nodes: output
@@ -783,6 +790,7 @@ impl Drop for CaptureDir {
 /// empty), and the pipeline's warnings, prepare warnings first.
 #[derive(Debug)]
 pub struct DaemonRender {
+    pub metrics: Vec<muz_types::GateMetric>,
     pub output: RenderOutput,
     pub warnings: Vec<JobWarning>,
 }
@@ -906,12 +914,37 @@ pub fn render_watched(
     sample_rate: u32,
     watch: &(dyn Fn(Option<DaemonRenderProgress>) -> bool + Sync),
 ) -> Result<DaemonRender, DaemonRenderError> {
+    render_job_watched(
+        session,
+        ws,
+        tail_s,
+        vocals,
+        request,
+        sample_rate,
+        None,
+        watch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_job_watched(
+    session: &mut Session,
+    ws: &CompiledWorkspace,
+    tail_s: Option<f64>,
+    vocals: VocalPolicy,
+    request: &RenderRequest,
+    sample_rate: u32,
+    analysis: Option<muz_proto::JobAnalysis>,
+    watch: &(dyn Fn(Option<DaemonRenderProgress>) -> bool + Sync),
+) -> Result<DaemonRender, DaemonRenderError> {
     let captures = CaptureDir::create().map_err(|error| AttachError::Capture {
         path: crate::xdg_cache_dir().unwrap_or_default(),
         error,
     })?;
     let context = current_job_context().map_err(AttachError::WorkingDirectory)?;
+    let measuring = analysis.is_some();
     let job = RenderJob {
+        analysis,
         sample_rate,
         ..render_job(ws, tail_s, vocals, request, captures.path(), context)
     };
@@ -942,7 +975,11 @@ pub fn render_watched(
         return Err(DaemonRenderError::Cancelled);
     }
     let rendered = match answer {
-        Ok(DaemonResponse::Rendered(rendered)) => rendered,
+        Ok(DaemonResponse::Rendered(rendered))
+            if matches!(&rendered.result, muz_proto::RenderedResult::Metrics(_)) == measuring =>
+        {
+            rendered
+        }
         Ok(DaemonResponse::RenderFailed(failure)) => {
             return Err(DaemonRenderError::Failed(Box::new(failure)));
         }
@@ -969,9 +1006,13 @@ pub fn render_watched(
             .map(|(id, path)| Ok((id.clone(), captures.load(path)?)))
             .collect::<Result<BTreeMap<_, _>, AttachError>>()
     };
+    let (master, metrics) = match rendered.result {
+        muz_proto::RenderedResult::Metrics(rows) => (Default::default(), rows),
+        muz_proto::RenderedResult::Master(path) => (captures.load(&path)?, Vec::new()),
+    };
     let output = RenderOutput {
         section: rendered.section,
-        master: captures.load(&rendered.master)?,
+        master,
         stems: named(&rendered.stems)?,
         buses: named(&rendered.buses)?,
         nodes: rendered
@@ -990,6 +1031,7 @@ pub fn render_watched(
         warnings: Vec::new(),
     };
     Ok(DaemonRender {
+        metrics,
         output,
         warnings: rendered.warnings,
     })

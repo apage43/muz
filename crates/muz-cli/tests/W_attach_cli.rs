@@ -425,6 +425,35 @@ fn stems_and_audio_checks_through_the_daemon_match_in_process() -> Result<()> {
     // A static check renders nothing, so it sends the daemon no job.
     p.ok(&["check", "p.mz", "--daemon"], &[])?;
     ensure!(p.jobs() == before + 5);
+    // A part rule reads the track stem while keeping the written target
+    // and the reference digest. No PCM needs to cross the worker boundary.
+    fs::write(
+        p.root.join("p.mz"),
+        format!("{PIECE}check lead: stem_null(< -120dB)\n"),
+    )?;
+    let run = |mode| {
+        p.ok(
+            &[
+                "check",
+                "p.mz",
+                "--json",
+                "--reference",
+                "lead=sl/lead_trk.wav",
+                mode,
+            ],
+            &[],
+        )
+    };
+    let local = run("--no-daemon")?;
+    let worker = run("--daemon")?;
+    ensure!(
+        worker.stdout == local.stdout,
+        "{}\n{}",
+        worker.stdout,
+        local.stdout
+    );
+    ensure!(worker.stdout.contains("reference_sha256"));
+    ensure!(p.jobs() == before + 6);
     Ok(())
 }
 

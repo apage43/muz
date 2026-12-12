@@ -182,6 +182,8 @@ Desk reads the syllables from the written score. It follows the active notes of 
 
 Only in-scope acoustic rules request track and bus audio. A part rule follows the one track that plays it. A part on several tracks needs an explicit track target. A master-only check still renders the mix and reports all nine master measurements. It retains no track stems for analysis.
 
+Checks measure each signal as the renderer produces it. The meter keeps filter state, overlapping analysis windows and loudness history. A null check also uses a temporary file for the right channels so both the residual and the reference hash keep their original channel order. The system releases that file when the check ends or restarts. Daemon protocol v4 returns measurements to the client without transferring audio for check jobs.
+
 For a part rule, pass the written part name in `--reference`, even when the sound comes from a differently named track. The CLI checks duplicate and undeclared reference names on every run. It opens a WAV only when a resolved target needs it in the selected scope.
 
 Read the report from the top. Failures come first, followed by unverified checks and warnings. An unverified check lacks an input, such as an installed sampler or a reference recording. A dash takes the place of the missing value. A measured row shows a value with no pass condition. Desk uses the same distinctions.

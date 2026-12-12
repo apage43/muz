@@ -491,7 +491,7 @@ impl Default for ShmTelemetrySnapshot {
 
 /// Version of the `DaemonRequest`/`DaemonResponse` wire protocol spoken over `daemon.sock`.
 /// A client states it in `DaemonRequest::Hello`; a daemon speaking another version refuses.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 3;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DaemonRequest {
@@ -617,6 +617,7 @@ pub enum DaemonResponse {
     },
     GateReport {
         revision: u64,
+        #[serde(with = "job_metrics")]
         metrics: Vec<GateMetric>,
     },
     Error {
@@ -707,10 +708,69 @@ pub enum JobVocalFallback {
     ForceBuiltin,
 }
 
+/// Acoustic jobs return measured rows in place of PCM.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum JobAnalysis {
+    Report {
+        references: std::collections::BTreeMap<String, std::path::PathBuf>,
+    },
+    Desk,
+}
+
+/// Preserve the exact measured bits, including undefined values for
+/// silence, across JSON transports that cannot represent NaN.
+mod job_metrics {
+    use super::*;
+    #[derive(Serialize, Deserialize)]
+    struct JobMetric {
+        row: GateMetric,
+        bits: u64,
+    }
+    pub fn serialize<S: serde::Serializer>(
+        rows: &[GateMetric],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(rows.iter().cloned().map(|mut row| {
+            let bits = std::mem::take(&mut row.value).to_bits();
+            JobMetric { row, bits }
+        }))
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<GateMetric>, D::Error> {
+        Ok(Vec::<JobMetric>::deserialize(deserializer)?
+            .into_iter()
+            .map(|m| GateMetric {
+                value: f64::from_bits(m.bits),
+                ..m.row
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn acoustic_wire_preserves_undefined_and_finite_measurements() {
+    let values = [f64::NAN, f64::NEG_INFINITY, 0.1, -0.0];
+    let rows = values
+        .map(|v| GateMetric::new("telemetry.lufs", "master", v, muz_types::GateSeverity::Info));
+    let bytes = serde_json::to_vec(&RenderedResult::Metrics(rows.into())).unwrap();
+    let RenderedResult::Metrics(decoded) = serde_json::from_slice(&bytes).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        decoded
+            .iter()
+            .map(|m| m.value.to_bits())
+            .collect::<Vec<_>>(),
+        values.map(f64::to_bits)
+    );
+}
+
 /// One render request of the shared pipeline (`muz-render`), as `mz render`, `mz stems` and
 /// `mz check --audio` make it in-process.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderJob {
+    pub analysis: Option<JobAnalysis>,
     /// The `.mz` file as the client named it (relative paths are relative to `context.cwd`).
     pub path: String,
     /// Digest of the sources the client compiled. The worker refuses to render others.
@@ -759,9 +819,17 @@ impl JobWarning {
     }
 }
 
-/// What a render job produced. Audio is in files inside the job's `capture_dir`.
+/// Acoustic checks send the rows only. Other renders send the master path.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum RenderedResult {
+    Metrics(#[serde(with = "job_metrics")] Vec<GateMetric>),
+    Master(String),
+}
+
+/// What a render job produced. Any audio is in files inside the job's `capture_dir`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderedCaptures {
+    pub result: RenderedResult,
     pub section: Option<String>,
     pub start_frame: u64,
     pub end_frame: u64,
@@ -770,7 +838,7 @@ pub struct RenderedCaptures {
     pub checkpoints_written: u64,
     /// Prepare warnings, then render warnings, in the order the pipeline raised them.
     pub warnings: Vec<JobWarning>,
-    pub master: String,
+
     pub stems: Vec<(String, String)>,
     pub buses: Vec<(String, String)>,
     pub nodes: Vec<(NodeId, String)>,

@@ -4,8 +4,8 @@
 
 use crate::cli_diag::{render_location, source_location};
 use crate::errors::usage;
-use anyhow::{Context, Result, bail};
-use muz_gates::{GateUnit, StereoSignal, metric_unit};
+use anyhow::Result;
+use muz_gates::{GateUnit, metric_unit};
 use muz_score::CheckAssertionResult;
 use muz_types::{
     CANONICAL_PPQ, Diagnostic, DiagnosticSeverity, GateAnalysis, GateBound, GateCompareOp,
@@ -571,16 +571,13 @@ pub(crate) fn parse_reference_spec(spec: &str) -> Result<(String, PathBuf)> {
     }
 }
 
-/// Reads the `stem_null` reference recordings, keyed by check target. A
-/// target with no `stem_null` rule, a second reference for one target, a
-/// file that cannot be read or a sample rate other than `sample_rate` is an
-/// error: a reference is never silently left unused.
-pub(crate) fn load_references(
+/// Validate every reference name before opening any audio. The analysis
+/// sink opens only the WAVs required for this render.
+pub(crate) fn reference_paths(
     specs: &[(String, PathBuf)],
     topo: &SessionTopology,
     capture: &muz_gates::AcousticCapture,
-    sample_rate: u32,
-) -> Result<BTreeMap<String, StereoSignal>> {
+) -> Result<BTreeMap<String, PathBuf>> {
     let mut out = BTreeMap::new();
     let mut seen = std::collections::BTreeSet::new();
     for (target, path) in specs {
@@ -604,44 +601,9 @@ pub(crate) fn load_references(
         if !capture.references.contains(target) {
             continue;
         }
-        let signal = read_wav_stereo(path, sample_rate).with_context(|| {
-            format!("failed reading `stem_null` reference `{}`", path.display())
-        })?;
-        out.insert(target.clone(), signal);
+        out.insert(target.clone(), path.clone());
     }
     Ok(out)
-}
-
-/// A mono or stereo WAV file as two channels of `f32` samples.
-fn read_wav_stereo(path: &Path, sample_rate: u32) -> Result<StereoSignal> {
-    let mut reader = hound::WavReader::open(path)?;
-    let spec = reader.spec();
-    if spec.sample_rate != sample_rate {
-        bail!(
-            "reference sample rate is {} Hz, expected {sample_rate} Hz",
-            spec.sample_rate
-        );
-    }
-    let samples: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>()?,
-        hound::SampleFormat::Int => {
-            let scale = 2f32.powi(i32::from(spec.bits_per_sample) - 1);
-            reader
-                .samples::<i32>()
-                .map(|s| s.map(|v| v as f32 / scale))
-                .collect::<Result<_, _>>()?
-        }
-    };
-    match spec.channels {
-        1 => Ok((samples.clone(), samples)),
-        2 => Ok(samples
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|f| (f[0], f[1]))
-            .unzip()),
-        n => bail!("reference has {n} channels; expected mono (1) or stereo (2)"),
-    }
 }
 
 #[cfg(test)]

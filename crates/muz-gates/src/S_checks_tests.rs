@@ -950,3 +950,63 @@ fn sample_lengths_are_read_from_wav_and_flac_headers() {
     std::fs::write(dir.path().join("tone.ogg"), b"OggS").unwrap();
     assert_eq!(sample_seconds(&dir.path().join("tone.ogg")), None);
 }
+
+#[test]
+fn a_restarted_analysis_keeps_planar_residuals_reference_hashes_and_master_rows() {
+    let mut piece = Piece::new(&[(0., 1., 60.)], synth());
+    let null = GateRule::StemNull {
+        bound: GateBound::at_most(-90.),
+        scope: GateScope::Any,
+    };
+    piece.topology.gates = vec![
+        GateDecl::new("keys", vec![null.clone(), null.clone()]),
+        GateDecl::new(
+            "master",
+            vec![
+                null.clone(),
+                GateRule::SubMonoCorr {
+                    cutoff_hz: 231.,
+                    bound: GateBound::at_least(-1.),
+                    scope: GateScope::Any,
+                },
+            ],
+        ),
+        GateDecl::new("keys_trk", vec![null.clone()]),
+        GateDecl::new("typo", vec![null]),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("before.wav");
+    let n = 48001;
+    let l = sine(330., 0.3, n);
+    let r = sine(637., 0.4, n);
+    let a = sine(330., 0.2999, n);
+    let b = sine(637., 0.39, n);
+    muz_kernels::write_wav_stereo(&wav, RATE, &a, &b).unwrap();
+    let paths = BTreeMap::from([("keys".into(), wav.clone()), ("master".into(), wav)]);
+    let references = BTreeMap::from([
+        ("keys".into(), (a.clone(), b.clone())),
+        ("master".into(), (a, b)),
+    ]);
+    for end in [n, n - 1] {
+        let stems = BTreeMap::from([("keys_trk".into(), (l[..end].to_vec(), r[..end].to_vec()))]);
+        let expected = evaluate_acoustic_report(&AcousticCheckInput {
+            topology: &piece.topology,
+            section: None,
+            sample_rate: RATE,
+            start_frame: 121,
+            master: (&l[..end], &r[..end]),
+            stems: &stems,
+            references: &references,
+        });
+        let mut checks = StreamingChecks::new(&piece.topology, None, RATE, true, &paths).unwrap();
+        checks.append("master", &r[..11111], &l[..11111]).unwrap();
+        checks.append("keys_trk", &r, &l).unwrap();
+        checks.restart().unwrap();
+        for (l, r) in l[..end].chunks(1373).zip(r[..end].chunks(1373)) {
+            checks.append("keys_trk", l, r).unwrap();
+            checks.append("master", l, r).unwrap();
+        }
+        let actual = checks.finish(121).unwrap();
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+    }
+}

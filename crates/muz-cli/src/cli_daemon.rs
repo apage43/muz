@@ -311,10 +311,32 @@ pub(crate) fn render(
     request: &RenderRequest,
     sample_rate: u32,
 ) -> Result<(RenderOutput, Vec<JobWarning>), DaemonRenderError> {
-    match attach::render_watched(session, ws, tail_s, vocals, request, sample_rate, &|_| true) {
+    let result = run_job(session, ws, tail_s, vocals, request, sample_rate, None)?;
+    Ok((result.output, result.warnings))
+}
+
+pub(crate) fn run_job(
+    session: &mut Session,
+    ws: &CompiledWorkspace,
+    tail_s: Option<f64>,
+    vocals: VocalPolicy,
+    request: &RenderRequest,
+    sample_rate: u32,
+    analysis: Option<muz_proto::JobAnalysis>,
+) -> Result<attach::DaemonRender, DaemonRenderError> {
+    match attach::render_job_watched(
+        session,
+        ws,
+        tail_s,
+        vocals,
+        request,
+        sample_rate,
+        analysis,
+        &|_| true,
+    ) {
         Ok(rendered) => {
             print_warnings(&rendered.warnings);
-            Ok((rendered.output, rendered.warnings))
+            Ok(rendered)
         }
         Err(error) => {
             if let DaemonRenderError::Failed(failure) = &error {

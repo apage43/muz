@@ -204,6 +204,19 @@ pub fn daemon_render(
     cancel: &AtomicBool,
     progress_pct: &AtomicU8,
 ) -> Option<anyhow::Result<RenderOutput>> {
+    daemon_job(link, ws, request, sample_rate, cancel, progress_pct, None)
+        .map(|result| result.map(|r| r.output))
+}
+
+pub(crate) fn daemon_job(
+    link: Option<&DaemonLink>,
+    ws: &CompiledWorkspace,
+    request: &RenderRequest,
+    sample_rate: u32,
+    cancel: &AtomicBool,
+    progress_pct: &AtomicU8,
+    analysis: Option<muz_proto::JobAnalysis>,
+) -> Option<anyhow::Result<attach::DaemonRender>> {
     let link = link?;
     if !is_saved_piece(ws) {
         return None;
@@ -223,14 +236,23 @@ pub fn daemon_render(
         .session()
         .map_err(|e| DaemonRenderError::Attach(AttachError::Client(e)))
         .and_then(|mut session| {
-            attach::render_watched(&mut session, ws, None, vocals, request, sample_rate, &watch)
+            attach::render_job_watched(
+                &mut session,
+                ws,
+                None,
+                vocals,
+                request,
+                sample_rate,
+                analysis,
+                &watch,
+            )
         });
     Some(match result {
         Ok(rendered) => {
             for warning in &rendered.warnings {
                 eprintln!("{}", warning.to_diagnostic());
             }
-            Ok(rendered.output)
+            Ok(rendered)
         }
         Err(error) => {
             let diagnostic = error.to_diagnostic().to_string();

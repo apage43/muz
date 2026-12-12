@@ -1,19 +1,14 @@
 use super::*;
 use anyhow::ensure;
-use muz_gates::{
-    AcousticCheckInput, StaticCheckInput, evaluate_acoustic_report, evaluate_static_checks,
-    performed_parts,
-};
+use muz_gates::{StaticCheckInput, evaluate_static_checks, performed_parts};
 use muz_kernels::write_wav_stereo;
 use muz_proto::{
     JobContext, JobWarning, PluginInspection, PluginParamInfo, RenderFailure, RenderJob,
 };
 use muz_render::{
-    Checkpoints, DEFAULT_SAMPLE_RATE, PrepareOptions, PreparedRender, RenderError, RenderOutput,
-    RenderRequest, RenderWarning, SectionMode, Selection, VocalFallback, VocalPolicy,
-    ensure_renderable_topology,
+    Checkpoints, DEFAULT_SAMPLE_RATE, PrepareOptions, PreparedRender, RenderError, RenderRequest,
+    RenderWarning, SectionMode, VocalFallback, VocalPolicy, ensure_renderable_topology,
 };
-use std::collections::BTreeMap;
 
 /// Keeps the typed render error in the chain under a coded message.
 fn render_error(error: RenderError) -> anyhow::Error {
@@ -109,23 +104,25 @@ fn execute_with(
     } else {
         SectionMode::Exact
     };
-    let mut request = match section {
+    let request = match section {
         Some(section) => RenderRequest::section(section, mode),
         None => RenderRequest::full(),
     }
     .fresh_stem_cache(fresh)
     .checkpoints(checkpoints.clone());
-    if gates {
-        let occurrence = section
-            .map(|s| muz_render::resolve_section(&prepared.topology.spine, s))
-            .transpose()
-            .map_err(render_error)?;
-        let capture = muz_gates::AcousticCapture::for_render(&prepared.topology, occurrence);
-        request = request
-            .stems(Selection::Only(capture.tracks))
-            .buses(Selection::Only(capture.buses));
-    }
-    let output = match prepared.render(&request) {
+    let result = if gates {
+        crate::analysis::measure(
+            &mut prepared,
+            &request,
+            &muz_proto::JobAnalysis::Report {
+                references: Default::default(),
+            },
+            &|_| true,
+        )
+    } else {
+        prepared.render(&request).map(|output| (output, Vec::new()))
+    };
+    let (output, rows) = match result {
         Ok(output) => output,
         Err(error) => {
             // A non-finite sample in a gate render is a failed gate.
@@ -146,27 +143,11 @@ fn execute_with(
     emit_warnings(&output.warnings);
     let topo = prepared.topology.clone();
     drop(prepared);
-    let RenderOutput {
-        start_frame,
-        section,
-        master: (left, right),
-        mut stems,
-        buses,
-        ..
-    } = output;
     if gates {
-        stems.extend(buses);
-        metrics.extend(evaluate_acoustic_report(&AcousticCheckInput {
-            topology: &topo,
-            start_frame,
-            section: section.as_deref(),
-            sample_rate: DEFAULT_SAMPLE_RATE,
-            master: (&left, &right),
-            stems: &stems,
-            references: &BTreeMap::new(),
-        }));
+        metrics.extend(rows);
         return Ok(DaemonResponse::GateReport { revision, metrics });
     }
+    let (left, right) = output.master;
     let DaemonRequest::RenderTarget { out_path, .. } = req else {
         unreachable!()
     };
@@ -230,18 +211,27 @@ fn render_job(root: &Path, job: &RenderJob) -> Result<DaemonResponse> {
         .map(crate::attach::job_warning)
         .collect();
     let progress = ProgressRegion::open(Path::new(&job.capture_dir), job.sample_rate);
-    let rendered = prepared.render_monitored(&crate::attach::render_request(job), &|p| {
+    let request = crate::attach::render_request(job);
+    let monitor = |p| {
         progress.publish(p);
         true
-    });
+    };
+    let rendered = match &job.analysis {
+        Some(analysis) => crate::analysis::measure(&mut prepared, &request, analysis, &monitor)
+            .map(|(output, rows)| (output, Some(rows))),
+        None => prepared
+            .render_monitored(&request, &monitor)
+            .map(|output| (output, None)),
+    };
     progress.finish();
-    let output = match rendered {
+    let (output, analysis) = match rendered {
         Ok(output) => output,
         Err(error) => return Ok(render_failure(&ws, &error, warnings)),
     };
     drop(prepared);
     warnings.extend(output.warnings.iter().map(crate::attach::job_warning));
-    let captures = crate::attach::write_captures(Path::new(&job.capture_dir), &output, warnings)?;
+    let captures =
+        crate::attach::write_captures(Path::new(&job.capture_dir), &output, warnings, analysis)?;
     Ok(DaemonResponse::Rendered(captures))
 }
 

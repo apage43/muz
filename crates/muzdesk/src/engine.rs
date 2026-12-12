@@ -371,7 +371,7 @@ fn ensure_render_running(cancel: &AtomicBool) -> Result<()> {
 
 /// A progress monitor for a cancellable background render: stores the percentage
 /// done (2..=99) in `progress_pct` and stops when `cancel` is set.
-fn background_monitor<'a>(
+pub(crate) fn background_monitor<'a>(
     cancel: &'a AtomicBool,
     progress_pct: &'a AtomicU8,
 ) -> impl Fn(RenderProgress) -> bool + 'a {

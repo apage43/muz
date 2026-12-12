@@ -305,8 +305,11 @@ fn W_attach_render_job_matches_the_in_process_pipeline() {
         let DaemonResponse::Rendered(rendered) = response else {
             panic!("{response:?}");
         };
+        let muz_proto::RenderedResult::Master(master) = &rendered.result else {
+            panic!("expected PCM")
+        };
         assert_eq!(
-            bits(&read_capture(Path::new(&rendered.master)).unwrap()),
+            bits(&read_capture(Path::new(master)).unwrap()),
             bits(&local.master)
         );
         let ids =
