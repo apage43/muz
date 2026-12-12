@@ -195,6 +195,11 @@ def checks(mode, metadata, paths):
             "warnings",
         ]
         yield ["cargo", "build", "--locked", "--workspace", "--all-targets"]
+        # Exercise the CLI without unifying its features with Desk in the workspace build.
+        yield [
+            "cargo", "test", "--locked", "-p", "muz-cli", "--no-default-features",
+            "--bin", "mz", "--test", "X_cli_std_embedded", "--test", "X_cli_build",
+        ]
         # Includes the X_cli_examples JSON judge for every shipped source.
         yield ["cargo", "test", "--locked", "--workspace", "--no-fail-fast"]
 

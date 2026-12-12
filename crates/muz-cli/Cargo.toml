@@ -9,6 +9,10 @@ publish.workspace = true
 name = "mz"
 path = "src/main.rs"
 
+[features]
+default = ["desk"]
+desk = ["dep:muzdesk"]
+
 [dependencies]
 sha2 = { workspace = true }
 anyhow = { workspace = true }
@@ -27,7 +31,7 @@ muz-sema = { workspace = true }
 muz-syntax = { workspace = true }
 muz-types = { workspace = true }
 muz-workspace = { workspace = true }
-muzdesk = { workspace = true }
+muzdesk = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }

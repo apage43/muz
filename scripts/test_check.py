@@ -71,6 +71,7 @@ class Selection(unittest.TestCase):
                     self.assertNotIn("--skip", edited)
         release = list(check.checks("release", self.metadata, set()))
         self.assertIn(["cargo", "test", "--locked", "--workspace", "--no-fail-fast"], release)
+        self.assertTrue(any("--no-default-features" in cmd and "X_cli_build" in cmd for cmd in release))
         self.assertTrue(any("build" in cmd and "--all-targets" in cmd for cmd in release))
         self.assertTrue(any("mz" in cmd and "--check" in cmd for cmd in release))
 

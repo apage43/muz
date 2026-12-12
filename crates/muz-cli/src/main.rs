@@ -7,6 +7,7 @@ mod cli_check;
 mod cli_collab;
 mod cli_daemon;
 mod cli_dawproject;
+#[cfg(feature = "desk")]
 mod cli_desk;
 mod cli_device_state;
 mod cli_devices;
@@ -73,6 +74,7 @@ enum Command {
         #[command(subcommand)]
         action: cli_daemon::DaemonCommand,
     },
+    #[cfg(feature = "desk")]
     /// Launch the `mz desk` companion UI (or run headless `--check-render` / `--check-engine` checks)
     Desk(cli_desk::DeskCmd),
     /// Inspect or record `.muzdesk/notes/` entries
@@ -123,6 +125,7 @@ fn run(command: Command) -> Result<()> {
         Command::Vocals(cmd) => cli_vocals::run(cmd),
         Command::Devices { action } => cli_devices::run(action),
         Command::Daemon { action } => print(cli_daemon::run(action)),
+        #[cfg(feature = "desk")]
         Command::Desk(cmd) => cli_desk::run(cmd),
         Command::Note(cmd) => cli_collab::run_note_cmd(cmd),
         Command::Request(cmd) => cli_collab::run_request_cmd(cmd),

@@ -164,6 +164,7 @@ pub(super) fn measure(prepared: &mut PreparedRender, full: bool, audition: bool)
     Ok(())
 }
 
+#[cfg(feature = "desk")]
 pub(super) fn report_desk(mut stats: muzdesk::engine::DeskBlockProfile) {
     for (i, wave) in stats.waves.iter().enumerate() {
         eprintln!(

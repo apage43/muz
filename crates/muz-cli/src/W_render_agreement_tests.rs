@@ -3,10 +3,7 @@
 
 use crate::cli_render::{RenderArgs, run_render};
 use muz_proto::{DaemonRequest, DaemonResponse};
-use muz_render::DEFAULT_SAMPLE_RATE;
-use muz_score::compile_target;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8};
 
 /// Two bars with a tie over the bar line, modifiers, an insert, two tracks
 /// and a declared tail.
@@ -75,29 +72,36 @@ fn W_render_cli_worker_and_desk_render_identical_samples() {
     );
     let worker = read_wav(&worker_wav);
 
-    let ws = compile_target(&piece).unwrap();
-    let cancel = AtomicBool::new(false);
-    let progress = AtomicU8::new(0);
-    let desk = muzdesk::engine::render_piece_bounce_offline(
-        "agreement",
-        &ws,
-        DEFAULT_SAMPLE_RATE,
-        &cancel,
-        &progress,
-    )
-    .unwrap();
-
     // Form (192 000 frames) plus the declared tail.
     assert_eq!(cli.0.len(), 192_000 + 36_000);
     assert!(cli.0.iter().any(|s| s.abs() > 1e-3), "the piece is audible");
     assert_eq!(bits(worker.0.iter().copied()), bits(cli.0.iter().copied()));
     assert_eq!(bits(worker.1.iter().copied()), bits(cli.1.iter().copied()));
-    assert_eq!(
-        bits(desk.frames.iter().map(|f| f[0])),
-        bits(cli.0.iter().copied())
-    );
-    assert_eq!(
-        bits(desk.frames.iter().map(|f| f[1])),
-        bits(cli.1.iter().copied())
-    );
+    #[cfg(feature = "desk")]
+    {
+        use muz_render::DEFAULT_SAMPLE_RATE;
+        use muz_score::compile_target;
+        use std::sync::atomic::{AtomicBool, AtomicU8};
+
+        let ws = compile_target(&piece).unwrap();
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicU8::new(0);
+        let desk = muzdesk::engine::render_piece_bounce_offline(
+            "agreement",
+            &ws,
+            DEFAULT_SAMPLE_RATE,
+            &cancel,
+            &progress,
+        )
+        .unwrap();
+
+        assert_eq!(
+            bits(desk.frames.iter().map(|f| f[0])),
+            bits(cli.0.iter().copied())
+        );
+        assert_eq!(
+            bits(desk.frames.iter().map(|f| f[1])),
+            bits(cli.1.iter().copied())
+        );
+    }
 }
