@@ -172,6 +172,14 @@ def checks(mode, metadata, paths):
 
     yield ["cargo", "fmt", "--all", "--", "--check"]
     yield ["python3", "-B", "scripts/test_check.py"]
+    yield ["python3", "-B", "scripts/test_measure.py"]
+    if mode == "release" or any(
+        p.startswith("crates/muz-render/examples/session_cost/") or p == "scripts/measure.py"
+        for p in paths
+    ):
+        fixture = ["--locked", "-p", "muz-render", "--features", "testing", "--example", "session_cost"]
+        yield ["cargo", "clippy", *fixture, "--no-deps", "--", "-D", "warnings"]
+        yield ["cargo", "test", *fixture]
     yield ["python3", "-B", "scripts/test_mz_vocal_worker.py"]
     if mode == "quick":
         yield from quick_tests(packages, paths)

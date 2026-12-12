@@ -1,0 +1,308 @@
+//! One workload per process. See scripts/measure.py for repetition and reports.
+mod fixture;
+use anyhow::{Result, bail, ensure};
+use fixture::{Edit, Fixture, RATE};
+use muz_gates::{AcousticCheckInput, AudioMeasurements, evaluate_acoustic_checks};
+use muz_render::{
+    Checkpoints, PreparedRender, RenderRequest, Selection, StemCaching, acoustic_bus_targets,
+    song_end_frame,
+};
+use muz_score::{CompileSession, CompiledWorkspace};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+fn ms(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.
+}
+
+fn rss_kib() -> Result<u64> {
+    let status = fs::read_to_string("/proc/self/status")?;
+    let field = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|s| s.split_whitespace().next())
+        .ok_or_else(|| anyhow::anyhow!("missing Linux VmHWM"))?;
+    Ok(field.parse()?)
+}
+
+fn compile(session: &mut CompileSession, path: &Path) -> Result<CompiledWorkspace> {
+    session
+        .compile_target(path)
+        .map_err(|d| anyhow::anyhow!("compile failed: {d:?}"))
+}
+
+fn build(session: &mut CompileSession, path: &Path) -> Result<(Value, String)> {
+    let start = Instant::now();
+    let ws = compile(session, path)?;
+    let compile_time = start.elapsed();
+    let start = Instant::now();
+    let render = fixture::prepare(&ws, true)?;
+    let preparation = start.elapsed();
+    let c = session.last_costs();
+    let report = session.last_report();
+    let data = json!({
+        "load_ms": ms(c.load),
+        "parse_ms": ms(c.parse),
+        "analysis_ms": ms(c.analysis),
+        "evaluation_ms": ms(c.evaluation),
+        "routing_ms": ms(c.routing),
+        "compile_ms": ms(compile_time),
+        "performance_ms": ms(render.performance_time),
+        "coverage_ms": ms(render.coverage_time),
+        "prepare_ms": ms(preparation),
+        "total_ms": ms(compile_time + preparation),
+        "source_bytes": c.source_bytes,
+        "reparsed": report.reparsed_files.len(),
+        "declarations": report.analysis_recomputed.len(),
+        "patches": report.patches_recomputed.len(),
+        "part_bodies": report.part_bodies_recomputed.len(),
+        "peak_kib": rss_kib()?
+    });
+    // Compare in the same temp directory so locations are significant.
+    // Include a digest of the performed events for each destination.
+    let events: Vec<_> = render
+        .topology
+        .devices
+        .iter()
+        .map(|d| (d.node_id, render.schedule.node_event_digest(d.node_id)))
+        .collect();
+    let identity = format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        ws.topology, ws.parts, ws.warnings, ws.check_assertions, render.warnings, events
+    );
+    Ok((data, format!("{:x}", Sha256::digest(identity))))
+}
+
+fn edits(fixture: Fixture, path: &Path) -> Result<Value> {
+    let mut rows = BTreeMap::new();
+    for edit in Edit::CHANGES {
+        fs::write(path, fixture.score(Edit::Base))?;
+        let mut session = CompileSession::new();
+        compile(&mut session, path)?;
+        fs::write(path, fixture.score(edit))?;
+        let (warm, a) = build(&mut session, path)?;
+        let (cold, b) = build(&mut CompileSession::new(), path)?;
+        ensure!(a == b, "{edit:?} warm and cold scores or schedules differ");
+        rows.insert(format!("{edit:?}.warm"), warm);
+        rows.insert(format!("{edit:?}.cold"), cold);
+    }
+    Ok(json!(rows))
+}
+
+fn live(render: &mut PreparedRender) -> Result<Value> {
+    const BLOCK: usize = 256;
+    let strips: Vec<_> = render
+        .topology
+        .tracks
+        .iter()
+        .filter_map(|t| t.insert_nodes.last().copied().or(t.instrument_node))
+        .chain(
+            render
+                .topology
+                .buses
+                .iter()
+                .filter(|b| b.bus_id != "master")
+                .map(|b| b.insert_nodes.last().copied().unwrap_or(b.node_id)),
+        )
+        .collect();
+    let mixes = strips.iter().map(|id| (*id, Default::default())).collect();
+    let (mut peaks_l, mut peaks_r) = (vec![0.; strips.len()], vec![0.; strips.len()]);
+    let (mut left, mut right) = ([0.; BLOCK], [0.; BLOCK]);
+    let mut events = render.schedule.render_events();
+    let end = song_end_frame(&render.topology, RATE) as usize;
+    let mut ticks = Vec::with_capacity(end.div_ceil(BLOCK));
+    let mut peak = 0f32;
+    let deadline = BLOCK as f64 * 1000. / f64::from(RATE);
+    for frame in (0..end).step_by(BLOCK) {
+        let count = BLOCK.min(end - frame);
+        let start = Instant::now();
+        render
+            .executor
+            .try_render_block_live(
+                &render.schedule.tempo,
+                RATE,
+                frame as u64,
+                count,
+                &mut events,
+                &mixes,
+                &strips,
+                &mut left,
+                &mut right,
+                &mut peaks_l,
+                &mut peaks_r,
+            )
+            .map_err(|e| anyhow::anyhow!("live block: {e:?}"))?;
+        ticks.push(ms(start.elapsed()));
+        for &v in left[..count].iter().chain(&right[..count]) {
+            ensure!(v.is_finite());
+            peak = peak.max(v.abs());
+        }
+    }
+    ensure!(peak > 0.);
+    ticks.sort_by(f64::total_cmp);
+    let p = |q: usize| ticks[(ticks.len() * q).div_ceil(100) - 1];
+    Ok(json!({
+        "frames": end,
+        "blocks": ticks.len(),
+        "p50_ms": p(50),
+        "p95_ms": p(95),
+        "p99_ms": p(99),
+        "max_ms": p(100),
+        "deadline_ms": deadline,
+        "overruns": ticks.iter().filter(|&&n| n > deadline).count(),
+        "peak_kib": rss_kib()?
+    }))
+}
+
+fn capture(render: &mut PreparedRender) -> Result<Value> {
+    let request = RenderRequest::full()
+        .stems(Selection::All)
+        .buses(Selection::Only(
+            acoustic_bus_targets(&render.topology).into_iter().collect(),
+        ))
+        .checkpoints(Checkpoints::Off)
+        .stem_cache(StemCaching::Off);
+    let prepared = rss_kib()?;
+    let start = Instant::now();
+    let output = render.render(&request)?;
+    let render_ms = ms(start.elapsed());
+    let rendered = rss_kib()?;
+    let (left, right) = output.master;
+    let mut stems = output.stems;
+    stems.extend(output.buses);
+    let bytes = stems
+        .values()
+        .map(|(l, r)| (l.len() + r.len()) * size_of::<f32>())
+        .sum::<usize>();
+    let start = Instant::now();
+    let metrics = evaluate_acoustic_checks(&AcousticCheckInput {
+        topology: &render.topology,
+        section: None,
+        sample_rate: RATE,
+        start_frame: 0,
+        master: (&left, &right),
+        stems: &stems,
+        references: &BTreeMap::new(),
+    });
+    let m = AudioMeasurements::new(&left, &right, RATE);
+    let values = [
+        m.integrated_lufs,
+        m.lra_lu,
+        m.true_peak_dbtp,
+        m.crest_db,
+        m.ltas_band_db(2000., 4000.),
+        m.ltas_band_db(4000., 8000.),
+        m.ltas_band_db(8000., 16000.),
+        m.mid_side_db,
+        m.sub_mono_correlation(150.),
+    ];
+    let check_ms = ms(start.elapsed());
+    ensure!(
+        metrics.len() == 1
+            && metrics[0].value == m.true_peak_dbtp
+            && values.iter().all(|v| v.is_finite()),
+        "invalid acoustic fixture"
+    );
+    Ok(json!({
+        "frames": left.len(),
+        "stem_bytes": bytes,
+        "master_bytes": left.len() * 8,
+        "render_ms": render_ms,
+        "check_ms": check_ms,
+        "prepared_kib": prepared,
+        "rendered_kib": rendered,
+        "peak_kib": rss_kib()?,
+        "true_peak": metrics[0].value,
+        "telemetry": values
+    }))
+}
+
+fn run(f: Fixture, work: &str) -> Result<Value> {
+    let dir = tempfile::tempdir()?;
+    fixture::sample(dir.path())?;
+    let path = dir.path().join("piece.mz");
+    if work == "edits" {
+        return edits(f, &path);
+    }
+    fs::write(&path, f.score(Edit::Base))?;
+    let ws = compile(&mut CompileSession::new(), &path)?;
+    ensure!(ws.topology.tracks.len() == f.tracks);
+    let mut render = fixture::prepare(&ws, work != "live")?;
+    if f.long {
+        ensure!(song_end_frame(&render.topology, RATE) == 240 * u64::from(RATE));
+    }
+    match work {
+        "capture" => capture(&mut render),
+        "live" => live(&mut render),
+        _ => bail!("expected edits, capture or live"),
+    }
+}
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().collect();
+    ensure!(
+        args.len() == 3,
+        "session_cost <8|24|48|long> <edits|capture|live>"
+    );
+    println!("{}", run(Fixture::named(&args[1])?, &args[2])?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_reuse_unchanged_declarations_and_match_a_cold_schedule() -> Result<()> {
+        let result = run(Fixture::named("8")?, "edits")?;
+        assert_eq!(result["Comment.warm"]["declarations"], 0);
+        assert_eq!(result["Comment.warm"]["reparsed"], 1);
+        assert!(result["Comment.cold"]["declarations"].as_u64().unwrap() > 0);
+        assert!(result["Table.warm"]["patches"].as_u64().unwrap() > 0);
+        assert!(result["Note.warm"]["part_bodies"].as_u64().unwrap() > 0);
+        for row in result.as_object().unwrap().values() {
+            let stages = [
+                "load_ms",
+                "parse_ms",
+                "analysis_ms",
+                "evaluation_ms",
+                "routing_ms",
+            ]
+            .iter()
+            .map(|name| row[*name].as_f64().unwrap())
+            .sum::<f64>();
+            assert!(stages <= row["compile_ms"].as_f64().unwrap());
+            assert!(row["source_bytes"].as_u64().unwrap() > 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workloads_have_the_expected_layers_and_lengths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fixture::sample(dir.path())?;
+        let path = dir.path().join("score.mz");
+        for size in ["8", "24", "48", "long"] {
+            let f = Fixture::named(size)?;
+            fs::write(&path, f.score(Edit::Base))?;
+            let ws = compile(&mut CompileSession::new(), &path)?;
+            let tracks = &ws.topology.tracks;
+            assert_eq!(tracks.len(), f.tracks);
+            assert_eq!(tracks[0].part_id, tracks[1].part_id);
+            assert_eq!(ws.topology.gates.len(), 1);
+            assert_eq!(ws.topology.gates[0].target, "master");
+            let frames = song_end_frame(&ws.topology, RATE);
+            if f.long {
+                assert_eq!(frames, 240 * u64::from(RATE));
+            } else {
+                assert!(frames > 15 * u64::from(RATE) && frames < 16 * u64::from(RATE));
+            }
+        }
+        Ok(())
+    }
+}

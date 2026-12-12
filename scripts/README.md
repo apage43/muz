@@ -16,6 +16,24 @@ The examples suite checks every standard library and pack module, example direct
 
 Each run uses private XDG directories for runtime, cache, config and data. Set `CARGO_TARGET_DIR` to choose build storage. Optional controls include `CARGO_BUILD_JOBS`, `CARGO_PROFILE_DEV_DEBUG` and `CHECK_NICE`.
 
+## Measure a session
+
+On Linux, use the commands below from the repository root. Give each report a new path. The long run needs several GiB of available memory. Stop other builds and heavy jobs first. No audio device, external plugin installation or daemon is needed.
+
+```sh
+python3 scripts/measure.py /tmp/before.json
+python3 scripts/measure.py /tmp/after.json --compare /tmp/before.json
+python3 scripts/measure.py /tmp/smoke.json --fixture 8 --mode edits --runs 1
+```
+
+The [fixture generator](../crates/muz-render/examples/session_cost/fixture.rs) writes a score and a deterministic mono sample in a temporary directory. The first two tracks share a part. One drives a shaped oscillator through the test host's 64-frame delay plugin, the other a sampler. The third track drives a physical violin. The 8-, 24- and 48-track arrangements accelerate over their last two bars. The long fixture holds 120 bars at 120 BPM with 48 tracks. Its master rule needs four minutes at 48 kHz. Track captures alone cost 4,423,680,000 bytes when all stems are kept.
+
+- **Edits** change one comment, late note, patch table or global tempo. Each warm compile starts with the base score in a new session. The cold compile uses the edited file and an empty session. Both see the OS file cache. Each pair must agree on parts, topology, warning locations and order, assertions and per-node event digests. Source bytes count successful text reads including repeats. Load time covers discovery and reads. Parse time includes both loader scans and changed files in the query database. Analysis includes scopes and dependencies. Evaluation includes part lowering and assertions. Routing includes device and check binding. Thread startup and memo management remain in the overall compile time. Preparation includes performance lowering, scheduling and coverage as well as host and graph initialization.
+- **Live** drives the actual live graph in 256-frame blocks with track and bus meters. The timer covers each block call. It excludes setup, sleeping and hardware. Each run records block percentiles, maximum and misses of the 5.33 ms deadline. A miss is a measured overrun in this workload, not proof of an audible dropout.
+- **Capture** uses the current full-stem request for a master-only check, including the CLI's duplicate master measurement. Checkpoints and stem caching are off. The report separates collected audio bytes from process peak memory at preparation, render and measurement. Peak KiB is Linux VmHWM for the process so far. Each workload repetition starts a new process. All edit pairs in that repetition share its high-water mark.
+
+The driver uses the workspace dev profile. Keep build flags, machine settings and available cores fixed across comparisons. It records 20 edit runs and five of each audio workload by default. Percentiles use nearest rank, so p95 over five runs is the maximum. Session results include the individual observations. Review a cost when its new p95 exceeds the reference p95 by more than twice the observed p50-to-p95 gap. This is a review threshold, not a platform guarantee. Compare the same revision twice before attributing small changes to an optimization. Telemetry and frame counts must reproduce exactly. See the report's `review` field for changes.
+
 ## Other tools
 
 - [`install-hooks.sh`](install-hooks.sh) — Installs an optional git `pre-push` hook that runs `scripts/check.sh --quick` (`--force` to replace an existing hook, `--remove` to uninstall; skip for one push with `git push --no-verify`).

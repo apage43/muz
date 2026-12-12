@@ -245,6 +245,10 @@ impl PluginSession {
 
 /// A piece ready to render.
 pub struct PreparedRender {
+    /// Performance lowering plus schedule construction, before graph execution.
+    pub performance_time: std::time::Duration,
+    /// Time checking the already performed parts against their instruments.
+    pub coverage_time: std::time::Duration,
     // Field order is drop order: the executor owns hosted plugin processors
     // and must go before the session deactivates their controllers.
     pub executor: GraphExecutor,
@@ -401,6 +405,7 @@ impl PreparedRender {
             });
         }
 
+        let start = std::time::Instant::now();
         let mut performed: BTreeMap<NodeId, PerformedPart> = BTreeMap::new();
         for tr in &topology.tracks {
             if let (Some(part_id), Some(node)) = (&tr.part_id, tr.instrument_node)
@@ -436,6 +441,8 @@ impl PreparedRender {
                 }
             }
         }
+
+        let mut performance_time = start.elapsed();
 
         // Nothing stands in for an external plugin that cannot be used.
         let plugin_error = |dev: &DeviceInstanceSpec, failure| RenderError::Plugin {
@@ -510,10 +517,13 @@ impl PreparedRender {
             warnings.push(RenderWarning::PluginAutomation { message });
         }
 
+        let start = std::time::Instant::now();
         let mut schedule = GestureSchedule::new(&topology.automations, &topology.spine, rate);
         for (&node, part) in &performed {
             schedule.add_part(node, part);
         }
+
+        performance_time += start.elapsed();
 
         // Per-node source digests: scheduled events, plus the identity of
         // the plugin binary and settings or of the asset files read.
@@ -676,7 +686,9 @@ impl PreparedRender {
         // nothing answers are left to the render's own count of the notes it
         // played into silence (W0369), which covers the rendered window only
         // and would otherwise say the same thing twice.
+        let start = std::time::Instant::now();
         let coverage = crate::coverage::coverage(ws, &topology, &performed);
+        let coverage_time = start.elapsed();
         warnings.extend(
             coverage
                 .issues
@@ -698,6 +710,8 @@ impl PreparedRender {
             .map_err(RenderError::Graph)?;
         executor.reserve_gestures(&schedule);
         Ok(Self {
+            performance_time,
+            coverage_time,
             executor,
             plugins,
             topology,

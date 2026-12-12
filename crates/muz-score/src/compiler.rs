@@ -1,6 +1,7 @@
 //! Spine-first workspace loader and Layer `S` (`FormSpine`, `PartScore`, `SessionTopology`) compiler
 //! backed by the pure functional `.mz` evaluator and qualified module loader.
 
+use crate::CompileCosts;
 use crate::binding::{
     BindIssue, Binding, DeclKind, DepGraph, FreeVars, ModuleInput, Needs, NodeKey, PartRole,
     Scopes, UseEdge, nearest, value_kind,
@@ -28,6 +29,7 @@ use muz_types::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Instant;
 
 /// Synthesis options collected from `vocal.synth(...)`, `with synth_opts(...)`,
 /// `with vibrato(...)`, or `Vocal(...)` attributes. All fields are optional so
@@ -190,7 +192,7 @@ pub fn compile_target(path: &Path) -> Result<CompiledWorkspace, Vec<Diagnostic>>
 /// importers), library modules included, without compiling them. Fails as `compile_target`
 /// does when a file cannot be read or an import does not resolve.
 pub fn target_source_files(path: &Path) -> Result<Vec<PathBuf>, Vec<Diagnostic>> {
-    load_target(path).map(|loaded| loaded.loaded_files)
+    load_target(path, &mut CompileCosts::default()).map(|loaded| loaded.loaded_files)
 }
 
 /// Lightweight AST-level index of sibling `.mz` files in a spine directory,
@@ -390,8 +392,23 @@ fn index_sibling_ast(file: &SourceFile, index: &mut SiblingIndex) {
     }
 }
 
+impl CompileCosts {
+    fn read_source(&mut self, path: &Path) -> std::io::Result<String> {
+        let src = std::fs::read_to_string(path)?;
+        self.source_bytes += src.len() as u64;
+        Ok(src)
+    }
+
+    fn parse_source(&mut self, path: &str, src: &str) -> ParseOutput {
+        let start = Instant::now();
+        let out = parse(path, src);
+        self.parse += start.elapsed();
+        out
+    }
+}
+
 /// Reads `path` (a `.mz` file or a piece directory, spine-first) and its imports.
-fn load_target(path: &Path) -> Result<LoadedTarget, Vec<Diagnostic>> {
+fn load_target(path: &Path, costs: &mut CompileCosts) -> Result<LoadedTarget, Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
     let mut context = LoadContext::default();
     let mut active_spine_canon: Option<PathBuf> = None;
@@ -437,9 +454,12 @@ fn load_target(path: &Path) -> Result<LoadedTarget, Vec<Diagnostic>> {
             .to_path_buf();
         let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let mut files = Vec::new();
-        let standalone = std::fs::read_to_string(path)
+        let standalone = costs
+            .read_source(path)
             .ok()
-            .map(|src| declares_own_piece_or_form(&parse(&path.to_string_lossy(), &src).file))
+            .map(|src| {
+                declares_own_piece_or_form(&costs.parse_source(&path.to_string_lossy(), &src).file)
+            })
             .unwrap_or(false);
         if file_name != "spine.mz" && !standalone {
             let spine = parent.join("spine.mz");
@@ -462,6 +482,7 @@ fn load_target(path: &Path) -> Result<LoadedTarget, Vec<Diagnostic>> {
 
     for seed in &seed_files {
         load_file_recursive(
+            costs,
             seed,
             &root_dir,
             active_spine_canon.as_deref(),
@@ -503,7 +524,7 @@ fn load_target(path: &Path) -> Result<LoadedTarget, Vec<Diagnostic>> {
         let mut loaded_free: BTreeSet<String> = BTreeSet::new();
         for lf in &loaded_files {
             if let Some(src) = sources.get(lf) {
-                let ast = parse(&lf.to_string_lossy(), src).file;
+                let ast = costs.parse_source(&lf.to_string_lossy(), src).file;
                 loaded_defined.extend(top_level_value_names(&ast));
                 loaded_free.extend(module_unresolved_free_vars(&ast));
             }
@@ -515,10 +536,10 @@ fn load_target(path: &Path) -> Result<LoadedTarget, Vec<Diagnostic>> {
 
         let mut sibling_patch_files: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         for sib in &sibling_paths {
-            let Ok(src) = std::fs::read_to_string(sib) else {
+            let Ok(src) = costs.read_source(sib) else {
                 continue;
             };
-            let ast = parse(&sib.to_string_lossy(), &src).file;
+            let ast = costs.parse_source(&sib.to_string_lossy(), &src).file;
             if declares_own_piece_or_form(&ast) {
                 continue;
             }
@@ -555,6 +576,7 @@ fn load_target(path: &Path) -> Result<LoadedTarget, Vec<Diagnostic>> {
                 let norm = canonical_or_self(&prov);
                 context.patch_providers.insert(norm);
                 load_file_recursive(
+                    costs,
                     &prov,
                     &root_dir,
                     active_spine_canon.as_deref(),
@@ -589,13 +611,15 @@ pub(crate) fn compile_target_with(
     path: &Path,
     memo: &mut CompileMemo,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
+    let load_start = Instant::now();
     let LoadedTarget {
         root_dir,
         loaded_files,
         sources,
         import_map,
         context,
-    } = load_target(path)?;
+    } = load_target(path, &mut memo.costs)?;
+    memo.costs.load = load_start.elapsed().saturating_sub(memo.costs.parse);
     compile_loaded_sources_with_imports(
         root_dir,
         path.to_path_buf(),
@@ -631,6 +655,7 @@ pub(crate) fn compile_source_str_with(
 
 #[allow(clippy::too_many_arguments)]
 fn load_file_recursive(
+    costs: &mut CompileCosts,
     path: &Path,
     root_dir: &Path,
     active_spine_canon: Option<&Path>,
@@ -647,14 +672,14 @@ fn load_file_recursive(
     if !visited.insert(norm.clone()) {
         return;
     }
-    let src = match std::fs::read_to_string(path) {
+    let src = match costs.read_source(path) {
         Ok(s) => s,
         Err(e) => {
             diagnostics.push(io_diag(path, format!("failed to read source file: {e}")));
             return;
         }
     };
-    let parsed = parse(&path.to_string_lossy(), &src);
+    let parsed = costs.parse_source(&path.to_string_lossy(), &src);
     let importer_dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -697,6 +722,7 @@ fn load_file_recursive(
             explicit_imports.insert(resolved_norm);
             import_map.insert((path.to_path_buf(), u.path.clone()), resolved.clone());
             load_file_recursive(
+                costs,
                 &resolved,
                 root_dir,
                 active_spine_canon,
@@ -712,7 +738,9 @@ fn load_file_recursive(
             if u.alias.is_none()
                 && let Some(imp_src) = sources.get(&resolved)
             {
-                let imp_ast = parse(&resolved.to_string_lossy(), imp_src).file;
+                let imp_ast = costs
+                    .parse_source(&resolved.to_string_lossy(), imp_src)
+                    .file;
                 bare_import_exports.extend(top_level_value_names(&imp_ast));
             }
         }
@@ -736,9 +764,11 @@ fn load_file_recursive(
                 && !is_active
                 && !already_explicit
                 && !in_cycle
-                && let Ok(spine_src) = std::fs::read_to_string(&neighbor_spine)
+                && let Ok(spine_src) = costs.read_source(&neighbor_spine)
             {
-                let spine_ast = parse(&neighbor_spine.to_string_lossy(), &spine_src).file;
+                let spine_ast = costs
+                    .parse_source(&neighbor_spine.to_string_lossy(), &spine_src)
+                    .file;
                 let spine_exports = top_level_value_names(&spine_ast);
                 let free = module_unresolved_free_vars(&parsed.file);
                 let needs_neighbor_spine = free
@@ -750,6 +780,7 @@ fn load_file_recursive(
                         .external_spine_for
                         .insert(norm.clone(), neighbor_norm);
                     load_file_recursive(
+                        costs,
                         &neighbor_spine,
                         root_dir,
                         active_spine_canon,
@@ -3413,7 +3444,9 @@ fn compile_pass(
     main_bars: Option<u32>,
     memo: &mut CompileMemo,
 ) -> Result<PassOutcome, Vec<Diagnostic>> {
+    let analysis_start = Instant::now();
     let CompileMemo {
+        costs,
         query_db,
         patches: patch_memo,
         bodies: body_memo,
@@ -3424,6 +3457,7 @@ fn compile_pass(
     let mut patches: BTreeMap<String, CompiledPatch> = BTreeMap::new();
     let mut assets: BTreeMap<String, String> = BTreeMap::new();
 
+    let parse_before = query_db.parse_time();
     for path in loaded_files {
         let src = sources.get(path).map(String::as_str).unwrap_or("");
         query_db.set_source(path.to_string_lossy(), src);
@@ -3726,6 +3760,10 @@ fn compile_pass(
         return Err(diagnostics);
     }
 
+    let parsed = query_db.parse_time() - parse_before;
+    costs.parse += parsed;
+    costs.analysis += analysis_start.elapsed().saturating_sub(parsed);
+    let evaluation_start = Instant::now();
     let ModuleEval {
         mut eval,
         deferred_lets,
@@ -3877,6 +3915,9 @@ fn compile_pass(
     diagnostics.extend(check_errors.drain(..).map(CheckError::into_diagnostic));
     // `mz eval <file> <expr>`: the expression sees what the target file sees.
     crate::eval_probe::run_pending(&mut eval, target_path, loaded_files, sources);
+
+    costs.evaluation += evaluation_start.elapsed();
+    let routing_start = Instant::now();
 
     // Tracks and buses are named once, and a track plays a declared part.
     let errors_before_routes = diagnostics.len();
@@ -4090,6 +4131,7 @@ fn compile_pass(
         return Err(diagnostics);
     }
 
+    costs.routing += routing_start.elapsed();
     Ok(PassOutcome::Done(Box::new(CompiledWorkspace {
         root_dir: root_dir.to_path_buf(),
         target_path: target_path.to_path_buf(),

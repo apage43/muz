@@ -45,10 +45,25 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Non-overlapping wall times for a successful compile. The loader reads
+/// sources and resolves membership. Its syntax scans and the query
+/// database's parses both count towards parsing. Repeated passes add up.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CompileCosts {
+    pub source_bytes: u64,
+    pub load: Duration,
+    pub parse: Duration,
+    pub analysis: Duration,
+    pub evaluation: Duration,
+    pub routing: Duration,
+}
 
 /// The memo one compile reads and fills.
 #[derive(Debug, Default)]
 pub(crate) struct CompileMemo {
+    pub(crate) costs: CompileCosts,
     pub(crate) query_db: QueryDb,
     pub(crate) patches: PatchMemo,
     pub(crate) bodies: BodyMemo,
@@ -879,6 +894,11 @@ impl CompileSession {
         &self.report
     }
 
+    /// Stage costs from the last compile. Excludes thread startup and memo cleanup.
+    pub fn last_costs(&self) -> CompileCosts {
+        self.memo.costs
+    }
+
     pub fn query_db(&self) -> &QueryDb {
         &self.memo.query_db
     }
@@ -887,6 +907,7 @@ impl CompileSession {
         &mut self,
         compile: impl FnOnce(&mut CompileMemo) -> Result<CompiledWorkspace, Vec<Diagnostic>>,
     ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
+        self.memo.costs = CompileCosts::default();
         self.memo.query_db.take_log();
         self.memo.patches.recomputed.clear();
         self.memo.bodies.recomputed.clear();

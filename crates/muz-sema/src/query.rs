@@ -85,6 +85,7 @@ pub struct QueryDb {
     files: BTreeMap<String, FileEntry>,
     re_evals: u64,
     log: QueryLog,
+    parse_time: std::time::Duration,
     /// Bumped by [`QueryDb::start_generation`]; each file remembers the last one it was set in.
     generation: u64,
 }
@@ -306,6 +307,11 @@ impl QueryDb {
         &self.files[&file].analysis
     }
 
+    /// Time inside the parser for changed files in this generation.
+    pub fn parse_time(&self) -> std::time::Duration {
+        self.parse_time
+    }
+
     pub fn get_analysis(&self, file: &str) -> Option<&ModuleAnalysis> {
         self.files.get(file).map(|e| &e.analysis)
     }
@@ -334,6 +340,7 @@ impl QueryDb {
     /// are dropped then. A compile session calls this before each compile, so files that
     /// left the project do not stay in memory.
     pub fn start_generation(&mut self) {
+        self.parse_time = std::time::Duration::ZERO;
         self.generation += 1;
     }
 
@@ -369,7 +376,9 @@ impl QueryDb {
     }
 
     fn analyze_file(&mut self, file: &str, src: &str, old: FileMemo) -> (ModuleAnalysis, FileMemo) {
+        let start = std::time::Instant::now();
         let parsed = parse(file, src);
+        self.parse_time += start.elapsed();
         let module_id = module_def_id(file);
         let FileMemo {
             decls: mut old_memo,

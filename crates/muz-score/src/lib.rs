@@ -32,7 +32,7 @@ pub use lens::{
     recompile_with_sources, render_score_bars, render_score_override, verify_param_written,
 };
 pub use lyrics::{align_lyrics_to_events, split_syllable_phones};
-pub use memo::{CompileSession, RecompileReport, RecomputedBody, RecomputedPatch};
+pub use memo::{CompileCosts, CompileSession, RecompileReport, RecomputedBody, RecomputedPatch};
 pub use perf_meta::{
     ArgUnit, CheckAssertionResult, ExpressCurve, LaneShape, LaneUnit, ModifierError, ModifierScope,
     NoteSource, PartLane, PartPerformanceData, PerformModifier, ScoreGesture, SwingAnchor,
