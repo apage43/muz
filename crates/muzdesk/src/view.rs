@@ -2575,7 +2575,7 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         let bar_h = (replay_roll_h / (p_span + 2.0)).clamp(5.0, 12.0);
         let pad_y = 4.0;
         let usable_h = (replay_roll_h - pad_y * 2.0 - bar_h).max(2.0);
-        let track_col = theme::track(s.selected_track);
+        let track_col = theme::track(s.selection.track);
 
         // Captured notes
         let max_cap_x0 = (roll_w - 6.0).max(0.0);

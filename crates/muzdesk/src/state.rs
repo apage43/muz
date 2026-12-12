@@ -6,6 +6,7 @@
 
 mod audio;
 mod comparison;
+mod selection;
 use crate::audio_cache::CachedAudio;
 pub(crate) use audio::OfflineMix;
 pub use audio::{
@@ -15,6 +16,8 @@ pub use audio::{
 use audio::{AudioBackend, BounceJobOutput, FreezeCut, FreezeJobOutput, PreparedAudioSource};
 use comparison::TrialPhase;
 pub use comparison::{AbxSide, AbxState, ListeningMode, TrialKey};
+pub use selection::Selection;
+pub(crate) use selection::{Control, ControlEdit};
 
 use crate::audition::{AuditionKey, ChangeEvaluation, LiveAudition, evaluate_changes};
 use crate::clock::LiveBindings;
@@ -274,14 +277,6 @@ pub fn freeze_reject_reason_text(reason: &FreezeRejectReason) -> String {
             "Already captured inside frozen bus {bus_id}. Unfreeze {bus_id} to freeze or edit this strip independently."
         ),
     }
-}
-
-/// Shared musical selection driving Sketch, Review note anchoring, Flow, and Source jump.
-/// Explicitly separated from `loop_span` / `looping`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Selection {
-    pub tracks: Vec<usize>,
-    pub bars: Option<TickSpan>,
 }
 
 /// Per-track Freeze lifecycle state.
@@ -1583,8 +1578,7 @@ pub struct DeskState {
     pub expanded_auto_owners: BTreeSet<AutoOwner>,
 
     // Track / Inspector selection
-    pub selected_track: usize,
-    pub selected_flow_node: Option<NodeId>,
+    active_control: Option<ControlEdit>,
     pub hovered_flow_node: Option<NodeId>,
     pub inspector_expanded_all: BTreeSet<NodeId>,
 
@@ -1973,9 +1967,10 @@ impl DeskState {
             follow_playhead: true,
             follow_paused_by_scroll: false,
             selection: Selection {
-                tracks: vec![selected_track],
-                bars: None,
+                track: selected_track,
+                ..Default::default()
             },
+            active_control: None,
             camera: ArrangementCamera::default(),
             lane_zoom_level: 1,
             lane_heights: BTreeMap::new(),
@@ -1986,8 +1981,6 @@ impl DeskState {
             automation_lanes,
             show_all_automation: false,
             expanded_auto_owners: BTreeSet::new(),
-            selected_track,
-            selected_flow_node: None,
             hovered_flow_node: None,
             inspector_expanded_all: BTreeSet::new(),
             sketch_baseline_notes: sketch_build.roll.notes.clone(),
@@ -3673,24 +3666,6 @@ impl DeskState {
         self.clear_audition_banner();
         self.pending_vocal_audio = None;
         let keep_context = !reset_playhead;
-        let selected_track_id = self
-            .topology
-            .tracks
-            .get(self.selected_track)
-            .map(|t| t.track_id.clone());
-        let selected_tracks: Vec<_> = self
-            .selection
-            .tracks
-            .iter()
-            .filter_map(|&idx| self.topology.tracks.get(idx).map(|t| t.track_id.clone()))
-            .collect();
-        let selected_device = self.selected_flow_node.and_then(|node| {
-            self.topology
-                .devices
-                .iter()
-                .find(|device| device.node_id == node)
-                .map(|device| device.path.clone())
-        });
         let prev_tick = if reset_playhead {
             ScoreTick::ZERO
         } else {
@@ -3716,6 +3691,15 @@ impl DeskState {
 
         // The worker stages moves from the source the desk shows.
         self.send_desk_command(DeskCommand::SourceShown(Box::new(stamp)), None);
+        self.selection.rebind(
+            &self.topology,
+            &topo,
+            keep_context,
+            &mut self.shell.flow_drill,
+        );
+        self.active_control = None;
+        self.hovered_flow_node = None;
+        self.inspector_expanded_all.clear();
         self.workspace = ws;
         self.active_spine = local_spine;
         self.bars = topo.spine.bar_map(None);
@@ -3762,47 +3746,12 @@ impl DeskState {
         self.pending_workspace = None;
 
         if switching_piece {
-            let find_track = |id: &str| self.topology.tracks.iter().position(|t| t.track_id == id);
-            self.selected_track = selected_track_id
-                .as_deref()
-                .filter(|_| keep_context)
-                .and_then(find_track)
-                .or_else(|| {
-                    self.topology
-                        .tracks
-                        .iter()
-                        .position(|t| t.part_id.is_some())
-                })
-                .unwrap_or(0);
-            self.selected_flow_node = if keep_context {
-                selected_device.as_ref().and_then(|path| {
-                    self.topology
-                        .devices
-                        .iter()
-                        .find(|device| device.path == *path)
-                        .map(|device| device.node_id)
-                })
-            } else {
-                None
-            };
-            self.hovered_flow_node = None;
             if reset_playhead {
                 self.looping = false;
                 self.loop_span = None;
                 self.camera = ArrangementCamera::default();
                 self.follow_paused_by_scroll = false;
                 self.selection.bars = None;
-            }
-            self.selection.tracks = if keep_context {
-                selected_tracks
-                    .iter()
-                    .filter_map(|id| find_track(id))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            if self.selection.tracks.is_empty() {
-                self.selection.tracks.push(self.selected_track);
             }
             self.sketch_view.pinned_notice = None;
             self.shell.flow_drill = FlowDrill::Piece;
@@ -3845,11 +3794,7 @@ impl DeskState {
             self.sketch_view.scroll_y = 0.0;
             self.sketch_view.scroll_needs_center = true;
             self.expanded_auto_owners.clear();
-            self.sync_note_scope_from_context();
         } else {
-            self.selected_track = self
-                .selected_track
-                .min(self.topology.tracks.len().saturating_sub(1));
             // Mark any frozen stems as OutOfDate on source reload (they play live until refrozen)
             for status in self.freeze_states.values_mut() {
                 if *status == FreezeStatus::Frozen {
@@ -3877,6 +3822,7 @@ impl DeskState {
             .round()
             .max(0.0) as u64;
 
+        self.sync_note_scope_from_context();
         // Reload sketch cleanly, NEVER dropping dirty drafts on reload!
         if switching_piece {
             self.load_sketch_for_target(false);
@@ -4654,19 +4600,6 @@ impl DeskState {
 
     // ---- Track & Sketch Truthfulness / Draft Preservation ----
 
-    pub fn select_track(&mut self, track_idx: usize) {
-        if track_idx < self.topology.tracks.len() {
-            let changed = self.selected_track != track_idx;
-            self.selected_track = track_idx;
-            self.selection.tracks = vec![track_idx];
-            if changed {
-                self.sync_note_scope_from_context();
-                self.on_selection_or_playhead_changed();
-                self.sync_keyboard_to_playhead();
-            }
-        }
-    }
-
     pub fn is_sketch_dirty(&self) -> bool {
         if self.sketch.notes.len() != self.sketch_baseline_notes.len() {
             return true;
@@ -4790,7 +4723,7 @@ impl DeskState {
             build_sketch_exact_span(
                 &self.workspace,
                 &self.topology,
-                self.selected_track,
+                self.selection.track,
                 requested_span.unwrap_or_else(|| {
                     bar_window_around(
                         &self.topology.spine,
@@ -4803,7 +4736,7 @@ impl DeskState {
             build_sketch_for_track(
                 &self.workspace,
                 &self.topology,
-                self.selected_track,
+                self.selection.track,
                 requested_span,
                 self.playhead_tick(),
                 self.sketch_view.window_bars,
@@ -4828,15 +4761,6 @@ impl DeskState {
         self.sketch_view.requested_span = built.requested_span;
         self.auto_fit_sketch_camera();
         self.sync_live_bindings();
-    }
-
-    /// Explicit switch to another track from Sketch's `[Track ▾]` picker (saves dirty draft first!).
-    pub fn sketch_pick_track(&mut self, track_idx: usize) {
-        self.sketch_view.track_picker_open = false;
-        self.selected_track = track_idx.min(self.topology.tracks.len().saturating_sub(1));
-        self.selection.tracks = vec![self.selected_track];
-        self.reload_sketch_for_target(false);
-        self.sync_keyboard_to_playhead();
     }
 
     /// Numbered bars include the pickup at zero when present.
@@ -4864,7 +4788,7 @@ impl DeskState {
         }
         self.sync_sketch_draft();
         let built =
-            build_sketch_exact_span(&self.workspace, &self.topology, self.selected_track, exact);
+            build_sketch_exact_span(&self.workspace, &self.topology, self.selection.track, exact);
         let key = self.sketch_draft_key(&built.roll);
         self.sketch_baseline_notes = built.roll.notes.clone();
         if let Some(saved) = self.sketch_drafts.get(&key).cloned() {
@@ -5225,7 +5149,7 @@ impl DeskState {
         let part_id = self
             .topology
             .tracks
-            .get(self.selected_track)
+            .get(self.selection.track)
             .and_then(|t| t.part_id.as_deref())
             .unwrap_or("lead");
         let tick = self.playhead_tick();
@@ -5883,7 +5807,7 @@ impl DeskState {
             .bars
             .or(self.loop_span)
             .or_else(|| self.active_section().map(|s| s.span));
-        self.review.note_scope_track = Some(self.selected_track);
+        self.review.note_scope_track = Some(self.selection.track);
     }
 
     pub fn clear_note_scope(&mut self) {
@@ -5961,7 +5885,7 @@ impl DeskState {
     pub fn selected_instrument_node(&self) -> Option<NodeId> {
         self.topology
             .tracks
-            .get(self.selected_track)
+            .get(self.selection.track)
             .and_then(|t| t.instrument_node)
             .or_else(|| self.topology.tracks.first().and_then(|t| t.instrument_node))
     }
@@ -5984,7 +5908,7 @@ impl DeskState {
     }
 
     pub fn is_selected_track_score_muted(&self) -> bool {
-        self.is_track_score_muted(self.selected_track)
+        self.is_track_score_muted(self.selection.track)
     }
 
     pub fn sync_score_muted_nodes(&self) {
@@ -6029,7 +5953,7 @@ impl DeskState {
     }
 
     pub fn toggle_selected_track_score_mute(&mut self) {
-        self.toggle_score_mute(self.selected_track);
+        self.toggle_score_mute(self.selection.track);
     }
 
     pub fn handle_kb_event(&mut self, ev: KeyboardEvent) {
@@ -6911,7 +6835,7 @@ impl DeskState {
         self.shell.rail = None;
         self.shell.dock_maximized = false;
         self.shell.keys_open = false;
-        self.selected_flow_node = None;
+        self.selection.device = None;
         self.sketch_view.track_picker_open = false;
         self.shell.show_shortcuts_popup = false;
         self.shell.show_engine_popover = false;
@@ -6933,7 +6857,7 @@ impl DeskState {
             self.shell.dock_maximized = false;
             if self.shell.rail == Some(Rail::Inspector) {
                 self.shell.rail = None;
-                self.selected_flow_node = None;
+                self.selection.device = None;
             }
             self.set_status("Closed dock");
         } else {
@@ -7006,22 +6930,9 @@ impl DeskState {
         self.sync_live_bindings();
     }
 
-    pub fn open_inspector_for_node(&mut self, nid: NodeId) {
-        self.selected_flow_node = Some(nid);
-        self.shell.rail = Some(Rail::Inspector);
-        if let Some(ti) = self
-            .strips
-            .iter()
-            .position(|st| !st.is_bus && st.node_id == nid)
-        {
-            self.select_track(ti);
-        }
-        self.sync_live_bindings();
-    }
-
     pub fn close_rail(&mut self) {
         if self.shell.rail == Some(Rail::Inspector) {
-            self.selected_flow_node = None;
+            self.selection.device = None;
         }
         self.shell.rail = None;
         self.sync_live_bindings();
@@ -7133,7 +7044,7 @@ impl DeskState {
     pub fn selected_track_name(&self) -> &str {
         self.topology
             .tracks
-            .get(self.selected_track)
+            .get(self.selection.track)
             .map(|t| t.track_id.as_str())
             .unwrap_or("track")
     }
@@ -7276,7 +7187,7 @@ impl DeskState {
         let part = self
             .topology
             .tracks
-            .get(self.selected_track)
+            .get(self.selection.track)
             .and_then(|t| t.part_id.as_deref())
             .unwrap_or("gtr_rhythm");
         self.topology
@@ -7370,9 +7281,10 @@ impl DeskState {
             return None;
         }
         let si = self
-            .selected_flow_node
+            .selection
+            .device
             .and_then(|nid| self.strips.iter().position(|st| st.node_id == nid))
-            .unwrap_or(self.selected_track);
+            .unwrap_or(self.selection.track);
         let st = self.strips.get(si)?;
         let vt = (!st.is_bus)
             .then(|| self.vocals.track_by_index(si))

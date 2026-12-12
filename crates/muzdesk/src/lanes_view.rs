@@ -1405,7 +1405,7 @@ fn track_lane_rows(
         return lanes_col;
     };
 
-    let selected = s.selected_track == ti;
+    let selected = s.selection.track == ti;
     // Strips list the tracks first, in topology order.
     let strip_muted = s.strips.get(ti).is_some_and(|strip| strip.mute);
     let score_muted = s.is_track_score_muted(ti);

@@ -457,7 +457,7 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
             if !repeat {
                 match &s.shell.flow_drill {
                     FlowDrill::Device(_) => {
-                        s.shell.flow_drill = FlowDrill::Track(s.selected_track);
+                        s.shell.flow_drill = FlowDrill::Track(s.selection.track);
                     }
                     FlowDrill::Track(ti) => {
                         if let Some(tr) = s.topology.tracks.get(*ti) {

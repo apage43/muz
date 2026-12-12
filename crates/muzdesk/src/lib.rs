@@ -1537,7 +1537,7 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
             .find(|s| s.is_bus && s.id == "bass_bus")
             .unwrap()
             .node_id;
-        st.selected_flow_node = Some(bass_bus_nid);
+        st.selection.device = Some(bass_bus_nid);
         let hi_layout = mixer_view::compute_flow_graph_layout(&st);
         assert!(hi_layout.edges.iter().any(|e| e.highlighted));
         assert!(hi_layout.edges.iter().any(|e| e.dimmed));
@@ -3260,7 +3260,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
 
         // Update CPU measurement -> rendered CPU % text must repaint immediately
         rt.state.node_cpu_pct.insert(track0_chain, 27.4);
-        rt.state.selected_flow_node = Some(track0_nid);
+        rt.state.selection.device = Some(track0_nid);
         rt.invalidate();
         rt.frame(0.016);
         assert!(

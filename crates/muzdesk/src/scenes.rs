@@ -48,7 +48,7 @@ pub fn scene_default(s: &mut DeskState) {
     s.shell.flow_drill = FlowDrill::Piece;
     s.shell.review_tab = ReviewTab::ToAnswer;
     s.shell.source_tab = SourceTab::Source;
-    s.selected_flow_node = None;
+    s.selection.device = None;
     s.library.close_picker();
     s.library.drawer_open = false;
     s.shell.show_shortcuts_popup = false;

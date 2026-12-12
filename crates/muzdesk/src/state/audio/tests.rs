@@ -539,7 +539,7 @@ fn undo_sketch_before_stage_reply(fail_write: bool) {
     }
     desk.rebuild_desk_worker(true);
     let baseline = desk.sketch.notes.clone();
-    let lead = desk.selected_track;
+    let lead = desk.selection.track;
     let pad = desk
         .topology
         .tracks
@@ -773,4 +773,127 @@ fn provenance_relocates_memoized_inline_notes_when_lines_move() {
     let second = session.compile_target(&piece.target).unwrap();
     assert_eq!(locations(&second), [10, 12]);
     assert!(session.last_report().part_bodies_recomputed.is_empty());
+}
+
+#[test]
+fn focus_and_refresh_never_redirect_a_pressed_control() {
+    use crate::state::{Control, ControlEdit, FlowDrill};
+    use rune::Phase;
+    let piece = Piece::new(PIECE);
+    let mut desk = piece.open();
+    let lead = strip(&desk, "lead");
+    let pad = strip(&desk, "pad");
+    let pressed = ControlEdit::new(desk.source_generation, Control::Gain(lead));
+    assert!(pressed.accepts(&mut desk, Phase::Down));
+    desk.sketch_pick_track(pad);
+    assert_eq!(desk.review.note_scope_track, Some(pad));
+    let unrelated = ControlEdit::new(desk.source_generation, Control::Gain(pad));
+    assert!(!unrelated.accepts(&mut desk, Phase::Move));
+    assert!(pressed.accepts(&mut desk, Phase::Up));
+    assert!(pressed.accepts(&mut desk, Phase::Down));
+    desk.drill_into(FlowDrill::Track(pad));
+    let instrument = desk.topology.tracks[pad].instrument_node.unwrap();
+    desk.open_inspector_for_node(instrument);
+    let span = desk.span_for_bars(2, 2);
+    desk.set_bar_selection(Some(span));
+    let text = PIECE
+        .replace("track lead = lead -> synth.studio() -> band @ -6dB\n", "")
+        .replace(
+            "bus band =",
+            "track lead = lead -> synth.studio() -> band @ -6dB\nbus band =",
+        );
+    std::fs::write(&piece.target, &text).unwrap();
+    reload(&mut desk, &piece);
+    let new_pad = strip(&desk, "pad");
+    assert_ne!(pad, new_pad);
+    assert_eq!(desk.selection.track, new_pad);
+    assert_eq!(
+        desk.selection.device,
+        desk.topology.tracks[new_pad].instrument_node
+    );
+    assert_eq!(desk.shell.flow_drill, FlowDrill::Track(new_pad));
+    assert_eq!(desk.review.note_scope_track, Some(new_pad));
+    assert_eq!(desk.review.note_scope_bars, Some(span));
+    assert_eq!(desk.sketch.part_id, "pad");
+    assert!(!pressed.accepts(&mut desk, Phase::Up));
+    let rebound = ControlEdit::new(desk.source_generation, Control::Gain(lead));
+    assert!(!rebound.accepts(&mut desk, Phase::Up));
+    assert!(desk.changes.is_empty());
+    desk.shutdown();
+}
+
+#[test]
+fn keyboard_focus_during_a_mix_drag_leaves_the_original_strip_as_owner() {
+    let piece = Piece::new(PIECE);
+    let mut desk = piece.open();
+    desk.toggle_dock(crate::state::Dock::Mix);
+    desk.shell.rail = Some(crate::state::Rail::Review);
+    desk.shell.review_tab = crate::state::ReviewTab::Notes;
+    let mut rt = rune::Runtime::new(
+        desk,
+        crate::view::desk_view,
+        (1680., 980.),
+        rune::Env::new(true, 1.),
+    );
+    rt.on_key = Some(crate::keys::on_key);
+    rt.frame(0.);
+    rt.frame(0.016);
+    let (rect, _) = rt.presented("strip-fader-0").expect("first fader");
+    let x = rect[0] + rect[2] * 0.5;
+    let y = rect[1] + rect[3] * 0.5;
+    let gain = rt.state.strips[0].gain_db;
+    let other = rt.state.strips[1].gain_db;
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y - 5.);
+    rt.update(|desk, tx| {
+        desk.select_track(1);
+        tx.focus("note-draft", true);
+    });
+    rt.frame(0.016);
+    rt.update(|_, tx| {
+        assert_eq!(tx.focused(), Some("note-draft"));
+    });
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Delete,
+        mods: Default::default(),
+    });
+    rt.pointer_move(x, y - 14.);
+    rt.pointer_up(x, y - 14.);
+    rt.frame(0.016);
+    assert_eq!(rt.state.selection.track, 1);
+    assert!(rt.state.strips[0].gain_db > gain);
+    assert_eq!(rt.state.strips[1].gain_db, other);
+    rt.state.shutdown();
+}
+
+#[test]
+fn a_late_render_cannot_take_over_a_newer_bounce_or_move_selection() {
+    let piece = Piece::new(PIECE);
+    let mut desk = piece.open();
+    desk.select_track(strip(&desk, "pad"));
+    desk.set_bar_selection(Some(desk.span_for_bars(2, 2)));
+    let selection = desk.selection.clone();
+    desk.start_freeze_track("lead".into()).unwrap();
+    wait_for_job(&mut desk, BgJobKind::Freeze("lead".into()));
+    assert_eq!(desk.freeze_status_for("lead"), FreezeStatus::Frozen);
+    assert_eq!(desk.selection, selection);
+    desk.start_bounce(BounceScope::WholePiece);
+    let first = desk
+        .bg_jobs
+        .values()
+        .find(|job| job.kind == BgJobKind::Bounce)
+        .unwrap()
+        .stamp
+        .clone();
+    desk.start_bounce(BounceScope::WholePiece);
+    wait_for_job(&mut desk, BgJobKind::Bounce);
+    let second = desk.active_bounce_record_id().unwrap();
+    assert_ne!(first.job_id, second);
+    let history = desk.bounce_history.clone();
+    desk.complete_bounce(first, Err("late failure".into()));
+    assert_eq!(desk.active_bounce_record_id(), Some(second));
+    assert_eq!(desk.bounce_history, history);
+    assert_eq!(desk.selection, selection);
+    desk.shutdown();
 }

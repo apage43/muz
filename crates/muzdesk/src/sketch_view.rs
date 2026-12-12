@@ -1179,7 +1179,7 @@ fn sketch_canvas(s: &DeskState, r: &RollLayout) -> El {
     }
     canvas = sketch_incoming_sustains(canvas, s, r);
     canvas = sketch_contour_ribbons(canvas, s, r);
-    let vocal_tr = s.vocals.track_by_index(s.selected_track);
+    let vocal_tr = s.vocals.track_by_index(s.selection.track);
     for note in &s.sketch.notes {
         if let Some(note_el) = sketch_note(s, r, note, vocal_tr) {
             canvas = canvas.child(note_el);
@@ -1396,7 +1396,7 @@ fn sketch_contour_ribbons(mut canvas: El, s: &DeskState, r: &RollLayout) -> El {
     let mut has_contoured_notes = false;
     for note in &s.sketch.notes {
         let midi = s.sketch.resolve_note_midi(note).unwrap_or(60.0);
-        let Some(contour) = s.note_contour_for_sketch_note(s.selected_track, note.atom.at, midi)
+        let Some(contour) = s.note_contour_for_sketch_note(s.selection.track, note.atom.at, midi)
         else {
             continue;
         };
@@ -1417,7 +1417,7 @@ fn sketch_contour_ribbons(mut canvas: El, s: &DeskState, r: &RollLayout) -> El {
         let note_col = if note.selected {
             theme::accent()
         } else {
-            theme::track(s.selected_track)
+            theme::track(s.selection.track)
         };
         let alpha = 0.72 + 0.28 * note.atom.velocity;
         sketch_contour_shape = push_contoured_note_ribbon(
@@ -1476,12 +1476,12 @@ fn sketch_note(
     }
     let nw = (nx1 - nx).max(8.0);
     let is_contoured = s
-        .note_contour_for_sketch_note(s.selected_track, note.atom.at, midi)
+        .note_contour_for_sketch_note(s.selection.track, note.atom.at, midi)
         .is_some();
     let note_col = if note.selected {
         theme::accent()
     } else {
-        theme::track(s.selected_track)
+        theme::track(s.selection.track)
     };
     let label = muz_sketch::format_midi_name(midi);
     let syl_text = vocal_tr.and_then(|vt| {
@@ -1769,7 +1769,7 @@ pub fn sketch_track_picker_overlay(s: &DeskState) -> Option<El> {
             .and_then(|pid| s.workspace.parts.get(pid))
             .map(|p| p.score.events.len())
             .unwrap_or(0);
-        let is_sel = ti == s.selected_track;
+        let is_sel = ti == s.selection.track;
         list = list.child(
             row()
                 .key(format!("sketch-tp-{ti}"))

@@ -14,8 +14,9 @@
 
 use crate::mix::param_to_norm;
 use crate::state::{
-    DeskState, FlowDrill, FlowMode, FlowSort, FreezeRejectReason, FreezeStatus, FreezeTarget,
-    MixFilter, MixerStripMetrics, Rail, StripInfo, format_pan_short, freeze_reject_reason_text,
+    Control, ControlEdit, DeskState, FlowDrill, FlowMode, FlowSort, FreezeRejectReason,
+    FreezeStatus, FreezeTarget, MixFilter, MixerStripMetrics, Rail, StripInfo, format_pan_short,
+    freeze_reject_reason_text,
 };
 use crate::theme;
 use crate::view::playback_source_selector;
@@ -369,13 +370,16 @@ fn channel_strip_card(
     accent: Color,
     _compact: bool,
 ) -> El {
+    let generation = s.source_generation;
+    let gain_target = ControlEdit::new(generation, Control::Gain(idx));
+    let pan_target = ControlEdit::new(generation, Control::Pan(idx));
     let h = metrics.strip_card_h;
     let card_px = 7.0;
     let card_py = metrics.card_py;
     let row_gap = metrics.row_gap;
     let inner_w = (w - card_px * 2.0).max(74.0);
     let inspected =
-        s.selected_flow_node == Some(strip.node_id) && s.shell.rail == Some(Rail::Inspector);
+        s.selection.device == Some(strip.node_id) && s.shell.rail == Some(Rail::Inspector);
     let strip_nid = strip.node_id;
     let frozen = strip.id != "master" && s.freeze_status_for(&strip.id) == FreezeStatus::Frozen;
     let captured_by = s.frozen_bus_capturing_strip(&strip.id).map(str::to_owned);
@@ -431,24 +435,33 @@ fn channel_strip_card(
                 strip.gain_db, default_gain
             )
         })
-        .on_double_press(move |st: &mut DeskState| st.set_strip_gain_db(idx, default_gain, true))
-        .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| match d.phase {
-            Phase::Down => {
-                // Record starting value — NEVER jump on click!
-                d.data = init_gain;
+        .on_double_press(move |st: &mut DeskState| {
+            if st.source_generation == generation {
+                st.set_strip_gain_db(idx, default_gain, true);
             }
-            Phase::Move => {
-                let scale = if tx.mods().shift { 0.10 } else { 0.42 };
-                let next = (d.data - d.dy * scale).clamp(-60.0, 6.0);
-                st.set_strip_gain_db(idx, next, false);
+        })
+        .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
+            if !gain_target.accepts(st, d.phase) {
+                return;
             }
-            Phase::Up => {
-                if d.cancelled() {
-                    st.set_strip_gain_db(idx, d.data, false);
-                } else if d.dy.abs() > 1.5 {
+            match d.phase {
+                Phase::Down => {
+                    // Record starting value — NEVER jump on click!
+                    d.data = init_gain;
+                }
+                Phase::Move => {
                     let scale = if tx.mods().shift { 0.10 } else { 0.42 };
                     let next = (d.data - d.dy * scale).clamp(-60.0, 6.0);
-                    st.set_strip_gain_db(idx, next, true);
+                    st.set_strip_gain_db(idx, next, false);
+                }
+                Phase::Up => {
+                    if d.cancelled() {
+                        st.set_strip_gain_db(idx, d.data, false);
+                    } else if d.dy.abs() > 1.5 {
+                        let scale = if tx.mods().shift { 0.10 } else { 0.42 };
+                        let next = (d.data - d.dy * scale).clamp(-60.0, 6.0);
+                        st.set_strip_gain_db(idx, next, true);
+                    }
                 }
             }
         })
@@ -500,22 +513,31 @@ fn channel_strip_card(
                 format_pan_short(default_pan)
             )
         })
-        .on_double_press(move |st: &mut DeskState| st.set_strip_pan(idx, default_pan, true))
+        .on_double_press(move |st: &mut DeskState| {
+            if st.source_generation == generation {
+                st.set_strip_pan(idx, default_pan, true);
+            }
+        })
         .on_drag(
-            move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| match d.phase {
-                Phase::Down => d.data = init_pan,
-                Phase::Move => {
-                    let denom = if tx.mods().shift { 220.0 } else { 64.0 };
-                    let next = (d.data + d.dx / denom).clamp(-1.0, 1.0);
-                    st.set_strip_pan(idx, next, false);
+            move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
+                if !pan_target.accepts(st, d.phase) {
+                    return;
                 }
-                Phase::Up => {
-                    if d.cancelled() {
-                        st.set_strip_pan(idx, d.data, false);
-                    } else if d.dx.abs() > 1.5 {
+                match d.phase {
+                    Phase::Down => d.data = init_pan,
+                    Phase::Move => {
                         let denom = if tx.mods().shift { 220.0 } else { 64.0 };
                         let next = (d.data + d.dx / denom).clamp(-1.0, 1.0);
-                        st.set_strip_pan(idx, next, true);
+                        st.set_strip_pan(idx, next, false);
+                    }
+                    Phase::Up => {
+                        if d.cancelled() {
+                            st.set_strip_pan(idx, d.data, false);
+                        } else if d.dx.abs() > 1.5 {
+                            let denom = if tx.mods().shift { 220.0 } else { 64.0 };
+                            let next = (d.data + d.dx / denom).clamp(-1.0, 1.0);
+                            st.set_strip_pan(idx, next, true);
+                        }
                     }
                 }
             },
@@ -892,7 +914,7 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     s.revision.hash(&mut ver_hasher);
     row_count.hash(&mut ver_hasher);
     sort_ver.hash(&mut ver_hasher);
-    s.selected_flow_node.hash(&mut ver_hasher);
+    s.selection.device.hash(&mut ver_hasher);
     compact.hash(&mut ver_hasher);
     w.to_bits().hash(&mut ver_hasher);
     for &strip_idx in row_indices.iter() {
@@ -957,7 +979,7 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 let Some(strip) = st.strips.get(strip_idx) else {
                     return el().size(w, row_h);
                 };
-                let selected = st.selected_flow_node == Some(strip.node_id);
+                let selected = st.selection.device == Some(strip.node_id);
                 let cpu = st.strip_cpu_pct(strip);
                 let cpu_bar_w = ((cpu / 35.0).clamp(0.0, 1.0) * 44.0).round();
                 let cpu_col = if cpu > 20.0 {
@@ -1994,7 +2016,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
     }
 
     // Determine focus highlight set (hovered node previews; else selected_flow_node)
-    let focus_nid = s.hovered_flow_node.or(s.selected_flow_node);
+    let focus_nid = s.hovered_flow_node.or(s.selection.device);
     let mut seed_indices: Vec<usize> = Vec::new();
     if let Some(fnid) = focus_nid {
         for (idx, dn) in draft_nodes.iter().enumerate() {
@@ -2050,7 +2072,8 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
         .enumerate()
         .map(|(idx, dn)| {
             let selected = s
-                .selected_flow_node
+                .selection
+                .device
                 .is_some_and(|sn| dn.inspect_nid == Some(sn) || dn.represented_nodes.contains(&sn));
             FlowGraphNode {
                 key: dn.key,
@@ -2478,7 +2501,7 @@ fn flow_graph_view(s: &DeskState, w: f32, h: f32, _compact: bool) -> El {
                         .help_keys(["Backspace"])
                         .on_press(|st: &mut DeskState| match &st.shell.flow_drill {
                             FlowDrill::Device(_) => {
-                                st.shell.flow_drill = FlowDrill::Track(st.selected_track);
+                                st.shell.flow_drill = FlowDrill::Track(st.selection.track);
                             }
                             FlowDrill::Track(ti) => {
                                 if let Some(tr) = st.topology.tracks.get(*ti) {
@@ -2528,8 +2551,7 @@ fn flow_graph_view(s: &DeskState, w: f32, h: f32, _compact: bool) -> El {
         for node in layout.nodes {
             let drill_cb: Option<DrillAction> = node.drill.map(|target_drill| {
                 Box::new(move |st: &mut DeskState| {
-                    st.hovered_flow_node = None;
-                    st.shell.flow_drill = target_drill.clone();
+                    st.drill_into(target_drill.clone());
                 }) as DrillAction
             });
             let [nx, ny, nw, nh] = node.rect;
@@ -2685,7 +2707,8 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
     let inner_w = (w - pad * 2.0).max(200.0);
 
     let selected = s
-        .selected_flow_node
+        .selection
+        .device
         .and_then(|nid| {
             s.strips
                 .iter()
@@ -2694,8 +2717,8 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
         })
         .or_else(|| {
             s.strips
-                .get(s.selected_track)
-                .map(|st| (s.selected_track, st))
+                .get(s.selection.track)
+                .map(|st| (s.selection.track, st))
         });
 
     let Some((si, st)) = selected else {
@@ -3300,7 +3323,14 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
 
             for &(pi, p) in &set_params {
                 let is_auto = s.is_param_automated(p.node_id, p.param_idx);
-                card = card.child(inspector_param_slider(si, pi, p, slider_w, is_auto));
+                card = card.child(inspector_param_slider(
+                    si,
+                    pi,
+                    p,
+                    slider_w,
+                    is_auto,
+                    s.source_generation,
+                ));
             }
 
             if !other_params.is_empty() {
@@ -3328,7 +3358,14 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
                 if expanded {
                     for &(pi, p) in &other_params {
                         let is_auto = s.is_param_automated(p.node_id, p.param_idx);
-                        card = card.child(inspector_param_slider(si, pi, p, slider_w, is_auto));
+                        card = card.child(inspector_param_slider(
+                            si,
+                            pi,
+                            p,
+                            slider_w,
+                            is_auto,
+                            s.source_generation,
+                        ));
                     }
                 }
             }
@@ -3372,7 +3409,9 @@ fn inspector_param_slider(
     p: &crate::state::StripParamReadout,
     bar_w: f32,
     is_automated: bool,
+    generation: u64,
 ) -> El {
+    let target = ControlEdit::new(generation, Control::Parameter(si, pi));
     let init_n = p.normalized;
     let def_n = param_to_norm(p.default_value, p.scale);
     let dirty = (p.value - p.default_value).abs() > 1e-3;
@@ -3395,25 +3434,32 @@ fn inspector_param_slider(
             )
         })
         .on_double_press(move |state: &mut DeskState| {
-            state.set_strip_param_norm(si, pi, def_n, true);
+            if state.source_generation == generation {
+                state.set_strip_param_norm(si, pi, def_n, true);
+            }
         })
         // RELATIVE DRAG — clicking NEVER jumps the parameter value!
-        .on_drag(move |state: &mut DeskState, d: &mut Drag, tx: &mut Tx| match d.phase {
-            Phase::Down => {
-                d.data = init_n;
+        .on_drag(move |state: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
+            if !target.accepts(state, d.phase) {
+                return;
             }
-            Phase::Move => {
-                let mult = if tx.mods().shift { 0.2 } else { 1.0 };
-                let next = (d.data + (d.dx / bar_w.max(80.0)) * mult).clamp(0.0, 1.0);
-                state.set_strip_param_norm(si, pi, next, false);
-            }
-            Phase::Up => {
-                if d.cancelled() {
-                    state.set_strip_param_norm(si, pi, d.data, false);
-                } else if d.dx.abs() > 1.5 {
+            match d.phase {
+                Phase::Down => {
+                    d.data = init_n;
+                }
+                Phase::Move => {
                     let mult = if tx.mods().shift { 0.2 } else { 1.0 };
                     let next = (d.data + (d.dx / bar_w.max(80.0)) * mult).clamp(0.0, 1.0);
-                    state.set_strip_param_norm(si, pi, next, true);
+                    state.set_strip_param_norm(si, pi, next, false);
+                }
+                Phase::Up => {
+                    if d.cancelled() {
+                        state.set_strip_param_norm(si, pi, d.data, false);
+                    } else if d.dx.abs() > 1.5 {
+                        let mult = if tx.mods().shift { 0.2 } else { 1.0 };
+                        let next = (d.data + (d.dx / bar_w.max(80.0)) * mult).clamp(0.0, 1.0);
+                        state.set_strip_param_norm(si, pi, next, true);
+                    }
                 }
             }
         })

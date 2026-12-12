@@ -1408,8 +1408,8 @@ use "ancestor_helper"
         };
         state.selection.bars = Some(span);
         state.toggle_solo(0);
-        state.selected_flow_node = Some(state.strips[0].node_id);
-        let flow_node = state.selected_flow_node;
+        state.selection.device = Some(state.strips[0].node_id);
+        let flow_node = state.selection.device;
         state.play();
         let engine = state.services.engine.clone().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1434,8 +1434,8 @@ use "ancestor_helper"
         assert!(engine.loaded_seq() > seq);
         assert_eq!(state.compile_target_path.as_ref(), Some(&b));
         assert_eq!(state.selection.bars, Some(span));
-        assert_eq!(state.selected_track, 0);
-        assert_eq!(state.selected_flow_node, flow_node);
+        assert_eq!(state.selection.track, 0);
+        assert_eq!(state.selection.device, flow_node);
         assert!(state.strips[0].solo);
         let seq = engine.loaded_seq();
 
