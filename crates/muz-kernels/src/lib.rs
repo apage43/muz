@@ -125,7 +125,7 @@ impl AudioKernel for GainKernel {
 
 #[macro_use]
 mod state;
-mod asset_files;
+pub mod asset_files;
 mod fx;
 mod processor;
 mod registry;

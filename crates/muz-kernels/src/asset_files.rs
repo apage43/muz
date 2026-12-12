@@ -4,7 +4,7 @@
 //! old one).
 
 use crate::{samples, sfz_parse};
-use muz_types::{DeviceInstanceSpec, KitVoiceSource, SampleZoneSpec};
+use muz_types::{DeviceInstanceSpec, KitVoiceSource, SampleZoneSpec, SfzProgramOptions};
 use std::path::{Path, PathBuf};
 
 /// Every file `instance` (already passed through the score's path resolution)
@@ -15,96 +15,155 @@ use std::path::{Path, PathBuf};
 /// own path; building the kernel reports why it is unreadable.
 pub fn device_asset_files(instance: &DeviceInstanceSpec) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    collect(instance, &mut files);
+    visit_device_assets(instance, |asset| match asset {
+        DeviceAsset::Zone(path, _) | DeviceAsset::Impulse(path) => files.extend(path),
+        DeviceAsset::Program(path, options) => {
+            if let Some(path) = path {
+                match program(&path, options, None) {
+                    Ok(program) => {
+                        files.extend(program.files);
+                        files.extend(
+                            program
+                                .regions
+                                .into_iter()
+                                .filter(|r| !r.path.as_os_str().is_empty())
+                                .map(|r| sfz_parse::case_path(&r.path)),
+                        );
+                        if path.is_file() {
+                            files.push(path)
+                        }
+                    }
+                    Err(_) => files.push(path),
+                }
+            }
+        }
+    });
     files.sort();
     files.dedup();
     files
 }
 
-fn collect(instance: &DeviceInstanceSpec, out: &mut Vec<PathBuf>) {
-    let zones = |zones: &[SampleZoneSpec], out: &mut Vec<PathBuf>| {
-        out.extend(
-            zones
-                .iter()
-                .filter(|z| !z.path.trim().is_empty())
-                .map(|z| zone_asset(&z.path)),
-        );
+/// Resolved playback inputs, including those nested in racks, kits and patches.
+/// A required path can be missing. Never serialize local paths in a receipt.
+pub enum DeviceAsset<'a> {
+    Zone(Option<PathBuf>, &'a SampleZoneSpec),
+    Program(Option<PathBuf>, Option<&'a SfzProgramOptions>),
+    Impulse(Option<PathBuf>),
+}
+
+pub fn visit_device_assets<'a>(
+    instance: &'a DeviceInstanceSpec,
+    mut visit: impl FnMut(DeviceAsset<'a>),
+) {
+    visit_inner(instance, &mut visit)
+}
+
+fn visit_inner<'a>(instance: &'a DeviceInstanceSpec, visit: &mut dyn FnMut(DeviceAsset<'a>)) {
+    let zones = |zones: &'a [SampleZoneSpec], visit: &mut dyn FnMut(DeviceAsset<'a>)| {
+        for z in zones {
+            let path = (!z.path.trim().is_empty()).then(|| crate::registry::zone_asset(&z.path));
+            visit(DeviceAsset::Zone(path, z))
+        }
     };
     if let Some(patch) = &instance.patch {
-        zones(&patch.sample_zones, out);
+        zones(&patch.sample_zones, visit);
         return;
     }
     let extra = instance.extra.as_deref();
     if let Some(extra) = extra {
-        zones(&extra.zones, out);
+        zones(&extra.zones, visit);
         if let Some(kit) = &extra.kit {
             for voice in &kit.voices {
                 match &voice.source {
-                    KitVoiceSource::Patch(patch) => zones(&patch.sample_zones, out),
-                    KitVoiceSource::Sample(zone) => zones(std::slice::from_ref(&**zone), out),
+                    KitVoiceSource::Patch(patch) => zones(&patch.sample_zones, visit),
+                    KitVoiceSource::Sample(zone) => zones(std::slice::from_ref(&**zone), visit),
                 }
             }
         }
         if let Some(rack) = &extra.rack {
             for branch in &rack.branches {
                 for device in &branch.devices {
-                    collect(device, out);
+                    visit_inner(device, visit);
                 }
             }
         }
     }
-    let Some(asset) = instance
+    let asset = instance
         .asset_path
         .as_deref()
         .filter(|p| !p.trim().is_empty())
-        .map(|p| samples::resolve(Path::new(p)))
-    else {
-        return;
-    };
+        .map(|p| samples::resolve(Path::new(p)));
     match instance.spec.type_id.as_str() {
+        "sampler.clean_strat" if asset.is_none() => {}
         "sampler.sfz" | "sampler.dir" | "sampler.clean_strat" => {
-            let program = if asset.is_dir() {
-                sfz_parse::directory(&asset)
-            } else {
-                let defaults = Default::default();
-                let opts = extra
-                    .and_then(|e| e.sfz_options.as_ref())
-                    .unwrap_or(&defaults);
-                sfz_parse::parse(
-                    Some(&asset),
-                    "",
-                    asset.parent().unwrap_or(Path::new(".")),
-                    opts,
-                )
-            };
-            match program {
-                Ok(program) => {
-                    out.extend(program.files);
-                    out.extend(
-                        program
-                            .regions
-                            .into_iter()
-                            .map(|r| r.path)
-                            .filter(|p| !p.as_os_str().is_empty()),
-                    );
-                    if asset.is_file() {
-                        out.push(asset);
-                    }
-                }
-                Err(_) => out.push(asset),
-            }
+            visit(DeviceAsset::Program(
+                asset,
+                extra.and_then(|e| e.sfz_options.as_ref()),
+            ));
         }
-        "fx.convolution" if extra.is_none_or(|e| e.procedural_ir.is_none()) => out.push(asset),
+        "fx.convolution" if extra.is_none_or(|e| e.procedural_ir.is_none()) => {
+            visit(DeviceAsset::Impulse(asset))
+        }
         _ => {}
     }
 }
 
-/// As the registry resolves a sample zone path.
-fn zone_asset(path: &str) -> PathBuf {
-    let path = Path::new(path);
-    if path.is_file() {
-        path.into()
-    } else {
-        samples::resolve(path)
+fn program<'a>(
+    path: &'a Path,
+    options: Option<&'a SfzProgramOptions>,
+    visit: Option<sfz_parse::SourceVisitor<'a>>,
+) -> std::io::Result<sfz_parse::Program> {
+    if path.is_dir() {
+        return sfz_parse::directory(path);
     }
+    let defaults = Default::default();
+    sfz_parse::parse_with_sources(
+        Some(path),
+        "",
+        path.parent().unwrap_or(Path::new(".")),
+        options.unwrap_or(&defaults),
+        visit,
+    )
+}
+
+pub struct RegionInput {
+    pub source: Option<PathBuf>,
+    pub line: usize,
+    pub range: Option<crate::KeyRange>,
+    pub switch: Option<u8>,
+    /// None is an explicit *silence region.
+    pub sample: Option<PathBuf>,
+}
+
+/// Call `visit` for each input as parsed, including nested text overlays.
+/// Earlier inputs remain visible if a later include fails.
+pub fn inspect_program(
+    path: &Path,
+    options: Option<&SfzProgramOptions>,
+    mut visit: impl FnMut(&Path, &str, bool),
+) -> std::io::Result<Vec<RegionInput>> {
+    Ok(program(path, options, Some(&mut visit))?
+        .regions
+        .into_iter()
+        .map(|r| RegionInput {
+            range: crate::notes_report::region_range(&r),
+            switch: crate::notes_report::region_switch(&r.ops),
+            source: r.origin.path,
+            line: r.origin.line,
+            sample: (!r.path.as_os_str().is_empty()).then(|| sfz_parse::case_path(&r.path)),
+        })
+        .collect())
+}
+
+/// Probe the decoder used by playback, inspecting both channels.
+pub fn sample_info(path: &Path) -> std::io::Result<(u32, usize, bool)> {
+    let (rate, left, right) = samples::load(path)?;
+    let mut silent = true;
+    for &v in left.iter().chain(&right) {
+        if !v.is_finite() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        silent &= v == 0.0;
+    }
+    Ok((rate, left.len(), silent))
 }

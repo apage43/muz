@@ -113,7 +113,7 @@ fn walk(
 }
 
 /// Resolves a plugin file or bundle directory to its loadable Linux binary.
-pub(crate) fn bundle_binary(path: &Path) -> Option<PathBuf> {
+pub fn bundle_binary(path: &Path) -> Option<PathBuf> {
     if path.is_file() {
         return Some(path.to_path_buf());
     }
@@ -669,7 +669,7 @@ impl PluginDeviceOptions {
 }
 
 /// The alias or path a device instance names, and its plugin id if separate.
-fn device_reference(instance: &DeviceInstanceSpec) -> Result<ResolvedPlugin, PluginError> {
+pub fn device_reference(instance: &DeviceInstanceSpec) -> Result<ResolvedPlugin, PluginError> {
     let path = instance.asset_path.as_deref().filter(|s| !s.is_empty());
     let id = instance
         .plugin_bundle_id

@@ -199,7 +199,7 @@ fn values(device: &BuiltinDevice, instance: &DeviceInstanceSpec) -> Vec<f32> {
     params
 }
 
-fn zone_asset(path: &str) -> PathBuf {
+pub(crate) fn zone_asset(path: &str) -> PathBuf {
     let path = Path::new(path);
     if path.is_file() {
         path.into()

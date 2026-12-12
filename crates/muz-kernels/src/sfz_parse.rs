@@ -344,7 +344,10 @@ pub(super) fn case_path(p: &Path) -> PathBuf {
         })
         .unwrap_or_else(|| p.into())
 }
-struct Parser<'a> {
+pub(super) type SourceVisitor<'a> = &'a mut dyn FnMut(&Path, &str, bool);
+
+struct Parser<'a, 'v> {
+    visitor: Option<SourceVisitor<'v>>,
     root: &'a Path,
     options: &'a SfzProgramOptions,
     defs: HashMap<String, String>,
@@ -362,7 +365,7 @@ struct Parser<'a> {
     /// The most recent section header, for errors raised when its section closes.
     header: SourceLine,
 }
-impl Parser<'_> {
+impl Parser<'_, '_> {
     fn error(&self, kind: SfzParseErrorKind) -> io::Error {
         self.error_at(kind, self.line, &self.text)
     }
@@ -455,6 +458,10 @@ impl Parser<'_> {
                 text
             }
         };
+        let overlay = self.overlay(&p).is_some();
+        if let Some(visit) = &mut self.visitor {
+            visit(&p, &text, overlay);
+        }
         let outer = (
             self.file.replace(p.clone()),
             self.line,
@@ -613,7 +620,18 @@ pub(super) fn parse(
     root: &Path,
     opts: &SfzProgramOptions,
 ) -> io::Result<Program> {
+    parse_with_sources(path, text, root, opts, None)
+}
+
+pub(super) fn parse_with_sources<'a>(
+    path: Option<&Path>,
+    text: &str,
+    root: &'a Path,
+    opts: &'a SfzProgramOptions,
+    visitor: Option<SourceVisitor<'_>>,
+) -> io::Result<Program> {
     let mut p = Parser {
+        visitor,
         root,
         options: opts,
         defs: opts

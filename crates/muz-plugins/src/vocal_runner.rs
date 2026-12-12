@@ -1535,16 +1535,19 @@ impl VocalCache {
 
     /// Verify a cached phrase and inspect its alignment without running a
     /// worker. A hit from an audio-only backend has no alignment.
-    pub fn inspect_phrase(&self, phrase: &VocalPhrase) -> Option<VocalPhraseRender> {
+    pub fn inspect_phrase(&self, phrase: &VocalPhrase) -> Option<CachedVocalInfo> {
         let take = self.lookup_phrase(&phrase.request)?;
-        Some(VocalPhraseRender {
-            source: VocalSource::ExternalBackend,
+        Some(CachedVocalInfo {
+            silent: take.audio.0.iter().chain(&take.audio.1).all(|&v| v == 0.0),
             alignment: take.alignment,
-            start_frame: phrase.start_frame,
-            digest: phrase.request.request_digest.clone(),
-            cache_hit: true,
         })
     }
+}
+
+/// Metadata for a decodable external take.
+pub struct CachedVocalInfo {
+    pub silent: bool,
+    pub alignment: Option<VocalAlignment>,
 }
 
 struct PhraseTake {

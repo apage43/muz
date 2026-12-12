@@ -351,6 +351,7 @@ track vox = line -> vocal.synth(prompt_wav = "private.wav", prompt_text = "confi
             .env("XDG_CACHE_HOME", p.path("cache"))
             .env("XDG_RUNTIME_DIR", p.path("run"))
             .env("MZ_VOCAL_CACHE_DIR", p.path("takes"))
+            .env_remove("MZ_VOCAL_CONFIG")
             .env("MZ_VOCAL_BACKEND", cmd)
             .output()
             .unwrap();
@@ -388,6 +389,14 @@ track vox = line -> vocal.synth(prompt_wav = "private.wav", prompt_text = "confi
         value["vocals"][0].clone()
     };
     assert_eq!(report("missing-worker")["executable_available"], false);
+    assert_eq!(
+        report("missing-worker")["groups"][0]["phrases"][0]["status"],
+        "unavailable"
+    );
+    assert_eq!(
+        report("")["groups"][0]["phrases"][0]["status"],
+        "substituted"
+    );
     assert_eq!(report("builtin")["backend"], "builtin");
     let before = report(&backend);
     assert_eq!(before["model_pin"], "unpinned");

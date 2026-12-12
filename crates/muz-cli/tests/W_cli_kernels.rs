@@ -133,3 +133,105 @@ fn a_failing_insert_from_a_helper_points_at_its_insert() {
         run.stdout
     );
 }
+
+fn resources(p: &Project) -> serde_json::Value {
+    let run = p.mz(&[
+        "check",
+        "--no-daemon",
+        "--resources",
+        "resources.json",
+        "kern.mz",
+    ]);
+    let raw = std::fs::read_to_string(p.path("resources.json"))
+        .unwrap_or_else(|_| panic!("{}", run.all()));
+    for private in [
+        p.dir.path().to_str().unwrap(),
+        "hidden",
+        "secret",
+        "private.wav",
+        "fake.clap",
+    ] {
+        assert!(!raw.contains(private), "{raw}");
+    }
+    serde_json::from_str(&raw).unwrap()
+}
+
+#[test]
+fn resource_inputs_follow_the_program_and_decode_each_distinct_sample() {
+    let p = Project::new();
+    p.write(
+        "kern.mz",
+        &piece_with(
+            r#"track t = lead -> sampler.sfz("hidden.sfz") -> master
+track u = lead -> sampler.zones([{path:"private.wav",root:C4,lokey:C3,hikey:C5}]) -> master"#,
+        ),
+    );
+    p.write("hidden.sfz", "#include \"a.inc\"\n");
+    p.write("a.inc", "#include \"b.inc\"\n");
+    let first = resources(&p);
+    let sfz = &first["instruments"][0]["inputs"][0];
+    assert_eq!(sfz["status"], "unavailable", "{first}");
+    assert_eq!(sfz["failure"]["reason"], "IncludeNotFound");
+    assert_eq!(sfz["failure"]["source"], 1);
+    p.write("b.inc","<region> key=60 sw_last=24 sample=PRIVATE.wav\n<region> key=61 sample=zero.wav\n<region> key=62 sample=*silence\n<region> key=63 sample=missing.wav\n");
+    muz_kernels::write_wav_stereo(&p.path("private.wav"), 48000, &[0.; 96], &[0.2; 96]).unwrap();
+    muz_kernels::write_wav_stereo(&p.path("zero.wav"), 48000, &[0.; 96], &[0.; 96]).unwrap();
+    let second = resources(&p);
+    let sfz = &second["instruments"][0]["inputs"][0];
+    assert_eq!(sfz["sources"].as_array().unwrap().len(), 3);
+    assert_eq!(sfz["sources"][2]["kind"], "include");
+    assert_eq!(sfz["switches"], serde_json::json!([24]));
+    let rows = &sfz["zones"];
+    assert_eq!(rows[0]["status"], "verified", "{second}");
+    assert_eq!(rows[0]["source"], 2);
+    assert_eq!(rows[0]["range"], serde_json::json!([60, 60, 0, 127]));
+    assert_eq!(rows[1]["status"], "silent");
+    assert_eq!(rows[2]["explicit"], true);
+    assert_eq!(rows[3]["status"], "unavailable");
+    assert_eq!(
+        second["instruments"][1]["inputs"][0]["sample"],
+        rows[0]["sample"]
+    );
+    assert_eq!(second["samples"].as_array().unwrap().len(), 3);
+    p.write("b.inc", "<region> sample=*silence\n");
+    let third = resources(&p);
+    let new = &third["instruments"][0]["inputs"][0];
+    assert_eq!(new["status"], "silent");
+    assert_ne!(sfz["sources"][2]["sha256"], new["sources"][2]["sha256"]);
+}
+
+#[test]
+fn inventory_fingerprints_plugin_inputs_without_loading_them() {
+    let p = Project::new();
+    p.write(
+        "kern.mz",
+        &piece_with(&format!(
+            "track t = lead -> plugin(\"{}\", {{ state: \"hidden.state\" }}) -> master",
+            p.path("fake.clap").display()
+        )),
+    );
+    let missing = resources(&p);
+    assert_eq!(missing["plugins"][0]["status"], "unavailable", "{missing}");
+    p.write("fake.clap", "arbitrary fixture bytes");
+    let absent = resources(&p);
+    assert_eq!(
+        absent["plugins"][0]["state"]["status"], "unavailable",
+        "{absent}"
+    );
+    p.write("hidden.state", "secret");
+    let first = resources(&p);
+    let plugin = &first["plugins"][0];
+    assert_eq!(plugin["hosted"], false);
+    assert_eq!(plugin["status"], "verified", "{first}");
+    p.write("hidden.state", "updated");
+    let changed = resources(&p);
+    assert_ne!(
+        plugin["state"]["sha256"],
+        changed["plugins"][0]["state"]["sha256"]
+    );
+    p.write("fake.clap", "new fixture bytes");
+    assert_ne!(
+        plugin["binary_sha256"],
+        resources(&p)["plugins"][0]["binary_sha256"]
+    );
+}

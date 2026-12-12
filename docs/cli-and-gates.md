@@ -132,6 +132,12 @@ Diagnostics print as `error[CODE]: message` or `warning[CODE]: message`, followe
 
 Run `mz check piece.mz --resources resources.json` before a render. The command writes a separate JSON file even when you use `--json` for the gate metrics. It inspects the compiled score and existing cache before any requested audio pass. To see a new take, run the check again after `mz vocals`.
 
+Look up a device in `instruments` and follow each `sample` index into the shared `samples` array. A zone’s `range` gives low and high MIDI keys followed by low and high velocities. An SFZ program lists its sources in first-read order, including recursive includes and overlays. Zone locations refer to that list by index and one-based line. Switches identify articulations. Named mappings carry hashed names, the default selection and controller values. If an include fails, the report retains the sources reached and points to the failing directive.
+
+- `verified` on a sample means both channels decoded with finite values and at least one sample was nonzero. This alone cannot tell you whether a particular note triggers it. `silent` marks zero data or an explicit SFZ `*silence` region. `unavailable` covers missing or unreadable inputs. Check the usual diagnostics for locations and invalid device settings.
+- `plugins` lists binary and initial state hashes. Verification here means the selected files were readable, with inline state taking precedence over file state. The check never hosts the plugin. It cannot verify state acceptance, licensing or what you will hear.
+- A cached singing phrase can be `verified` or `silent`. An uncached external phrase stays `unverified` unless a missing dependency makes it `unavailable`. With no backend configured, `substituted` marks the automatic formant preview. An explicit formant selection reads `builtin`.
+
 In `vocals`, find the track, then the group and phrase. Each phrase has a `start_frame` on the group’s sample clock, a padded length in frames and the local note times. Use the zero-based note index to match `notes` to `worker.notes`. The score supplies the current `tone_id` and `score_phones`. Identical phrases at different points in the piece can share a recording.
 
 - `uncached` gives the requested cut. `builtin` shows how the score would be split for a worker. The built-in voice synthesizes the track as a whole.

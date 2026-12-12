@@ -241,7 +241,7 @@ fn sfz_program_keyswitches(program: &sfz_parse::Program) -> Vec<u8> {
 }
 
 /// A region's `sw_last`, when it lies inside its `sw_lokey..sw_hikey` (as the engine reads it).
-fn region_switch(ops: &sfz_parse::Opcodes) -> Option<u8> {
+pub(crate) fn region_switch(ops: &sfz_parse::Opcodes) -> Option<u8> {
     let key = |k: &str| {
         ops.get(k)
             .map(String::as_str)
@@ -257,28 +257,32 @@ fn region_switch(ops: &sfz_parse::Opcodes) -> Option<u8> {
 pub(crate) fn sfz_program_coverage(program: &sfz_parse::Program) -> KeyCoverage {
     let mut ranges = Vec::new();
     for region in &program.regions {
-        let op = |k: &str| region.ops.get(k).map(String::as_str);
-        let key = |k: &str| op(k).filter(|v| *v != "-1").and_then(sfz_parse::key);
-        let vel = |k: &str, d: u8| op(k).and_then(|v| v.parse::<u8>().ok()).unwrap_or(d);
         if let Some(k) = region_switch(&region.ops) {
             ranges.push(KeyCoverage::key(k));
         }
-        let on_cc = region
-            .ops
-            .keys()
-            .any(|k| k.starts_with("on_locc") || k.starts_with("on_hicc"));
-        if on_cc || op("key") == Some("-1") || op("hikey") == Some("-1") {
-            continue;
-        }
-        let fixed = key("key");
-        ranges.push(KeyRange {
-            lokey: fixed.or(key("lokey")).unwrap_or(0),
-            hikey: fixed.or(key("hikey")).unwrap_or(127),
-            lovel: vel("lovel", 0).min(127),
-            hivel: vel("hivel", 127).min(127),
-        });
+        ranges.extend(region_range(region));
     }
     ranges.sort_unstable_by_key(|r| (r.lokey, r.hikey, r.lovel, r.hivel));
     ranges.dedup();
     KeyCoverage { ranges }
+}
+
+pub(crate) fn region_range(region: &sfz_parse::SourceRegion) -> Option<KeyRange> {
+    let op = |k: &str| region.ops.get(k).map(String::as_str);
+    let key = |k: &str| op(k).filter(|v| *v != "-1").and_then(sfz_parse::key);
+    let vel = |k: &str, d: u8| op(k).and_then(|v| v.parse::<u8>().ok()).unwrap_or(d);
+    let on_cc = region
+        .ops
+        .keys()
+        .any(|k| k.starts_with("on_locc") || k.starts_with("on_hicc"));
+    if on_cc || op("key") == Some("-1") || op("hikey") == Some("-1") {
+        return None;
+    }
+    let fixed = key("key");
+    Some(KeyRange {
+        lokey: fixed.or(key("lokey")).unwrap_or(0),
+        hikey: fixed.or(key("hikey")).unwrap_or(127),
+        lovel: vel("lovel", 0).min(127),
+        hivel: vel("hivel", 127).min(127),
+    })
 }

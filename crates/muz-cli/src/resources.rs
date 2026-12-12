@@ -1,6 +1,7 @@
 //! Inspect a compiled snapshot before rendering. Deliberately project only
 //! identifiers and measurements. Worker arguments, file names, text and error
 //! strings can contain credentials or machine-specific paths.
+mod instruments;
 use anyhow::Result;
 use muz_perform::PerformancePlan;
 use muz_plugins::{VocalBackend, VocalBackendOrigin, VocalCache, plan_vocal_phrases_for};
@@ -19,7 +20,8 @@ pub(crate) fn write(plan: &PerformancePlan<'_>, path: &Path) -> Result<()> {
     {
         anyhow::bail!("choose a resource report path separate from the source files");
     }
-    let report = json!({"version":1, "vocals": singers(plan)});
+    let mut report = instruments::inventory(plan);
+    report["vocals"] = Value::Array(singers(plan));
     crate::cli_output::write_atomically(path, &serde_json::to_vec_pretty(&report)?)
 }
 
@@ -129,13 +131,26 @@ fn singers(plan: &PerformancePlan<'_>) -> Vec<Value> {
                     None if external => "uncached",
                     None => "builtin",
                 };
+                let status = match &hit {
+                    Some(take) if take.silent => "silent",
+                    Some(_) => "verified",
+                    None if track["backend"] == "unconfigured" => "substituted",
+                    None if track["backend"] == "invalid_configuration"
+                        || track["executable_available"] == false
+                        || group["prompt_available"] == false =>
+                    {
+                        "unavailable"
+                    }
+                    None if external => "unverified",
+                    None => "builtin",
+                };
                 let notes = p.request.notes.iter().enumerate().map(|(i,n)|json!({
                     "note":i,"tone_id":n.tone_id,"onset_s":n.onset_s,"release_s":n.release_s,
                     "slur":n.slur,"score_phones":n.phones,
                 })).collect::<Vec<_>>();
                 takes.push(json!({
                     "start_frame":p.start_frame,"frames":p.request.total_frames,
-                    "digest":p.request.request_digest,"source":origin,"notes":notes,
+                    "digest":p.request.request_digest,"source":origin,"status":status,"notes":notes,
                     "worker":hit.and_then(|h|h.alignment),
                 }));
             }
