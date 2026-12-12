@@ -142,7 +142,14 @@ pub fn lower_part_performed_for(
     spine: &FormSpine,
     string_target: Option<StringPlanTarget>,
 ) -> Result<PerformedPart, PerformError> {
-    realize(part, perf, spine, string_target, VoicePolicy::default())
+    realize(
+        part,
+        perf,
+        spine,
+        string_target,
+        VoicePolicy::default(),
+        &Default::default(),
+    )
 }
 
 fn realize(
@@ -151,6 +158,7 @@ fn realize(
     spine: &FormSpine,
     string_target: Option<StringPlanTarget>,
     policy: VoicePolicy,
+    markings: &std::sync::OnceLock<string_plan::Markings>,
 ) -> Result<PerformedPart, PerformError> {
     let mut tones = lower_part(part, spine)?;
     let suppress_pb_vib = string_target.is_some();
@@ -164,12 +172,20 @@ fn realize(
     tones.sort_by(|a, b| a.onset.0.total_cmp(&b.onset.0));
     let mut warnings = outcome.warnings;
     reconcile_same_pitch_overlaps(&mut tones, &tone_meta, &mut warnings);
-    if let Some(target) = string_target
-        && target.players == 1
-        && !outcome.strummed.is_empty()
-    {
-        string_plan::roll_stops(&mut tones, &tone_meta, &outcome.strummed, target);
-    }
+    // A strummed chord can release one voice early. Resolve string choices
+    // once so that occupancy and phrase solving see exactly the same strokes.
+    let strings = if let Some(target) = string_target {
+        let parsed = markings
+            .get_or_init(|| string_plan::Markings::read(&tone_meta))
+            .resolve(&tones, target)
+            .map_err(PerformError::StringPlan)?;
+        if target.players == 1 && !outcome.strummed.is_empty() {
+            string_plan::roll_stops(&mut tones, &parsed, &outcome.strummed);
+        }
+        Some((target, parsed))
+    } else {
+        None
+    };
     let voices = allocate_voices_with(&tones, &policy);
     warnings.extend(past_end(&tones, spine));
     warnings.extend(
@@ -192,16 +208,10 @@ fn realize(
         warnings,
         ..Default::default()
     };
-    if let Some(target) = string_target {
+    if let Some((target, parsed)) = strings {
         performed.string_plan = Some(
-            string_plan::plan_string_performance(
-                &part.part_id,
-                &mut performed,
-                perf,
-                target,
-                spine,
-            )
-            .map_err(PerformError::StringPlan)?,
+            string_plan::plan_resolved(&part.part_id, &mut performed, perf, target, spine, &parsed)
+                .map_err(PerformError::StringPlan)?,
         );
     }
     Ok(performed)

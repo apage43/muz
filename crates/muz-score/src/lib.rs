@@ -2577,6 +2577,7 @@ automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
             },
             tags: Vec::new(),
             articulation: String::new(),
+            articulation_span: None,
             glide_s: 0.0,
             slur,
             tie: false,

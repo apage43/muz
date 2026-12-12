@@ -578,6 +578,10 @@ impl VocalNoteMeta {
 /// Per-tone articulation, expression, CC, pitch-bend, and keyswitch metadata keyed by `DefId`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TonePerformanceMeta {
+    /// From the first through the last technique on a written note, in the
+    /// same file as its tone source. Computed articulations can lack a span.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub articulation_span: Option<muz_types::ByteSpan>,
     pub articulation: Option<String>,
     pub tags: Vec<String>,
     /// Lyric and vocal controls of the note.

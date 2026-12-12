@@ -489,6 +489,7 @@ pub struct PatternNote {
     /// Free labels (`.tag(name)`, drum lane names, `grace`).
     pub tags: Vec<String>,
     pub articulation: String,
+    pub articulation_span: Option<ByteSpan>,
     pub glide_s: f64,
     pub slur: bool,
     pub tie: bool,
@@ -697,6 +698,7 @@ impl PatternNote {
             vocal: VocalNoteMeta::default(),
             tags: Vec::new(),
             articulation: String::new(),
+            articulation_span: None,
             glide_s: 0.0,
             slur: false,
             tie: false,
@@ -874,6 +876,9 @@ impl PatternNote {
             let Value::Str(s) = v else {
                 return Err(wrong_kind("articulation", "a string", v));
             };
+            if out.articulation != *s {
+                out.articulation_span = None;
+            }
             out.articulation = s.clone();
         }
         for field in ["glide_s", "glide"] {
@@ -5252,6 +5257,7 @@ impl Evaluator {
                         vocal: VocalNoteMeta::default(),
                         tags,
                         articulation,
+                        articulation_span: None,
                         glide_s: 0.0,
                         slur,
                         tie: false,
@@ -5304,6 +5310,7 @@ impl Evaluator {
                         vocal: VocalNoteMeta::default(),
                         tags: Vec::new(),
                         articulation: String::new(),
+                        articulation_span: None,
                         glide_s: 0.0,
                         slur: false,
                         tie: false,
@@ -5467,6 +5474,7 @@ impl Evaluator {
                                 vocal: VocalNoteMeta::default(),
                                 tags,
                                 articulation: String::new(),
+                                articulation_span: None,
                                 glide_s: 0.0,
                                 slur: false,
                                 tie: false,
@@ -7812,6 +7820,7 @@ impl Evaluator {
                                             vocal: VocalNoteMeta::default(),
                                             tags: Vec::new(),
                                             articulation: String::new(),
+                                            articulation_span: None,
                                             glide_s: 0.0,
                                             slur: in_slur,
                                             tie: false,
@@ -8182,6 +8191,7 @@ impl Evaluator {
                                     vocal: VocalNoteMeta::default(),
                                     tags,
                                     articulation: String::new(),
+                                    articulation_span: None,
                                     glide_s: 0.0,
                                     slur: false,
                                     tie: false,
@@ -8324,6 +8334,7 @@ impl Evaluator {
             glide_align: None,
             gate_scale: 1.0,
             articulations: Vec::new(),
+            articulation_span: None,
             slur: false,
             cc: Vec::new(),
             bend: None,
@@ -8552,6 +8563,9 @@ impl Evaluator {
                             other.to_owned()
                         };
                         if !out.articulations.iter().any(|a| a == &token) {
+                            let range = out.articulation_span.get_or_insert(*span);
+                            range.start = range.start.min(span.start);
+                            range.end = range.end.max(span.end);
                             out.articulations.push(token);
                         }
                     }
@@ -8647,6 +8661,7 @@ impl Evaluator {
                 vocal: VocalNoteMeta::default(),
                 tags: Vec::new(),
                 articulation: ann.articulations.join("+"),
+                articulation_span: ann.articulation_span,
                 glide_s: ann.glide_s,
                 slur: in_slur || ann.slur,
                 tie: false,
@@ -8745,6 +8760,7 @@ struct EvalNoteAnn {
     gate_scale: f32,
     /// Every articulation written on the note, in order.
     articulations: Vec<String>,
+    articulation_span: Option<ByteSpan>,
     slur: bool,
     cc: Vec<(u8, f32)>,
     bend: Option<f32>,

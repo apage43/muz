@@ -579,11 +579,18 @@ impl PerformError {
             }
             Self::StringPlan(rejection) => {
                 let tone = match rejection {
-                    StringPlanRejection::ImpossibleConstraint { tone_id, .. }
+                    StringPlanRejection::ConflictingTechnique { tone_id, .. }
+                    | StringPlanRejection::ImpossibleConstraint { tone_id, .. }
                     | StringPlanRejection::UnavailableString { tone_id, .. }
                     | StringPlanRejection::InvalidMeasuredSubdivision { tone_id, .. } => *tone_id,
                     StringPlanRejection::ImpossibleChord(conflict) => conflict.notes.last()?.0,
                 };
+                if let StringPlanRejection::ConflictingTechnique { .. } = rejection
+                    && let Some(source) = perf.tone_sources.get(&tone)
+                {
+                    let mark = perf.tone_meta.get(&tone).and_then(|m| m.articulation_span);
+                    return Some((source.file.clone(), mark.unwrap_or(source.span)));
+                }
                 perf.source_of(tone)
                     .map(|source| (source.file.clone(), source.span))
             }
@@ -649,6 +656,9 @@ impl std::fmt::Display for PerformError {
             Self::Lower(msg) => f.write_str(msg),
             Self::Modifier(e) => e.fmt(f),
             Self::StringPlan(rejection) => match rejection {
+                StringPlanRejection::ConflictingTechnique { first, second, .. } => {
+                    write!(f, "choose one of `@{first}` and `@{second}` on this note")
+                }
                 StringPlanRejection::ImpossibleConstraint {
                     pitch_midi,
                     constraint,

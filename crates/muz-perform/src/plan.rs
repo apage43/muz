@@ -18,6 +18,7 @@ use std::{
 pub struct Realization<'a> {
     version: &'a Version<'a>,
     spine: &'a FormSpine,
+    markings: &'a OnceLock<crate::string_plan::Markings>,
 }
 
 struct Version<'a> {
@@ -64,6 +65,7 @@ impl<'a> Realization<'a> {
                     self.spine,
                     self.version.target,
                     self.version.policy,
+                    self.markings,
                 )
             })
             .as_ref()
@@ -75,6 +77,7 @@ type Target = Option<StringPlanTarget>;
 struct PartPlan<'a> {
     versions: BTreeMap<Target, Version<'a>>,
     generic_track: bool,
+    markings: OnceLock<crate::string_plan::Markings>,
 }
 
 /// Stable track bindings and lazy projections. Borrowing the inputs prevents
@@ -112,6 +115,7 @@ impl<'a> PerformancePlan<'a> {
                     PartPlan {
                         versions: BTreeMap::from([(None, realization(part.as_ref(), None))]),
                         generic_track: false,
+                        markings: OnceLock::new(),
                     },
                 )
             })
@@ -156,38 +160,34 @@ impl<'a> PerformancePlan<'a> {
     pub fn into_topology(self) -> SessionTopology {
         self.topology.into_owned()
     }
-    fn view<'p>(&'p self, version: &'p Version<'a>) -> Realization<'p> {
+    fn view<'p>(&'p self, part: &'p PartPlan<'a>, version: &'p Version<'a>) -> Realization<'p> {
         Realization {
             version,
             spine: &self.topology.spine,
+            markings: &part.markings,
         }
     }
 
     pub fn generic(&self, part: &str) -> Option<Realization<'_>> {
-        self.parts
-            .get(part)?
-            .versions
-            .get(&None)
-            .map(|v| self.view(v))
+        let p = self.parts.get(part)?;
+        Some(self.view(p, &p.versions[&None]))
     }
 
     pub fn track(&self, track: &str) -> Option<Realization<'_>> {
-        let &(part, target) = self.bindings.get(track)?;
-        self.parts[part].versions.get(&target).map(|v| self.view(v))
+        let &(id, target) = self.bindings.get(track)?;
+        let p = &self.parts[id];
+        Some(self.view(p, &p.versions[&target]))
     }
 
     /// Distinct versions heard on tracks, in stable technique order. An
     /// unrouted part is still checkable as a generic performance.
     pub fn audio(&self, part: &str) -> impl Iterator<Item = Realization<'_>> {
-        self.parts
-            .get(part)
-            .into_iter()
-            .flat_map(|p| {
-                p.versions
-                    .values()
-                    .filter(move |r| r.target.is_some() || p.generic_track || p.versions.len() == 1)
-            })
-            .map(|v| self.view(v))
+        self.parts.get(part).into_iter().flat_map(move |p| {
+            p.versions
+                .values()
+                .filter(move |r| r.target.is_some() || p.generic_track || p.versions.len() == 1)
+                .map(move |v| self.view(p, v))
+        })
     }
 
     pub fn lowering_count(&self) -> usize {

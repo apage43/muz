@@ -5,8 +5,7 @@
 //! `synth.string_instrument`.
 //!
 //! Responsibilities:
-//! 1. Parse `TonePerformanceMeta.articulation` token strings (e.g.
-//!    `"spiccato+down+sul_g+harm(2)"`) into typed [`StringTechnique`] values.
+//! 1. Bind typed written markings to the open strings of this instrument.
 //! 2. Solve ergonomic assignments over the physically occupied strings, honoring
 //!    the written constraints on each note.
 //! 3. Plan `BowSpan` IDs across slurred/tied groups (`TieFrom`) and alternate
@@ -20,7 +19,7 @@ use muz_types::devices::param::synth_string_instrument as p;
 use muz_types::{
     BowDirection, CANONICAL_PPQ, DefId, DeviceInstanceSpec, FormSpine, GestureKind, ParamIdx,
     PitchClass, ScoreTick, Seconds, StringConstraint, StringContactZone, StringHarmonic,
-    StringLaneTarget, StringMuteState, StringStroke, StringTechnique, StringVibratoMode,
+    StringLaneTarget, StringStroke, StringTechnique, StringVibratoMode,
 };
 use std::collections::BTreeMap;
 
@@ -199,6 +198,11 @@ impl WrittenPart<'_> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StringPlanRejection {
+    ConflictingTechnique {
+        tone_id: DefId,
+        first: String,
+        second: String,
+    },
     ImpossibleConstraint {
         tone_id: DefId,
         pitch_midi: f64,
@@ -237,162 +241,12 @@ pub struct ParsedStringArticulation {
     pub measured_subdivision: Option<u8>,
     invalid_subdivision: Option<String>,
     pub unavailable_string: Option<PitchClass>,
+    pub conflict: Option<(String, String)>,
 }
 
-/// Parses a `+`-joined articulation string (e.g. `"spiccato+down+sul_g+harm(2)"`)
-/// into a typed [`StringTechnique`], resolving `@sul_*` against the target family.
-pub fn parse_string_technique(
-    raw: &str,
-    family: StringFamilyId,
-    low_extension: bool,
-) -> ParsedStringArticulation {
-    let mut out = ParsedStringArticulation::default();
-    let pcs = family.string_pitch_classes(low_extension);
-
-    let find_string_pc =
-        |pc: u8| -> Option<u8> { pcs.iter().position(|&c| c == pc).map(|i| i as u8) };
-
-    for tok in raw.split('+').map(str::trim).filter(|s| !s.is_empty()) {
-        let lower = tok.to_ascii_lowercase();
-        let (base, arg) = match lower.find('(') {
-            Some(i) if lower.ends_with(')') => {
-                (&lower[..i], Some(lower[i + 1..lower.len() - 1].trim()))
-            }
-            _ => (lower.as_str(), None),
-        };
-        match base {
-            // Strokes
-            "legato" | "slur" => out.technique.stroke = Some(StringStroke::Legato),
-            "detache" => out.technique.stroke = Some(StringStroke::Detache),
-            "martele" => out.technique.stroke = Some(StringStroke::Martele),
-            "marcato" | "accent" => out.technique.stroke = Some(StringStroke::Marcato),
-            "staccato" | "stacc" => out.technique.stroke = Some(StringStroke::Staccato),
-            "spiccato" | "spicc" => out.technique.stroke = Some(StringStroke::Spiccato),
-            "sautille" => out.technique.stroke = Some(StringStroke::Sautille),
-            "ricochet" => {
-                let n = arg
-                    .and_then(|a| a.parse::<u8>().ok())
-                    .unwrap_or(3)
-                    .clamp(2, 8);
-                out.technique.stroke = Some(StringStroke::Ricochet(n));
-            }
-            "loure" | "portato" | "tenuto" => out.technique.stroke = Some(StringStroke::Loure),
-            "tremolo" => {
-                out.measured_subdivision = None;
-                out.invalid_subdivision = None;
-                let stroke = match arg.filter(|a| !a.is_empty()) {
-                    None => StringStroke::TremoloUnmeasured,
-                    Some(a) => match a.parse::<u8>() {
-                        Ok(0) => StringStroke::TremoloUnmeasured,
-                        Ok(n @ 1..=64) => {
-                            out.measured_subdivision = Some(n);
-                            StringStroke::TremoloMeasured
-                        }
-                        _ => {
-                            out.invalid_subdivision = Some(a.into());
-                            StringStroke::TremoloMeasured
-                        }
-                    },
-                };
-                out.technique.stroke = Some(stroke);
-            }
-            "col_legno" | "clb" => out.technique.stroke = Some(StringStroke::ColLegnoBattuto),
-            "clt" => out.technique.stroke = Some(StringStroke::ColLegnoTratto),
-            "pizz" | "pizzicato" => out.technique.stroke = Some(StringStroke::Pizzicato),
-            "snap" | "snap_pizz" | "bartok" => {
-                out.technique.stroke = Some(StringStroke::SnapPizzicato);
-            }
-            "lh_pizz" => out.technique.stroke = Some(StringStroke::LeftHandPizzicato),
-
-            // Bow direction
-            "down" | "down_bow" => out.technique.bow_dir = BowDirection::Down,
-            "up" | "up_bow" => out.technique.bow_dir = BowDirection::Up,
-            "retake" => out.technique.bow_dir = BowDirection::Retake,
-
-            // Contact zone
-            "ord" | "ordinario" | "nat" => {
-                out.technique.contact_zone = StringContactZone::Ordinario;
-            }
-            "pont" | "sul_pont" | "ponticello" | "sul_ponticello" => {
-                out.technique.contact_zone = StringContactZone::SulPonticello;
-            }
-            "tasto" | "sul_tasto" => {
-                out.technique.contact_zone = StringContactZone::SulTasto;
-            }
-            "flautando" => out.technique.contact_zone = StringContactZone::Flautando,
-
-            // String constraints
-            "open" | "stopped" => {
-                out.technique.string_constraint = if base == "open" {
-                    StringConstraint::Open
-                } else {
-                    StringConstraint::Stopped
-                };
-                out.unavailable_string = None;
-            }
-            "sul_c" | "sul_g" | "sul_d" | "sul_a" | "sul_e" => {
-                let pc = match base {
-                    "sul_c" => PitchClass::C,
-                    "sul_g" => PitchClass::G,
-                    "sul_d" => PitchClass::D,
-                    "sul_a" => PitchClass::A,
-                    _ => PitchClass::E,
-                };
-                let string = find_string_pc(pc.semitone());
-                out.technique.string_constraint =
-                    string.map_or(StringConstraint::Auto, StringConstraint::Required);
-                out.unavailable_string = string.is_none().then_some(pc);
-            }
-
-            // Harmonics
-            "harm" | "harmonic" => {
-                out.technique.harmonic = match arg {
-                    None => StringHarmonic::Natural(2),
-                    Some(a) => {
-                        if let Some(st) = a
-                            .strip_suffix("st")
-                            .and_then(|n| n.trim().parse::<u8>().ok())
-                        {
-                            StringHarmonic::Artificial(st.clamp(3, 7))
-                        } else if let Some(rest) = a.strip_prefix("artificial,") {
-                            let iv = rest.trim().parse::<u8>().unwrap_or(5).clamp(3, 7);
-                            StringHarmonic::Artificial(iv)
-                        } else if let Ok(n) = a.parse::<u8>() {
-                            StringHarmonic::Natural(n.clamp(2, 8))
-                        } else {
-                            StringHarmonic::Natural(2)
-                        }
-                    }
-                };
-            }
-
-            // Vibrato
-            "non_vib" | "senza_vib" => out.technique.vibrato_mode = StringVibratoMode::Senza,
-            "molto_vib" => out.technique.vibrato_mode = StringVibratoMode::Molto,
-            "vib" => out.technique.vibrato_mode = StringVibratoMode::Auto,
-
-            // Mute
-            "sordino" | "con_sordino" => {
-                out.technique.mute = StringMuteState::On;
-                if let Some(g) = arg
-                    .and_then(|a| a.parse::<f32>().ok())
-                    .filter(|g| g.is_finite() && *g > 0.0)
-                {
-                    out.mute_grams = Some(g.clamp(0.0, 15.0));
-                }
-            }
-            "senza_sordino" | "senza_sord" => {
-                out.technique.mute = StringMuteState::Off;
-            }
-            _ => {}
-        }
-    }
-    if out.technique.stroke != Some(StringStroke::TremoloMeasured) {
-        out.measured_subdivision = None;
-        out.invalid_subdivision = None;
-    }
-    out
-}
+mod technique;
+pub(crate) use technique::Markings;
+pub use technique::parse_string_technique;
 
 /// Rest gap after which the previous hand position no longer affects the next attack.
 const PHRASE_BREAK_S: f64 = 0.35;
@@ -838,9 +692,8 @@ fn is_plucked(stroke: Option<StringStroke>) -> bool {
 /// simultaneous attacks must still satisfy the normal occupancy checks.
 pub(crate) fn roll_stops(
     tones: &mut [PerformedTone],
-    meta: &BTreeMap<DefId, TonePerformanceMeta>,
+    parsed: &[ParsedStringArticulation],
     strummed: &std::collections::BTreeSet<DefId>,
-    target: StringPlanTarget,
 ) {
     let tied: std::collections::BTreeSet<_> = tones
         .iter()
@@ -855,11 +708,7 @@ pub(crate) fn roll_stops(
     for indices in groups.values().filter(|g| g.len() > 2) {
         if indices.iter().any(|&i| {
             let t = &tones[i];
-            let raw = meta
-                .get(&t.tone_id)
-                .and_then(|m| m.articulation.as_deref())
-                .unwrap_or("");
-            let tech = parse_string_technique(raw, target.family, target.low_extension).technique;
+            let tech = parsed[i].technique;
             t.tie_from.is_some() || tied.contains(&t.tone_id) || !share_bow(tech.stroke)
         }) || indices
             .windows(2)
@@ -883,22 +732,19 @@ pub fn plan_string_performance(
     target: StringPlanTarget,
     spine: &FormSpine,
 ) -> Result<StringPlanReport, StringPlanRejection> {
+    let parsed = Markings::read(&performed.tone_meta).resolve(&performed.tones, target)?;
+    plan_resolved(part_id, performed, perf, target, spine, &parsed)
+}
+
+pub(crate) fn plan_resolved(
+    part_id: &str,
+    performed: &mut PerformedPart,
+    perf: Option<&PartPerformanceData>,
+    target: StringPlanTarget,
+    spine: &FormSpine,
+    parsed: &[ParsedStringArticulation],
+) -> Result<StringPlanReport, StringPlanRejection> {
     let mut report = StringPlanReport::default();
-
-    // 1. Parse per-tone articulation strings.
-    let parsed: Vec<ParsedStringArticulation> = performed
-        .tones
-        .iter()
-        .map(|t| {
-            let raw = performed
-                .tone_meta
-                .get(&t.tone_id)
-                .and_then(|m| m.articulation.as_deref())
-                .unwrap_or("");
-            parse_string_technique(raw, target.family, target.low_extension)
-        })
-        .collect();
-
     let lifetimes = lifetimes(performed);
     let tempo = parsed
         .iter()
@@ -908,7 +754,7 @@ pub fn plan_string_performance(
     let assignment = solve_strings(
         &part,
         &performed.tones,
-        &parsed,
+        parsed,
         target,
         &lifetimes,
         tempo.as_ref(),
@@ -1373,7 +1219,7 @@ mod tests {
         assert_eq!(p.technique.harmonic, StringHarmonic::Natural(2));
         assert_eq!(p.technique.contact_zone, StringContactZone::SulPonticello);
         assert_eq!(p.technique.vibrato_mode, StringVibratoMode::Senza);
-        assert_eq!(p.technique.mute, StringMuteState::On);
+        assert_eq!(p.technique.mute, muz_types::StringMuteState::On);
         assert_eq!(p.mute_grams, Some(3.2));
 
         let art =

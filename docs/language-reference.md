@@ -453,6 +453,8 @@ check disjoint(lead_part, rest(1beats)), "lead pattern check"
 
 A solo string player can sustain two notes on adjacent strings. Use `with strum(up 22ms)` or `with strum(down 22ms)` to roll a larger chord. On the third attack the bow leaves the first string, and on the fourth it leaves the second. The final pair keeps its written releases. This applies to staggered, untied bowed notes in a single chord. Independent lines still need a playable fingering. A section can divide the notes among players.
 
+Combine markings for different controls on one note. For example, `g4:q@up@spiccato@sul_g` asks for an up-bow, a bouncing stroke and the G string. The player looks up that string on each instrument. Choose one stroke, direction, contact point, string constraint, harmonic, vibrato setting and mute setting per note. Two conflicting marks such as `@up@down` produce `E0558` on the string layer. The diagnostic points to the markings and names both choices.
+
 An explicit reversal such as `@up` after a down-bow starts a new bow even inside a slur. Repeating `@down` on a continuing down-bow keeps the current bow. Use `@retake` to reset it. If the slur exceeds the available bow, the player changes direction and reports `W0355`.
 
 ### Canonical 42 Built-In Devices

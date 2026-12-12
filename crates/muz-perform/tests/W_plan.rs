@@ -148,3 +148,77 @@ fn siblings_ties_and_syllables_keep_their_own_identity() {
         assert_eq!(inspect(TRACKS), inspect(reverse));
     }
 }
+
+#[test]
+fn compound_conflicts_name_both_choices_at_the_note_and_only_fail_the_bowed_layer() {
+    for (first, second) in [
+        ("down", "up"),
+        ("stopped", "open"),
+        ("pizz", "spiccato"),
+        ("sul_g", "sul_d"),
+    ] {
+        let note = format!("g4:h@{first}@{second}");
+        let src = format!(
+            "{HEAD}part lead in a : Poly {{\n score {{ | {note} a4:h | }}\n}}\n{}\n",
+            TRACKS.join("\n")
+        );
+        let ws = compile_source_str("clash.mz", &src).unwrap();
+        let plan = PerformancePlan::new(&ws, &ws.topology);
+        assert!(plan.track("keys").unwrap().performed().is_ok());
+        let a = plan.track("arco").unwrap().performed().unwrap_err();
+        let b = plan.track("doubled").unwrap().performed().unwrap_err();
+        assert!(std::ptr::eq(a, b));
+        let events = planned_events(&plan);
+        assert_eq!(events.len(), 1);
+        let d = &events[0].diagnostic;
+        assert!(
+            d.message.contains(first) && d.message.contains(second),
+            "{d:?}"
+        );
+        assert_eq!(&src[d.span.start as usize..d.span.end as usize], &note[4..]);
+    }
+}
+
+#[test]
+fn named_strings_bind_separately_to_each_family() {
+    let src = format!(
+        "{HEAD}part lead in a : Poly {{\n score {{ | g4:w@sul_g@up | }}\n}}\n{}\ntrack viola = lead -> synth.string_instrument(family = 1) -> master\n",
+        TRACKS[1]
+    );
+    let ws = compile_source_str("families.mz", &src).unwrap();
+    let plan = PerformancePlan::new(&ws, &ws.topology);
+    for (id, index) in [("arco", 0), ("viola", 1)] {
+        let notes = &plan
+            .track(id)
+            .unwrap()
+            .performed()
+            .unwrap()
+            .string_plan
+            .as_ref()
+            .unwrap()
+            .notes;
+        assert_eq!(notes[0].string_idx, index);
+        assert_eq!(notes[0].bow_dir, muz_types::BowDirection::Up);
+    }
+    assert_eq!(plan.lowering_count(), 2);
+}
+
+#[test]
+fn a_cached_body_points_to_the_moved_technique() {
+    let src = format!(
+        "{HEAD}part lead in a : Poly {{\n score {{ | g4:w@down@up | }}\n}}\n{}\n",
+        TRACKS[1]
+    );
+    let mut session = muz_score::CompileSession::new();
+    session.compile_source_str("clash.mz", &src).unwrap();
+    let edited = format!("// moved line\n{src}");
+    let warm = session.compile_source_str("clash.mz", &edited).unwrap();
+    assert!(session.last_report().part_bodies_recomputed.is_empty());
+    let cold = compile_source_str("clash.mz", &edited).unwrap();
+    assert_eq!(warm.parts, cold.parts);
+    let diag = muz_perform::performance_diagnostics(&warm).remove(0);
+    assert_eq!(
+        &edited[diag.span.start as usize..diag.span.end as usize],
+        "@down@up"
+    );
+}

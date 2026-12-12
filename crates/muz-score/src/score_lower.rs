@@ -878,6 +878,7 @@ fn build_events(pl: &Placement, out: &mut Placed) {
                 out.metas.insert(
                     id,
                     TonePerformanceMeta {
+                        articulation_span: n.articulation_span,
                         articulation: (!n.articulation.is_empty()).then(|| n.articulation.clone()),
                         tags: n.tags.clone(),
                         vocal: n.vocal.clone(),

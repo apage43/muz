@@ -307,22 +307,40 @@ impl MemoBody {
     fn replay(&self, start: u64, file: &str, note_spans: &[ByteSpan]) -> BodyLowering {
         let mut out = self.lowered.clone();
         if self.note_spans.as_ref() != note_spans {
-            let rebased: HashMap<_, _> = self
-                .note_spans
-                .iter()
-                .zip(note_spans)
-                .map(|(old, new)| ((old.start, old.end), *new))
-                .collect();
-            for source in out.perf.tone_sources.values_mut().chain(
-                out.pattern
-                    .notes
-                    .iter_mut()
-                    .filter_map(|note| note.source.as_mut()),
-            ) {
-                if source.file == file
-                    && let Some(span) = rebased.get(&(source.span.start, source.span.end))
+            // A compound marking can join annotations on a chord with
+            // those on one of its notes. Rebase both endpoints separately.
+            let mut starts = HashMap::new();
+            let mut ends = HashMap::new();
+            for (old, new) in self.note_spans.iter().zip(note_spans) {
+                starts.insert(old.start, new.start);
+                ends.insert(old.end, new.end);
+            }
+            let rebase = |span: &mut ByteSpan| {
+                if let (Some(&start), Some(&end)) = (starts.get(&span.start), ends.get(&span.end)) {
+                    *span = ByteSpan { start, end };
+                }
+            };
+            for (tone, source) in &mut out.perf.tone_sources {
+                if source.file == file {
+                    rebase(&mut source.span);
+                    if let Some(span) = out
+                        .perf
+                        .tone_meta
+                        .get_mut(tone)
+                        .and_then(|m| m.articulation_span.as_mut())
+                    {
+                        rebase(span);
+                    }
+                }
+            }
+            for note in &mut out.pattern.notes {
+                if let Some(source) = &mut note.source
+                    && source.file == file
                 {
-                    source.span = *span;
+                    rebase(&mut source.span);
+                    if let Some(span) = &mut note.articulation_span {
+                        rebase(span);
+                    }
                 }
             }
         }
@@ -481,7 +499,8 @@ impl InertWalk {
                 NoteAnnotation::Velocity { expr, .. } | NoteAnnotation::Glide { expr, .. } => {
                     self.expr(expr, false)
                 }
-                NoteAnnotation::Articulation { args, .. } => {
+                NoteAnnotation::Articulation { args, span, .. } => {
+                    self.note_spans.push(*span);
                     for a in args {
                         self.expr(&a.value, false);
                     }
