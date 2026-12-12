@@ -519,7 +519,7 @@ track t = echo -> synth.studio() -> master
 }
 
 #[test]
-fn directory_compile_warns_on_unreferenced_sibling_file_and_redundant_spine_use() {
+fn directory_compile_distinguishes_qualified_and_redundant_spine_imports() {
     let dir = tempfile::tempdir().unwrap();
     write(
         dir.path(),
@@ -542,16 +542,39 @@ fn directory_compile_warns_on_unreferenced_sibling_file_and_redundant_spine_use(
         "expected W0318 for unreferenced sibling file, got: {:?}",
         ws.warnings
     );
+    assert!(!ws.warnings.iter().any(|w| w.code == DiagCode::W0319));
+
+    let lead = "part lead in a : Poly { score { | c4:w | } }\ntrack t = lead -> synth.studio() -> master\n";
+    write(
+        dir.path(),
+        "lead.mz",
+        &format!("{lead}check sp.base == 1\n"),
+    );
+    let errors = compile_target(dir.path()).expect_err("sp is not implicitly bound");
     assert!(
-        ws.warnings
-            .iter()
-            .any(|w| w.code == DiagCode::W0319 && w.message.contains("spine.mz")),
-        "expected W0319 for redundant explicit spine import, got: {:?}",
-        ws.warnings
+        errors.iter().any(|e| e.code == DiagCode::E0320),
+        "{errors:?}"
     );
 
-    // Once `leftover.mz` is imported and the redundant `use "./spine.mz"` is removed,
-    // both warnings disappear.
+    for suffix in ["", " as sp", " as sp\nfn identity(sp) = sp"] {
+        write(
+            dir.path(),
+            "lead.mz",
+            &format!("use \"./spine.mz\"{suffix}\n{lead}check base == 1\n"),
+        );
+        let ws = compile_target(dir.path()).expect("implicit spine supplies base");
+        assert_eq!(
+            ws.warnings
+                .iter()
+                .filter(|w| w.code == DiagCode::W0319)
+                .count(),
+            1,
+            "{suffix}: {:?}",
+            ws.warnings
+        );
+    }
+
+    // Import the sibling and read the implicit declaration directly.
     write(
         dir.path(),
         "lead.mz",

@@ -237,29 +237,8 @@ pub(super) fn analyze<'a>(
         })
         .collect();
 
-    // Warn on redundant explicit `use "./spine.mz"` when implicit spine binding
-    // is already active for a file beside `spine.mz`.
-    for (i, input) in module_inputs.iter().enumerate() {
-        let Some(ref spine_key) = input.implicit_spine else {
-            continue;
-        };
-        if spine_index.is_none_or(|si| module_keys[si] != *spine_key) {
-            continue;
-        }
-        for (edge, _, raw_path, span) in &module_uses[i] {
-            if edge.target == *spine_key {
-                scope_warnings.push(
-                    BindIssue::RedundantSpineImport {
-                        import: raw_path.clone(),
-                        alias: edge.alias.as_ref().map(|a| a.name.clone()),
-                    }
-                    .diagnostic(&input.key, *span),
-                );
-            }
-        }
-    }
-
-    let scopes = Scopes::build(&module_inputs, &mut diagnostics, &mut scope_warnings);
+    let mut binding_warnings = Vec::new();
+    let scopes = Scopes::build(&module_inputs, &mut diagnostics, &mut binding_warnings);
     // Parts read as values anywhere: by other parts, `let`s, checks or routing.
     let mut parts_read: BTreeSet<String> = BTreeSet::new();
     let mut providers = context.providers.clone();
@@ -270,10 +249,24 @@ pub(super) fn analyze<'a>(
             }
         }
     }
-    for input in &module_inputs {
+    for (i, input) in module_inputs.iter().enumerate() {
+        // The implicit spine supplies its declarations, but only a use
+        // declaration can bind a namespace for qualified access.
+        let mut redundant: Vec<_> = module_uses[i]
+            .iter()
+            .filter(|(edge, _, _, _)| {
+                input.implicit_spine.as_ref() == Some(&edge.target)
+                    && spine_index.is_some_and(|si| module_keys[si] == edge.target)
+            })
+            .collect();
         for item in input.items {
             let mut free = FreeVars::default();
             free.item(item);
+            redundant.retain(|(edge, _, _, _)| {
+                edge.alias
+                    .as_ref()
+                    .is_none_or(|a| !free.names.contains_key(&a.name))
+            });
             scopes.check_uses(&input.key, &free, &mut diagnostics);
             let self_part = match item {
                 Item::Part(p) => Some(p.name.name.as_str()),
@@ -294,7 +287,17 @@ pub(super) fn analyze<'a>(
                 membership::check_imports(input, &free, &scopes, &providers, &mut diagnostics);
             }
         }
+        for (edge, _, raw_path, span) in redundant {
+            scope_warnings.push(
+                BindIssue::RedundantSpineImport {
+                    import: raw_path.clone(),
+                    alias: edge.alias.as_ref().map(|a| a.name.clone()),
+                }
+                .diagnostic(&input.key, *span),
+            );
+        }
     }
+    scope_warnings.extend(binding_warnings);
 
     // Warn on unreferenced sibling `.mz` files pulled into directory compiles
     // that declare no piece items and are never imported by any file in the piece.
