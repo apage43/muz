@@ -10,7 +10,7 @@ patch glass_ostinato(cutoff: Freq = 1.9kHz, drive: Ratio = 18%) : Instrument {
   node osc2 = osc.saw(note.freq * detune(-3c))
   node flt = filter.svf_lp(osc1 * 0.65 + osc2 * 0.35, cutoff + lfo * 160Hz, q = 0.9)
   node env = env.adsr(6ms, 140ms, 45%, 190ms)
-  out stereo(tanh(flt * (1 + drive * 2.0)) * env * note.vel)
+  out stereo(tanh(flt * (1 + drive * 2.0)) * env * note.velocity)
 }
 
 part ostinato in chorus : Poly {

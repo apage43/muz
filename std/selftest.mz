@@ -2,10 +2,27 @@
 // Static assertions exercising core `std/` functions so `mz check std/selftest.mz`
 // and the shipped-module test suite catch regressions directly.
 
+use "std/arrange.mz" as arr
 use "std/checks.mz" as chk
 use "std/patterns.mz" as pat
 use "std/perform.mz" as perf
 use "std/vocals.mz" as vox
+
+// --- std/arrange.mz: offsets and silence ---------------------------------------------
+let _empty_bar = arr.place([], 4beats)
+check span(_empty_bar) == 4beats && len(notes(_empty_bar)) == 0, "empty bars preserve silence"
+let _hits = arr.place([
+  [2beats, note(38, 0.25beats).tag("backbeat")],
+  [0beats, note(36, 0.25beats)],
+  [2beats, note(42, 0.25beats)]
+], 4beats)
+check span(_hits) == 4beats, "short hits leave trailing rests"
+check map(notes(_hits), fn(n) => n.at) == [0beats, 2beats, 2beats], "placed hits share the beat"
+check notes(_hits)[1].tags == ["backbeat"], "equal offsets preserve order and tags"
+let _answer = seq([rest(1beats), chord([60, 67], 2beats)])
+let _layers = arr.place([[3beats, _answer], [0beats, note(48, 2beats)]], 4beats)
+check span(_layers) == 6beats && notes(_layers)[1].at == 4beats, "keep internal rests and tails"
+check notes(_layers)[1].group == notes(_layers)[2].group, "chord voices stay together"
 
 // --- std/checks.mz: pitch_name --------------------------------------------------------
 check chk.pitch_name(60) == "C4", "MIDI 60 must format as C4"

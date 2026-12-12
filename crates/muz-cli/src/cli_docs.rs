@@ -12,13 +12,14 @@ pub fn run_docs(topic: Option<&str>) -> Result<String> {
     const FRICTION: &str = include_str!("../../../docs/composer-friction.md");
     const STD: &str = include_str!("../../../std/README.md");
     const PACKS: &str = include_str!("../../../packs/README.md");
-    const TOPICS: &str = "index, lang, check, desk, architecture, friction, std, packs";
+    const TOPICS: &str = "index, lang, check, desk, architecture, friction, fields, std, packs";
 
     let key = topic.unwrap_or("index").trim().to_ascii_lowercase();
     match key.as_str() {
         "" | "index" | "readme" => Ok(format!(
             "{INDEX}\n\nAvailable `mz docs <topic>` topics: {TOPICS}"
         )),
+        "fields" => Ok(muz_score::eval::field_reference()),
         "std" | "stdlib" | "library" => Ok(STD.to_owned()),
         "packs" | "pack" => Ok(PACKS.to_owned()),
         "lang" | "language" | "language-reference" | "syntax" => Ok(LANG.to_owned()),

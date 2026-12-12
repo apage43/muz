@@ -247,3 +247,14 @@ fn signal_helper_type_errors_name_the_parameter_and_call() {
     );
     assert!(errors.iter().any(|d| d.message.contains("declared here")));
 }
+
+#[test]
+fn mistyped_patch_operator_suggests_the_live_signature() {
+    let errors = diags("patch probe() : Instrument { out stereo(osc.snie(note.freq)) }\n");
+    assert!(
+        errors.iter().any(|d| d.code == "E0213"
+            && d.message.contains("osc.sine(freq")
+            && d.message.contains("mz docs fields")),
+        "{errors:?}"
+    );
+}

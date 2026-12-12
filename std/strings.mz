@@ -562,5 +562,5 @@ patch concert_harp(damping: Ratio = 22%, brilliance: Freq = 4.6kHz) : Instrument
   node out_l = filter.svf_lp(str_l * 0.72 + disp_l * 0.28, brilliance, q = 0.72)
   node out_r = filter.svf_lp(str_r * 0.72 + disp_r * 0.28, brilliance, q = 0.72)
   node env = env.adsr(2ms, 620ms, 45%, 1.4s)
-  out stereo(tanh(out_l * 1.25) * env * note.vel, tanh(out_r * 1.25) * env * note.vel)
+  out stereo(tanh(out_l * 1.25) * env * note.velocity, tanh(out_r * 1.25) * env * note.velocity)
 }

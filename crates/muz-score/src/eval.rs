@@ -35,6 +35,8 @@ mod errors;
 mod lanes;
 pub(crate) use lanes::lane_dim;
 mod lower_fn;
+mod reference;
+pub use reference::field_reference;
 mod modifiers;
 mod patch_instance;
 pub(crate) mod signatures;
@@ -704,11 +706,14 @@ impl PatternNote {
             voicing_group: 0,
             scope: None,
         });
-        if let Some(field) = rec.keys().find(|k| !NOTE_FIELDS.contains(&k.as_str())) {
+        if let Some(field) = rec
+            .keys()
+            .find(|k| !NOTE_FIELDS.contains(&k.as_str()) && !NOTE_INPUTS.contains(&k.as_str()))
+        {
             return Err(EvalErrorKind::UnknownNoteField {
                 callee: callee.to_owned(),
                 field: field.clone(),
-                candidates: nearest_names(field, NOTE_FIELDS.iter().copied()),
+                candidates: nearest_names(field, NOTE_FIELDS.iter().chain(NOTE_INPUTS).copied()),
             });
         }
         let wrong_kind =
@@ -948,11 +953,9 @@ impl PatternNote {
     }
 }
 
-/// Fields a note record may carry (`velocity`/`vel` and `glide_s`/`glide`
-/// are aliases). `meta` holds free-form typed user metadata distinct from
-/// `express` instrument lanes. `tag` is written only: when combined with
-/// `tags`, `tags` sets the list first and `tag` is deterministically placed
-/// last without duplicates.
+/// The evaluator accepts three additional names only when writing a record.
+const NOTE_INPUTS: &[&str] = &["glide", "tag", "vel"];
+
 const NOTE_FIELDS: &[&str] = &[
     "articulation",
     "at",
@@ -962,7 +965,6 @@ const NOTE_FIELDS: &[&str] = &[
     "dur",
     "express",
     "gate",
-    "glide",
     "glide_s",
     "group",
     "ks",
@@ -973,10 +975,8 @@ const NOTE_FIELDS: &[&str] = &[
     "seed",
     "slur",
     "style",
-    "tag",
     "tags",
     "tie",
-    "vel",
     "velocity",
 ];
 

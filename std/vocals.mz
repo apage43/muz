@@ -137,7 +137,7 @@ patch choir_pad(formant_a: Freq = 720Hz, formant_b: Freq = 1.35kHz, warmth: Rati
   node warm_l = filter.svf_lp(f_left + v_center * warmth, 3.2kHz, q = 0.7)
   node warm_r = filter.svf_lp(f_right + v_center * warmth, 3.2kHz, q = 0.7)
   node env = env.adsr(140ms, 260ms, 82%, 480ms)
-  out stereo((warm_l + air * 0.06) * env * note.vel, (warm_r + air * 0.06) * env * note.vel)
+  out stereo((warm_l + air * 0.06) * env * note.velocity, (warm_r + air * 0.06) * env * note.velocity)
 }
 
 // Clean mono guide-vocal synth for sketching melodies before external GPU vocal renders.
@@ -149,5 +149,5 @@ patch vocal_guide(brightness: Freq = 1.9kHz, vib_rate: Freq = 5.3Hz) : Instrumen
   node vowel = filter.svf_bp(core, 950Hz, q = 1.5)
   node body = filter.svf_lp(vowel * 0.6 + sub * 0.4, brightness, q = 0.8)
   node env = env.adsr(28ms, 140ms, 78%, 180ms)
-  out stereo(tanh(body * 1.2) * env * note.vel)
+  out stereo(tanh(body * 1.2) * env * note.velocity)
 }

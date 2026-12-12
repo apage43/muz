@@ -19,7 +19,7 @@ patch pulse_bass(cutoff: Freq = 640Hz, drive: Ratio = 28%) : Instrument {
   node main = osc.square(note.freq, 38%)
   node flt = filter.svf_lp(main * 0.72 + sub * 0.45, cutoff, q = 1.15)
   node env = env.adsr(4ms, 130ms, 62%, 110ms)
-  out stereo(tanh(flt * (1 + drive * 2.4)) * env * note.vel)
+  out stereo(tanh(flt * (1 + drive * 2.4)) * env * note.velocity)
 }
 
 patch shimmer_pad(cutoff: Freq = 1.5kHz) : Instrument {
@@ -29,7 +29,7 @@ patch shimmer_pad(cutoff: Freq = 1.5kHz) : Instrument {
   node flt_l = filter.svf_lp(s1, cutoff + lfo * 340Hz, q = 0.78)
   node flt_r = filter.svf_lp(s2, cutoff - lfo * 340Hz, q = 0.78)
   node env = env.adsr(220ms, 400ms, 80%, 620ms)
-  out stereo(flt_l * env * note.vel, flt_r * env * note.vel)
+  out stereo(flt_l * env * note.velocity, flt_r * env * note.velocity)
 }
 
 patch bell_arp(cutoff: Freq = 3.2kHz) : Instrument {
@@ -37,7 +37,7 @@ patch bell_arp(cutoff: Freq = 3.2kHz) : Instrument {
   node bright = osc.sine(note.freq * 2.0)
   node flt = filter.svf_lp(core * 0.75 + bright * 0.3, cutoff, q = 0.9)
   node env = env.adsr(2ms, 145ms, 18%, 210ms)
-  out stereo(flt * env * note.vel)
+  out stereo(flt * env * note.velocity)
 }
 
 part beat in intro : Drums {

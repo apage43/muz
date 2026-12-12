@@ -152,3 +152,18 @@ fn a_rebuilt_chord_still_strums() {
         "{perf:?}"
     );
 }
+
+#[test]
+fn a_velocity_read_suggests_the_readable_spelling_without_changing_input_aliases() {
+    let bad = "let p = note(c4, 1beats).map_notes(fn(n) => { velocity: n.vel })";
+    assert_eq!(code(bad), "E0331");
+    assert!(kind(bad).message().contains("n.velocity"));
+    let notes =
+        pattern_notes("let p = note(c4, 1beats).map_notes(fn(n) => { vel: n.velocity * 0.5 })");
+    assert!(notes[0].velocity > 0.0 && notes[0].velocity <= 0.5);
+    assert!(
+        !kind("let x = { count: 1 }.vel")
+            .message()
+            .contains("n.velocity")
+    );
+}

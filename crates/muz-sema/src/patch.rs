@@ -44,6 +44,7 @@
 //! that is not a valid table of its kind (E0203, E0247), never substituting a default.
 
 mod helpers;
+mod reference;
 use crate::types::{DimType, normalize_unit_value};
 pub use helpers::SignalHelpers;
 use muz_syntax::*;
@@ -52,6 +53,8 @@ use muz_types::{
     ByteSpan, DeviceCategory, DeviceSpec, Diagnostic, DiagnosticSeverity, ParamIdx, ParamScale,
     ParamSpec, PatchOp, PatchProgram, SampleZoneSpec, WarpMode,
 };
+use reference::context_fields;
+pub use reference::signal_reference;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -355,7 +358,13 @@ impl PatchErrorKind {
             }
             Self::UndefinedIdent { name } => format!("undefined identifier `{name}` in `patch`"),
             Self::UnknownCall { name } => {
-                format!("unknown or unsupported call `{name}(...)` in `patch`")
+                let suggestion = nearest_names(name, OP_NAMES.iter().copied())
+                    .first()
+                    .map(|op| format!(" Did you mean `{}`?", reference::signature(op)))
+                    .unwrap_or_default();
+                format!(
+                    "unknown or unsupported call `{name}(...)` in `patch`.{suggestion} See `mz docs fields` for signal operators."
+                )
             }
             Self::Unsupported { what } => format!("{what} is not supported inside `patch`"),
             Self::UnknownField { base, field } => {
@@ -1465,8 +1474,18 @@ op_sig!(
 op_sig!(HZ_TO_MIDI, [req("hz", SIG_HZ)]);
 op_sig!(OVERSAMPLE, [req("factor", K_DIMLESS)]);
 
-fn op_signature(path: &str) -> Option<&'static OpSig> {
-    Some(match path {
+macro_rules! operators {
+    ($($($name:literal)|+ => $sig:expr,)+) => {
+        const OP_NAMES: &[&str] = &[$($($name,)+)+];
+        fn op_signature(path: &str) -> Option<&'static OpSig> {
+            match path {
+                $($($name)|+ => Some($sig),)+
+                _ => None,
+            }
+        }
+    };
+}
+operators! {
         "osc" => &OSC,
         "osc.sine" | "osc.saw" | "osc.triangle" | "osc.tri" => &OSC_FREQ,
         "osc.square" => &OSC_SQUARE,
@@ -1503,8 +1522,6 @@ fn op_signature(path: &str) -> Option<&'static OpSig> {
         "midi_to_hz" => &MIDI_TO_HZ,
         "hz_to_midi" => &HZ_TO_MIDI,
         "oversample" => &OVERSAMPLE,
-        _ => return None,
-    })
 }
 
 /// Pure math builtins that may also be evaluated at compile time.
@@ -2611,75 +2628,22 @@ impl<'a> PatchLowerer<'a> {
                 (idx, DimType::Any)
             }
             ExprKind::Field { base, field } => {
-                if let ExprKind::Ident(root) = &base.kind {
-                    match root.as_str() {
-                        "note" => {
-                            return match field.name.as_str() {
-                                "freq" => (self.push_op(PatchOp::NoteFreq), DimType::Hz),
-                                "target_freq" => (self.push_op(PatchOp::TargetFreq), DimType::Hz),
-                                "vel" | "velocity" => {
-                                    (self.push_op(PatchOp::NoteVelocity), DimType::Ratio)
-                                }
-                                "gate" => (self.push_op(PatchOp::NoteGate), DimType::Signal),
-                                "age" => (self.push_op(PatchOp::NoteAge), DimType::Seconds),
-                                "brightness" => {
-                                    (self.push_op(PatchOp::NoteExpr { slot: 6 }), DimType::Signal)
-                                }
-                                "pressure" => {
-                                    (self.push_op(PatchOp::NoteExpr { slot: 7 }), DimType::Signal)
-                                }
-                                "expression" => {
-                                    (self.push_op(PatchOp::NoteExpr { slot: 2 }), DimType::Signal)
-                                }
-                                "tuning" => {
-                                    (self.push_op(PatchOp::NoteExpr { slot: 3 }), DimType::Signal)
-                                }
-                                other => {
-                                    self.error(
-                                        DiagCode::E0203,
-                                        field.span,
-                                        format!("unknown `note` field `{other}`; expected freq, target_freq, vel, gate, age, brightness, pressure, expression, or tuning"),
-                                    );
-                                    (self.push_op(PatchOp::Const(0.0)), DimType::Any)
-                                }
-                            };
-                        }
-                        "audio" => {
-                            return match field.name.as_str() {
-                                "in_l" | "left" => {
-                                    (self.push_op(PatchOp::AudioInL), DimType::Signal)
-                                }
-                                "in_r" | "right" => {
-                                    (self.push_op(PatchOp::AudioInR), DimType::Signal)
-                                }
-                                "sample_rate" => (self.push_op(PatchOp::SampleRate), DimType::Hz),
-                                other => {
-                                    self.error(
-                                        DiagCode::E0203,
-                                        field.span,
-                                        format!("unknown `audio` field `{other}`; expected in_l, in_r, or sample_rate"),
-                                    );
-                                    (self.push_op(PatchOp::Const(0.0)), DimType::Any)
-                                }
-                            };
-                        }
-                        "song" => {
-                            return match field.name.as_str() {
-                                "beats" => (self.push_op(PatchOp::SongBeats), DimType::Scalar),
-                                "seconds" => (self.push_op(PatchOp::SongSeconds), DimType::Seconds),
-                                "tempo" => (self.push_op(PatchOp::Tempo), DimType::Bpm),
-                                other => {
-                                    self.error(
-                                        DiagCode::E0203,
-                                        field.span,
-                                        format!("unknown `song` field `{other}`; expected beats, seconds, or tempo"),
-                                    );
-                                    (self.push_op(PatchOp::Const(0.0)), DimType::Any)
-                                }
-                            };
-                        }
-                        _ => {}
+                if let ExprKind::Ident(root) = &base.kind
+                    && let Some(fields) = context_fields(root)
+                {
+                    if let Some((_, op, dim)) =
+                        fields.iter().find(|(name, _, _)| *name == field.name)
+                    {
+                        return (self.push_op(op.clone()), *dim);
                     }
+                    let names = fields
+                        .iter()
+                        .map(|(name, _, _)| *name)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.error(DiagCode::E0203, field.span,
+                            format!("unknown `{root}` field `{}`. Choose from {names}. See `mz docs fields`.",field.name));
+                    return (self.push_op(PatchOp::Const(0.0)), DimType::Any);
                 }
                 // Check qualified constant lookup `alias.name`
                 if let Some(full) = expr_dotted_name(expr)

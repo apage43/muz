@@ -6,6 +6,11 @@
 fn measures(count, meter = [4, 4]) = count * meter[0] * 4beats / meter[1]
 fn bars(count, meter = [4, 4]) = measures(count, meter)
 
+// Layer [beat offset, pattern] pairs. The floor keeps trailing silence, even
+// for an empty list. A phrase can ring past the floor without being cut short.
+fn place(entries, min_span = 0beats) =
+  stack(concat([rest(min_span)], map(entries, fn(entry) => entry[1].at(entry[0]))))
+
 // Build a list of `[beat_pos, [beats, unit]]` meter changes from runs `[[bar_count, meter], ...]`.
 fn meter_changes(runs) {
   let res = fold(runs, { at: 0beats, changes: [] }, fn(state, run) => {

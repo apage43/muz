@@ -363,7 +363,7 @@ patch expressive_cello(tone: Freq = 6.0kHz) : Instrument {
   node flt_l = filter.svf_lp(sig_l, cut, q = 0.72)
   node flt_r = filter.svf_lp(sig_r, cut, q = 0.72)
   node env = env.adsr(25ms, 220ms, 86%, 240ms)
-  out stereo(flt_l * env * note.vel, flt_r * env * note.vel)
+  out stereo(flt_l * env * note.velocity, flt_r * env * note.velocity)
 }
 
 patch expressive_violin(tone: Freq = 6.5kHz) : Instrument {
@@ -373,7 +373,7 @@ patch expressive_violin(tone: Freq = 6.5kHz) : Instrument {
   node flt_l = filter.svf_lp(sig_l, cut, q = 0.72)
   node flt_r = filter.svf_lp(sig_r, cut, q = 0.72)
   node env = env.adsr(25ms, 200ms, 86%, 220ms)
-  out stereo(flt_l * env * note.vel, flt_r * env * note.vel)
+  out stereo(flt_l * env * note.velocity, flt_r * env * note.velocity)
 }
 
 // Strings

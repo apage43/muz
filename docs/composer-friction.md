@@ -18,10 +18,6 @@ Record language, type-system, standard-library, or engine friction encountered w
 
 ## Active Friction Log
 
-### Note record velocity alias differs from the language reference
-
-The reference lists `vel` as an alias for the readable `velocity` field. In `map_notes(fn(n) => { velocity: n.vel })`, reading the alias raises `E0331`. Use `n.velocity` in the mapping callback.
-
 ### Tempo-synced patch LFO requires an untyped beat count
 
 - **Reproduction:** A patch node using `lfo.sync(1.75beats, wave = "sine", phase = 0.23)` fails with `E0201`. The `rate_beats` name and other beat-synced device parameters suggest a typed duration.

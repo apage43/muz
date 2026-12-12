@@ -4,6 +4,23 @@
 
 ---
 
+## Which value am I editing?
+
+Run `mz docs fields` for the fields and signatures accepted by this compiler.
+
+| When | Example | What changes |
+|---|---|---|
+| Building a pattern | `p.map_notes(fn(n) => { velocity: n.velocity * 0.8 })` | Written notes, before placement. Use `n.at` and `n.dur` in score time. |
+| Performing a part | `fn late(n) = { onset: n.onset + 5ms, release: n.release + 5ms }` in `with late` | Performed times in seconds. A modifier can change onset, release, pitch and velocity. Neighbour offsets must be bounded. |
+| Compiling a patch | `env.adsr(5ms, 90ms, 50%, 200ms)` | Attack, decay and release are fixed for this instance. |
+| Playing a patch | `osc.sine(note.freq) * note.velocity` | The voice reads signals during playback. Pass signal inputs to math helpers explicitly. |
+
+Three spellings are easy to misread.
+
+- `F1` sounds a pitch in an expression until the file binds that name. Prefer `filter_one` for a binding when you also need the pitch. In a score, write `f1:q`.
+- `50%` gives the ratio 0.5. In `10 % 3` the percent sign sits between operands and gives the remainder 1.
+- `xs[1..3]` selects the second and third list items. `p.slice(1beats, 3beats)` uses offsets measured from the start of a pattern. `[bars 1..3]` selects the first two bars of the section. All three stop before the upper bound.
+
 ## 1. Lexical Rules, Names, & Module Structure
 
 ### Syntax, Line Breaks, Numbers, & Strings
@@ -173,12 +190,59 @@ let arp_line = pat.arpeggiate(voicings.drop2(motif), [0, 2, 1, 3], 0.5beats)
 
 patch bright_pluck() : Instrument {
   node tone = filter.svf_lp(osc.saw(note.freq), 600Hz + note.brightness * 3200Hz, q = 0.8)
-  out stereo(tone * env.adsr(5ms, 180ms, 40%, 120ms) * note.vel * 0.4)
+  out stereo(tone * env.adsr(5ms, 180ms, 40%, 120ms) * note.velocity * 0.4)
 }
 
 part lead_arp in main : Poly = arp_line.repeat(2)
 track lead = lead_arp -> bright_pluck() -> master @ -6dB
 ```
+
+### Four bars, two ways
+
+Play three rising notes, leave the third one hanging for two beats, then answer a little lower. On the fourth bar, land on C. The score and the generator below make the same phrase. Save this as `answer.mz`.
+
+```mz
+piece answer
+use "std/arrange.mz" as arr
+meter 4/4
+tempo 104bpm
+key C major
+form call:4 call:4
+
+let written = score {
+  | c4:q e4:q g4:h | b3:q d4:q g4:h |
+  | a3:q c4:q e4:h | g3:q b3:q c4:h |
+}
+
+fn line(row) = seq([
+  note(row[0], 1beats), note(row[1], 1beats), note(row[2], 2beats)
+])
+let generated = seq(map([
+  [60, 64, 67], [59, 62, 67], [57, 60, 64], [55, 59, 60]
+], line))
+fn shape_of(p) = map(notes(p), fn(n) => [n.at, n.pitch, n.dur])
+check shape_of(written) == shape_of(generated), "the two phrases agree"
+
+part melody in call : Mono = generated.with(gate(85%))
+let reply = note(C3, 1beats, velocity = 60%)
+part answers in call : Poly = arr.place([
+  [2beats, reply], [6beats, reply.transpose(7st)],
+  [10beats, reply.transpose(9st)], [14beats, reply]
+], 16beats)
+
+override call#2 / melody [bars 4..5] {
+  score { | g3:q b3:q c4:q g4:q | }
+  with gate(85%)
+}
+
+track lead = melody -> synth.studio() -> master @ -8dB
+track low = answers -> synth.studio() -> master @ -12dB
+check lead: range(G3..G4), monophonic(0beats)
+```
+
+Run `mz check answer.mz`. The first check compares written attacks, pitches and lengths. The last two check the performed lead for range and overlap. Change the final G to A4 and the range check will fail.
+
+Run `mz render answer.mz -o answer.wav` and listen for the low answer each time the lead holds a note. Each pair in `arr.place` gives a beat offset and a pattern. The 16-beat minimum leaves space after the last answer. On the second pass, `call#2` replaces just bar four. Two quarter notes take the place of the final half note, so the low C now meets a fresh attack.
 
 ### Part Declarations, Coverage, & Voice Modes
 
@@ -206,8 +270,8 @@ track lead = lead_arp -> bright_pluck() -> master @ -6dB
 - **`lyrics`:** Takes any string expression (a shared `let`, concatenation, or a literal directly after `lyrics`, which may span multiple lines). Syllables are assigned to notes in order; grace notes consume no syllable. `~` or `_` extends the previous syllable across one more note; `|` advances to the next bar. A tied or slurred note with no syllable left continues the previous syllable. Any other count mismatch warns `W0302` (include `|` at barlines for exact bar reporting). Words outside English pronunciation spelling warn `W0315`. An `override` drops existing lyrics in its window. Pattern-built vocals via `std/vocals.mz` `sing(...)` check syllable counts (skipping grace notes) and warn `W0303` on mismatch.
 - **Programmatic builders & note records:** `note(pitch, dur, velocity = ...)`, `chord(pitches, dur, ...)`, and `rest(dur)` take `pitch` as a pitch literal, plain MIDI number, or scientific pitch string (e.g. `"a4"`), `dur` in `beats` or plain beats (seconds are an error; `note` requires `dur > 0`, `rest` requires `dur >= 0`), `velocity` in `0..1`, and `gate` in `0.01..2` (`1%..200%`). `.transpose` takes semitones; `.shift`/`.at` take beats; `.gate` takes `0.01..2`; `.vel` takes `0..1`; `.scale_vel` takes `0..100`; `.repeat(n)` and `pattern * n` take whole `n` in `0..100000`; `.slice(start, end)` rejects `end < start`.
 - **Note record fields (`notes(pat)`, `map_notes`, `from_notes`):**
-  - Readable and writable: `at`, `dur`, `pitch`, `velocity` (`vel`), `gate`, `lyric`, `style` *(typed field; not yet consumed by vocal backends)*, `prompt`, `control` (`"score"` or `"melody"`), `seed` (whole number `>= 0`), `tags` (list of strings), `articulation`, `glide_s` (`glide`), `slur`, `tie`, `express`, `cc`, `bend`, `ks`, `group`.
-  - Write-only convenience: `tag` appends one string to `tags` and is never read as a lyric; `n.tag` is not readable (use `n.tags`). Unknown note fields are `E0349`.
+  - Readable and writable: `at`, `dur`, `pitch`, `velocity`, `gate`, `lyric`, `style` *(typed field; not yet consumed by vocal backends)*, `prompt`, `control` (`"score"` or `"melody"`), `seed` (whole number `>= 0`), `tags` (list of strings), `articulation`, `glide_s`, `slur`, `tie`, `express`, `meta`, `cc`, `bend`, `ks`, `group`.
+  - On input, `vel` and `glide` are accepted for `velocity` and `glide_s`. Writing `tag` appends one string to `tags`. Read back `n.velocity`, `n.glide_s` and `n.tags`. Reading a missing field raises `E0331`. Returning an unknown note field raises `E0349`.
 
 ### Performance Modifiers (`with` & `.with(...)`)
 
@@ -265,7 +329,7 @@ patch warm_reed(cutoff: Freq = 2.1kHz) : Instrument {
   node half_p = clamp(0.5 * recip(max(note.freq, 80Hz)), 0.0002s, 0.025s)
   node bore   = delay.read(half_p, max_s = 0.03s, interp = "allpass")
   node back   = filter.one_pole_lp(bore, cutoff) * -0.95
-  node flow   = shape(note.vel * 0.85 - back * 2.0, [[-1, -0.4], [0, 0], [0.5, 0.35], [1, 0]], adaa = true)
+  node flow   = shape(note.velocity * 0.85 - back * 2.0, [[-1, -0.4], [0, 0], [0.5, 0.35], [1, 0]], adaa = true)
   delay.write(bore, back + flow, feedback = 1.0, damping = 0.0)
   out stereo(tanh(filter.one_pole_hp(bore, 300Hz)) * env.adsr(25ms, 120ms, 86%, 160ms))
 }
@@ -298,7 +362,7 @@ The signal path rejects recursion, branching, dynamic calls, captures, defaults 
   - Patch parameter defaults and call-site values are checked against their declared type domain (`E0347`): `Ratio` `0..1`, `Freq` and `Time` `>= 0`, `Db` and untyped unbounded (the nominal knob scale is not a hard limit).
   - Compile-time operator arguments (`env.adsr` times, `detune` cents, `clip` bounds, `delay.read` `max_s`, `keys_held` gap, `note.expr` slot, `bow_junction` friction constants, `zone_reader` channel, `oversample`, `delay.write` `damping` as a `0..1` retain fraction, `q`, `duty`, etc.) are range-checked as `E0246`. A patch parameter read in a compile-time slot or computed table is a compile-time parameter; automating it is `E0244`. Computed tables may not read patch signals (`E0248`) and must evaluate to valid tables (`E0247`).
   - A patch program rejected by the engine or JIT is an error (`E0249`), never a silent fallback.
-- **Context signals:** `audio.in_l` (`audio.left`), `audio.in_r` (`audio.right`), `audio.sample_rate`, `note.freq`, `note.target_freq`, `note.vel` (`note.velocity`), `note.gate`, `note.age`, `note.brightness`, `note.pressure`, `note.expression`, `note.tuning`, `note.expr(slot)`, `song.beats`, `song.seconds`, `song.tempo`, `tempo`, `sample_rate`, `keys_held(gap = 50ms)`.
+- **Context signals:** `audio.in_l` (`audio.left`), `audio.in_r` (`audio.right`), `audio.sample_rate`, `note.freq`, `note.target_freq`, `note.velocity` (also `note.vel`), `note.gate`, `note.age`, `note.brightness`, `note.pressure`, `note.expression`, `note.tuning`, `note.expr(slot)`, `song.beats`, `song.seconds`, `song.tempo`, `tempo`, `sample_rate`, `keys_held(gap = 50ms)`.
 - **Stateful operators:** `osc(wave, freq, duty, fm, phase)` (`fm` is a frequency offset in Hz added to `freq`, so FM depth is written in Hz, for example `mod * note.freq * index`), `osc.sine`, `osc.saw`, `osc.square`, `osc.triangle`/`osc.tri`, `noise.white`, `wavetable(frames, freq, position, warp_mode, warp)`, `shape(src, points, adaa = true)`, `bow_junction(...)`, `resonator(input, freq, decay)`, `waveguide.string(...)`, `delay.read(...)` + `delay.write(dl, input, ...)`, `filter.svf_lp`/`svf_hp`/`svf_bp`, `filter.notch`, `filter.one_pole_lp`/`one_pole_hp`, `filter.allpass1`, `env.adsr`, `env.mseg`, `slew`, `hold`, `zone_reader`.
 - **Phase functions & pure math:** `lfo.sync(rate_beats, wave = "sine"|"saw"|"square"|"triangle", phase = 0.0)`, `sin`, `cos`, `tanh`, `pi`/`PI`, `tau`/`TAU`, `min`, `max`, `clamp`, `clip`, `abs`, `recip`, `pow`, `exp`, `exp2`, `log`, `ln`, `log2`, `sqrt`, `db_to_lin`/`gain_of`, `lin_to_db`/`db_of`, `midi_to_hz`, `hz_to_midi`, `detune`.
 

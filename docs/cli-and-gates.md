@@ -32,7 +32,7 @@ Every public subcommand and option matches `mz <command> --help`:
 | `mz changes list [path]` | List staged `.muzdesk/changes/` records and whether each still matches the current `.mz` tree and store revision. | `--all` (also list applied, superseded, and discarded records), `--json` |
 | `mz changes rebase [path]` | Re-stage every stale staged record that still resolves against the current `.mz` tree. | `--daemon`, `--no-daemon` |
 | `mz changes discard <change_ulid>` | Withdraw a staged record without applying it (moved to `.muzdesk/changes/discarded/`). | `--path <path>` |
-| `mz docs [topic]` | Print bundled offline documentation. With no topic, prints the index and topic list. | Topics: `index`, `lang`, `check`, `desk`, `architecture`, `friction`, `std`, `packs` |
+| `mz docs [topic]` | Print bundled offline documentation. Use `mz docs fields` for score, performance and patch signatures. With no topic, prints the index and topic list. | Topics: `index`, `lang`, `check`, `desk`, `architecture`, `friction`, `fields`, `std`, `packs` |
 
 ### Staging, Lenses, & Measured `mz apply` Timings
 

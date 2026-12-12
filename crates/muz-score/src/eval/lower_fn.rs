@@ -24,23 +24,6 @@ const MAX_INLINE_DEPTH: usize = 32;
 /// Builtins with an effect: a performance function that calls one is not pure.
 const EFFECTFUL: &[&str] = &["audio_info", "audio_onsets", "warn", "fail"];
 
-/// Fields of the note record a performance function sees.
-const FIELDS: &[&str] = &[
-    "at",
-    "bar",
-    "bar_len",
-    "dur",
-    "in_bar",
-    "in_section",
-    "index",
-    "occurrence",
-    "onset",
-    "pitch",
-    "release",
-    "tied",
-    "velocity",
-];
-
 /// A value while a function is lowered: known now, or one that changes from note to note.
 #[derive(Clone, Debug)]
 enum Sym {
@@ -203,23 +186,42 @@ enum View {
     Flag(NoteField),
 }
 
-fn view(field: &str) -> Option<View> {
-    use NoteField::*;
-    Some(match field {
-        "onset" => View::Column(Onset, DimHint::Seconds),
-        "release" => View::Column(Release, DimHint::Seconds),
-        "pitch" => View::Column(Pitch, DimHint::Pitch),
-        "velocity" => View::Column(Velocity, DimHint::Ratio),
-        "at" => View::Column(At, DimHint::Ticks),
-        "dur" => View::Dur,
-        "in_bar" => View::Column(InBar, DimHint::Ticks),
-        "bar_len" => View::Column(BarLen, DimHint::Ticks),
-        "bar" => View::Column(Bar, DimHint::None),
-        "in_section" => View::Column(InSection, DimHint::Ticks),
-        "occurrence" => View::Column(Occurrence, DimHint::None),
-        "index" => View::Column(Index, DimHint::None),
-        "tied" => View::Flag(Tied),
-        _ => return None,
+macro_rules! modifier_fields {
+    ($($name:literal => $view:expr,)+) => {
+        const FIELDS: &[&str] = &[$($name,)+];
+        fn view(field: &str) -> Option<View> {
+            use NoteField::*;
+            match field {
+                $($name => Some($view),)+
+                _ => None,
+            }
+        }
+    };
+}
+modifier_fields! {
+    "at" => View::Column(At, DimHint::Ticks),
+    "bar" => View::Column(Bar, DimHint::None),
+    "bar_len" => View::Column(BarLen, DimHint::Ticks),
+    "dur" => View::Dur,
+    "in_bar" => View::Column(InBar, DimHint::Ticks),
+    "in_section" => View::Column(InSection, DimHint::Ticks),
+    "index" => View::Column(Index, DimHint::None),
+    "occurrence" => View::Column(Occurrence, DimHint::None),
+    "onset" => View::Column(Onset, DimHint::Seconds),
+    "pitch" => View::Column(Pitch, DimHint::Pitch),
+    "release" => View::Column(Release, DimHint::Seconds),
+    "tied" => View::Flag(Tied),
+    "velocity" => View::Column(Velocity, DimHint::Ratio),
+}
+
+pub(super) fn field_info() -> impl Iterator<Item = (&'static str, &'static str, bool)> {
+    FIELDS.iter().map(|&field| {
+        let (kind, write) = match view(field).unwrap() {
+            View::Column(col, dim) => (dim.label(), col.is_writable()),
+            View::Dur => (DimHint::Ticks.label(), false),
+            View::Flag(_) => ("boolean", false),
+        };
+        (field, kind, write)
     })
 }
 

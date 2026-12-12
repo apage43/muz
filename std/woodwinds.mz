@@ -42,7 +42,7 @@ patch concert_flute(breath_level: Ratio = 14%, vib_rate: Freq = 5.2Hz) : Instrum
   node tuned_f = note.freq * exp2((0.0 - cal_cents) / 1200.0) + vib * vib_env * (1.8Hz + note.expression * 1.2Hz)
   node period = clamp(recip(max(tuned_f, 180Hz)), 0.00018s, 0.008s)
   node breath_env = env.adsr(45ms, 140ms, 86%, 170ms)
-  node dyn = clamp(note.vel * 0.85 + note.pressure * 0.25, 0.05, 1.0)
+  node dyn = clamp(note.velocity * 0.85 + note.pressure * 0.25, 0.05, 1.0)
   node blow = shape(dyn, flute_dynamics, adaa = false) * breath_env
   node air_src = noise.white()
   node air = filter.svf_bp(air_src, clamp(tuned_f * 2.0, 400Hz, 7kHz), q = 2.2)
@@ -52,7 +52,7 @@ patch concert_flute(breath_level: Ratio = 14%, vib_rate: Freq = 5.2Hz) : Instrum
   delay.write(bore, ref * 0.82 + jet * 0.30, feedback = 1.0, damping = 0.0)
   node rad = filter.one_pole_hp(bore, 360Hz)
   node tone = filter.svf_lp(rad + air * breath_level * 0.45, 5.2kHz, q = 0.72)
-  out stereo(tanh(tone * 1.1) * breath_env * note.vel)
+  out stereo(tanh(tone * 1.1) * breath_env * note.velocity)
 }
 
 // Bb Clarinet: cylindrical bore + ADAA Bernoulli reed calibrated with `cal.clarinet`.
@@ -67,7 +67,7 @@ patch warm_clarinet(cutoff: Freq = 2.1kHz, reed_bite: Ratio = 22%) : Instrument 
   node tuned_f = note.freq * exp2((0.0 - cal_cents) / 1200.0) + lfo * lfo_env * 1.2Hz
   node half_p = clamp(0.5 * recip(max(tuned_f, 80Hz)), 0.00018s, 0.025s)
   node env = env.adsr(32ms, 120ms, 88%, 160ms)
-  node dyn = clamp(note.vel * 0.8 + note.pressure * 0.25, 0.12, 1.0)
+  node dyn = clamp(note.velocity * 0.8 + note.pressure * 0.25, 0.12, 1.0)
   node mouth = clamp((thr + (0.86 - thr) * dyn) * env, 0.0, 0.92)
   node bore = delay.read(half_p, max_s = 0.03s, interp = "allpass")
   node ref1 = filter.one_pole_lp(bore, cutoff)
@@ -78,7 +78,7 @@ patch warm_clarinet(cutoff: Freq = 2.1kHz, reed_bite: Ratio = 22%) : Instrument 
   delay.write(bore, back + flow, feedback = 1.0, damping = 0.0)
   node bell = filter.one_pole_hp(bore, 320Hz)
   node body = filter.svf_lp(bell + (back * 2.0 + flow) * 0.14, cutoff * 1.4, q = 0.95)
-  out stereo(tanh(body * (1.0 + reed_bite * 1.3)) * env * note.vel)
+  out stereo(tanh(body * (1.0 + reed_bite * 1.3)) * env * note.velocity)
 }
 
 // Bass Clarinet: extended dark cylindrical bore calibrated with `cal.bass_clarinet`.
@@ -93,7 +93,7 @@ patch bass_clarinet(cutoff: Freq = 1.35kHz, reed_bite: Ratio = 26%) : Instrument
   node tuned_f = note.freq * exp2((0.0 - cal_cents) / 1200.0) + lfo * lfo_env * 0.8Hz
   node half_p = clamp(0.5 * recip(max(tuned_f, 45Hz)), 0.00025s, 0.045s)
   node env = env.adsr(42ms, 150ms, 88%, 190ms)
-  node dyn = clamp(note.vel * 0.8 + note.pressure * 0.25, 0.12, 1.0)
+  node dyn = clamp(note.velocity * 0.8 + note.pressure * 0.25, 0.12, 1.0)
   node mouth = clamp((thr + (0.84 - thr) * dyn) * env, 0.0, 0.90)
   node bore = delay.read(half_p, max_s = 0.05s, interp = "allpass")
   node ref1 = filter.one_pole_lp(bore, cutoff)
@@ -104,7 +104,7 @@ patch bass_clarinet(cutoff: Freq = 1.35kHz, reed_bite: Ratio = 26%) : Instrument
   delay.write(bore, back + flow, feedback = 1.0, damping = 0.0)
   node bell = filter.one_pole_hp(bore, 110Hz)
   node body = filter.svf_lp(bell + (back * 2.0 + flow) * 0.22, cutoff * 1.35, q = 0.9)
-  out stereo(tanh(body * (1.0 + reed_bite * 1.25)) * env * note.vel)
+  out stereo(tanh(body * (1.0 + reed_bite * 1.25)) * env * note.velocity)
 }
 
 // Expressive double-reed Oboe: conical bore + staple-recovery reed calibrated with `cal.oboe`.
@@ -119,7 +119,7 @@ patch expressive_oboe(formant: Freq = 1.45kHz, cutoff: Freq = 3.4kHz) : Instrume
   node tuned_f = note.freq * exp2((0.0 - cal_cents) / 1200.0) + vib * vib_env * 2.0Hz
   node period = clamp(recip(max(tuned_f, 150Hz)), 0.0002s, 0.015s)
   node env = env.adsr(28ms, 120ms, 86%, 145ms)
-  node dyn = clamp(note.vel * 0.8 + note.pressure * 0.25, 0.14, 1.0)
+  node dyn = clamp(note.velocity * 0.8 + note.pressure * 0.25, 0.14, 1.0)
   node mouth = clamp((thr + (0.88 - thr) * dyn) * env, 0.0, 0.94)
   node long_dl = delay.read(period * 0.73, max_s = 0.02s, interp = "allpass")
   node tip_dl = delay.read(period * 0.27, max_s = 0.01s, interp = "allpass")
@@ -132,7 +132,7 @@ patch expressive_oboe(formant: Freq = 1.45kHz, cutoff: Freq = 3.4kHz) : Instrume
   node rad = filter.one_pole_hp(long_dl, 420Hz)
   node nasal = filter.svf_bp(rad, formant, q = 2.1)
   node bell = filter.svf_lp(rad * 0.55 + nasal * 0.68, cutoff, q = 0.85)
-  out stereo(tanh(bell * 1.15) * env * note.vel)
+  out stereo(tanh(bell * 1.15) * env * note.velocity)
 }
 
 // Rich low Bassoon: deep conical double-reed bore calibrated with `cal.bassoon`.
@@ -147,7 +147,7 @@ patch bassoon_reed(cutoff: Freq = 1.35kHz, warmth: Ratio = 35%) : Instrument {
   node tuned_f = note.freq * exp2((0.0 - cal_cents) / 1200.0) + vib * vib_env * 0.9Hz
   node period = clamp(recip(max(tuned_f, 45Hz)), 0.0003s, 0.045s)
   node env = env.adsr(44ms, 170ms, 84%, 200ms)
-  node dyn = clamp(note.vel * 0.82 + note.pressure * 0.22, 0.14, 1.0)
+  node dyn = clamp(note.velocity * 0.82 + note.pressure * 0.22, 0.14, 1.0)
   node mouth = clamp((thr + (0.86 - thr) * dyn) * env, 0.0, 0.92)
   node long_dl = delay.read(period * 0.72, max_s = 0.045s, interp = "allpass")
   node tip_dl = delay.read(period * 0.28, max_s = 0.02s, interp = "allpass")
@@ -160,7 +160,7 @@ patch bassoon_reed(cutoff: Freq = 1.35kHz, warmth: Ratio = 35%) : Instrument {
   node rad = filter.one_pole_hp(long_dl, 75Hz)
   node formant = filter.svf_bp(rad, 520Hz, q = 1.7)
   node bore = filter.svf_lp(rad * 0.65 + formant * (0.3 + warmth * 0.5), cutoff, q = 0.95)
-  out stereo(tanh(bore * 1.15) * env * note.vel)
+  out stereo(tanh(bore * 1.15) * env * note.velocity)
 }
 
 // Canonical short aliases matching v1 `std/woodwinds`.

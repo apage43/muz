@@ -349,7 +349,11 @@ impl EvalErrorKind {
                 format!("cannot index a {found} value with a {index}")
             }
             Self::MissingField { field, available } => {
-                format!("no field `{field}`{}", listed("fields", available))
+                if field == "vel" && available.iter().any(|s| s == "velocity") {
+                    "no field `vel`. Read `.velocity` here (for example `n.velocity`). See `mz docs fields`.".to_owned()
+                } else {
+                    format!("no field `{field}`{}", listed("fields", available))
+                }
             }
             Self::NoFields { field, found } => {
                 format!("cannot read field `{field}` of a {found} value")
