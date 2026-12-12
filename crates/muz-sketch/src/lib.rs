@@ -481,6 +481,18 @@ pub struct SketchRoll {
 }
 
 impl SketchRoll {
+    /// Part-local beat grid intersecting this half-open edit window.
+    /// Retain the original start so panning cannot move a beat.
+    pub fn visible_bars(&self) -> Vec<muz_types::NumberedBar> {
+        self.spine
+            .bar_map(Some(&self.part_id))
+            .entries()
+            .iter()
+            .copied()
+            .filter(|entry| entry.bar.start < self.span.end && entry.bar.end > self.span.start)
+            .collect()
+    }
+
     pub fn new(
         part_id: impl Into<String>,
         occurrence: OccurrencePath,

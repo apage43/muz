@@ -163,8 +163,9 @@ fn sketch_header(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
 /// Full/Close.
 fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
     let inner_w = f.inner_w;
-    let (start_bar, end_bar) = s.span_to_1based_bars(s.sketch.span);
-    let total_bars = s.total_bars().max(1);
+    let (start_bar, end_bar) = s.bars_covering(s.sketch.span);
+    let first = s.bars.first_number();
+    let last = s.bars.last_number();
     let track_name = s.selected_track_name();
     let summary_text = sketch_summary(s);
     let base_grid_w = f.base_grid_w;
@@ -302,7 +303,7 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
                 "sketch-scope-all",
                 "All",
                 is_all_scope,
-                format!("Load entire piece (bars 1–{total_bars}) into Sketch"),
+                format!("Load entire piece (bars {first}–{last}) into Sketch"),
             )
             .px(if very_tight { 5.0 } else { 7.0 })
             .on_press(|st: &mut DeskState| st.sketch_load_full_piece()),
@@ -721,9 +722,7 @@ struct RollLayout {
     geom: crate::state::TimelineGeometry,
     span_start: ScoreTick,
     span_end: ScoreTick,
-    start_bar: u32,
-    beats_per_bar: usize,
-    total_beats: usize,
+    local_bars: Vec<muz_types::NumberedBar>,
     show_hscroll: bool,
     hscroll_h: f32,
     hscroll_gap: f32,
@@ -734,7 +733,7 @@ impl RollLayout {
         let (inner_w, gutter_w, viewport_h) = (f.inner_w, f.gutter_w, f.viewport_h);
         let span_start = s.sketch.span.start;
         let span_end = s.sketch.span.end;
-        let (start_bar, _) = s.span_to_1based_bars(s.sketch.span);
+
         let show_hscroll = !s.sketch_geometry_for(f.base_grid_w).is_fit();
 
         let bar_ruler_h = 20.0_f32;
@@ -767,8 +766,6 @@ impl RollLayout {
         let geom = s.sketch_geometry_for(grid_w);
         let scroll_y = s.effective_sketch_scroll_y(&rows, row_h, roll_h);
         let row_midis: Vec<f64> = rows.iter().map(|r| r.midi_hint).collect();
-        let beats_per_bar = s.active_meter().beats.max(1) as usize;
-        let total_beats = s.sketch_total_beats().ceil().max(1.0) as usize;
         Self {
             rows,
             row_midis,
@@ -783,9 +780,7 @@ impl RollLayout {
             geom,
             span_start,
             span_end,
-            start_bar,
-            beats_per_bar,
-            total_beats,
+            local_bars: s.sketch.visible_bars(),
             show_hscroll,
             hscroll_h,
             hscroll_gap,
@@ -842,12 +837,8 @@ fn sketch_ruler(s: &DeskState, f: &SketchFrame, r: &RollLayout) -> El {
     let (inner_w, gutter_w) = (f.inner_w, f.gutter_w);
     let RollLayout {
         grid_w,
-        geom,
         span_start,
         span_end,
-        start_bar,
-        beats_per_bar,
-        total_beats,
         needs_vscroll,
         vscroll_w,
         ..
@@ -887,17 +878,16 @@ fn sketch_ruler(s: &DeskState, f: &SketchFrame, r: &RollLayout) -> El {
             handle_sketch_magnify(st, e, 0.0, grid_w)
         });
 
-    let bar_px = (beats_per_bar as f64 * geom.px_per_beat) as f32;
-    let bar_label_step: usize = if bar_px >= 42.0 {
-        1
-    } else if bar_px >= 22.0 {
-        2
-    } else {
-        4
-    };
-
-    for b in (0..=total_beats).step_by(beats_per_bar) {
-        let bx = geom.beat_to_x(b as f64);
+    // Range controls use conductor numbers. Draw the part's meter on the roll below.
+    let mut last_label = -100.0;
+    for entry in s.bars.entries() {
+        if entry.bar.start < span_start {
+            continue;
+        }
+        if entry.bar.start >= span_end {
+            break;
+        }
+        let bx = tick_to_x(entry.bar.start);
         if bx < -2.0 || bx > grid_w + 2.0 {
             continue;
         }
@@ -906,11 +896,11 @@ fn sketch_ruler(s: &DeskState, f: &SketchFrame, r: &RollLayout) -> El {
                 .fill(theme::line_strong())
                 .absolute(bx, 0.0),
         );
-        let bar_idx = b / beats_per_bar;
-        if b < total_beats && bar_idx % bar_label_step == 0 && bx <= grid_w - 22.0 {
-            let bar_num = start_bar + bar_idx as u32;
+        if bx >= last_label + 42.0 && bx <= grid_w - 22.0 {
+            last_label = bx;
             bar_ruler = bar_ruler.child(
-                meta_mono(format!("{bar_num}"), theme::faint()).absolute((bx + 4.0).max(2.0), 3.0),
+                meta_mono(entry.number.to_string(), theme::faint())
+                    .absolute((bx + 4.0).max(2.0), 3.0),
             );
         }
     }
@@ -1283,32 +1273,29 @@ fn sketch_row_bands(mut canvas: El, s: &DeskState, r: &RollLayout) -> El {
 
 /// Beat and bar lines (beat lines are skipped when zoomed far out).
 fn sketch_grid_lines(mut canvas: El, r: &RollLayout) -> El {
-    let RollLayout {
-        roll_h,
-        grid_w,
-        geom,
-        beats_per_bar,
-        total_beats,
-        ..
-    } = *r;
-
-    let show_beat_lines = geom.px_per_beat >= 16.0;
-    let beat_step = if show_beat_lines { 1 } else { beats_per_bar };
-    for b in (0..=total_beats).step_by(beat_step) {
-        let bx = geom.beat_to_x(b as f64);
-        if bx < -2.0 || bx > grid_w + 2.0 {
-            continue;
+    for entry in &r.local_bars {
+        for (i, beat) in entry.bar.beats().enumerate() {
+            if beat.start < r.span_start || beat.start >= r.span_end {
+                continue;
+            }
+            let bx = r.tick_to_x(beat.start);
+            if bx < -2.0 || bx > r.grid_w + 2.0 {
+                continue;
+            }
+            let is_bar = i == 0;
+            if !is_bar && r.tick_to_x(beat.end) - bx < 16.0 {
+                continue;
+            }
+            canvas = canvas.child(
+                el().size(if is_bar { 1.5 } else { 1.0 }, r.roll_h)
+                    .fill(if is_bar {
+                        theme::line_strong()
+                    } else {
+                        theme::line()
+                    })
+                    .absolute(bx, 0.0),
+            );
         }
-        let is_bar = b % beats_per_bar == 0;
-        canvas = canvas.child(
-            el().size(if is_bar { 1.5 } else { 1.0 }, roll_h)
-                .fill(if is_bar {
-                    theme::line_strong()
-                } else {
-                    theme::line()
-                })
-                .absolute(bx, 0.0),
-        );
     }
     canvas
 }

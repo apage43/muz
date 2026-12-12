@@ -1538,6 +1538,7 @@ pub struct SketchDraftKey {
 /// Complete live state backing `mz desk`.
 #[derive(Clone, Debug)]
 pub struct DeskState {
+    pub bars: muz_types::BarMap,
     pub workspace: CompiledWorkspace,
     pub topology: SessionTopology,
     pub project_root: Option<PathBuf>,
@@ -1952,6 +1953,7 @@ impl DeskState {
 
         let mut st = Self {
             workspace: ws,
+            bars: topo.spine.bar_map(None),
             topology: topo,
             revision: if project_root.is_some() { 0 } else { 1 },
             source_generation: 0,
@@ -3717,6 +3719,7 @@ impl DeskState {
         self.send_desk_command(DeskCommand::SourceShown(Box::new(stamp)), None);
         self.workspace = ws;
         self.active_spine = local_spine;
+        self.bars = topo.spine.bar_map(None);
         self.topology = topo;
         for (track, strip) in self.topology.tracks.iter_mut().zip(&new_strips) {
             track.solo = strip.solo;
@@ -4132,8 +4135,19 @@ impl DeskState {
     }
 
     pub fn step_bars(&mut self, delta_bars: i64) {
-        let bar_ticks = self.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
-        let target = ScoreTick((self.playhead_tick().0 + delta_bars * bar_ticks).max(0));
+        let tick = self.playhead_tick();
+        let current = self.bars.number_at(tick);
+        let next = i64::from(current).saturating_add(delta_bars);
+        let target = if next < i64::from(self.bars.first_number()) {
+            ScoreTick::ZERO
+        } else if next > i64::from(self.bars.last_number()) {
+            self.total_ticks()
+        } else if let Some(dest) = self.bars.span(next as u32, next as u32) {
+            let offset = self.bars.at(tick).map_or(0, |b| tick.0 - b.bar.start.0);
+            ScoreTick((dest.start.0 + offset).min(dest.end.0 - 1))
+        } else {
+            return;
+        };
         self.seek_to_tick(target);
         if self.follow_playhead {
             self.ensure_playhead_visible(true);
@@ -4807,7 +4821,7 @@ impl DeskState {
             roll.boundary_policy = self.sketch.boundary_policy;
             self.sketch = roll;
         }
-        let (b0, b1) = self.span_to_1based_bars(self.sketch.span);
+        let (b0, b1) = self.bars_covering(self.sketch.span);
         self.sketch_view.window_bars = (b1.saturating_sub(b0) + 1).max(1);
         self.sketch_view.section_id = built.section_id;
         self.sketch_view.empty_reason = built.empty_reason;
@@ -4826,58 +4840,22 @@ impl DeskState {
         self.sync_keyboard_to_playhead();
     }
 
-    /// Convert an inclusive 1-based bar range `[start_bar ..= end_bar]` to an exact `TickSpan`.
-    pub fn bar_span_for_1based(&self, start_bar: u32, end_bar: u32) -> TickSpan {
-        let total = self.total_bars().max(1);
-        let s_bar = start_bar.clamp(1, total);
-        let e_bar = end_bar.clamp(s_bar, total);
-        let mut bar_cursor: u32 = 1;
-        let mut start_tick = ScoreTick::ZERO;
-        let mut end_tick = self.total_ticks();
-        let mut found_start = false;
-        let mut found_end = false;
-
-        for sec in &self.topology.spine.sections {
-            let bt = sec.meter.bar_ticks().0.max(1);
-            let sec_bars = ((sec.span.end.0 - sec.span.start.0) / bt).max(1) as u32;
-            let sec_end_bar = bar_cursor + sec_bars - 1;
-            if !found_start && s_bar >= bar_cursor && s_bar <= sec_end_bar {
-                start_tick = ScoreTick(sec.span.start.0 + (s_bar - bar_cursor) as i64 * bt);
-                found_start = true;
-            }
-            if !found_end && e_bar >= bar_cursor && e_bar <= sec_end_bar {
-                let raw_end = sec.span.start.0 + (e_bar - bar_cursor + 1) as i64 * bt;
-                end_tick = ScoreTick(raw_end.min(sec.span.end.0));
-                found_end = true;
-            }
-            bar_cursor += sec_bars;
-        }
-        let min_end = ScoreTick((start_tick.0 + CANONICAL_PPQ).min(self.total_ticks().0));
-        TickSpan {
-            start: start_tick,
-            end: end_tick.max(min_end),
-        }
+    /// Numbered bars include the pickup at zero when present.
+    pub fn span_for_bars(&self, start_bar: u32, end_bar: u32) -> TickSpan {
+        self.bars
+            .span(start_bar, end_bar)
+            .unwrap_or_else(|| self.sketch_full_piece_span())
     }
 
-    /// Return the inclusive 1-based `(start_bar, end_bar)` covering `span`.
-    pub fn span_to_1based_bars(&self, span: TickSpan) -> (u32, u32) {
-        let total = self.total_bars().max(1);
-        let b0 = self.tick_to_bar_number(span.start).clamp(1, total);
-        let end_tick = ScoreTick((span.end.0 - 1).max(span.start.0));
-        let b1 = self.tick_to_bar_number(end_tick).clamp(b0, total);
-        (b0, b1)
+    pub fn bars_covering(&self, span: TickSpan) -> (u32, u32) {
+        self.bars.covering(span)
     }
 
-    /// Load ANY arbitrary `TickSpan` (from 1 bar up to the entire piece) verbatim into Sketch,
-    /// preserving dirty drafts in `sketch_drafts` and never clamping to 2/4/8 bars.
+    /// Keep every non-empty span, including fractional pickup bars.
     pub fn sketch_set_span(&mut self, span: TickSpan) {
-        let total = self.total_ticks();
-        let bar_ticks = self.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
-        let clamped_start = ScoreTick(span.start.0.clamp(0, (total.0 - CANONICAL_PPQ).max(0)));
-        let clamped_end = ScoreTick(span.end.0.clamp(
-            (clamped_start.0 + CANONICAL_PPQ).min(total.0),
-            total.0.max(bar_ticks),
-        ));
+        let total = self.total_ticks().0.max(1);
+        let clamped_start = ScoreTick(span.start.0.clamp(0, total - 1));
+        let clamped_end = ScoreTick(span.end.0.clamp(clamped_start.0 + 1, total));
         let exact = TickSpan {
             start: clamped_start,
             end: clamped_end,
@@ -4898,7 +4876,7 @@ impl DeskState {
             roll.boundary_policy = self.sketch.boundary_policy;
             self.sketch = roll;
         }
-        let (b0, b1) = self.span_to_1based_bars(self.sketch.span);
+        let (b0, b1) = self.bars_covering(self.sketch.span);
         self.sketch_view.window_bars = (b1.saturating_sub(b0) + 1).max(1);
         self.sketch_view.section_id = built.section_id;
         self.sketch_view.empty_reason = built.empty_reason;
@@ -4909,23 +4887,24 @@ impl DeskState {
         self.sync_live_bindings();
     }
 
-    /// Load an arbitrary inclusive 1-based `[start_bar ..= end_bar]` range verbatim into Sketch.
+    /// Load an arbitrary inclusive `[start_bar ..= end_bar]` range verbatim into Sketch.
     pub fn sketch_set_bar_range(&mut self, start_bar: u32, end_bar: u32) {
-        let span = self.bar_span_for_1based(start_bar, end_bar);
+        let span = self.span_for_bars(start_bar, end_bar);
         self.sketch_set_span(span);
     }
 
     /// Adjust Sketch's start bar independently by `delta` (±1 bar), keeping end bar fixed.
     pub fn sketch_nudge_start_bar(&mut self, delta: i32) {
-        let (b0, b1) = self.span_to_1based_bars(self.sketch.span);
-        let next_start = (b0 as i32 + delta).clamp(1, b1 as i32) as u32;
+        let (b0, b1) = self.bars_covering(self.sketch.span);
+        let next_start =
+            (b0 as i32 + delta).clamp(self.bars.first_number() as i32, b1 as i32) as u32;
         self.sketch_set_bar_range(next_start, b1);
     }
 
     /// Adjust Sketch's end bar independently by `delta` (±1 bar), keeping start bar fixed.
     pub fn sketch_nudge_end_bar(&mut self, delta: i32) {
-        let total = self.total_bars().max(1);
-        let (b0, b1) = self.span_to_1based_bars(self.sketch.span);
+        let total = self.bars.last_number();
+        let (b0, b1) = self.bars_covering(self.sketch.span);
         let next_end = (b1 as i32 + delta).clamp(b0 as i32, total as i32) as u32;
         self.sketch_set_bar_range(b0, next_end);
     }
@@ -4942,7 +4921,7 @@ impl DeskState {
             .unwrap_or_else(|| self.sketch_full_piece_span())
     }
 
-    /// Return the full-piece span `1..=total_bars`.
+    /// Return the full-piece span including any pickup.
     pub fn sketch_full_piece_span(&self) -> TickSpan {
         TickSpan {
             start: ScoreTick::ZERO,
@@ -4994,11 +4973,12 @@ impl DeskState {
 
     /// Shift the current arbitrary-length Sketch window forward or backward by its own bar length.
     pub fn sketch_step_window(&mut self, delta_windows: i64) {
-        let total = self.total_bars().max(1) as i64;
-        let (b0, b1) = self.span_to_1based_bars(self.sketch.span);
+        let total = i64::from(self.bars.last_number());
+        let first = i64::from(self.bars.first_number());
+        let (b0, b1) = self.bars_covering(self.sketch.span);
         let len = (b1.saturating_sub(b0) + 1).max(1) as i64;
-        let max_start = (total - len + 1).max(1);
-        let next_start = (b0 as i64 + delta_windows * len).clamp(1, max_start) as u32;
+        let max_start = (total - len + 1).max(first);
+        let next_start = (b0 as i64 + delta_windows * len).clamp(first, max_start) as u32;
         let next_end = ((next_start as i64 + len - 1).min(total)) as u32;
         self.sketch_set_bar_range(next_start, next_end);
     }
@@ -5007,8 +4987,8 @@ impl DeskState {
     pub fn sketch_set_window_bars(&mut self, bars: u32) {
         let total = self.total_bars().max(1);
         let count = bars.clamp(1, total);
-        let (b0, _) = self.span_to_1based_bars(self.sketch.span);
-        let end_bar = (b0 + count - 1).min(total);
+        let (b0, _) = self.bars_covering(self.sketch.span);
+        let end_bar = (b0 + count - 1).min(self.bars.last_number());
         self.sketch_set_bar_range(b0, end_bar);
     }
 
@@ -7173,15 +7153,7 @@ impl DeskState {
     }
 
     pub fn total_bars(&self) -> u32 {
-        self.topology
-            .spine
-            .sections
-            .iter()
-            .map(|sec| {
-                let bt = sec.meter.bar_ticks().0.max(1);
-                ((sec.span.end.0 - sec.span.start.0) / bt).max(1) as u32
-            })
-            .sum()
+        self.bars.entries().len() as u32
     }
 
     pub fn total_duration_label(&self) -> String {
@@ -7216,27 +7188,11 @@ impl DeskState {
     }
 
     pub fn tick_to_bar_number(&self, tick: ScoreTick) -> u32 {
-        let mut bar_num: u32 = 1;
-        for sec in &self.topology.spine.sections {
-            let b_ticks = sec.meter.bar_ticks().0.max(1);
-            if tick < sec.span.end {
-                let rel = (tick.0 - sec.span.start.0).max(0);
-                return bar_num + (rel / b_ticks) as u32;
-            }
-            bar_num += ((sec.span.end.0 - sec.span.start.0) / b_ticks).max(1) as u32;
-        }
-        bar_num
+        self.bars.number_at(tick)
     }
 
     pub fn format_span_bars(&self, span: TickSpan) -> String {
-        let b0 = self.tick_to_bar_number(span.start);
-        let end_tick = ScoreTick((span.end.0 - 1).max(span.start.0));
-        let b1 = self.tick_to_bar_number(end_tick).max(b0);
-        if b0 == b1 {
-            format!("{b0}")
-        } else {
-            format!("{b0}–{b1}")
-        }
+        format_bar_numbers(self.bars.covering(span))
     }
 
     pub fn playhead_bar_beat(&self) -> String {
@@ -7244,42 +7200,28 @@ impl DeskState {
         if tail > 0.05 {
             return format!("Tail +{tail:.1}s");
         }
-        let tick = self.playhead_tick();
-        let mut bar_num: u32 = 1;
-        for sec in &self.topology.spine.sections {
-            let b_ticks = sec.meter.bar_ticks().0.max(1);
-            if tick < sec.span.end {
-                let rel = (tick.0 - sec.span.start.0).max(0);
-                let bars_in = (rel / b_ticks) as u32;
-                let rem = rel % b_ticks;
-                let beat_ticks = (CANONICAL_PPQ * 4) / sec.meter.unit.max(1) as i64;
-                let beat = (rem / beat_ticks) + 1;
-                let sub = ((rem % beat_ticks) * 10) / beat_ticks;
-                return format!("{:02}:{beat}.{sub}", bar_num + bars_in);
-            }
-            let sec_bars = ((sec.span.end.0 - sec.span.start.0) / b_ticks) as u32;
-            bar_num += sec_bars;
-        }
-        format!("{bar_num:02}:1.0")
+        self.format_position(self.playhead_tick(), true)
     }
 
-    /// Format any score tick as compact `bar:beat` (e.g. `"05:1"`), used for vocal phrases.
     pub fn format_tick_bar_beat_short(&self, tick: ScoreTick) -> String {
-        let mut bar_num: u32 = 1;
-        for sec in &self.topology.spine.sections {
-            let b_ticks = sec.meter.bar_ticks().0.max(1);
-            if tick < sec.span.end {
-                let rel = (tick.0 - sec.span.start.0).max(0);
-                let bars_in = (rel / b_ticks) as u32;
-                let rem = rel % b_ticks;
-                let beat_ticks = (CANONICAL_PPQ * 4) / sec.meter.unit.max(1) as i64;
-                let beat = (rem / beat_ticks) + 1;
-                return format!("{:02}:{beat}", bar_num + bars_in);
-            }
-            let sec_bars = ((sec.span.end.0 - sec.span.start.0) / b_ticks) as u32;
-            bar_num += sec_bars;
+        self.format_position(tick, false)
+    }
+
+    fn format_position(&self, tick: ScoreTick, tenths: bool) -> String {
+        let Some(bar) = self.bars.at(tick) else {
+            return "End".to_owned();
+        };
+        let Some((beat, span)) = bar.bar.beat_at(tick) else {
+            return "End".to_owned();
+        };
+        let number = bar.number;
+        if tenths {
+            let sub =
+                (tick.0 - span.start.0) * 10 * i64::from(bar.bar.meter.unit) / (CANONICAL_PPQ * 4);
+            format!("{number:02}:{beat}.{sub}")
+        } else {
+            format!("{number:02}:{beat}")
         }
-        format!("{bar_num:02}:1")
     }
 
     pub fn active_section(&self) -> Option<&SectionSpine> {
@@ -7289,7 +7231,7 @@ impl DeskState {
             .sections
             .iter()
             .find(|s| tick >= s.span.start && tick < s.span.end)
-            .or_else(|| self.topology.spine.sections.first())
+            .or_else(|| self.topology.spine.sections.last())
     }
 
     pub fn humanized_section_name(&self, raw_id: &str) -> String {
@@ -7305,8 +7247,10 @@ impl DeskState {
     }
 
     pub fn active_meter(&self) -> Meter {
-        self.active_section()
-            .map(|s| s.meter)
+        self.bars
+            .at(self.playhead_tick())
+            .map(|b| b.bar.meter)
+            .or_else(|| self.bars.entries().last().map(|b| b.bar.meter))
             .unwrap_or(Meter { beats: 4, unit: 4 })
     }
 
@@ -7348,7 +7292,7 @@ impl DeskState {
         self.next_chord_with_bar().map(|(sym, _)| sym)
     }
 
-    /// Return the next distinct `(chord_symbol, 1-based bar_number)` after the playhead.
+    /// Return the next distinct `(chord_symbol, bar_number)` after the playhead.
     pub fn next_chord_with_bar(&self) -> Option<(String, u32)> {
         let cur_tick = self.playhead_tick();
         let cur_sym = self.active_chord_label();
@@ -9101,50 +9045,20 @@ fn bar_window_around(
     focus_tick: ScoreTick,
     window_bars: u32,
 ) -> TickSpan {
-    let sec = spine
-        .sections
-        .iter()
-        .find(|s| focus_tick >= s.span.start && focus_tick < s.span.end)
-        .or_else(|| spine.sections.first());
-    let total_end = spine
-        .sections
-        .last()
-        .map(|s| s.span.end)
-        .unwrap_or(ScoreTick(CANONICAL_PPQ * 16));
-    if let Some(s) = sec {
-        let bar = s.meter.bar_ticks().0.max(CANONICAL_PPQ);
-        let rel = (focus_tick.0 - s.span.start.0).max(0);
-        let bar_start = s.span.start.0 + (rel / bar) * bar;
-        let end = (bar_start + bar * window_bars.max(1) as i64)
-            .min(total_end.0)
-            .max(bar_start + bar);
-        TickSpan {
-            start: ScoreTick(bar_start),
-            end: ScoreTick(end),
-        }
-    } else {
-        TickSpan {
+    let bars = spine.bar_map(None);
+    let first = bars.number_at(focus_tick);
+    bars.span(first, first.saturating_add(window_bars.saturating_sub(1)))
+        .unwrap_or(TickSpan {
             start: ScoreTick::ZERO,
-            end: ScoreTick(CANONICAL_PPQ * 4 * window_bars.max(1) as i64),
-        }
-    }
-}
-
-fn bar_num_in_spine(spine: &muz_types::FormSpine, tick: ScoreTick) -> u32 {
-    let mut bar_num: u32 = 1;
-    for sec in &spine.sections {
-        let bt = sec.meter.bar_ticks().0.max(1);
-        if tick < sec.span.end {
-            return bar_num + ((tick.0 - sec.span.start.0).max(0) / bt) as u32;
-        }
-        bar_num += ((sec.span.end.0 - sec.span.start.0) / bt).max(1) as u32;
-    }
-    bar_num
+            end: ScoreTick(CANONICAL_PPQ * 4 * i64::from(window_bars.max(1))),
+        })
 }
 
 fn fmt_bars_in_spine(spine: &muz_types::FormSpine, span: TickSpan) -> String {
-    let a = bar_num_in_spine(spine, span.start);
-    let b = bar_num_in_spine(spine, ScoreTick((span.end.0 - 1).max(span.start.0))).max(a);
+    format_bar_numbers(spine.bar_map(None).covering(span))
+}
+
+fn format_bar_numbers((a, b): (u32, u32)) -> String {
     if a == b {
         format!("{a}")
     } else {

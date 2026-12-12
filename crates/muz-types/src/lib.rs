@@ -797,15 +797,8 @@ mod schema {
             let Some(last) = self.sections.last() else {
                 return ScoreTick::ZERO;
             };
-            let tail_s = self
-                .tail_s
-                .filter(|t| t.is_finite() && *t >= 0.0)
-                .unwrap_or(DEFAULT_TAIL_SECONDS);
-            let bpm = match &last.tempo {
-                TempoCurve::ConstantBpm(bpm) => *bpm,
-                TempoCurve::LinearRamp { end_bpm, .. } => *end_bpm,
-                TempoCurve::PiecewisePoints(points) => points.last().map_or(120.0, |p| p.1),
-            };
+            let tail_s = self.export_tail_seconds();
+            let bpm = last.final_bpm();
             let bpm = if bpm.is_finite() && bpm > 0.0 {
                 bpm
             } else {
@@ -813,7 +806,7 @@ mod schema {
             };
             // Rounded by hand: `f64::round` needs `std`.
             let ticks = (tail_s * bpm / 60.0 * CANONICAL_PPQ as f64 + 0.5) as i64;
-            ScoreTick(last.span.end.0 + ticks)
+            ScoreTick(last.span.end.0.saturating_add(ticks))
         }
 
         /// The key in force at `tick`: its section's own key, else the piece's.
@@ -1616,8 +1609,8 @@ mod schema {
         Window { min: f64, max: f64 },
     }
 
-    impl std::fmt::Display for GateBound {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    impl core::fmt::Display for GateBound {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             match self {
                 Self::Ceiling { max, inclusive } => {
                     f.write_str(if *inclusive { "<= " } else { "< " })?;
@@ -2224,6 +2217,10 @@ mod schema {
 
 #[cfg(feature = "alloc")]
 pub use schema::*;
+#[cfg(feature = "alloc")]
+mod transport;
+#[cfg(feature = "alloc")]
+pub use transport::{BarMap, NumberedBar};
 
 #[cfg(feature = "alloc")]
 pub mod diagnostic_codes;

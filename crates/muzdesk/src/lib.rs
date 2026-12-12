@@ -1615,6 +1615,63 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
     }
 
     #[test]
+    fn pickup_meter_changes_and_local_beats_match_the_roll() {
+        let tmp = tempfile::tempdir().unwrap();
+        let piece = tmp.path().join("piece.mz");
+        std::fs::write(
+            &piece,
+            include_str!("../../muz-score/tests/data/transport.mz"),
+        )
+        .unwrap();
+        let mut st = DeskState::load_project_dir(&piece, true);
+        assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
+        let eighth = CANONICAL_PPQ / 2;
+        assert_eq!(st.total_bars(), 4);
+        for (number, (start, end)) in [(0, 1), (1, 9), (9, 12), (12, 20)].into_iter().enumerate() {
+            let number = number as u32;
+            let span = TickSpan {
+                start: ScoreTick(start * eighth),
+                end: ScoreTick(end * eighth),
+            };
+            assert_eq!(st.span_for_bars(number, number), span);
+            assert_eq!(st.bars_covering(span), (number, number));
+            st.sketch_set_bar_range(number, number);
+            assert_eq!(st.sketch.span, span);
+            assert_eq!(
+                st.bars.nearest_boundary(ScoreTick(span.end.0 - 1)),
+                span.end
+            );
+            let entry = st.bars.at(span.start).unwrap();
+            for (i, beat) in entry.bar.beats().enumerate() {
+                for tick in [beat.start, ScoreTick(beat.end.0 - 1)] {
+                    assert_eq!(
+                        st.format_tick_bar_beat_short(tick),
+                        format!("{number:02}:{}", i + 1)
+                    );
+                }
+            }
+        }
+        st.seek_to_tick(ScoreTick(9 * eighth));
+        assert_eq!(st.active_meter().unit, 8);
+        assert_eq!(st.playhead_bar_beat(), "02:1.0");
+        st.step_bars(1);
+        assert_eq!(st.playhead_tick(), ScoreTick(12 * eighth));
+        assert_eq!(st.active_meter().unit, 4);
+        st.sketch_set_bar_range(1, 2);
+        let mut roll = st.sketch.clone();
+        roll.part_id = "poly".into();
+        let local = roll.visible_bars();
+        assert_eq!(
+            local
+                .iter()
+                .map(|b| b.bar.beats().count())
+                .collect::<Vec<_>>(),
+            [5, 5, 1]
+        );
+        assert_eq!(local[2].bar.end, roll.span.end);
+    }
+
+    #[test]
     fn sketch_loads_arbitrary_bar_ranges_section_full_piece_and_selection_verbatim() {
         let tmp = tempfile::tempdir().unwrap();
         let spine_path = build_25_track_12_bus_fixture(tmp.path());
@@ -1633,36 +1690,36 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
 
         // 1-bar range verbatim
         st.sketch_set_bar_range(3, 3);
-        assert_eq!(st.span_to_1based_bars(st.sketch.span), (3, 3));
+        assert_eq!(st.bars_covering(st.sketch.span), (3, 3));
 
         // 3-bar arbitrary range verbatim (never clamped to 2/4/8!)
         st.sketch_set_bar_range(2, 4);
-        assert_eq!(st.span_to_1based_bars(st.sketch.span), (2, 4));
+        assert_eq!(st.bars_covering(st.sketch.span), (2, 4));
 
         // 11-bar arbitrary range verbatim (never clamped to 8!)
         st.sketch_set_bar_range(2, 12);
-        assert_eq!(st.span_to_1based_bars(st.sketch.span), (2, 12));
+        assert_eq!(st.bars_covering(st.sketch.span), (2, 12));
 
         // Independent start & end bar nudging
         st.sketch_nudge_start_bar(1);
-        assert_eq!(st.span_to_1based_bars(st.sketch.span), (3, 12));
+        assert_eq!(st.bars_covering(st.sketch.span), (3, 12));
         st.sketch_nudge_end_bar(2);
-        assert_eq!(st.span_to_1based_bars(st.sketch.span), (3, 14));
+        assert_eq!(st.bars_covering(st.sketch.span), (3, 14));
 
         // Active Section scope
         st.seek_to_section(1); // verse (bars 5..=8)
         st.sketch_load_active_section();
-        assert_eq!(st.span_to_1based_bars(st.sketch.span), (5, 8));
+        assert_eq!(st.bars_covering(st.sketch.span), (5, 8));
 
         // Full piece scope (`All` -> bars 1..=16)
         st.sketch_load_full_piece();
-        assert_eq!(st.span_to_1based_bars(st.sketch.span), (1, 16));
+        assert_eq!(st.bars_covering(st.sketch.span), (1, 16));
         assert_eq!(st.sketch.span, st.sketch_full_piece_span());
 
         // Dragging an arbitrary 6-bar selection on Arrangement pulls that exact range verbatim!
-        let sel_6 = st.bar_span_for_1based(4, 9);
+        let sel_6 = st.span_for_bars(4, 9);
         st.set_bar_selection(Some(sel_6));
-        assert_eq!(st.span_to_1based_bars(st.sketch.span), (4, 9));
+        assert_eq!(st.bars_covering(st.sketch.span), (4, 9));
         assert_eq!(st.sketch.span, sel_6);
 
         // Sketch horizontal camera zooms & resets cleanly

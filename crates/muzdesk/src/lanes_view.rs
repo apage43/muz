@@ -607,14 +607,8 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
         .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
             let ov = st.overview_geometry_for(timeline_w);
             let snap = !tx.mods().alt;
-            let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
-            let snap_tick = |t: ScoreTick| -> ScoreTick {
-                if snap {
-                    ScoreTick(((t.0 + bar / 2) / bar) * bar)
-                } else {
-                    t
-                }
-            };
+            let snap_tick =
+                |t: ScoreTick| -> ScoreTick { if snap { st.bars.nearest_boundary(t) } else { t } };
             match d.phase {
                 Phase::Down => {
                     let t = ov.x_to_tick(d.x);
@@ -625,7 +619,7 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                         let t0 = snap_tick(ov.x_to_tick(d.start_x));
                         let t1 = snap_tick(ov.x_to_tick(d.x));
                         let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-                        if hi.0 - lo.0 >= CANONICAL_PPQ {
+                        if hi > lo {
                             st.set_bar_selection(Some(TickSpan { start: lo, end: hi }));
                         }
                     }
@@ -677,13 +671,8 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                 .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
                     let ov = st.overview_geometry_for(timeline_w);
                     let snap = !tx.mods().alt;
-                    let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
                     let snap_tick = |t: ScoreTick| -> ScoreTick {
-                        if snap {
-                            ScoreTick(((t.0 + bar / 2) / bar) * bar)
-                        } else {
-                            t
-                        }
+                        if snap { st.bars.nearest_boundary(t) } else { t }
                     };
                     match d.phase {
                         Phase::Down => {}
@@ -692,7 +681,7 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                                 let t0 = snap_tick(ov.x_to_tick(sec_x + d.start_x));
                                 let t1 = snap_tick(ov.x_to_tick(sec_x + d.x));
                                 let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-                                if hi.0 - lo.0 >= CANONICAL_PPQ {
+                                if hi > lo {
                                     st.set_bar_selection(Some(TickSpan { start: lo, end: hi }));
                                 }
                             }
@@ -818,9 +807,7 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
                                     } else {
-                                        let bar =
-                                            st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
-                                        ScoreTick(((raw + bar / 2) / bar) * bar)
+                                        st.bars.nearest_boundary(ScoreTick(raw))
                                     };
                                     if snapped < cur.end {
                                         st.set_loop_span(Some(TickSpan {
@@ -873,9 +860,7 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
                                     } else {
-                                        let bar =
-                                            st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
-                                        ScoreTick((((raw + bar / 2) / bar) * bar).min(total_t))
+                                        st.bars.nearest_boundary(ScoreTick(raw))
                                     };
                                     if snapped > cur.start {
                                         st.set_loop_span(Some(TickSpan {
@@ -1958,19 +1943,18 @@ fn lane_timeline_body(
                 Phase::Move => {
                     // Drag on lane SELECTS bars (does NOT silently arm Loop!)
                     if (d.x - d.start_x).abs() > 8.0 {
-                        let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
                         let raw0 = g.x_to_tick(d.start_x);
                         let raw1 = g.x_to_tick(d.x);
                         let snap = |t: ScoreTick| {
                             if tx.mods().alt {
                                 t
                             } else {
-                                ScoreTick(((t.0 + bar / 2) / bar) * bar)
+                                st.bars.nearest_boundary(t)
                             }
                         };
                         let (a, b) = (snap(raw0), snap(raw1));
                         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                        if hi.0 - lo.0 >= CANONICAL_PPQ {
+                        if hi > lo {
                             st.set_bar_selection(Some(TickSpan { start: lo, end: hi }));
                         }
                     }
@@ -2022,34 +2006,23 @@ fn lane_timeline_body(
         }
     }
 
-    // Section boundary vertical rules (and subtle bar lines when zoomed in)
-    for sec in &s.topology.spine.sections {
-        let x = geom.tick_to_x(sec.span.start);
-        if x >= 0.0 && x <= timeline_w {
+    for entry in s.bars.entries() {
+        let x = geom.tick_to_x(entry.bar.start);
+        if x > timeline_w {
+            break;
+        }
+        let first = entry.section_bar == 1;
+        let width = geom.tick_to_x(entry.bar.end) - x;
+        if x >= 0.0 && (first || width >= 24.0) {
             lane_body = lane_body.child(
                 el().size(1.0, lane_h)
-                    .fill(theme::line_strong())
+                    .fill(if first {
+                        theme::line_strong()
+                    } else {
+                        theme::wash(0.05)
+                    })
                     .absolute(x, 0.0),
             );
-        }
-        let bar_ticks = sec.meter.bar_ticks().0.max(CANONICAL_PPQ);
-        let bar_px = ((bar_ticks as f64 / CANONICAL_PPQ as f64) * geom.px_per_beat) as f32;
-        if bar_px >= 24.0 {
-            let mut bt = sec.span.start.0 + bar_ticks;
-            while bt < sec.span.end.0 {
-                let bx = geom.tick_to_x(ScoreTick(bt));
-                if bx > timeline_w {
-                    break;
-                }
-                if bx >= 0.0 {
-                    lane_body = lane_body.child(
-                        el().size(1.0, lane_h)
-                            .fill(theme::wash(0.05))
-                            .absolute(bx, 0.0),
-                    );
-                }
-                bt += bar_ticks;
-            }
         }
     }
 
@@ -2232,7 +2205,6 @@ fn lane_timeline_body(
                             match d.phase {
                                 Phase::Down => st.drag_origin_tick = Some(init_start),
                                 Phase::Move | Phase::Up if !d.cancelled() => {
-                                    let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
                                     let dx_ticks = ((d.dx as f64 / g.px_per_beat.max(1e-6))
                                         * CANONICAL_PPQ as f64)
                                         .round()
@@ -2244,14 +2216,14 @@ fn lane_timeline_body(
                                     };
                                     let cur_start = st.sketch.span.start.0;
                                     let cur_end = st.sketch.span.end.0;
-                                    let min_len = if tx.mods().alt { CANONICAL_PPQ } else { bar };
+                                    let min_len = if tx.mods().alt { CANONICAL_PPQ } else { 1 };
                                     let raw = clamp_span_left_drag(
                                         origin, dx_ticks, cur_start, cur_end, min_len,
                                     );
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
                                     } else {
-                                        ScoreTick(((raw + bar / 2) / bar) * bar)
+                                        st.bars.nearest_boundary(ScoreTick(raw))
                                     };
                                     if snapped.0 < cur_end {
                                         st.sketch_set_span_from_bracket(TickSpan {
@@ -2283,7 +2255,6 @@ fn lane_timeline_body(
                             match d.phase {
                                 Phase::Down => st.drag_origin_tick = Some(init_end),
                                 Phase::Move | Phase::Up if !d.cancelled() => {
-                                    let bar = st.active_meter().bar_ticks().0.max(CANONICAL_PPQ);
                                     let dx_ticks = ((d.dx as f64 / g.px_per_beat.max(1e-6))
                                         * CANONICAL_PPQ as f64)
                                         .round()
@@ -2296,14 +2267,14 @@ fn lane_timeline_body(
                                     let cur_start = st.sketch.span.start.0;
                                     let cur_end = st.sketch.span.end.0;
                                     let total_t = st.total_ticks().0.max(0);
-                                    let min_len = if tx.mods().alt { CANONICAL_PPQ } else { bar };
+                                    let min_len = if tx.mods().alt { CANONICAL_PPQ } else { 1 };
                                     let raw = clamp_span_right_drag(
                                         origin, dx_ticks, cur_start, cur_end, total_t, min_len,
                                     );
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
                                     } else {
-                                        ScoreTick((((raw + bar / 2) / bar) * bar).min(total_t))
+                                        st.bars.nearest_boundary(ScoreTick(raw))
                                     };
                                     if snapped.0 > cur_start {
                                         st.sketch_set_span_from_bracket(TickSpan {

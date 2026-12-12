@@ -34,6 +34,14 @@ Every public subcommand and option matches `mz <command> --help`:
 | `mz changes discard <change_ulid>` | Withdraw a staged record without applying it (moved to `.muzdesk/changes/discarded/`). | `--path <path>` |
 | `mz docs [topic]` | Print bundled offline documentation. Use `mz docs fields` for score, performance and patch signatures. With no topic, prints the index and topic list. | Topics: `index`, `lang`, `check`, `desk`, `architecture`, `friction`, `fields`, `std`, `packs` |
 
+### Finding a beat in `mz eval --json`
+
+Use `timeline.bars` for the conductor's clock. Each entry names the section occurrence, the global `bar`, the one-based `section_bar` and the meter. A pickup is global bar 0. Each bar and every entry in its `beats` array gives `start_tick`, `end_tick`, `start_s` and `end_s` from the start of the piece. Start is inclusive and end is exclusive. At an exact boundary, select the following beat. Beats count the denominator of the meter. Three beats of 3/8 each last half a quarter note. Use the supplied seconds during tempo ramps.
+
+For a part with its own meter, `timeline.local_bars[part]` gives the same fields counted on the part's grid. A section can cut its last bar short. Part and conductor share a tick origin and `timeline.ppq` ticks per quarter note.
+
+`timeline.total_s` ends the written form. The `export_tail` interval continues at the final `bpm` and `meter` without adding another written bar. Its end tick rounds to the nearest tick. With `until_silent` the endpoint is a maximum. Use the recording's frame count for its actual end. Section renders round shared boundaries to the nearest frame and round the form end up.
+
 ### Staging, Lenses, & Measured `mz apply` Timings
 
 - **Computed-level lens policy:** A fader or pan whose level is a plain reference to a literal (a `let` binding or record field) is edited at that literal; any other computed expression is refused (`ParamNotLiteral`) rather than overwritten with a literal.

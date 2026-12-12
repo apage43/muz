@@ -6,7 +6,7 @@ use muz_types::SessionTopology;
 
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 /// Longest tail of a piece without a `tail` declaration, in seconds.
-pub const RENDER_TAIL_SECONDS: f64 = 4.5;
+pub const RENDER_TAIL_SECONDS: f64 = muz_types::DEFAULT_TAIL_SECONDS;
 /// Without a `tail` declaration the tail stops once every output has stayed
 /// below [`TAIL_SILENCE_PEAK`] this long.
 pub const TAIL_SILENCE_SECONDS: f64 = 0.5;
@@ -25,7 +25,7 @@ pub fn explicit_tail_seconds(topo: &SessionTopology) -> Option<f64> {
 /// Longest possible length of a full render: the form plus the declared (or
 /// default) tail, and never less than one block.
 pub fn total_piece_frames(topo: &SessionTopology, sample_rate: u32) -> u64 {
-    let tail_s = explicit_tail_seconds(topo).unwrap_or(RENDER_TAIL_SECONDS);
+    let tail_s = topo.spine.export_tail_seconds();
     song_end_frame(topo, sample_rate)
         .saturating_add((tail_s * f64::from(sample_rate)).round() as u64)
         .max(256)

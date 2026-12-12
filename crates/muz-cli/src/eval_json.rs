@@ -42,8 +42,68 @@ struct Timeline<'a> {
     /// End of the last section.
     total_s: f64,
     tail_s: Option<f64>,
+    ppq: i64,
+    bars: Vec<BarJson<'a>>,
+    local_bars: BTreeMap<&'a str, Vec<BarJson<'a>>>,
+    export_tail: Option<TailJson>,
     sections: Vec<SectionJson<'a>>,
     automations: Vec<AutomationJson<'a>>,
+}
+
+#[derive(Serialize)]
+struct IntervalJson {
+    start_tick: ScoreTick,
+    end_tick: ScoreTick,
+    start_s: f64,
+    end_s: f64,
+}
+
+#[derive(Serialize)]
+struct BarJson<'a> {
+    section: &'a str,
+    bar: u32,
+    section_bar: u32,
+    meter: Meter,
+    #[serde(flatten)]
+    interval: IntervalJson,
+    beats: Vec<IntervalJson>,
+}
+
+#[derive(Serialize)]
+struct TailJson {
+    #[serde(flatten)]
+    interval: IntervalJson,
+    bpm: f64,
+    meter: Meter,
+    until_silent: bool,
+}
+
+fn bars_json<'a>(spine: &'a FormSpine, part: Option<&str>) -> Vec<BarJson<'a>> {
+    let interval = |start_tick, end_tick| IntervalJson {
+        start_tick,
+        end_tick,
+        start_s: spine.ticks_to_seconds(start_tick).0,
+        end_s: spine.ticks_to_seconds(end_tick).0,
+    };
+    spine
+        .bar_map(part)
+        .entries()
+        .iter()
+        .map(|entry| {
+            let bar = entry.bar;
+            BarJson {
+                section: &spine.sections[entry.section_index].id,
+                bar: entry.number,
+                section_bar: entry.section_bar,
+                meter: bar.meter,
+                interval: interval(bar.start, bar.end),
+                beats: bar
+                    .beats()
+                    .map(|span| interval(span.start, span.end))
+                    .collect(),
+            }
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -196,6 +256,31 @@ pub(crate) fn eval_report<'a>(
         timeline: Timeline {
             total_s: spine.ticks_to_seconds(total_end).0,
             tail_s: spine.tail_s,
+            ppq: muz_types::CANONICAL_PPQ,
+            bars: bars_json(spine, None),
+            local_bars: spine
+                .part_overrides
+                .iter()
+                .filter(|(_, scope)| scope.local_meter.is_some())
+                .map(|((_, part), _)| part.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(|part| (part, bars_json(spine, Some(part))))
+                .collect(),
+            export_tail: spine.sections.last().map(|last| {
+                let start_s = spine.ticks_to_seconds(total_end).0;
+                TailJson {
+                    interval: IntervalJson {
+                        start_tick: total_end,
+                        end_tick: spine.tail_end_tick(),
+                        start_s,
+                        end_s: start_s + spine.export_tail_seconds(),
+                    },
+                    bpm: last.final_bpm(),
+                    meter: last.meter_from(ScoreTick(total_end.0.saturating_sub(1))),
+                    until_silent: spine.tail_s.is_none(),
+                }
+            }),
             sections: spine
                 .sections
                 .iter()

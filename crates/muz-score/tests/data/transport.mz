@@ -1,0 +1,14 @@
+piece transport
+pickup 0.5beats
+meter 4/4, a#1 [bar 2]: 3/8
+tempo ramp(160bpm -> 97bpm)
+tail 0.25s
+form a:2 a:1
+part keys in pickup = note(C4, 0.5beats)
+part keys in a = note(D4, 1beats)
+part poly in a#1 : Poly {
+  meter 5/8
+  score { | c4:q. e4:q | }
+}
+track piano = keys -> synth.studio() -> master
+track voice = poly -> synth.studio() -> master
