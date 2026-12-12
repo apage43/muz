@@ -20,6 +20,7 @@ mod cli_kernels;
 mod cli_output;
 mod cli_render;
 mod cli_stems;
+mod cli_tokens;
 mod cli_vocals;
 mod errors;
 mod eval_json;
@@ -51,6 +52,8 @@ enum Command {
     Check(cli_check::CheckCmd),
     /// Inspect a compiled `.mz` piece or evaluate an expression in it
     Eval(cli_eval::EvalCmd),
+    /// Read source from stdin and emit syntax kinds and UTF-8 byte spans as JSON
+    Tokens,
     /// Format `.mz` source files canonically
     Fmt(cli_fmt::FmtCmd),
     /// Render a `.mz` piece, part, or section to audio
@@ -119,6 +122,7 @@ fn run(command: Command) -> Result<()> {
     match command {
         Command::Check(cmd) => cli_check::run(cmd),
         Command::Eval(cmd) => cli_eval::run(cmd),
+        Command::Tokens => cli_tokens::run(),
         Command::Fmt(cmd) => cli_fmt::run(cmd),
         Command::Render(cmd) => cli_render::run(cmd),
         Command::Stems(cmd) => cli_stems::run(cmd),
