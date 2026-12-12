@@ -101,6 +101,7 @@ fn device_state_roundtrips_losslessly() {
         .iter()
         .enumerate()
         .map(|(i, id)| ParamSpec {
+            domain: Default::default(),
             index: ParamIdx(i as u16),
             id: (*id).into(),
             label: (*id).into(),

@@ -116,6 +116,7 @@ pub fn fake_plugin_loader(dev: &DeviceInstanceSpec) -> Option<Box<dyn PluginCont
             audio_out_channels: 2,
             sidechain_in_channels: 0,
             params: vec![ParamSpec {
+                domain: Default::default(),
                 index: ParamIdx(0),
                 id: "1".to_owned(),
                 label: "Breath".to_owned(),

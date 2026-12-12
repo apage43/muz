@@ -39,6 +39,7 @@ mod modifiers;
 mod patch_instance;
 pub(crate) mod signatures;
 mod units;
+use units::UnitDescription;
 
 pub use errors::{EvalError, EvalErrorKind, USER_WARNING_CODE, nearest_names};
 use modifiers::{Arg, MODIFIER_NAMES};
@@ -1526,9 +1527,6 @@ pub struct Evaluator {
     /// Set by `eval_with_item` for the call it evaluates: a built-in modifier
     /// name resolves to the modifier even when a function shadows it.
     builtin_modifier_first: bool,
-    /// Declared dimension of each parameter of every `patch` by name; `None`
-    /// when two loaded files declare patches of one name differently.
-    patch_param_dims: BTreeMap<String, Option<Vec<DimHint>>>,
     /// Argument spans of the call whose arguments `eval_args` evaluated last, for
     /// patch-constructor diagnostics.
     last_call_args: Option<CallArgSpans>,
@@ -1564,7 +1562,7 @@ impl Evaluator {
             entry_module: String::new(),
             entry_call_sites: Vec::new(),
             builtin_modifier_first: false,
-            patch_param_dims: BTreeMap::new(),
+
             last_call_args: None,
             computed_table_cache: BTreeMap::new(),
         }
@@ -1591,24 +1589,6 @@ impl Evaluator {
                 Item::Track(t) => self.declare_routing_symbol(&t.name.name),
                 Item::Bus(b) => self.declare_routing_symbol(&b.name.name),
                 Item::Part(p) => self.declare_routing_symbol(&p.name.name),
-                Item::Patch(pd) => {
-                    let dims: Vec<DimHint> = pd
-                        .params
-                        .iter()
-                        .map(|p| {
-                            p.ty.as_ref()
-                                .map_or(DimHint::None, |t| dim_of_type(&t.name))
-                        })
-                        .collect();
-                    self.patch_param_dims
-                        .entry(pd.name.name.clone())
-                        .and_modify(|known| {
-                            if known.as_ref() != Some(&dims) {
-                                *known = None;
-                            }
-                        })
-                        .or_insert(Some(dims));
-                }
                 _ => {}
             }
         }
@@ -1838,7 +1818,7 @@ impl Evaluator {
     /// A pitch argument of a pattern builder: a pitch, a pitch name or a
     /// plain MIDI note number. `note(1s, ...)` is an error, not MIDI 1.
     fn pitch_arg(&mut self, callee: &str, name: &str, value: &Value) -> Result<f64, String> {
-        let unit = units::ParamUnit::Other(DimHint::Pitch);
+        let unit = units::ParamUnit::Pitch;
         match value {
             Value::Num {
                 value,
@@ -6317,19 +6297,6 @@ impl Evaluator {
         })
     }
 
-    /// The unit of a parameter of `spec`: a patch parameter's declared type,
-    /// otherwise the catalogue's naming.
-    fn param_unit(&self, spec: &DeviceSpec, param: &ParamSpec) -> units::ParamUnit {
-        if let Some(name) = spec.type_id.strip_prefix("patch.")
-            && let Some(Some(dims)) = self.patch_param_dims.get(name)
-            && let Some(dim) = dims.get(usize::from(param.index.0))
-            && dims.len() == spec.params.len()
-        {
-            return units::ParamUnit::from_dim(*dim);
-        }
-        units::param_unit(spec, param)
-    }
-
     /// The engine value of parameter `param` of `spec` set to `value` (written
     /// as `written`), or `None` for `null`, which leaves the default. A number
     /// of another dimension, a name the parameter does not have and an index
@@ -6341,8 +6308,8 @@ impl Evaluator {
         written: &str,
         value: &Value,
     ) -> Result<Option<f32>, String> {
-        let unit = self.param_unit(spec, param);
-        let valid = || units::valid_values(&spec.type_id, &param.id, &param.scale);
+        let unit = param.domain.storage;
+        let valid = || units::valid_values(param);
         // A patch is called by its own name.
         let callee = spec
             .type_id
@@ -6352,10 +6319,10 @@ impl Evaluator {
         let number = match value {
             Value::Null => return Ok(None),
             Value::Str(s) => {
-                if let Some(index) = units::named_value(&spec.type_id, &param.id, s) {
+                if let Some(index) = param.domain.labels.index(s) {
                     return Ok(Some(index));
                 }
-                if units::param_names(&spec.type_id, &param.id).is_empty() {
+                if param.domain.labels.choices().is_empty() {
                     return self.fail(EvalErrorKind::ArgumentType {
                         callee: callee.clone(),
                         name: written.to_owned(),
@@ -6371,7 +6338,11 @@ impl Evaluator {
                 });
             }
             Value::Bool(b) if unit == units::ParamUnit::Scalar => f64::from(u8::from(*b)),
-            Value::Num { value, dim } => match unit.convert(*value, *dim) {
+            Value::Num { value, dim } => match param.domain.to_storage(
+                *value,
+                units::canonical(*dim),
+                Some(self.current_bpm()),
+            ) {
                 Some(native) => native,
                 None => {
                     return self.fail(EvalErrorKind::ArgumentUnit {
@@ -6391,7 +6362,7 @@ impl Evaluator {
                 });
             }
         };
-        if !units::discrete_value_ok(&spec.type_id, param, number) {
+        if !units::discrete_value_ok(param, number) {
             return self.fail(EvalErrorKind::ParameterValue {
                 device: callee.clone(),
                 name: written.to_owned(),
@@ -6481,7 +6452,11 @@ impl Evaluator {
     ) -> Result<Option<f64>, String> {
         match value {
             Value::Null => Ok(None),
-            Value::Num { value, dim } => match unit.convert(*value, *dim) {
+            Value::Num { value, dim } => match muz_types::ParamDomain::native(unit).to_storage(
+                *value,
+                units::canonical(*dim),
+                None,
+            ) {
                 Some(native) => Ok(Some(native)),
                 None => self.fail(EvalErrorKind::ArgumentUnit {
                     callee: callee.to_owned(),
@@ -6530,26 +6505,6 @@ impl Evaluator {
             Some(v) => Ok(v),
             None => self.fail(EvalErrorKind::AutomationEndpoint { found: "null" }),
         }
-    }
-
-    /// Seconds of a time option that may also be written in beats, read at
-    /// the piece's tempo (`fx.delay(time = 0.5beats)`).
-    fn tempo_synced_seconds(
-        &mut self,
-        callee: &str,
-        written: &str,
-        value: &Value,
-    ) -> Result<Option<f64>, String> {
-        if let Value::Num {
-            value,
-            dim: DimHint::Ticks,
-        } = value
-        {
-            return Ok(Some(
-                (*value / CANONICAL_PPQ as f64) * 60.0 / self.current_bpm(),
-            ));
-        }
-        self.option_in_unit(callee, written, units::ParamUnit::Seconds, value)
     }
 
     /// Sets a `vocal.synth` parameter from an options record. A key that is
@@ -6707,16 +6662,6 @@ impl Evaluator {
                     {
                         set_param(param_values, ParamIdx(5), f32::from(ratio > 1.));
                     }
-                }
-            }
-            "time" | "time_s" if spec.type_id == "fx.delay" => {
-                if let Some(seconds) = self.tempo_synced_seconds(&spec.type_id, k, v)? {
-                    set_param(param_values, ParamIdx(0), seconds as f32);
-                }
-            }
-            "slice" | "slice_s" if spec.type_id == "fx.stutter" => {
-                if let Some(seconds) = self.tempo_synced_seconds(&spec.type_id, k, v)? {
-                    set_param(param_values, ParamIdx(1), seconds as f32);
                 }
             }
             "release_ms" if spec.type_id == "sampler.zones" => {
@@ -7028,7 +6973,7 @@ impl Evaluator {
                     .params
                     .iter()
                     .find(|x| x.index == idx && x.automatable)?;
-                Some((idx, ps.id.clone(), self.param_unit(&dev.spec, ps)))
+                Some((idx, ps.id.clone(), ps.domain.storage))
             });
             let (Some((branch_index, device_index, _)), Some((param, param_id, target_unit))) =
                 (target, resolved)

@@ -509,6 +509,7 @@ fn read_params(instance: &ClapInstance) -> Params {
         }
         // A failed query still occupies its index so later ones stay aligned.
         params.specs.push(ParamSpec {
+            domain: Default::default(),
             index: ParamIdx(i as u16),
             id: id.to_string(),
             label: fixed_string(&info.name),

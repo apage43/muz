@@ -126,6 +126,7 @@ fn spec() -> DeviceSpec {
         audio_out_channels: 2,
         sidechain_in_channels: 0,
         params: vec![ParamSpec {
+            domain: Default::default(),
             index: ParamIdx(0),
             id: "7".into(),
             label: "gain".into(),

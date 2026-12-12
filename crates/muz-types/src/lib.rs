@@ -982,6 +982,8 @@ mod schema {
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     pub struct ParamSpec {
+        #[serde(default)]
+        pub domain: crate::ParamDomain,
         pub index: ParamIdx,
         pub id: String,
         pub label: String,
@@ -2203,10 +2205,14 @@ pub use diagnostic_codes::{DiagCode, RETIRED_CODES};
 #[cfg(feature = "alloc")]
 pub mod devices;
 #[cfg(feature = "alloc")]
+mod parameters;
+#[cfg(feature = "alloc")]
 pub use devices::{
     BUILTIN_DEVICES, BuiltinDevice, BuiltinParam, MAX_BUILTIN_PARAMS, builtin_device,
     builtin_device_spec, builtin_device_specs, builtin_device_type_ids, is_builtin_device,
 };
+#[cfg(feature = "alloc")]
+pub use parameters::{ParamDomain, ParamLabels, ParamUnit, TimePolicy};
 
 #[cfg(all(test, feature = "alloc"))]
 mod E_registry_catalogue_tests;

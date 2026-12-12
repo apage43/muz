@@ -739,7 +739,24 @@ fn compile_impl(
         lowerer
             .param_values
             .insert(p.name.name.clone(), (default_val as f64, dim));
+        let domain = match dim {
+            DimType::ScoreTick => muz_types::ParamDomain {
+                display: muz_types::ParamUnit::Beats,
+                ..muz_types::ParamDomain::native(muz_types::ParamUnit::Ticks)
+            },
+            DimType::Ratio => muz_types::ParamDomain::percent(),
+            _ => muz_types::ParamDomain::native(match dim {
+                DimType::Hz => muz_types::ParamUnit::Hz,
+                DimType::Seconds => muz_types::ParamUnit::Seconds,
+                DimType::Db => muz_types::ParamUnit::Db,
+                DimType::Semitones => muz_types::ParamUnit::Semitones,
+                DimType::Pitch => muz_types::ParamUnit::Pitch,
+                DimType::Bpm => muz_types::ParamUnit::Bpm,
+                _ => muz_types::ParamUnit::Scalar,
+            }),
+        };
         param_specs.push(ParamSpec {
+            domain,
             index: ParamIdx(idx as u16),
             id: p.name.name.clone(),
             label: p.name.name.clone(),

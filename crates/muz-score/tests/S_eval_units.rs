@@ -362,3 +362,27 @@ fn patch_uses_the_same_reciprocal_and_addition_rules() {
         assert!(e.contains("incompatible dimensions"), "{expr} {e}");
     }
 }
+
+#[test]
+fn patch_domains_follow_the_declared_type_even_with_misleading_names() {
+    use muz_types::ParamUnit::*;
+    let patch = "patch voice(rate_ms: Freq = 440Hz, pitch_db: Time = 1s, cutoff_hz: Ratio = 50%, gain_s: Db = -6dB) : Instrument {\n node o = osc.saw(rate_ms)\n out stereo(o * cutoff_hz)\n}\n";
+    let ws = compile_ok(&format!(
+        "{patch}{PART}track t = p -> voice(rate_ms = 1kHz, pitch_db = 500ms, cutoff_hz = 25%, gain_s = -3dB) -> master\n"
+    ));
+    let dev = ws
+        .topology
+        .devices
+        .iter()
+        .find(|d| d.spec.type_id == "patch.voice")
+        .unwrap();
+    for (p, (unit, v)) in
+        dev.spec
+            .params
+            .iter()
+            .zip([(Hz, 1000.0), (Seconds, 0.5), (Scalar, 0.25), (Db, -3.0)])
+    {
+        assert_eq!(p.domain.storage, unit);
+        assert_eq!(param_value(&dev.param_values, p.index), v);
+    }
+}

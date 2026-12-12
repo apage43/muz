@@ -128,6 +128,7 @@ fn mock() -> (Box<MockController>, mpsc::Receiver<Vec<Seen>>) {
     ]);
     let params = (0..3)
         .map(|i| ParamSpec {
+            domain: Default::default(),
             index: ParamIdx(i),
             id: i.to_string(),
             label: String::new(),
@@ -698,6 +699,7 @@ fn spec_params(labels: &[&str]) -> (Vec<ParamSpec>, Vec<ParamSlot>) {
         .map(|(i, label)| {
             (
                 ParamSpec {
+                    domain: Default::default(),
                     index: ParamIdx(i as u16),
                     id: ids[i].to_string(),
                     label: (*label).into(),

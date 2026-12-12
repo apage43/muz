@@ -136,3 +136,69 @@ fn studio_voiced_devices_share_one_parameter_layout() {
         );
     }
 }
+
+#[test]
+fn native_units_round_trip_through_every_parameter_domain() {
+    for device in BUILTIN_DEVICES {
+        let spec = device.spec();
+        for (decl, param) in device.params.iter().zip(&spec.params) {
+            let d = param.domain;
+            assert_eq!(d, decl.domain);
+            assert_eq!(param.automatable, decl.automatable);
+            let native = f64::from(param.default_value);
+            for written in [
+                None,
+                Some(d.storage),
+                Some(d.storage.canonical()),
+                Some(d.display),
+            ] {
+                let shown = d.from_storage(native, written, None).unwrap();
+                let restored = d.to_storage(shown, written, None).unwrap();
+                assert_eq!(
+                    restored as f32, param.default_value,
+                    "{}.{}",
+                    device.type_id, param.id
+                );
+            }
+            for &(label, idx) in d.labels.choices() {
+                let ParamScale::Stepped { steps } = param.scale else {
+                    panic!("{}", param.id)
+                };
+                assert!(idx >= 0.0 && idx < f32::from(steps));
+                assert_eq!(d.labels.index(label), Some(idx));
+                assert_eq!(d.labels.index(d.labels.name(idx).unwrap()), Some(idx));
+            }
+            if d.time == TimePolicy::Tempo {
+                assert_eq!(d.storage, ParamUnit::Seconds);
+                assert_eq!(d.to_storage(1.0, Some(ParamUnit::Beats), None), None);
+                let value = d
+                    .to_storage(1.0, Some(ParamUnit::Beats), Some(120.0))
+                    .unwrap();
+                assert_eq!(value, 0.5);
+                assert_eq!(
+                    d.from_storage(value, Some(ParamUnit::Beats), Some(120.0)),
+                    Some(1.0)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn native_inputs_and_typed_sources_use_reversible_mappings() {
+    use ParamUnit::*;
+    for (native, written, x, y) in [
+        (Millis, Seconds, 0.5, 500.0),
+        (Seconds, Millis, 500.0, 0.5),
+        (Cents, Semitones, 0.2, 20.0),
+        (Cents, Cents, 20.0, 20.0),
+        (Semitones, Cents, 20.0, 0.2),
+        (Scalar, Percent, 25.0, 0.25),
+        (Hz, KHz, 2.0, 2000.0),
+    ] {
+        let d = ParamDomain::native(native);
+        assert_eq!(d.to_storage(y, None, None), Some(y));
+        assert_eq!(d.to_storage(x, Some(written), None), Some(y));
+        assert_eq!(d.from_storage(y, Some(written), None), Some(x));
+    }
+}

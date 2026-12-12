@@ -974,6 +974,7 @@ impl Vst3Instance {
                 }
                 // A failed query still occupies its index.
                 specs.push(ParamSpec {
+                    domain: Default::default(),
                     index: ParamIdx(i as u16),
                     id: info.id.to_string(),
                     label: wide_string(&info.title),
