@@ -16,7 +16,7 @@ use crate::engine::{EngineCmd, SwapMode, ensure_renderable_topology};
 use crate::state::{
     BgCompletion, DeskState, build_strips_from_topology, compile_mutated_workspace,
 };
-use muz_proto::{ChangeMutation, ChangeRecord};
+use muz_proto::ChangeRecord;
 use muz_score::{CompiledWorkspace, apply_change_to_workspace};
 use muz_types::SessionTopology;
 use muz_workspace::CollaborationStore;
@@ -318,10 +318,9 @@ impl DeskState {
             .changes
             .iter()
             .flat_map(|c| {
-                c.record.mutations.iter().filter_map(move |m| match m {
-                    ChangeMutation::Param(op) => Some((c.record.ulid.clone(), op.clone())),
-                    ChangeMutation::Score(_) => None,
-                })
+                c.record
+                    .affected_controls()
+                    .map(move |op| (c.record.ulid.clone(), op))
             })
             .collect();
         for (ulid, op) in ops {

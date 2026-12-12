@@ -29,6 +29,7 @@ fn fader(
         compute_mz_tree_digest(root)?,
         "test",
         vec![ChangeMutation::Param(ParamOverrideOp {
+            scope: None,
             node_path: node.into(),
             param: ParamIdx(0),
             param_id: "gain_db".into(),

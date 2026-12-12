@@ -1609,6 +1609,7 @@ pub struct DeskState {
     pub requests: Vec<RequestRecord>,
     pub answers: Vec<AnswerRecord>,
     pub changes: Vec<ChangeCard>,
+    pub(crate) scope_reviews: std::collections::VecDeque<crate::desk_worker::ScopeReview>,
 
     // Strips, clips, performed contours, drum flags, per-node CPU, Freeze, Render & Play
     pub strips: Vec<StripInfo>,
@@ -1998,6 +1999,7 @@ impl DeskState {
             requests: Vec::new(),
             answers: Vec::new(),
             changes: Vec::new(),
+            scope_reviews: Default::default(),
             strips,
             timeline_clips,
             timeline_clips_by_track,
@@ -2386,6 +2388,17 @@ impl DeskState {
 
     fn ingest_desk_reply(&mut self, reply: DeskReply) {
         match reply {
+            DeskReply::Review(review) => {
+                self.undo_gesture(&review.record);
+                self.scope_reviews.retain(|r| {
+                    single_param_control(&r.record) != single_param_control(&review.record)
+                });
+                self.scope_reviews.push_back(*review);
+            }
+            DeskReply::Refused { record, error } => {
+                self.undo_gesture(&record);
+                self.set_error(format!("Edit refused. {error}"));
+            }
             DeskReply::Staged {
                 record,
                 replaced,
@@ -2396,6 +2409,7 @@ impl DeskState {
                     self.revision = rev;
                 }
                 let summary = record.summary.clone();
+                let record_for_mix = record.clone();
                 let card = ChangeCard::from_record(*record);
                 let control = single_param_control(&card.record);
                 let existing = self.changes.iter().position(|c| {
@@ -2403,8 +2417,15 @@ impl DeskState {
                         || (control.is_some() && single_param_control(&c.record) == control)
                 });
                 match existing {
-                    Some(idx) => self.changes[idx] = card,
+                    Some(idx) => {
+                        let prior = self.changes[idx].record.clone();
+                        self.restore_controls_to_source(&prior);
+                        self.changes[idx] = card;
+                    }
                     None => self.changes.push(card),
+                }
+                if control.is_some() {
+                    self.show_record_values(&record_for_mix, false);
                 }
                 self.set_status(if control.is_none() {
                     format!("Attached sketch edit: {summary}")
@@ -2424,6 +2445,9 @@ impl DeskState {
                 self.changes.retain(|c| !gone(c));
                 match reset {
                     Some((node_path, param_id)) => {
+                        for card in &removed {
+                            self.restore_controls_to_source(&card.record);
+                        }
                         self.set_status(format!("{node_path} {param_id} reset to source"));
                     }
                     None => {
@@ -2602,23 +2626,37 @@ impl DeskState {
 
     /// Return the controls a discarded record moved to the source value the desk shows.
     fn restore_controls_to_source(&mut self, record: &ChangeRecord) {
+        self.show_record_values(record, true);
+    }
+
+    fn undo_gesture(&mut self, record: &ChangeRecord) {
+        self.restore_controls_to_source(record);
+        if let Some(held) = self
+            .changes
+            .iter()
+            .find(|c| single_param_control(&c.record) == single_param_control(record))
+            .map(|c| c.record.clone())
+        {
+            self.show_record_values(&held, false);
+        }
+    }
+
+    fn show_record_values(&mut self, record: &ChangeRecord, reset: bool) {
         let mut mix_changed = false;
-        for m in &record.mutations {
-            let ChangeMutation::Param(op) = m else {
-                continue;
-            };
+        for op in record.affected_controls() {
+            let value = |default| if reset { default } else { op.to_value };
             for strip in &mut self.strips {
                 if strip.id == op.node_path && op.param_id == "gain_db" {
-                    strip.gain_db = strip.default_gain_db;
+                    strip.gain_db = value(strip.default_gain_db);
                     mix_changed = true;
                 } else if strip.id == op.node_path && op.param_id == "pan" {
-                    strip.pan = strip.default_pan;
+                    strip.pan = value(strip.default_pan);
                     mix_changed = true;
                 }
                 for p in &mut strip.params {
                     if p.node_path == op.node_path && p.param_id == op.param_id {
-                        mix_changed |= p.value != p.default_value;
-                        p.value = p.default_value;
+                        mix_changed |= p.value != value(p.default_value);
+                        p.value = value(p.default_value);
                         p.normalized = param_to_norm(p.value, p.scale);
                         p.formatted = format_param_value(p.value, p.scale, p.domain);
                         if let Some(eng) = &self.services.engine {
@@ -3082,6 +3120,7 @@ impl DeskState {
             self.requests.clear();
             self.answers.clear();
             self.changes.clear();
+            self.scope_reviews.clear();
             self.collab_store_error = None;
             self.collab_unreadable.clear();
             self.revision = 0;
@@ -3556,7 +3595,11 @@ impl DeskState {
             let pending: BTreeSet<ControlKey> = self
                 .changes
                 .iter()
-                .filter_map(|c| single_param_control(&c.record))
+                .flat_map(|c| {
+                    c.record
+                        .affected_controls()
+                        .map(|op| (op.node_path, op.param_id))
+                })
                 .collect();
             for ns in new_strips {
                 if let Some(old) = self
@@ -5419,6 +5462,7 @@ impl DeskState {
             base_tree_digest: EMBEDDED_TREE_DIGEST.into(),
             summary,
             mutations: vec![ChangeMutation::Param(ParamOverrideOp {
+                scope: None,
                 node_path,
                 param,
                 param_id,
@@ -5428,8 +5472,46 @@ impl DeskState {
             target_file: None,
             acknowledged_shared_buses,
         };
+        self.submit_gesture(record, held);
+    }
+
+    pub(crate) fn choose_scope(&mut self, linked: Option<bool>) {
+        let Some(review) = self.scope_reviews.pop_front() else {
+            return;
+        };
+        let Some(linked) = linked else { return };
+        let mut record = review.record;
+        let ChangeMutation::Param(op) = &mut record.mutations[0] else {
+            return;
+        };
+        op.scope = Some(if linked {
+            record.summary.push_str(&format!(
+                " · {} linked controls",
+                review.impact.controls.len()
+            ));
+            muz_proto::ParamScope::Linked(review.impact)
+        } else {
+            if let Some(error) = review.local_error {
+                self.set_error(error);
+                return;
+            }
+            muz_proto::ParamScope::Local
+        });
+        let held = self
+            .changes
+            .iter()
+            .find(|c| single_param_control(&c.record) == single_param_control(&record))
+            .map(|c| c.record.ulid.clone());
+        self.submit_gesture(record, held);
+    }
+
+    fn submit_gesture(&mut self, record: ChangeRecord, held: Option<String>) {
         self.send_desk_command(
             DeskCommand::StageParam {
+                embedded: self
+                    .project_root
+                    .is_none()
+                    .then(|| Box::new(self.workspace.clone())),
                 record: Box::new(record),
                 held,
             },
@@ -7019,6 +7101,10 @@ impl DeskState {
     /// `Esc` presses never unexpectedly close the Library drawer, docks, or side rails:
     /// 1. close popup/popover -> 2. disarm Keys & stop notes -> 3. clear Sketch/Arrangement selection.
     pub fn handle_escape_step(&mut self) -> bool {
+        if !self.scope_reviews.is_empty() {
+            self.choose_scope(None);
+            return true;
+        }
         if self.library.picker.is_some() {
             self.library.close_picker();
             return true;

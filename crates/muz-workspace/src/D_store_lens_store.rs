@@ -19,6 +19,7 @@ bus band_bus = [fx.comp(ratio = 2)] -> master @ -1dB\n";
 
 fn param(node: &str, id: &str, from: f32, to: f32) -> ChangeMutation {
     ChangeMutation::Param(ParamOverrideOp {
+        scope: None,
         node_path: node.into(),
         param: ParamIdx(0),
         param_id: id.into(),
@@ -607,6 +608,7 @@ fn pitch_shift_edits_preserve_the_written_unit_and_device_id() -> Result<()> {
             temp.path(),
             &store,
             vec![ChangeMutation::Param(ParamOverrideOp {
+                scope: None,
                 node_path: dev.path.clone(),
                 param: ParamIdx(1),
                 param_id: "cents".into(),
@@ -618,5 +620,237 @@ fn pitch_shift_edits_preserve_the_written_unit_and_device_id() -> Result<()> {
         store.apply_staged_change(&change.ulid, 1, None)?;
         assert_eq!(fs::read_to_string(&path)?, src.replace(insert, expected));
     }
+    Ok(())
+}
+
+fn linked_piece() -> String {
+    PIECE
+        .replace("track lead_trk", "let level = -6dB\ntrack lead_trk")
+        .replace("@ -2dB", "@ level")
+        .replace("@ -3dB", "@ level")
+}
+
+#[test]
+fn unapproved_edit_cannot_silently_move_another_fader() -> Result<()> {
+    let dir = tempdir()?;
+    let file = dir.path().join("piece.mz");
+    fs::write(&file, linked_piece())?;
+    let store = CollaborationStore::open(dir.path())?;
+    let edit = record(
+        dir.path(),
+        &store,
+        vec![param("lead_trk", "gain_db", -6., -12.)],
+    )?;
+    store.stage_change(&edit)?;
+    let error = store.apply_staged_change(&edit.ulid, 1, None).unwrap_err();
+    assert!(error.to_string().contains("pad_trk.gain_db"), "{error:#}");
+    assert_eq!(fs::read_to_string(file)?, linked_piece());
+    assert_eq!(store.revision()?, edit.base_revision);
+    Ok(())
+}
+
+fn with_scope(edit: &ChangeRecord, scope: ParamScope) -> ChangeRecord {
+    let mut record = edit.clone();
+    let ChangeMutation::Param(op) = &mut record.mutations[0] else {
+        unreachable!()
+    };
+    op.scope = Some(scope);
+    record
+}
+
+#[test]
+fn linked_review_pins_record_consumers_and_local_detaches_only_the_argument() -> Result<()> {
+    for local in [false, true] {
+        let dir = tempdir()?;
+        let file = dir.path().join("piece.mz");
+        let src = linked_piece()
+            .replace("let level = -6dB", "let levels = { base: -6dB }")
+            .replace("band_bus @ level", "band_bus @ levels.base")
+            .replace("master @ level", "master @ levels.base - 1dB")
+            .replace("gain_db = -12dB", "gain_db = levels.base");
+        fs::write(&file, &src)?;
+        let store = CollaborationStore::open(dir.path())?;
+        let edit = record(
+            dir.path(),
+            &store,
+            vec![param("lead_trk", "gain_db", -6., -12.)],
+        )?;
+        let impact = store.review_param(&edit)?.unwrap();
+        assert_eq!(impact.controls.len(), 3, "{impact}");
+        assert_eq!(impact.controls[1].node_path, "pad_trk");
+        assert_eq!(impact.controls[1].to_value, -13.);
+        let edit = with_scope(
+            &edit,
+            if local {
+                ParamScope::Local
+            } else {
+                ParamScope::Linked(impact)
+            },
+        );
+        assert!(store.review_param(&edit)?.is_none());
+        let preview = store.preview_changes(std::slice::from_ref(&edit))?;
+        let expected = if local {
+            src.replace("band_bus @ levels.base", "band_bus @ -12dB")
+        } else {
+            src.replace("base: -6dB", "base: -12dB")
+        };
+        assert_eq!(preview.files[0].1, expected);
+        store.stage_change(&edit)?;
+        assert_eq!(store.list_pending_changes()?, vec![edit.clone()]);
+        store.apply_staged_change(&edit.ulid, 1, None)?;
+        assert_eq!(fs::read_to_string(file)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn linked_approval_expires_if_another_editor_adds_a_consumer() -> Result<()> {
+    let dir = tempdir()?;
+    let file = dir.path().join("piece.mz");
+    fs::write(&file, linked_piece())?;
+    let store = CollaborationStore::open(dir.path())?;
+    let edit = record(
+        dir.path(),
+        &store,
+        vec![param("lead_trk", "gain_db", -6., -12.)],
+    )?;
+    let impact = store.review_param(&edit)?.unwrap();
+    assert_eq!(impact.controls.len(), 2);
+    let edit = with_scope(&edit, ParamScope::Linked(impact));
+    store.stage_change(&edit)?;
+    let added = linked_piece().replace("@ -1dB", "@ level");
+    fs::write(&file, &added)?;
+    let other = CollaborationStore::open(dir.path())?;
+    assert!(other.apply_staged_change(&edit.ulid, 2, None).is_err());
+    let (rebased, conflicts) =
+        other.rebase_changes_explained(&compute_mz_tree_digest(dir.path())?)?;
+    assert!(rebased.is_empty());
+    assert!(conflicts[0].1.to_string().contains("band_bus.gain_db"));
+    let preview = store.preview_changes(&[edit])?;
+    assert!(preview.files.is_empty());
+    assert_eq!(preview.failures.len(), 1);
+    assert_eq!(fs::read_to_string(file)?, added);
+    Ok(())
+}
+
+#[test]
+fn a_named_device_default_can_be_overridden_on_just_one_instance() -> Result<()> {
+    let dir = tempdir()?;
+    let file = dir.path().join("piece.mz");
+    let src = PIECE
+        .replace(
+            "track lead_trk",
+            "let shift = fx.pitch_shift()\ntrack lead_trk",
+        )
+        .replace(" -> band_bus @", " -> [shift.id(\"tune\")] -> band_bus @")
+        .replace(
+            " -> master @ -3dB",
+            " -> [shift.id(\"tune\")] -> master @ -3dB",
+        );
+    fs::write(&file, &src)?;
+    let store = CollaborationStore::open(dir.path())?;
+    let edit = record(
+        dir.path(),
+        &store,
+        vec![param("lead_trk.tune", "cents", 0., 30.)],
+    )?;
+    let impact = store.review_param(&edit)?.unwrap();
+    assert_eq!(impact.controls.len(), 2);
+    let local = with_scope(&edit, ParamScope::Local);
+    store.stage_change(&local)?;
+    store.apply_staged_change(&local.ulid, 1, None)?;
+    let written = fs::read_to_string(&file)?;
+    assert!(written.contains("let shift = fx.pitch_shift()"));
+    assert_eq!(written.matches("30c").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn patch_default_review_lists_only_instances_inheriting_the_control() -> Result<()> {
+    let dir = tempdir()?;
+    let file = dir.path().join("piece.mz");
+    let src = PIECE.replace("part lead", "patch tone(depth: Ratio = 25%) : Instrument {\n node o = osc.sine(note.freq)\n out stereo(o * depth)\n}\npart lead")
+        .replace("synth.studio(cutoff = 1.8kHz)", "tone()")
+        .replace("synth.studio(gain_db = -12dB, cutoff = 900Hz)", "tone(depth = 25%)");
+    fs::write(&file, &src)?;
+    let store = CollaborationStore::open(dir.path())?;
+    let edit = record(dir.path(), &store, vec![param("tone", "depth", 0.25, 0.5)])?;
+    let impact = store.review_param(&edit)?.unwrap();
+    assert_eq!(impact.controls.len(), 1, "{impact}");
+    assert!(impact.controls[0].node_path.starts_with("lead_trk."));
+    assert_eq!(impact.controls[0].to_value, 0.5);
+    let linked = with_scope(&edit, ParamScope::Linked(impact));
+    store.stage_change(&linked)?;
+    store.apply_staged_change(&linked.ulid, 1, None)?;
+    Ok(())
+}
+
+#[test]
+fn a_linked_track_edit_cannot_bypass_an_indirect_shared_bus_guard() -> Result<()> {
+    let dir = tempdir()?;
+    let file = dir.path().join("piece.mz");
+    let src = linked_piece()
+        .replace("@ -1dB", "@ level")
+        .replace("master @ level\nbus", "band_bus @ level\nbus");
+    fs::write(&file, &src)?;
+    let store = CollaborationStore::open(dir.path())?;
+    let edit = record(
+        dir.path(),
+        &store,
+        vec![param("lead_trk", "gain_db", -6., -12.)],
+    )?;
+    let impact = store.review_param(&edit)?.unwrap();
+    assert_eq!(impact.controls.len(), 3);
+    let mut linked = with_scope(&edit, ParamScope::Linked(impact));
+    let error = store.review_param(&linked).unwrap_err();
+    assert!(matches!(
+        store_error(&error),
+        StoreError::Param {
+            source: LensEditError::Guard(LensError::SharedOwnerConflict { .. }),
+            ..
+        }
+    ));
+    linked.acknowledged_shared_buses.push("band_bus".into());
+    assert!(store.review_param(&linked)?.is_none());
+    assert_eq!(fs::read_to_string(file)?, src);
+    Ok(())
+}
+
+#[test]
+fn simultaneous_approved_edits_publish_only_one_mix() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let file = root.join("piece.mz");
+    fs::write(&file, linked_piece())?;
+    let store = CollaborationStore::open(root)?;
+    let barrier = std::sync::Barrier::new(2);
+    let mut ids = Vec::new();
+    for to in [-9., -12.] {
+        let edit = record(root, &store, vec![param("lead_trk", "gain_db", -6., to)])?;
+        let linked = with_scope(
+            &edit,
+            ParamScope::Linked(store.review_param(&edit)?.unwrap()),
+        );
+        store.stage_change(&linked)?;
+        ids.push(linked.ulid);
+    }
+    let results = std::thread::scope(|scope| {
+        let run = |i: usize| {
+            let other = CollaborationStore::open(root).unwrap();
+            barrier.wait();
+            other.apply_staged_change(&ids[i], i as u64, None)
+        };
+        let first = scope.spawn(move || run(0));
+        let next = run(1);
+        [first.join().unwrap(), next]
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(store.revision()?, 1);
+    assert_eq!(store.list_pending_changes()?.len(), 1);
+    let level = if results[0].is_ok() { "-9dB" } else { "-12dB" };
+    assert_eq!(
+        fs::read_to_string(file)?,
+        linked_piece().replace("-6dB", level)
+    );
     Ok(())
 }

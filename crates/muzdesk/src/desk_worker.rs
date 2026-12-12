@@ -72,6 +72,7 @@ pub enum DeskCommand {
     /// the value the source on disk has now. `held` is the pending record the desk's card
     /// holds for the control. A move back to the source value withdraws the pending record.
     StageParam {
+        embedded: Option<Box<CompiledWorkspace>>,
         record: Box<ChangeRecord>,
         held: Option<String>,
     },
@@ -135,6 +136,11 @@ pub struct ApplyOutcome {
 /// One result of a command.
 #[derive(Debug)]
 pub enum DeskReply {
+    Review(Box<ScopeReview>),
+    Refused {
+        record: Box<ChangeRecord>,
+        error: String,
+    },
     Staged {
         record: Box<ChangeRecord>,
         /// The card record the new one supersedes, when the desk held one.
@@ -276,7 +282,11 @@ impl DeskWorkerCore {
                 self.daemon_config = config;
                 Vec::new()
             }
-            DeskCommand::StageParam { record, held } => self.stage_param(*record, held, progress),
+            DeskCommand::StageParam {
+                record,
+                held,
+                embedded,
+            } => self.stage_param(*record, held, embedded, progress),
             DeskCommand::StageRecord { record } => vec![self.stage_record(*record, None)],
             DeskCommand::Withdraw { ulid, control } => vec![self.withdraw(ulid, control)],
             DeskCommand::Apply {
@@ -403,6 +413,7 @@ impl DeskWorkerCore {
         &mut self,
         mut record: ChangeRecord,
         held: Option<String>,
+        embedded: Option<Box<CompiledWorkspace>>,
         progress: &mut dyn FnMut(String),
     ) -> Vec<DeskReply> {
         let Some(ChangeMutation::Param(op)) = record.mutations.first().cloned() else {
@@ -445,7 +456,33 @@ impl DeskWorkerCore {
                 Err(e) => self.store_failed("Discard edit failed", &e),
             });
         } else {
-            replies.push(self.stage_record(record, held));
+            let review = review_scope(&record, |candidate| {
+                if let Some(ws) = embedded.as_deref() {
+                    return match muz_score::apply_change_to_workspace_checked(
+                        &mut ws.clone(),
+                        candidate,
+                    ) {
+                        Ok(_) => Ok(None),
+                        Err(muz_score::LensEditError::ScopeRequired(impact)) => Ok(Some(impact)),
+                        Err(error) => anyhow::bail!("{error}"),
+                    };
+                }
+                let root = self
+                    .project_root
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("Missing source"))?;
+                let mut candidate = candidate.clone();
+                candidate.target_file = self.store_target_file(root);
+                self.open_store(root)?.review_param(&candidate)
+            });
+            replies.push(match review {
+                Ok(Some(review)) => DeskReply::Review(review),
+                Ok(None) => self.stage_record(record, held),
+                Err(error) => DeskReply::Refused {
+                    record: Box::new(record),
+                    error: error.to_string(),
+                },
+            });
         }
         // After the staged result, so the desk holds the new card when the refreshed
         // source arrives and keeps that control at the staged value.
@@ -902,4 +939,32 @@ impl DeskWorker {
                 .map_err(|_| "the desk worker has stopped".to_owned()),
         }
     }
+}
+
+/// A choice held by the UI. The worker has already tried the local rewrite.
+#[derive(Debug, Clone)]
+pub struct ScopeReview {
+    pub record: ChangeRecord,
+    pub impact: Box<muz_proto::ParamImpact>,
+    pub local_error: Option<String>,
+}
+
+fn review_scope(
+    record: &ChangeRecord,
+    review: impl Fn(&ChangeRecord) -> anyhow::Result<Option<Box<muz_proto::ParamImpact>>>,
+) -> anyhow::Result<Option<Box<ScopeReview>>> {
+    let Some(impact) = review(record)? else {
+        return Ok(None);
+    };
+    let mut local = record.clone();
+    let ChangeMutation::Param(op) = &mut local.mutations[0] else {
+        unreachable!()
+    };
+    op.scope = Some(muz_proto::ParamScope::Local);
+    let local_error = review(&local).err().map(|error| error.to_string());
+    Ok(Some(Box::new(ScopeReview {
+        record: record.clone(),
+        impact,
+        local_error,
+    })))
 }

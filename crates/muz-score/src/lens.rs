@@ -11,9 +11,11 @@
 //!   previews. The boundary policy, the control-owner guard and the `Opaque` semantic-hash
 //!   precondition are evaluated against the compiled workspace at apply time.
 
+mod impact;
 pub(crate) mod origins;
 use crate::eval::resolve_param_idx;
 use crate::{CompiledWorkspace, PartScore, check_control_edit_scope};
+pub use impact::verify_param_scope;
 use muz_proto::{
     ChangeMutation, ChangeRecord, ParamOverrideOp, ScoreOverrideMode, ScoreOverrideOp,
     SketchCoordinateSpace, SketchNoteAtom,
@@ -47,6 +49,9 @@ pub struct LensPutResult {
 /// which node, parameter, part or note was wrong.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LensEditError {
+    ScopeRequired(Box<muz_proto::ParamImpact>),
+    ScopeChanged(Box<muz_proto::ParamImpact>),
+    ChangedControlSet,
     /// No track, bus, patch or `let` with this name is declared in the file.
     NodeNotFound {
         node: String,
@@ -202,6 +207,17 @@ impl fmt::Display for LensEditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let list = |xs: &[String]| xs.join(", ");
         match self {
+            Self::ScopeRequired(impact) => {
+                write!(f, "Choose which linked controls to edit.\n{impact}")
+            }
+            Self::ScopeChanged(impact) => write!(
+                f,
+                "The linked controls changed. Review the edit again.\n{impact}"
+            ),
+            Self::ChangedControlSet => write!(
+                f,
+                "This edit changes the set of controls. Edit the source directly."
+            ),
             Self::NodeNotFound { node } => {
                 write!(f, "no track, bus, patch, or `let` named `{node}`")
             }
@@ -972,7 +988,11 @@ impl ParamCtx<'_> {
         let literal = referenced_value(self.file, expr)
             .filter(|e| literal_number(e).is_some())
             .ok_or_else(|| self.not_literal(expr.span))?;
-        self.replace_literal(literal, current)
+        let mut splice = self.replace_literal(literal, current)?;
+        if matches!(self.op.scope, Some(muz_proto::ParamScope::Local)) {
+            splice.span = expr.span;
+        }
+        Ok(splice)
     }
 
     fn not_insertable(&self, span: Option<ByteSpan>) -> LensEditError {
@@ -1115,6 +1135,40 @@ impl ParamCtx<'_> {
             .controls
             .get(&idx)
             .ok_or_else(|| self.not_insertable(Some(dev.expr.span)))?;
+        if matches!(self.op.scope, Some(muz_proto::ParamScope::Local)) && !self.readback {
+            // Detach a local argument from the literal that supplied it.
+            // For a named device (including a shared default), put an
+            // override on this occurrence only, outside any ID adapter.
+            if let ParamSite::Literal { number, unit, .. } = control.site
+                && let Some(arg) = control.argument
+                && arg.start >= origin.binding.start
+                && arg.end <= origin.binding.end
+            {
+                return self.write_number(
+                    arg,
+                    number,
+                    unit,
+                    control.domain,
+                    Some(current),
+                    origin.tempo,
+                );
+            }
+            if matches!(
+                control.site,
+                ParamSite::Literal { .. } | ParamSite::Default { .. }
+            ) {
+                self.stale(current)?;
+                return Ok(insert_at(
+                    origin.binding.end,
+                    format!(
+                        ".with({} = {}{})",
+                        pspec.id,
+                        trim_float(self.op.to_value),
+                        control.domain.storage.suffix()
+                    ),
+                ));
+            }
+        }
         match &control.site {
             ParamSite::Literal { span, number, unit } => self.write_number(
                 *span,
@@ -2017,15 +2071,25 @@ pub fn apply_change_to_workspace_checked(
             .unwrap_or_default();
         let res =
             apply_mutation_checked(&current, &src, mutation, &change.acknowledged_shared_buses)?;
-        current = recompile_with_sources(
+        let next = recompile_with_sources(
             &mut session,
             ws,
             &edited_with(&edited, &file, &res.updated_source),
         )
         .map_err(|diagnostics| LensEditError::Recompile { diagnostics })?;
         if let ChangeMutation::Param(op) = mutation {
-            verify_param_written(&current, &res.updated_source, op)?;
+            verify_param_written(&next, &res.updated_source, op)?;
+            verify_param_scope(
+                &current.topology,
+                &next.topology,
+                file.strip_prefix(&ws.root_dir).unwrap_or(&file),
+                &src,
+                &res.updated_source,
+                op,
+                &change.acknowledged_shared_buses,
+            )?;
         }
+        current = next;
         edited.insert(file, res.updated_source.clone());
         results.push(res);
     }

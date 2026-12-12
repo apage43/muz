@@ -34,6 +34,7 @@ fn fader(
         store.base_digest(Some(target))?,
         "fader",
         vec![ChangeMutation::Param(ParamOverrideOp {
+            scope: None,
             node_path: node.into(),
             param: ParamIdx(0),
             param_id: "gain_db".into(),

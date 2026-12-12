@@ -85,6 +85,12 @@ pub(crate) struct StageCmd {
     /// Edit this bus even though more than one track feeds it (repeatable)
     #[arg(long = "acknowledge-bus")]
     acknowledge_bus: Vec<String>,
+    /// Give just this track, bus or device a literal value
+    #[arg(long, conflicts_with = "linked")]
+    local: bool,
+    /// Approve the exact linked controls shown by the previous stage attempt
+    #[arg(long, value_name = "REVIEW_ID")]
+    linked: Option<String>,
 }
 
 /// `mz apply` arguments.
@@ -120,13 +126,21 @@ pub(crate) fn run_stage_cmd(cmd: StageCmd) -> Result<()> {
     let root = resolve_collab_root(Some(&cmd.path))?;
     let target_file = collab_target_file(&cmd.path);
     let op = ParamOverrideOp {
+        scope: cmd.local.then_some(muz_proto::ParamScope::Local),
         node_path: cmd.node,
         param: ParamIdx(cmd.param_idx),
         param_id: cmd.param,
         from_value: cmd.from,
         to_value: cmd.to,
     };
-    let out = run_stage_param(&root, cmd.summary, op, target_file, cmd.acknowledge_bus)?;
+    let out = run_stage_param(
+        &root,
+        cmd.summary,
+        op,
+        target_file,
+        cmd.acknowledge_bus,
+        cmd.linked.as_deref(),
+    )?;
     println!("{out}");
     Ok(())
 }
@@ -367,11 +381,12 @@ pub fn run_stage_param(
     op: ParamOverrideOp,
     target_file: Option<String>,
     acknowledged_shared_buses: Vec<String>,
+    linked: Option<&str>,
 ) -> Result<String> {
     let store = CollaborationStore::open(root)?;
     let rev = store.revision()?;
     let digest = store.base_digest(target_file.as_deref())?;
-    let change = ChangeRecord {
+    let mut change = ChangeRecord {
         ulid: generate_ulid(),
         base_revision: rev,
         base_tree_digest: digest,
@@ -380,13 +395,25 @@ pub fn run_stage_param(
         acknowledged_shared_buses,
         mutations: vec![ChangeMutation::Param(op)],
     };
-    if let Some((_, why)) = store
-        .preview_changes(std::slice::from_ref(&change))?
-        .failures
-        .into_iter()
-        .next()
-    {
-        bail!("{why}");
+    if let Some(impact) = store.review_param(&change)? {
+        use sha2::{Digest, Sha256};
+        let key = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(&impact, &change.mutations))?)
+        );
+        let id = &key[..16];
+        if linked != Some(id) {
+            bail!(
+                "This binding moves several controls.\n{impact}\nUse --local for this control alone where possible, or --linked {id} to approve all listed changes."
+            );
+        }
+        let ChangeMutation::Param(op) = &mut change.mutations[0] else {
+            unreachable!()
+        };
+        op.scope = Some(muz_proto::ParamScope::Linked(impact));
+        store.review_param(&change)?;
+    } else if linked.is_some() {
+        bail!("This edit no longer has the reviewed linked scope. Review the source again.");
     }
     store.stage_change(&change)?;
     Ok(format!("staged change {}", change.ulid))

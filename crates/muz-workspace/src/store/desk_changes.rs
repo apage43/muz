@@ -22,6 +22,23 @@ impl CollaborationStore {
         }
     }
 
+    /// Resolve a gesture before staging. Unapproved multi-control changes
+    /// return their exact proposed scope so a caller can offer a choice.
+    pub fn review_param(&self, change: &ChangeRecord) -> Result<Option<Box<ParamImpact>>> {
+        let _lock = self.lock()?;
+        let files = tree(&self.root)?;
+        match self.resolve(&files, change) {
+            Ok(_) => Ok(None),
+            Err(error) => match error.downcast_ref::<StoreError>() {
+                Some(StoreError::Param {
+                    source: LensEditError::ScopeRequired(impact),
+                    ..
+                }) => Ok(Some(impact.clone())),
+                _ => Err(error),
+            },
+        }
+    }
+
     /// The source files `changes` would produce, applied in order to an in-memory copy of
     /// the current tree through the same anchor resolution `apply_staged_change` uses.
     /// Nothing is written and the revision does not move. A record that cannot be applied
@@ -79,6 +96,7 @@ mod D_desk_store_tests {
             base_tree_digest: crate::compute_mz_tree_digest(root).unwrap(),
             summary: String::new(),
             mutations: vec![ChangeMutation::Param(ParamOverrideOp {
+                scope: None,
                 node_path: "level".into(),
                 param: ParamIdx(0),
                 param_id: "level".into(),
@@ -179,6 +197,7 @@ mod D_desk_store_tests {
         let first = record(root, 0.5);
         let mut missing = record(root, 0.4);
         missing.mutations = vec![ChangeMutation::Param(ParamOverrideOp {
+            scope: None,
             node_path: "nowhere".into(),
             param: ParamIdx(0),
             param_id: "nowhere".into(),
@@ -187,6 +206,7 @@ mod D_desk_store_tests {
         })];
         let mut other = record(root, 0.3);
         other.mutations = vec![ChangeMutation::Param(ParamOverrideOp {
+            scope: None,
             node_path: "other".into(),
             param: ParamIdx(0),
             param_id: "other".into(),

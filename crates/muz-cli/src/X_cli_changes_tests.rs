@@ -25,6 +25,7 @@ track bass_trk = bass -> synth.studio() -> master @ -8dB
 
 fn op(node: &str, param: &str, from: f32, to: f32) -> ParamOverrideOp {
     ParamOverrideOp {
+        scope: None,
         node_path: node.into(),
         param: ParamIdx(0),
         param_id: param.into(),
@@ -40,6 +41,7 @@ fn stage(root: &Path, op: ParamOverrideOp) -> String {
         op,
         Some("p.mz".into()),
         Vec::new(),
+        None,
     )
     .unwrap();
     out.strip_prefix("staged change ").unwrap().to_owned()
@@ -146,6 +148,7 @@ fn X_cli_a_stage_refusal_for_a_directory_names_the_project() {
         op("lead_trk.studio", "cutoff", 900.0, -100.0),
         Some(".".into()),
         Vec::new(),
+        None,
     )
     .unwrap_err()
     .to_string();
@@ -314,6 +317,7 @@ fn X_cli_a_record_staged_on_the_whole_project_names_no_file() {
         op("bass_trk", "gain_db", -8.0, -9.0),
         Some(".".into()),
         Vec::new(),
+        None,
     )
     .unwrap();
     let id = out.strip_prefix("staged change ").unwrap();
@@ -338,4 +342,45 @@ fn X_cli_a_rebase_conflict_reads_its_reason_once() {
         .find(|l| l.trim_start().starts_with(&format!("{clash}: ")))
         .unwrap_or_else(|| panic!("{report}"));
     assert_eq!(line.matches("staged from -8").count(), 1, "{line}");
+}
+
+#[test]
+fn stage_reviews_the_actual_linked_controls_before_accepting_a_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("p.mz");
+    let src = PIECE
+        .replace("track lead_trk", "let shared = -3dB\ntrack lead_trk")
+        .replace("@ -3dB", "@ shared")
+        .replace("@ -8dB", "@ shared");
+    std::fs::write(&file, &src).unwrap();
+    let run = |to, id| {
+        crate::cli_collab::run_stage_param(
+            dir.path(),
+            "mix".into(),
+            op("lead_trk", "gain_db", -3., to),
+            Some("p.mz".into()),
+            vec![],
+            id,
+        )
+    };
+    let msg = run(-6., None).unwrap_err().to_string();
+    assert!(
+        msg.contains("bass_trk.gain_db") && msg.contains("lead_trk.gain_db"),
+        "{msg}"
+    );
+    let token = msg
+        .split("--linked ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert!(run(-9., Some(token)).is_err());
+    let staged = run(-6., Some(token)).unwrap();
+    crate::cli_collab::run_apply(dir.path(), staged.strip_prefix("staged change ").unwrap())
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(file).unwrap(),
+        src.replace("shared = -3dB", "shared = -6dB")
+    );
 }

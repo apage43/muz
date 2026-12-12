@@ -81,7 +81,17 @@ In **Review**, choose a pair, then press Space to play. The two slots always use
 
 **Try ABX** tests whether you can tell the pair apart. Switch between A, B and X at the same playback position. After playing X, guess its identity or use **Reveal X** to skip the guess. **New trial** draws X again. The guess stays local and leaves your preference vote alone.
 
-Live audition in `mz desk`, offline A/B renders, and `mz apply <ulid>` all evaluate the exact same `ChangeRecord` through the compiler pipeline. A repeated move on one control stages a new record and marks the previous one superseded; moving a control back to its source value or clicking Discard withdraws the pending record into `changes/discarded/`. From the CLI, `mz stage` validates anchors, `--from` values, and `--acknowledge-bus` before writing; `mz changes list [--all]` inspects records and tree freshness; `mz changes rebase` re-stages stale records; `mz changes discard <ulid>` withdraws one; and `mz apply <ulid>` commits it. `mz desk` rescans `.muzdesk/` on a background thread and keeps one `CompileSession` per piece.
+### When a level is shared
+
+Suppose two tracks use `@ level` and the score says `let level = -6dB`. As you drag the first fader you hear that track move. On release Desk checks which controls would change if it edited the score. While you decide, the mix returns to its previous settings.
+
+- **Only this control** writes a literal on the first track, such as `@ -12dB`. The second track keeps following `level`. Desk offers this choice only when it can verify the local edit.
+- **Change all** edits the definition. Check each row before accepting. A control set to `level - 1dB` would move from −7 to −13 dB. A bus that only carries the louder or quieter signal has no control change of its own.
+- **Cancel** or Escape leaves the pending mix alone.
+
+The first `mz stage` attempt prints the source line and the linked controls. Repeat the command with `--local` or add the printed `--linked <review-id>`. A shared bus still requires `--acknowledge-bus <bus>`. Apply and rebase check the list and values again. If someone connects a third track to the level, review the new list before staging another edit.
+
+Desk audition, offline A/B renders and `mz apply` evaluate the same stored edit. Repeating a move on one control supersedes the previous record. Returning to its source value or choosing Discard moves the pending record to `changes/discarded/`. Use `mz changes list --all` to see the history, `mz changes rebase` to update stale edits and `mz changes discard <ulid>` to withdraw one.
 
 ---
 

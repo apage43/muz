@@ -26,6 +26,7 @@ fn apply_fader(root: &Path) -> Result<(CollaborationStore, ChangeRecord, Result<
         compute_mz_tree_digest(root)?,
         "test",
         vec![ChangeMutation::Param(ParamOverrideOp {
+            scope: None,
             node_path: "lead_trk".into(),
             param: ParamIdx(0),
             param_id: "gain_db".into(),
@@ -92,6 +93,7 @@ fn W_desk_apply_keeps_the_mode_of_the_replaced_source() -> Result<()> {
         compute_mz_tree_digest(root)?,
         "test",
         vec![ChangeMutation::Param(ParamOverrideOp {
+            scope: None,
             node_path: "lead_trk".into(),
             param: ParamIdx(0),
             param_id: "gain_db".into(),

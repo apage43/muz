@@ -24,11 +24,54 @@ pub enum ScoreOverrideMode {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ParamOverrideOp {
+    /// Unscoped records can only move the targeted control. Local overrides
+    /// detach its reference. Linked edits pin the entire evaluated change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ParamScope>,
     pub node_path: String,
     pub param: ParamIdx,
     pub param_id: String,
     pub from_value: f32,
     pub to_value: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ParamScope {
+    Local,
+    Linked(Box<ParamImpact>),
+}
+
+/// One source edit and the controls it moves, ordered by path and parameter.
+/// Downstream signals that pass through a control are not additional edits.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ParamImpact {
+    pub file: String,
+    pub source: String,
+    pub controls: Vec<ControlChange>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ControlChange {
+    pub node_path: String,
+    pub param_id: String,
+    pub device_type: String,
+    pub param: ParamIdx,
+    pub from_value: f32,
+    pub to_value: f32,
+}
+
+impl std::fmt::Display for ParamImpact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} · {}", self.file, self.source)?;
+        for c in &self.controls {
+            write!(
+                f,
+                "\n  {}.{}  {} → {}",
+                c.node_path, c.param_id, c.from_value, c.to_value
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -91,6 +134,31 @@ pub struct ChangeRecord {
 }
 
 impl ChangeRecord {
+    /// Values the mixer must reconcile, including indirect consumers of
+    /// a linked binding. Only the original mutation is ever written.
+    pub fn affected_controls(&self) -> impl Iterator<Item = ParamOverrideOp> + '_ {
+        self.mutations.iter().flat_map(|mutation| {
+            let ChangeMutation::Param(op) = mutation else {
+                return Vec::new();
+            };
+            match &op.scope {
+                Some(ParamScope::Linked(impact)) => impact
+                    .controls
+                    .iter()
+                    .map(|c| ParamOverrideOp {
+                        scope: None,
+                        node_path: c.node_path.clone(),
+                        param: c.param,
+                        param_id: c.param_id.clone(),
+                        from_value: c.from_value,
+                        to_value: c.to_value,
+                    })
+                    .collect(),
+                _ => vec![op.clone()],
+            }
+        })
+    }
+
     /// A record with no target file and no shared-bus acknowledgements.
     pub fn new(
         ulid: impl Into<String>,
@@ -688,6 +756,7 @@ mod D_store_lens_proto {
             "abc",
             "raise",
             vec![ChangeMutation::Param(ParamOverrideOp {
+                scope: None,
                 node_path: "pad_trk".into(),
                 param: ParamIdx(0),
                 param_id: "gain_db".into(),

@@ -188,6 +188,7 @@ impl Fixture {
             base_tree_digest: compute_mz_tree_digest(&self.root)?,
             summary: String::new(),
             mutations: vec![ChangeMutation::Param(ParamOverrideOp {
+                scope: None,
                 node_path: "a".into(),
                 param: ParamIdx(0),
                 param_id: "a".into(),

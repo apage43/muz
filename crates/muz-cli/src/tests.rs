@@ -1351,6 +1351,7 @@ bus band = [fx.comp(ratio = 2)] -> master @ -1dB\n",
         .is_ok()
     );
     let op = |node: &str, param: &str, from: f32, to: f32| ParamOverrideOp {
+        scope: None,
         node_path: node.into(),
         param: ParamIdx(0),
         param_id: param.into(),
@@ -1359,8 +1360,9 @@ bus band = [fx.comp(ratio = 2)] -> master @ -1dB\n",
     };
     let target = collab_target_file(&piece);
     assert_eq!(target.as_deref(), Some("piece.mz"));
-    let stage =
-        |op, ack: Vec<String>| run_stage_param(tmp.path(), "s".into(), op, target.clone(), ack);
+    let stage = |op, ack: Vec<String>| {
+        run_stage_param(tmp.path(), "s".into(), op, target.clone(), ack, None)
+    };
     // Unknown device, stale source value and an unacknowledged shared bus are refused now.
     let err = stage(op("lead_trk.nowhere", "ratio", 2.0, 3.0), vec![]).unwrap_err();
     assert!(err.to_string().starts_with("store.param_anchor"), "{err:#}");

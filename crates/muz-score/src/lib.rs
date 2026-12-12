@@ -583,6 +583,7 @@ track lead_trk = lead -> synth.studio(cutoff = 1.8kHz) -> [amp.crunch(gain = 42%
 
         // 1. Iso CST splice preserves comments and rejects SharedBus conflict
         let param_op = ParamOverrideOp {
+            scope: None,
             node_path: "lead_trk.amp".into(),
             param: ParamIdx(0),
             param_id: "gain".into(),
@@ -1692,6 +1693,7 @@ track f = p -> synth.studio() -> master
     fn parameter_override_edits_the_literal_a_fader_reference_names() {
         let src = "let levels = { lead: -6dB }\ntrack a = p -> synth.studio() -> master @ levels.lead, pan = 0.2\n";
         let op = ParamOverrideOp {
+            scope: None,
             node_path: "a".into(),
             param: ParamIdx(0),
             param_id: "gain".into(),

@@ -309,6 +309,7 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
         target_file: None,
         acknowledged_shared_buses: Vec::new(),
         mutations: vec![ChangeMutation::Param(ParamOverrideOp {
+            scope: None,
             node_path: "gtr.amp".into(),
             param: ParamIdx(0),
             param_id: "gain".into(),

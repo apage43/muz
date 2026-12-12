@@ -281,6 +281,7 @@ fn D_desk_scanner_rereads_promptly_after_a_scan_that_raced_a_local_mutation() {
         base_tree_digest: muz_workspace::compute_mz_tree_digest(tmp.path()).unwrap(),
         summary: String::new(),
         mutations: vec![ChangeMutation::Param(ParamOverrideOp {
+            scope: None,
             node_path: "x".into(),
             param: ParamIdx(0),
             param_id: "x".into(),

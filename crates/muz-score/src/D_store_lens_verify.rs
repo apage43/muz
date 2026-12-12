@@ -17,6 +17,7 @@ fn ws(src: &str) -> CompiledWorkspace {
 
 fn param(node: &str, id: &str, from: f32, to: f32) -> ParamOverrideOp {
     ParamOverrideOp {
+        scope: None,
         node_path: node.into(),
         param: ParamIdx(0),
         param_id: id.into(),

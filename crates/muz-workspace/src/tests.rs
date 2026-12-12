@@ -7,6 +7,7 @@ use tempfile::tempdir;
 
 fn param(node: &str) -> ChangeMutation {
     ChangeMutation::Param(ParamOverrideOp {
+        scope: None,
         node_path: node.into(),
         param: ParamIdx(0),
         param_id: node.into(),
@@ -364,6 +365,7 @@ fn unresolved_second_mutation_preserves_entire_tree() -> Result<()> {
         vec![
             param("a"),
             ChangeMutation::Param(ParamOverrideOp {
+                scope: None,
                 node_path: "tr.amp".into(),
                 param: ParamIdx(0),
                 param_id: "gain".into(),

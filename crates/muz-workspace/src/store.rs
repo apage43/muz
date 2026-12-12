@@ -1309,15 +1309,25 @@ impl CollaborationStore {
         compile(sessions.entry(rel.to_owned()).or_default())
     }
 
-    // Store errors come back on the cold apply path; boxing a variant would make
-    // matching on them awkward for no gain.
-    #[allow(clippy::result_large_err)]
-    fn compile_entry(&self, rel: &Path) -> Result<CompiledWorkspace, StoreError> {
-        self.with_session(rel, |session| session.compile_target(&self.root.join(rel)))
+    /// Refuse to mix an anchor from the locked tree with newer compiler inputs.
+    fn compile_entry(&self, rel: &Path, files: &[(PathBuf, Vec<u8>)]) -> Result<CompiledWorkspace> {
+        let ws = self
+            .with_session(rel, |session| session.compile_target(&self.root.join(rel)))
             .map_err(|diagnostics| StoreError::BaseDoesNotCompile {
                 file: rel.to_owned(),
                 diagnostics,
-            })
+            })?;
+        for (path, src) in &ws.sources {
+            if let Ok(relative) = path.strip_prefix(&self.root) {
+                ensure!(
+                    files
+                        .iter()
+                        .any(|(file, data)| file == relative && data == src.as_bytes()),
+                    FenceError::DirtySourceTreeMismatch
+                );
+            }
+        }
+        Ok(ws)
     }
 
     /// `base` (compiled from entry `rel`) with `edits` in place of the files they name.
@@ -1454,7 +1464,7 @@ impl CollaborationStore {
                 let only_tracks = parsed.file.items.iter().all(|item| match item {
                     Item::Bus(d) => d.name.name != anchor,
                     Item::Patch(d) => d.name.name != anchor,
-                    Item::Let(d) => d.name.name != anchor,
+                    Item::Let(_) => false, // A literal here may feed another file or a shared bus.
                     _ => true,
                 });
                 let clean = !parsed
@@ -1498,7 +1508,7 @@ impl CollaborationStore {
         let candidates: Vec<&PathBuf> = match (narrowed, target) {
             (Some(narrowed), _) => narrowed.iter().collect(),
             (None, Some(rel)) => {
-                let ws = self.compile_entry(rel)?;
+                let ws = self.compile_entry(rel, files)?;
                 let loaded: Vec<&PathBuf> = files
                     .iter()
                     .map(|(p, _)| p)
@@ -1518,6 +1528,7 @@ impl CollaborationStore {
             files.iter().map(|(p, d)| (p, d.as_slice())).collect();
         // (mutation, file, compile entry) of each parameter edit, read back after all edits.
         let mut written: Vec<(&ParamOverrideOp, PathBuf, PathBuf)> = Vec::new();
+        let mut last_compile = None;
         for mutation in &change.mutations {
             let anchor = match mutation {
                 ChangeMutation::Param(op) => {
@@ -1572,7 +1583,7 @@ impl CollaborationStore {
                 None => self.entry_for(target, &file, mutation),
             };
             if !contexts.contains_key(&entry) {
-                let ws = self.compile_entry(&entry)?;
+                let ws = self.compile_entry(&entry, files)?;
                 contexts.insert(entry.clone(), ws);
             }
             let base = &contexts[&entry];
@@ -1611,20 +1622,44 @@ impl CollaborationStore {
                     source,
                 },
             })?;
+            edits.insert(file.clone(), res.updated_source);
+            last_compile = None;
             if let ChangeMutation::Param(op) = mutation {
+                let next = self.recompile_entry(&entry, base, &edits)?;
+                let check = || {
+                    muz_score::verify_param_written(&next, &edits[&file], op)?;
+                    muz_score::lens::verify_param_scope(
+                        &ws.topology,
+                        &next.topology,
+                        &file,
+                        &src,
+                        &edits[&file],
+                        op,
+                        &change.acknowledged_shared_buses,
+                    )
+                };
+                check().map_err(|source| StoreError::Param {
+                    file: file.clone(),
+                    node: op.node_path.clone(),
+                    param: op.param_id.clone(),
+                    source,
+                })?;
+                last_compile = Some((entry.clone(), next));
                 // A later edit of the same parameter replaces this one's value.
                 written.retain(|(o, f, _)| {
                     !(f == &file && o.node_path == op.node_path && o.param_id == op.param_id)
                 });
                 written.push((op, file.clone(), entry.clone()));
             }
-            edits.insert(file, res.updated_source);
         }
         // The edited project must still compile in every context it was resolved in, and every
         // edited parameter must compile to the value the record asks for.
         let mut edited_contexts = BTreeMap::new();
         for (entry, base) in &contexts {
-            let ws = self.recompile_entry(entry, base, &edits)?;
+            let ws = match last_compile.take_if(|(key, _)| key == entry) {
+                Some((_, ws)) => ws,
+                None => self.recompile_entry(entry, base, &edits)?,
+            };
             edited_contexts.insert(entry.clone(), ws);
         }
         for (op, file, entry) in written {

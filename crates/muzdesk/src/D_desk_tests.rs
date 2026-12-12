@@ -326,14 +326,27 @@ fn D_desk_apply_all_reports_an_unappliable_edit_and_still_applies_the_rest() {
     let (mut st, _) = open_mix_piece(tmp.path());
 
     // No device or argument of this name exists in the source, so this record cannot anchor.
-    st.stage_or_coalesce_param_override(
-        "bass_trk.no_such_device".into(),
-        ParamIdx(0),
-        "no_such_param".into(),
-        0.0,
-        1.0,
-        "1".into(),
+    // Load a malformed external record. A new Desk gesture now fails preflight.
+    let root = tmp.path();
+    let store = muz_workspace::CollaborationStore::open(root).unwrap();
+    let record = muz_proto::ChangeRecord::new(
+        muz_workspace::generate_ulid(),
+        store.revision().unwrap(),
+        store.base_digest(None).unwrap(),
+        "stale control",
+        vec![muz_proto::ChangeMutation::Param(
+            muz_proto::ParamOverrideOp {
+                scope: None,
+                node_path: "bass_trk.no_such_device".into(),
+                param: ParamIdx(0),
+                param_id: "no_such_param".into(),
+                from_value: 0.,
+                to_value: 1.,
+            },
+        )],
     );
+    store.stage_change(&record).unwrap();
+    st.reload_collaboration_from_disk(root);
     let mut wanted = Vec::new();
     for (node, norm) in [("bass_trk.comp", 0.25), ("band.comp", 0.75)] {
         let (si, pi) = knob(&st, node, "ratio");
@@ -536,6 +549,7 @@ fn D_desk_poll_ingests_background_scans_without_reading_the_disk_itself() {
         base_tree_digest: muz_workspace::compute_mz_tree_digest(tmp.path()).unwrap(),
         summary: "band.comp ratio".into(),
         mutations: vec![ChangeMutation::Param(ParamOverrideOp {
+            scope: None,
             node_path: "band.comp".into(),
             param: ParamIdx(1),
             param_id: "ratio".into(),
@@ -722,4 +736,68 @@ fn D_desk_check_render_fails_when_the_render_path_fails() {
     assert!(text.contains("scene `mix-view`"), "{text}");
     assert!(text.contains("adapter unavailable"), "{text}");
     assert!(!out.exists(), "no image is left behind");
+}
+
+#[test]
+fn linked_gesture_previews_coalesces_and_applies_the_reviewed_mix() {
+    for linked in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("piece.mz");
+        let src = MIX_PIECE
+            .replace("track bass_trk", "let level = -6dB\ntrack bass_trk")
+            .replace("@ -3.0dB", "@ level")
+            .replace("@ -6.0dB", "@ level");
+        std::fs::write(&file, &src).unwrap();
+        let mut st = DeskState::load_project_dir(&file, true);
+        let left = strip(&st, "bass_trk");
+        let right = strip(&st, "pad_trk");
+        st.set_strip_gain_db(left, -9., true);
+        assert!(pending(tmp.path()).is_empty());
+        let review = st.scope_reviews.front().expect("scope prompt");
+        assert_eq!(review.impact.controls.len(), 2);
+        assert_eq!(review.impact.source, "let level = -6dB");
+        assert!(review.local_error.is_none());
+        assert!(st.handle_escape_step());
+        assert_eq!(st.strips[left].gain_db, -6.);
+        for gain in [-9., -12.] {
+            st.set_strip_gain_db(left, gain, true);
+            st.choose_scope(Some(linked));
+            assert_eq!(st.changes.len(), 1, "{:?}", st.error_banner);
+            assert_eq!(pending(tmp.path()).len(), 1);
+            assert_eq!(st.strips[left].gain_db, gain);
+            assert_eq!(st.strips[right].gain_db, if linked { gain } else { -6. });
+        }
+        let records = pending(tmp.path());
+        let bounce =
+            crate::audition::evaluate_changes(&st.workspace, &records, st.project_root.as_deref())
+                .unwrap();
+        assert!(bounce.failures.is_empty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), src);
+        st.apply_change_card(0).unwrap();
+        let applied = muz_score::compile_target(&file).unwrap();
+        assert_eq!(applied.topology, bounce.workspace.topology);
+        assert_eq!(applied.topology.tracks[0].send_gain_db, -12.);
+        assert_eq!(
+            applied.topology.tracks[1].send_gain_db,
+            if linked { -12. } else { -6. }
+        );
+    }
+}
+
+#[test]
+fn a_computed_fader_is_restored_and_explained_before_staging() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("piece.mz");
+    std::fs::write(&file, MIX_PIECE.replace("@ -3.0dB", "@ -2dB - 1dB")).unwrap();
+    let mut st = DeskState::load_project_dir(&file, true);
+    let i = strip(&st, "bass_trk");
+    st.set_strip_gain_db(i, -12., true);
+    assert!(pending(tmp.path()).is_empty());
+    assert_eq!(st.strips[i].gain_db, -3.);
+    assert!(
+        st.error_banner
+            .as_deref()
+            .unwrap()
+            .contains("expression at bytes")
+    );
 }

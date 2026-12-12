@@ -205,6 +205,9 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
     if s.shell.show_shortcuts_popup {
         root = root.child(shortcuts_overlay());
     }
+    if let Some(review) = s.scope_reviews.front() {
+        root = root.child(scope_overlay(review));
+    }
     root
 }
 
@@ -2868,5 +2871,82 @@ fn shortcuts_overlay() -> El {
                             .on_press(|st: &mut DeskState| st.shell.show_shortcuts_popup = false),
                     ),
                 ),
+        )
+}
+
+fn scope_overlay(review: &crate::desk_worker::ScopeReview) -> El {
+    let impact = &review.impact;
+    let mut controls = col().w_full().gap(6.0);
+    for c in &impact.controls {
+        controls = controls.child(
+            row()
+                .w_full()
+                .justify_between()
+                .gap(12.0)
+                .child(control_mono(
+                    format!("{}.{}", c.node_path, c.param_id),
+                    theme::text(),
+                ))
+                .child(control_mono(
+                    format!("{} → {}", c.from_value, c.to_value),
+                    theme::accent(),
+                )),
+        );
+    }
+    let mut actions = row().w_full().justify_end().gap(8.0).child(
+        button("scope-cancel", "Cancel", "Leave the pending mix unchanged")
+            .on_press(|s: &mut DeskState| s.choose_scope(None)),
+    );
+    if let Some(why) = &review.local_error {
+        controls = controls.child(body_text(why.clone(), theme::dim()));
+    } else {
+        actions = actions.child(
+            button(
+                "scope-local",
+                "Only this control",
+                "Replace this reference with a literal",
+            )
+            .on_press(|s: &mut DeskState| s.choose_scope(Some(false))),
+        );
+    }
+    actions = actions.child(
+        button(
+            "scope-linked",
+            format!("Change all {}", impact.controls.len()),
+            "Edit the shared source",
+        )
+        .on_press(|s: &mut DeskState| s.choose_scope(Some(true))),
+    );
+    el().key("scope-scrim")
+        .pin(Some(0.), Some(0.), Some(0.), Some(0.))
+        .fill(theme::shade(0.55))
+        .center()
+        .on_background_press(|s: &mut DeskState| s.choose_scope(None))
+        .child(
+            col()
+                .key("scope-modal")
+                .modal(true, |s: &mut DeskState| s.choose_scope(None))
+                .w(530.)
+                .max_h(520.)
+                .padding(16.)
+                .gap(12.)
+                .radius(10.)
+                .fill(theme::panel())
+                .border(1., theme::line_strong())
+                .child(heading_text("Which controls should change?"))
+                .child(body_text(review.record.summary.clone(), theme::text()))
+                .child(body_text(impact.file.clone(), theme::dim()))
+                .child(control_mono(impact.source.clone(), theme::accent()))
+                .child(
+                    col()
+                        .w_full()
+                        .max_h(248.)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .clip_rounded(4.)
+                        .child(controls),
+                )
+                .child(actions),
         )
 }

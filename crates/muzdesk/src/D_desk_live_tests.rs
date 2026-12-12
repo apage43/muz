@@ -417,14 +417,27 @@ fn D_desk_live_audition_reports_an_edit_apply_cannot_write() {
     let mut st = open_piece(dir.path(), MIX_PIECE);
     // No such parameter: `mz apply` refuses the record, so the audition reports it rather
     // than playing something apply will never write. The other edit still plays.
-    st.stage_or_coalesce_param_override(
-        "bass_trk.comp".into(),
-        ParamIdx(0),
-        "no_such_param".into(),
-        0.0,
-        1.0,
-        "1".into(),
+    // Load a malformed external record. A new Desk gesture now fails preflight.
+    let root = dir.path();
+    let store = muz_workspace::CollaborationStore::open(root).unwrap();
+    let record = muz_proto::ChangeRecord::new(
+        muz_workspace::generate_ulid(),
+        store.revision().unwrap(),
+        store.base_digest(None).unwrap(),
+        "stale control",
+        vec![muz_proto::ChangeMutation::Param(
+            muz_proto::ParamOverrideOp {
+                scope: None,
+                node_path: "bass_trk.comp".into(),
+                param: ParamIdx(0),
+                param_id: "no_such_param".into(),
+                from_value: 0.,
+                to_value: 1.,
+            },
+        )],
     );
+    store.stage_change(&record).unwrap();
+    st.reload_collaboration_from_disk(root);
     let bad = st.changes[0].record.ulid.clone();
     let (si, pi) = knob_idx(&st, "band.comp", "ratio");
     st.set_strip_param_norm(si, pi, 0.75, true);
