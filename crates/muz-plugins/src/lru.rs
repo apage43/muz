@@ -30,11 +30,14 @@ struct Meta {
     sha256: String,
     /// Cache-specific description of the entry.
     tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    details: Option<serde_json::Value>,
 }
 
 pub(crate) struct Entry {
     pub(crate) data: Vec<u8>,
     pub(crate) tag: String,
+    pub(crate) details: Option<serde_json::Value>,
     pub(crate) path: PathBuf,
 }
 
@@ -195,15 +198,31 @@ impl DiskLru {
         let tag = meta.tag.clone();
         // A read-only cache still serves hits.
         let _ = self.write_atomic(&self.meta_path(key), &serde_json::to_vec(&meta)?);
-        Ok(Some(Entry { data, tag, path }))
+        Ok(Some(Entry {
+            data,
+            tag,
+            path,
+            details: meta.details,
+        }))
     }
 
     /// Stores or replaces an entry, then evicts the least recently used ones
     /// until the budget holds. Returns `None` for an entry larger than the whole
     /// budget, after dropping any older version of it.
     pub(crate) fn put(&self, key: &str, data: &[u8], tag: &str) -> io::Result<Option<PathBuf>> {
+        self.put_with_details(key, data, tag, None)
+    }
+
+    pub(crate) fn put_with_details(
+        &self,
+        key: &str,
+        data: &[u8],
+        tag: &str,
+        details: Option<serde_json::Value>,
+    ) -> io::Result<Option<PathBuf>> {
         debug_assert!(is_key(key));
         let meta = serde_json::to_vec(&Meta {
+            details,
             version: META_VERSION,
             bytes: data.len() as u64,
             last_access_ns: next_stamp(),

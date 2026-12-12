@@ -13,6 +13,7 @@ fn request() -> VocalSynthRequest {
         sample_rate: RATE,
         total_frames: u64::from(RATE),
         notes: vec![VocalNoteSegment {
+            tone_id: None,
             onset_s: 0.2,
             release_s: 0.6,
             pitch_midi: 60.0,

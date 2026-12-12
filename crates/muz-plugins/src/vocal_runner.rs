@@ -29,7 +29,7 @@ mod phrases;
 
 use crate::lru::DiskLru;
 use crate::vocal_formant;
-use muz_proto::{VocalSynthRequest, VocalSynthResponse};
+use muz_proto::{VocalAlignment, VocalSynthRequest, VocalSynthResponse};
 pub use phrases::{
     DEFAULT_PHRASE_GAP_S, MAX_PHRASE_SECONDS, PHRASE_PAD_LEAD_S, PHRASE_PAD_TAIL_S, VocalPhrase,
     WORKER_PROTOCOL_VERSION,
@@ -363,6 +363,9 @@ pub struct VocalRenderOutput {
 /// One assembled phrase.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VocalPhraseRender {
+    /// Actual worker inputs. Absent for built-in previews and workers that
+    /// returned only audio.
+    pub alignment: Option<VocalAlignment>,
     pub source: VocalSource,
     pub start_frame: u64,
     /// Content digest, the phrase's cache key.
@@ -1502,14 +1505,19 @@ impl VocalCache {
     }
 
     /// A cached external render of one phrase.
-    fn lookup_phrase(&self, request: &VocalSynthRequest) -> Option<Stereo> {
+    fn lookup_phrase(&self, request: &VocalSynthRequest) -> Option<PhraseTake> {
         let key = &request.request_digest;
         let entry = self.lru.get(key).ok()??;
         if entry.tag != EXTERNAL_TAG {
             return None;
         }
+        let alignment = entry
+            .details
+            .and_then(|v| serde_json::from_value::<VocalAlignment>(v).ok())
+            .filter(|a| a.matches(request));
         let limit = phrase_limit(request);
         decode_wav(Cursor::new(entry.data), request.sample_rate, limit)
+            .map(|audio| PhraseTake { audio, alignment })
             .inspect_err(|_| {
                 let _ = self.lru.remove(key);
             })
@@ -1525,18 +1533,23 @@ impl VocalCache {
             .is_some_and(|e| e.tag == EXTERNAL_TAG)
     }
 
-    /// Stores audio, returning its path. A cache write failure must not discard
-    /// a finished render.
-    fn store(
-        &self,
-        key: &str,
-        sample_rate: u32,
-        (left, right): (&[f32], &[f32]),
-        tag: &str,
-    ) -> Result<Option<PathBuf>, VocalError> {
-        let wav = encode_wav(sample_rate, left, right)?;
-        Ok(self.lru.put(key, &wav, tag).ok().flatten())
+    /// Verify a cached phrase and inspect its alignment without running a
+    /// worker. A hit from an audio-only backend has no alignment.
+    pub fn inspect_phrase(&self, phrase: &VocalPhrase) -> Option<VocalPhraseRender> {
+        let take = self.lookup_phrase(&phrase.request)?;
+        Some(VocalPhraseRender {
+            source: VocalSource::ExternalBackend,
+            alignment: take.alignment,
+            start_frame: phrase.start_frame,
+            digest: phrase.request.request_digest.clone(),
+            cache_hit: true,
+        })
     }
+}
+
+struct PhraseTake {
+    audio: Stereo,
+    alignment: Option<VocalAlignment>,
 }
 
 type Stereo = (Vec<f32>, Vec<f32>);
@@ -1832,20 +1845,23 @@ fn load_phrase(
     cache: &VocalCache,
     path: &Path,
     request: &VocalSynthRequest,
-) -> Result<Stereo, VocalError> {
+    alignment: Option<VocalAlignment>,
+) -> Result<PhraseTake, VocalError> {
     let file = std::fs::File::open(path)?;
     let audio = decode_wav(
         BufReader::new(file),
         request.sample_rate,
         phrase_limit(request),
     )?;
-    cache.store(
-        &request.request_digest,
-        request.sample_rate,
-        (&audio.0, &audio.1),
-        EXTERNAL_TAG,
-    )?;
-    Ok(audio)
+    let wav = encode_wav(request.sample_rate, &audio.0, &audio.1)?;
+    let details = alignment
+        .as_ref()
+        .and_then(|a| serde_json::to_value(a).ok());
+    // A full or read-only cache must not discard a completed render.
+    let _ = cache
+        .lru
+        .put_with_details(&request.request_digest, &wav, EXTERNAL_TAG, details);
+    Ok(PhraseTake { audio, alignment })
 }
 
 /// Runs the backend until every job has audio. Each finished phrase is cached
@@ -1854,7 +1870,7 @@ fn run_jobs(
     command: &Backend<'_>,
     cache: &VocalCache,
     mut jobs: Vec<Job<'_>>,
-    done: &mut BTreeMap<String, Stereo>,
+    done: &mut BTreeMap<String, PhraseTake>,
 ) -> Result<(), VocalError> {
     loop {
         let pending: Vec<_> = jobs
@@ -1882,7 +1898,7 @@ fn run_jobs(
             line,
         )?;
         let WorkerResponse {
-            response,
+            mut response,
             rendered,
             protocol,
         } = reply;
@@ -1897,17 +1913,30 @@ fn run_jobs(
         } else if !response.ok {
             // Keep whatever a batch finished before failing.
             for job in &jobs {
-                let _ = load_phrase(cache, &job.output_path, job.request);
+                let _ = load_phrase(cache, &job.output_path, job.request, None);
             }
             Err(VocalError::Backend {
                 error: response.error,
+            })
+        } else if response.alignments.iter().any(|(id, alignment)| {
+            !jobs
+                .iter()
+                .any(|job| &job.request.request_digest == id && alignment.matches(job.request))
+        }) {
+            Err(VocalError::Backend {
+                error: Some("invalid phrase alignment".into()),
             })
         } else if let Some(rendered) = rendered {
             let mut remaining = Vec::new();
             let mut result = Ok(());
             for job in jobs.drain(..) {
                 if result.is_ok() && rendered.contains(&job.request.request_digest) {
-                    match load_phrase(cache, &job.output_path, job.request) {
+                    match load_phrase(
+                        cache,
+                        &job.output_path,
+                        job.request,
+                        response.alignments.remove(&job.request.request_digest),
+                    ) {
                         Ok(audio) => {
                             done.insert(job.request.request_digest.clone(), audio);
                         }
@@ -1931,7 +1960,14 @@ fn run_jobs(
                 .map(PathBuf::from)
                 .or_else(|| Some(job.output_path.clone()).filter(|p| p.is_file()))
                 .ok_or(VocalError::MissingAudioPath)
-                .and_then(|path| load_phrase(cache, &path, job.request))
+                .and_then(|path| {
+                    load_phrase(
+                        cache,
+                        &path,
+                        job.request,
+                        response.alignments.remove(&job.request.request_digest),
+                    )
+                })
                 .map(|audio| {
                     done.insert(job.request.request_digest.clone(), audio);
                 })
@@ -1948,11 +1984,15 @@ fn run_jobs(
 fn assemble(
     total_frames: usize,
     phrases: &[VocalPhrase],
-    audio: &BTreeMap<String, Stereo>,
+    audio: &BTreeMap<String, PhraseTake>,
 ) -> Stereo {
     let mut mix = (vec![0.0_f32; total_frames], vec![0.0_f32; total_frames]);
     for phrase in phrases {
-        let Some((left, right)) = audio.get(&phrase.request.request_digest) else {
+        let Some(PhraseTake {
+            audio: (left, right),
+            ..
+        }) = audio.get(&phrase.request.request_digest)
+        else {
             continue;
         };
         let start = (phrase.start_frame as usize).min(total_frames);
@@ -2049,9 +2089,10 @@ pub fn synthesize_vocals_with_piece(
             }
         }
     }
-    let renders: Vec<_> = phrases
+    let mut renders: Vec<_> = phrases
         .iter()
         .map(|p| VocalPhraseRender {
+            alignment: None,
             source: VocalSource::ExternalBackend,
             start_frame: p.start_frame,
             digest: p.request.request_digest.clone(),
@@ -2082,6 +2123,11 @@ pub fn synthesize_vocals_with_piece(
         timeout: *timeout,
     };
     run_jobs(&command, cache, jobs, &mut audio)?;
+    for render in &mut renders {
+        render.alignment = audio
+            .get(&render.digest)
+            .and_then(|take| take.alignment.clone());
+    }
 
     // Never store the assembled track: it would shadow later phrase renders.
     let (left, right) = assemble(frames, &phrases, &audio);
@@ -2199,6 +2245,9 @@ pub fn synthesize_vocals_cached_or_preview_as(
     let renders: Vec<_> = phrases
         .iter()
         .map(|p| VocalPhraseRender {
+            alignment: audio
+                .get(&p.request.request_digest)
+                .and_then(|take| take.alignment.clone()),
             source: if audio.contains_key(&p.request.request_digest) {
                 VocalSource::ExternalBackend
             } else {
@@ -2219,7 +2268,13 @@ pub fn synthesize_vocals_cached_or_preview_as(
             let digest = &phrase.request.request_digest;
             if !audio.contains_key(digest) {
                 let mono = vocal_formant::render(&phrase.request);
-                audio.insert(digest.clone(), (mono.clone(), mono));
+                audio.insert(
+                    digest.clone(),
+                    PhraseTake {
+                        audio: (mono.clone(), mono),
+                        alignment: None,
+                    },
+                );
             }
         }
     }

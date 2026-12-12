@@ -142,6 +142,7 @@ fn synthesized_vocals_stream_bit_exactly() {
         sample_rate: RATE,
         total_frames: 24_000,
         notes: vec![VocalNoteSegment {
+            tone_id: None,
             onset_s: 0.1,
             release_s: 0.4,
             pitch_midi: 64.0,

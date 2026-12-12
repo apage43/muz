@@ -7,7 +7,8 @@
 //! component and controller states that `muz-plugins` reads back. Loading and saving through
 //! the plugin is how a state is checked: a file the plugin rejects is an error.
 
-use anyhow::{Context, Result, anyhow, bail};
+use crate::cli_output::write_atomically;
+use anyhow::{Result, anyhow, bail};
 use muz_kernels::builtin_device_specs;
 use muz_plugins::{MainThreadHost, PluginFormat, PluginHandle, resolve_plugin};
 use std::path::Path;
@@ -71,25 +72,6 @@ pub(crate) fn capture(
     }
     host.save_state(handle)
         .map_err(|e| anyhow!("the plugin failed to save its state: {e}"))
-}
-
-/// Writes `bytes` beside `out` and renames them over it, so `out` is never half written (and
-/// `--load` and `-o` may name the same file).
-fn write_atomically(out: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = out
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = out
-        .file_name()
-        .and_then(|n| n.to_str())
-        .with_context(|| format!("`{}` has no file name", out.display()))?;
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes).with_context(|| format!("failed writing `{}`", tmp.display()))?;
-    std::fs::rename(&tmp, out).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        anyhow!("failed writing `{}`: {e}", out.display())
-    })
 }
 
 #[cfg(test)]

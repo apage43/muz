@@ -324,3 +324,91 @@ track right = two -> synth.studio() -> master @ level, pan = 1
     );
     assert_eq!(rows[2]["value"], original[2]["value"]);
 }
+
+#[test]
+fn resources_join_cached_worker_choices_without_disclosing_inputs() {
+    let p = Project::new();
+    p.write("sung.mz", r#"piece sung
+meter 4/4
+tempo 120bpm
+form a:1
+part line in a : Vocal(voice = "alto", mode = Melody) {
+  score { | c5:h d5:h | }
+  lyrics "hold on"
+}
+track vox = line -> vocal.synth(prompt_wav = "private.wav", prompt_text = "confidential", control_mode = "melody") -> master
+"#);
+    p.write("private.wav", "fixture bytes");
+    let backend = format!(
+        "python3 -B {}/../../scripts/test_mz_vocal_worker.py --fixture-worker",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let run = |args: &[&str], cmd: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_mz"))
+            .current_dir(p.dir.path())
+            .args(args)
+            .env("XDG_CONFIG_HOME", p.path("config"))
+            .env("XDG_CACHE_HOME", p.path("cache"))
+            .env("XDG_RUNTIME_DIR", p.path("run"))
+            .env("MZ_VOCAL_CACHE_DIR", p.path("takes"))
+            .env("MZ_VOCAL_BACKEND", cmd)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let report = |cmd: &str| {
+        run(
+            &[
+                "check",
+                "--no-daemon",
+                "--resources",
+                "assets.json",
+                "sung.mz",
+            ],
+            cmd,
+        );
+        let raw = std::fs::read_to_string(p.path("assets.json")).unwrap();
+        for secret in [
+            "python3",
+            "fixture-worker",
+            "hold",
+            "private.wav",
+            "confidential",
+            "missing-worker",
+            p.dir.path().to_str().unwrap(),
+        ] {
+            assert!(!raw.contains(secret), "{raw}");
+        }
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        value["vocals"][0].clone()
+    };
+    assert_eq!(report("missing-worker")["executable_available"], false);
+    assert_eq!(report("builtin")["backend"], "builtin");
+    let before = report(&backend);
+    assert_eq!(before["model_pin"], "unpinned");
+    assert_eq!(
+        before["groups"][0]["phrases"][0]["source"], "uncached",
+        "{before}"
+    );
+    assert!(!p.path("vocals").exists());
+    run(&["vocals", "sung.mz"], &backend);
+    let after = report(&backend);
+    let phrase = &after["groups"][0]["phrases"][0];
+    assert_eq!(phrase["source"], "cached_aligned", "{after}");
+    assert!(phrase["notes"][0]["tone_id"].is_number());
+    assert_eq!(
+        phrase["worker"]["notes"][0]["phones"],
+        serde_json::json!(["HH", "OW1", "L", "D"])
+    );
+    assert_eq!(phrase["worker"]["notes"][1]["default_vowel"], true);
+    p.write("private.wav", "different bytes");
+    assert_eq!(
+        report(&backend)["groups"][0]["phrases"][0]["source"],
+        "uncached"
+    );
+}

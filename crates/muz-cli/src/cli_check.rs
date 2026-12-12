@@ -44,6 +44,9 @@ pub(crate) struct CheckCmd {
     /// Save computed metrics as a JSON baseline; implies `--audio`
     #[arg(long)]
     save_baseline: Option<PathBuf>,
+    /// Write a JSON inventory of playback resources and cached vocal alignment before rendering
+    #[arg(long, value_name = "FILE")]
+    resources: Option<PathBuf>,
     /// Print check metrics as JSON
     #[arg(long)]
     json: bool,
@@ -65,6 +68,7 @@ pub(crate) fn run(cmd: CheckCmd) -> Result<()> {
         baseline: cmd.baseline.as_deref(),
         save_baseline: cmd.save_baseline.as_deref(),
         json: cmd.json,
+        resources: cmd.resources.as_deref(),
         vocals: vocal_fallback(cmd.allow_vocal_fallback),
         checkpoints: Checkpoints::Default,
         references: cmd
@@ -89,6 +93,7 @@ pub struct CheckOptions<'a> {
     pub baseline: Option<&'a Path>,
     pub save_baseline: Option<&'a Path>,
     pub json: bool,
+    pub resources: Option<&'a Path>,
     pub vocals: VocalFallback,
     /// Where exact section renders keep their checkpoints.
     pub checkpoints: Checkpoints,
@@ -124,6 +129,9 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     let mut daemon = attach_check_daemon(opts, path, run_audio)?;
     let ws = compile_workspace(path, false)?;
     let plan = muz_perform::PerformancePlan::owned(&ws, ensure_renderable_topology(&ws));
+    if let Some(path) = opts.resources {
+        crate::resources::write(&plan, path)?;
+    }
     let events = performance_warnings(&plan)?;
     let mut compile_warnings = ws.warnings.clone();
     if !opts.json {

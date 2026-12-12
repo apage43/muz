@@ -302,6 +302,10 @@ pub struct VocalSynthRequest {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VocalNoteSegment {
+    /// Local provenance only. A different written occurrence of the same
+    /// phrase can reuse the take and its phrase-relative alignment.
+    #[serde(skip)]
+    pub tone_id: Option<u64>,
     pub onset_s: f64,
     pub release_s: f64,
     pub pitch_midi: f64,
@@ -323,8 +327,112 @@ pub struct VocalNoteSegment {
     pub fall_cents: f32,
 }
 
+/// Model input after word joining, melisma coda placement and onset adjustment.
+/// The zero-based note and syllable indices are local to this phrase. Times
+/// include the leading padding. No prompt text or machine paths travel here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VocalAlignment {
+    pub model_sha256: Option<String>,
+    pub prompt_sha256: Option<String>,
+    pub control: SingingControl,
+    pub fallback: Option<ControlFallback>,
+    pub notes: Vec<AlignedVocalNote>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SingingControl {
+    Score,
+    Melody,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlFallback {
+    UnknownControl,
+    ScoreUnsupported,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneSelection {
+    G2p,
+    Override,
+    Slur,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlignedVocalNote {
+    pub note: usize,
+    pub start_us: u64,
+    pub end_us: u64,
+    pub phones: Vec<String>,
+    /// One owner per phone. A slur can carry a syllable across notes.
+    pub syllables: Vec<usize>,
+    pub selection: PhoneSelection,
+    pub default_vowel: bool,
+}
+
+impl VocalAlignment {
+    /// Validate correspondence and the only text fields before admitting
+    /// worker data to caches or user-facing reports.
+    pub fn matches(&self, request: &VocalSynthRequest) -> bool {
+        let valid_hash = |s: &String| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if !self.model_sha256.as_ref().is_none_or(valid_hash)
+            || !self.prompt_sha256.as_ref().is_none_or(valid_hash)
+            || self.notes.len() != request.notes.len()
+        {
+            return false;
+        }
+        let mut previous = None;
+        let mut end = 0;
+        for (i, (row, segment)) in self.notes.iter().zip(&request.notes).enumerate() {
+            let expected = match (
+                segment.slur,
+                segment.lyric.trim().is_empty(),
+                segment.phones.is_empty(),
+            ) {
+                (true, _, _) => PhoneSelection::Slur,
+                (false, true, false) => PhoneSelection::Override,
+                _ => PhoneSelection::G2p,
+            };
+            if row.note != i
+                || row.selection != expected
+                || row.start_us < end
+                || row.start_us >= row.end_us
+                || row.phones.is_empty()
+                || row.phones.len() != row.syllables.len()
+                || row.phones.iter().any(|p| {
+                    p.is_empty()
+                        || p.len() > 8
+                        || !p
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || matches!(b, b'0'..=b'2'))
+                })
+            {
+                return false;
+            }
+            end = row.end_us;
+            let first = previous.map_or(0usize, |last| last + usize::from(!segment.slur));
+            if row.syllables[0] != first
+                || row
+                    .syllables
+                    .windows(2)
+                    .any(|p| p[1] < p[0] || p[1] - p[0] > 1)
+            {
+                return false;
+            }
+            previous = row.syllables.last().copied();
+        }
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VocalSynthResponse {
+    /// Optional for protocol 3 backends. Keys are phrase content digests.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub alignments: std::collections::BTreeMap<String, VocalAlignment>,
     pub ok: bool,
     pub audio_path: Option<String>,
     pub error: Option<String>,

@@ -35,6 +35,7 @@ Supports both `muz2` wire protocols over stdin -> stdout:
    stdin:
      {
        "protocol": 3,
+       "return_alignment": true,       # optional
        "backend": "<backend name from vocals.json>",
        "sample_rate": 48000,
        "phrases": [
@@ -51,6 +52,11 @@ Supports both `muz2` wire protocols over stdin -> stdout:
      }
    stdout:
      {"ok": true, "protocol": 3, "rendered": ["..."]}
+
+With return_alignment, the response also includes an alignments object
+keyed by phrase ID. Each entry records model_sha256, prompt_sha256, control,
+fallback and notes (see muz_proto::VocalAlignment). Times are in microseconds
+from the start of the padded phrase. Syllable numbers start at zero per phrase.
 
 Every response, including `{"ok": false, "error": "..."}`, carries
 `"protocol": 3`. A batched request naming a newer protocol is refused.
@@ -203,9 +209,13 @@ def clean_word(text: str) -> str:
 
 
 def g2p_word(word: str, valid_en: set[str]) -> List[str]:
+    return _pronounce(word, valid_en)[0]
+
+
+def _pronounce(word: str, valid_en: set[str]) -> Tuple[List[str], bool]:
     w = clean_word(word)
     if not w:
-        return ["AA1"]
+        return ["AA1"], True
     g2p = get_g2p()
     raw = [p for p in g2p(w) if p.strip() and re.match(r"^[A-Z]+[0-2]?$", p)]
     filtered = [p for p in raw if f"en_{p}" in valid_en]
@@ -216,7 +226,7 @@ def g2p_word(word: str, valid_en: set[str]) -> List[str]:
                 filtered.append(f"{base}1")
             elif f"en_{base}" in valid_en:
                 filtered.append(base)
-    return filtered or ["AA1"]
+    return filtered or ["AA1"], not filtered
 
 
 def split_word_phonemes_to_syllables(phones: List[str], n_syl: int) -> Optional[List[List[str]]]:
@@ -249,7 +259,7 @@ def split_word_phonemes_to_syllables(phones: List[str], n_syl: int) -> Optional[
     return [phones[cuts[i] : cuts[i + 1]] for i in range(n_syl)]
 
 
-def resolve_override_phonemes(text: str | Sequence[str], valid_en: set[str]) -> List[str]:
+def _override(text: str | Sequence[str], valid_en: set[str]) -> tuple[List[str], bool]:
     """Resolve explicit ARPAbet overrides token by token against SoulX's phone set."""
     tokens = list(text) if isinstance(text, (list, tuple)) else re.split(r"[\s\-]+", str(text))
     out: List[str] = []
@@ -264,13 +274,32 @@ def resolve_override_phonemes(text: str | Sequence[str], valid_en: set[str]) -> 
                 break
         else:
             log(f"unknown phoneme '{raw}' dropped")
-    return out or ["AA1"]
+    return out or ["AA1"], not out
 
 
-def resolve_phrase_phonemes(notes: List[Dict[str, Any]], valid_en: set[str]) -> List[List[str]]:
+def resolve_override_phonemes(text: str | Sequence[str], valid_en: set[str]) -> List[str]:
+    return _override(text, valid_en)[0]
+
+
+def resolve_phrase_phonemes(
+    notes: List[Dict[str, Any]], valid_en: set[str], defaults: Optional[set[int]] = None
+) -> List[List[str]]:
     """Convert note lyrics/phones into per-note ARPAbet lists, joining hyphenated
     multi-syllable words for whole-word CMUdict accuracy and shifting trailing
     coda consonants onto the final note of slurred melismas."""
+    def pronounce(word: str, index: int) -> List[str]:
+        phones, fallback = _pronounce(word, valid_en)
+        if fallback and defaults is not None:
+            defaults.add(index)
+        return phones
+
+    def override(index: int) -> List[str]:
+        supplied = notes[index].get("phonemes") or notes[index].get("phones")
+        chosen, fallback = _override(supplied, valid_en)
+        if defaults is not None and fallback:
+            defaults.add(index)
+        return chosen
+
     n = len(notes)
     result: List[Optional[List[str]]] = [None] * n
     explicit_slur: List[bool] = [False] * n
@@ -279,9 +308,7 @@ def resolve_phrase_phonemes(notes: List[Dict[str, Any]], valid_en: set[str]) -> 
         note = notes[i]
         if note.get("slur"):
             if note.get("phonemes") or note.get("phones"):
-                result[i] = resolve_override_phonemes(
-                    note.get("phonemes") or note.get("phones"), valid_en
-                )
+                result[i] = override(i)
                 explicit_slur[i] = True
             else:
                 prev = result[i - 1] if i > 0 and result[i - 1] else ["AA1"]
@@ -290,13 +317,8 @@ def resolve_phrase_phonemes(notes: List[Dict[str, Any]], valid_en: set[str]) -> 
             i += 1
             continue
 
-        if note.get("phonemes"):
-            result[i] = resolve_override_phonemes(note["phonemes"], valid_en)
-            i += 1
-            continue
-
-        if note.get("phones"):
-            result[i] = resolve_override_phonemes(note["phones"], valid_en)
+        if note.get("phonemes") or note.get("phones"):
+            result[i] = override(i)
             i += 1
             continue
 
@@ -327,7 +349,7 @@ def resolve_phrase_phonemes(notes: List[Dict[str, Any]], valid_en: set[str]) -> 
                     result[k] = sp
             else:
                 for k in syl_indices:
-                    result[k] = g2p_word(str(notes[k].get("lyric", "")).strip("-"), valid_en)
+                    result[k] = pronounce(str(notes[k].get("lyric", "")).strip("-"), k)
             for k in range(i, syl_indices[-1] + 1):
                 if result[k] is None:
                     prev = result[k - 1] if k > 0 and result[k - 1] else ["AA1"]
@@ -336,7 +358,7 @@ def resolve_phrase_phonemes(notes: List[Dict[str, Any]], valid_en: set[str]) -> 
             i = syl_indices[-1] + 1
             continue
 
-        result[i] = g2p_word(lyric, valid_en)
+        result[i] = pronounce(lyric, i)
         i += 1
 
     resolved = [r or ["AA1"] for r in result]
@@ -797,6 +819,51 @@ def note_spans(entries: Sequence[Entry]) -> List[Tuple[float, float]]:
             spans.append((t, t + e.dur))
         t += e.dur
     return spans
+
+
+def content_fingerprint(paths: Sequence[str], text: str = "") -> Optional[str]:
+    """Hash file contents with fixed-size boundaries. Never export file names."""
+    combined = hashlib.sha256(text.encode("utf-8"))
+    for path in paths:
+        digest = hashlib.sha256()
+        try:
+            with open(path, "rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+        except OSError:
+            return None
+        combined.update(digest.digest())
+    return combined.hexdigest()
+
+
+def aligned_notes(
+    notes: List[Dict[str, Any]], entries: Sequence[Entry], defaults: set[int]
+) -> List[Dict[str, Any]]:
+    """Record the model input after onset adjustment, joining and coda transfer."""
+    rows = []
+    syllable = -1
+    spans = note_spans(entries)
+    for entry in entries:
+        i = entry.note
+        if i is None:
+            continue
+        note = notes[i]
+        override = bool(note.get("phonemes") or note.get("phones"))
+        slur = bool(note.get("slur"))
+        if not slur or syllable < 0:
+            syllable += 1
+        count = max(1, sum(is_vowel(p) for p in entry.arpa))
+        groups = split_word_phonemes_to_syllables(entry.arpa, count) or [entry.arpa]
+        owners = [syllable + offset for offset, group in enumerate(groups) for _ in group]
+        syllable += len(groups) - 1
+        start, end = spans[i]
+        rows.append({
+            "note": i, "start_us": round(start * 1e6), "end_us": round(end * 1e6),
+            "phones": entry.arpa, "syllables": owners,
+            "selection": "override" if override else "slur" if slur else "g2p",
+            "default_vowel": i in defaults,
+        })
+    return rows
 
 
 def format_durations(durs: Sequence[float]) -> str:
@@ -1324,7 +1391,7 @@ def stitch_phrases(
 # ----------------------------------------------------------------------------
 
 
-def run_soulx(req: Dict[str, Any]) -> List[str]:
+def run_soulx(req: Dict[str, Any], alignments: Optional[Dict[str, Any]] = None) -> List[str]:
     import fcntl
 
     lock_path = Path(tempfile.gettempdir()) / "mz-vocal-gpu.lock"
@@ -1335,7 +1402,7 @@ def run_soulx(req: Dict[str, Any]) -> List[str]:
         except BlockingIOError:
             log("waiting for GPU lock (another mz vocal synthesis is running)...")
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        return _run_soulx_locked(req)
+        return _run_soulx_locked(req, alignments)
     finally:
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
@@ -1343,7 +1410,9 @@ def run_soulx(req: Dict[str, Any]) -> List[str]:
             lock_file.close()
 
 
-def _run_soulx_locked(req: Dict[str, Any]) -> List[str]:
+def _run_soulx_locked(
+    req: Dict[str, Any], alignments: Optional[Dict[str, Any]] = None
+) -> List[str]:
     import torch
 
     t0 = time.time()
@@ -1385,6 +1454,10 @@ def _run_soulx_locked(req: Dict[str, Any]) -> List[str]:
     active_prompt_key: Optional[Tuple[str, str, str]] = None
     active_prompt: Optional[Dict[str, Any]] = None
     rendered: List[str] = []
+    model_digest = None
+    prompt_digest = None
+    if alignments is not None:
+        model_digest = content_fingerprint([model_path, config_path, phoneset_path])
 
     try:
         for idx, p in enumerate(phrases):
@@ -1413,6 +1486,9 @@ def _run_soulx_locked(req: Dict[str, Any]) -> List[str]:
                 clamp_mel2note(p_item)
                 active_prompt = p_item
                 active_prompt_key = cache_key
+                if alignments is not None:
+                    files = [prompt_wav, meta_path] if meta_path else [prompt_wav]
+                    prompt_digest = content_fingerprint(files, prompt_text or "")
 
             notes = p.get("notes") or []
             if not notes:
@@ -1424,7 +1500,8 @@ def _run_soulx_locked(req: Dict[str, Any]) -> List[str]:
                 rendered.append(phrase_id)
                 continue
 
-            note_phones = resolve_phrase_phonemes(notes, valid_en)
+            defaults: set[int] = set()
+            note_phones = resolve_phrase_phonemes(notes, valid_en, defaults)
             opts = dict(p.get("options") or {})
             if "vel_contour_db" not in opts and voice_cfg.get("vel_contour_db") is not None:
                 opts["vel_contour_db"] = voice_cfg["vel_contour_db"]
@@ -1448,7 +1525,9 @@ def _run_soulx_locked(req: Dict[str, Any]) -> List[str]:
                 or voice_cfg.get("control")
                 or "score"
             )
+            fallback = None
             if control not in ("score", "melody"):
+                fallback = "unknown_control"
                 log(f"unknown control mode '{control}'; falling back to 'score'")
                 control = "score"
             cfg_val = float(
@@ -1540,6 +1619,7 @@ def _run_soulx_locked(req: Dict[str, Any]) -> List[str]:
                         raise
                     log(f"control='score' failed ({exc}); falling back to control='melody'")
                     control = "melody"
+                    fallback = "score_unsupported"
                     del infer_target
                     _release_cuda_cache(torch, device, collect_gc=False)
                     infer_target = _build_target_item("melody")
@@ -1611,6 +1691,12 @@ def _run_soulx_locked(req: Dict[str, Any]) -> List[str]:
             os.replace(tmp_path, p["output_path"])
             rendered.append(phrase_id)
 
+            if alignments is not None:
+                alignments[phrase_id] = {
+                    "model_sha256": model_digest, "prompt_sha256": prompt_digest,
+                    "control": control, "fallback": fallback,
+                    "notes": aligned_notes(notes, entries, defaults),
+                }
             p90_note = f", p90={best_p90:.1f}c" if best_p90 is not None else ""
             log(
                 f"[{idx + 1}/{len(phrases)}] {voice_id}#{phrase_index} "
@@ -1652,8 +1738,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             backend = args.backend or req.get("backend")
             if backend:
                 log(f"backend '{backend}', protocol {protocol}")
-            rendered = run_soulx(req)
-            respond({"ok": True, "rendered": rendered})
+            if req.get("return_alignment"):
+                alignments: Dict[str, Any] = {}
+                rendered = run_soulx(req, alignments)
+                respond({"ok": True, "rendered": rendered, "alignments": alignments})
+            else:
+                rendered = run_soulx(req)
+                respond({"ok": True, "rendered": rendered})
         else:
             v2_req, placements, out_wav, sample_rate, total_frames = adapt_muz2_request(req)
             if v2_req["phrases"]:

@@ -252,6 +252,7 @@ pub(crate) struct WorkerPayload<'a> {
     #[serde(flatten)]
     request: &'a VocalSynthRequest,
     protocol: u32,
+    return_alignment: bool,
     backend: &'a str,
     phrases: Vec<WorkerPhrase<'a>>,
 }
@@ -380,6 +381,7 @@ pub(crate) fn payload<'a>(pending: &[Pending<'a>], backend: &'a str) -> Option<W
     Some(WorkerPayload {
         request: pending.first()?.request,
         protocol: WORKER_PROTOCOL_VERSION,
+        return_alignment: true,
         backend,
         phrases,
     })

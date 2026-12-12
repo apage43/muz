@@ -17,12 +17,14 @@ mod cli_eval;
 mod cli_fmt;
 mod cli_import;
 mod cli_kernels;
+mod cli_output;
 mod cli_render;
 mod cli_stems;
 mod cli_vocals;
 mod errors;
 mod eval_json;
 mod render_profile;
+mod resources;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

@@ -6,6 +6,7 @@ const RATE: u32 = 48_000;
 
 fn note(onset_s: f64, release_s: f64, pitch_midi: f64, phones: &[&str]) -> VocalNoteSegment {
     VocalNoteSegment {
+        tone_id: None,
         onset_s,
         release_s,
         pitch_midi,
@@ -301,6 +302,17 @@ fn backend_failures_are_typed_and_never_cached() {
         VocalError::NoResponse { status: Some(s), stderr }
             if s.code() == Some(3) && stderr.trim() == "broken"
     ));
+    let crashed = mock_backend(dir.path(), "kill -KILL $$");
+    assert!(
+        matches!(run(&crashed),VocalError::NoResponse {status:Some(s),..} if s.code().is_none())
+    );
+    let foreign = mock_backend(
+        dir.path(),
+        r#"echo '{"ok":true,"protocol":3,"alignments":{"other":{"control":"score","notes":[]}}}'"#,
+    );
+    assert!(
+        matches!(run(&foreign),VocalError::Backend{error:Some(e)} if e == "invalid phrase alignment")
+    );
     let pathless = mock_backend(
         dir.path(),
         r#"echo '{"ok":true,"protocol":3,"audio_path":null,"error":null}'"#,
@@ -1455,4 +1467,75 @@ printf '{{"ok":true,"protocol":3,"rendered":["%s"]}}\n' "$id""#,
             "dumped env: {dumped}"
         );
     }
+}
+
+#[test]
+fn python_worker_explains_the_same_phrases_on_fresh_and_cached_renders() {
+    use muz_proto::PhoneSelection;
+    let dir = tempfile::tempdir().unwrap();
+    let worker =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/test_mz_vocal_worker.py");
+    let backend = VocalBackend::command(
+        "python3".into(),
+        vec!["-B".into(), worker.into(), "--fixture-worker".into()],
+    );
+    let cache = VocalCache::new(dir.path().join("cache"), 16 << 20).unwrap();
+    let prompt = dir.path().join("private.wav");
+    fs::write(&prompt, b"prompt A").unwrap();
+    let mut notes = vec![
+        note(0.3, 0.6, 60.0, &[]),
+        note(0.6, 1.0, 62.0, &[]),
+        note(1.0, 1.5, 64.0, &[]),
+        note(1.5, 2.0, 65.0, &["G", "OW1"]),
+        note(2.0, 2.5, 67.0, &[]),
+    ];
+    notes[0].lyric = "hold".into();
+    notes[1].slur = true;
+    notes[2].lyric = "hello".into();
+    notes[4].lyric = "zzzzz".into();
+    // One continuous passage longer than the worker's phrase budget.
+    for i in 0..22 {
+        notes.push(note(2.5 + i as f64, 3.5 + i as f64, 60.0, &["AA1"]));
+    }
+    let mut req = request("fixture", notes);
+    req.sample_rate = 24_000;
+    req.total_frames = 25 * 24_000;
+    req.control_mode = Some("melody".into());
+    req.prompt_wav = Some(prompt.to_string_lossy().into_owned());
+    let render =
+        |r: &VocalSynthRequest| synthesize_vocals_with(r, &cache, &backend, false).unwrap();
+    let fresh = render(&req);
+    assert_eq!(fresh.phrases.len(), 2);
+    let first = fresh.phrases[0].alignment.as_ref().unwrap();
+    assert_eq!(first.notes[0].phones, ["HH", "OW1"]);
+    assert_eq!(first.notes[1].phones, ["OW1", "L", "D"]);
+    assert_eq!(first.notes[1].syllables, [0, 0, 0]);
+    assert_eq!(first.notes[2].syllables, [1, 1, 2, 2]);
+    assert_eq!(first.notes[3].selection, PhoneSelection::Override);
+    assert_eq!(first.notes[3].phones, ["G", "OW1"]);
+    assert!(first.notes[4].default_vowel);
+    assert!(first.model_sha256.is_some());
+    let cut = plan(&req, &backend).unwrap();
+    for (p, played) in cut.iter().zip(&fresh.phrases) {
+        assert_eq!(played.start_frame, p.start_frame);
+        assert!(played.alignment.as_ref().unwrap().matches(&p.request));
+    }
+    let mut corrupt = first.clone();
+    corrupt.notes[1].syllables[0] = 1;
+    assert!(!corrupt.matches(&cut[0].request));
+    corrupt = first.clone();
+    corrupt.notes[1].phones[0] = "/private/voice".into();
+    assert!(!corrupt.matches(&cut[0].request));
+    req.notes[0].tone_id = Some(99);
+    let cached = render(&req);
+    assert!(cached.cache_hit);
+    assert_eq!(cached.phrases[0].alignment.as_ref(), Some(first));
+    fs::write(&prompt, b"prompt B").unwrap();
+    let changed = render(&req);
+    assert!(!changed.cache_hit);
+    assert_ne!(
+        changed.phrases[0].alignment.as_ref().unwrap().prompt_sha256,
+        first.prompt_sha256
+    );
+    assert!(!serde_json::to_string(first).unwrap().contains("private"));
 }

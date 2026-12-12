@@ -691,8 +691,13 @@ class TestProtocolV2AndVramHygiene(unittest.TestCase):
                 return np.full(21600, 0.2, dtype=np.float32)
 
             with _FakeSoulXEnv(root, cuda_available=False, infer_fn=_reject_score) as env:
-                rendered = worker._run_soulx_locked(req)
+                alignments = {}
+                rendered = worker._run_soulx_locked(req, alignments)
 
+            self.assertEqual(alignments["fb-test"]["fallback"], "score_unsupported")
+            self.assertEqual(alignments["fb-test"]["control"], "melody")
+            self.assertEqual(alignments["fb-test"]["notes"][0]["phones"], ["G", "OW1"])
+            self.assertNotIn(str(root), json.dumps(alignments))
             self.assertEqual(rendered, ["fb-test"])
             self.assertEqual([c["kwargs"]["control"] for c in env.infer_calls], ["score", "melody"])
             # Second target build should have non-zero melody F0 frames.
@@ -776,5 +781,25 @@ class TestProtocolV2AndVramHygiene(unittest.TestCase):
                 self.assertEqual(len(stitched_audio), total_frames)
 
 
+def fixture_worker() -> None:
+    """Drive the production JSON protocol with CPU doubles for model and lexicon."""
+    with tempfile.TemporaryDirectory() as tmp, _FakeSoulXEnv(Path(tmp), cuda_available=False) as env:
+        for relative in ("pretrained_models/SoulX-Singer/model.pt", "soulxsinger/config/soulxsinger.yaml"):
+            path = env.soulx_dir / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture")
+        dictionary = {"hold": ["HH", "OW1", "L", "D"], "hello": ["HH", "AH0", "L", "OW1"]}
+        with mock.patch.object(worker, "get_g2p", return_value=lambda w: dictionary.get(w, [])), \
+                mock.patch.object(worker, "build_clean_prompt_meta", return_value={}), \
+                mock.patch.object(worker, "_import_parselmouth", return_value=None), \
+                mock.patch.object(worker, "_resolve_phrase_prompt", side_effect=lambda p, req: (
+                    "test", p["prompt"], "", None, {}
+                )):
+            worker.main([])
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["--fixture-worker"]:
+        fixture_worker()
+    else:
+        unittest.main()

@@ -10,7 +10,7 @@ Every public subcommand and option matches `mz <command> --help`:
 
 | Command | Summary | Flags & Defaults |
 | --- | --- | --- |
-| `mz check <path>` | Compile, perform, check devices, and run static rules and assertions; render and run acoustic rules with `--audio` (or any flag that implies it). | `--audio`, `--section <sec#k>` (implies `--audio`), `--baseline <path>` (implies `--audio`), `--save-baseline <path>` (implies `--audio`), `--json`, `--reference <TARGET=WAV>` (repeatable; implies `--audio`), `--allow-vocal-fallback`, `--daemon`, `--no-daemon` |
+| `mz check <path>` | Compile, perform, check devices, and run static rules and assertions; render and run acoustic rules with `--audio` (or any flag that implies it). | `--resources <file>`, `--audio`, `--section <sec#k>` (implies `--audio`), `--baseline <path>` (implies `--audio`), `--save-baseline <path>` (implies `--audio`), `--json`, `--reference <TARGET=WAV>` (repeatable; implies `--audio`), `--allow-vocal-fallback`, `--daemon`, `--no-daemon` |
 | `mz eval <path> [expr]` | Inspect resolved `FormSpine` sections, harmony timelines, `PartScore` counts, `SessionTopology`, and (with `--json`) `part_performance`, second-resolved `timeline`, lowered `performed` events/gestures, and `failing_checks`; or evaluate `[expr]` in `<path>`. Exits `0` even when checks fail (`mz check` is the gate). | `--json` |
 | `mz fmt [paths...]` | Canonical CST formatter preserving all tokens and comments (normalizes whitespace and indentation; refuses with `E0149` if reformatted output would not re-lex and re-parse equivalently). | `--check` (exits `1` if formatting differs) |
 | `mz render <path>` | Offline audio render to WAV (default `<piece_name>.wav`). | `-o`/`--out <wav>`, `--section <sec#k>`, `--fresh`, `--preview` (requires `--section`), `--tail <seconds>`, `--allow-vocal-fallback`, `--sample-rate <8000..=384000>` (default `48000`), `--bit-depth 16\|24\|32` (default `32`), `--daemon`, `--no-daemon` |
@@ -127,6 +127,20 @@ Diagnostics print as `error[CODE]: message` or `warning[CODE]: message`, followe
 - `--sample-rate <Hz>`: `8000`–`384000` Hz (default `48000`).
 - `--bit-depth 16|24|32`: WAV sample format — `16` (dithered integer), `24` (integer), or `32` (32-bit float, default). Any clipping when writing integer WAV raises `W0354`.
 - `mz stems`: `--format wav|wavpack|both` (default `both`). WavPack stems are always 32-bit float. `--buses` writes `bus_<id>` stems alongside track stems (conflicts with `--only`); `--only <ids>` restricts output to named tracks and buses. Stem files stream through `.partial` files and rename atomically on completion.
+
+### Inspect playback resources
+
+Run `mz check piece.mz --resources resources.json` before a render. The command writes a separate JSON file even when you use `--json` for the gate metrics. It inspects the compiled score and existing cache before any requested audio pass. To see a new take, run the check again after `mz vocals`.
+
+In `vocals`, find the track, then the group and phrase. Each phrase has a `start_frame` on the group’s sample clock, a padded length in frames and the local note times. Use the zero-based note index to match `notes` to `worker.notes`. The score supplies the current `tone_id` and `score_phones`. Identical phrases at different points in the piece can share a recording.
+
+- `uncached` gives the requested cut. `builtin` shows how the score would be split for a worker. The built-in voice synthesizes the track as a whole.
+- `cached_audio_only` means the recording has no validated alignment. An older worker can still supply audio.
+- `cached_aligned` shows the phones sent to the model after pronunciation lookup, overrides, slurs and coda placement. Each phone has a syllable number starting at zero within the phrase. `default_vowel` flags a failed lookup. Worker times count microseconds from the start of the padded phrase. These are synthesis instructions. Listen to the recording to judge diction.
+
+The worker reports the control mode it used, any reason for switching modes and content hashes of the model and prompt when available. The backend digest covers configuration and the files named in `fingerprint_paths`. An empty list leaves the model `unpinned`. With `declared_inputs`, check that the list includes every file that could change the sound. A hash on a cached take describes the previous synthesis. It cannot detect changes to undeclared files.
+
+The report omits command lines, prompt text, lyrics and local file paths. Track and part names, note times and phonemes can still identify music. Review them before sharing.
 
 ### Vocal Synthesis Phrases, Config, Cache, & Fallback
 

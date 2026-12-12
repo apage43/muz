@@ -309,6 +309,7 @@ pub fn build_vocal_synth_requests(
             None => (None, 0.0),
         };
         let seg = VocalNoteSegment {
+            tone_id: Some(t.tone_id.0),
             onset_s: t.onset.0,
             release_s: t.release.0,
             pitch_midi: t.pitch_midi,
