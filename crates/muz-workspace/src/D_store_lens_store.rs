@@ -531,6 +531,7 @@ fn answers_must_name_a_recorded_request_and_an_offered_candidate() -> Result<()>
     let dir = tempdir()?;
     let store = CollaborationStore::open(dir.path())?;
     let request = RequestRecord {
+        blind: false,
         ulid: generate_ulid(),
         base_revision: 0,
         prompt: "which take".into(),

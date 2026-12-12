@@ -73,6 +73,7 @@ fn immutable_records_survive_reopen() -> Result<()> {
         attached_changes: vec![],
     };
     let request = RequestRecord {
+        blind: false,
         ulid: generate_ulid(),
         base_revision: 0,
         prompt: "test".into(),

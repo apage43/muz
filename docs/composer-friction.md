@@ -18,12 +18,6 @@ Record language, type-system, standard-library, or engine friction encountered w
 
 ## Active Friction Log
 
-### Explicit A/B choice inherits an implicit first-candidate recommendation
-
-- **Reproduction:** Create a two-candidate audition with `--candidate 'a:Take A:a.wav'` and `--candidate 'b:Take B:b.wav:recommended'`. Both persisted candidates are marked recommended.
-- **Expected:** An explicit recommendation on one candidate should suppress the first-candidate default.
-- **Workaround:** Put the recommended candidate first or pass an explicit `:false` flag on the first candidate. An already recorded request keeps its historical flags.
-
 ### Repeated signal formulas in lexical patches require inline duplication
 
 - **Reproduction:** Define `fn twice(x) = x * 2.0` in a module and call it from a patch signal expression, such as `node f = twice(note.freq)`. The call fails with `E0213`.

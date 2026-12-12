@@ -556,7 +556,7 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 true
             }
-            "a" | "A" if s.abx.compare_active || s.abx.clips_loaded => {
+            "a" | "A" if s.abx.compare_active || s.abx.clips_loaded() => {
                 if !repeat {
                     s.switch_abx(AbxSide::A);
                 }
@@ -568,13 +568,13 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
                 }
                 true
             }
-            "b" | "B" if s.abx.compare_active || s.abx.clips_loaded => {
+            "b" | "B" if s.abx.compare_active || s.abx.clips_loaded() => {
                 if !repeat {
                     s.switch_abx(AbxSide::B);
                 }
                 true
             }
-            "x" | "X" if s.abx.compare_active || s.abx.clips_loaded => {
+            "x" | "X" if s.abx.compare_active || s.abx.clips_loaded() => {
                 if !repeat {
                     s.switch_abx(AbxSide::X);
                 }

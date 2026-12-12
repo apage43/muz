@@ -162,7 +162,16 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
     let mut container = col().key("requests-section").w(inner_w).gap(8.0);
 
     // Active A/B/X comparator banner when clips are loaded
-    if s.abx.clips_loaded || s.abx.rendering {
+    if s.abx.rendering() {
+        container = container.child(
+            compact_button(
+                "trial-cancel",
+                "Cancel comparison",
+                "Stop loading this pair",
+            )
+            .on_press(|st: &mut DeskState| st.stop_abx_compare()),
+        );
+    } else if s.abx.clips_loaded() {
         let abx_btn = |side: AbxSide| {
             let active = s.abx.active == side;
             compact_toggle(
@@ -207,10 +216,16 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                         .gap(6.0)
                         .child(
                             meta_bold(
-                                if s.abx.rendering {
-                                    "Rendering A/B/X in background…".into()
-                                } else if s.abx.compare_active {
-                                    format!("Listening to {}, a render", s.abx.active.label())
+                                if s.abx.compare_active {
+                                    format!(
+                                        "{} · {}",
+                                        if s.abx.mode == crate::state::ListeningMode::Preference {
+                                            "Preference"
+                                        } else {
+                                            "ABX"
+                                        },
+                                        s.abx.active.label()
+                                    )
                                 } else {
                                     "A/B/X ready (live engine active)".into()
                                 },
@@ -226,6 +241,49 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                         .children(lufs_chip),
                 )
                 .child(
+                    meta_text(
+                        format!("A → {}   B → {}", s.abx.label_a, s.abx.label_b),
+                        theme::text(),
+                    )
+                    .wrap()
+                    .w_full(),
+                )
+                .children(
+                    (s.abx.mode == crate::state::ListeningMode::Discrimination).then(|| {
+                        if s.abx.revealed {
+                            let result = match s.abx.guess {
+                                Some(side) if (side == AbxSide::B) == s.abx.hidden_x_is_b => {
+                                    "Correct"
+                                }
+                                Some(_) => "Incorrect",
+                                None => "Revealed",
+                            };
+                            meta_text(format!("{result} · {}", s.abx.status_text()), theme::text())
+                        } else if s.abx.heard_x() {
+                            row()
+                                .gap(6.0)
+                                .child(
+                                    compact_button(
+                                        "guess-a",
+                                        "X is A",
+                                        "Record a guess and reveal X",
+                                    )
+                                    .on_press(|st: &mut DeskState| st.guess_x(AbxSide::A)),
+                                )
+                                .child(
+                                    compact_button(
+                                        "guess-b",
+                                        "X is B",
+                                        "Record a guess and reveal X",
+                                    )
+                                    .on_press(|st: &mut DeskState| st.guess_x(AbxSide::B)),
+                                )
+                        } else {
+                            meta_text("Play X to guess its identity", theme::dim())
+                        }
+                    }),
+                )
+                .child(
                     row()
                         .w_full()
                         .items_center()
@@ -237,17 +295,25 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                             compact_toggle(
                                 "abx-reveal",
                                 if s.abx.revealed {
-                                    s.abx.status_text()
+                                    "New trial"
+                                } else if s.abx.mode == crate::state::ListeningMode::Preference {
+                                    "Try ABX"
                                 } else {
-                                    "Reveal X".into()
+                                    "Reveal X"
                                 },
                                 s.abx.revealed,
-                                "Reveal whether blind X is A or B",
+                                "Reveal X without voting, or start another trial",
                             )
                             .grow(1.0)
                             .min_w(0.0)
                             .h(28.0)
-                            .on_press(|st: &mut DeskState| st.toggle_abx_reveal()),
+                            .on_press(|st: &mut DeskState| {
+                                if st.abx.mode == crate::state::ListeningMode::Preference {
+                                    st.switch_abx(AbxSide::X);
+                                } else {
+                                    st.toggle_abx_reveal();
+                                }
+                            }),
                         ),
                 )
                 .child(
@@ -266,7 +332,7 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                         } else {
                             compact_button(
                                 "abx-resume",
-                                "Play render",
+                                "Resume comparison",
                                 "Switch back to rendered A/B/X comparison",
                             )
                             .grow(1.0)
@@ -342,7 +408,7 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                     .hover(theme::hover_subtle())
                     .cursor(Cursor::Default)
                     .help("Expand or focus this listening request")
-                    .on_press(move |st: &mut DeskState| st.review.expanded_request_idx = ri)
+                    .on_press(move |st: &mut DeskState| st.focus_request(ri))
                     .child(meta_mono(format!("Request #{}", ri + 1), theme::dim()))
                     .child(status_tag),
             )
@@ -371,50 +437,57 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
         }
 
         // Unanswered request: show honest audio comparison button + candidate choices + send step
-        let audio_check = s.request_audio_status(ri);
-        let compare_row = match audio_check {
-            Ok(_) => row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(
-                    compact_button(
-                        format!("req-compare-{ri}"),
-                        "Compare A/B/X",
-                        "Load candidate audio files for level-matched blind A/B/X comparison",
-                    )
-                    .on_press(move |st: &mut DeskState| st.load_abx_for_request(ri)),
-                )
-                .child(meta_text("Keys A / B / X", theme::faint())),
-            Err(why) => row()
-                .w_full()
-                .items_center()
-                .gap(8.0)
-                .child(button_disabled(
-                    format!("req-compare-dis-{ri}"),
-                    "Compare A/B/X",
-                    &why,
-                ))
-                .child(
-                    meta_text(&why, theme::faint())
+        if req.candidates.len() >= 2 {
+            let mut pairs = row().w_full().gap(4.0);
+            for (i, a) in req.candidates.iter().enumerate() {
+                for b in &req.candidates[i + 1..] {
+                    let ids = [a.id.clone(), b.id.clone()];
+                    let uid = req.ulid.clone();
+                    pairs = pairs.child(
+                        compact_button(
+                            format!("req-compare-{ri}-{}-{}", a.id, b.id),
+                            format!("{} / {}", a.id, b.id),
+                            format!("Compare {} and {} at matched loudness", a.id, b.id),
+                        )
                         .min_w(0.0)
-                        .truncate()
-                        .help_when_truncated(&why),
-                ),
-        };
-        card = card.child(compare_row);
+                        .grow(1.0)
+                        .on_press(move |st: &mut DeskState| {
+                            if let Some(idx) = st.requests.iter().position(|r| r.ulid == uid) {
+                                st.load_request_pair(idx, ids.clone());
+                            }
+                        }),
+                    );
+                }
+            }
+            card = card
+                .child(meta_bold(
+                    if req.blind {
+                        "Blind preference · compare a pair"
+                    } else {
+                        "Compare a pair"
+                    },
+                    theme::dim(),
+                ))
+                .child(pairs);
+        }
 
         let pending_choice = s
             .review
             .pending_request_choice
             .as_ref()
-            .filter(|(idx, _)| *idx == ri)
+            .filter(|(id, _)| *id == req.ulid)
             .map(|(_, cid)| cid.as_str());
 
         let mut cands_col = col().w_full().gap(6.0);
+        let recommended = req.visible_recommendation();
         for cand in &req.candidates {
             let chosen = pending_choice == Some(cand.id.as_str());
             let cid = cand.id.clone();
+            let label = if req.blind { &cid } else { &cand.label };
+            let heard = s
+                .review
+                .heard_candidates
+                .contains(&(req.ulid.clone(), cand.id.clone()));
             cands_col = cands_col.child(
                 row()
                     .key(format!("req-{ri}-cand-{}", cand.id))
@@ -443,13 +516,14 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                             .grow(1.0)
                             .gap(2.0)
                             .child(
-                                control_text(&cand.label, theme::text())
+                                control_text(label, theme::text())
                                     .min_w(0.0)
                                     .truncate()
-                                    .help_when_truncated(&cand.label),
+                                    .help_when_truncated(label),
                             )
+                            .children(heard.then(|| meta_bold("Heard", theme::ok())))
                             .children(
-                                cand.recommended
+                                (recommended == Some(cand.id.as_str()))
                                     .then(|| meta_bold("Recommended", theme::warn())),
                             ),
                     )
@@ -486,7 +560,7 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                 .on_edit(|st: &mut DeskState| &mut st.review.answer_comment);
 
             let send_btn = if let Some(cid) = pending_choice {
-                let lbl = if s.review.confirm_unauditioned_req == Some(ri) {
+                let lbl = if s.review.confirm_unauditioned_req == s.review.pending_request_choice {
                     format!("Confirm send ({cid})")
                 } else {
                     format!("Send answer ({cid})")

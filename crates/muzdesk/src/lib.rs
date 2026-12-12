@@ -383,6 +383,7 @@ part lead_part in chorus : Poly {
         // 3 listening requests (request 1 answered, requests 2 & 3 open)
         for i in 1..=3 {
             let req = RequestRecord {
+                blind: false,
                 ulid: format!("01JFIXTUREREQ00000000000{i:02}"),
                 base_revision: 1,
                 prompt: format!("Request #{i}: compare clean vs bright tonal balance?"),
@@ -509,7 +510,7 @@ part lead_part in chorus : Poly {
         // Missing candidate audio disables A/B/X and NEVER substitutes live-vs-staged!
         st.load_abx_for_request(1);
         assert!(
-            !st.abx.clips_loaded,
+            !st.abx.clips_loaded(),
             "missing candidate audio must NOT load clips"
         );
         assert!(
@@ -3557,7 +3558,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         st.shell.rail = Some(Rail::Review);
         st.shell.review_tab = state::ReviewTab::Notes;
         st.abx.compare_active = false;
-        st.abx.clips_loaded = false;
+        st.abx = Default::default();
         st.abx.active = AbxSide::B;
         assert!(!st.show_all_automation);
         let a_ev = rune::KeyEvent {
@@ -3576,7 +3577,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         );
 
         // Once ABX clips are loaded, `A`/`B`/`X` switch ABX candidates cleanly
-        st.abx.clips_loaded = true;
+        st.abx.scene_pair();
         assert!(keys::on_key(&mut st, &a_ev, &mut tx));
         assert_eq!(st.abx.active, AbxSide::A);
         assert!(

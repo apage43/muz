@@ -156,19 +156,128 @@ fn X_cli_a_stage_refusal_for_a_directory_names_the_project() {
     assert!(!err.contains("break :"), "{err}");
 }
 
+fn request_cli(root: &Path, args: &[&str]) -> anyhow::Result<String> {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Args {
+        #[command(flatten)]
+        cmd: crate::cli_collab::RequestCmd,
+    }
+    let args = Args::try_parse_from(std::iter::once("request").chain(args.iter().copied()))?;
+    crate::cli_collab::run_request(root, args.cmd)
+}
+
+#[test]
+fn X_cli_resolves_recommendations_only_after_reading_every_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("p.mz"), PIECE).unwrap();
+    for (specs, blind, flags, shown) in [
+        (["A:first", "B:second"], false, [true, false], Some("A")),
+        (
+            ["A:first", "B:second:b.wav:recommended"],
+            false,
+            [false, true],
+            Some("B"),
+        ),
+        (["A:first::false", "B:second"], false, [false, false], None),
+        (["A:first", "B:second"], true, [false, false], None),
+        (
+            ["A:first", "B:second:b.wav:recommended"],
+            true,
+            [false, true],
+            None,
+        ),
+    ] {
+        let mut args = vec![
+            "--prompt",
+            "pick",
+            "--json",
+            "--candidate",
+            specs[0],
+            "--candidate",
+            specs[1],
+        ];
+        if blind {
+            args.push("--blind");
+        }
+        let made: muz_proto::RequestRecord =
+            serde_json::from_str(&request_cli(root, &args).unwrap()).unwrap();
+        assert_eq!(made.blind, blind);
+        assert_eq!(
+            made.candidates
+                .iter()
+                .map(|c| c.recommended)
+                .collect::<Vec<_>>(),
+            flags
+        );
+        assert_eq!(made.visible_recommendation(), shown);
+    }
+    for (a, b) in [
+        ("A:a", "A:b"),
+        ("A:a::recommended", "B:b::true"),
+        ("A:a", "B:b::typo"),
+        (":a", "B:b"),
+    ] {
+        assert!(
+            request_cli(
+                root,
+                &["--prompt", "pick", "--candidate", a, "--candidate", b]
+            )
+            .is_err()
+        );
+    }
+    let listed: serde_json::Value =
+        serde_json::from_str(&request_cli(root, &["--json"]).unwrap()).unwrap();
+    assert_eq!(listed["requests"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn X_cli_leaves_conflicting_historical_flags_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("p.mz"), PIECE).unwrap();
+    let folder = root.join(".muzdesk/requests");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("01JA0000000000000000000000.toml");
+    let source = r#"ulid = "01JA0000000000000000000000"
+base_revision = 0
+prompt = "pick"
+[[candidates]]
+id = "A"
+label = "left"
+recommended = true
+[[candidates]]
+id = "B"
+label = "right"
+recommended = true
+"#;
+    std::fs::write(&path, source).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&request_cli(root, &["--json"]).unwrap()).unwrap();
+    let req: muz_proto::RequestRecord =
+        serde_json::from_value(json["requests"][0].clone()).unwrap();
+    assert!(!req.blind);
+    assert!(req.candidates.iter().all(|c| c.recommended));
+    assert_eq!(req.visible_recommendation(), None);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+}
+
 #[test]
 fn X_cli_request_answers_read_without_debug_formatting() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::write(root.join("p.mz"), PIECE).unwrap();
-    let made = crate::cli_collab::run_request(
+    let made = request_cli(
         root,
-        Some("which?".into()),
-        &["A:first".into(), "B:second".into()],
-        None,
-        None,
-        None,
-        false,
+        &[
+            "--prompt",
+            "which?",
+            "--candidate",
+            "A:first",
+            "--candidate",
+            "B:second",
+        ],
     )
     .unwrap();
     let request = made
@@ -178,34 +287,16 @@ fn X_cli_request_answers_read_without_debug_formatting() {
         .next()
         .unwrap()
         .to_owned();
-    let listed = crate::cli_collab::run_request(root, None, &[], None, None, None, false).unwrap();
+    let listed = request_cli(root, &[]).unwrap();
     assert!(listed.contains("answers: none"), "{listed}");
-    let answered = crate::cli_collab::run_request(
-        root,
-        None,
-        &[],
-        Some(request.clone()),
-        Some("A".into()),
-        None,
-        false,
-    )
-    .unwrap();
+    let answered = request_cli(root, &["--answer", &request, "--pick", "A"]).unwrap();
     assert!(
         answered.ends_with(&format!("for request {request}: picked A")),
         "{answered}"
     );
-    let commented = crate::cli_collab::run_request(
-        root,
-        None,
-        &[],
-        Some(request),
-        None,
-        Some("both fine".into()),
-        false,
-    )
-    .unwrap();
+    let commented = request_cli(root, &["--answer", &request, "--comment", "both fine"]).unwrap();
     assert!(commented.ends_with(": comment only"), "{commented}");
-    let listed = crate::cli_collab::run_request(root, None, &[], None, None, None, false).unwrap();
+    let listed = request_cli(root, &[]).unwrap();
     assert!(listed.contains("answers: A, comment"), "{listed}");
     for text in [&answered, &commented, &listed] {
         assert!(!text.contains("Some(") && !text.contains("[\""), "{text}");

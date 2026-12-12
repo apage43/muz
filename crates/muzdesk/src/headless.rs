@@ -385,10 +385,11 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
     let clip_a = render_workspace_span_clip("Ref A", &ws, ab_span, DEFAULT_SAMPLE_RATE)?;
     let clip_b = clip_a.clone();
     engine.send(EngineCmd::LoadAbxClips {
-        clips: vec![clip_a, clip_b],
+        clips: crate::player::MatchedPair::new([clip_a, clip_b]).map_err(anyhow::Error::msg)?,
+        generation: 1,
         offset_secs: ws.topology.spine.ticks_to_seconds(ab_span.start).0,
         enabled: true,
-        hidden_x_is_b: true,
+        hidden_x_is_b: true.into(),
     });
     engine.send(EngineCmd::Play);
     engine.send(EngineCmd::SwitchAbx(AbxSide::A));

@@ -132,10 +132,26 @@ pub struct RequestCandidate {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RequestRecord {
+    /// Hide endorsements while the listener chooses a preference.
+    #[serde(default)]
+    pub blind: bool,
     pub ulid: String,
     pub base_revision: u64,
     pub prompt: String,
     pub candidates: Vec<RequestCandidate>,
+}
+
+impl RequestRecord {
+    /// Historical requests can contain conflicting flags. Preserve the
+    /// record verbatim and show an endorsement only when unambiguous.
+    pub fn visible_recommendation(&self) -> Option<&str> {
+        if self.blind {
+            return None;
+        }
+        let mut flagged = self.candidates.iter().filter(|c| c.recommended);
+        let first = flagged.next()?;
+        flagged.next().is_none().then_some(first.id.as_str())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

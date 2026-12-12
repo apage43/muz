@@ -265,6 +265,7 @@ fn W_desk_a_refused_answer_is_reported_and_keeps_the_comment() {
     let mut st = open_threaded(&piece);
     // A request the desk shows but the store does not hold (removed elsewhere).
     st.requests.push(muz_proto::RequestRecord {
+        blind: false,
         ulid: muz_workspace::generate_ulid(),
         base_revision: 0,
         prompt: "Which take?".into(),

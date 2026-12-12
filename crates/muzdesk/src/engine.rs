@@ -16,7 +16,7 @@ pub use profile::{DeskBlockProfile, profile_workspace};
 
 use crate::daemon_link::{DaemonLink, ShmPublisher, TelemetryRegion, daemon_render};
 use crate::mix::LiveMixState;
-use crate::player::{BounceClip, BouncePlayer};
+use crate::player::{BounceClip, BouncePlayer, MatchedPair};
 use crate::rt_sched::{RealtimeScheduling, promote_current_thread};
 use crate::state::{AbxSide, BgJobEntry, OfflineMix};
 use anyhow::{Context, Result};
@@ -897,6 +897,22 @@ impl std::fmt::Debug for RestartedPlugin {
     }
 }
 
+/// Keep a trial assignment out of command traces.
+#[derive(Clone, Copy)]
+pub struct HiddenX(bool);
+
+impl From<bool> for HiddenX {
+    fn from(is_b: bool) -> Self {
+        Self(is_b)
+    }
+}
+
+impl std::fmt::Debug for HiddenX {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("(hidden)")
+    }
+}
+
 /// Commands sent from the UI thread (or headless test harness) to `DeskAudioEngine`.
 #[derive(Debug)]
 pub enum EngineCmd {
@@ -947,14 +963,15 @@ pub enum EngineCmd {
     #[doc(hidden)]
     PluginRestarted(Box<RestartedPlugin>),
     LoadAbxClips {
-        clips: Vec<BounceClip>,
+        clips: MatchedPair,
+        generation: u64,
         offset_secs: f64,
         enabled: bool,
         /// Which clip X plays for the trial these clips start.
-        hidden_x_is_b: bool,
+        hidden_x_is_b: HiddenX,
     },
     /// New blind trial on the loaded clips: which clip X plays from now on.
-    SetAbxHiddenX(bool),
+    SetAbxHiddenX(HiddenX, u64),
     SwitchAbx(AbxSide),
     SetAbxCompareActive(bool),
     SetCachedBounce(Option<BouncePlayback>),
@@ -997,8 +1014,42 @@ impl RecentUnderruns {
     }
 }
 
+// Keep the trial tag with the samples all the way through the ring. Producer
+// progress alone cannot tell us whether any candidate reached the audio device.
+#[derive(Clone, Copy)]
+struct OutputFrame {
+    samples: [f32; 2],
+    audition: u64,
+}
+
+impl OutputFrame {
+    fn write_to(self, frame: &mut [f32], heard: &mut u64) {
+        let [l, r] = self.samples;
+        for (ch, slot) in frame.iter_mut().enumerate() {
+            *slot = if ch == 0 { l } else { r };
+        }
+        if self.audition != 0 && (l != 0.0 || (frame.len() > 1 && r != 0.0)) {
+            if *heard >> 3 != self.audition >> 3 {
+                *heard = 0;
+            }
+            *heard |= self.audition;
+        }
+    }
+}
+
+impl AbxSide {
+    pub(crate) const fn playback_mask(self) -> u64 {
+        match self {
+            Self::A => 1,
+            Self::B => 2,
+            Self::X => 4,
+        }
+    }
+}
+
 /// Shared atomic/locked telemetry published from the render worker to the UI.
 pub struct SharedTelemetry {
+    heard: AtomicU64,
     snapshot: Mutex<ShmTelemetrySnapshot>,
     node_cpu_pct: Mutex<BTreeMap<NodeId, f32>>,
     seq: AtomicU64,
@@ -1031,6 +1082,7 @@ impl SharedTelemetry {
     fn new(initial: ShmTelemetrySnapshot, output_label: String) -> Self {
         let (audio_error_tx, audio_error_rx) = mpsc::sync_channel(8);
         Self {
+            heard: AtomicU64::new(0),
             snapshot: Mutex::new(initial),
             node_cpu_pct: Mutex::new(BTreeMap::new()),
             seq: AtomicU64::new(initial.sequence),
@@ -1247,7 +1299,7 @@ impl NullSink {
     const BLOCK: usize = 480;
 
     fn start(
-        mut consumer: rtrb::Consumer<[f32; 2]>,
+        mut consumer: rtrb::Consumer<OutputFrame>,
         cursors: Arc<PcmRingCursors>,
         telemetry: Arc<SharedTelemetry>,
         sample_rate: u32,
@@ -1345,7 +1397,7 @@ impl EngineHandle {
         waker: Option<Waker>,
         plugin_loader: Option<PluginLoader>,
     ) -> Result<Self> {
-        let (producer, consumer) = rtrb::RingBuffer::<[f32; 2]>::new(RING_CAPACITY_FRAMES);
+        let (producer, consumer) = rtrb::RingBuffer::<OutputFrame>::new(RING_CAPACITY_FRAMES);
         let cursors = Arc::new(PcmRingCursors::new(RING_CAPACITY_FRAMES as u64));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
@@ -1561,6 +1613,10 @@ impl EngineHandle {
         self.inner.sample_rate
     }
 
+    pub(crate) fn heard(&self) -> u64 {
+        self.inner.telemetry.heard.load(Ordering::Relaxed)
+    }
+
     pub fn telemetry(&self) -> ShmTelemetrySnapshot {
         self.inner.telemetry.read()
     }
@@ -1677,7 +1733,7 @@ impl EngineHandle {
 }
 
 fn open_cpal_sink(
-    mut consumer: rtrb::Consumer<[f32; 2]>,
+    mut consumer: rtrb::Consumer<OutputFrame>,
     cursors: Arc<PcmRingCursors>,
     telemetry: Arc<SharedTelemetry>,
 ) -> Result<(cpal::Stream, u32, String)> {
@@ -1701,15 +1757,19 @@ fn open_cpal_sink(
             let frames = out.len() / channels.max(1);
             telemetry.note_sink_callback(frames);
             let mut popped = 0u64;
+            // Only the device callback writes this value. The null sink never votes.
+            let previous = telemetry.heard.load(Ordering::Relaxed);
+            let mut heard = previous;
             for frame in out.chunks_mut(channels.max(1)) {
-                if let Ok([l, r]) = consumer.pop() {
+                if let Ok(output) = consumer.pop() {
                     popped += 1;
-                    for (ch, slot) in frame.iter_mut().enumerate() {
-                        *slot = if ch == 0 { l } else { r };
-                    }
+                    output.write_to(frame, &mut heard);
                 } else {
                     frame.fill(0.0);
                 }
+            }
+            if previous != heard {
+                telemetry.heard.store(heard, Ordering::Relaxed);
             }
             if popped < frames as u64 {
                 telemetry.note_sink_shortfall();
@@ -2124,6 +2184,7 @@ struct EngineWorker {
     cached_bounce: Option<BouncePlayback>,
     frozen_inputs: FrozenInputs,
     abx_side: AbxSide,
+    abx_generation: u64,
     abx_hidden_x_is_b: bool,
     sample_rate: u32,
     playing: bool,
@@ -2134,7 +2195,7 @@ struct EngineWorker {
     total_frames: u64,
     tail_quiet_frames: usize,
     seq: u64,
-    producer: rtrb::Producer<[f32; 2]>,
+    producer: rtrb::Producer<OutputFrame>,
     cursors: Arc<PcmRingCursors>,
     telemetry: Arc<SharedTelemetry>,
     shm: Option<ShmPublisher>,
@@ -2156,7 +2217,7 @@ impl EngineWorker {
     #[allow(clippy::too_many_arguments)]
     fn new(
         sample_rate: u32,
-        producer: rtrb::Producer<[f32; 2]>,
+        producer: rtrb::Producer<OutputFrame>,
         cursors: Arc<PcmRingCursors>,
         telemetry: Arc<SharedTelemetry>,
         waker: Option<Waker>,
@@ -2207,6 +2268,7 @@ impl EngineWorker {
             cached_bounce: None,
             frozen_inputs: Vec::new(),
             abx_side: AbxSide::A,
+            abx_generation: 0,
             abx_hidden_x_is_b: false,
             sample_rate: sample_rate.max(8_000),
             playing: false,
@@ -2807,7 +2869,11 @@ impl EngineWorker {
             }
             EngineCmd::SetFrozenInputs(inputs) => self.set_frozen_inputs(inputs),
             EngineCmd::Play => {
-                if let Some(bounce) = &self.cached_bounce {
+                if self.bounce_player.enabled {
+                    if self.bounce_player.ended() {
+                        self.bounce_player.seek_secs(0.0);
+                    }
+                } else if let Some(bounce) = &self.cached_bounce {
                     if self.current_frame < bounce.start || self.current_frame >= bounce.end() {
                         self.current_frame = bounce.start;
                         self.seek_position = None;
@@ -2837,7 +2903,11 @@ impl EngineWorker {
                 self.playing = !self.playing;
                 self.tail_quiet_frames = 0;
                 if self.playing {
-                    if !self.looping && self.current_frame >= self.total_frames {
+                    if self.bounce_player.enabled {
+                        if self.bounce_player.ended() {
+                            self.bounce_player.seek_secs(0.0);
+                        }
+                    } else if !self.looping && self.current_frame >= self.total_frames {
                         self.current_frame = 0;
                         self.bounce_player.seek_secs(0.0);
                         if let Some(bounce) = &self.cached_bounce {
@@ -3181,17 +3251,21 @@ impl EngineWorker {
             }
             EngineCmd::LoadAbxClips {
                 clips,
+                generation,
                 offset_secs,
                 enabled,
                 hidden_x_is_b,
             } => {
-                self.abx_hidden_x_is_b = hidden_x_is_b;
+                self.abx_hidden_x_is_b = hidden_x_is_b.0;
+                self.abx_generation = generation;
+                self.abx_side = AbxSide::A;
                 self.bounce_player.load(clips, offset_secs, enabled);
                 self.apply_abx_side();
                 self.publish_snapshot(0);
             }
-            EngineCmd::SetAbxHiddenX(hidden_x_is_b) => {
-                self.abx_hidden_x_is_b = hidden_x_is_b;
+            EngineCmd::SetAbxHiddenX(hidden_x_is_b, generation) => {
+                self.abx_generation = generation;
+                self.abx_hidden_x_is_b = hidden_x_is_b.0;
                 self.apply_abx_side();
             }
             EngineCmd::SwitchAbx(side) => {
@@ -3313,16 +3387,23 @@ impl EngineWorker {
         self.vocal_playing_flag
             .store(self.playing, Ordering::Relaxed);
 
+        let mut audition = 0;
+        let mut mixed = 0;
         let (master_l, master_r) = if self.playing
             && self.bounce_player.enabled
             && self.bounce_player.has_clips()
         {
+            audition = (self.abx_generation << 3) | self.abx_side.playback_mask();
+            mixed = self.bounce_player.mixed_prefix();
             let (ml, mr) = self.bounce_player.render_block(
                 sample_rate,
                 &mut self.out_l[..n],
                 &mut self.out_r[..n],
                 self.looping,
             );
+            if !self.looping && self.bounce_player.ended() {
+                self.playing = false;
+            }
             let piece_secs = self.bounce_player.offset_secs + self.bounce_player.pos_secs;
             self.current_frame = (piece_secs * sample_rate as f64).round().max(0.0) as u64;
             self.strip_peaks_l.fill(0.0);
@@ -3605,7 +3686,14 @@ impl EngineWorker {
         // Push stereo block into SPSC ring buffer
         let mut written = 0u64;
         for i in 0..n {
-            if self.producer.push([self.out_l[i], self.out_r[i]]).is_ok() {
+            if self
+                .producer
+                .push(OutputFrame {
+                    samples: [self.out_l[i], self.out_r[i]],
+                    audition: if i < mixed { 0 } else { audition },
+                })
+                .is_ok()
+            {
                 written += 1;
             } else {
                 break;

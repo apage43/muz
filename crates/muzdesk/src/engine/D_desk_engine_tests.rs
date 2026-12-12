@@ -276,7 +276,7 @@ fn D_desk_engine_plays_the_hidden_clip_it_is_told_for_x() {
         .map(|i| 0.3 * (i as f32 * 220.0 * std::f32::consts::TAU / rate as f32).sin())
         .collect();
     let silence = vec![0.0_f32; tone.len()];
-    let clips = vec![
+    let clips = [
         BounceClip::from_planar("left", &tone, &silence, rate),
         BounceClip::from_planar("right", &silence, &tone, rate),
     ];
@@ -286,10 +286,11 @@ fn D_desk_engine_plays_the_hidden_clip_it_is_told_for_x() {
     assert!(engine.wait_until_ready(Duration::from_secs(10)));
     engine.send(EngineCmd::SetLooping(true));
     engine.send(EngineCmd::LoadAbxClips {
-        clips,
+        clips: MatchedPair::new(clips).unwrap(),
+        generation: 1,
         offset_secs: 0.0,
         enabled: true,
-        hidden_x_is_b: false,
+        hidden_x_is_b: false.into(),
     });
     engine.send(EngineCmd::SwitchAbx(AbxSide::X));
     engine.send(EngineCmd::Play);
@@ -314,9 +315,9 @@ fn D_desk_engine_plays_the_hidden_clip_it_is_told_for_x() {
         wait_for_side(false),
         "X plays clip A while the trial says so"
     );
-    engine.send(EngineCmd::SetAbxHiddenX(true));
+    engine.send(EngineCmd::SetAbxHiddenX(true.into(), 2));
     assert!(wait_for_side(true), "a new trial can make X clip B");
-    engine.send(EngineCmd::SetAbxHiddenX(false));
+    engine.send(EngineCmd::SetAbxHiddenX(false.into(), 3));
     assert!(wait_for_side(false), "and clip A again");
     engine.shutdown();
 }
@@ -349,4 +350,23 @@ fn D_desk_a_live_checkpoint_saves_only_when_the_ring_covers_it() {
         save_decision(room(RING_CAPACITY_FRAMES), RING_CAPACITY_FRAMES, 0, 96_000),
         SaveDecision::Skip
     );
+}
+
+#[test]
+fn D_desk_sink_credits_only_nonzero_output_under_the_current_trial() {
+    let mut heard = 0;
+    let mut emit = |generation: u64, side: AbxSide, samples, channels: usize| {
+        let mut out = [0.0; 2];
+        OutputFrame {
+            samples,
+            audition: (generation << 3) | side.playback_mask(),
+        }
+        .write_to(&mut out[..channels], &mut heard);
+        heard
+    };
+    assert_eq!(emit(1, AbxSide::A, [0.0; 2], 2), 0);
+    assert_eq!(emit(1, AbxSide::A, [0.0, 0.25], 1), 0);
+    assert_eq!(emit(1, AbxSide::A, [0.0, 0.25], 2), 9);
+    assert_eq!(emit(1, AbxSide::X, [0.25; 2], 2), 13);
+    assert_eq!(emit(2, AbxSide::B, [0.25; 2], 2), 18);
 }

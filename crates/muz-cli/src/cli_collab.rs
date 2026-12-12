@@ -37,10 +37,13 @@ pub(crate) struct RequestCmd {
     /// Path to the piece directory or a `.mz` file (default: `.`)
     path: Option<PathBuf>,
     /// Create a new listening request with this prompt (omit to list requests)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "answer")]
     prompt: Option<String>,
-    /// Add a candidate as `id:label[:audio_path][:recommended]` (repeatable)
-    #[arg(long = "candidate")]
+    /// Hide recommendations during preference voting and omit the automatic first choice
+    #[arg(long, requires = "prompt")]
+    blind: bool,
+    /// Add `id:label[:audio_path][:recommended|false]` (repeat for each option)
+    #[arg(long = "candidate", requires = "prompt")]
     candidates: Vec<String>,
     /// Record an answer for this request ULID
     #[arg(long)]
@@ -107,15 +110,7 @@ pub(crate) fn run_note_cmd(cmd: NoteCmd) -> Result<()> {
 /// `mz request`.
 pub(crate) fn run_request_cmd(cmd: RequestCmd) -> Result<()> {
     let root = resolve_collab_root(cmd.path.as_deref())?;
-    let out = run_request(
-        &root,
-        cmd.prompt,
-        &cmd.candidates,
-        cmd.answer,
-        cmd.pick,
-        cmd.comment,
-        cmd.json,
-    )?;
+    let out = run_request(&root, cmd)?;
     println!("{out}");
     Ok(())
 }
@@ -211,15 +206,67 @@ pub fn run_note(
     Ok(out.trim_end().to_owned())
 }
 
-pub fn run_request(
-    root: &Path,
-    prompt: Option<String>,
-    candidate_specs: &[String],
-    answer_for: Option<String>,
-    pick: Option<String>,
-    comment: Option<String>,
-    json: bool,
-) -> Result<String> {
+fn request_candidates(specs: &[String], blind: bool) -> Result<Vec<RequestCandidate>> {
+    let mut candidates = Vec::with_capacity(specs.len());
+    let mut ids = std::collections::BTreeSet::new();
+    let mut explicit = false;
+    let mut first_declined = false;
+    for spec in specs {
+        let mut fields = spec.split(':');
+        let id = fields.next().unwrap_or_default().trim();
+        let label = fields.next().unwrap_or(id).trim();
+        if id.is_empty() || label.is_empty() || !ids.insert(id) {
+            return Err(usage(format!(
+                "each candidate needs a unique ID and a label, check `{spec}`"
+            )));
+        }
+        let audio_path = fields.next().filter(|s| !s.is_empty()).map(str::to_owned);
+        let recommended = match fields.next() {
+            None => false,
+            Some("recommended" | "rec" | "true" | "1") => {
+                if explicit {
+                    return Err(usage("only one candidate can be recommended"));
+                }
+                explicit = true;
+                true
+            }
+            Some("false" | "0") => {
+                first_declined |= candidates.is_empty();
+                false
+            }
+            Some(_) => {
+                return Err(usage(format!(
+                    "use `recommended` or `false` as the last field of candidate `{id}`"
+                )));
+            }
+        };
+        if fields.next().is_some() {
+            return Err(usage(format!("too many fields in candidate `{id}`")));
+        }
+        candidates.push(RequestCandidate {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            audio_path,
+            recommended,
+        });
+    }
+    if !blind && !explicit && !first_declined && candidates.len() > 1 {
+        candidates[0].recommended = true;
+    }
+    Ok(candidates)
+}
+
+pub(crate) fn run_request(root: &Path, cmd: RequestCmd) -> Result<String> {
+    let RequestCmd {
+        prompt,
+        candidates: specs,
+        blind,
+        answer: answer_for,
+        pick,
+        comment,
+        json,
+        ..
+    } = cmd;
     let store = CollaborationStore::open(root)?;
     if let Some(request_ulid) = answer_for {
         if pick.is_none() && comment.is_none() {
@@ -248,31 +295,9 @@ pub fn run_request(
     }
     if let Some(prompt_text) = prompt {
         let rev = store.revision()?;
-        let mut candidates = Vec::new();
-        for (idx, raw) in candidate_specs.iter().enumerate() {
-            let parts: Vec<&str> = raw.split(':').collect();
-            let id = parts
-                .first()
-                .copied()
-                .unwrap_or(if idx == 0 { "A" } else { "B" });
-            let label = parts.get(1).copied().unwrap_or(id);
-            let audio_path = parts
-                .get(2)
-                .copied()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let recommended = parts
-                .get(3)
-                .is_some_and(|s| matches!(*s, "rec" | "recommended" | "true" | "1"))
-                || (candidate_specs.len() > 1 && idx == 0 && parts.len() <= 3);
-            candidates.push(RequestCandidate {
-                id: id.to_owned(),
-                label: label.to_owned(),
-                audio_path,
-                recommended,
-            });
-        }
+        let candidates = request_candidates(&specs, blind)?;
         let req = RequestRecord {
+            blind,
             ulid: generate_ulid(),
             base_revision: rev,
             prompt: prompt_text,

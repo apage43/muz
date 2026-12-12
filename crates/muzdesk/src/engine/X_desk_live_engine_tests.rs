@@ -52,7 +52,7 @@ automate ta.gain.gain_db = curve([[0beats, -60], [1beats, 0]], "step")
 
 struct Harness {
     worker: EngineWorker,
-    consumer: rtrb::Consumer<[f32; 2]>,
+    consumer: rtrb::Consumer<OutputFrame>,
     _loader: mpsc::Receiver<LoaderMsg>,
     retired_frozen: rtrb::Consumer<RetiredFrozen>,
 }
@@ -175,7 +175,10 @@ fn take(h: &mut Harness, frames: usize) -> Vec<f32> {
             break;
         }
         h.worker.render_one_block();
-        while let Ok([l, _]) = h.consumer.pop() {
+        while let Ok(OutputFrame {
+            samples: [l, _], ..
+        }) = h.consumer.pop()
+        {
             out.push(l);
         }
     }
@@ -833,7 +836,7 @@ fn cached_bounce_swaps_at_the_current_frame_and_seeks_and_loops_on_its_tempo_map
         .handle_cmd(EngineCmd::SetCachedBounce(Some(bounce)));
     assert_eq!(h.worker.current_frame, start + 17);
     h.worker.render_one_block();
-    assert_eq!(h.consumer.pop().unwrap(), [17.0 / rate as f32; 2]);
+    assert_eq!(h.consumer.pop().unwrap().samples, [17.0 / rate as f32; 2]);
     while h.consumer.pop().is_ok() {}
 
     let beat_two = ScoreTick(CANONICAL_PPQ * 2);
@@ -853,12 +856,12 @@ fn cached_bounce_swaps_at_the_current_frame_and_seeks_and_loops_on_its_tempo_map
     h.worker.handle_cmd(EngineCmd::SetLoop(Some(span)));
     h.worker.handle_cmd(EngineCmd::SetLooping(true));
     h.worker.render_one_block();
-    assert_eq!(h.consumer.pop().unwrap(), [1.0; 2]);
+    assert_eq!(h.consumer.pop().unwrap().samples, [1.0; 2]);
     assert_eq!(
-        h.consumer.pop().unwrap(),
+        h.consumer.pop().unwrap().samples,
         [(rate + 1) as f32 / rate as f32; 2]
     );
-    assert_eq!(h.consumer.pop().unwrap(), [1.0; 2]);
+    assert_eq!(h.consumer.pop().unwrap().samples, [1.0; 2]);
     assert_eq!(h.worker.current_frame, start * 2);
     assert_eq!(h.worker.tick_at_playhead(), beat_two);
 }
@@ -1168,7 +1171,7 @@ fn installing_a_frozen_input_keeps_live_transport_advancing() {
     assert_eq!(h.worker.current_frame, frame);
     h.worker.render_one_block();
     assert_eq!(h.worker.current_frame, frame + ENGINE_BLOCK_FRAMES as u64);
-    assert_eq!(h.consumer.pop().unwrap(), [0.125; 2]);
+    assert_eq!(h.consumer.pop().unwrap().samples, [0.125; 2]);
 
     h.retired_frozen
         .pop()
@@ -1201,4 +1204,55 @@ fn installing_a_frozen_input_keeps_live_transport_advancing() {
         &replacement
     ));
     assert!(h.worker.frozen_inputs[fader.0 as usize].is_none());
+}
+
+#[test]
+fn comparison_credits_consumed_audio_and_replays_a_short_span_from_its_origin() {
+    let ws = compile("pair", HELD_PIECE);
+    let mut h = loaded(&ws);
+    let rate = h.worker.sample_rate;
+    let tone: Vec<_> = (0..rate / 2)
+        .map(|i| 0.2 * (i as f32 * 220.0 * std::f32::consts::TAU / rate as f32).cos())
+        .collect();
+    let clip = BounceClip::from_planar("one", &tone, &tone, rate);
+    h.worker.handle_cmd(EngineCmd::LoadAbxClips {
+        clips: MatchedPair::new([clip.clone(), clip]).unwrap(),
+        generation: 17,
+        offset_secs: 0.375,
+        enabled: true,
+        hidden_x_is_b: false.into(),
+    });
+    h.worker.handle_cmd(EngineCmd::SetLooping(false));
+    h.worker.handle_cmd(EngineCmd::Play);
+    h.worker.render_one_block();
+    assert_eq!(h.worker.telemetry.heard.load(Ordering::Relaxed), 0);
+    let first = h.consumer.pop().unwrap();
+    let mut heard = 0;
+    first.write_to(&mut [0.0; 2], &mut heard);
+    assert_eq!(heard, (17 << 3) | 1);
+    while h.consumer.pop().is_ok() {}
+    h.worker.handle_cmd(EngineCmd::SwitchAbx(AbxSide::B));
+    let mut credited = 0;
+    for _ in 0..rate as usize / ENGINE_BLOCK_FRAMES {
+        if !h.worker.playing {
+            break;
+        }
+        h.worker.render_one_block();
+        while let Ok(frame) = h.consumer.pop() {
+            frame.write_to(&mut [0.0; 2], &mut heard);
+            if frame.audition != 0 {
+                credited += 1;
+            }
+        }
+    }
+    assert!(credited > 0);
+    assert_eq!(heard, (17 << 3) | 3);
+    assert!(!h.worker.playing);
+    h.worker.handle_cmd(EngineCmd::Play);
+    h.worker.render_one_block();
+    assert_eq!(first.samples, h.consumer.pop().unwrap().samples);
+    assert_eq!(
+        h.worker.current_frame,
+        (0.375 * rate as f64).round() as u64 + ENGINE_BLOCK_FRAMES as u64
+    );
 }

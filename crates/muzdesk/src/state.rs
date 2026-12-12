@@ -5,6 +5,7 @@
 //! A/B/X + `.muzdesk/{notes,requests,answers,changes}` CAS workflow.
 
 mod audio;
+mod comparison;
 use crate::audio_cache::CachedAudio;
 pub(crate) use audio::OfflineMix;
 pub use audio::{
@@ -12,6 +13,8 @@ pub use audio::{
     FreezeRejectReason, FreezeTarget, FrozenStrip, PlaybackSourceMode, ScoreSpan,
 };
 use audio::{AudioBackend, BounceJobOutput, FreezeCut, FreezeJobOutput, PreparedAudioSource};
+use comparison::TrialPhase;
+pub use comparison::{AbxSide, AbxState, ListeningMode, TrialKey};
 
 use crate::audition::{AuditionKey, ChangeEvaluation, LiveAudition, evaluate_changes};
 use crate::clock::LiveBindings;
@@ -35,7 +38,7 @@ use crate::library::{
 use crate::midi_input::{MidiInputEvent, MidiInputLink};
 use crate::mix::{compute_live_mix_state, format_param_value, norm_to_param, param_to_norm};
 use crate::noodle::NoodleBuffer;
-use crate::player::BounceClip;
+use crate::player::{BounceClip, MatchedPair};
 use crate::rt_sched::RealtimeScheduling;
 use crate::theme;
 use crate::vocals::{DeskVocals, extract_vocals};
@@ -143,188 +146,6 @@ impl DeskLaunchOptions {
     pub fn with_midi_input(mut self, midi: MidiInputOptions) -> Self {
         self.midi_input = Some(midi);
         self
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AbxSide {
-    A,
-    B,
-    X,
-}
-
-impl AbxSide {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::A => "A",
-            Self::B => "B",
-            Self::X => "X",
-        }
-    }
-}
-
-/// Source of the hidden X assignment. Its state is never displayed, logged or serialised.
-#[derive(Clone)]
-struct TrialRng(u64);
-
-impl std::fmt::Debug for TrialRng {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("TrialRng(..)")
-    }
-}
-
-impl TrialRng {
-    /// Seed from process entropy (the standard library's per-process random hasher keys),
-    /// the wall clock and a per-process counter, so no two sessions share a sequence.
-    fn from_entropy() -> Self {
-        use std::hash::{BuildHasher, Hasher};
-        static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        );
-        hasher.write_u64(DRAWS.fetch_add(1, Ordering::Relaxed));
-        Self(hasher.finish())
-    }
-
-    /// SplitMix64 step; the top bit decides one trial.
-    fn next_bool(&mut self) -> bool {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        (z ^ (z >> 31)) >> 63 == 1
-    }
-}
-
-/// Blind A/B/X listening comparator state (honest LUFS & missing-file handling).
-#[derive(Clone)]
-pub struct AbxState {
-    pub active: AbxSide,
-    /// Which clip X plays in the current trial. Redrawn by [`AbxState::begin_trial`];
-    /// shown (by [`AbxState::status_text`] and `Debug`) only while `revealed`.
-    pub(crate) hidden_x_is_b: bool,
-    pub revealed: bool,
-    pub compare_active: bool,
-    pub clips_loaded: bool,
-    pub rendering: bool,
-    pub label_a: String,
-    pub label_b: String,
-    /// `None` until actually measured via BS.1770 (never faked as `-14.0`).
-    pub lufs_a: Option<f32>,
-    pub lufs_b: Option<f32>,
-    pub disabled_reason: Option<String>,
-    pub active_request_ulid: Option<String>,
-    trial_rng: TrialRng,
-}
-
-impl Default for AbxState {
-    fn default() -> Self {
-        Self::with_rng(TrialRng::from_entropy())
-    }
-}
-
-impl std::fmt::Debug for AbxState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let x_is_b: &dyn std::fmt::Debug = if self.revealed {
-            &self.hidden_x_is_b
-        } else {
-            &"(hidden)"
-        };
-        f.debug_struct("AbxState")
-            .field("active", &self.active)
-            .field("hidden_x_is_b", x_is_b)
-            .field("revealed", &self.revealed)
-            .field("compare_active", &self.compare_active)
-            .field("clips_loaded", &self.clips_loaded)
-            .field("rendering", &self.rendering)
-            .field("label_a", &self.label_a)
-            .field("label_b", &self.label_b)
-            .field("lufs_a", &self.lufs_a)
-            .field("lufs_b", &self.lufs_b)
-            .field("disabled_reason", &self.disabled_reason)
-            .field("active_request_ulid", &self.active_request_ulid)
-            .field("trial_rng", &self.trial_rng)
-            .finish()
-    }
-}
-
-impl AbxState {
-    /// Comparator whose trial sequence is fixed by `seed` (headless scenes and tests).
-    pub fn with_trial_seed(seed: u64) -> Self {
-        Self::with_rng(TrialRng(seed))
-    }
-
-    fn with_rng(mut trial_rng: TrialRng) -> Self {
-        Self {
-            active: AbxSide::A,
-            hidden_x_is_b: trial_rng.next_bool(),
-            revealed: false,
-            compare_active: false,
-            clips_loaded: false,
-            rendering: false,
-            label_a: "Candidate A".into(),
-            label_b: "Candidate B".into(),
-            lufs_a: None,
-            lufs_b: None,
-            disabled_reason: None,
-            active_request_ulid: None,
-            trial_rng,
-        }
-    }
-
-    /// Restart the trial sequence from `seed` (headless scenes need a repeatable picture).
-    pub fn reseed_trials(&mut self, seed: u64) {
-        self.trial_rng = TrialRng(seed);
-        self.begin_trial();
-    }
-
-    /// Start a new blind trial: redraw which clip X plays and hide it again.
-    /// Returns the new assignment so the caller can hand it to the engine.
-    pub fn begin_trial(&mut self) -> bool {
-        self.hidden_x_is_b = self.trial_rng.next_bool();
-        self.revealed = false;
-        self.hidden_x_is_b
-    }
-
-    pub(crate) fn effective_is_b(&self) -> bool {
-        match self.active {
-            AbxSide::A => false,
-            AbxSide::B => true,
-            AbxSide::X => self.hidden_x_is_b,
-        }
-    }
-
-    /// Loudness of the clip being heard. `None` while listening to an unrevealed X, whose
-    /// loudness would give its identity away.
-    pub fn active_lufs(&self) -> Option<f32> {
-        if self.active == AbxSide::X && !self.revealed {
-            return None;
-        }
-        if self.effective_is_b() {
-            self.lufs_b
-        } else {
-            self.lufs_a
-        }
-    }
-
-    pub fn is_level_matched(&self) -> bool {
-        self.clips_loaded && self.lufs_a.is_some() && self.lufs_b.is_some()
-    }
-
-    pub fn status_text(&self) -> String {
-        if self.revealed {
-            let x_was = if self.hidden_x_is_b { "B" } else { "A" };
-            format!("X = {x_was}")
-        } else {
-            match self.active {
-                AbxSide::A => "Ref A".into(),
-                AbxSide::B => "Cand B".into(),
-                AbxSide::X => "Blind X".into(),
-            }
-        }
     }
 }
 
@@ -637,9 +458,9 @@ pub enum BgCompletion {
     },
     AbxReady {
         job: BgJobStamp,
-        request_ulid: Option<String>,
+        key: TrialKey,
         offset_secs: f64,
-        result: Result<Vec<BounceClip>, String>,
+        result: Result<MatchedPair, String>,
     },
     PieceCompiled {
         seq: u64,
@@ -1623,9 +1444,9 @@ pub struct ReviewDrafts {
     pub note_scope_cleared: bool,
     pub answer_comment: TextEdit,
     pub expanded_request_idx: usize,
-    pub pending_request_choice: Option<(usize, String)>,
-    pub confirm_unauditioned_req: Option<usize>,
-    pub auditioned_requests: BTreeSet<String>,
+    pub pending_request_choice: Option<(String, String)>,
+    pub confirm_unauditioned_req: Option<(String, String)>,
+    pub heard_candidates: BTreeSet<(String, String)>,
 }
 
 /// Handles to the desk's I/O and background services: the desk worker, live engine, file
@@ -2272,7 +2093,7 @@ impl DeskState {
                 expanded_request_idx: 0,
                 pending_request_choice: None,
                 confirm_unauditioned_req: None,
-                auditioned_requests: BTreeSet::new(),
+                heard_candidates: BTreeSet::new(),
             },
             services: DeskServices {
                 midi_input_request: None,
@@ -2901,6 +2722,9 @@ impl DeskState {
                     .map(ChangeCard::from_record)
                     .collect();
                 if self.changes != new_changes {
+                    if self.abx.staged() {
+                        self.discard_trial();
+                    }
                     self.changes = new_changes;
                     changed = true;
                 }
@@ -2931,25 +2755,22 @@ impl DeskState {
             self.notes = snap.notes;
             changed = true;
         }
-        if let Some(req) = snap
-            .requests
-            .get(self.review.expanded_request_idx)
-            .or_else(|| snap.requests.first())
-        {
-            if let Some(a) = req.candidates.first()
-                && self.abx.label_a != a.label
-            {
-                self.abx.label_a = a.label.clone();
-                changed = true;
-            }
-            if let Some(b) = req.candidates.get(1)
-                && self.abx.label_b != b.label
-            {
-                self.abx.label_b = b.label.clone();
-                changed = true;
-            }
-        }
         if self.requests != snap.requests {
+            let previous = self.requests.get(self.review.expanded_request_idx);
+            self.review.expanded_request_idx = previous
+                .and_then(|old| snap.requests.iter().position(|r| r.ulid == old.ulid))
+                .unwrap_or(0);
+            if self.abx.key().is_some_and(|key| {
+                key.request.is_some()
+                    && snap.requests.get(self.review.expanded_request_idx) != previous
+            }) {
+                self.discard_trial();
+            }
+            self.review.heard_candidates.retain(|(id, _)| {
+                self.requests
+                    .iter()
+                    .any(|r| &r.ulid == id && snap.requests.contains(r))
+            });
             self.requests = snap.requests;
             changed = true;
         }
@@ -3251,6 +3072,10 @@ impl DeskState {
             self.render_play_active = false;
             self.render_play_revision = None;
             self.abx = AbxState::default();
+            self.review.heard_candidates.clear();
+            self.review.pending_request_choice = None;
+            self.review.confirm_unauditioned_req = None;
+            self.review.expanded_request_idx = 0;
             self.notes.clear();
             self.requests.clear();
             self.answers.clear();
@@ -3519,18 +3344,20 @@ impl DeskState {
                 }
                 BgCompletion::AbxReady {
                     job,
-                    request_ulid,
+                    key,
                     offset_secs,
                     result,
                 } => {
                     let Some(entry) = self.finish_bg_job(&job) else {
                         continue;
                     };
-                    self.abx.active_request_ulid = request_ulid;
+                    if !matches!(&self.abx.phase,TrialPhase::Loading(k) if *k==key) {
+                        continue;
+                    }
                     match result {
-                        Ok(clips) => self.install_abx_clips(clips, offset_secs),
+                        Ok(clips) => self.install_abx_clips(key, clips, offset_secs),
                         Err(err) => {
-                            self.abx.clips_loaded = false;
+                            self.abx.phase = TrialPhase::Idle;
                             self.abx.compare_active = false;
                             self.abx.disabled_reason = Some(err.clone());
                             self.report_bg_job_error(Some(job), entry.kind, err);
@@ -3865,6 +3692,9 @@ impl DeskState {
             for track in unfinished_freezes {
                 self.freeze_states.insert(track, FreezeStatus::OutOfDate);
             }
+        }
+        if self.abx.key().is_some() {
+            self.discard_trial();
         }
         self.source_generation = self.source_generation.wrapping_add(1);
         // The engine is sent this source below; pending records are evaluated against it
@@ -5861,10 +5691,8 @@ impl DeskState {
     }
 
     fn clear_bg_job_activity(&mut self, kind: &BgJobKind) {
-        match kind {
-            BgJobKind::Abx => self.abx.rendering = false,
-            BgJobKind::Vocals => self.synthesizing_vocals = false,
-            _ => {}
+        if matches!(kind, BgJobKind::Vocals) {
+            self.synthesizing_vocals = false;
         }
     }
 
@@ -5879,6 +5707,7 @@ impl DeskState {
             job.cancel.store(true, Ordering::Relaxed);
             self.clear_bg_job_activity(&job.kind);
             match job.kind {
+                BgJobKind::Abx => self.abx.phase = TrialPhase::Idle,
                 BgJobKind::Freeze(track) => {
                     self.freeze_states.insert(track, FreezeStatus::Live);
                 }
@@ -6062,321 +5891,6 @@ impl DeskState {
             },
             Some("Saving note…"),
         );
-    }
-
-    pub fn select_request_candidate(&mut self, req_idx: usize, candidate_id: &str) {
-        self.review.pending_request_choice = Some((req_idx, candidate_id.to_owned()));
-        self.review.confirm_unauditioned_req = None;
-    }
-
-    pub fn send_pending_request_answer(&mut self, req_idx: usize) {
-        let Some((idx, cand_id)) = self.review.pending_request_choice.clone() else {
-            self.set_status("Choose a candidate before sending your answer");
-            return;
-        };
-        if idx != req_idx {
-            return;
-        }
-        let Some(req) = self.requests.get(req_idx) else {
-            return;
-        };
-        // Guard unauditioned answer with a two-press confirmation when audio files exist
-        let has_audio = req.candidates.iter().any(|c| c.audio_path.is_some());
-        if has_audio
-            && !self.review.auditioned_requests.contains(&req.ulid)
-            && self.review.confirm_unauditioned_req != Some(req_idx)
-        {
-            self.review.confirm_unauditioned_req = Some(req_idx);
-            self.set_status("Not auditioned yet — press Send answer again to confirm");
-            return;
-        }
-        self.submit_request_answer(req_idx, &cand_id);
-        self.review.pending_request_choice = None;
-        self.review.confirm_unauditioned_req = None;
-    }
-
-    pub fn submit_request_answer(&mut self, req_idx: usize, candidate_id: &str) {
-        let Some(req) = self.requests.get(req_idx).cloned() else {
-            return;
-        };
-        let comment = {
-            let trimmed = self.review.answer_comment.text.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_owned())
-            }
-        };
-        let ulid = generate_ulid();
-        let answer = AnswerRecord {
-            ulid,
-            request_ulid: req.ulid,
-            chosen_candidate_id: Some(candidate_id.to_owned()),
-            comment,
-        };
-        // The store write runs on the desk worker; the comment is cleared when it is saved.
-        self.send_desk_command(
-            DeskCommand::WriteAnswer {
-                answer: Box::new(answer),
-            },
-            Some("Sending answer…"),
-        );
-    }
-
-    /// Check whether a request's candidate audio files are present on disk (honest, never substitutes!).
-    pub fn request_audio_status(&self, req_idx: usize) -> Result<Vec<(String, PathBuf)>, String> {
-        let Some(req) = self.requests.get(req_idx) else {
-            return Err("No listening request selected".into());
-        };
-        if req.candidates.len() < 2 {
-            return Err("Request needs at least two candidates to compare".into());
-        }
-        let base_dir = self
-            .project_root
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("."));
-        let mut resolved = Vec::new();
-        for cand in &req.candidates {
-            let Some(rel) = cand.audio_path.as_deref() else {
-                return Err(format!("Candidate {} has no audio file attached", cand.id));
-            };
-            let full = base_dir.join(rel);
-            if !full.is_file() {
-                return Err(format!("Audio file missing for candidate {}", cand.id));
-            }
-            resolved.push((cand.label.clone(), full));
-        }
-        Ok(resolved)
-    }
-
-    /// Load candidate bounces for request `req_idx` asynchronously.
-    /// NEVER substitutes live-vs-staged when a candidate audio file is missing!
-    pub fn load_abx_for_request(&mut self, req_idx: usize) {
-        match self.request_audio_status(req_idx) {
-            Err(reason) => {
-                self.cancel_bg_job_kind(&BgJobKind::Abx);
-                self.abx.disabled_reason = Some(reason.clone());
-                self.abx.clips_loaded = false;
-                self.abx.compare_active = false;
-                self.set_error(reason);
-            }
-            Ok(files) => {
-                let req_ulid = self.requests[req_idx].ulid.clone();
-                let job =
-                    self.register_bg_job(BgJobKind::Abx, "Loading A/B/X candidate audio".into());
-                self.abx.disabled_reason = None;
-                self.abx.rendering = true;
-                self.abx.active_request_ulid = Some(req_ulid.clone());
-                let offset_secs = self
-                    .review
-                    .note_scope_bars
-                    .map(|span| self.topology.spine.ticks_to_seconds(span.start).0)
-                    .unwrap_or(0.0);
-                self.set_status("Loading A/B/X candidate audio…");
-                self.spawn_bg_job(
-                    job,
-                    "mz-abx-load",
-                    move |entry| {
-                        let count = files.len();
-                        let mut loaded = Vec::new();
-                        for (idx, (label, path)) in files.into_iter().enumerate() {
-                            if entry.cancel.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            loaded.push(
-                                BounceClip::load_file(&label, &path)
-                                    .map_err(|err| format!("Failed to load {label}: {err}"))?,
-                            );
-                            entry
-                                .progress_pct
-                                .store(((idx + 1) * 100 / count) as u8, Ordering::Relaxed);
-                        }
-                        Ok(loaded)
-                    },
-                    move |job, result| BgCompletion::AbxReady {
-                        job,
-                        request_ulid: Some(req_ulid),
-                        offset_secs,
-                        result,
-                    },
-                );
-            }
-        }
-    }
-
-    /// Render an explicit Live-vs-Pending-Edits A/B comparison in the background,
-    /// compiling the FULL piece (NEVER `sources[0]`, NEVER substituting A as B on failure!).
-    pub fn prepare_live_vs_staged_abx(&mut self) {
-        if self.changes.is_empty() {
-            let reason = "No pending edits to compare against current source".to_owned();
-            self.abx.disabled_reason = Some(reason.clone());
-            self.set_status(reason);
-            return;
-        }
-        let span = self
-            .selection
-            .bars
-            .or(self.loop_span)
-            .or_else(|| self.active_section().map(|s| s.span))
-            .unwrap_or(self.sketch.span);
-        let offset_secs = self.topology.spine.ticks_to_seconds(span.start).0;
-        let ws_a = self.workspace.clone();
-        let changes: Vec<ChangeRecord> = self.changes.iter().map(|c| c.record.clone()).collect();
-        let project_root = self.project_root.clone();
-        let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
-        let daemon = self.services.daemon.clone();
-        let job = self.register_bg_job(BgJobKind::Abx, "Rendering A/B comparison".into());
-        self.abx.rendering = true;
-        self.abx.disabled_reason = None;
-        self.set_status("Rendering A/B comparison in background…");
-        self.spawn_bg_job(
-            job,
-            "mz-abx-render",
-            move |entry| {
-                let request = span_clip_request(&ensure_renderable_topology(&ws_a).spine, span, sr);
-                let clip_a = match daemon_render(
-                    daemon.as_ref(),
-                    &ws_a,
-                    &request,
-                    sr,
-                    &entry.cancel,
-                    &entry.progress_pct,
-                ) {
-                    Some(rendered) => rendered.map(|output| {
-                        let (l, r) = output.master;
-                        BounceClip::from_planar("Current source", &l, &r, sr)
-                    }),
-                    None => render_workspace_span_monitored(
-                        "Current source",
-                        &ws_a,
-                        span,
-                        sr,
-                        &entry.cancel,
-                        &entry.progress_pct,
-                    ),
-                }
-                .map_err(|e| format!("Failed rendering A: {e}"))?;
-                if entry.cancel.load(Ordering::Relaxed) {
-                    return Err("render cancelled".into());
-                }
-                let eval = evaluate_changes(&ws_a, &changes, project_root.as_deref())
-                    .map_err(|e| format!("Failed compiling staged B: {e}"))?;
-                if let Some((ulid, why)) = eval.failures.first() {
-                    return Err(format!("Failed applying edit {ulid} for B: {why}"));
-                }
-                let clip_b = render_workspace_span_monitored(
-                    "Pending edits",
-                    &eval.workspace,
-                    span,
-                    sr,
-                    &entry.cancel,
-                    &entry.progress_pct,
-                )
-                .map_err(|e| format!("Failed rendering B: {e}"))?;
-                Ok(vec![clip_a, clip_b])
-            },
-            move |job, result| BgCompletion::AbxReady {
-                job,
-                request_ulid: None,
-                offset_secs,
-                result,
-            },
-        );
-    }
-
-    pub fn install_abx_clips(&mut self, clips: Vec<BounceClip>, offset_secs: f64) {
-        self.abx.rendering = false;
-        self.abx.disabled_reason = None;
-        if let Some(a) = clips.first() {
-            self.abx.label_a = a.label.clone();
-            self.abx.lufs_a = a.integrated_lufs.map(|v| v as f32);
-        }
-        if let Some(b) = clips.get(1) {
-            self.abx.label_b = b.label.clone();
-            self.abx.lufs_b = b.integrated_lufs.map(|v| v as f32);
-        }
-        self.abx.clips_loaded = clips.len() >= 2;
-        self.abx.compare_active = self.abx.clips_loaded;
-        if let Some(ulid) = self.abx.active_request_ulid.clone() {
-            self.review.auditioned_requests.insert(ulid);
-        }
-        let hidden_x_is_b = self.abx.begin_trial();
-        if let Some(eng) = &self.services.engine {
-            eng.send(EngineCmd::LoadAbxClips {
-                clips,
-                offset_secs,
-                enabled: self.abx.compare_active,
-                hidden_x_is_b,
-            });
-            eng.send(EngineCmd::SwitchAbx(self.abx.active));
-        }
-        if let (Some(la), Some(lb)) = (self.abx.lufs_a, self.abx.lufs_b) {
-            self.set_status(format!(
-                "A/B/X ready · level matched ({la:.1} / {lb:.1} LUFS)"
-            ));
-        } else {
-            self.set_status("A/B/X ready");
-        }
-    }
-
-    pub fn switch_abx(&mut self, side: AbxSide) {
-        self.abx.active = side;
-        if let Some(ulid) = self.abx.active_request_ulid.clone() {
-            self.review.auditioned_requests.insert(ulid);
-        }
-        if let Some(eng) = &self.services.engine {
-            eng.send(EngineCmd::SwitchAbx(side));
-        }
-        let lufs = self
-            .abx
-            .active_lufs()
-            .map(|v| format!(" ({v:.1} LUFS)"))
-            .unwrap_or_default();
-        self.set_status(format!("Listening to {}{lufs}", side.label()));
-    }
-
-    pub fn toggle_abx_compare(&mut self) {
-        if !self.abx.clips_loaded {
-            if !self.requests.is_empty() {
-                self.load_abx_for_request(
-                    self.review
-                        .expanded_request_idx
-                        .min(self.requests.len() - 1),
-                );
-            } else {
-                self.prepare_live_vs_staged_abx();
-            }
-            return;
-        }
-        self.abx.compare_active = !self.abx.compare_active;
-        if let Some(eng) = &self.services.engine {
-            eng.send(EngineCmd::SetAbxCompareActive(self.abx.compare_active));
-        }
-        self.set_status(if self.abx.compare_active {
-            format!("Listening to {}, a render", self.abx.active.label())
-        } else {
-            "Returned to live playback".into()
-        });
-    }
-
-    pub fn stop_abx_compare(&mut self) {
-        self.abx.compare_active = false;
-        if let Some(eng) = &self.services.engine {
-            eng.send(EngineCmd::SetAbxCompareActive(false));
-        }
-        self.set_status("Returned to live playback");
-    }
-
-    /// Reveal which clip X was; hiding it again starts the next trial with a fresh draw.
-    pub fn toggle_abx_reveal(&mut self) {
-        if !self.abx.revealed {
-            self.abx.revealed = true;
-            return;
-        }
-        let hidden_x_is_b = self.abx.begin_trial();
-        if let Some(eng) = &self.services.engine {
-            eng.send(EngineCmd::SetAbxHiddenX(hidden_x_is_b));
-        }
     }
 
     // ---- Live Keyboard & Sketch Audition ----
@@ -7157,6 +6671,9 @@ impl DeskState {
                 self.cancel_bg_job_kind(&BgJobKind::Gates);
                 self.cancel_bg_job_kind(&BgJobKind::Bounce);
                 self.gates_stale = true;
+                if self.abx.key().is_some() {
+                    self.discard_trial();
+                }
                 self.source_generation = self.source_generation.wrapping_add(1);
             }
             self.shell.source_file_path = Some(path);
@@ -7207,6 +6724,9 @@ impl DeskState {
                 && let Ok(text) = std::fs::read_to_string(&path)
             {
                 self.workspace.sources.insert(path.clone(), text);
+                if self.abx.key().is_some() {
+                    self.discard_trial();
+                }
                 self.source_generation = self.source_generation.wrapping_add(1);
             }
             self.shell.source_file_path = Some(path);
@@ -7993,6 +7513,7 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
         if s.note_telemetry_region(eng.telemetry_region()) {
             structural_change = true;
         }
+        structural_change |= s.observe_playback(eng.heard());
         let seq = eng.telemetry_seq();
         let replay_prog = eng.noodle_replay_progress();
         if replay_prog != s.noodle_replay_progress {
@@ -9886,9 +9407,9 @@ mod tests {
         .unwrap();
         tx.send(BgCompletion::AbxReady {
             job: abx,
-            request_ulid: Some("old".into()),
+            key: TrialKey::staged(),
             offset_secs: 0.0,
-            result: Ok(vec![clip(), clip()]),
+            result: MatchedPair::new([clip(), clip()]),
         })
         .unwrap();
         tx.send(BgCompletion::CpuMeasured {
@@ -9900,8 +9421,8 @@ mod tests {
         assert!(desk.bg_jobs.is_empty());
         assert!(desk.freeze_states.is_empty());
         assert!(!desk.render_play_active);
-        assert!(!desk.abx.clips_loaded);
-        assert!(desk.abx.active_request_ulid.is_none());
+        assert!(!desk.abx.clips_loaded());
+        assert!(desk.abx.key().is_none());
         assert!(desk.measured_cpu_pct.is_empty());
         assert!(desk.bg_job_errors.is_empty());
         desk.shutdown();

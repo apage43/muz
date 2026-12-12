@@ -15,6 +15,7 @@ Requests and answers are stored as immutable ULID TOML records under `.muzdesk/`
   ```toml
   ulid = "01J..."
   base_revision = 22
+  blind = false
   prompt = "Chorus 2 guitar tone: tighter crunch vs warmer open midrange?"
 
   [[candidates]]
@@ -63,7 +64,7 @@ Louder renders bias human preference:
 
 ### 3. Create or Inspect the Request
 
-Create a listening checkpoint with `--prompt` and repeatable `--candidate id:label[:audio_path][:recommended]` specs (avoid `:` inside labels and paths), or list existing requests and answers:
+Create a listening checkpoint with `--prompt` and repeatable `--candidate id:label[:audio_path][:recommended|false]` specs (avoid `:` inside labels and paths), or list existing requests and answers:
 
 ```bash
 mz request <piece_dir> \
@@ -77,6 +78,8 @@ mz request <piece_dir> --json
 
 Provide:
 - A single, concrete musical question in `--prompt` (what to listen for and which bars/instruments differ).
+- For a blind preference vote, add `--blind` and use neutral labels. This suppresses the first-candidate default and hides recommendations in Desk. The request file and JSON output remain readable by the project owner.
+- A regular request with several choices recommends the first unless you explicitly recommend one candidate or mark the first `:false`. Use `A:First::false` when there is no audio path.
 - 2–3 distinct candidates (`A`, `B`, optionally `C`) with concise technical labels and `:recommended` on the preferred option when you have a clear engineering recommendation.
 - Relative `audio_path` entries kept outside git (`.muzdesk/auditions/` stays untracked).
 

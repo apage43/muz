@@ -65,11 +65,13 @@ impl BounceClip {
         let mut reader = hound::WavReader::open(path)
             .with_context(|| format!("opening WAV bounce {}", path.display()))?;
         let spec = reader.spec();
-        let ch = spec.channels.max(1) as usize;
+        anyhow::ensure!(
+            (1..=2).contains(&spec.channels) && spec.sample_rate > 0,
+            "expected mono or stereo audio with a valid sample rate"
+        );
+        let ch = spec.channels as usize;
         let samples: Vec<f32> = match spec.sample_format {
-            hound::SampleFormat::Float => {
-                reader.samples::<f32>().map(|s| s.unwrap_or(0.0)).collect()
-            }
+            hound::SampleFormat::Float => reader.samples::<f32>().collect::<Result<_, _>>()?,
             hound::SampleFormat::Int => {
                 let scale = match spec.bits_per_sample {
                     8 => 128.0_f32,
@@ -79,8 +81,8 @@ impl BounceClip {
                 };
                 reader
                     .samples::<i32>()
-                    .map(|s| s.unwrap_or(0) as f32 / scale)
-                    .collect()
+                    .map(|s| s.map(|v| v as f32 / scale))
+                    .collect::<Result<_, _>>()?
             }
         };
         let frame_count = samples.len() / ch;
@@ -100,7 +102,7 @@ impl BounceClip {
         if self.sample_rate == 0 || self.frames.len() < 2 {
             0.0
         } else {
-            (self.frames.len() - 1) as f64 / self.sample_rate as f64
+            self.frames.len() as f64 / self.sample_rate as f64
         }
     }
 
@@ -124,19 +126,45 @@ impl BounceClip {
     }
 }
 
-/// Compute BS.1770 loudness-matching linear gains relative to the quietest clip.
-pub fn apply_lufs_matching(clips: &mut [BounceClip]) {
-    let quietest = clips
-        .iter()
-        .filter_map(|c| c.integrated_lufs)
-        .fold(f64::INFINITY, f64::min);
-    for clip in clips.iter_mut() {
-        clip.match_gain = match clip.integrated_lufs {
-            Some(lufs) if quietest.is_finite() => {
-                10.0_f64.powf(((quietest - lufs) / 20.0).clamp(-24.0, 24.0)) as f32
+/// Validated on the decoding thread. Both files must start at the same musical
+/// instant. Bounce files have no timecode, so Desk can verify only their lengths.
+#[derive(Clone, Debug)]
+pub struct MatchedPair([BounceClip; 2]);
+
+impl MatchedPair {
+    pub fn new(mut clips: [BounceClip; 2]) -> Result<Self, String> {
+        let mut quietest = f64::INFINITY;
+        for c in &clips {
+            if c.duration_secs() <= 0.0 || !c.frames.iter().flatten().all(|x| x.is_finite()) {
+                return Err(format!("{} has empty or invalid audio", c.label));
             }
-            _ => 1.0,
-        };
+            let Some(lufs) = c.integrated_lufs.filter(|v| v.is_finite()) else {
+                return Err(format!("Cannot measure loudness for {}", c.label));
+            };
+            quietest = quietest.min(lufs);
+        }
+        let [a, b] = &clips;
+        if (a.duration_secs() - b.duration_secs()).abs()
+            > 1.0 / a.sample_rate.min(b.sample_rate) as f64
+        {
+            return Err(format!(
+                "Cannot align {:.4} s with {:.4} s. Use the same span for both bounces.",
+                a.duration_secs(),
+                b.duration_secs()
+            ));
+        }
+        for clip in &mut clips {
+            clip.match_gain =
+                10.0_f64.powf((quietest - clip.integrated_lufs.unwrap()) / 20.0) as f32;
+            if clip.match_gain == 0.0 {
+                return Err("Loudness difference is too large to match".into());
+            }
+        }
+        Ok(Self(clips))
+    }
+
+    pub fn clips(&self) -> &[BounceClip; 2] {
+        &self.0
     }
 }
 
@@ -153,9 +181,8 @@ pub struct BouncePlayer {
 }
 
 impl BouncePlayer {
-    pub fn load(&mut self, mut clips: Vec<BounceClip>, offset_secs: f64, enabled: bool) {
-        apply_lufs_matching(&mut clips);
-        self.clips = clips;
+    pub fn load(&mut self, clips: MatchedPair, offset_secs: f64, enabled: bool) {
+        self.clips = clips.0.into();
         self.active = 0;
         self.shown = None;
         self.fade = None;
@@ -211,10 +238,23 @@ impl BouncePlayer {
     pub fn seek_secs(&mut self, piece_secs: f64) {
         let len = self.span_secs();
         if len > 0.0 {
-            self.pos_secs = (piece_secs - self.offset_secs).rem_euclid(len);
+            self.pos_secs = (piece_secs - self.offset_secs).clamp(0.0, len);
         } else {
             self.pos_secs = 0.0;
         }
+    }
+
+    /// Ignore mixed frames when crediting playback to a candidate.
+    pub fn mixed_prefix(&self) -> usize {
+        if self.shown.is_some_and(|prev| prev != self.active) {
+            CROSSFADE_FRAMES
+        } else {
+            self.fade.map_or(0, |(_, step)| CROSSFADE_FRAMES - step)
+        }
+    }
+
+    pub fn ended(&self) -> bool {
+        self.pos_secs >= self.span_secs()
     }
 
     /// Render `frames` into `out_l`/`out_r` at `out_rate`, returning `(peak_l, peak_r)`.
@@ -300,7 +340,7 @@ mod tests {
         let a = sine_clip("A", 440.0, 0.25, 48_000, 0.6);
         let b = sine_clip("B", 880.0, 0.50, 48_000, 0.6);
         let mut player = BouncePlayer::default();
-        player.load(vec![a, b], 0.0, true);
+        player.load(MatchedPair::new([a, b]).unwrap(), 0.0, true);
         assert_eq!(player.clip_count(), 2);
         // Clip B was +6dB louder, so its match_gain should attenuate it toward Clip A.
         assert!(player.clips[1].match_gain < player.clips[0].match_gain);
@@ -314,5 +354,28 @@ mod tests {
         let (pl2, pr2) = player.render_block(48_000, &mut ol, &mut or, true);
         assert!(pl2 > 0.05 && pr2 > 0.05);
         assert_eq!(player.active_index(), 1);
+    }
+
+    #[test]
+    fn pair_shares_time_origin_and_rejects_unaligned_audio() {
+        let a = sine_clip("A", 440.0, 0.3, 44_100, 1.0);
+        let b = sine_clip("B", 440.0, 0.1, 48_000, 1.0);
+        let mut invalid = b.clone();
+        invalid.integrated_lufs = None;
+        assert!(MatchedPair::new([a.clone(), invalid]).is_err());
+        assert!(MatchedPair::new([a.clone(), sine_clip("C", 440.0, 0.1, 48_000, 0.9)]).is_err());
+        let mut player = BouncePlayer::default();
+        player.load(MatchedPair::new([a, b]).unwrap(), 3.75, true);
+        player.seek_secs(0.0);
+        assert_eq!(player.pos_secs, 0.0);
+        player.render_block(48_000, &mut [0.0; 480], &mut [0.0; 480], false);
+        player.switch(1);
+        assert!((player.pos_secs - 0.01).abs() < 1e-8);
+        assert_eq!(player.mixed_prefix(), CROSSFADE_FRAMES);
+        player.render_block(44_100, &mut [0.0; 441], &mut [0.0; 441], false);
+        assert!((player.pos_secs - 0.02).abs() < 1e-8);
+        assert_eq!(player.mixed_prefix(), 0);
+        player.seek_secs(5.0);
+        assert!(player.ended());
     }
 }

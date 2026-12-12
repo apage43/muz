@@ -141,7 +141,7 @@ pub fn scene_review_abx(s: &mut DeskState) {
     s.shell.rail = Some(Rail::Review);
     s.shell.review_tab = ReviewTab::ToAnswer;
     s.abx.compare_active = true;
-    s.abx.clips_loaded = true;
+    s.abx.scene_pair();
     s.abx.lufs_a = Some(-11.4);
     s.abx.lufs_b = Some(-11.2);
     s.abx.reseed_trials(SCENE_ABX_TRIAL_SEED);
@@ -217,6 +217,7 @@ fn seed_demo_collab_if_empty(s: &mut DeskState) {
     }
     if s.requests.is_empty() {
         s.requests.push(RequestRecord {
+            blind: false,
             ulid: "01JDESKSCENE00000000000002".into(),
             base_revision: s.revision,
             prompt: "Chorus rhythm crunch vs clean headroom?".into(),
