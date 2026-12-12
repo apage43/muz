@@ -179,7 +179,7 @@ bus master = [
   hp(24Hz),
   mix.low_shelf(110Hz, +0.6dB, 0.707),
   mix.high_shelf(9.0kHz, +0.6dB, 0.707),
-  fx("fx.limiter", { ceiling_db: -1.6dB, release_ms: 85ms, lookahead_ms: 5ms, gain_db: 0dB })
+  fx("fx.limiter", { ceiling_db: -1.6dB, release_ms: 85ms, lookahead_ms: 5ms, gain_db: -1.5dB })
 ]
 
 // Chamber Quartet (Sections 1 & 2): intimate front-row semi-circle perspective.

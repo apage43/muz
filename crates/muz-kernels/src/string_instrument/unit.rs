@@ -1636,7 +1636,6 @@ impl Seat {
 }
 
 const UNIT_SNAPSHOT_MAGIC: u32 = 0x5355_4E54;
-const UNIT_SNAPSHOT_VERSION: u16 = 4;
 
 fn encode_stroke(s: Stroke) -> u32 {
     match s {
@@ -2109,7 +2108,7 @@ impl SnapshotBlob for StringInstrumentUnit {
             });
         }
         let mut w = SnapshotWriter::new(dst);
-        w.write_header(UNIT_SNAPSHOT_MAGIC, UNIT_SNAPSHOT_VERSION, sample_rate)?;
+        w.write_header(UNIT_SNAPSHOT_MAGIC, super::CALIBRATION_VERSION, sample_rate)?;
         self.encode(&mut w)?;
         Ok(w.position())
     }
@@ -2122,7 +2121,7 @@ impl SnapshotBlob for StringInstrumentUnit {
             });
         }
         let mut r = SnapshotReader::new(src);
-        r.read_header(UNIT_SNAPSHOT_MAGIC, UNIT_SNAPSHOT_VERSION, sample_rate)?;
+        r.read_header(UNIT_SNAPSHOT_MAGIC, super::CALIBRATION_VERSION, sample_rate)?;
         if src.len() != self.snapshot_byte_len() {
             return Err(SnapshotError::CorruptPayload);
         }

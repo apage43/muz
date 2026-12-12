@@ -520,7 +520,7 @@ const VIOLIN_MODES: [ModeRow; 14] = [
     mode(2620.0, 9.5, 12.0, 102.887159, true, Hill, 4),
     mode(3080.0, 11.0, 20.0, 71.87964, true, Hill, 5),
     mode(4150.0, 16.0, 40.0, 29.334621, false, Hill, 12),
-    mode(5400.0, 12.0, 45.0, 13.8, false, Corpus, 13),
+    mode(5400.0, 18.0, 45.0, 15.079644, false, Corpus, 13),
 ];
 const VIOLA_MODES: [ModeRow; 12] = [
     mode(220.0, 16.0, 28.0, 3.110177, true, Air, 0),
@@ -649,14 +649,14 @@ const CELLO_BANDS: [DirectionalBand; 26] = [
     band(80.0, -0.21, -0.65, 0.8079),
     band(100.0, -0.58, -0.29, 0.3499),
     band(125.0, -0.55, -0.35, 0.8399),
-    band(160.0, -0.15, 0.15, 0.76),
-    band(200.0, -0.10, 0.20, 0.68),
-    band(250.0, 0.30, 0.60, 0.64),
-    band(315.0, 0.27, -1.00, 0.36),
-    band(400.0, 0.60, 1.15, 0.14),
-    band(500.0, 0.55, -1.10, 0.12),
-    band(630.0, 1.70, 1.40, 0.20),
-    band(800.0, 1.20, 2.20, 0.26),
+    band(160.0, -0.47, -0.13, 0.7213),
+    band(200.0, -0.43, -0.08, 0.6234),
+    band(250.0, 0.14, 0.54, 0.5927),
+    band(315.0, 0.27, -1.26, 0.2696),
+    band(400.0, 0.74, 1.48, 0.0159),
+    band(500.0, 0.69, -1.5, 0.062),
+    band(630.0, 2.51, 2.05, 0.1797),
+    band(800.0, 1.74, 3.07, 0.2665),
     band(1000.0, -0.02, -2.62, 0.0021),
     band(1250.0, 0.06, -0.63, 0.0183),
     band(1600.0, -1.23, -0.61, 0.0866),
@@ -875,6 +875,9 @@ pub struct InstrumentCalibration {
 /// each family are built on.
 const NOMINAL_DRAW: [u64; 4] = [570, 281, 204, 935];
 
+/// Upper edge of the coherent low register, in multiples of the air mode.
+const MONO_END: f64 = 2.8;
+
 /// How far one instrument's body lies from the nominal one of its family:
 /// most of its size, and most of each mode's own frequency, damping and
 /// radiated level, as shares of the nominal value.
@@ -956,27 +959,48 @@ fn channel_response(
     rng: &mut SeedStream,
 ) -> (f64, f64, f64, f64) {
     let (left_db, right_db, monopole) = directional_at(family, hz);
-    let a0_hz = family_modes(family)[0].freq_hz;
-    let mono_lo = 2.8 * a0_hz;
-    let mono_hi = 5.5 * a0_hz;
-    let stereo_t = ((hz - mono_lo) / (mono_hi - mono_lo)).clamp(0.0, 1.0);
-    let mean_db = 0.5 * (left_db + right_db);
-    let diff_db = 0.5 * (left_db - right_db) * (0.12 + 0.88 * stereo_t);
-    let gain_l = level * 10f64.powf((mean_db + diff_db) / 20.0);
-    let gain_r = level * 10f64.powf((mean_db - diff_db) / 20.0);
+    let gain_l = level * 10f64.powf(left_db / 20.0);
+    let gain_r = level * 10f64.powf(right_db / 20.0);
     // Sign of the mode among its neighbours, and a tilt off pure velocity.
     let polarity = if rng.unit() < 0.5 { 0.0 } else { PI };
     let phase_l = polarity + 0.5 * rng.bipolar();
-    let eff_monopole = monopole + (1.0 - monopole) * (1.0 - stereo_t);
-    let roll = rng.unit();
-    let coherent = hz <= mono_lo || roll < in_phase_share(eff_monopole);
+    let coherent = rng.unit() < in_phase_share(monopole);
     let spread = 0.5 * rng.bipolar();
     let phase_r = if coherent {
-        phase_l + (0.06 + 0.24 * stereo_t) * spread
+        phase_l + 0.3 * spread
     } else {
         phase_l + PI + spread
     };
-    (gain_l, gain_r, phase_l, phase_r)
+    let a0 = family_modes(family)[0].freq_hz;
+    let width = ((hz / a0 - MONO_END) / (5.5 - MONO_END)).clamp(0.0, 1.0);
+    narrow_mode(gain_l, gain_r, phase_l, phase_r, width)
+}
+
+/// Scale only the side component of a mode. Gains and phases form one
+/// complex response per channel. Forcing their signs to agree would turn
+/// cancellation into reinforcement and change the timbre heard in mono.
+fn narrow_mode(
+    gain_l: f64,
+    gain_r: f64,
+    phase_l: f64,
+    phase_r: f64,
+    width: f64,
+) -> (f64, f64, f64, f64) {
+    if width >= 1.0 {
+        return (gain_l, gain_r, phase_l, phase_r);
+    }
+    let (sl, cl) = phase_l.sin_cos();
+    let (sr, cr) = phase_r.sin_cos();
+    let mix = |a: f64, b: f64| {
+        let x = a * gain_l * cl + b * gain_r * cr;
+        let y = a * gain_l * sl + b * gain_r * sr;
+        (x.hypot(y), y.atan2(x))
+    };
+    let same = 0.5 * (1.0 + width);
+    let cross = 1.0 - same;
+    let (l, pl) = mix(same, cross);
+    let (r, pr) = mix(cross, same);
+    (l, r, pl, pr)
 }
 
 impl InstrumentCalibration {
@@ -1002,22 +1026,34 @@ impl InstrumentCalibration {
         // streams of the instrument's own seed only say how far each of
         // those lies from the nominal one.
         let mut vary = SeedStream::new(instrument_seed, 1);
-        let jitter = |rng: &mut SeedStream, amount: f64| -> f64 {
-            if varied {
-                1.0 + amount * rng.bipolar()
-            } else {
-                1.0
-            }
+        // Limit independent deviations of the body and bridge from their
+        // fitted response. The viola hill straddles the recursive/FIR
+        // split. Close spacing here keeps a vibrato sweep moving across
+        // the same group of resonances on different instruments.
+        let variation = if family == StringFamily::Viola {
+            0.25
+        } else {
+            0.5
         };
+        let offset = |rng: &mut SeedStream, amount: f64| {
+            if varied { amount * rng.bipolar() } else { 0.0 }
+        };
+        let jitter = |rng: &mut SeedStream, amount: f64| 1.0 + offset(rng, amount * variation);
         let ratio_jitter = |rng: &mut SeedStream, amount: f64| -> f64 {
             if varied {
-                (1.0 + amount).powf(rng.bipolar())
+                (1.0 + amount * variation).powf(rng.bipolar())
             } else {
                 1.0
             }
         };
-        // The size of the whole body: every mode moves with it.
-        let size = jitter(&mut vary, BODY_SIZE_SPREAD);
+        // The violin section needs the full variation in overall size
+        // to spread its strongest resonance. Move all poles together.
+        let size_spread = if family == StringFamily::Violin {
+            BODY_SIZE_SPREAD
+        } else {
+            BODY_SIZE_SPREAD * variation
+        };
+        let size = 1.0 + offset(&mut vary, size_spread);
 
         let rows = family_modes(family);
         let mut order: Vec<usize> = (0..rows.len()).collect();
@@ -1029,17 +1065,11 @@ impl InstrumentCalibration {
         };
 
         // Radiated level at resonance of a mode of each class, over the prior.
-        // Cello favors warm lower-corpus wooden chest (`173-320 Hz`) over the
-        // `980-1480 Hz` Hill formant, and Violin softens its upper Hill slightly
-        // so high-register sustains stay singing rather than whistling.
-        let class_level = |radiator: Radiator, hz: f64| match (family, radiator) {
-            (_, Air) => 1.0,
-            (_, Weak) => 0.3,
-            (StringFamily::Cello, Corpus) if hz < 350.0 => 1.08,
-            (StringFamily::Cello, Hill) => 1.18,
-            (StringFamily::Violin, Hill) => 1.22,
-            (_, Corpus) => 1.0,
-            (_, Hill) => 1.35,
+        let class_level = |radiator: Radiator| match radiator {
+            Air => 1.0,
+            Weak => 0.3,
+            Corpus => 1.0,
+            Hill => 1.35,
         };
 
         let mut in_loop = Vec::new();
@@ -1063,6 +1093,15 @@ impl InstrumentCalibration {
             0.0
         };
         let phase_shift = |hz: f64| -> f64 {
+            if family == StringFamily::Viola {
+                // Keep the upper plate, bridge and residual on one
+                // polarity across the viola's crossover.
+                return if hz > MONO_END * rows[0].freq_hz {
+                    hill_band_flip
+                } else {
+                    0.0
+                };
+            }
             if varied && hz > phase_decorrelate_hz {
                 let angle = phase_offset + TAU * phase_delay_s * (hz - phase_decorrelate_hz);
                 if angle.cos() < 0.0 { PI } else { 0.0 }
@@ -1075,12 +1114,12 @@ impl InstrumentCalibration {
         for (i, r) in rows.iter().enumerate() {
             let is_in_loop = in_loop_rows.contains(&i);
             let is_hill = r.radiator == Hill && r.freq_hz >= phase_decorrelate_hz;
-            let freq_spread = if is_hill {
-                IN_LOOP_HILL_FREQ_SPREAD
-            } else if is_in_loop {
-                IN_LOOP_FREQ_SPREAD
-            } else {
-                MODE_FREQ_SPREAD
+            let freq_spread = match (family, is_hill, is_in_loop) {
+                // The violin hill needs the full spread for section playing.
+                (StringFamily::Violin, true, _) => IN_LOOP_HILL_FREQ_SPREAD,
+                (_, true, _) => IN_LOOP_HILL_FREQ_SPREAD * variation,
+                (_, false, true) => IN_LOOP_FREQ_SPREAD * variation,
+                (_, false, false) => MODE_FREQ_SPREAD * variation,
             };
             let q_spread = if is_hill {
                 IN_LOOP_HILL_Q_SPREAD
@@ -1092,7 +1131,7 @@ impl InstrumentCalibration {
             } else {
                 MODE_LEVEL_SPREAD
             };
-            let freq_hz = r.freq_hz * size * jitter(&mut vary, freq_spread);
+            let freq_hz = r.freq_hz * size * (1.0 + offset(&mut vary, freq_spread));
             let q = r.q
                 * if is_hill {
                     ratio_jitter(&mut vary, q_spread)
@@ -1100,18 +1139,19 @@ impl InstrumentCalibration {
                     jitter(&mut vary, q_spread)
                 };
             let residue = r.residue * jitter(&mut vary, 0.08);
-            let theta = (r.theta_deg + if varied { 3.0 * vary.bipolar() } else { 0.0 })
+            let theta = (r.theta_deg + offset(&mut vary, 3.0 * variation))
                 .clamp(2.0, 88.0)
                 .to_radians();
             let level = envelope(family, freq_hz)
-                * class_level(r.radiator, freq_hz)
+                * class_level(r.radiator)
                 * if is_hill {
                     ratio_jitter(&mut vary, level_spread)
                 } else {
                     jitter(&mut vary, level_spread)
                 };
+            // A mode retains its fitted directivity as its pole moves.
             let (gain_l, gain_r, mut phase_l, mut phase_r) =
-                channel_response(family, freq_hz, level, &mut shape);
+                channel_response(family, r.freq_hz, level, &mut shape);
             if r.radiator == Air {
                 // The air mode is the monopole: both channels, one sign.
                 phase_l = 0.0;
@@ -1366,10 +1406,15 @@ fn residual_modes(
             TAU * rng.unit()
         };
         if instrument_seed != 0 {
-            // Frequency-independent per-mode phase diversity (zero synthetic
-            // carrier advance); causal body-propagation delay is applied in
-            // `residual_fir()` to both envelope and carrier together.
-            let offset = TAU * phase_rng.unit();
+            // Randomize the fine structure above the bridge. For viola,
+            // preserve the first kHz above the split and fade diversity
+            // in over the next kHz. Propagation delay remains causal.
+            let diversity = if family == StringFamily::Viola {
+                ((hz - RADIATION_SPLIT_HZ - 1_000.0) / 1_000.0).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let offset = TAU * phase_rng.unit() * diversity;
             phase_l += offset;
             phase_r += offset;
         }
@@ -1815,6 +1860,21 @@ mod tests {
         }
         assert_ne!(a.residual, b.residual);
         assert_ne!(a.residual_fir(48_000.0), b.residual_fir(48_000.0));
+    }
+
+    #[test]
+    fn narrowing_preserves_the_mono_waveform_including_opposed_modes() {
+        for phase in [0.0, 0.3, PI / 2., PI, PI + 0.2] {
+            for width in [0., 0.25, 0.5, 1.] {
+                let (l, r, pl, pr) = narrow_mode(0.8, 1.1, 0., phase, width);
+                for t in [0., PI / 2., PI] {
+                    let (left, right) = (0.8 * t.sin(), 1.1 * (t + phase).sin());
+                    let (a, b) = (l * (t + pl).sin(), r * (t + pr).sin());
+                    assert!((left + right - a - b).abs() < 1e-12);
+                    assert!(((left - right) * width - (a - b)).abs() < 1e-12);
+                }
+            }
+        }
     }
 
     #[test]

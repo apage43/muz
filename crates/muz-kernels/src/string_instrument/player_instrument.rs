@@ -575,7 +575,6 @@ payload!(
 );
 
 const SNAPSHOT_MAGIC: u32 = 0x5354_5249;
-const SNAPSHOT_VERSION: u16 = 4;
 /// Ticks between looks over the strings for a non-finite state that has not
 /// reached the output yet.
 const NON_FINITE_CHECK_TICKS: u64 = 64;
@@ -2220,11 +2219,22 @@ impl PlayerInstrument {
         // On high stopped positions (ratio < 0.45), shorter periods release faster.
         // Marcato starts with a brisker initial bow speed so the stroke enters the
         // Schelleng wedge with healthy headroom and builds its accent swell cleanly.
-        let wait_s = ATTACK_WAIT_S * (p.note_ratio / 0.45).clamp(0.25, 1.0);
+        // The shorter period of the upper strings calls for an earlier
+        // first slip. The heavier low strings need more time to load.
+        let catch_time = match self.config.family {
+            StringFamily::Violin | StringFamily::Viola => 0.0015,
+            StringFamily::Cello | StringFamily::Contrabass => 0.003,
+        };
+        let wait_s = catch_time * (p.note_ratio / 0.45).clamp(0.25, 1.0);
+        let marcato_speed = if self.config.family == StringFamily::Cello {
+            1.5
+        } else {
+            1.25
+        };
         let p = &mut self.performer;
         let base_catch = (hold_m / wait_s * p.per_stroke[2]).min(start_share * speed);
         p.catch_speed = if p.technique == Technique::Marcato.index() {
-            base_catch.max((1.25 * speed * p.per_stroke[2]).min(1.50 * speed))
+            base_catch.max((marcato_speed * speed * p.per_stroke[2]).min(1.50 * speed))
         } else {
             base_catch
         };
@@ -2761,10 +2771,8 @@ const CROSSING_S: f64 = 0.035;
 /// ordinary one sits where the dynamic puts it ([`Bowing::depth`]), and the
 /// colours between lie on the two straight lines through the three.
 const FORCE_DEPTH: (f64, f64) = (0.06, 0.88);
-/// Time from the start of a stroke to the string's first release, and the
-/// time the bow of a legato, a detache and a marcato stroke takes to reach
+/// Time the bow of a legato, a detache and a marcato stroke takes to reach
 /// its speed where the string lets it, s.
-const ATTACK_WAIT_S: f64 = 0.003;
 const ATTACK_RISE_S: (f64, f64, f64) = (0.045, 0.035, 0.025);
 /// Periods from the first slip to regular slipping that the fastest clean
 /// attack takes: what sets how fast the bow may gather speed under a force.
@@ -2853,14 +2861,14 @@ impl SnapshotBlob for PlayerInstrument {
 
     fn write_snapshot(&self, sample_rate: u32, dst: &mut [u8]) -> Result<usize, SnapshotError> {
         let mut w = SnapshotWriter::new(dst);
-        w.write_header(SNAPSHOT_MAGIC, SNAPSHOT_VERSION, sample_rate)?;
+        w.write_header(SNAPSHOT_MAGIC, super::CALIBRATION_VERSION, sample_rate)?;
         self.encode(&mut w)?;
         Ok(w.position())
     }
 
     fn read_snapshot(&mut self, sample_rate: u32, src: &[u8]) -> Result<(), SnapshotError> {
         let mut r = SnapshotReader::new(src);
-        r.read_header(SNAPSHOT_MAGIC, SNAPSHOT_VERSION, sample_rate)?;
+        r.read_header(SNAPSHOT_MAGIC, super::CALIBRATION_VERSION, sample_rate)?;
         if src.len() != self.snapshot_byte_len() {
             return Err(SnapshotError::CorruptPayload);
         }

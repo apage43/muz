@@ -15,6 +15,8 @@ pub(crate) fn onset_seed(pitch_midi: f64, frame: u64) -> u64 {
 
 pub(crate) trait Unit: State + Send {
     const MAGIC: u32;
+    /// Bump when saved state or the sound it identifies changes.
+    const SNAPSHOT_VERSION: u16 = 1;
     fn reset(&mut self, rate: u32);
     fn latency_frames(&self) -> u32 {
         0
@@ -122,14 +124,14 @@ impl<U: Unit> SnapshotBlob for Engine<U> {
             });
         }
         let mut w = SnapshotWriter::new(dst);
-        w.write_header(U::MAGIC, 1, rate)?;
+        w.write_header(U::MAGIC, U::SNAPSHOT_VERSION, rate)?;
         self.ramps.encode(&mut w)?;
         self.unit.encode(&mut w)?;
         Ok(w.position())
     }
     fn read_snapshot(&mut self, rate: u32, src: &[u8]) -> Result<(), SnapshotError> {
         let mut r = SnapshotReader::new(src);
-        r.read_header(U::MAGIC, 1, rate)?;
+        r.read_header(U::MAGIC, U::SNAPSHOT_VERSION, rate)?;
         if src.len() < self.snapshot_byte_len() {
             return Err(SnapshotError::BufferTooSmall {
                 required_bytes: self.snapshot_byte_len(),

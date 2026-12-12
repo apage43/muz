@@ -73,6 +73,23 @@ fn make_kernel(overrides: &[(usize, f32)]) -> StringInstrumentKernel {
     StringInstrumentKernel::with_params(NodeId(1), SR, &params)
 }
 
+#[test]
+fn reset_snapshot_distinguishes_the_previous_radiation_model() {
+    let mut kernel = make_kernel(&[]);
+    let mut state = vec![0; kernel.snapshot_byte_len()];
+    kernel.write_snapshot(SR, &mut state).unwrap();
+    let mut previous = state.clone();
+    // The cache hashes the reset blob. Before calibration was part of
+    // the engine header, all wrapped units used version one.
+    previous[4..6].copy_from_slice(&1u16.to_le_bytes());
+    assert_ne!(previous, state);
+    assert_eq!(
+        kernel.read_snapshot(SR, &previous),
+        Err(muz_rt::SnapshotError::InvalidMagicOrVersion)
+    );
+    kernel.read_snapshot(SR, &state).unwrap();
+}
+
 fn render_kernel(
     kernel: &mut StringInstrumentKernel,
     from: usize,

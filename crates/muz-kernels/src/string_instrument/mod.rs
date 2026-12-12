@@ -32,6 +32,11 @@ macro_rules! opaque_debug {
     };
 }
 
+// The engine, section and player all use this calibration. A changed
+// response invalidates the reset snapshot used to identify cached stems
+// even if the serialized delay lines are still empty at reset.
+const CALIBRATION_VERSION: u16 = 5;
+
 pub mod bridge;
 pub mod calibration;
 pub mod corpus;

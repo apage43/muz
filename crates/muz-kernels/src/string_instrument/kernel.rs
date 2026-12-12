@@ -1679,6 +1679,7 @@ impl State for StringInstrumentUnitAdapter {
 
 impl Unit for StringInstrumentUnitAdapter {
     const MAGIC: u32 = KERNEL_MAGIC;
+    const SNAPSHOT_VERSION: u16 = super::CALIBRATION_VERSION;
 
     fn reset(&mut self, rate: u32) {
         if rate != self.sample_rate {
