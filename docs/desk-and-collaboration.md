@@ -4,6 +4,57 @@
 
 ---
 
+## From a four-bar phrase to an approved mix
+
+In [Four bars, two ways](language-reference.md#four-bars-two-ways) the low C lands with the lead’s C just before the final G on the second pass. Does it sound like a second player or merely a thicker melody? Try raising the low part by 4 dB. Keep the written notes and the lead level fixed.
+
+Start in an empty directory. Take the example from `mz docs lang` and split it into three files in a new folder called `take`. Keep each declaration in just one file.
+
+| File | Lines from the example, in order |
+| --- | --- |
+| `take/spine.mz` | `piece`, `meter`, `tempo`, `key`, `form` |
+| `take/lead.mz` | Everything from `let written` through `part melody`, the complete `override` block, `track lead` and `check lead` |
+| `take/low.mz` | The `use` line, `let reply`, the whole `part answers` declaration and `track low` |
+
+The lead releases each note at 85% of its written length. The override replaces bar four of `call#2` alone. Play that ending against the first one. You should hear the same rising line twice and a fresh G after the second C. The low player can check and render independently because both parts pick up the same spine.
+
+```sh
+mz check take/lead.mz
+mz check take/low.mz
+mz render take/low.mz --section 'call#2' -o low.wav
+mz render take --section 'call#1' -o first.wav
+mz render take --section 'call#2' -o take/A.wav
+```
+
+For a diagnostic exercise, change the last `g4:q` in the override to `a4:q`. Run `mz check take/lead.mz`. The range check flags A4 above the G4 ceiling. Restore the G before continuing.
+
+Stage the fader move. In this fresh example there is exactly one pending edit. The copy includes its record, so applying the same ID there gives you a B render while the original stays at −12 dB. In an ongoing session, Desk’s **Review → Edits** can audition pending changes directly.
+
+```sh
+mz stage take --node low --param gain_db --from=-12 --to=-8 --summary "Bring out the reply"
+mz changes list take
+edit=$(basename take/.muzdesk/changes/*.toml .toml)
+cp -R take try-b
+mz apply "$edit" --path try-b
+mz render try-b --section 'call#2' -o take/B.wav
+mz request take --prompt "Which balance leaves room for the last G?" --candidate 'A:As written:A.wav' --candidate 'B:Stronger reply:B.wav'
+```
+
+Compare A and B in Desk’s **Review → To answer** or in your player. Desk matches the playback levels. Listen for the start of the low C under the lead. Record one choice. The commands below assume you chose B and are answering from the shell. If you voted in Desk, skip the answer command. If A won, use `--pick A` and replace the apply command with `mz changes discard "$edit" --path take`.
+
+```sh
+request=$(basename take/.muzdesk/requests/*.toml .toml)
+mz request take --answer "$request" --pick B
+mz apply "$edit" --path take
+mz check take --audio
+mz render take --section 'call#2' -o final-call.wav
+cmp take/B.wav final-call.wav
+mz render take -o answer.wav
+mz dawproject take -o answer.mid --json
+```
+
+For A, compare `take/A.wav` instead. A silent `cmp` means the selected section and the applied score rendered byte for byte alike. The audio report separates measured loudness and peaks from pass/fail rules. Keep the WAV for sound and the MIDI for editable notes. Read the export report for timing approximations.
+
 ## 1. `mz desk` Workspace Layout
 
 1. **Top Transport & Workspace Bar:**

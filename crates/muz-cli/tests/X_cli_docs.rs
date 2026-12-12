@@ -111,3 +111,102 @@ fn the_four_bar_example_changes_only_the_reprise_and_catches_a_high_note() {
             .any(|r| r["gate_id"] == "range" && r["severity"] == "Fail" && r["target"] == "lead")
     );
 }
+
+#[test]
+fn the_installed_collaboration_walkthrough_reproduces_the_chosen_render() {
+    let p = Project::new();
+    let language = p.mz(&["docs", "lang"]);
+    let desk = p.mz(&["docs", "desk"]);
+    assert!(language.ok && desk.ok);
+    let source = language
+        .stdout
+        .split_once("### Four bars, two ways")
+        .unwrap()
+        .1
+        .split_once("```mz\n")
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    std::fs::create_dir(p.path("take")).unwrap();
+    let mut parts = [String::new(), String::new(), String::new()];
+    let mut current = 0;
+    for line in source.lines() {
+        match line.split_whitespace().next() {
+            Some("use") => current = 2,
+            Some("meter") => current = 0,
+            Some("let") if line.starts_with("let written") => current = 1,
+            Some("let") if line.starts_with("let reply") => current = 2,
+            Some("override" | "check") => current = 1,
+            Some("track") => current = if line.starts_with("track low") { 2 } else { 1 },
+            _ => {}
+        }
+        parts[current].push_str(line);
+        parts[current].push('\n');
+    }
+    for (name, text) in ["spine", "lead", "low"].iter().zip(&parts) {
+        p.write(&format!("take/{name}.mz"), text);
+    }
+    let lead = "take/lead.mz";
+    p.write(lead, &parts[1].replace("b3:q c4:q g4:q", "b3:q c4:q a4:q"));
+    let broken = p.mz(&["check", lead]);
+    assert!(
+        !broken.ok && broken.all().contains("range"),
+        "{}",
+        broken.all()
+    );
+    p.write(lead, &parts[1]);
+
+    // Exercise the exact shell transcript with only the built CLI on the
+    // project side of PATH. The example must work without a source checkout.
+    let tutorial = desk
+        .stdout
+        .split_once("## From a four-bar phrase")
+        .unwrap()
+        .1
+        .split_once("\n## ")
+        .unwrap()
+        .0;
+    let commands: Vec<_> = tutorial
+        .split("```sh\n")
+        .skip(1)
+        .map(|block| block.split_once("\n```").unwrap().0)
+        .collect();
+    assert_eq!(commands.len(), 3);
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_mz"), p.path("mz")).unwrap();
+    let run = std::process::Command::new("/bin/sh")
+        .args(["-eu", "-c", &commands.join("\n")])
+        .current_dir(p.dir.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", p.dir.path().display()))
+        .env("HOME", p.dir.path())
+        .env("XDG_CACHE_HOME", p.path("cache"))
+        .env("XDG_DATA_HOME", p.path("data"))
+        .env("XDG_CONFIG_HOME", p.path("config"))
+        .env("XDG_RUNTIME_DIR", p.path("runtime"))
+        .env_remove("MZ_PROFILE")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(p.path("take/low.mz"))
+            .unwrap()
+            .contains("@ -8dB")
+    );
+    assert_ne!(
+        std::fs::read(p.path("take/A.wav")).unwrap(),
+        std::fs::read(p.path("take/B.wav")).unwrap()
+    );
+    assert!(p.path("answer.wav").exists());
+    assert!(p.path("answer.mid").exists());
+    assert!(
+        p.mz(&["request", "take", "--json"])
+            .stdout
+            .contains("\"chosen_candidate_id\": \"B\"")
+    );
+}

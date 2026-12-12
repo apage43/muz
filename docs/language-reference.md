@@ -244,6 +244,8 @@ Run `mz check answer.mz`. The first check compares written attacks, pitches and 
 
 Run `mz render answer.mz -o answer.wav` and listen for the low answer each time the lead holds a note. Each pair in `arr.place` gives a beat offset and a pattern. The 16-beat minimum leaves space after the last answer. On the second pass, `call#2` replaces just bar four. Two quarter notes take the place of the final half note, so the low C now meets a fresh attack.
 
+Continue with [From a four-bar phrase to an approved mix](desk-and-collaboration.md#from-a-four-bar-phrase-to-an-approved-mix) in `mz docs desk` to split the players into separate files, compare the low part at two levels and export your choice.
+
 ### Part Declarations, Coverage, & Voice Modes
 
 - **Voice modes:** `Poly`, `Mono`, `MonoLegato`, `PolyLegato`, `Drums`, `Vocal(voice = "...", mode = Melody|Rap|Spoken|Choir)` (`E0108`/`E0137` if malformed; conflicting voice modes across declarations of one part are `E0366`).
