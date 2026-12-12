@@ -933,6 +933,194 @@ struct AutomationPoint {
     duration: u32,
 }
 
+fn mix(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+fn mix_event(h: &mut u64, frame: u64, kind: GestureKind) {
+    mix(h, &frame.to_le_bytes());
+    match kind {
+        GestureKind::NoteOn {
+            voice_slot,
+            voicing_id,
+            tone_id,
+            pitch_midi,
+            velocity,
+        } => {
+            mix(h, &[1]);
+            mix(h, &voice_slot.to_le_bytes());
+            mix(h, &voicing_id.0.to_le_bytes());
+            mix(h, &tone_id.0.to_le_bytes());
+            mix(h, &pitch_midi.to_bits().to_le_bytes());
+            mix(h, &velocity.to_bits().to_le_bytes());
+        }
+        GestureKind::NoteGlide {
+            voice_slot,
+            voicing_id,
+            tone_id,
+            predecessor_tone_id,
+            target_pitch_midi,
+            glide_frames,
+            velocity,
+        } => {
+            mix(h, &[2]);
+            mix(h, &voice_slot.to_le_bytes());
+            mix(h, &voicing_id.0.to_le_bytes());
+            mix(h, &tone_id.0.to_le_bytes());
+            mix(h, &predecessor_tone_id.0.to_le_bytes());
+            mix(h, &target_pitch_midi.to_bits().to_le_bytes());
+            mix(h, &glide_frames.to_le_bytes());
+            mix(h, &velocity.to_bits().to_le_bytes());
+        }
+        GestureKind::NoteOff {
+            voice_slot,
+            tone_id,
+            release_velocity,
+        } => {
+            mix(h, &[3]);
+            mix(h, &voice_slot.to_le_bytes());
+            mix(h, &tone_id.0.to_le_bytes());
+            mix(h, &release_velocity.to_bits().to_le_bytes());
+        }
+        GestureKind::VoiceExpression {
+            voice_slot,
+            param,
+            value,
+        } => {
+            mix(h, &[4]);
+            mix(h, &voice_slot.to_le_bytes());
+            mix(h, &param.0.to_le_bytes());
+            mix(h, &value.to_bits().to_le_bytes());
+        }
+        GestureKind::ParamSet { param, value } => {
+            mix(h, &[5]);
+            mix(h, &param.0.to_le_bytes());
+            mix(h, &value.to_bits().to_le_bytes());
+        }
+        GestureKind::ParamLinearRamp {
+            param,
+            target,
+            duration_frames,
+        } => {
+            mix(h, &[6]);
+            mix(h, &param.0.to_le_bytes());
+            mix(h, &target.to_bits().to_le_bytes());
+            mix(h, &duration_frames.to_le_bytes());
+        }
+        GestureKind::ControlChange { cc, value } => {
+            mix(h, &[7, cc]);
+            mix(h, &value.to_bits().to_le_bytes());
+        }
+        GestureKind::PitchBend { semitones } => {
+            mix(h, &[8]);
+            mix(h, &semitones.to_bits().to_le_bytes());
+        }
+        GestureKind::Keyswitch { key } => {
+            mix(h, &[9, key]);
+        }
+        GestureKind::VoiceExpressionRamp {
+            voice_slot,
+            param,
+            target,
+            duration_frames,
+        } => {
+            mix(h, &[10]);
+            mix(h, &voice_slot.to_le_bytes());
+            mix(h, &param.0.to_le_bytes());
+            mix(h, &target.to_bits().to_le_bytes());
+            mix(h, &duration_frames.to_le_bytes());
+        }
+        GestureKind::StringTechniqueSet { tone_id, technique } => {
+            mix(h, &[11]);
+            mix(h, &tone_id.0.to_le_bytes());
+            let stroke_tag: (u8, u8) = match technique.stroke {
+                None => (0, 0),
+                Some(muz_types::StringStroke::Legato) => (1, 0),
+                Some(muz_types::StringStroke::Detache) => (2, 0),
+                Some(muz_types::StringStroke::Martele) => (3, 0),
+                Some(muz_types::StringStroke::Marcato) => (4, 0),
+                Some(muz_types::StringStroke::Staccato) => (5, 0),
+                Some(muz_types::StringStroke::Spiccato) => (6, 0),
+                Some(muz_types::StringStroke::Sautille) => (7, 0),
+                Some(muz_types::StringStroke::Ricochet(n)) => (8, n),
+                Some(muz_types::StringStroke::Loure) => (9, 0),
+                Some(muz_types::StringStroke::TremoloMeasured) => (10, 0),
+                Some(muz_types::StringStroke::TremoloUnmeasured) => (11, 0),
+                Some(muz_types::StringStroke::ColLegnoBattuto) => (12, 0),
+                Some(muz_types::StringStroke::ColLegnoTratto) => (13, 0),
+                Some(muz_types::StringStroke::Pizzicato) => (14, 0),
+                Some(muz_types::StringStroke::SnapPizzicato) => (15, 0),
+                Some(muz_types::StringStroke::LeftHandPizzicato) => (16, 0),
+            };
+            mix(h, &[stroke_tag.0, stroke_tag.1]);
+            let dir = match technique.bow_dir {
+                muz_types::BowDirection::Auto => 0,
+                muz_types::BowDirection::Down => 1,
+                muz_types::BowDirection::Up => 2,
+                muz_types::BowDirection::Retake => 3,
+            };
+            let cz = match technique.contact_zone {
+                muz_types::StringContactZone::Auto => 0,
+                muz_types::StringContactZone::Ordinario => 1,
+                muz_types::StringContactZone::SulPonticello => 2,
+                muz_types::StringContactZone::SulTasto => 3,
+                muz_types::StringContactZone::Flautando => 4,
+            };
+            let (sc0, sc1) = match technique.string_constraint {
+                muz_types::StringConstraint::Auto => (0, 0),
+                muz_types::StringConstraint::Required(s) => (1, s),
+                muz_types::StringConstraint::Prefer(s) => (2, s),
+                muz_types::StringConstraint::Open => (3, 0),
+                muz_types::StringConstraint::Stopped => (4, 0),
+            };
+            let (hm0, hm1) = match technique.harmonic {
+                muz_types::StringHarmonic::None => (0, 0),
+                muz_types::StringHarmonic::Natural(n) => (1, n),
+                muz_types::StringHarmonic::Artificial(iv) => (2, iv),
+            };
+            let vm = match technique.vibrato_mode {
+                muz_types::StringVibratoMode::Auto => 0,
+                muz_types::StringVibratoMode::Senza => 1,
+                muz_types::StringVibratoMode::Molto => 2,
+            };
+            let ms = match technique.mute {
+                muz_types::StringMuteState::Inherit => 0,
+                muz_types::StringMuteState::Off => 1,
+                muz_types::StringMuteState::On => 2,
+            };
+            mix(h, &[dir, cz, sc0, sc1, hm0, hm1, vm, ms]);
+            mix(h, &technique.bow_span_id.to_le_bytes());
+        }
+        GestureKind::StringLaneRamp {
+            target,
+            param,
+            value,
+            duration_frames,
+        } => {
+            mix(h, &[12]);
+            let (tag, id) = lane_target_key(target);
+            mix(h, &[tag]);
+            mix(h, &id.to_le_bytes());
+            mix(h, &param.0.to_le_bytes());
+            mix(h, &value.to_bits().to_le_bytes());
+            mix(h, &duration_frames.to_le_bytes());
+        }
+        GestureKind::StringBowTurn { tone_id, direction } => {
+            let dir = match direction {
+                BowDirection::Auto => 0,
+                BowDirection::Down => 1,
+                BowDirection::Up => 2,
+                BowDirection::Retake => 3,
+            };
+            mix(h, &[13, dir]);
+            mix(h, &tone_id.0.to_le_bytes());
+        }
+    }
+}
+
 impl GestureSchedule {
     pub fn new(automations: &[AutomationSegment], spine: &FormSpine, rate: u32) -> Self {
         let mut schedule = Self {
@@ -997,198 +1185,38 @@ impl GestureSchedule {
     /// (notes, glides, expressions, CCs, pitch bends, keyswitches, and automations).
     pub fn node_event_digest(&self, node: NodeId) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mix = |h: &mut u64, bytes: &[u8]| {
-            for &b in bytes {
-                *h ^= u64::from(b);
-                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        };
         mix(&mut h, b"mz-gestures-v1");
         mix(&mut h, &self.rate.to_le_bytes());
         if let Some(list) = self.events.get(&node) {
             mix(&mut h, &(list.len() as u64).to_le_bytes());
             for &(frame, kind) in list {
-                mix(&mut h, &frame.to_le_bytes());
-                match kind {
-                    GestureKind::NoteOn {
-                        voice_slot,
-                        voicing_id,
-                        tone_id,
-                        pitch_midi,
-                        velocity,
-                    } => {
-                        mix(&mut h, &[1]);
-                        mix(&mut h, &voice_slot.to_le_bytes());
-                        mix(&mut h, &voicing_id.0.to_le_bytes());
-                        mix(&mut h, &tone_id.0.to_le_bytes());
-                        mix(&mut h, &pitch_midi.to_bits().to_le_bytes());
-                        mix(&mut h, &velocity.to_bits().to_le_bytes());
-                    }
-                    GestureKind::NoteGlide {
-                        voice_slot,
-                        voicing_id,
-                        tone_id,
-                        predecessor_tone_id,
-                        target_pitch_midi,
-                        glide_frames,
-                        velocity,
-                    } => {
-                        mix(&mut h, &[2]);
-                        mix(&mut h, &voice_slot.to_le_bytes());
-                        mix(&mut h, &voicing_id.0.to_le_bytes());
-                        mix(&mut h, &tone_id.0.to_le_bytes());
-                        mix(&mut h, &predecessor_tone_id.0.to_le_bytes());
-                        mix(&mut h, &target_pitch_midi.to_bits().to_le_bytes());
-                        mix(&mut h, &glide_frames.to_le_bytes());
-                        mix(&mut h, &velocity.to_bits().to_le_bytes());
-                    }
-                    GestureKind::NoteOff {
-                        voice_slot,
-                        tone_id,
-                        release_velocity,
-                    } => {
-                        mix(&mut h, &[3]);
-                        mix(&mut h, &voice_slot.to_le_bytes());
-                        mix(&mut h, &tone_id.0.to_le_bytes());
-                        mix(&mut h, &release_velocity.to_bits().to_le_bytes());
-                    }
-                    GestureKind::VoiceExpression {
-                        voice_slot,
-                        param,
-                        value,
-                    } => {
-                        mix(&mut h, &[4]);
-                        mix(&mut h, &voice_slot.to_le_bytes());
-                        mix(&mut h, &param.0.to_le_bytes());
-                        mix(&mut h, &value.to_bits().to_le_bytes());
-                    }
-                    GestureKind::ParamSet { param, value } => {
-                        mix(&mut h, &[5]);
-                        mix(&mut h, &param.0.to_le_bytes());
-                        mix(&mut h, &value.to_bits().to_le_bytes());
-                    }
-                    GestureKind::ParamLinearRamp {
-                        param,
-                        target,
-                        duration_frames,
-                    } => {
-                        mix(&mut h, &[6]);
-                        mix(&mut h, &param.0.to_le_bytes());
-                        mix(&mut h, &target.to_bits().to_le_bytes());
-                        mix(&mut h, &duration_frames.to_le_bytes());
-                    }
-                    GestureKind::ControlChange { cc, value } => {
-                        mix(&mut h, &[7, cc]);
-                        mix(&mut h, &value.to_bits().to_le_bytes());
-                    }
-                    GestureKind::PitchBend { semitones } => {
-                        mix(&mut h, &[8]);
-                        mix(&mut h, &semitones.to_bits().to_le_bytes());
-                    }
-                    GestureKind::Keyswitch { key } => {
-                        mix(&mut h, &[9, key]);
-                    }
-                    GestureKind::VoiceExpressionRamp {
-                        voice_slot,
-                        param,
-                        target,
-                        duration_frames,
-                    } => {
-                        mix(&mut h, &[10]);
-                        mix(&mut h, &voice_slot.to_le_bytes());
-                        mix(&mut h, &param.0.to_le_bytes());
-                        mix(&mut h, &target.to_bits().to_le_bytes());
-                        mix(&mut h, &duration_frames.to_le_bytes());
-                    }
-                    GestureKind::StringTechniqueSet { tone_id, technique } => {
-                        mix(&mut h, &[11]);
-                        mix(&mut h, &tone_id.0.to_le_bytes());
-                        let stroke_tag: (u8, u8) = match technique.stroke {
-                            None => (0, 0),
-                            Some(muz_types::StringStroke::Legato) => (1, 0),
-                            Some(muz_types::StringStroke::Detache) => (2, 0),
-                            Some(muz_types::StringStroke::Martele) => (3, 0),
-                            Some(muz_types::StringStroke::Marcato) => (4, 0),
-                            Some(muz_types::StringStroke::Staccato) => (5, 0),
-                            Some(muz_types::StringStroke::Spiccato) => (6, 0),
-                            Some(muz_types::StringStroke::Sautille) => (7, 0),
-                            Some(muz_types::StringStroke::Ricochet(n)) => (8, n),
-                            Some(muz_types::StringStroke::Loure) => (9, 0),
-                            Some(muz_types::StringStroke::TremoloMeasured) => (10, 0),
-                            Some(muz_types::StringStroke::TremoloUnmeasured) => (11, 0),
-                            Some(muz_types::StringStroke::ColLegnoBattuto) => (12, 0),
-                            Some(muz_types::StringStroke::ColLegnoTratto) => (13, 0),
-                            Some(muz_types::StringStroke::Pizzicato) => (14, 0),
-                            Some(muz_types::StringStroke::SnapPizzicato) => (15, 0),
-                            Some(muz_types::StringStroke::LeftHandPizzicato) => (16, 0),
-                        };
-                        mix(&mut h, &[stroke_tag.0, stroke_tag.1]);
-                        let dir = match technique.bow_dir {
-                            muz_types::BowDirection::Auto => 0,
-                            muz_types::BowDirection::Down => 1,
-                            muz_types::BowDirection::Up => 2,
-                            muz_types::BowDirection::Retake => 3,
-                        };
-                        let cz = match technique.contact_zone {
-                            muz_types::StringContactZone::Auto => 0,
-                            muz_types::StringContactZone::Ordinario => 1,
-                            muz_types::StringContactZone::SulPonticello => 2,
-                            muz_types::StringContactZone::SulTasto => 3,
-                            muz_types::StringContactZone::Flautando => 4,
-                        };
-                        let (sc0, sc1) = match technique.string_constraint {
-                            muz_types::StringConstraint::Auto => (0, 0),
-                            muz_types::StringConstraint::Required(s) => (1, s),
-                            muz_types::StringConstraint::Prefer(s) => (2, s),
-                            muz_types::StringConstraint::Open => (3, 0),
-                            muz_types::StringConstraint::Stopped => (4, 0),
-                        };
-                        let (hm0, hm1) = match technique.harmonic {
-                            muz_types::StringHarmonic::None => (0, 0),
-                            muz_types::StringHarmonic::Natural(n) => (1, n),
-                            muz_types::StringHarmonic::Artificial(iv) => (2, iv),
-                        };
-                        let vm = match technique.vibrato_mode {
-                            muz_types::StringVibratoMode::Auto => 0,
-                            muz_types::StringVibratoMode::Senza => 1,
-                            muz_types::StringVibratoMode::Molto => 2,
-                        };
-                        let ms = match technique.mute {
-                            muz_types::StringMuteState::Inherit => 0,
-                            muz_types::StringMuteState::Off => 1,
-                            muz_types::StringMuteState::On => 2,
-                        };
-                        mix(&mut h, &[dir, cz, sc0, sc1, hm0, hm1, vm, ms]);
-                        mix(&mut h, &technique.bow_span_id.to_le_bytes());
-                    }
-                    GestureKind::StringLaneRamp {
-                        target,
-                        param,
-                        value,
-                        duration_frames,
-                    } => {
-                        mix(&mut h, &[12]);
-                        let (tag, id) = lane_target_key(target);
-                        mix(&mut h, &[tag]);
-                        mix(&mut h, &id.to_le_bytes());
-                        mix(&mut h, &param.0.to_le_bytes());
-                        mix(&mut h, &value.to_bits().to_le_bytes());
-                        mix(&mut h, &duration_frames.to_le_bytes());
-                    }
-                    GestureKind::StringBowTurn { tone_id, direction } => {
-                        let dir = match direction {
-                            BowDirection::Auto => 0,
-                            BowDirection::Down => 1,
-                            BowDirection::Up => 2,
-                            BowDirection::Retake => 3,
-                        };
-                        mix(&mut h, &[13, dir]);
-                        mix(&mut h, &tone_id.0.to_le_bytes());
-                    }
-                }
+                mix_event(&mut h, frame, kind);
             }
         }
         h
+    }
+
+    /// Cumulative identity of the events already delivered to a node. Stops
+    /// must be ascending. A ramp includes its endpoint and duration at the
+    /// instant it starts, even when it continues beyond the boundary.
+    pub fn node_event_prefixes<'a>(
+        &'a self,
+        node: NodeId,
+        stops: impl Iterator<Item = u64> + 'a,
+    ) -> impl Iterator<Item = u64> + 'a {
+        let mut events = self.events.get(&node).into_iter().flatten().peekable();
+        let mut hash = 0xcbf2_9ce4_8422_2325;
+        mix(&mut hash, b"mz-gesture-prefix-v1");
+        mix(&mut hash, &self.rate.to_le_bytes());
+        let mut previous = 0;
+        stops.map(move |stop| {
+            assert!(stop >= previous);
+            previous = stop;
+            while let Some(&(frame, kind)) = events.next_if(|e| e.0 < stop) {
+                mix_event(&mut hash, frame, kind);
+            }
+            hash
+        })
     }
 
     /// Maximum simultaneous scratch demand including the state chase on a seek.

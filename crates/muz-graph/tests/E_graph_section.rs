@@ -429,7 +429,13 @@ fn a_damaged_checkpoint_is_reported_removed_and_skipped() {
     let files: Vec<_> = walk(dir.path());
     let at_boundary = files
         .iter()
-        .find(|path| path.ends_with(format!("{B:016x}.mzck")))
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!("{B:016x}-"))
+                && path.extension().unwrap() == "mzck"
+        })
         .expect("a checkpoint at the boundary")
         .clone();
     let mut bytes = std::fs::read(&at_boundary).unwrap();
@@ -747,4 +753,138 @@ fn unavailable_checkpoint_store_replays_exactly() {
             .any(|issue| matches!(issue.kind, CheckpointIssueKind::Io(_)))
     );
     check_section(&render, &stems, &full, B..END, "unavailable store");
+}
+
+#[test]
+fn prefix_covers_lookahead_glides_expression_automation_and_sidechains() {
+    fn scheduled(piece: &Piece, grid: usize) -> GraphExecutor {
+        let kernels = piece
+            .topo
+            .devices
+            .iter()
+            .map(|d| {
+                let mut k = instantiate_kernel(d, RATE).unwrap();
+                k.reset(RATE);
+                (d.node_id, k)
+            })
+            .collect();
+        let mut exec = GraphExecutor::with_scheduled_sources(
+            &piece.topo,
+            kernels,
+            &BTreeMap::new(),
+            &piece.schedule,
+        )
+        .unwrap();
+        exec.set_block_frames(grid).unwrap();
+        exec.reserve_gestures(&piece.schedule);
+        exec
+    }
+    let make = |variant: &str| {
+        let mut p = piece(false);
+        p.topo.edges.push(AudioEdge {
+            from: NodeId(4),
+            to: NodeId(9),
+            is_sidechain: true,
+            gain_db: if variant == "route" { -9. } else { -3. },
+        });
+        let add = |p: &mut Piece, id, events| {
+            p.schedule.add_part(
+                NodeId(id),
+                &PerformedPart {
+                    extra_gestures: events,
+                    ..Default::default()
+                },
+            )
+        };
+        add(
+            &mut p,
+            1,
+            vec![
+                (
+                    Seconds(3.5),
+                    GestureKind::VoiceExpressionRamp {
+                        voice_slot: 64,
+                        param: ParamIdx(0),
+                        target: if variant == "expression" { 0.3 } else { 0.7 },
+                        duration_frames: RATE,
+                    },
+                ),
+                (
+                    Seconds(3.8),
+                    GestureKind::NoteGlide {
+                        voice_slot: 64,
+                        voicing_id: DefId(1),
+                        tone_id: DefId(65),
+                        predecessor_tone_id: DefId(64),
+                        target_pitch_midi: if variant == "glide" { 67. } else { 65. },
+                        glide_frames: RATE,
+                        velocity: 0.7,
+                    },
+                ),
+            ],
+        );
+        let key = if variant == "sidechain" { 44. } else { 45. };
+        add(
+            &mut p,
+            4,
+            vec![
+                note(3.4, key, true),
+                note(3.55, key, false),
+                note(4.001, if variant == "lookahead" { 61. } else { 60. }, true),
+                note(5.8, if variant == "future" { 72. } else { 71. }, true),
+            ],
+        );
+        if variant == "automation" {
+            add(
+                &mut p,
+                1,
+                vec![(
+                    Seconds(3.7),
+                    GestureKind::ParamLinearRamp {
+                        param: ParamIdx(1),
+                        target: 2300.,
+                        duration_frames: RATE,
+                    },
+                )],
+            );
+        }
+        if variant == "clock" {
+            let mut time = spine();
+            time.sections[0].tempo = TempoCurve::ConstantBpm(110.);
+            p.schedule.tempo = muz_types::TempoMap::new(&time);
+        }
+        p
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::open(dir.path(), 1 << 30)
+        .unwrap()
+        .with_interval_frames(0);
+    for grid in [128, 256] {
+        for variant in [
+            "base",
+            "future",
+            "lookahead",
+            "sidechain",
+            "route",
+            "expression",
+            "glide",
+            "clock",
+            "automation",
+            "future",
+        ] {
+            let p = make(variant);
+            let mut exec = scheduled(&p, grid);
+            assert!(exec.total_latency_frames() > 48);
+            let (out, stems) = render_section(&mut exec, &p, B..END, Some(&store));
+            let expected = if variant == "future" {
+                RangeStart::Checkpoint { frame: B }
+            } else {
+                RangeStart::Beginning
+            };
+            assert_eq!(out.start, expected, "{variant} {grid}");
+            assert!(out.issues.is_empty(), "{variant} {:?}", out.issues);
+            let (full, all) = render_section(&mut scheduled(&p, grid), &p, 0..END, None);
+            check_section(&out, &stems, &(full.master, all), B..END, variant);
+        }
+    }
 }

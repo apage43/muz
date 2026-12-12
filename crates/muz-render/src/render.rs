@@ -591,6 +591,7 @@ impl PreparedRender {
                 &output,
                 decisions,
                 format!("{:x}", hash.finalize()),
+                rendered.requested_prefix,
             )));
         }
         Ok(output)

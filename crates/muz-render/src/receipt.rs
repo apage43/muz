@@ -105,6 +105,7 @@ impl PreparedRender {
         output: &RenderOutput,
         decisions: BTreeMap<NodeId, CacheDecision>,
         pcm_sha256: String,
+        requested_prefix: Option<u64>,
     ) -> RecordingReceipt {
         let exactness = match output.exactness {
             Exactness::Exact { from_checkpoint } => JobExactness::Exact { from_checkpoint },
@@ -151,6 +152,7 @@ impl PreparedRender {
             exactness,
             checkpoints_written: output.checkpoints_written as u64,
             checkpoint: checkpoint.into(),
+            requested_prefix: requested_prefix.map(|key| format!("{key:016x}")),
             realization_sha256: hex(&audio_digest("recording-performance", &realized)),
             resources: self.resources(),
             cache,

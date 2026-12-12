@@ -10,6 +10,14 @@ pub struct TempoMap {
     segments: std::sync::Arc<[TempoSegment]>,
 }
 
+// Checkpoints bind the actual scheduler clock, including when a caller
+// provides one independently of the topology's declared spine.
+impl serde::Serialize for TempoMap {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.segments.as_ref().serialize(serializer)
+    }
+}
+
 /// Tempo assumed for a spine with no sections.
 const DEFAULT_BPM: f64 = 120.;
 
@@ -44,10 +52,12 @@ impl Tail {
 }
 
 // Ramps move linearly in beats, integrated exactly as in `FormSpine::ticks_to_seconds`.
+#[derive(serde::Serialize)]
 enum TempoLaw {
     Constant,
     IntegratedRamp,
 }
+#[derive(serde::Serialize)]
 struct TempoSegment {
     start: ScoreTick,
     end: ScoreTick,

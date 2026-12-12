@@ -167,6 +167,9 @@ pub struct RangeRender {
     pub start: RangeStart,
     /// Checkpoints written to the store by this render.
     pub checkpoints_written: usize,
+    /// Identity of the candidate on the block containing the requested start,
+    /// whether restored, absent, or first written by this run.
+    pub requested_prefix: Option<u64>,
     /// Store problems met on the way. None of them changes the audio.
     pub issues: Vec<CheckpointIssue>,
 }
@@ -302,6 +305,7 @@ struct Writer<'a> {
     store: &'a CheckpointStore,
     key: u64,
     existing: BTreeSet<u64>,
+    prefixes: BTreeMap<u64, u64>,
     /// Cleared after a kernel failed to snapshot.
     enabled: bool,
 }
@@ -362,13 +366,28 @@ impl GraphExecutor {
                         store,
                         key,
                         existing: BTreeSet::new(),
+                        prefixes: BTreeMap::new(),
                         enabled: true,
                     });
                 }
             }
         }
         let mut start = RangeStart::Beginning;
-        let mut position = 0;
+        let mut position = 0u64;
+        let mut cuts = BTreeSet::new();
+        if let Some(writer) = &writer {
+            let interval = whole_blocks(writer.store.interval_frames(rate), self.block_frames);
+            if interval > 0 {
+                let mut at = interval;
+                while at < request.range.end {
+                    cuts.insert(at);
+                    at = at.saturating_add(interval);
+                }
+            }
+            cuts.insert(body_from);
+            cuts.insert(block_floor(request.range.end, self.block_frames));
+            cuts.remove(&0);
+        }
         if let Some(writer) = writer.as_mut() {
             let frames = match writer.store.frames(writer.key) {
                 Ok(frames) => frames,
@@ -380,10 +399,29 @@ impl GraphExecutor {
                     Vec::new()
                 }
             };
-            writer.existing.extend(frames.iter().copied());
-            for &frame in frames.iter().rev().filter(|&&f| f > 0 && f <= body_from) {
-                let path = writer.store.path(writer.key, frame);
-                let bytes = match writer.store.read(writer.key, frame) {
+            let mut candidates = cuts.clone();
+            candidates.extend(
+                frames
+                    .iter()
+                    .map(|&(f, _)| f)
+                    .filter(|&f| f > 0 && f <= body_from),
+            );
+            writer.prefixes = self.prefix_keys(schedule, writer.key, &candidates);
+            for (frame, prefix) in frames {
+                if writer.prefixes.get(&frame) == Some(&prefix) {
+                    writer.existing.insert(frame);
+                }
+            }
+            for frame in writer
+                .existing
+                .range(..=body_from)
+                .copied()
+                .rev()
+                .collect::<Vec<_>>()
+            {
+                let prefix = writer.prefixes[&frame];
+                let path = writer.store.path(writer.key, frame, prefix);
+                let bytes = match writer.store.read(writer.key, frame, prefix) {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         issues.push(CheckpointIssue {
@@ -393,7 +431,7 @@ impl GraphExecutor {
                         continue;
                     }
                 };
-                match self.restore_persisted(rate, writer.key, frame, &bytes) {
+                match self.restore_persisted(rate, prefix, frame, &bytes) {
                     Ok(()) => {
                         start = RangeStart::Checkpoint { frame };
                         position = frame;
@@ -402,28 +440,19 @@ impl GraphExecutor {
                     Err(Unusable::Graph(error)) => return Err(error),
                     Err(Unusable::Issue(kind)) => {
                         issues.push(CheckpointIssue { path, kind });
-                        writer.store.remove(writer.key, frame);
+                        writer.store.remove(writer.key, frame, prefix);
                         writer.existing.remove(&frame);
                         self.reset_all(rate);
                     }
                 }
             }
         }
-        let mut cuts = BTreeSet::new();
-        if let Some(writer) = &writer {
-            let interval = whole_blocks(writer.store.interval_frames(rate), self.block_frames);
-            if let Some(index) = position.checked_div(interval) {
-                let mut at = (index + 1).saturating_mul(interval);
-                while at < request.range.end {
-                    cuts.insert(at);
-                    at = at.saturating_add(interval);
-                }
-            }
-            cuts.insert(body_from);
-            cuts.insert(block_floor(request.range.end, self.block_frames));
-            cuts.retain(|&at| at > position);
-        }
+        cuts.retain(|&at| at > position);
+        let requested_prefix = writer
+            .as_ref()
+            .and_then(|w| w.prefixes.get(&body_from).copied());
         let mut render = self.render_range(schedule, rate, request, position, cuts, writer)?;
+        render.requested_prefix = requested_prefix;
         render.start = start;
         render.issues.splice(0..0, issues);
         Ok(render)
@@ -539,14 +568,15 @@ impl GraphExecutor {
                 && cuts.contains(&stop)
                 && !writer.existing.contains(&stop)
             {
-                match self.encode_checkpoint(rate, writer.key, stop) {
-                    Ok(bytes) => match writer.store.write(writer.key, stop, &bytes) {
+                let prefix = writer.prefixes[&stop];
+                match self.encode_checkpoint(rate, prefix, stop) {
+                    Ok(bytes) => match writer.store.write(writer.key, stop, prefix, &bytes) {
                         Ok(()) => {
                             written += 1;
                             writer.existing.insert(stop);
                         }
                         Err(error) => issues.push(CheckpointIssue {
-                            path: writer.store.path(writer.key, stop),
+                            path: writer.store.path(writer.key, stop, prefix),
                             kind: CheckpointIssueKind::Io(error.kind()),
                         }),
                     },
@@ -567,6 +597,7 @@ impl GraphExecutor {
             tail_frames,
             start: RangeStart::Beginning,
             checkpoints_written: written,
+            requested_prefix: None,
             issues,
         })
     }
@@ -707,32 +738,81 @@ impl GraphExecutor {
         })
     }
 
-    /// Store key of this graph: the planner's per-node prefix digests, node
-    /// latencies, scheduled events, frozen stems, the sample rate, the block
-    /// size and the store's build salt.
+    /// Bind each boundary to all realized events already consumed. Priming
+    /// advances the input clock by the graph latency. Include this lookahead
+    /// on every node, including sidechains. All ramp and glide payloads are
+    /// hashed in full at onset. A late edit can change such an earlier event.
+    fn prefix_keys(
+        &self,
+        schedule: &GestureSchedule,
+        key: u64,
+        cuts: &BTreeSet<u64>,
+    ) -> BTreeMap<u64, u64> {
+        use sha2::{Digest, Sha256};
+        let mut hashes: Vec<_> = cuts
+            .iter()
+            .map(|frame| {
+                let mut h = Sha256::new();
+                h.update(b"mz-checkpoint-prefix-v1");
+                h.update(key.to_le_bytes());
+                h.update(frame.to_le_bytes());
+                h
+            })
+            .collect();
+        for slot in &self.slots {
+            let stops = cuts
+                .iter()
+                .map(|frame| frame.saturating_add(self.total_latency));
+            let prefixes = schedule.node_event_prefixes(slot.id, stops);
+            for (hash, digest) in hashes.iter_mut().zip(prefixes) {
+                hash.update(slot.id.0.to_le_bytes());
+                hash.update(digest.to_le_bytes());
+            }
+        }
+        cuts.iter()
+            .copied()
+            .zip(
+                hashes
+                    .into_iter()
+                    .map(|h| u64::from_le_bytes(h.finalize()[..8].try_into().unwrap())),
+            )
+            .collect()
+    }
+
+    /// Shared namespace for candidate cuts. Includes the complete tempo
+    /// map, routing, automation, immutable inputs, block grid, build, live
+    /// overrides and frozen audio. Unknown sources retain whole-score keys.
     fn checkpoint_key(&self, schedule: &GestureSchedule, rate: u32, salt: u64) -> u64 {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        hash.update(b"muz-graph-checkpoint-v1");
+        hash.update(b"muz-graph-checkpoint-v2");
+        hash.update(crate::identity::audio_digest(
+            "render-clock",
+            &schedule.tempo,
+        ));
         hash.update(salt.to_le_bytes());
         hash.update(rate.to_le_bytes());
         hash.update((self.block_frames as u64).to_le_bytes());
         hash.update(self.total_latency.to_le_bytes());
         for slot in &self.slots {
             hash.update(slot.id.0.to_le_bytes());
-            hash.update(
-                self.graph
-                    .node_input_digest(slot.id)
-                    .unwrap_or(0)
-                    .to_le_bytes(),
-            );
+            if let Some(inputs) = &self.checkpoint_inputs {
+                hash.update(inputs[&slot.id].to_le_bytes());
+            } else {
+                hash.update(
+                    self.graph
+                        .node_input_digest(slot.id)
+                        .unwrap_or(0)
+                        .to_le_bytes(),
+                );
+                hash.update(schedule.node_event_digest(slot.id).to_le_bytes());
+            }
             let latency = self
                 .graph
                 .nodes
                 .get(&slot.id)
                 .map_or(0, |n| n.latency_frames);
             hash.update(latency.to_le_bytes());
-            hash.update(schedule.node_event_digest(slot.id).to_le_bytes());
             hash.update([u8::from(slot.needed)]);
             match slot.node.as_ref().and_then(|node| node.frozen.as_ref()) {
                 Some(super::FrozenNode::Output(stem)) => {

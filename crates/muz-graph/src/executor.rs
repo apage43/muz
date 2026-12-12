@@ -663,6 +663,8 @@ enum Sink<'a> {
 
 pub struct GraphExecutor {
     graph: CompiledGraph,
+    // Route and resource digests before scheduled events are bound for stem caching.
+    checkpoint_inputs: Option<BTreeMap<NodeId, u64>>,
     render_mix: BTreeMap<NodeId, LiveMixOverride>,
     render_muted_edges: std::collections::BTreeSet<(NodeId, NodeId)>,
     slots: Vec<Slot>,
@@ -708,6 +710,35 @@ impl GraphExecutor {
     ) -> Result<Self, GraphError> {
         Self::with_source_digests(topology, kernels, &BTreeMap::new())
     }
+    /// Bind immutable resources first, then all scheduled events for stems.
+    /// Native checkpoints add only the realized prefix at each cut. Opaque
+    /// dependencies keep the whole-program key, including any upstream edits.
+    pub fn with_scheduled_sources(
+        topology: &SessionTopology,
+        kernels: BTreeMap<NodeId, Box<dyn AudioKernel>>,
+        resources: &BTreeMap<NodeId, u64>,
+        schedule: &muz_perform::GestureSchedule,
+    ) -> Result<Self, GraphError> {
+        let mut exec = Self::with_source_digests(topology, kernels, resources)?;
+        if exec.graph.nodes.values().all(|node| {
+            matches!(
+                node.horizon,
+                muz_types::RenderHorizon::ExactCheckpoint { .. }
+                    | muz_types::RenderHorizon::ExactFiniteHistory { .. }
+            )
+        }) {
+            exec.checkpoint_inputs = Some(exec.graph.input_digests.clone());
+        }
+        for (id, digest) in &mut exec.graph.local_digests {
+            *digest = crate::identity::audio_digest(
+                "scheduled-node",
+                &(*digest, schedule.node_event_digest(*id)),
+            );
+        }
+        exec.graph.propagate_digests();
+        Ok(exec)
+    }
+
     pub fn with_source_digests(
         topology: &SessionTopology,
         kernels: BTreeMap<NodeId, Box<dyn AudioKernel>>,
@@ -862,6 +893,7 @@ impl GraphExecutor {
                 .map(|(name, id)| (name, indices[&id]))
                 .collect(),
             graph,
+            checkpoint_inputs: None,
             render_mix: BTreeMap::new(),
             render_muted_edges: Default::default(),
             delays,

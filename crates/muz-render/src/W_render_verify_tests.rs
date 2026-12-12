@@ -403,3 +403,98 @@ fn checkpoint_failures_point_to_the_track_or_bus_processor() {
         assert!(diag.message.contains(&render.node_path(id)));
     }
 }
+
+const EIGHT_BARS: &str = r#"piece later_note
+meter 4/4
+tempo 120bpm
+form start:5 middle:2 finish:1
+tail 3s
+part lead : Mono {
+    score { | c4:w | c4:w | d4:w | e4:w | f4~:w | f4:h g4:h | a4:w | b4:w | }
+}
+part bass : Mono {
+    score { | c2:w | g2:w | a2:w | d2:w | c2:w | d2:w | g2:w | e2:w | }
+}
+track top = lead -> synth.studio() -> master
+track low = bass -> synth.studio() -> master
+"#;
+
+#[test]
+fn eight_bar_future_edit_keeps_the_prior_prefix_and_matches_fresh_pcm() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Checkpoints::Dir(dir.path().join("checkpoints"));
+    for (rate, block) in [(48000, 256), (48000, 127), (44100, 256)] {
+        let run = |src: &str, request: &RenderRequest| {
+            let ws = compile(dir.path(), "piece.mz", src);
+            let mut prepared = PreparedRender::prepare(
+                &ws,
+                ensure_renderable_topology(&ws),
+                &PrepareOptions {
+                    sample_rate: rate,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            prepared.executor.set_block_frames(block).unwrap();
+            prepared.render(request).unwrap()
+        };
+        let scope = |id: &str| RenderRequest {
+            receipt: true,
+            ..RenderRequest::section(id, SectionMode::Exact).checkpoints(store.clone())
+        };
+        let middle = scope("middle");
+        let cold = run(EIGHT_BARS, &middle);
+        assert_eq!(
+            cold.exactness,
+            Exactness::Exact {
+                from_checkpoint: None
+            }
+        );
+        let edited = EIGHT_BARS.replace("b4:w", "d5:w");
+        let reference = run(&edited, &RenderRequest::full().fresh_stem_cache(true));
+        let aligned = |frame: u64| frame - frame % block as u64;
+        let check = |output: &RenderOutput, start: u64| {
+            assert_eq!(
+                output.exactness,
+                Exactness::Exact {
+                    from_checkpoint: Some(aligned(start))
+                }
+            );
+            let range =
+                output.start_frame as usize..(output.end_frame + output.tail_frames) as usize;
+            assert_eq!(
+                bits(&output.master.0),
+                bits(&reference.master.0[range.clone()])
+            );
+            assert_eq!(bits(&output.master.1), bits(&reference.master.1[range]));
+        };
+        let warm = run(&edited, &middle);
+        check(&warm, u64::from(rate) * 10);
+        assert_eq!(warm.master, cold.master);
+        let before = cold.receipt.unwrap();
+        let after = warm.receipt.unwrap();
+        assert_ne!(before.realization_sha256, after.realization_sha256);
+        assert!(before.requested_prefix.is_some());
+        assert_eq!(before.requested_prefix, after.requested_prefix);
+        assert_eq!(before.pcm_sha256, after.pcm_sha256);
+        // The next checkpoint precedes the changed onset. The last
+        // section must play the new note and its entire three-second tail.
+        let last = run(&edited, &scope("finish"));
+        check(&last, u64::from(rate) * 14);
+        assert_eq!(last.tail_frames, 3 * u64::from(rate));
+        let earlier = run(&edited.replace("d4:w", "e4:w"), &middle);
+        assert_eq!(
+            earlier.exactness,
+            Exactness::Exact {
+                from_checkpoint: None
+            }
+        );
+        let tempo = run(&edited.replace("120bpm", "119bpm"), &middle);
+        assert_eq!(
+            tempo.exactness,
+            Exactness::Exact {
+                from_checkpoint: None
+            }
+        );
+    }
+}

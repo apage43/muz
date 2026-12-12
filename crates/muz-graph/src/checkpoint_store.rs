@@ -1,9 +1,10 @@
 //! Bounded on-disk store of graph checkpoints for exact section renders.
 //!
-//! Layout: `<dir>/<graph key>/<timeline frame>.mzck`, both in fixed-width
+//! Layout: `<dir>/<graph key>/<timeline frame>-<prefix key>.mzck`, all in fixed-width
 //! hex. The graph key is derived from the planner's per-node prefix digests,
-//! the scheduled events, the sample rate and the store's build salt, so a
-//! checkpoint is only ever offered to a graph that would have produced it.
+//! the sample rate and the store's build salt. A separate prefix key
+//! identifies realized events consumed through each boundary, including
+//! lookahead. Different histories at the same frame can coexist.
 //! The graph sees device configuration and asset *paths*, not the contents
 //! of the files behind them: a caller whose kernels read samples, impulse
 //! responses or other files must fold their content into the executor's
@@ -126,13 +127,13 @@ impl CheckpointStore {
     pub(crate) fn entry_dir(&self, key: u64) -> PathBuf {
         self.dir.join(format!("{key:016x}"))
     }
-    pub(crate) fn path(&self, key: u64, frame: u64) -> PathBuf {
+    pub(crate) fn path(&self, key: u64, frame: u64, prefix: u64) -> PathBuf {
         self.entry_dir(key)
-            .join(format!("{frame:016x}.{EXTENSION}"))
+            .join(format!("{frame:016x}-{prefix:016x}.{EXTENSION}"))
     }
 
     /// Frames with a stored checkpoint for `key`, ascending.
-    pub(crate) fn frames(&self, key: u64) -> io::Result<Vec<u64>> {
+    pub(crate) fn frames(&self, key: u64) -> io::Result<Vec<(u64, u64)>> {
         let entries = match fs::read_dir(self.entry_dir(key)) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -143,10 +144,13 @@ impl CheckpointStore {
             let name = entry?.file_name();
             let Some(name) = name.to_str() else { continue };
             if let Some(stem) = name.strip_suffix(&format!(".{EXTENSION}"))
-                && stem.len() == 16
-                && let Ok(frame) = u64::from_str_radix(stem, 16)
+                && let Some((frame, prefix)) = stem.split_once('-')
+                && frame.len() == 16
+                && prefix.len() == 16
+                && let Ok(frame) = u64::from_str_radix(frame, 16)
+                && let Ok(prefix) = u64::from_str_radix(prefix, 16)
             {
-                frames.push(frame);
+                frames.push((frame, prefix));
             }
         }
         frames.sort_unstable();
@@ -154,8 +158,8 @@ impl CheckpointStore {
     }
 
     /// Reads a checkpoint and marks it recently used.
-    pub(crate) fn read(&self, key: u64, frame: u64) -> io::Result<Vec<u8>> {
-        let path = self.path(key, frame);
+    pub(crate) fn read(&self, key: u64, frame: u64, prefix: u64) -> io::Result<Vec<u8>> {
+        let path = self.path(key, frame, prefix);
         let bytes = fs::read(&path)?;
         if let Ok(file) = fs::File::options().write(true).open(&path) {
             let _ = file.set_modified(SystemTime::now());
@@ -163,13 +167,13 @@ impl CheckpointStore {
         Ok(bytes)
     }
 
-    pub(crate) fn remove(&self, key: u64, frame: u64) {
-        let _ = fs::remove_file(self.path(key, frame));
+    pub(crate) fn remove(&self, key: u64, frame: u64, prefix: u64) {
+        let _ = fs::remove_file(self.path(key, frame, prefix));
     }
 
     /// Writes a checkpoint atomically, then evicts least recently used files
     /// until the store fits its budget.
-    pub(crate) fn write(&self, key: u64, frame: u64, bytes: &[u8]) -> io::Result<()> {
+    pub(crate) fn write(&self, key: u64, frame: u64, prefix: u64, bytes: &[u8]) -> io::Result<()> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let dir = self.entry_dir(key);
         fs::create_dir_all(&dir)?;
@@ -185,7 +189,7 @@ impl CheckpointStore {
             // discarded on the next read.
             file.write_all(bytes)?;
             drop(file);
-            fs::rename(&temp, self.path(key, frame))
+            fs::rename(&temp, self.path(key, frame, prefix))
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp);

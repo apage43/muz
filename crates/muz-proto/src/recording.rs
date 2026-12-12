@@ -40,6 +40,8 @@ pub struct RecordingReceipt {
     pub exactness: JobExactness,
     pub checkpoints_written: u64,
     pub checkpoint: String,
+    #[serde(default)]
+    pub requested_prefix: Option<String>,
     pub realization_sha256: String,
     pub resources: Vec<Resource>,
     pub cache: BTreeMap<String, CacheDecision>,

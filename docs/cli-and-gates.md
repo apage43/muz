@@ -131,6 +131,10 @@ The stem store holds full-piece stereo audio for external plugins and `synth.str
 
 `mz render --fresh` bypasses both external and built-in vocal reads and both native and plugin stem reads. New audio can still populate those caches. Exact section checkpoints remain eligible. For a reference rendered from frame zero, use a fresh full render and compare the corresponding frames.
 
+A later note edit can preserve an earlier native checkpoint. The renderer compares the events each processor already consumed, including lookahead on every input. A glide, expression ramp or sustained note counts as soon as it begins. Its earlier effect can rule out reuse even if you only edited a later phrase. Tempo, routing, automation definitions, device settings and frozen audio are checked in full. Opaque graphs keep the whole performance in their key.
+
+In the receipt, `requested_prefix` identifies the candidate on the processing block containing the section start. It can match across two versions whose `realization_sha256` differs. Check `from_checkpoint` for the position actually restored. If the candidate fails verification, playback can resume from an older matching checkpoint or start at frame zero.
+
 A cached stem depends on the audio build, sample rate, processing block size, upstream routing, device latency and performed input. Plugin keys also include the binary contents, state, resolved parameters and offline mode. A change to a native instrument invalidates the plugin stems it feeds. Moving the same executable leaves its audio build ID intact.
 
 The disk stem cache has a separate allowance for building new entries. Each render can hold up to 256 MiB of raw stereo samples for cache misses, giving external plugins priority over native instruments. A missed stem that does not fit runs live in the offline graph and skips the cache write. An exact section with an uncached external plugin replays the prefix when it cannot restore state. This limit covers pending cache writes only. Cache hits, plugin state and requested outputs have separate memory costs.

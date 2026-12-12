@@ -536,25 +536,20 @@ impl PreparedRender {
 
         performance_time += start.elapsed();
 
-        // Per-node source digests: scheduled events, plus the identity of
-        // the plugin binary and settings or of the asset files read.
+        // Non-event inputs are shared by whole-piece stems and prefix checkpoints.
+        // Bind scheduled events separately so later notes can leave earlier state reusable.
         let mut resource_ids = BTreeMap::new();
         let mut vocal_cache = BTreeMap::new();
         let mut source_digests: BTreeMap<NodeId, u64> = BTreeMap::new();
         for dev in &topology.devices {
-            let mut digest = schedule.node_event_digest(dev.node_id);
-            if let Some(resolved) = resolved_devs.get(&dev.node_id) {
-                let extra = if resolved.is_external_plugin() {
-                    let fingerprint = plugin_input_fingerprint(resolved, rate, options.offline);
-                    resource_ids.insert(dev.node_id, fingerprint);
-                    fingerprint
-                } else {
-                    asset_source_digest(resolved)
-                };
-                if extra != 0 {
-                    digest = combine_digest(digest, extra);
-                }
-            }
+            let resolved = &resolved_devs[&dev.node_id];
+            let digest = if resolved.is_external_plugin() {
+                let fingerprint = plugin_input_fingerprint(resolved, rate, options.offline);
+                resource_ids.insert(dev.node_id, fingerprint);
+                fingerprint
+            } else {
+                asset_source_digest(resolved)
+            };
             source_digests.insert(dev.node_id, digest);
         }
 
@@ -802,8 +797,9 @@ impl PreparedRender {
             let source = source_digests.entry(id).or_default();
             *source = combine_digest(*source, tag);
         }
-        let mut executor = GraphExecutor::with_source_digests(&topology, kernels, &source_digests)
-            .map_err(RenderError::Graph)?;
+        let mut executor =
+            GraphExecutor::with_scheduled_sources(&topology, kernels, &source_digests, &schedule)
+                .map_err(RenderError::Graph)?;
         executor.reserve_gestures(&schedule);
         Ok(Self {
             source: ws.source.clone(),
