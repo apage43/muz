@@ -42,3 +42,16 @@ The driver uses the workspace dev profile. Keep build flags, machine settings an
 - [`test_mz_vocal_worker.py`](test_mz_vocal_worker.py) — Offline pure-Python unit tests for `scripts/mz_vocal_worker.py` using temporary directories and mocked `torch`/SoulX modules (no GPU, weights, or audio hardware required).
 - [`juce_state.py`](juce_state.py) — Byte-exact wrap/unwrap/check utility (`--wrap`, `--unwrap`, `--check`, `--magic {auto,VC2,VstW,sub3}`, `--template`, `--xml`) for JUCE plugin `.state` containers (`VC2!` for OrbitCab, `VstW`, `sub3` for Surge XT, and raw XML).
 - [`pianoteq_state.py`](pianoteq_state.py) — Captures, wraps, and verifies Linux Pianoteq 9.2.4 VST3 component `.state` presets using `$MZ_PLUGIN_CONFIG` or `$XDG_CONFIG_HOME/mz/plugins.json` aliases (`--preset`, `--fxp`, `--inspect`, `-o`/`--output`, `--plugin`, `--class`); the plugin frames, loads, and re-saves each state through `mz devices state [--class <id>] [--load <file>] -o <out>`.
+
+## Measure playback deadlines
+
+Run the two ignored timing probes alone, with the same build profile on each run. Let compilation finish before measuring.
+
+```sh
+cargo test --locked -p muzdesk -p muz-clap --lib --no-run
+cargo test --locked -p muzdesk -p muz-clap --lib -- deadlines --ignored --test-threads=1 --nocapture
+```
+
+The paced silent sink requests 480 frames at 48 kHz. Compare callback and wake times against 10 ms and producer blocks against 256 / 48,000 seconds. Read the cumulative short-period and missing-frame counters after each transport change. A fast callback can still receive an empty ring. The synthetic CLAP host exercises four block sizes separately. Report the sample count with each percentile. With only 32 MIDI gestures p99.9 is the largest observation.
+
+For a device qualification, record the device, backend, actual buffer size and rate, graph, transport actions, scheduling and background load. Repeat reloads, seeks, loops and live input while watching shortages. The automated probes cannot measure driver deadlines or input-to-speaker latency.

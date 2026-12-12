@@ -92,7 +92,7 @@ pub(super) struct LiveChase {
     /// A helper thread preparing `spare`.
     warming: Option<mpsc::Receiver<SnapshotBuffers>>,
     /// Kernel-state bytes one checkpoint takes, as last measured.
-    state_bytes: usize,
+    pub(super) state_bytes: usize,
     /// Duration of the last save into prepared buffers.
     last_warm_save: Option<Duration>,
     /// A checkpoint boundary was crossed while playing and the save waits for the output

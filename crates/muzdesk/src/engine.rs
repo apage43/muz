@@ -8,6 +8,8 @@
 
 mod live_chase;
 mod profile;
+#[cfg(test)]
+mod qualification;
 mod telemetry;
 use live_chase::{ChaseContext, LiveChase, catch_up, live_param_events, score_events};
 pub use live_chase::{
@@ -1113,6 +1115,8 @@ pub struct SharedTelemetry {
     heard: AtomicU64,
     last_output: AtomicU64,
     snapshot: Latest<ShmTelemetrySnapshot>,
+    #[cfg(test)]
+    probe: std::sync::OnceLock<qualification::Probe>,
     node_cpu_pct: Latest<BTreeMap<NodeId, f32>>,
     seq: AtomicU64,
     loaded_generation: AtomicU64,
@@ -1190,6 +1194,8 @@ impl SharedTelemetry {
             heard: AtomicU64::new(0),
             last_output: AtomicU64::new(0),
             snapshot: Latest::new(initial),
+            #[cfg(test)]
+            probe: Default::default(),
             node_cpu_pct: Latest::new(BTreeMap::new()),
             seq: AtomicU64::new(initial.sequence),
             loaded_generation: AtomicU64::new(0),
@@ -1449,8 +1455,14 @@ impl NullSink {
                     } else {
                         let due = (t0.elapsed().as_secs_f64() * sample_rate as f64) as u64;
                         while drained + Self::BLOCK as u64 <= due {
+                            #[cfg(test)]
+                            let start = Instant::now();
                             telemetry.sink_period::<false>(&mut consumer, &cursors, &mut out, 2);
                             drained += Self::BLOCK as u64;
+                            #[cfg(test)]
+                            if let Some(probe) = telemetry.probe.get() {
+                                probe.period(start, t0, drained, sample_rate, consumer.slots());
+                            }
                         }
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -2900,7 +2912,13 @@ impl EngineWorker {
                 continue;
             }
 
+            #[cfg(test)]
+            let start = Instant::now();
             self.render_one_block();
+            #[cfg(test)]
+            if let Some(probe) = self.telemetry.probe.get() {
+                probe.block(start, &self.live);
+            }
         }
     }
 
@@ -3111,6 +3129,10 @@ impl EngineWorker {
                     .max(glide_frames + ENGINE_BLOCK_FRAMES);
             }
             EngineCmd::LiveGesture { node_id, kind } => {
+                #[cfg(test)]
+                if let Some(probe) = self.telemetry.probe.get() {
+                    probe.gesture();
+                }
                 self.audition_cache.invalidate(node_id, true);
                 match kind {
                     GestureKind::NoteOn {

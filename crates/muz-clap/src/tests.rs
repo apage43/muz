@@ -729,6 +729,39 @@ unsafe fn extension<T>(plugin: *const clap_plugin, id: &CStr) -> Option<&'static
 
 #[test]
 fn c_abi_chain_nulls_against_kernels() {
+    drive_host(blocks(), &mut Vec::new());
+}
+
+#[test]
+#[ignore = "host deadline measurement, run alone without concurrent builds"]
+fn host_deadlines() {
+    for frames in [64usize, 127, 256, 512] {
+        let mut samples = Vec::new();
+        while samples.len() < 2_000 {
+            drive_host(
+                (0..FRAMES)
+                    .step_by(frames)
+                    .map(|at| (at, frames.min(FRAMES - at))),
+                &mut samples,
+            );
+        }
+        let missed = samples
+            .iter()
+            .filter(|(n, ns)| *ns * u128::from(RATE) > *n as u128 * 1_000_000_000)
+            .count();
+        samples.sort_unstable_by_key(|s| s.1);
+        let count = samples.len();
+        let at = |q: usize| samples[(count * q).div_ceil(1000) - 1].1 as f64 / 1e6;
+        println!(
+            "CLAP frames={frames} samples={count} p50_ms={:.6} p999_ms={:.6} max_ms={:.6} over_budget={missed}",
+            at(500),
+            at(999),
+            at(1000)
+        );
+    }
+}
+
+fn drive_host(grid: impl Iterator<Item = (usize, usize)>, samples: &mut Vec<(usize, u128)>) {
     let host = host();
     let key = sidechain_signal();
     let reference = render_direct(None);
@@ -836,7 +869,8 @@ fn c_abi_chain_nulls_against_kernels() {
 
         let events: Vec<_> = (0..plugins.len()).map(host_events).collect();
         let mut rendered: Stereo = [Vec::new(), Vec::new()];
-        for (start, n) in blocks() {
+        for (start, n) in grid {
+            let mut nanos = 0;
             // One buffer pair for the whole chain: every effect runs in place.
             let mut signal: Stereo = [vec![9.; n], vec![9.; n]];
             // An unpatched sidechain port: the host supplies silence.
@@ -869,11 +903,13 @@ fn c_abi_chain_nulls_against_kernels() {
                     in_events: &list,
                     out_events: ptr::null(),
                 };
-                assert_eq!(
-                    (*plugin).process.unwrap()(plugin, &process),
-                    CLAP_PROCESS_CONTINUE
-                );
+                // Only the five actual host callbacks count toward this block.
+                let now = std::time::Instant::now();
+                let status = (*plugin).process.unwrap()(plugin, &process);
+                nanos += now.elapsed().as_nanos();
+                assert_eq!(status, CLAP_PROCESS_CONTINUE);
             }
+            samples.push((n, nanos));
             for (all, block) in rendered.iter_mut().zip(signal) {
                 all.extend(block);
             }
