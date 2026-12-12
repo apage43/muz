@@ -28,9 +28,9 @@ Every public subcommand and option matches `mz <command> --help`:
 | `mz note [path]` | List, inspect, or append `.muzdesk/notes/<ulid>.toml` entries. | `--add <text>`, `--section <sec>`, `--part <part>`, `--json` |
 | `mz request [path]` | List, create, or answer `.muzdesk/requests/<ulid>.toml` A/B listening checkpoints. | `--prompt <text>`, `--blind`, `--candidate <id:label[:audio_path][:recommended|false]>`, `--answer <id>`, `--pick <candidate>` (requires `--answer`), `--comment <text>` (requires `--answer`), `--json` |
 | `mz stage <path>` | Stage a `.muzdesk/changes/<ulid>.toml` parameter override against the current `.mz` tree (resolves node, parameter, `--from`, and shared-bus rules before staging). | `--summary <text>`, `--node <node>`, `--param <param>`, `--from <val>`, `--to <val>` (all required), `--param-idx <idx>` (default `0`), `--local` for an independent literal or `--linked <review-id>` for the exact list printed by the first attempt, `--acknowledge-bus <bus>` (repeatable; required to edit a bus fed by more than one track) |
-| `mz apply <change_ulid>` | Apply a staged `.muzdesk/changes/<ulid>.toml` record via CAS guard and full target-piece recompile verification. | `--path <path>`, `--daemon`, `--no-daemon` |
+| `mz apply <change_ulid>` | Apply a staged parameter or score edit after checking its revision, source and scope and recompiling the affected target. | `--path <path>`, `--daemon`, `--no-daemon` |
 | `mz changes list [path]` | List staged `.muzdesk/changes/` records and whether each still matches the current `.mz` tree and store revision. | `--all` (also list applied, superseded, and discarded records), `--json` |
-| `mz changes rebase [path]` | Re-stage every stale staged record that still resolves against the current `.mz` tree. | `--daemon`, `--no-daemon` |
+| `mz changes rebase [path]` | Re-stage compatible edits. Review conflicts against the current source before staging a replacement. | `--daemon`, `--no-daemon` |
 | `mz changes discard <change_ulid>` | Withdraw a staged record without applying it (moved to `.muzdesk/changes/discarded/`). | `--path <path>` |
 | `mz docs [topic]` | Print bundled offline documentation. Use `mz docs fields` for score, performance and patch signatures. With no topic, prints the index and topic list. | Topics: `index`, `lang`, `check`, `desk`, `architecture`, `friction`, `fields`, `std`, `packs` |
 
@@ -187,8 +187,8 @@ In JSON, `status` is one of `Failed`, `Unverified`, `Warned`, `Passed` or `Measu
 Save the original run, edit the score, then compare the new run with the saved one. Both commands render audio. Keep the original file until you finish the comparison.
 
 ```sh
-mz check . --save-baseline before.json
-mz check . --baseline before.json --json
+mz check . --audio --save-baseline before.json
+mz check . --audio --baseline before.json --json
 ```
 
 The saved object contains the declared piece name, SHA-256 digests of the compiled sources and checking executable, and a `metrics` array. The digests tell you which run produced the file. They can change between runs. The ordinary `--json` report remains an array.
@@ -223,7 +223,7 @@ A dash (`null` in JSON) means there is no comparable finite value. Assertions, d
 | `ltas(<lo>..<hi>, <bound dB> [, scope = ...])` | Acoustic | `Hz` window `lo..hi`, then `dB` bound; optional `scope` | Long-term average spectrum energy in a frequency band. |
 | `ms_ratio(<bound dB> [, scope = ...])` | Acoustic | Bound in `dB`; optional `scope` | Mid/side energy ratio. |
 | `sub_mono_corr(<cutoff>, <bound corr> [, scope = ...])` | Acoustic | `Hz` scalar or `< x` cutoff, then `-1..1` bound; optional `scope` | Sub-bass stereo phase correlation below cutoff (e.g. `< 150Hz, > 0.95`). |
-| `stem_null(<bound dB> [, scope = ...])` | Acoustic | Bound in `dB`; optional `scope` | Residual null depth against a WAV supplied via `--reference <TARGET=WAV>`. Warns if no reference is passed; fails if rendered and reference frame counts differ. |
+| `stem_null(<bound dB> [, scope = ...])` | Acoustic | Bound in `dB`; optional `scope` | Residual null depth against a WAV supplied via `--reference <TARGET=WAV>`. Reports Unverified without a reference and Failed for unequal frame counts. A passing tolerance still permits small differences. Compare PCM directly to prove exact equality. |
 
 ---
 

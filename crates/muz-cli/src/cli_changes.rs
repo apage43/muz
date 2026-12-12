@@ -3,7 +3,7 @@
 //!
 //! A record is staged against the `.mz` tree digest and store revision of its moment; once
 //! another change is applied it no longer applies as it is. `list` shows which records are
-//! stale, `rebase` re-stages every stale record that still resolves against the current tree
+//! stale, `rebase` re-stages stale records that retain their reviewed scope
 //! (the old record becomes superseded by the new one; the rest stay staged and are reported
 //! with the reason they do not resolve), and `discard` withdraws a record without applying it.
 
@@ -29,7 +29,7 @@ pub(crate) enum ChangesCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Re-stage every stale staged record against the current `.mz` tree
+    /// Re-stage compatible edits and report conflicts with the reviewed scope
     Rebase {
         /// Path to the piece directory or a `.mz` file (default: `.`)
         path: Option<PathBuf>,
@@ -148,7 +148,7 @@ pub(crate) fn list(root: &Path, all: bool, json: bool) -> Result<String> {
     }
     if stale_count > 0 {
         out.push_str(&format!(
-            "{stale_count} staged change(s) are stale: `mz changes rebase` re-stages them against the current tree\n"
+            "{stale_count} staged change(s) are stale: `mz changes rebase` re-stages compatible edits and reports conflicts\n"
         ));
     }
     Ok(out.trim_end().to_owned())

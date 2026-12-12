@@ -43,14 +43,17 @@ Requests and answers are stored as immutable ULID TOML records under `.muzdesk/`
 
 ### 1. Render Candidate Sections Deterministically
 
-Render only the focused section (`--section <sec#k>`) for each candidate so comparisons are tight (typically 4–16 bars) and sample-identical to the corresponding frames of the full render via `$XDG_CACHE_HOME/mz/checkpoints/`:
+Render the focused section (`--section <sec#k>`) for each candidate so comparisons are tight (typically 4–16 bars) and sample-identical to the corresponding frames of the full render via `$XDG_CACHE_HOME/mz/checkpoints/`:
 
 ```bash
-mz render <piece_dir> --section chorus#2 -o .muzdesk/auditions/<req>_A.wav
-# switch or stage candidate B, then:
-mz render <piece_dir> --section chorus#2 -o .muzdesk/auditions/<req>_B.wav
+# Work in the piece directory. Choose fresh filenames for each request.
+mkdir -p .muzdesk/auditions
+mz render . --section chorus#2 -o .muzdesk/auditions/req_A.wav
+# Render B from a separate copy with the edit applied.
+mz render ../candidate-b --section chorus#2 -o .muzdesk/auditions/req_B.wav
 ```
 
+- CLI renders read saved source. Staging an edit alone leaves that source untouched. See `mz docs desk` for the four-bar walkthrough.
 - Pass `--fresh` if an external CLAP/VST3 plugin state or vocal render should bypass `$XDG_CACHE_HOME/mz/stems/` and vocal caches.
 - **Never** use `--preview` (`RenderHorizon::ApproximateAudition`) when rendering A/B listening candidates: it starts cold one second before the section, re-attacks earlier held notes, and omits earlier reverb/compressor tails.
 
@@ -58,8 +61,8 @@ mz render <piece_dir> --section chorus#2 -o .muzdesk/auditions/<req>_B.wav
 
 Louder renders bias human preference:
 
-1. Run `mz check --audio <piece_dir> --section <sec#k>` on each candidate and check integrated LUFS (`lufs`) and true peak (`true_peak`).
-2. `mz desk`'s A/B/X player automatically applies BS.1770 loudness-matching gain relative to the quietest loaded clip and hides X's loudness until reveal. For standalone listening outside `mz desk` as well, trim candidate output gain so all candidates sit within `±0.2 LUFS` of each other while staying below `-1.0 dBTP`.
+1. Run `mz check --audio <piece_dir> --section <sec#k>` on each candidate and check integrated LUFS (`telemetry.lufs`) and true peak (`telemetry.true_peak_dbtp`). These measurements have no pass thresholds unless you declare rules.
+2. `mz desk`'s A/B/X player automatically applies BS.1770 loudness-matching gain relative to the quieter clip in the selected pair and hides X's loudness until reveal. For standalone listening outside `mz desk` as well, trim candidate output gain so all candidates sit within `±0.2 LUFS` of each other while staying below `-1.0 dBTP`.
 3. Render every candidate with the exact same `--section <sec#k>` bounds so `mz desk`'s A/B/X player crossfades cleanly at the same timeline position without timing jumps.
 
 ### 3. Create or Inspect the Request

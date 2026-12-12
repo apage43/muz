@@ -20,11 +20,11 @@ mz check --audio <piece_or_dir> --section chorus#2
 mz check --audio <piece_or_dir> --reference master=/tmp/base_master.wav
 ```
 
-Core metrics emitted as typed `muz_types::GateMetric` (`CheckMetric`) records (pass `--json` for structured output):
+Read the `status` field in `--json`. A `Measured` row gives a value without a threshold. `Unverified` means an input was missing. Check both before signing off, even on exit 0. The master measurements include `telemetry.lufs` and `telemetry.true_peak_dbtp`. Add rules in the score to enforce limits.
 
 - **Static (`mz check`):**
   - `check <bool_expr>` — programmatic pure `.mz` assertions (e.g., `check disjoint(a, b)`).
-  - `monophonic(1/32beats)` — overlap check on performed tones of monophonic lines (measured in performed seconds; bare numbers read in beats).
+  - `monophonic(0.03125beats)` — overlap check on performed tones of monophonic lines (measured in performed seconds).
   - `prosody(max_phrase = 5.5s)` — embedded CMUdict syllable/slur alignment and breath-phrase duration check on performed tones.
   - `range(G3..F5)` — pitch-range envelope check on performed tones of melodic/vocal parts.
   - `overrun` — variable-speed sample duration check against sustained notes on `sampler.zones` instruments.
@@ -80,7 +80,7 @@ Use `stem_null` whenever a change is expected to be **observationally equivalent
    mz stems <piece_dir> --only gtr,band_bus --format wav -o /tmp/base_stems
    ```
    For section checks, render the baseline with the same `--section <sec#k>` so frame counts match.
-2. Declare `check <target>: stem_null(< -90dB)` (or `< -120dB` for bit-exact parity, or the bound required) in the piece.
+2. Declare `check <target>: stem_null(< -90dB)` (or the required tolerance) in the piece. Even a residual below −120 dBFS can be nonzero. For exact equality, compare the PCM samples directly or use `cmp` on two WAVs written with identical headers.
 3. Make the candidate edit.
 4. Run `mz check` with `--reference <target>=<file.wav>` (repeatable, one per target; implies `--audio`):
    ```bash
@@ -89,8 +89,8 @@ Use `stem_null` whenever a change is expected to be **observationally equivalent
      --reference gtr=/tmp/base_stems/gtr.wav \
      --reference band_bus=/tmp/base_stems/bus_band_bus.wav
    ```
-   - Without `--reference` for a target that declares `stem_null`, the rule reports an unevaluated `Warn` row.
-   - A reference with a different frame count fails with a `Fail` row naming both frame counts.
+   - Without `--reference` for a target that declares `stem_null`, the rule reports an `Unverified` result.
+   - A reference with a different frame count fails with a `Failed` result naming both frame counts.
    - Passing `--reference` for a target with no `stem_null` rule or passing the same target twice exits `2` (usage error); a missing, unreadable, or non-48 kHz reference WAV exits `4` (runtime failure).
 5. **Section-vs-full equivalence:** `--section <sec#k>` renders are sample-identical to the corresponding frames of the full render (state is restored from `$XDG_CACHE_HOME/mz/checkpoints/`, or the prefix is rendered and checkpointed), so a checkpointed section render nulls against the matching frame slice of the full render.
 6. **External plugins:** If an external CLAP/VST3 plugin is in the chain, note its `RenderHorizon::OpaqueCachedStem` status and pass `--fresh` on `mz render` when confirming uncached determinism (bypassing `$XDG_CACHE_HOME/mz/stems/`).
@@ -98,12 +98,12 @@ Use `stem_null` whenever a change is expected to be **observationally equivalent
 ### 4. Blind A/B Hand-Off
 
 When objective metrics pass on both candidates and the difference is aesthetic:
-- Inside `mz desk`, the A/B/X player automatically applies BS.1770 loudness-matching gain relative to the quietest loaded clip, draws X randomly from A or B per trial, and hides X's loudness until reveal.
+- Inside `mz desk`, the A/B/X player automatically applies BS.1770 loudness-matching gain relative to the quieter clip in the selected pair, draws X randomly from A or B per trial, and hides X's loudness until reveal.
 - For standalone audition files compared outside `mz desk`, trim candidate gain so integrated loudness matches within `±0.2 LUFS` and strip identifying labels, or pass both renders to `mz-request` for blind A/B/X in `mz desk`.
 
 ## Rules
 
 - Never accept `--preview` (`RenderHorizon::ApproximateAudition`) renders for check sign-off or stem-null claims.
-- Never report a pass if any `GateSeverity::Fail` (`CheckSeverity::Fail`) metric remains unresolved.
+- Resolve every failed rule and account for each warning and unverified result before sign-off.
 - When an external vocal backend is unavailable, `--allow-vocal-fallback` renders with the built-in voice and emits a `render.vocal_fallback` `Warn` row; do not treat a fallback render as vocal sign-off.
 - Clean up `/tmp` renders or keep generated audio outside git.

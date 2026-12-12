@@ -32,13 +32,13 @@ use std::path::{Path, PathBuf};
 pub(crate) struct CheckCmd {
     /// Path to a `.mz` piece or part file, or piece directory
     path: PathBuf,
-    /// Render audio and run acoustic check rules
+    /// Also run in-scope acoustic rules and measure the master at 48 kHz
     #[arg(long)]
     audio: bool,
     /// Render and check one section (e.g. `chorus#1`); implies `--audio`
     #[arg(long)]
     section: Option<String>,
-    /// Compare metrics against a saved JSON baseline; implies `--audio`
+    /// Compare metrics with a JSON baseline for the same scope; implies `--audio`
     #[arg(long)]
     baseline: Option<PathBuf>,
     /// Save computed metrics as a JSON baseline; implies `--audio`
@@ -47,7 +47,7 @@ pub(crate) struct CheckCmd {
     /// Write a JSON inventory of playback resources and cached vocal alignment before rendering
     #[arg(long, value_name = "FILE")]
     resources: Option<PathBuf>,
-    /// Print check metrics as JSON
+    /// Print JSON including status, measured values and available deltas
     #[arg(long)]
     json: bool,
     /// Compare `stem_null` rules on TARGET against a reference WAV file (repeatable); implies `--audio`

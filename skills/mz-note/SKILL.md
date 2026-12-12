@@ -61,7 +61,7 @@ Group notes before editing `.mz` source files:
    - Handle `mz apply` refusals according to their cause:
      - **Lease / fence refusals (`FenceError` / daemon wire codes):**
        - `FenceError::ActiveAgentLease` (`fence.active_agent_lease`): another client holds the daemon's edit lease (the refusal names the holder, e.g. `mz desk (pid N)`). Passing `--no-daemon` while a daemon serves the project is refused with `E0542`. If `mz apply` or `mz changes rebase` fails with `E0545` because a running `mz-daemon` speaks another protocol (from an older build), inspect it with `mz daemon status` and replace it with `mz daemon restart`. Reusing a fenced `op_id` for a different command is refused with `fence.op_id_reused`.
-       - `FenceError::DirtySourceTreeMismatch` (`fence.dirty_source_tree_mismatch`) or `FenceError::StaleRevision` (`fence.stale_revision`): the target `.mz` files changed since `base_tree_digest` or the store revision advanced. Re-stage stale records against the current tree with `mz changes rebase <piece_dir>`, or withdraw a record with `mz changes discard <change_ulid> --path <piece_dir>`.
+       - `FenceError::DirtySourceTreeMismatch` (`fence.dirty_source_tree_mismatch`) or `FenceError::StaleRevision` (`fence.stale_revision`): the target `.mz` files changed since `base_tree_digest` or the store revision advanced. Run `mz changes rebase <piece_dir>`. Review each conflict before staging a replacement, or withdraw a record with `mz changes discard <change_ulid> --path <piece_dir>`.
      - **Store & lens refusals (`StoreError` / `LensEditError` / `LensError`):**
        - `store.not_staged`, `store.superseded`, `store.discarded`: the record is no longer staged.
        - `store.param_anchor` (`LensEditError`): e.g. `StaleFromValue` (source value differs from staged `from_value`), `ParamNotLiteral` (a fader, pan, or parameter is a computed expression rather than a literal or plain reference to a literal — edit by hand), `ParamNotInvertible`, `ParamNotInsertable`, `NodeNotFound` / `DeviceNotFound` / `ParamNotFound`, or `LensError::SharedOwnerConflict` (bus fed by more than one track without `--acknowledge-bus <bus>`).
@@ -98,7 +98,7 @@ Group notes before editing `.mz` source files:
    ```bash
    mz render <piece_dir> --section <section> -o /tmp/verify_<section>.wav
    ```
-2. Run `mz check --audio <piece_dir> --section <section>` and confirm all loudness, true-peak, prosody, monophonic, and balance checks pass.
+2. Run `mz check --audio <piece_dir> --section <section>` and inspect the in-scope rules and master measurements. Resolve unverified inputs. Run a full `mz check --audio <piece_dir>` for full-piece limits.
 3. If the change involves a subjective creative trade-off (such as voicings, tone balance, or vocal phrasing), create an A/B listening checkpoint via `mz-request` rather than guessing.
 4. Record a concise response note (`mz note <piece_dir> --add "<summary>" [--section <section>] [--part <part>]`) or summarize the applied revision, affected sections, and check deltas back to the composer.
 

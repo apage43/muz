@@ -47,7 +47,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run static checks (or acoustic checks with `--audio`) on a `.mz` piece or part
+    /// Check a piece or part. Add `--audio` for rendered rules and master measurements
     Check(cli_check::CheckCmd),
     /// Inspect a compiled `.mz` piece or evaluate an expression in it
     Eval(cli_eval::EvalCmd),
@@ -85,7 +85,7 @@ enum Command {
     Request(cli_collab::RequestCmd),
     /// Stage a `.muzdesk/changes/<ulid>.toml` parameter override against the current `.mz` tree
     Stage(cli_collab::StageCmd),
-    /// Apply a staged `.muzdesk/changes/<ulid>.toml` override to the `.mz` source
+    /// Write a staged parameter or score edit to its `.mz` source
     Apply(cli_collab::ApplyCmd),
     /// List, rebase, or discard staged `.muzdesk/changes/` records
     Changes {
