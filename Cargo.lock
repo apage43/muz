@@ -2395,6 +2395,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "vst3",
+ "x11rb",
 ]
 
 [[package]]
@@ -2537,6 +2538,7 @@ dependencies = [
  "rtrb",
  "rune",
  "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "toml",

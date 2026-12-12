@@ -1439,6 +1439,7 @@ fn view_rect(rect: EditorRect) -> ViewRect {
 
 fn platform_type(parent: ParentWindowHandle) -> (*mut c_void, FIDString) {
     match parent {
+        ParentWindowHandle::Standalone => unreachable!("VST3 views only embed"),
         ParentWindowHandle::X11Window(id) => {
             (id as usize as *mut c_void, kPlatformTypeX11EmbedWindowID)
         }

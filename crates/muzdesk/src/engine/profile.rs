@@ -34,6 +34,7 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
     let loader_vocal = vocal_playing_flag.clone();
     let loader_stop = stop_flag.clone();
     let loader_seq = load_seq.clone();
+    let loader_telemetry = telemetry.clone();
     let loader_handle = std::thread::Builder::new()
         .name("mz-profile-loader".into())
         .spawn(move || {
@@ -41,6 +42,7 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
                 loader_rx,
                 retired_frozen,
                 cmd_tx,
+                loader_telemetry,
                 loader_seq,
                 DEFAULT_SAMPLE_RATE,
                 loader_vocal,

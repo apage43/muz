@@ -6,7 +6,14 @@
 //! - When `silent == true`: runs [`NullSink`] draining 480-frame blocks at real-time
 //!   48kHz pace without ever touching `cpal` or `/dev/snd`.
 
+mod dependencies;
 mod live_chase;
+mod media;
+mod plugin_control;
+mod remote;
+mod remote_meter;
+use plugin_control::{PluginControl, service_plugins};
+pub use remote::serve_live_engine;
 mod profile;
 #[cfg(test)]
 mod qualification;
@@ -868,6 +875,7 @@ impl BouncePlayback {
 // `Retire` is sent from the audio callback, which must not allocate to box the executor.
 #[allow(clippy::large_enum_variant)]
 enum LoaderMsg {
+    PluginControl(Box<PluginControl>),
     Prepare {
         seq: u64,
         ws: Box<CompiledWorkspace>,
@@ -944,6 +952,10 @@ impl std::fmt::Debug for HiddenX {
 /// Commands sent from the UI thread (or headless test harness) to `DeskAudioEngine`.
 #[derive(Debug)]
 pub enum EngineCmd {
+    #[doc(hidden)]
+    Fence(u64),
+    #[doc(hidden)]
+    RestorePosition(u64, ScoreTick),
     Play,
     Pause,
     Toggle,
@@ -990,6 +1002,8 @@ pub enum EngineCmd {
     SwapPrepared(Box<PreparedRevision>),
     #[doc(hidden)]
     PluginRestarted(Box<RestartedPlugin>),
+    #[doc(hidden)]
+    PluginControl(Box<PluginControl>),
     LoadAbxClips {
         clips: MatchedPair,
         generation: u64,
@@ -1117,6 +1131,10 @@ const SINK_OTHER: u8 = 2;
 
 /// Shared telemetry published from the render worker to the UI.
 pub struct SharedTelemetry {
+    completed: AtomicU64,
+    fatal: std::sync::OnceLock<muz_proto::live::Fault>,
+    editors: Mutex<BTreeSet<NodeId>>,
+    plugin_edits: Mutex<(u64, BTreeSet<NodeId>)>,
     heard: AtomicU64,
     last_output: AtomicU64,
     snapshot: Latest<ShmTelemetrySnapshot>,
@@ -1150,6 +1168,13 @@ pub struct SharedTelemetry {
 }
 
 impl SharedTelemetry {
+    fn stream_error(&self, kind: cpal::ErrorKind, error: &dyn std::fmt::Display) {
+        if cpal_error_is_fatal(kind) {
+            let _ = self.fatal.set(muz_proto::live::Fault::Device(format!(
+                "Audio stream error: {error}"
+            )));
+        }
+    }
     fn sink_period<const AUDIBLE: bool>(
         &self,
         consumer: &mut rtrb::Consumer<OutputFrame>,
@@ -1196,6 +1221,8 @@ impl SharedTelemetry {
     fn new(initial: ShmTelemetrySnapshot, output_label: String) -> Self {
         let (audio_error_tx, audio_error_rx) = mpsc::sync_channel(8);
         Self {
+            editors: Mutex::default(),
+            plugin_edits: Mutex::default(),
             heard: AtomicU64::new(0),
             last_output: AtomicU64::new(0),
             snapshot: Latest::new(initial),
@@ -1203,6 +1230,8 @@ impl SharedTelemetry {
             probe: Default::default(),
             node_cpu_pct: Latest::new(BTreeMap::new()),
             seq: AtomicU64::new(initial.sequence),
+            completed: AtomicU64::new(0),
+            fatal: std::sync::OnceLock::new(),
             loaded_generation: AtomicU64::new(0),
             loaded_seq: AtomicU64::new(0),
             failed_load_seq: AtomicU64::new(0),
@@ -1382,6 +1411,7 @@ impl std::fmt::Debug for EngineHandle {
 }
 
 struct EngineInner {
+    remote: Option<remote::Proxy>,
     sample_rate: u32,
     cmd_tx: mpsc::Sender<EngineCmd>,
     loader_tx: mpsc::Sender<LoaderMsg>,
@@ -1397,6 +1427,9 @@ struct EngineInner {
 
 impl Drop for EngineInner {
     fn drop(&mut self) {
+        if let Some(proxy) = &self.remote {
+            proxy.stop();
+        }
         self.stop_flag.store(true, Ordering::Relaxed);
         let _ = self.cmd_tx.send(EngineCmd::Shutdown);
         if let Some(sink) = self.sink.lock().unwrap().take() {
@@ -1507,7 +1540,7 @@ impl EngineHandle {
         fast_null_sink: bool,
         waker: Option<Waker>,
     ) -> Result<Self> {
-        Self::start_with(ws, initial_tick, silent, fast_null_sink, waker, None)
+        Self::start_session(ws, initial_tick, silent, fast_null_sink, waker, None)
     }
 
     /// [`Self::start`], loading external plugins through `plugin_loader` first.
@@ -1564,21 +1597,7 @@ impl EngineHandle {
                     *telemetry.output_label.lock().unwrap() = name;
                     (OutputSink::Cpal(stream), sr)
                 }
-                Err(err) => {
-                    telemetry.report(format!(
-                        "Audio device unavailable ({err}); falling back to silent sink"
-                    ));
-                    *telemetry.output_label.lock().unwrap() = "silent (fallback)".into();
-                    // Re-create ring for fallback null sink since consumer was moved into attempt
-                    return Self::start_with(
-                        ws,
-                        initial_tick,
-                        true,
-                        fast_null_sink,
-                        waker,
-                        plugin_loader,
-                    );
-                }
+                Err(err) => return Err(err.context("Audio device unavailable")),
             }
         };
 
@@ -1594,6 +1613,7 @@ impl EngineHandle {
         // Dedicated background loader + reaper thread owning `MainThreadHost`:
         // prepares fresh revisions (SFZ/FLAC decoding, kernel & CLAP instantiation, GraphExecutor)
         // AND unloads/drops retired revisions completely off the audio producer thread!
+        let loader_telemetry = telemetry.clone();
         let loader_cmd_tx = cmd_tx.clone();
         let loader_seq = load_seq.clone();
         let loader_vocal_flag = vocal_playing_flag.clone();
@@ -1607,6 +1627,7 @@ impl EngineHandle {
                     loader_rx,
                     retired_frozen,
                     loader_cmd_tx,
+                    loader_telemetry,
                     loader_seq,
                     out_rate,
                     loader_vocal_flag,
@@ -1654,6 +1675,7 @@ impl EngineHandle {
 
         Ok(Self {
             inner: Arc::new(EngineInner {
+                remote: None,
                 sample_rate: out_rate,
                 cmd_tx,
                 loader_tx,
@@ -1694,6 +1716,10 @@ impl EngineHandle {
         frozen: BTreeMap<NodeId, FrozenInput>,
     ) -> u64 {
         let seq = self.inner.load_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(proxy) = &self.inner.remote {
+            proxy.install(seq, ws, mode, mix, frozen);
+            return seq;
+        }
         let _ = self.inner.loader_tx.send(LoaderMsg::Prepare {
             seq,
             ws,
@@ -1711,7 +1737,11 @@ impl EngineHandle {
                 self.load_workspace(ws, mode);
             }
             other => {
-                let _ = self.inner.cmd_tx.send(other);
+                if let Some(proxy) = &self.inner.remote {
+                    proxy.send(other);
+                } else {
+                    let _ = self.inner.cmd_tx.send(other);
+                }
             }
         }
     }
@@ -1733,7 +1763,11 @@ impl EngineHandle {
     }
 
     pub fn sample_rate(&self) -> u32 {
-        self.inner.sample_rate
+        if self.inner.remote.is_some() {
+            self.telemetry().sample_rate
+        } else {
+            self.inner.sample_rate
+        }
     }
 
     pub(crate) fn last_output(&self) -> OutputSource {
@@ -1819,12 +1853,18 @@ impl EngineHandle {
     }
 
     pub fn underrun_count(&self) -> u64 {
-        self.inner.cursors.underrun_count()
+        self.inner.remote.as_ref().map_or_else(
+            || self.inner.cursors.underrun_count(),
+            |r| r.underrun_count(),
+        )
     }
 
     /// Frames rendered but not yet taken by the output sink.
     pub fn output_queue_frames(&self) -> u64 {
-        self.inner.cursors.available_to_read()
+        self.inner.remote.as_ref().map_or_else(
+            || self.inner.cursors.available_to_read(),
+            |r| r.output_queue_frames(),
+        )
     }
 
     /// Queue depth the producer fills the output ring to (see [`ring_target_fill_frames`]).
@@ -1854,6 +1894,7 @@ impl EngineHandle {
     }
 
     pub fn shutdown(&self) {
+        self.stop_remote();
         self.inner.stop_flag.store(true, Ordering::Relaxed);
         let _ = self.inner.cmd_tx.send(EngineCmd::Shutdown);
     }
@@ -1884,10 +1925,7 @@ fn open_cpal_sink(
             telemetry.sink_period::<true>(&mut consumer, &cursors, out, channels);
         },
         move |err| {
-            if !cpal_error_is_fatal(err.kind()) {
-                return;
-            }
-            err_tel.report(format!("Audio stream error: {err}"));
+            err_tel.stream_error(err.kind(), &err);
         },
         None,
     )?;
@@ -2054,6 +2092,7 @@ fn run_loader_reaper_thread(
     loader_rx: mpsc::Receiver<LoaderMsg>,
     mut retired_frozen: rtrb::Consumer<RetiredFrozen>,
     cmd_tx: mpsc::Sender<EngineCmd>,
+    telemetry: Arc<SharedTelemetry>,
     load_seq: Arc<AtomicU64>,
     sample_rate: u32,
     vocal_playing_flag: Arc<AtomicBool>,
@@ -2066,7 +2105,12 @@ fn run_loader_reaper_thread(
     let mut sessions: BTreeMap<u64, LivePlugins> = BTreeMap::new();
     let mut in_flight: BTreeMap<u64, usize> = BTreeMap::new();
     let mut retired: BTreeSet<u64> = BTreeSet::new();
+    let mut last_idle = Instant::now();
     loop {
+        if last_idle.elapsed() >= Duration::from_millis(10) {
+            service_plugins(&mut sessions, &telemetry);
+            last_idle = Instant::now();
+        }
         while let Ok(retired) = retired_frozen.pop() {
             retired.release();
         }
@@ -2203,6 +2247,7 @@ fn run_loader_reaper_thread(
                     }
                 }
             }
+            LoaderMsg::PluginControl(request) => request.run(&mut sessions, &telemetry),
             LoaderMsg::Shutdown => break,
         }
     }
@@ -2239,6 +2284,7 @@ fn is_score_note_gesture(kind: &GestureKind) -> bool {
 }
 
 struct EngineWorker {
+    plugin_stop: Option<plugin_control::StateTransfer>,
     topo: SessionTopology,
     // Active revision (retired off-thread via `loader_tx`, never dropped on audio thread)
     executor: Option<GraphExecutor>,
@@ -2341,6 +2387,7 @@ impl EngineWorker {
             plugins: None,
             restart_slots: Vec::new(),
             fading_out: None,
+            plugin_stop: None,
             active_load_seq: 0,
             user_seeked: false,
             seek_position: None,
@@ -2458,6 +2505,7 @@ impl EngineWorker {
             node,
             result,
         } = done;
+        let mut failure = None;
         let mut leftover = None;
         let slot = self.restart_slots.iter_mut().find(|s| s.node == node);
         match (
@@ -2473,15 +2521,22 @@ impl EngineWorker {
                     exec.refresh_latency();
                 }
                 Err(err) => {
-                    self.telemetry
-                        .report(format!("restarting plugin node {} failed: {err:?}", node.0));
+                    failure = Some(format!("restarting plugin node {} failed: {err:?}", node.0));
                 }
             },
             (Ok(kernel), ..) => leftover = Some(kernel),
-            // The passthrough stays in place; the error goes to the status line.
-            (Err(message), ..) => {
-                self.telemetry.report(message);
-            }
+            (Err(message), true, ..) => failure = Some(message),
+            (Err(_), false, ..) => {}
+        }
+        if let Some(detail) = failure {
+            self.stop_stream();
+            self.playing = false;
+            self.telemetry.report(detail.clone());
+            let _ = self
+                .telemetry
+                .fatal
+                .set(muz_proto::live::Fault::Plugin { node, detail });
+            self.publish_snapshot(0);
         }
         let _ = self
             .loader_tx
@@ -2808,8 +2863,12 @@ impl EngineWorker {
     /// further work. Report it, stop the transport and retire the revision, so the loop
     /// renders silence until the next revision instead of taking the engine down.
     fn live_render_failed(&mut self, error: GraphError) {
-        self.telemetry
-            .report(live_fault_message(&error, &self.topo));
+        let detail = live_fault_message(&error, &self.topo);
+        let _ = self
+            .telemetry
+            .fatal
+            .set(muz_proto::live::Fault::Exited(detail.clone()));
+        self.telemetry.report(detail);
         self.playing = false;
         self.warm_next = None;
         self.telemetry.catching_up.store(false, Ordering::Relaxed);
@@ -2821,11 +2880,18 @@ impl EngineWorker {
         self.publish_snapshot(0);
     }
 
+    fn audition_active(&self) -> bool {
+        !self.active_live_voices.is_empty()
+            || self.audition_tail_frames > 0
+            || !self.pending_gestures.is_empty()
+            || self.noodle_replay.is_some()
+    }
+
     fn run(&mut self, cmd_rx: mpsc::Receiver<EngineCmd>, stop_flag: Arc<AtomicBool>) {
         while !stop_flag.load(Ordering::Relaxed) {
             // Drain all pending commands
             let mut should_exit = false;
-            while self.frozen_reaper.slots() > 0 {
+            while !self.plugin_state_busy() && self.frozen_reaper.slots() > 0 {
                 match cmd_rx.try_recv() {
                     Ok(cmd) => {
                         if self.handle_cmd(cmd) {
@@ -2844,10 +2910,13 @@ impl EngineWorker {
                 break;
             }
 
-            let audition_active = !self.active_live_voices.is_empty()
-                || self.audition_tail_frames > 0
-                || !self.pending_gestures.is_empty()
-                || self.noodle_replay.is_some();
+            // A stopped graph belongs to the loader until capture or
+            // restore completes. Keep the sink independent and silent.
+            if self.plugin_state_busy() {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let audition_active = self.audition_active();
             let active = self.playing || audition_active;
 
             if !self.playing
@@ -2975,6 +3044,16 @@ impl EngineWorker {
             self.finish_warming();
         }
         match cmd {
+            EngineCmd::Fence(seq) => {
+                self.telemetry.completed.store(seq, Ordering::Release);
+            }
+            EngineCmd::RestorePosition(frame, tick) => {
+                self.current_frame = frame.min(self.total_frames.saturating_sub(1));
+                self.seek_position = Some((self.current_frame, tick));
+                self.live.lose_position();
+                self.publish_snapshot(0);
+            }
+
             EngineCmd::SetFrozenInput(id, input) => {
                 self.set_frozen_input(id, input);
             }
@@ -3361,6 +3440,7 @@ impl EngineWorker {
                     }
                 }
             }
+            EngineCmd::PluginControl(request) => self.dispatch_plugin(request),
             EngineCmd::PluginRestarted(done) => {
                 self.install_restarted_plugin(*done);
             }

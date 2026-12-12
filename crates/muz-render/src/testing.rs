@@ -5,8 +5,9 @@
 //! while rendering the way a broken plugin does.
 
 use muz_plugins::{
-    Activation, ActivationConfig, EditorError, HostError, ParamMapping, ParamSlot,
-    ParentWindowHandle, PluginBlock, PluginController, PluginEditorSession, PluginProcessor,
+    Activation, ActivationConfig, EditorError, EditorMode, EditorRect, EditorView, HostError,
+    ParamMapping, ParamSlot, ParentWindowHandle, PluginBlock, PluginController,
+    PluginEditorSession, PluginProcessor,
 };
 use muz_types::{DeviceCategory, DeviceInstanceSpec, DeviceSpec, ParamIdx, ParamScale, ParamSpec};
 use std::collections::{BTreeMap, VecDeque};
@@ -41,6 +42,10 @@ pub struct FakePlugin {
     running_latency: Option<u32>,
     announced: AtomicBool,
     after_settle: Mutex<Option<fn()>>,
+    editor: AtomicBool,
+    close_window: AtomicBool,
+    dirty: AtomicBool,
+    no_state: AtomicBool,
 }
 
 static REGISTRY: Mutex<BTreeMap<String, Arc<FakePlugin>>> = Mutex::new(BTreeMap::new());
@@ -99,6 +104,19 @@ impl FakePlugin {
         self.restart.store(true, Ordering::Release);
     }
 
+    pub fn editor_visible(&self) -> bool {
+        self.editor.load(Ordering::Acquire)
+    }
+    pub fn close_window(&self) {
+        self.close_window.store(true, Ordering::Release);
+    }
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+    pub fn disable_state(&self) {
+        self.no_state.store(true, Ordering::Release);
+    }
+
     pub fn activations(&self) -> u32 {
         self.activations.load(Ordering::Acquire)
     }
@@ -150,10 +168,12 @@ pub fn fake_plugin_loader(dev: &DeviceInstanceSpec) -> Option<Box<dyn PluginCont
         },
         plugin,
         attached: Arc::new(AtomicBool::new(false)),
+        state: Vec::new(),
     }))
 }
 
 struct FakeController {
+    state: Vec<u8>,
     spec: DeviceSpec,
     plugin: Arc<FakePlugin>,
     attached: Arc<AtomicBool>,
@@ -204,14 +224,28 @@ impl PluginController for FakeController {
     fn deactivate(&mut self) -> Result<(), HostError> {
         Ok(())
     }
-    fn save_state(&mut self) -> Result<Vec<u8>, HostError> {
-        Ok(Vec::new())
+    fn take_state_dirty(&self) -> bool {
+        self.plugin.dirty.swap(false, Ordering::AcqRel)
     }
-    fn load_state(&mut self, _: &[u8]) -> Result<(), HostError> {
+    fn save_state(&mut self) -> Result<Vec<u8>, HostError> {
+        if self.plugin.no_state.load(Ordering::Acquire) {
+            return Err(HostError::StateUnsupported);
+        }
+        Ok(self.state.clone())
+    }
+    fn load_state(&mut self, bytes: &[u8]) -> Result<(), HostError> {
+        if self.plugin.no_state.load(Ordering::Acquire) {
+            return Err(HostError::StateUnsupported);
+        }
+        self.state = bytes.to_owned();
         Ok(())
     }
-    fn open_editor(&mut self, _: ParentWindowHandle) -> Result<PluginEditorSession, HostError> {
-        Err(EditorError::NoGui.into())
+    fn open_editor(
+        &mut self,
+        parent: ParentWindowHandle,
+    ) -> Result<PluginEditorSession, HostError> {
+        let editor = FakeWindow(self.plugin.clone());
+        Ok(PluginEditorSession::open(Box::new(editor), parent)?)
     }
     fn restart_signal(&self) -> Option<Arc<AtomicBool>> {
         Some(self.plugin.restart.clone())
@@ -222,6 +256,37 @@ impl PluginController for FakeController {
         }
         self.plugin.restart.store(false, Ordering::Release);
         self.plugin.running_latency
+    }
+}
+
+/// A native floating view that never opens a display connection.
+struct FakeWindow(Arc<FakePlugin>);
+impl EditorView for FakeWindow {
+    fn supports(&mut self, parent: ParentWindowHandle, mode: EditorMode) -> bool {
+        parent == ParentWindowHandle::Standalone && mode == EditorMode::Floating
+    }
+    fn create(&mut self, _: ParentWindowHandle, _: EditorMode) -> Result<(), EditorError> {
+        self.0.close_window.store(false, Ordering::Release);
+        Ok(())
+    }
+    fn size(&mut self) -> Option<EditorRect> {
+        None
+    }
+    fn attach(&mut self, _: ParentWindowHandle, _: EditorMode) -> Result<(), EditorError> {
+        panic!("a standalone editor must never borrow a display handle")
+    }
+    fn show(&mut self) -> Result<(), EditorError> {
+        self.0.editor.store(true, Ordering::Release);
+        Ok(())
+    }
+    fn resize(&mut self, _: EditorRect) -> Result<EditorRect, EditorError> {
+        Err(EditorError::NotResizable)
+    }
+    fn closed(&self) -> bool {
+        self.0.close_window.load(Ordering::Acquire)
+    }
+    fn destroy(&mut self) {
+        assert!(self.0.editor.swap(false, Ordering::AcqRel));
     }
 }
 

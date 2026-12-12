@@ -69,7 +69,7 @@ fn D_desk_midi_input_is_refused_in_silent_check_render_and_check_engine_runs() {
     // A silent session that was asked for MIDI input reports it and opens nothing.
     let mut st = open_piece(dir.path(), MIDI_PIECE);
     st.services.midi_input_request = Some(MidiInputOptions::default());
-    st.ensure_midi_input(None);
+    st.ensure_midi_input();
     assert!(st.services.midi_input.is_none());
     assert!(st.services.midi_input_request.is_none());
     assert!(

@@ -6,6 +6,7 @@
 //! ALSA sequencer client that feeds it lives in [`crate::midi`] behind the `alsa-midi` feature.
 
 use crate::keyboard::KeyboardEvent;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Decoded MIDI 1.0 channel message for external controller interchange.
@@ -145,7 +146,7 @@ pub struct MidiSourcePort {
 }
 
 /// Which source ports the desk's MIDI input subscribes to when it opens.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MidiConnect {
     /// Every hardware port (software clients such as a "through" port are left alone).
     #[default]
@@ -172,7 +173,7 @@ impl MidiConnect {
 
 /// Hardware MIDI input requested for one desk session. Absent unless asked for; the desk
 /// never opens it in silent or check-render runs.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MidiInputOptions {
     pub connect: MidiConnect,
     pub channel: MidiChannelFilter,
@@ -195,7 +196,7 @@ impl MidiInputOptions {
 }
 
 /// Which channels of an external controller reach the keyboard path.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MidiChannelFilter {
     /// Every channel.
     #[default]

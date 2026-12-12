@@ -299,7 +299,7 @@ impl std::fmt::Debug for Session {
     }
 }
 
-fn random_u64() -> u64 {
+pub(crate) fn random_u64() -> u64 {
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     hasher.write_u32(std::process::id());
     hasher.write_u128(
@@ -392,6 +392,7 @@ fn request_name(request: &DaemonRequest) -> &'static str {
         DaemonRequest::Render(_) => "Render",
         DaemonRequest::InspectPlugin { .. } => "InspectPlugin",
         DaemonRequest::Compile { .. } => "Compile",
+        DaemonRequest::LaunchLive { .. } => "LaunchLive",
         _ => "request",
     }
 }
@@ -688,6 +689,30 @@ impl Session {
     }
     pub fn release_transport_lease(&mut self) -> Result<(), ClientError> {
         self.release(LeaseKind::Transport)
+    }
+    /// A successful upgrade retires the request codec. Never retry a launch on
+    /// a new connection, where this transport fence would no longer be valid.
+    pub(crate) fn into_live_channel(mut self) -> anyhow::Result<(live::Epoch, UnixStream)> {
+        let lease = self.acquire_transport_lease()?;
+        let response = self.call_once(&DaemonRequest::LaunchLive {
+            client_id: self.client_id,
+            lease_epoch: lease.epoch,
+        })?;
+        let DaemonResponse::LiveStarted(epoch) = response else {
+            anyhow::bail!("expected a live engine");
+        };
+        anyhow::ensure!(
+            epoch.lease_epoch == lease.epoch && epoch.client_id == self.client_id,
+            "live engine transport fence changed during startup"
+        );
+        let Backend::Daemon(Some(conn)) = self.backend else {
+            anyhow::bail!("live engine lost the daemon connection");
+        };
+        anyhow::ensure!(
+            conn.reader.buffer().is_empty(),
+            "unexpected live handshake bytes"
+        );
+        Ok((epoch, conn.reader.into_inner()))
     }
     fn next_op_id(&mut self) -> u64 {
         let op = self.next_op;

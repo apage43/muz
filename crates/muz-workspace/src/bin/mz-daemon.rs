@@ -58,6 +58,7 @@ fn status(socket: &std::path::Path) -> Result<()> {
             let s = read.snapshot();
             serde_json::json!({
                 "state": state,
+                "generation": s.generation,
                 "playing": s.playing != 0,
                 "sample_rate": s.sample_rate,
                 "current_frame": s.current_frame,

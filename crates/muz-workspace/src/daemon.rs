@@ -31,7 +31,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
@@ -584,6 +584,7 @@ impl DaemonState {
             | Render(_)
             | InspectPlugin { .. }
             | Compile { .. }
+            | LaunchLive { .. }
             | Status
             | Shutdown { .. } => {
                 return Err(DaemonError::NotCollaboration.into());
@@ -633,7 +634,11 @@ fn claimed_client(request: &DaemonRequest) -> Option<u64> {
 
 /// Requests only a running daemon serves: worker jobs, and compiles through its sessions.
 pub(crate) fn is_daemon_only(request: &DaemonRequest) -> bool {
-    is_worker_job(request) || matches!(request, DaemonRequest::Compile { .. })
+    is_worker_job(request)
+        || matches!(
+            request,
+            DaemonRequest::Compile { .. } | DaemonRequest::LaunchLive { .. }
+        )
 }
 
 pub(crate) fn is_worker_job(request: &DaemonRequest) -> bool {
@@ -649,6 +654,9 @@ pub(crate) fn is_worker_job(request: &DaemonRequest) -> bool {
 }
 
 struct Service {
+    /// A live supervisor pins the listener lock through reaping, even if
+    /// shutdown times out. Idle connections must not prevent rebinding.
+    owner: Weak<File>,
     root: PathBuf,
     socket: PathBuf,
     state: Mutex<DaemonState>,
@@ -660,6 +668,8 @@ struct Service {
     stopping: AtomicBool,
     /// Worker jobs and compiles running now.
     jobs: AtomicU32,
+    /// Live workers exit on stop, without blocking an ordinary restart.
+    live_jobs: AtomicU32,
     /// Each open connection's `closed` flag; a forced `Shutdown` sets them all, which cancels
     /// the connections' running jobs.
     connections: Mutex<HashMap<ConnectionId, Arc<AtomicBool>>>,
@@ -692,16 +702,17 @@ impl Service {
         closed: &AtomicBool,
         request: DaemonRequest,
     ) -> Option<DaemonResponse> {
+        let stopped = || DaemonResponse::Error {
+            code: ErrorCode::ShuttingDown.as_str().into(),
+            message: "mz-daemon is shutting down".into(),
+        };
+        if self.stopping.load(Ordering::SeqCst) {
+            return Some(stopped());
+        }
         match &request {
             DaemonRequest::Status => return Some(DaemonResponse::Status(self.status())),
             DaemonRequest::Shutdown { force } => return Some(self.shutdown(*force)),
             _ => {}
-        }
-        if is_daemon_only(&request) && self.stopping.load(Ordering::SeqCst) {
-            return Some(DaemonResponse::Error {
-                code: ErrorCode::ShuttingDown.as_str().into(),
-                message: "mz-daemon is shutting down".into(),
-            });
         }
         if let DaemonRequest::Compile { path, context } = &request {
             if closed.load(Ordering::SeqCst) {
@@ -723,6 +734,11 @@ impl Service {
             let mut state = self.state();
             if closed.load(Ordering::SeqCst) {
                 return None;
+            }
+            // A request already queued when the listener retired must not
+            // cross the ownership handoff while waiting for this mutex.
+            if self.stopping.load(Ordering::SeqCst) {
+                return Some(stopped());
             }
             state.handle(conn, request).unwrap_or_else(error_response)
         };
@@ -780,9 +796,12 @@ impl Service {
         let _ = UnixStream::connect(&self.socket);
     }
     /// Waits up to [`SHUTDOWN_DRAIN`] for running jobs to end.
-    fn drain(&self) {
+    fn drain(&self, include_offline: bool) {
         let deadline = Instant::now() + SHUTDOWN_DRAIN;
-        while self.jobs.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        while ((include_offline && self.jobs.load(Ordering::SeqCst) > 0)
+            || self.live_jobs.load(Ordering::SeqCst) > 0)
+            && Instant::now() < deadline
+        {
             thread::sleep(Duration::from_millis(20));
         }
     }
@@ -800,6 +819,34 @@ impl Service {
     /// some engine still owns the telemetry region.
     fn engine_gone(&self) {
         let _ = publish_idle_if_unowned(&self.telemetry_path);
+    }
+    fn live_epoch(
+        &self,
+        conn: ConnectionId,
+        client_id: u64,
+        lease_epoch: u64,
+    ) -> Result<live::Epoch> {
+        let state = self.state();
+        if state.client_of(conn) != Some(client_id)
+            || state.transport_lease_holder() != Some(client_id)
+        {
+            return Err(DaemonError::LeaseRequired {
+                lease: LeaseKind::Transport,
+            }
+            .into());
+        }
+        if state.transport_epoch() != lease_epoch {
+            return Err(FenceError::StaleLeaseEpoch {
+                active: state.transport_epoch(),
+                received: lease_epoch,
+            }
+            .into());
+        }
+        Ok(live::Epoch {
+            client_id,
+            lease_epoch,
+            generation: crate::live_process::next_generation()?,
+        })
     }
     fn connection(self: Arc<Self>, stream: UnixStream) {
         let conn = self.next_connection.fetch_add(1, Ordering::Relaxed);
@@ -838,15 +885,63 @@ impl Service {
             })
         };
         let mut reader = BufReader::new(stream);
+        let mut upgrade = None;
         while let Ok(Some(frame)) = read_frame(&mut reader) {
             let request = serde_json::from_slice(&frame).map_err(|e| e.to_string());
+            if let Ok(DaemonRequest::LaunchLive {
+                client_id,
+                lease_epoch,
+            }) = request
+            {
+                // The next read belongs to the worker. Reject pipelined bytes,
+                // including any that read_frame buffered past the request.
+                if reader.buffer().is_empty() {
+                    upgrade = Some((client_id, lease_epoch));
+                }
+                break;
+            }
             if tx.send(request).is_err() {
                 break;
             }
         }
-        self.close(conn, &closed);
+        if upgrade.is_none() {
+            self.close(conn, &closed);
+        }
         drop(tx);
-        let _ = handler.join();
+        let handled = handler.join();
+        if let Some((client_id, lease_epoch)) = upgrade {
+            // Drain preceding requests before validating the fence. No other
+            // connection can release this lease. Reap before granting it anew.
+            let _live = JobGuard::new(&self.live_jobs);
+            if handled.is_ok()
+                && !self.stopping.load(Ordering::SeqCst)
+                && let Some(_owner) = self.owner.upgrade()
+            {
+                let stream = reader.get_mut();
+                let launch = self
+                    .live_epoch(conn, client_id, lease_epoch)
+                    .and_then(|epoch| {
+                        let program = std::env::current_exe()?.with_file_name("mz");
+                        let child =
+                            crate::live_process::Supervisor::spawn(&program, epoch, stream)?;
+                        Ok((epoch, child))
+                    });
+                match launch {
+                    Ok((epoch, child)) => {
+                        if send(stream, &DaemonResponse::LiveStarted(epoch)).is_ok() {
+                            child.run(stream, || {
+                                self.stopping.load(Ordering::SeqCst)
+                                    || closed.load(Ordering::SeqCst)
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        let _ = send(stream, &error_response(error));
+                    }
+                }
+            }
+            self.close(conn, &closed);
+        }
         self.connections().remove(&conn);
     }
 }
@@ -1026,7 +1121,7 @@ pub struct DaemonServer {
     listener: UnixListener,
     socket: PathBuf,
     service: Arc<Service>,
-    _lock: File,
+    _lock: Arc<File>,
 }
 impl DaemonServer {
     /// Binds `socket` for the project at `root`.
@@ -1060,6 +1155,7 @@ impl DaemonServer {
             }
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
+        let lock = Arc::new(lock);
         let state = DaemonState::open(root)?;
         let root = state.root().to_owned();
         match fs::symlink_metadata(socket) {
@@ -1081,6 +1177,7 @@ impl DaemonServer {
             listener,
             socket: socket.to_owned(),
             service: Arc::new(Service {
+                owner: Arc::downgrade(&lock),
                 root,
                 socket: socket.to_owned(),
                 state: Mutex::new(state),
@@ -1090,6 +1187,7 @@ impl DaemonServer {
                 next_connection: AtomicU64::new(1),
                 stopping: AtomicBool::new(false),
                 jobs: AtomicU32::new(0),
+                live_jobs: AtomicU32::new(0),
                 connections: Mutex::new(HashMap::new()),
             }),
             _lock: lock,
@@ -1115,7 +1213,7 @@ impl DaemonServer {
     pub fn serve(&self) -> io::Result<()> {
         loop {
             if self.service.stopping.load(Ordering::SeqCst) {
-                self.service.drain();
+                self.service.drain(true);
                 return Ok(());
             }
             match self.serve_connection() {
@@ -1157,6 +1255,12 @@ impl DaemonServer {
 }
 impl Drop for DaemonServer {
     fn drop(&mut self) {
+        // Direct serve_connection callers and the background accept loop
+        // can both drop the listener while its client threads are alive.
+        self.service.stopping.store(true, Ordering::SeqCst);
+        // Finish any collaboration write that passed the locked stop check.
+        drop(self.service.state());
+        self.service.drain(false);
         let _ = fs::remove_file(&self.socket);
     }
 }
@@ -1184,13 +1288,14 @@ impl DaemonHandle {
     pub fn compile_session_targets(&self) -> Vec<PathBuf> {
         self.service.compiles.targets()
     }
-    /// Stops accepting, removes the socket and releases the socket lock. Connections already
-    /// accepted finish on their own threads.
+    /// Fence accepted sessions and stop live playback before rebinding.
+    /// Already running offline jobs finish on their own threads.
     pub fn shutdown(mut self) {
         self.stop_now();
     }
     fn stop_now(&mut self) {
         if let Some(thread) = self.thread.take() {
+            self.service.stopping.store(true, Ordering::SeqCst);
             self.stop.store(true, Ordering::SeqCst);
             let _ = UnixStream::connect(&self.socket);
             let _ = thread.join();

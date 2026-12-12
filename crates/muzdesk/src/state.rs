@@ -15,8 +15,10 @@ pub(crate) struct BounceStamp {
 mod audio;
 mod comparison;
 mod document;
+mod recovery;
 mod transport;
 pub use document::{DeskDocument, PendingEdits};
+pub(crate) use recovery::{EngineRecovery, RecoveryAction};
 pub use transport::DeskTransport;
 mod labels;
 mod navigation;
@@ -52,7 +54,7 @@ use crate::engine::{
 use crate::library::{
     DeskConfig, LibraryIndex, LibraryQuery, LibraryState, ResolvedLaunch, env_library_var,
 };
-use crate::midi_input::{MidiInputEvent, MidiInputLink};
+use crate::midi_input::{MidiCommand, MidiInputLink};
 use crate::mix::{compute_live_mix_state, format_param_value, norm_to_param, param_to_norm};
 use crate::noodle::NoodleBuffer;
 use crate::player::{BounceClip, MatchedPair};
@@ -60,7 +62,7 @@ use crate::rt_sched::RealtimeScheduling;
 use crate::theme;
 use crate::vocals::{DeskVocals, extract_vocals};
 use crate::watcher::{LibraryWatcher, WatchEvent, WorkspaceWatcher};
-use muz_kb::{KeyboardEvent, KeyboardState, MidiInputOptions, MidiInputRouter, MidiRoute};
+use muz_kb::{KeyboardEvent, KeyboardState, MidiInputOptions};
 use muz_proto::{
     AnswerRecord, ChangeMutation, ChangeRecord, NoteRecord, ParamOverrideOp, RequestRecord,
     ShmTelemetrySnapshot, SketchCoordinateSpace,
@@ -1497,8 +1499,6 @@ pub struct DeskServices {
     /// Hardware MIDI input the session asked for; opened by `start_runtime`, never in a
     /// silent session.
     pub midi_input_request: Option<MidiInputOptions>,
-    /// Routes hardware MIDI messages onto the keyboard path (sustain, retrigger, all-off).
-    pub midi_router: MidiInputRouter,
     /// Hardware MIDI messages the keyboard path has no use for (pitch bend, other controllers).
     pub midi_ignored: u64,
     /// Scheduling the engine's audio producer thread obtained, as last read from the engine.
@@ -1554,6 +1554,7 @@ pub struct SketchDraftKey {
 #[derive(Clone, Debug)]
 pub struct DeskState {
     pub transport: DeskTransport,
+    pub(crate) recovery: EngineRecovery,
     pub edits: PendingEdits,
     pub document: DeskDocument,
     pub primary_library_root: Option<PathBuf>,
@@ -1942,6 +1943,7 @@ impl DeskState {
 
         let mut st = Self {
             transport: DeskTransport::default(),
+            recovery: EngineRecovery::default(),
             edits: Default::default(),
             document: DeskDocument {
                 workspace: ws,
@@ -2083,7 +2085,6 @@ impl DeskState {
             services: DeskServices {
                 midi_input_request: None,
                 midi_input: None,
-                midi_router: MidiInputRouter::default(),
                 midi_ignored: 0,
                 audio_scheduling: RealtimeScheduling::NotRequested,
                 daemon_config: None,
@@ -2152,12 +2153,16 @@ impl DeskState {
             }
         }
         if self.services.engine.is_none() {
-            match EngineHandle::start(
+            match EngineHandle::start_session(
                 self.document.workspace.clone(),
                 self.playhead_tick(),
                 self.silent,
                 fast_null_sink,
                 waker.clone(),
+                self.document
+                    .project_root
+                    .clone()
+                    .zip(self.services.daemon_config.clone()),
             ) {
                 Ok(handle) => {
                     handle.send(EngineCmd::SetSeekMode(self.seek_mode()));
@@ -2192,8 +2197,8 @@ impl DeskState {
                 }
             }
         }
-        self.restart_watcher(waker.clone());
-        self.ensure_midi_input(waker);
+        self.restart_watcher(waker);
+        self.ensure_midi_input();
     }
 
     pub fn restart_watcher(&mut self, waker: Option<Waker>) {
@@ -2662,7 +2667,8 @@ impl DeskState {
             cancel.store(true, Ordering::Relaxed);
         }
         self.cancel_bg_jobs_except(None);
-        let _ = self.services.midi_router.release_all();
+        self.reset_midi_monitor();
+        self.recovery = EngineRecovery::default();
         self.services.midi_input = None;
         self.transport.output = crate::engine::OutputSource::Idle;
         if let Some(eng) = self.services.engine.take() {
@@ -2818,6 +2824,9 @@ impl DeskState {
     /// `(target_piece_name, stage_description)` when a piece switch or initial load is in flight.
     pub fn piece_loading_summary(&self) -> Option<(String, &'static str)> {
         if let Some(lbl) = &self.loading_piece_label {
+            if self.queued_source_load.is_some() && self.recovery.status.defers_source() {
+                return Some((lbl.clone(), "Waiting for live engine…"));
+            }
             let trimmed = lbl.trim();
             if !trimmed.is_empty() {
                 return Some((trimmed.to_owned(), "Compiling source…"));
@@ -3016,7 +3025,7 @@ impl DeskState {
     }
 
     fn queue_open_piece(&mut self, path: &Path, mut piece: CompiledPiece) {
-        if self.pending_source_load.is_some() {
+        if self.pending_source_load.is_some() || self.recovery.status.defers_source() {
             self.queued_source_load = Some(PendingSourceLoad::Switch {
                 path: path.to_path_buf(),
                 piece: Box::new(piece),
@@ -3033,7 +3042,7 @@ impl DeskState {
             self.switch_origin = origin;
             self.transport.play_when_ready = queued;
         }
-        if self.services.engine.is_none() {
+        if self.services.engine.is_none() || self.recovery.status.fault.is_some() {
             self.finish_open_piece(path, piece, !keep_position);
             return;
         }
@@ -3122,6 +3131,9 @@ impl DeskState {
     }
 
     fn poll_source_load(&mut self) -> bool {
+        if self.recovery.status.stopped() {
+            return false;
+        }
         let (Some(seq), Some(engine)) = (self.loading_seq, self.services.engine.clone()) else {
             return false;
         };
@@ -3213,7 +3225,7 @@ impl DeskState {
     }
 
     fn start_queued_source_load(&mut self) {
-        if self.pending_source_load.is_some() {
+        if self.loading_seq.is_some() || self.recovery.status.defers_source() {
             return;
         }
         match self.queued_source_load.take() {
@@ -3413,6 +3425,7 @@ impl DeskState {
             }
         }
         if self.loading_seq.is_none()
+            && !self.live_swap_blocked()
             && !self.edits.audition.has_pending_loads()
             && let (Some(engine), Some(workspace)) =
                 (&self.services.engine, self.pending_vocal_audio.take())
@@ -3494,7 +3507,16 @@ impl DeskState {
         if self.pending_switch_target.is_some() {
             return;
         }
-        if self.services.engine.is_some() {
+        if self.recovery.status.defers_source() {
+            self.queued_source_load = Some(PendingSourceLoad::Refresh {
+                source: Box::new(prepared),
+                reset_playhead,
+                switching_piece,
+                status,
+            });
+            return;
+        }
+        if self.services.engine.is_some() && self.recovery.status.fault.is_none() {
             self.queued_source_load = None;
             self.poll_source_load();
             if let (Some(engine), Some(seq)) = (&self.services.engine, self.loading_seq)
@@ -3615,6 +3637,7 @@ impl DeskState {
         switching_piece: bool,
         status: String,
     ) {
+        self.recovery.source_changed();
         let PreparedSource {
             local_spine,
             audio_source,
@@ -5756,6 +5779,11 @@ impl DeskState {
     }
 
     pub fn clear_noodle_buffer(&mut self) {
+        if self.services.midi_input.is_some()
+            && let Some(engine) = &self.services.engine
+        {
+            engine.send_midi(MidiCommand::ClearClock);
+        }
         if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::StopNoodleReplay);
         }
@@ -5875,7 +5903,11 @@ impl DeskState {
 
     pub fn panic_audition(&mut self) {
         let _ = self.keyboard.release_all();
-        let _ = self.services.midi_router.release_all();
+        if self.services.midi_input.is_some()
+            && let Some(engine) = &self.services.engine
+        {
+            engine.send_midi(MidiCommand::Panic);
+        }
         self.keyboard.external_held.clear();
         self.noodle.panic(self.services.engine.as_ref());
     }
@@ -6048,96 +6080,6 @@ impl DeskState {
             RealtimeScheduling::NotRequested | RealtimeScheduling::Fifo { .. } => {}
         }
         true
-    }
-
-    // ---- Hardware MIDI Input ----
-
-    /// Open the hardware MIDI input the session asked for, unless one is already open.
-    /// A silent session never opens it; asking for it there is reported, not ignored.
-    pub fn ensure_midi_input(&mut self, waker: Option<Waker>) {
-        let Some(req) = self.services.midi_input_request.clone() else {
-            return;
-        };
-        if self.services.midi_input.is_some() {
-            return;
-        }
-        if self.silent {
-            self.services.midi_input_request = None;
-            self.set_error("Hardware MIDI input is off in a silent session");
-            return;
-        }
-        match MidiInputLink::open(&req, waker) {
-            Ok(link) => {
-                self.services.midi_router = MidiInputRouter::new(req.channel);
-                self.set_status(format!("MIDI input from {}", link.sources().join(", ")));
-                self.services.midi_input = Some(link);
-            }
-            Err(e) => {
-                self.services.midi_input_request = None;
-                self.set_error(e.to_string());
-            }
-        }
-    }
-
-    /// Route everything the hardware MIDI input queued onto the keyboard path. Returns
-    /// `true` when anything arrived.
-    pub fn poll_midi_input(&mut self) -> bool {
-        let Some(link) = self.services.midi_input.clone() else {
-            return false;
-        };
-        let events = link.drain();
-        if events.is_empty() {
-            return false;
-        }
-        for ev in events {
-            match ev {
-                MidiInputEvent::Message(msg) => match self.services.midi_router.route(msg) {
-                    MidiRoute::Events(kb_events) => {
-                        for kb in kb_events {
-                            self.play_midi_keyboard_event(kb);
-                        }
-                    }
-                    MidiRoute::OtherChannel => {}
-                    MidiRoute::Unsupported(msg) => {
-                        self.services.midi_ignored += 1;
-                        if self.services.midi_ignored == 1 {
-                            let kind = match msg {
-                                muz_kb::MidiMsg::PitchBend { .. } => "pitch bend".to_owned(),
-                                muz_kb::MidiMsg::Cc { controller, .. } => {
-                                    format!("controller {controller}")
-                                }
-                                _ => "message".to_owned(),
-                            };
-                            self.set_status(format!(
-                                "MIDI {kind} is not played by the desk keyboard"
-                            ));
-                        }
-                    }
-                },
-                MidiInputEvent::Failed(e) => {
-                    for kb in self.services.midi_router.release_all() {
-                        self.play_midi_keyboard_event(kb);
-                    }
-                    self.services.midi_input = None;
-                    self.services.midi_input_request = None;
-                    self.set_error(format!(
-                        "MIDI input stopped: {} failed (errno {})",
-                        e.func, e.errno
-                    ));
-                    break;
-                }
-            }
-        }
-        true
-    }
-
-    fn play_midi_keyboard_event(&mut self, ev: KeyboardEvent) {
-        match ev {
-            KeyboardEvent::NoteOn { pitch, .. } => self.keyboard.set_external_note(pitch, true),
-            KeyboardEvent::NoteOff { pitch } => self.keyboard.set_external_note(pitch, false),
-            KeyboardEvent::SustainPedal { .. } => {}
-        }
-        self.handle_kb_event(ev);
     }
 
     // ---- Sketch Controls ----
@@ -7033,7 +6975,10 @@ pub fn setup(s: &mut DeskState, waker: Waker) {
 /// Rune `AppSpec::poll` hook: polls file watcher, background Freeze/Render/ABX jobs,
 /// `.muzdesk/` rescan, and 60fps audio telemetry.
 pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
-    let mut structural_change = false;
+    let mut structural_change = s.poll_recovery();
+    if s.recovery.status.recovering {
+        tx.wake_after(Duration::from_millis(40));
+    }
 
     // 0a. Keep Library tree focus visual state & pending scroll/blur actions synced with Rune focus
     let tree_focused = tx.focused() == Some(crate::library_tree::LIBRARY_TREE_KEY);
@@ -7131,7 +7076,9 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
     }
 
     // 4. Poll live engine telemetry & per-node CPU
-    if let Some(eng) = s.services.engine.clone() {
+    if !s.recovery.status.stopped()
+        && let Some(eng) = s.services.engine.clone()
+    {
         if s.note_audio_scheduling(eng.realtime_scheduling()) {
             structural_change = true;
         }

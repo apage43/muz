@@ -159,6 +159,9 @@ pub struct Applied {
     pub observation: Observation,
     /// Present only for a successfully completed Capture command.
     pub captured: Option<Vec<u8>>,
+    /// A known editor or capture refusal consumes its sequence without
+    /// changing the program. A lost or uncertain outcome is a Fault.
+    pub refusal: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

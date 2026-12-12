@@ -13,7 +13,7 @@
 pub const DESIRED_PRIORITY: i32 = 40;
 
 /// Scheduling the audio producer thread ended up with.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RealtimeScheduling {
     /// Not asked for: a silent session, or the thread has not started yet.
     #[default]

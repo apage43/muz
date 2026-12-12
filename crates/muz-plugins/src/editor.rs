@@ -1,5 +1,9 @@
-//! X11 / Wayland editor embed bridge. The caller owns the display connection and
-//! the parent window; this module only drives the plugin side of the contract.
+//! Native and embedded plugin editors. A standalone session never borrows
+//! another process's display connection, window or surface.
+
+#[cfg(target_os = "linux")]
+mod window;
+use crate::{HostError, PluginController};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -8,6 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub enum ParentWindowHandle {
     X11Window(u64),
     WaylandSurface(usize),
+    /// No foreign window. Ask for a top-level plugin-owned editor.
+    Standalone,
 }
 
 impl ParentWindowHandle {
@@ -35,6 +41,7 @@ pub enum EditorError {
     NullParent,
     NoGui,
     UnsupportedWindowApi,
+    DisplayUnavailable,
     CreateFailed,
     AttachFailed,
     ShowFailed,
@@ -47,6 +54,7 @@ impl std::fmt::Display for EditorError {
         f.write_str(match self {
             Self::NullParent => "parent window handle is null",
             Self::NoGui => "plugin has no GUI editor",
+            Self::DisplayUnavailable => "this editor needs an X11 or XWayland display",
             Self::UnsupportedWindowApi => "plugin does not support this window system",
             Self::CreateFailed => "could not create plugin editor",
             Self::AttachFailed => "could not attach plugin editor to parent window",
@@ -76,6 +84,9 @@ pub trait EditorView {
     fn apply_resize_request(&mut self, rect: EditorRect) -> Result<EditorRect, EditorError> {
         self.resize(rect)
     }
+    fn closed(&self) -> bool {
+        false
+    }
     fn destroy(&mut self);
 }
 
@@ -85,9 +96,41 @@ pub struct PluginEditorSession {
     parent: ParentWindowHandle,
     mode: EditorMode,
     rect: EditorRect,
+    #[cfg(target_os = "linux")]
+    window: Option<window::TopLevel>,
 }
 
 impl PluginEditorSession {
+    pub(crate) fn floating(controller: &mut dyn PluginController) -> Result<Self, HostError> {
+        let result = controller.open_editor(ParentWindowHandle::Standalone);
+        #[cfg(target_os = "linux")]
+        if matches!(
+            result,
+            Err(HostError::Editor(EditorError::UnsupportedWindowApi))
+        ) {
+            let window = window::TopLevel::new()?;
+            let mut editor = controller.open_editor(window.parent())?;
+            if editor.mode() == EditorMode::Embedded {
+                window.show(editor.rect())?;
+            }
+            editor.window = Some(window);
+            return Ok(editor);
+        }
+        result
+    }
+
+    pub(crate) fn closed(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(window) = self.window.take() {
+            let alive = window.poll(self);
+            self.window = Some(window);
+            if !alive {
+                return true;
+            }
+        }
+        self.view.closed()
+    }
+
     pub fn open(
         mut view: Box<dyn EditorView>,
         parent: ParentWindowHandle,
@@ -97,6 +140,9 @@ impl PluginEditorSession {
         }
         let mode = [EditorMode::Embedded, EditorMode::Floating]
             .into_iter()
+            .filter(|&mode| {
+                parent != ParentWindowHandle::Standalone || mode == EditorMode::Floating
+            })
             .find(|&mode| view.supports(parent, mode))
             .ok_or(EditorError::UnsupportedWindowApi)?;
         view.create(parent, mode)?;
@@ -106,9 +152,15 @@ impl PluginEditorSession {
             parent,
             mode,
             rect: EditorRect::default(),
+            #[cfg(target_os = "linux")]
+            window: None,
         };
-        session.rect = session.view.size().unwrap_or_default();
-        session.view.attach(parent, mode)?;
+        if mode == EditorMode::Embedded {
+            session.rect = session.view.size().unwrap_or_default();
+        }
+        if parent != ParentWindowHandle::Standalone {
+            session.view.attach(parent, mode)?;
+        }
         session.view.show()?;
         Ok(session)
     }
@@ -136,6 +188,10 @@ impl PluginEditorSession {
     pub fn pump(&mut self) -> Option<EditorRect> {
         let requested = self.view.take_resize_request()?;
         self.rect = self.view.apply_resize_request(requested).ok()?;
+        #[cfg(target_os = "linux")]
+        if let Some(window) = &self.window {
+            let _ = window.resize(self.rect);
+        }
         Some(self.rect)
     }
 

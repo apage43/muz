@@ -104,6 +104,9 @@ enum Command {
     /// itself, so a crashing plugin cannot take the render down)
     #[command(hide = true)]
     PluginHost,
+    #[cfg(feature = "desk")]
+    #[command(hide = true)]
+    LiveEngine,
 }
 
 /// Runs the command. A failure is printed as `Error: ...` with its causes,
@@ -139,6 +142,8 @@ fn run(command: Command) -> Result<()> {
         Command::Apply(cmd) => cli_collab::run_apply_cmd(cmd),
         Command::Changes { action } => print(cli_changes::run(action)),
         Command::Docs { topic } => print(cli_docs::run_docs(topic.as_deref())),
+        #[cfg(feature = "desk")]
+        Command::LiveEngine => muzdesk::engine::serve_live_engine(),
         Command::PluginHost => {
             muz_plugins::serve_plugin_host_stdio(|host, device| host.load_device(device))?;
             Ok(())

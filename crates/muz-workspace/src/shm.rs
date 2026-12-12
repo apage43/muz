@@ -2,7 +2,7 @@
 //!
 //! Ownership rule: the region has at most one writer at a time, the process whose open file
 //! description holds an exclusive open-file-description (OFD) lock on the file. The process
-//! running the audio engine (`mz desk`) acquires it for as long as it publishes. `mz-daemon`
+//! running the live engine acquires it for as long as it publishes. `mz-daemon`
 //! never keeps it: it takes it only to publish an idle frame (at start-up and when a
 //! transport-lease holder goes away) and only if no engine owns it, so the daemon and a desk
 //! coexist in either start order. A would-be writer that finds the region owned gets
@@ -26,7 +26,7 @@ const SIZE: usize = size_of::<ShmTelemetrySnapshot>();
 const WORDS: usize = SIZE / 8;
 const SEQ: usize = std::mem::offset_of!(ShmTelemetrySnapshot, sequence) / 8;
 // The wire struct consists entirely of initialized integers and IEEE floats, without padding.
-const _: () = assert!(SIZE == 592 && SEQ == 1);
+const _: () = assert!(SIZE == 600 && SEQ == 1);
 
 /// How long a would-be writer waits for a region that is only briefly held: the daemon's idle
 /// publish, or a lock that lingers while a concurrently forked child has not yet exec'd.
@@ -225,7 +225,7 @@ impl Drop for TelemetryShmWriter {
     /// A writer that goes away stops claiming to play: readers would otherwise see its last
     /// frame frozen. (A writer that crashes leaves it; readers detect that as `Stale`.)
     fn drop(&mut self) {
-        if self.last.playing != 0 {
+        if self.last.playing != 0 || self.last.generation != 0 {
             self.publish_idle();
         }
     }
@@ -235,6 +235,7 @@ impl Drop for TelemetryShmWriter {
 /// count are kept.
 pub fn idle_frame(frame: ShmTelemetrySnapshot) -> ShmTelemetrySnapshot {
     ShmTelemetrySnapshot {
+        generation: 0,
         playing: 0,
         cpu_load_permille: 0,
         peak_load_permille: 0,

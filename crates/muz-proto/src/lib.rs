@@ -443,13 +443,15 @@ pub struct VocalSynthResponse {
 }
 
 /// Fixed-layout shared-memory telemetry snapshot at `$XDG_RUNTIME_DIR/mz/telemetry.shm`.
-/// The process running the audio engine (`mz desk`) publishes it while it runs; `mz-daemon`
+/// The live engine worker publishes it while it runs; `mz-daemon`
 /// publishes an idle frame when no engine owns the region. See `muz_workspace::shm`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ShmTelemetrySnapshot {
     pub magic: u64,
     pub sequence: u64,
+    /// Live worker lifetime. Zero for unowned frames and offline jobs.
+    pub generation: u64,
     pub playing: u32,
     pub sample_rate: u32,
     pub current_frame: u64,
@@ -466,19 +468,38 @@ pub struct ShmTelemetrySnapshot {
     /// Live seek checkpoints given up because the output ring could not cover their save.
     pub skipped_checkpoints: u32,
     pub active_strips: u32,
+    #[serde(with = "meter_peaks")]
     pub strip_peak_l: [f32; 64],
+    #[serde(with = "meter_peaks")]
     pub strip_peak_r: [f32; 64],
     pub master_peak_l: f32,
     pub master_peak_r: f32,
 }
 
-pub const SHM_TELEMETRY_MAGIC: u64 = 0x4D55_5A32_5445_4C32; // "MUZ2TEL2"
+pub const SHM_TELEMETRY_MAGIC: u64 = 0x4D55_5A32_5445_4C33; // "MUZ2TEL3"
+
+// Serde derives only cover arrays through length 32. A worker without
+// the shared region can send its meter inline on the control channel.
+mod meter_peaks {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(values: &[f32; 64], serializer: S) -> Result<S::Ok, S::Error> {
+        values.as_slice().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[f32; 64], D::Error> {
+        Vec::<f32>::deserialize(deserializer)?
+            .try_into()
+            .map_err(|_| serde::de::Error::custom("expected 64 strip peaks"))
+    }
+}
 
 impl Default for ShmTelemetrySnapshot {
     fn default() -> Self {
         Self {
             magic: SHM_TELEMETRY_MAGIC,
             sequence: 0,
+            generation: 0,
             playing: 0,
             sample_rate: 48_000,
             current_frame: 0,
@@ -499,13 +520,19 @@ impl Default for ShmTelemetrySnapshot {
 
 /// Version of the `DaemonRequest`/`DaemonResponse` wire protocol spoken over `daemon.sock`.
 /// A client states it in `DaemonRequest::Hello`; a daemon speaking another version refuses.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 5;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 6;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DaemonRequest {
     Ping,
     AcquireTransportLease {
         client_id: u64,
+    },
+    /// Consume the lease owner's connection as the dedicated live control channel.
+    /// No pipelining. The client waits for LiveStarted before sending worker bytes.
+    LaunchLive {
+        client_id: u64,
+        lease_epoch: u64,
     },
     AcquireEditLease {
         client_id: u64,
@@ -593,6 +620,7 @@ pub enum DaemonRequest {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DaemonResponse {
+    LiveStarted(live::Epoch),
     Pong {
         revision: u64,
         lease_epoch: u64,

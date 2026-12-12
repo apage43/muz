@@ -135,6 +135,13 @@ impl LiveAudition {
         !self.pending_loads.is_empty()
     }
 
+    pub(crate) fn worker_stopped(&mut self) {
+        if !self.pending_loads.is_empty() || self.in_flight.is_some() {
+            self.pending_loads.clear();
+            self.requested = None;
+        }
+    }
+
     pub(crate) fn use_written_source(&mut self) {
         self.playing = AuditionGraph::Source;
         self.playing_source = None;
@@ -182,7 +189,8 @@ impl DeskState {
     /// do when it already matches, back to the source when nothing is pending, otherwise an
     /// evaluation on a worker thread (one at a time; a newer request waits for it).
     pub fn sync_audition(&mut self) {
-        if self.loading_seq.is_some()
+        if self.live_swap_blocked()
+            || self.loading_seq.is_some()
             || self.desk_worker_busy()
             || self.edits.audition.pending_loads.len() >= MAX_PENDING_LOADS
         {
@@ -256,7 +264,8 @@ impl DeskState {
         result: Result<Box<ChangeEvaluation>, String>,
     ) {
         self.edits.audition.in_flight = None;
-        if self.loading_seq.is_some()
+        if self.live_swap_blocked()
+            || self.loading_seq.is_some()
             || self.desk_worker_busy()
             || key.source_generation != self.document.source_generation
             || self.edits.audition.pending_loads.len() >= MAX_PENDING_LOADS
@@ -441,6 +450,9 @@ impl DeskState {
     }
 
     pub fn poll_audition_load(&mut self) -> bool {
+        if self.recovery.status.stopped() {
+            return false;
+        }
         let Some(engine) = &self.services.engine else {
             return false;
         };

@@ -7,6 +7,7 @@ use crate::engine::{EngineCmd, EngineHandle};
 use muz_kb::KeyboardEvent;
 use muz_sketch::SketchRoll;
 use muz_types::{CANONICAL_PPQ, DefId, GestureKind, NodeId, ScoreTick};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -27,8 +28,8 @@ pub struct CapturedNote {
     pub selected: bool,
 }
 
-#[derive(Clone, Debug)]
-struct HeldNote {
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct HeldNote {
     node_id: NodeId,
     slot: u16,
     tone_raw: u64,
@@ -36,9 +37,59 @@ struct HeldNote {
     velocity: f32,
 }
 
+impl HeldNote {
+    fn new(node_id: NodeId, pitch: u8, velocity: u8, start_tick: ScoreTick, seq: u64) -> Self {
+        Self {
+            node_id,
+            slot: AUDITION_VOICE_BASE + u16::from(pitch) % AUDITION_VOICE_COUNT,
+            tone_raw: AUDITION_TONE_MASK | (u64::from(pitch) << 32) | (seq & 0xffff_ffff),
+            start_tick,
+            velocity: (f32::from(velocity) / 127.0).clamp(0.05, 1.0),
+        }
+    }
+
+    pub(crate) fn midi(node: NodeId, pitch: u8, velocity: u8, at: ScoreTick, seq: u64) -> Self {
+        let mut note = Self::new(node, pitch, velocity, at, seq);
+        // Distinguish hardware from QWERTY and pointer notes on the same slot.
+        note.tone_raw |= 1 << 48;
+        note
+    }
+
+    pub(crate) fn attack(self, pitch: u8) -> EngineCmd {
+        EngineCmd::LiveGesture {
+            node_id: self.node_id,
+            kind: GestureKind::NoteOn {
+                voice_slot: self.slot,
+                voicing_id: DefId(self.tone_raw),
+                tone_id: DefId(self.tone_raw),
+                pitch_midi: f64::from(pitch),
+                velocity: self.velocity,
+            },
+        }
+    }
+
+    pub(crate) fn release(self) -> EngineCmd {
+        EngineCmd::LiveGesture {
+            node_id: self.node_id,
+            kind: GestureKind::NoteOff {
+                voice_slot: self.slot,
+                tone_id: DefId(self.tone_raw),
+                release_velocity: 0.0,
+            },
+        }
+    }
+}
+
+pub(crate) fn paused_tick(base: ScoreTick, elapsed: std::time::Duration, bpm: f64) -> ScoreTick {
+    let ticks = (elapsed.as_secs_f64() * (bpm.clamp(20.0, 360.0) / 60.0) * CANONICAL_PPQ as f64)
+        .round() as i64;
+    ScoreTick(base.0.saturating_add(ticks))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct NoodleBuffer {
     held: BTreeMap<u8, HeldNote>,
+    midi_held: BTreeMap<u8, HeldNote>,
     next_seq: u64,
     /// Anchor `(wall_instant, base_tick)` used to preserve rhythmic timing when noodling while paused.
     wall_anchor: Option<(Instant, ScoreTick)>,
@@ -56,16 +107,13 @@ impl NoodleBuffer {
         }
         let now = Instant::now();
         let (anchor_time, anchor_tick) = match self.wall_anchor {
-            Some((t, base)) if !self.captured.is_empty() || !self.held.is_empty() => (t, base),
+            Some((t, base)) if !self.is_empty() => (t, base),
             _ => {
                 self.wall_anchor = Some((now, at_tick));
                 (now, at_tick)
             }
         };
-        let elapsed_secs = now.saturating_duration_since(anchor_time).as_secs_f64();
-        let bpm_clamped = bpm.clamp(20.0, 360.0);
-        let ticks = (elapsed_secs * (bpm_clamped / 60.0) * CANONICAL_PPQ as f64).round() as i64;
-        ScoreTick(anchor_tick.0.saturating_add(ticks))
+        paused_tick(anchor_tick, now.saturating_duration_since(anchor_time), bpm)
     }
 
     pub fn effective_tick_readonly(
@@ -80,12 +128,11 @@ impl NoodleBuffer {
         let Some((anchor_time, anchor_tick)) = self.wall_anchor else {
             return at_tick;
         };
-        let elapsed_secs = Instant::now()
-            .saturating_duration_since(anchor_time)
-            .as_secs_f64();
-        let bpm_clamped = bpm.clamp(20.0, 360.0);
-        let ticks = (elapsed_secs * (bpm_clamped / 60.0) * CANONICAL_PPQ as f64).round() as i64;
-        ScoreTick(anchor_tick.0.saturating_add(ticks))
+        paused_tick(
+            anchor_tick,
+            Instant::now().saturating_duration_since(anchor_time),
+            bpm,
+        )
     }
 
     pub fn note_on(
@@ -96,31 +143,11 @@ impl NoodleBuffer {
         velocity_u8: u8,
         at_tick: ScoreTick,
     ) {
-        let slot = AUDITION_VOICE_BASE + (pitch as u16 % AUDITION_VOICE_COUNT);
         self.next_seq = self.next_seq.wrapping_add(1);
-        let tone_raw = AUDITION_TONE_MASK | ((pitch as u64) << 32) | self.next_seq;
-        let vel = (velocity_u8 as f32 / 127.0).clamp(0.05, 1.0);
-        self.held.insert(
-            pitch,
-            HeldNote {
-                node_id,
-                slot,
-                tone_raw,
-                start_tick: at_tick,
-                velocity: vel,
-            },
-        );
+        let note = HeldNote::new(node_id, pitch, velocity_u8, at_tick, self.next_seq);
+        self.held.insert(pitch, note);
         if let Some(eng) = engine {
-            eng.send(EngineCmd::LiveGesture {
-                node_id,
-                kind: GestureKind::NoteOn {
-                    voice_slot: slot,
-                    voicing_id: DefId(tone_raw),
-                    tone_id: DefId(tone_raw),
-                    pitch_midi: pitch as f64,
-                    velocity: vel,
-                },
-            });
+            eng.send(note.attack(pitch));
         }
     }
 
@@ -131,44 +158,43 @@ impl NoodleBuffer {
         pitch: u8,
         at_tick: ScoreTick,
     ) {
-        let (node_id, slot, tone_raw, start_tick, vel) =
-            if let Some(info) = self.held.remove(&pitch) {
-                (
-                    info.node_id,
-                    info.slot,
-                    info.tone_raw,
-                    info.start_tick,
-                    info.velocity,
-                )
-            } else {
-                let slot = AUDITION_VOICE_BASE + (pitch as u16 % AUDITION_VOICE_COUNT);
-                (
-                    fallback_node,
-                    slot,
-                    AUDITION_TONE_MASK | ((pitch as u64) << 32),
-                    at_tick,
-                    0.75,
-                )
-            };
-
+        let note = self.held.remove(&pitch).unwrap_or_else(|| HeldNote {
+            velocity: 0.75,
+            ..HeldNote::new(fallback_node, pitch, 0, at_tick, 0)
+        });
         if let Some(eng) = engine {
-            eng.send(EngineCmd::LiveGesture {
-                node_id,
-                kind: GestureKind::NoteOff {
-                    voice_slot: slot,
-                    tone_id: DefId(tone_raw),
-                    release_velocity: 0.0,
-                },
-            });
+            eng.send(note.release());
         }
+        self.capture(pitch, note, at_tick);
+    }
 
+    // These events have already sounded in the live engine. Monitor the key
+    // and capture its original timing without sending a second gesture.
+    pub(crate) fn midi_attack(&mut self, pitch: u8, note: HeldNote, playing: bool) {
+        self.wall_anchor = (!playing).then(|| (Instant::now(), note.start_tick));
+        self.midi_held.insert(pitch, note);
+    }
+
+    pub(crate) fn midi_release(&mut self, pitch: u8, tick: ScoreTick, playing: bool) {
+        self.wall_anchor = (!playing).then(|| (Instant::now(), tick));
+        if let Some(note) = self.midi_held.remove(&pitch) {
+            self.capture(pitch, note, tick);
+        }
+    }
+
+    pub(crate) fn reset_midi(&mut self) {
+        self.midi_held.clear();
+    }
+
+    fn capture(&mut self, pitch: u8, note: HeldNote, at_tick: ScoreTick) {
+        let start_tick = note.start_tick;
         let dur = (at_tick.0 - start_tick.0).max(CANONICAL_PPQ / 8);
         self.next_seq = self.next_seq.wrapping_add(1);
         let id = self.next_seq;
         self.captured.push(CapturedNote {
             id,
             pitch_midi: pitch,
-            velocity: vel,
+            velocity: note.velocity,
             start_tick,
             dur_ticks: ScoreTick(dur),
             selected: false,
@@ -181,6 +207,7 @@ impl NoodleBuffer {
 
     pub fn panic(&mut self, engine: Option<&EngineHandle>) {
         self.held.clear();
+        self.reset_midi();
         if let Some(eng) = engine {
             eng.send(EngineCmd::AllNotesOff);
         }
@@ -222,27 +249,12 @@ impl NoodleBuffer {
     /// Release any held preview note without recording it into the noodle capture buffer.
     pub fn release_preview(&mut self, engine: Option<&EngineHandle>, node_id: NodeId, midi: f64) {
         let p = midi.round().clamp(0.0, 127.0) as u8;
-        if let Some(info) = self.held.remove(&p) {
-            if let Some(eng) = engine {
-                eng.send(EngineCmd::LiveGesture {
-                    node_id: info.node_id,
-                    kind: GestureKind::NoteOff {
-                        voice_slot: info.slot,
-                        tone_id: DefId(info.tone_raw),
-                        release_velocity: 0.0,
-                    },
-                });
-            }
-        } else if let Some(eng) = engine {
-            let slot = AUDITION_VOICE_BASE + (p as u16 % AUDITION_VOICE_COUNT);
-            eng.send(EngineCmd::LiveGesture {
-                node_id,
-                kind: GestureKind::NoteOff {
-                    voice_slot: slot,
-                    tone_id: DefId(AUDITION_TONE_MASK | ((p as u64) << 32)),
-                    release_velocity: 0.0,
-                },
-            });
+        let note = self
+            .held
+            .remove(&p)
+            .unwrap_or_else(|| HeldNote::new(node_id, p, 0, ScoreTick::ZERO, 0));
+        if let Some(eng) = engine {
+            eng.send(note.release());
         }
     }
 
@@ -254,7 +266,7 @@ impl NoodleBuffer {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.captured.is_empty() && self.held.is_empty()
+        self.captured.is_empty() && self.held.is_empty() && self.midi_held.is_empty()
     }
 
     pub fn selected_count(&self) -> usize {
@@ -368,6 +380,7 @@ impl NoodleBuffer {
     pub fn held_preview_notes(&self, now_tick: ScoreTick) -> Vec<CapturedNote> {
         self.held
             .iter()
+            .chain(&self.midi_held)
             .map(|(&pitch, info)| CapturedNote {
                 id: 0,
                 pitch_midi: pitch,
@@ -387,7 +400,7 @@ impl NoodleBuffer {
             lo = lo.min(n.start_tick.0);
             hi = hi.max(n.start_tick.0 + n.dur_ticks.0);
         }
-        for info in self.held.values() {
+        for info in self.held.values().chain(self.midi_held.values()) {
             lo = lo.min(info.start_tick.0);
             hi = hi.max(now_tick.0.max(info.start_tick.0 + CANONICAL_PPQ / 4));
         }
@@ -411,7 +424,7 @@ impl NoodleBuffer {
             lo = lo.min(n.pitch_midi);
             hi = hi.max(n.pitch_midi);
         }
-        for &p in self.held.keys() {
+        for &p in self.held.keys().chain(self.midi_held.keys()) {
             lo = lo.min(p);
             hi = hi.max(p);
         }

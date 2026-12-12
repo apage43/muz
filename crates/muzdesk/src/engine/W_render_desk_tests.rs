@@ -226,3 +226,72 @@ fn W_render_desk_auditions_fall_back_to_the_builtin_voice_when_the_backend_fails
         .fold(0.0_f32, |acc, f| acc.max(f[0].abs()));
     assert!(peak > 1e-3, "the built-in voice sings: peak {peak}");
 }
+
+#[test]
+fn W_render_desk_loader_owns_floating_editors_and_stopped_state() {
+    let id = "test.desk.local_editor";
+    let plugin = FakePlugin::register(id, 0);
+    let ws = workspace_with_fake_insert(id);
+    let track = &ws.topology.tracks[0];
+    let node = track.insert_nodes[0];
+    let native = track.instrument_node.unwrap();
+    let engine = EngineHandle::start_with(
+        ws,
+        ScoreTick::ZERO,
+        true,
+        false,
+        None,
+        Some(fake_plugin_loader),
+    )
+    .unwrap();
+    let wait = |condition: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "loader callback did not run");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    assert!(engine.wait_until_ready(Duration::from_secs(10)));
+    assert!(engine.capture_plugin(native).is_err());
+    assert!(engine.plugin_editor(native, true).is_err());
+
+    engine.send(EngineCmd::SetLooping(true));
+    engine.send(EngineCmd::Play);
+    engine.plugin_editor(node, true).unwrap();
+    assert!(plugin.editor_visible());
+    assert_eq!(engine.dirty_plugins(), BTreeSet::from([node]));
+    assert!(engine.capture_plugin(node).is_err());
+    assert!(engine.restore_plugin(node, vec![1]).is_err());
+    engine.send(EngineCmd::Pause);
+    assert!(
+        engine
+            .capture_plugin(node)
+            .unwrap_err()
+            .to_string()
+            .contains("editor")
+    );
+    plugin.close_window();
+    wait(&|| !plugin.editor_visible());
+    engine.plugin_editor(node, false).unwrap();
+
+    let bytes = vec![0, 255, 31, 0];
+    engine.restore_plugin(node, bytes.clone()).unwrap();
+    assert_eq!(engine.capture_plugin(node).unwrap(), bytes);
+    assert!(engine.dirty_plugins().is_empty());
+    plugin.mark_dirty();
+    wait(&|| engine.dirty_plugins().contains(&node));
+    plugin.disable_state();
+    let error = engine.capture_plugin(node).unwrap_err();
+    assert!(
+        error.to_string().contains("does not support state"),
+        "{error}"
+    );
+    assert!(engine.restore_plugin(node, bytes).is_err());
+    assert!(engine.dirty_plugins().contains(&node));
+
+    engine.plugin_editor(node, true).unwrap();
+    assert!(plugin.editor_visible());
+    engine.shutdown();
+    drop(engine);
+    assert!(!plugin.editor_visible());
+}

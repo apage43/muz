@@ -4,6 +4,7 @@ pub mod client;
 pub mod control;
 pub mod daemon;
 pub mod live;
+pub mod live_process;
 pub mod paths;
 pub mod shm;
 pub mod store;

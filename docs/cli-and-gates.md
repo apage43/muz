@@ -103,7 +103,7 @@ Diagnostics print as `error[CODE]: message` or `warning[CODE]: message`, followe
 
 - **Offline renders are isolated:** Offline `mz render`, `mz stems`, `mz check --audio`, and `mz dawproject --stems` host external CLAP/VST3 plugins out-of-process in a child `mz plugin-host` process (an internal hidden subcommand of the same `mz` binary). A crashing plugin fails the command with `E0532` (exit `4`) instead of taking `mz` down. When attached to `mz-daemon`, those commands and `mz devices inspect` run inside supervised daemon workers (reporting `E0545` / `worker.crashed` with the worker's stderr tail).
 - **Desk offline renders** use supervised daemon workers for eligible saved source. For local renders, including unsaved edits and CPU profiles, each external plugin runs in its own `mz plugin-host` process. If a host crashes or times out, the job fails.
-- **Live desk playback limitation:** `mz desk`'s live real-time playback engine hosts external plugins inside the desk process, so a plugin crash during live playback can take the desk down.
+- **Live playback.** Desk starts a separate engine for audio, MIDI and plugin windows. A failed engine stops playback. Keep editing or [restart from a confirmed state](desk-and-collaboration.md#recover-live-playback). Use matching builds of `mz` and `mz-daemon` and restart both after upgrading the protocol.
 - **No plugin substitution:** External plugins are never silently replaced by a built-in synth. A missing or uninstalled external plugin raises warning `W0350` at static `mz check` and fails with `E0532` at render time.
 
 ---
@@ -219,7 +219,7 @@ Desk reads the syllables from the written score. It follows the active notes of 
 
 Only in-scope acoustic rules request track and bus audio. A part rule follows the one track that plays it. A part on several tracks needs an explicit track target. A master-only check still renders the mix and reports all nine master measurements. It retains no track stems for analysis.
 
-Checks measure each signal as the renderer produces it. The meter keeps filter state, overlapping analysis windows and loudness history. A null check also uses a temporary file for the right channels so both the residual and the reference hash keep their original channel order. The system releases that file when the check ends or restarts. Daemon protocol v5 returns measurements to the client without transferring audio for check jobs.
+Checks measure each signal as the renderer produces it. The meter keeps filter state, overlapping analysis windows and loudness history. A null check also uses a temporary file for the right channels so both the residual and the reference hash keep their original channel order. The system releases that file when the check ends or restarts. Daemon protocol v6 returns measurements to the client without transferring audio for check jobs.
 
 For a part rule, pass the written part name in `--reference`, even when the sound comes from a differently named track. The CLI checks duplicate and undeclared reference names on every run. It opens a WAV only when a resolved target needs it in the selected scope.
 

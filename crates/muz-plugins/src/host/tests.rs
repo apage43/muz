@@ -98,6 +98,12 @@ impl PluginController for MockController {
     fn deactivate(&mut self) -> Result<(), HostError> {
         Ok(())
     }
+    fn current_values(&mut self) -> Vec<(ParamIdx, f32)> {
+        match self.state.as_slice() {
+            [value] => vec![(ParamIdx(0), f32::from(*value))],
+            _ => Vec::new(),
+        }
+    }
     fn save_state(&mut self) -> Result<Vec<u8>, HostError> {
         Ok(self.state.clone())
     }
@@ -219,6 +225,58 @@ fn guard_rejects_other_threads() {
         Err(HostError::WrongThread)
     ));
     assert_eq!(host.attach(mock().0), Err(HostError::WrongThread));
+}
+
+#[test]
+fn live_state_supersedes_setup_across_resets_and_reactivation() {
+    for restore in [false, true] {
+        let (controller, received) = mock();
+        let mut host = MainThreadHost::new();
+        let handle = host.attach(controller).unwrap();
+        host.configure(
+            handle,
+            &PluginDeviceOptions {
+                param_values: vec![(ParamIdx(0), 4.0)],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut kernel = host.activate(handle, config(64), NodeId(4), 99).unwrap();
+
+        // A stopped VST3 controller can be ahead of its audio component.
+        host.idle().unwrap();
+        assert_eq!(
+            host.capture_live_state(handle),
+            Err(HostError::PendingParamEdits)
+        );
+        run(&mut kernel, &[], &mut [0.0; 64]);
+        assert_eq!(kernel.translator.values[0], 4.0, "refusal kept setup");
+
+        if restore {
+            host.restore_live_state(handle, &[23]).unwrap();
+        } else {
+            // Simulate a plugin whose editor changed its own internal state.
+            host.load_state(handle, &[23]).unwrap();
+            assert_eq!(host.capture_live_state(handle).unwrap(), [23]);
+        }
+
+        for _ in 0..2 {
+            kernel.reset(48_000);
+            run(&mut kernel, &[], &mut [0.0; 64]);
+            assert_eq!(kernel.translator.values[0], 23.0);
+        }
+        drop(kernel);
+        assert!(received.recv().unwrap().is_empty(), "seek replayed setup");
+
+        let mut restarted = host.reactivate(handle).unwrap();
+        run(&mut restarted, &[], &mut [0.0; 64]);
+        assert_eq!(restarted.translator.values[0], 23.0);
+        drop(restarted);
+        assert!(
+            received.recv().unwrap().is_empty(),
+            "restart replayed setup"
+        );
+    }
 }
 
 #[test]

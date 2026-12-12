@@ -275,7 +275,7 @@ pub(crate) fn daemon_job(
 }
 
 /// The desk engine's use of the shared telemetry region.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TelemetryRegion {
     /// A silent session publishes no telemetry.
     Off,
@@ -311,6 +311,7 @@ impl TelemetryRegion {
 /// writer, a helper thread retries every [`Self::RETRY`] and hands the writer over, so the
 /// engine's (real-time) thread never opens or maps the region itself after the first try.
 pub struct ShmPublisher {
+    generation: u64,
     writer: Option<TelemetryShmWriter>,
     /// The writer the retry thread acquired, while one is pending.
     handoff: Option<mpsc::Receiver<TelemetryShmWriter>>,
@@ -354,6 +355,7 @@ impl ShmPublisher {
             spawned.ok().map(|_| rx)
         };
         Self {
+            generation: muz_workspace::live_process::worker_generation(),
             writer,
             handoff,
             stop,
@@ -379,7 +381,10 @@ impl ShmPublisher {
             self.handoff = None;
         }
         if let Some(writer) = &mut self.writer {
-            writer.publish(frame);
+            writer.publish(&muz_proto::ShmTelemetrySnapshot {
+                generation: self.generation,
+                ..*frame
+            });
         }
     }
 }

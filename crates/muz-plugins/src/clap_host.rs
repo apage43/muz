@@ -232,6 +232,7 @@ struct HostShared {
     callback_requested: AtomicBool,
     state_dirty: AtomicBool,
     gui_resize: ResizeRequest,
+    gui_closed: AtomicBool,
 }
 
 impl HostShared {
@@ -257,6 +258,7 @@ impl HostShared {
             callback_requested: AtomicBool::new(false),
             state_dirty: AtomicBool::new(false),
             gui_resize: ResizeRequest::default(),
+            gui_closed: AtomicBool::new(false),
         });
         let data: *const Self = &*shared;
         shared.host.host_data = data.cast_mut().cast();
@@ -374,7 +376,11 @@ unsafe extern "C" fn host_gui_request_resize(
 unsafe extern "C" fn host_gui_refuse(_: *const clap_host) -> bool {
     false
 }
-unsafe extern "C" fn host_gui_closed(_: *const clap_host, _: bool) {}
+unsafe extern "C" fn host_gui_closed(host: *const clap_host, _: bool) {
+    if let Some(shared) = unsafe { shared(host) } {
+        shared.gui_closed.store(true, Ordering::Release);
+    }
+}
 
 // ============================================================================
 // Instance
@@ -842,6 +848,9 @@ unsafe extern "C" fn read_state(
 }
 
 impl PluginController for ClapController {
+    fn take_state_dirty(&self) -> bool {
+        ClapController::take_state_dirty(self)
+    }
     fn spec(&self) -> &DeviceSpec {
         &self.spec
     }
@@ -1058,6 +1067,7 @@ struct ClapEditorView {
 
 fn window_api(parent: ParentWindowHandle) -> &'static CStr {
     match parent {
+        ParentWindowHandle::Standalone => c"",
         ParentWindowHandle::X11Window(_) => CLAP_WINDOW_API_X11,
         ParentWindowHandle::WaylandSurface(_) => CLAP_WINDOW_API_WAYLAND,
     }
@@ -1067,6 +1077,7 @@ fn clap_parent(parent: ParentWindowHandle) -> clap_window {
     clap_window {
         api: window_api(parent).as_ptr(),
         specific: match parent {
+            ParentWindowHandle::Standalone => unreachable!("standalone editors have no parent"),
             ParentWindowHandle::X11Window(id) => clap_window_handle { x11: id as _ },
             ParentWindowHandle::WaylandSurface(surface) => clap_window_handle {
                 ptr: surface as *mut c_void,
@@ -1086,6 +1097,10 @@ impl EditorView for ClapEditorView {
 
     fn create(&mut self, parent: ParentWindowHandle, mode: EditorMode) -> Result<(), EditorError> {
         let floating = mode == EditorMode::Floating;
+        self.instance
+            .shared
+            .gui_closed
+            .store(false, Ordering::Release);
         // Drop any size requested while no editor existed.
         self.instance.shared.gui_resize.take();
         // SAFETY: as above.
@@ -1161,11 +1176,17 @@ impl EditorView for ClapEditorView {
         Ok(rect)
     }
 
+    fn closed(&self) -> bool {
+        self.instance.shared.gui_closed.load(Ordering::Acquire)
+    }
+
     fn destroy(&mut self) {
         if std::mem::take(&mut self.created) {
             // SAFETY: as above; the view was created and not yet destroyed.
             unsafe {
-                if let Some(hide) = self.gui.hide {
+                if !self.closed()
+                    && let Some(hide) = self.gui.hide
+                {
                     hide(self.instance.plugin);
                 }
                 if let Some(destroy) = self.gui.destroy {

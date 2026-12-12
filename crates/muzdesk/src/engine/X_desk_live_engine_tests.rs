@@ -144,6 +144,7 @@ impl Harness {
             .store(self.worker.telemetry.loaded_seq(), Ordering::Release);
         desk.services.engine = Some(EngineHandle {
             inner: Arc::new(EngineInner {
+                remote: None,
                 sample_rate: self.worker.sample_rate,
                 cmd_tx,
                 loader_tx: self.worker.loader_tx.clone(),
@@ -169,17 +170,18 @@ impl Harness {
 
 /// Renders until `frames` frames were pushed and returns their left channel.
 fn take(h: &mut Harness, frames: usize) -> Vec<f32> {
+    take_samples(h, frames, |[left, _]| left)
+}
+
+fn take_samples<T>(h: &mut Harness, frames: usize, select: impl Fn([f32; 2]) -> T) -> Vec<T> {
     let mut out = Vec::with_capacity(frames);
     for _ in 0..frames * 4 / ENGINE_BLOCK_FRAMES + 64 {
         if out.len() >= frames {
             break;
         }
         h.worker.render_one_block();
-        while let Ok(OutputFrame {
-            samples: [l, _], ..
-        }) = h.consumer.pop()
-        {
-            out.push(l);
+        while let Ok(frame) = h.consumer.pop() {
+            out.push(select(frame.samples));
         }
     }
     assert!(out.len() >= frames, "only {} of {frames} frames", out.len());
@@ -564,9 +566,7 @@ track td = d -> synth.studio() -> master @ -6.0dB
     }
 }
 
-#[test]
-fn X_desk_a_knob_moved_live_survives_a_seek() {
-    let src = r#"piece desk_live_knob
+const KNOB_PIECE: &str = r#"piece desk_live_knob
 meter 4/4
 tempo 120bpm
 key C major
@@ -581,10 +581,9 @@ part pa in a : Mono {
 }
 track ta = pa -> hold() -> [fx("fx.gain", { gain_db: 0dB, invert: false })] -> master @ 0dB
 "#;
-    let ws = compile("desk_live_knob", src);
-    let mut h = loaded(&ws);
-    let (node, param) = h
-        .worker
+
+fn gain_address(h: &Harness) -> (NodeId, ParamIdx) {
+    h.worker
         .topo
         .devices
         .iter()
@@ -592,7 +591,42 @@ track ta = pa -> hold() -> [fx("fx.gain", { gain_db: 0dB, invert: false })] -> m
             let p = d.spec.params.iter().find(|p| p.id == "gain_db")?;
             (d.spec.type_id == "fx.gain").then_some((d.node_id, p.index))
         })
-        .expect("gain insert");
+        .expect("gain insert")
+}
+
+#[test]
+fn X_desk_only_successful_state_transfer_retires_earlier_knob_moves() {
+    let mut h = loaded(&compile("desk_live_knob", KNOB_PIECE));
+    let (node, param) = gain_address(&h);
+    let other = h.worker.topo.tracks[0].instrument_node.unwrap();
+    let worker = &mut h.worker;
+    worker.live_params.insert((node, param), -12.0);
+    worker.live_params.insert((other, param), -3.0);
+
+    for success in [false, true] {
+        let transfer = plugin_control::StateTransfer::new(node);
+        worker.plugin_stop = Some(transfer.clone());
+        assert!(worker.plugin_state_busy());
+        assert_eq!(worker.live_params[&(node, param)], -12.0);
+        transfer.complete(success);
+        assert!(!worker.plugin_state_busy());
+        assert_eq!(worker.live_params.contains_key(&(node, param)), !success);
+        assert_eq!(worker.live_params[&(other, param)], -3.0);
+    }
+    worker.handle_cmd(EngineCmd::SetDeviceParam {
+        node_id: node,
+        param,
+        value: -6.0,
+    });
+    assert!(!worker.plugin_state_busy());
+    assert_eq!(worker.live_params[&(node, param)], -6.0);
+}
+
+#[test]
+fn X_desk_a_knob_moved_live_survives_a_seek() {
+    let ws = compile("desk_live_knob", KNOB_PIECE);
+    let mut h = loaded(&ws);
+    let (node, param) = gain_address(&h);
     h.worker.handle_cmd(EngineCmd::Play);
     let loud = take(&mut h, 12_000);
     assert!(loud[6_000..].iter().any(|x| x.abs() > 0.1));
@@ -614,6 +648,95 @@ track ta = pa -> hold() -> [fx("fx.gain", { gain_db: 0dB, invert: false })] -> m
         after_seek.iter().all(|x| x.abs() < 1e-3),
         "the restored state gets the knob's value again"
     );
+}
+
+#[test]
+fn X_desk_live_wire_recompile_seek_ramp_and_loop_match_local_stereo_bits() {
+    let src = KNOB_PIECE.replace("-> master @ 0dB", "-> master @ 0dB, pan = -0.35");
+    let ws = compile("desk_live_knob", &src);
+    let local = loaded(&ws);
+    // Resolve the address only once, as Desk does before sending the command.
+    let (node_id, param) = gain_address(&local);
+    let image = serde_json::to_vec(&ws.source.image()).unwrap();
+    let rebuilt = muz_score::CompileSession::new()
+        .compile_image(&serde_json::from_slice(&image).unwrap())
+        .unwrap();
+
+    let trace = |mut h: Harness, wire: bool| {
+        let send = |h: &mut Harness, cmd| {
+            let cmd = if wire {
+                let action = remote::action(cmd, h.worker.playing).unwrap();
+                let bytes = serde_json::to_vec(&action).unwrap();
+                let decoded: muz_proto::live::Action<remote::Effect> =
+                    serde_json::from_slice(&bytes).unwrap();
+                remote::local_command(&decoded).unwrap()
+            } else {
+                cmd
+            };
+            h.worker.handle_cmd(cmd);
+        };
+
+        // Override the harness default first so losing the exact-seek control fails.
+        send(&mut h, EngineCmd::SetSeekMode(SeekMode::PreRoll));
+        assert_eq!(h.worker.live.mode(), SeekMode::PreRoll);
+        send(&mut h, EngineCmd::SetSeekMode(SeekMode::Exact));
+        assert_eq!(h.worker.live.mode(), SeekMode::Exact);
+        send(
+            &mut h,
+            EngineCmd::SetLoop(Some(TickSpan {
+                start: ScoreTick(CANONICAL_PPQ),
+                end: ScoreTick(2 * CANONICAL_PPQ),
+            })),
+        );
+        send(&mut h, EngineCmd::SetLooping(true));
+        assert_eq!(h.worker.loop_frames, Some((24_000, 48_000)));
+        send(
+            &mut h,
+            EngineCmd::SeekTick(ScoreTick(4 * CANONICAL_PPQ / 3)),
+        );
+        assert_eq!(h.worker.current_frame, 32_000);
+        send(&mut h, EngineCmd::Play);
+        let mut pcm = take_samples(&mut h, 2048, std::convert::identity);
+        assert!(pcm.iter().any(|[l, r]| l.abs() > 0.05 && l != r));
+
+        send(
+            &mut h,
+            EngineCmd::SetDeviceParam {
+                node_id,
+                param,
+                value: -30.25,
+            },
+        );
+        let (node, event) = h.worker.pending_gestures.last().unwrap();
+        assert_eq!(*node, node_id);
+        assert_eq!(
+            event.kind,
+            GestureKind::ParamLinearRamp {
+                param,
+                target: -30.25,
+                duration_frames: 960,
+            }
+        );
+        // Render the complete ramp and 4096 frames beyond the first wrap.
+        pcm.extend(take_samples(
+            &mut h,
+            16_000 - 2048 + 4096,
+            std::convert::identity,
+        ));
+        assert_eq!(h.worker.current_frame, 24_000 + 4096);
+        assert!(pcm[4096..16_000].iter().flatten().all(|x| x.abs() < 0.01));
+        assert!(pcm[16_000..].iter().flatten().any(|x| x.abs() > 1e-4));
+        send(&mut h, EngineCmd::Pause);
+        assert!(!h.worker.playing);
+        pcm
+    };
+
+    let reference = trace(local, false);
+    let replay = trace(loaded(&rebuilt), true);
+    assert_eq!(reference.len(), replay.len());
+    for (i, (a, b)) in reference.iter().zip(&replay).enumerate() {
+        assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "stereo frame {i}");
+    }
 }
 
 // ---------------------------------------------------------------- verification variations

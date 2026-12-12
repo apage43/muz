@@ -29,6 +29,8 @@ png = { workspace = true }
 rtrb = { workspace = true }
 rune = { workspace = true }
 serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
 sha2 = { workspace = true }
 toml = { workspace = true }
 wgpu = { workspace = true }
@@ -38,7 +40,6 @@ tooling = ["rune/tooling"]
 
 [dev-dependencies]
 muz-render = { workspace = true, features = ["testing"] }
-tempfile = { workspace = true }
 
 [[test]]
 name = "W_attach_desk"

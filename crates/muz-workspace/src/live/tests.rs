@@ -89,6 +89,7 @@ impl Fake {
                         dirty_plugins: BTreeSet::new(),
                     },
                     captured,
+                    refusal: None,
                 })
             })
             .unwrap();
@@ -144,6 +145,7 @@ fn pending_edit_crosses_death_once_with_the_acknowledged_position_and_controls()
         .clone();
     let late = worker.send(&pending);
     assert!(desk.fail(epoch(1), Fault::Exited("child exited".into())));
+    desk.abandon_swap(); // An interrupted parameter edit still needs replay.
     assert!(!desk.receive(late.clone(), now));
     let next = epoch(2);
     let mut replacement = Fake::new(next);
@@ -240,6 +242,7 @@ fn repeated_plugin_startup_failure_requires_explicit_repair() {
             Fault::Plugin { node: NODE, .. }
         ));
         assert!(desk.pending().is_none());
+        desk.abandon_swap(); // Initial startup has no previous program.
         if n == 1 {
             desk.restart(epoch(2), false, now).unwrap();
         }
@@ -287,7 +290,8 @@ fn a_dirty_editor_requires_acknowledging_the_last_safe_capture() {
     assert!(desk.receive(ack, now));
     assert!(desk.pending().is_none());
     let plugin = &fresh.active.as_ref().unwrap().plugins[&NODE];
-    assert!(plugin.dirty);
+    assert!(!plugin.dirty);
+    assert!(!desk.state().unwrap().plugins[&NODE].dirty);
     assert_eq!(plugin.capture.as_ref().unwrap().bytes, [1, 2, 3]);
 }
 
@@ -335,6 +339,7 @@ fn repaired_program_retries_never_boot_the_broken_graph() {
     desk.fail(epoch(1), Fault::LostSupervisor);
     let repair = desk.replace(epoch(2), 4, state(2), now).unwrap().stamp;
     assert!(desk.fail(epoch(2), Fault::Device("disconnected".into())));
+    desk.abandon_swap(); // Explicit replacement is a new bootstrap.
     assert_eq!(desk.state().unwrap().program, 1);
     let retry = desk.restart(epoch(3), false, now).unwrap();
     assert_eq!(retry.stamp.operation, repair.operation);
@@ -344,4 +349,158 @@ fn repaired_program_retries_never_boot_the_broken_graph() {
     assert!(desk.receive(ack, now));
     assert_eq!(desk.state().unwrap().program, 2);
     assert!(!desk.state().unwrap().position.playing);
+}
+
+fn refuse(worker: &mut Fake, cmd: &Command) -> Ack {
+    let current = worker.active.as_ref().unwrap();
+    let ack = worker
+        .fence
+        .dispatch(cmd, |_| {
+            Ok(Applied {
+                observation: Observation {
+                    installed: current.program,
+                    audible: None,
+                    position: current.position,
+                    dirty_plugins: BTreeSet::new(),
+                },
+                captured: None,
+                refusal: Some("unsupported".into()),
+            })
+        })
+        .unwrap();
+    let wire = serde_json::to_vec(&ack).unwrap();
+    serde_json::from_slice(&wire).unwrap()
+}
+
+#[test]
+fn refused_plugin_operations_are_ordered_and_preserve_prior_state() {
+    let now = Instant::now();
+    let (mut desk, mut worker) = ready(now);
+    let open = Action::Editor {
+        node: NODE,
+        open: true,
+    };
+    let cmd = desk.issue(3, open.clone(), now).unwrap().clone();
+    let denied = refuse(&mut worker, &cmd);
+    assert_eq!(
+        denied.result.as_ref().unwrap().refusal.as_deref(),
+        Some("unsupported")
+    );
+    assert_eq!(
+        worker.fence.dispatch(&cmd, |_| unreachable!()).unwrap(),
+        denied
+    );
+    assert!(desk.receive(denied, now));
+    assert!(desk.fault().is_none());
+    assert!(!desk.state().unwrap().plugins[&NODE].dirty);
+
+    let captured = worker.send(desk.issue(3, Action::Capture(NODE), now).unwrap());
+    assert!(desk.receive(captured, now));
+    let opened = worker.send(desk.issue(3, open, now).unwrap());
+    assert!(desk.receive(opened, now));
+    let close = Action::Editor {
+        node: NODE,
+        open: false,
+    };
+    let denied = refuse(&mut worker, desk.issue(3, close.clone(), now).unwrap());
+    assert!(desk.receive(denied, now));
+    assert_eq!(
+        desk.issue(3, Action::Capture(NODE), now),
+        Err(Refusal::UnsafeCapture)
+    );
+    let closed = worker.send(desk.issue(3, close, now).unwrap());
+    assert!(desk.receive(closed, now));
+    let before = desk.state().unwrap().plugins[&NODE].clone();
+    assert!(before.dirty && before.capture.is_some());
+    let denied = refuse(
+        &mut worker,
+        desk.issue(3, Action::Capture(NODE), now).unwrap(),
+    );
+    assert!(desk.receive(denied, now));
+    assert_eq!(desk.state().unwrap().plugins[&NODE], before);
+    let played = worker.send(desk.issue(3, Action::SetPlaying(true), now).unwrap());
+    assert!(desk.receive(played, now));
+}
+
+#[test]
+fn lost_editor_reply_is_uncertain_until_a_confirmed_restore() {
+    let now = Instant::now();
+    let (mut desk, _) = ready(now);
+    desk.issue(
+        3,
+        Action::Editor {
+            node: NODE,
+            open: true,
+        },
+        now,
+    )
+    .unwrap();
+    desk.fail(epoch(1), Fault::Timeout);
+    assert!(desk.state().unwrap().plugins[&NODE].dirty);
+    assert_eq!(desk.restart(epoch(2), false, now), Err(Refusal::Uncaptured));
+    desk.restart(epoch(2), true, now).unwrap();
+    assert!(desk.state().unwrap().plugins[&NODE].dirty);
+    desk.fail(epoch(2), Fault::Timeout);
+    assert!(desk.state().unwrap().plugins[&NODE].dirty);
+}
+
+#[test]
+fn a_refusal_cannot_mask_a_failed_transport_command() {
+    let now = Instant::now();
+    let (mut desk, mut worker) = ready(now);
+    let denied = refuse(
+        &mut worker,
+        desk.issue(3, Action::Seek(ScoreTick(1)), now).unwrap(),
+    );
+    assert_eq!(denied.result, Err(Fault::InvalidReply));
+    assert!(desk.receive(denied, now));
+    assert_eq!(desk.fault().unwrap().reason, Fault::InvalidReply);
+}
+
+#[test]
+fn a_natural_stop_releases_both_capture_guards_without_rewriting_the_last_reply() {
+    let now = Instant::now();
+    let (mut desk, mut worker) = ready(now);
+    let cmd = desk
+        .issue(3, Action::SetPlaying(true), now)
+        .unwrap()
+        .clone();
+    let played = worker.send(&cmd);
+    let mut progress = Progress {
+        epoch: epoch(1),
+        through: cmd.stamp.sequence,
+        serial: 1,
+        observation: played.result.as_ref().unwrap().observation.clone(),
+    };
+    assert!(desk.receive(played.clone(), now));
+    worker.active.as_mut().unwrap().position.playing = false;
+    progress.observation.position.playing = false;
+    assert!(desk.observe(progress.clone(), now));
+    let capture = desk.issue(3, Action::Capture(NODE), now).unwrap();
+    let mut stale = progress.clone();
+    stale.through -= 1;
+    worker.fence.observe_progress(&stale);
+    assert_eq!(
+        worker.fence.dispatch(capture, |_| unreachable!()),
+        Err(Refusal::UnsafeCapture)
+    );
+    worker.fence.observe_progress(&progress);
+    assert_eq!(worker.send(&cmd), played);
+    let captured = worker.send(capture);
+    assert!(desk.receive(captured, now));
+}
+
+#[test]
+fn abandoning_a_swap_restarts_the_document_that_remained_visible() {
+    let now = Instant::now();
+    let (mut desk, _) = ready(now);
+    desk.issue(4, install(2), now).unwrap();
+    desk.fail(epoch(1), Fault::Timeout);
+    desk.abandon_swap();
+    let mut replacement = Fake::new(epoch(2));
+    let restored = replacement.send(desk.restart(epoch(2), false, now).unwrap());
+    assert!(desk.receive(restored, now));
+    assert!(desk.pending().is_none());
+    assert_eq!(desk.state().unwrap().program, 1);
+    assert_eq!(desk.revision(), 3);
 }

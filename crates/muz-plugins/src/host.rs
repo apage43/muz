@@ -170,6 +170,7 @@ pub enum HostError {
     InvalidValue(ParamIdx),
     StateUnsupported,
     StateFailed,
+    PendingParamEdits,
     /// A VST2 `.fxp`/`.fxb` preset, which neither format can load.
     LegacyPresetState,
     Editor(EditorError),
@@ -224,6 +225,9 @@ impl std::fmt::Display for HostError {
             Self::InvalidValue(idx) => write!(f, "non-finite value for parameter {}", idx.0),
             Self::StateUnsupported => f.write_str("plugin does not support state persistence"),
             Self::StateFailed => f.write_str("could not save or load plugin state"),
+            Self::PendingParamEdits => f.write_str(
+                "plugin edits have not reached the processor yet. Play briefly, stop and retry",
+            ),
             Self::LegacyPresetState => {
                 f.write_str("legacy VST2 `.fxp`/`.fxb` presets are not supported")
             }
@@ -877,6 +881,10 @@ pub trait PluginController {
     /// Whether a processor returned by `activate` is still alive.
     fn processor_attached(&self) -> bool;
     fn deactivate(&mut self) -> Result<(), HostError>;
+    /// Returns and clears an explicit state-change notification.
+    fn take_state_dirty(&self) -> bool {
+        false
+    }
     fn save_state(&mut self) -> Result<Vec<u8>, HostError>;
     fn load_state(&mut self, state: &[u8]) -> Result<(), HostError>;
     fn open_editor(&mut self, parent: ParentWindowHandle)
@@ -1352,7 +1360,7 @@ impl MainThreadHost {
         let mut guard = cell.lock();
         let from_frames = cell.latency_frames.load(Ordering::Acquire);
         // Dropping the processor detaches it, which `deactivate` requires.
-        drop(guard.processor().take());
+        drop(guard.active().processor.take());
         slot.controller.deactivate()?;
         slot.active = false;
         let activation = slot.controller.activate(config)?;
@@ -1361,7 +1369,7 @@ impl MainThreadHost {
         cell.latency_frames.store(to_frames, Ordering::Release);
         cell.bend_by_expression
             .store(activation.bend_by_expression, Ordering::Release);
-        *guard.processor() = Some(activation.processor);
+        guard.active().processor = Some(activation.processor);
         drop(guard);
         Ok(PluginRestart {
             handle,
@@ -1489,6 +1497,78 @@ impl MainThreadHost {
         Ok(())
     }
 
+    /// Capture a stopped live instance. Its state now takes precedence over
+    /// authored startup parameters on every seek and reactivation.
+    pub fn capture_live_state(&mut self, handle: PluginHandle) -> Result<Vec<u8>, HostError> {
+        self.change_live_state(handle, |controller| controller.save_state())
+    }
+
+    /// Install the last successful capture in a stopped replacement graph.
+    pub fn restore_live_state(
+        &mut self,
+        handle: PluginHandle,
+        state: &[u8],
+    ) -> Result<(), HostError> {
+        self.change_live_state(handle, |controller| controller.load_state(state))
+    }
+
+    fn change_live_state<T>(
+        &mut self,
+        handle: PluginHandle,
+        change: impl FnOnce(&mut dyn PluginController) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let slot = self.slot(handle)?;
+        let cell = slot
+            .kernel
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .filter(|_| slot.active)
+            .ok_or(HostError::NotActive)?;
+        let mut guard = cell.lock();
+        // A VST3 editor may have changed only its controller while stopped.
+        // A capture at this point would save the old audio component.
+        if slot
+            .to_audio
+            .as_ref()
+            .is_some_and(|q| q.slots() != PARAM_QUEUE_CAPACITY)
+        {
+            return Err(HostError::PendingParamEdits);
+        }
+        let result = change(&mut *slot.controller)?;
+        slot.settings.initial.clear();
+        let active = guard.active();
+        active.initial = Box::default();
+        active.new_values = slot.controller.current_values();
+        Ok(result)
+    }
+
+    /// Open an editor without a parent in a different process. Closing
+    /// stays idempotent if the user already closed the native window.
+    pub fn set_floating_editor(
+        &mut self,
+        handle: PluginHandle,
+        open: bool,
+    ) -> Result<(), HostError> {
+        let slot = self.slot(handle)?;
+        if !open {
+            slot.editor = None;
+        } else if slot.editor.is_none() {
+            slot.editor = Some(PluginEditorSession::floating(&mut *slot.controller)?);
+        }
+        Ok(())
+    }
+
+    pub fn editor_open(&mut self, handle: PluginHandle) -> Result<bool, HostError> {
+        Ok(self.slot(handle)?.editor.is_some())
+    }
+
+    /// Include edits queued by a controller's idle callback. Processor
+    /// output alone can include read-only meters and automation feedback.
+    pub fn take_state_dirty(&mut self, handle: PluginHandle) -> Result<bool, HostError> {
+        let slot = self.slot(handle)?;
+        Ok(slot.controller.take_state_dirty() || !slot.ui_edits.is_empty())
+    }
+
     pub fn open_editor(
         &mut self,
         handle: PluginHandle,
@@ -1540,7 +1620,9 @@ impl MainThreadHost {
                     ui_edits.push(event);
                 }
             });
-            if let Some(rect) = editor.as_mut().and_then(PluginEditorSession::pump) {
+            if editor.as_mut().is_some_and(PluginEditorSession::closed) {
+                *editor = None;
+            } else if let Some(rect) = editor.as_mut().and_then(PluginEditorSession::pump) {
                 resized.push((handle, rect));
             }
         }
@@ -2375,13 +2457,21 @@ pub struct PluginRestart {
 /// ever tries to take `busy`; the main thread waits for it.
 pub(crate) struct ProcessorCell {
     busy: AtomicBool,
-    processor: UnsafeCell<Option<Box<dyn PluginProcessor>>>,
+    active: UnsafeCell<ActiveProcessor>,
     latency_frames: AtomicU32,
     bend_by_expression: AtomicBool,
 }
 
-// SAFETY: `processor` is only reached through a `CellGuard`, which holds
-// `busy`, so at most one thread touches it at a time; the processor is `Send`.
+struct ActiveProcessor {
+    processor: Option<Box<dyn PluginProcessor>>,
+    /// Native setup values to replay on reset until a live capture supersedes them.
+    initial: Box<[(ParamIdx, f64)]>,
+    /// Ramp origins after live state I/O. Only the loader replaces this storage.
+    new_values: Vec<(ParamIdx, f32)>,
+}
+
+// SAFETY: `active` is only reached through a `CellGuard`, which holds
+// `busy`, so at most one thread touches it at a time; its contents are `Send`.
 unsafe impl Sync for ProcessorCell {}
 
 struct CellGuard<'a>(&'a ProcessorCell);
@@ -2390,7 +2480,11 @@ impl ProcessorCell {
     fn new(activation: Activation) -> Self {
         Self {
             busy: AtomicBool::new(false),
-            processor: UnsafeCell::new(Some(activation.processor)),
+            active: UnsafeCell::new(ActiveProcessor {
+                processor: Some(activation.processor),
+                initial: Box::default(),
+                new_values: Vec::new(),
+            }),
             latency_frames: AtomicU32::new(activation.latency_frames),
             bend_by_expression: AtomicBool::new(activation.bend_by_expression),
         }
@@ -2415,9 +2509,9 @@ impl ProcessorCell {
 }
 
 impl CellGuard<'_> {
-    fn processor(&mut self) -> &mut Option<Box<dyn PluginProcessor>> {
+    fn active(&mut self) -> &mut ActiveProcessor {
         // SAFETY: the guard holds `busy`, and the borrow is tied to the guard.
-        unsafe { &mut *self.0.processor.get() }
+        unsafe { &mut *self.0.active.get() }
     }
 }
 
@@ -2439,8 +2533,6 @@ pub struct HostedPluginKernel {
     params_in: Consumer<ParamEvent>,
     params_out: Producer<ParamEvent>,
     translator: Translator,
-    /// `(parameter, plugin-native value)`.
-    initial: Box<[(ParamIdx, f64)]>,
     apply_initial: bool,
     meters: Box<[MeterSpan]>,
     /// The controller's restart request flag.
@@ -2472,7 +2564,6 @@ impl HostedPluginKernel {
             params_in,
             params_out,
             translator,
-            initial: Box::default(),
             apply_initial: false,
             meters: Box::default(),
             restart: None,
@@ -2495,7 +2586,7 @@ impl HostedPluginKernel {
     }
 
     fn set_initial(&mut self, values: Box<[(ParamIdx, f64)]>) {
-        self.initial = values;
+        self.cell.lock().active().initial = values;
         self.apply_initial = true;
     }
 
@@ -2649,10 +2740,10 @@ impl AudioKernel for HostedPluginKernel {
     fn reset(&mut self, sample_rate: u32) {
         self.rate_matches = sample_rate == self.config.sample_rate;
         self.translator.reset();
-        self.apply_initial = !self.initial.is_empty();
+        self.apply_initial = true;
         // A processor being swapped in is fresh already.
         if let Some(mut guard) = self.cell.try_lock()
-            && let Some(processor) = guard.processor()
+            && let Some(processor) = guard.active().processor.as_mut()
         {
             processor.reset();
         }
@@ -2698,7 +2789,8 @@ impl HostedPluginKernel {
             return;
         };
         let bend_by_expression = self.cell.bend_by_expression.load(Ordering::Acquire);
-        let Some(processor) = guard.processor().as_mut() else {
+        let active = guard.active();
+        let Some(processor) = active.processor.as_mut() else {
             silence(audio);
             return;
         };
@@ -2707,9 +2799,13 @@ impl HostedPluginKernel {
         translator.performance.bend_by_expression = bend_by_expression;
         translator.events.clear();
         translator.release_controls();
+        if !active.new_values.is_empty() {
+            translator.set_current(&active.new_values);
+            active.new_values.clear();
+        }
         if self.apply_initial {
             self.apply_initial = false;
-            for &(param, value) in &self.initial {
+            for &(param, value) in &active.initial {
                 translator.set_native(0, param, value);
             }
         }

@@ -87,7 +87,14 @@ fn valid_reply<E>(cmd: &Command<E>, applied: &Applied) -> bool {
         );
     valid_observation(program, obs)
         && (!paused || !obs.position.playing)
-        && matches!(cmd.action, Action::Capture(_)) == applied.captured.is_some()
+        && match &applied.refusal {
+            None => matches!(cmd.action, Action::Capture(_)) == applied.captured.is_some(),
+            Some(reason) => {
+                matches!(cmd.action, Action::Editor { .. } | Action::Capture(_))
+                    && !reason.trim().is_empty()
+                    && applied.captured.is_none()
+            }
+        }
 }
 
 /// Single ordered connection. One cached result suffices because the sender
@@ -95,15 +102,37 @@ fn valid_reply<E>(cmd: &Command<E>, applied: &Applied) -> bool {
 pub struct WorkerFence<E = ()> {
     epoch: Epoch,
     last: Option<(Command<E>, Ack)>,
+    playing: bool,
     plugins: BTreeSet<NodeId>,
     editors: BTreeSet<NodeId>,
 }
 
 impl<E: Clone + PartialEq> WorkerFence<E> {
+    /// Native close notifications may only remove previously opened windows.
+    pub fn retain_editors(&mut self, open: &BTreeSet<NodeId>) {
+        self.editors.retain(|node| open.contains(node));
+    }
+
+    /// A piece can end after the latest command. Keep the cached reply
+    /// immutable for retransmission, but let a matching local heartbeat
+    /// release the transport guard for the next stopped-state capture.
+    pub fn observe_progress(&mut self, progress: &Progress) {
+        if let Some((command, ack)) = &self.last
+            && let Ok(applied) = &ack.result
+            && self.epoch == progress.epoch
+            && command.stamp.sequence == progress.through
+            && valid_observation(applied.observation.installed, &progress.observation)
+            && !progress.observation.position.playing
+        {
+            self.playing = false;
+        }
+    }
+
     pub fn new(epoch: Epoch) -> Self {
         Self {
             epoch,
             last: None,
+            playing: false,
             plugins: BTreeSet::new(),
             editors: BTreeSet::new(),
         }
@@ -133,7 +162,7 @@ impl<E: Clone + PartialEq> WorkerFence<E> {
                 return Err(Refusal::Stopped);
             }
             if let Action::Capture(node) = &command.action
-                && (applied.observation.position.playing || self.editors.contains(node))
+                && (self.playing || self.editors.contains(node))
             {
                 return Err(Refusal::UnsafeCapture);
             }
@@ -160,7 +189,10 @@ impl<E: Clone + PartialEq> WorkerFence<E> {
                 Err(Fault::InvalidReply)
             }
         });
-        if result.is_ok() {
+        if let Ok(applied) = &result {
+            self.playing = applied.observation.position.playing;
+        }
+        if result.as_ref().is_ok_and(|a| a.refusal.is_none()) {
             match &command.action {
                 Action::Install { state, .. } | Action::Restore(state) => {
                     self.plugins = state.plugins.keys().copied().collect();
@@ -209,6 +241,11 @@ pub struct Supervisor<E = ()> {
 }
 
 impl<E> Supervisor<E> {
+    /// Native close notifications may only remove previously opened windows.
+    pub fn retain_editors(&mut self, open: &BTreeSet<NodeId>) {
+        self.editors.retain(|node| open.contains(node));
+    }
+
     pub fn new(epoch: Epoch, timeout: Duration, now: Instant) -> Self {
         Self {
             epoch,
@@ -278,16 +315,14 @@ impl<E> Supervisor<E> {
         };
         validate(self.program(), self.revision, stamp, &action)?;
         if let Action::Capture(node) | Action::Editor { node, .. } = &action {
-            let state = self.current.as_mut().ok_or(Refusal::Program)?;
-            let plugin = state.plugins.get_mut(node).ok_or(Refusal::Program)?;
+            let state = self.state().ok_or(Refusal::Program)?;
+            if !state.plugins.contains_key(node) {
+                return Err(Refusal::Program);
+            }
             if matches!(action, Action::Capture(_))
                 && (state.position.playing || self.editors.contains(node))
             {
                 return Err(Refusal::UnsafeCapture);
-            }
-            // An editor can mutate opaque state before the open reply arrives.
-            if matches!(action, Action::Editor { open: true, .. }) {
-                plugin.dirty = true;
             }
         }
         self.operation = stamp.operation;
@@ -326,6 +361,7 @@ impl<E> Supervisor<E> {
         self.since = now;
         let restoring = matches!(cmd.action, Action::Restore(_));
         match cmd.action {
+            _ if reply.refusal.is_some() => {}
             Action::Install { state, .. } | Action::Restore(state) => {
                 self.current = Some(state);
                 self.editors.clear();
@@ -333,6 +369,7 @@ impl<E> Supervisor<E> {
             Action::Shutdown => self.closed = true,
             Action::Editor { node, open } => {
                 if open {
+                    self.mark_dirty(node);
                     self.editors.insert(node);
                 } else {
                     self.editors.remove(&node);
@@ -356,14 +393,18 @@ impl<E> Supervisor<E> {
         true
     }
 
+    fn mark_dirty(&mut self, node: NodeId) {
+        if let Some(plugin) = self.current.as_mut().and_then(|s| s.plugins.get_mut(&node)) {
+            plugin.dirty = true;
+        }
+    }
+
     fn record(&mut self, observation: Observation) {
         let s = self.current.as_mut().expect("installed");
         s.position = observation.position;
         self.audible = observation.audible;
         for node in observation.dirty_plugins {
-            if let Some(plugin) = s.plugins.get_mut(&node) {
-                plugin.dirty = true;
-            }
+            self.mark_dirty(node);
         }
     }
 
@@ -418,6 +459,8 @@ impl<E> Supervisor<E> {
         self.failures = self.failures.saturating_add(1);
         if let Some(mut command) = self.pending.take() {
             match &mut command.action {
+                // A lost open reply leaves the editor's side effects unknown.
+                Action::Editor { node, open: true } => self.mark_dirty(*node),
                 Action::Restore(_) => {} // Keep the original interrupted edit.
                 Action::SetPlaying(_)
                 | Action::Effect(_)
@@ -436,6 +479,17 @@ impl<E> Supervisor<E> {
         }
         self.editors.clear();
         true
+    }
+
+    /// The desk abandoned an in-flight source swap. Restart the last
+    /// acknowledged score without replaying a graph the UI no longer owns.
+    /// Initial startup and explicit replacement have no previous program.
+    pub fn abandon_swap(&mut self) {
+        if self.retry.as_ref().is_some_and(|cmd| {
+            cmd.stamp.expected_program.is_some() && matches!(cmd.action, Action::Install { .. })
+        }) {
+            self.retry = None;
+        }
     }
 
     fn reconnect(&mut self, epoch: Epoch, now: Instant) -> Result<(), Refusal> {
@@ -486,7 +540,14 @@ impl<E> Supervisor<E> {
             load.stamp.epoch = epoch;
             load
         } else {
-            let state = self.current.as_ref().expect("installed");
+            // Consent applies only to the clone being restored. Until the
+            // worker acknowledges it, the last live state remains unchanged.
+            let mut state = self.current.clone().expect("installed");
+            if allow_uncaptured {
+                for plugin in state.plugins.values_mut() {
+                    plugin.dirty = false;
+                }
+            }
             Command {
                 stamp: Stamp {
                     epoch,
@@ -495,7 +556,7 @@ impl<E> Supervisor<E> {
                     revision: self.revision,
                     expected_program: None,
                 },
-                action: Action::Restore(state.clone()),
+                action: Action::Restore(state),
             }
         };
         Ok(self.pending.insert(command))

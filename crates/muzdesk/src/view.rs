@@ -10,6 +10,8 @@
 //! - Persistent `28px` status bar ALWAYS visible at the bottom of the window.
 //! - Every panel strictly clipped to its own rect so zero overflow is possible.
 
+pub(crate) mod recovery;
+
 use crate::collab_view::collab_rail;
 use crate::keys;
 use crate::lanes_view::arrangement_panel;
@@ -601,6 +603,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         &s.document.topology.piece_name,
     );
     let piece_label = match &loading_summary {
+        Some((lbl, _)) if s.recovery.status.defers_source() => format!("Waiting to load {lbl}…"),
         Some((lbl, _)) if s.loading_piece_label.is_some() => format!("Compiling {lbl}…"),
         Some((lbl, _)) => format!("Loading {lbl}…"),
         None if is_initial_scan => "Scanning library…".to_owned(),
@@ -1389,9 +1392,9 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
 
     let engine_btn = compact_toggle(
         "status-engine-btn",
-        "Engine ▾",
+        recovery::button_label(s),
         s.shell.show_engine_popover,
-        "Engine options: Playback source (Auto / Live / Bounce), Auto-reload, Perfect seek, and daemon controls",
+        "Engine options, recovery, plugin capture, playback source and daemon controls",
     )
     .h(20.0)
     .px(7.0)
@@ -1579,7 +1582,7 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                 .gap(if narrow { 6.0 } else { 9.0 })
                 .children(silent_status)
                 .children(rev_label)
-                .child(cpu_readout)
+                .children((!s.recovery.status.stopped()).then_some(cpu_readout))
                 .children(bounce_badge)
                 .child(engine_btn)
                 .child(gates_badge)
@@ -1738,6 +1741,10 @@ fn engine_popover(s: &DeskState, l: &DeskLayout) -> El {
                     st.shell.show_engine_popover = false
                 })
                 .pin(None, Some(12.0), Some(l.status_h + 6.0), None)
+                .max_h((l.vh - l.status_h - 18.0).max(180.0))
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
                 .w(340.0)
                 .padding(12.0)
                 .gap(10.0)
@@ -1757,6 +1764,7 @@ fn engine_popover(s: &DeskState, l: &DeskLayout) -> El {
                             ),
                         ),
                 )
+                .children(recovery::panel(s))
                 .child(source_row)
                 .child(el().w_full().h(1.0).fill(theme::line()))
                 .child(auto_reload_row)
@@ -1775,7 +1783,17 @@ fn engine_popover(s: &DeskState, l: &DeskLayout) -> El {
                     )
                     .key("engine-document"),
                 )
-                .child(meta_text(s.output_summary(), theme::text()).key("engine-output"))
+                .child(
+                    meta_text(
+                        if s.recovery.status.stopped() {
+                            "Output offline".to_string()
+                        } else {
+                            s.output_summary()
+                        },
+                        theme::text(),
+                    )
+                    .key("engine-output"),
+                )
                 .children(s.abx.pair_summary().map(|msg| {
                     meta_text(&msg, theme::dim())
                         .key("engine-pair")

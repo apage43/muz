@@ -394,15 +394,18 @@ fn telemetry_has_one_writer_and_readers_see_liveness() -> Result<()> {
     assert!(TelemetryShmWriter::try_acquire(&path)?.is_none());
     assert!(!publish_idle_if_unowned(&path)?);
     let reader = TelemetryShmReader::open(&path)?;
-    desk.publish(&playing_frame(64));
+    desk.publish(&ShmTelemetrySnapshot {
+        generation: 37,
+        ..playing_frame(64)
+    });
     assert!(
-        matches!(reader.read()?, TelemetryRead::Live(s) if s.current_frame == 64 && s.playing == 1)
+        matches!(reader.read()?, TelemetryRead::Live(s) if s.generation == 37 && s.current_frame == 64 && s.playing == 1)
     );
     drop(desk);
     // A writer that goes away publishes a final idle frame.
     eventually(|| {
         Ok(matches!(reader.read()?, TelemetryRead::Idle(s)
-            if (s.current_frame, s.master_peak_l, s.strip_peak_l[0]) == (64, 0.0, 0.0)))
+            if (s.generation, s.current_frame, s.master_peak_l, s.strip_peak_l[0]) == (0, 64, 0.0, 0.0)))
     })?;
     // A writer that died mid-run leaves "playing" behind: reported as stale, not live.
     write_without_lock(&path, playing_frame(128))?;

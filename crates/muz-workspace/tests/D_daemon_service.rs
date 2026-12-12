@@ -10,12 +10,14 @@ use muz_workspace::{
     ClientConfig, ClientError, DaemonHandle, DaemonServer, ErrorCode, Fallback, Session,
     SupervisedWorkerPool, TelemetryRead, TelemetryShmWriter,
     client::{Fenced, probe, read_telemetry},
-    compute_mz_tree_digest, generate_ulid, telemetry_shm_path,
+    compute_mz_tree_digest, generate_ulid,
+    live_process::{LiveProcess, worker_channel},
+    telemetry_shm_path,
     worker::{run_job, worker_main_with},
 };
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::{
         fs::{FileExt, FileTypeExt},
         net::{UnixListener, UnixStream},
@@ -32,6 +34,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--fault-worker") => return fault_worker(),
+        Some("live-engine") => return echo_engine().unwrap(),
+        Some("--embedded-handoff") => return embedded_handoff().unwrap(),
         Some("--lease-holder") => {
             if let Err(e) = lease_holder(Path::new(&args[1]), Path::new(&args[2])) {
                 eprintln!("{e:#}");
@@ -44,6 +48,12 @@ fn main() {
     let filter = args.iter().find(|a| !a.starts_with('-'));
     type Test = (&'static str, fn() -> Result<()>);
     let tests: &[Test] = &[
+        ("D_live_detached_shutdown_and_crash", detached_live),
+        ("D_live_attached_transport_and_daemon_death", attached_live),
+        (
+            "D_live_embedded_listener_handoff",
+            embedded_listener_handoff,
+        ),
         (
             "D_daemon_two_clients_contend_for_the_edit_lease",
             two_clients_contend_for_the_edit_lease,
@@ -568,5 +578,179 @@ fn disconnect_during_a_job_releases_the_lease_at_once() -> Result<()> {
         started.elapsed()
     );
     Session::connect(&f.root, f.config())?.acquire_edit_lease()?;
+    Ok(())
+}
+
+// A synthetic engine. Write a frame immediately, print unrelated plugin-like
+// stdout, then obey one command or deliberately stop reading the socket.
+fn echo_engine() -> Result<()> {
+    let (epoch, mut channel) = worker_channel()?;
+    println!("unrelated plugin output");
+    channel.write_all(&epoch.generation.to_le_bytes())?;
+    let mut command = [0];
+    channel.read_exact(&mut command)?;
+    if command == [0] {
+        std::process::exit(9);
+    }
+    channel.write_all(&std::process::id().to_le_bytes())?;
+    thread::sleep(Duration::from_secs(30));
+    Ok(())
+}
+
+fn live_command(worker: &LiveProcess, command: u8) -> Result<UnixStream> {
+    let mut channel = worker.stream().try_clone()?;
+    channel.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut generation = [0; 8];
+    channel.read_exact(&mut generation)?;
+    assert_eq!(u64::from_le_bytes(generation), worker.epoch().generation);
+    channel.write_all(&[command])?;
+    Ok(channel)
+}
+
+fn hang_and_stop(mut worker: LiveProcess) -> Result<()> {
+    let mut channel = live_command(&worker, 1)?;
+    let mut pid = [0; 4];
+    channel.read_exact(&mut pid)?;
+    let pid = u32::from_le_bytes(pid) as libc::pid_t;
+    let start = Instant::now();
+    worker.shutdown();
+    worker.shutdown();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(channel.read(&mut [0])?, 0);
+    wait_until("live worker reaped", || {
+        // SAFETY: signal zero only checks whether this process still exists.
+        unsafe {
+            libc::kill(pid, 0) == -1
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        }
+    })
+}
+
+fn detached_live() -> Result<()> {
+    let host = std::env::current_exe()?;
+    let worker = LiveProcess::start(None, &host)?;
+    let mut channel = live_command(&worker, 0)?;
+    assert_eq!(channel.read(&mut [0])?, 0);
+    let next = LiveProcess::start(None, &host)?;
+    assert_ne!(worker.epoch().generation, next.epoch().generation);
+    hang_and_stop(next)?;
+    ensure!(LiveProcess::start(None, Path::new("/bin/false")).is_err());
+    Ok(())
+}
+
+fn attached_live() -> Result<()> {
+    let f = fixture()?;
+    // Give the real daemon an isolated sibling without duplicating build
+    // artifacts or providing any client-side executable override.
+    let binary = Path::new(env!("CARGO_BIN_EXE_mz-daemon"));
+    let dir = tempfile::tempdir_in(binary.parent().unwrap())?;
+    let daemon = dir.path().join("mz-daemon");
+    fs::hard_link(binary, &daemon)?;
+    std::os::unix::fs::symlink(std::env::current_exe()?, dir.path().join("mz"))?;
+    let mut server = Reaper(Command::new(&daemon).arg(&f.root).arg(&f.socket).spawn()?);
+    wait_until("live daemon", || {
+        probe(&f.socket, Duration::from_secs(1))
+            .ok()
+            .flatten()
+            .is_some()
+    })?;
+    let connect = || Session::connect(&f.root, f.config());
+    let mut stale = connect()?;
+    let lease = stale.acquire_transport_lease()?;
+    expect_code(
+        stale.request(&DaemonRequest::LaunchLive {
+            client_id: stale.client_id(),
+            lease_epoch: lease.epoch + 1,
+        }),
+        ErrorCode::StaleLeaseEpoch,
+    )?;
+    let mut owner = connect()?;
+    wait_until("stale lease released", || {
+        owner.acquire_transport_lease().is_ok()
+    })?;
+    let id = owner.client_id();
+    let worker = LiveProcess::start(Some(owner), Path::new("/bin/false"))?;
+    assert_eq!(worker.epoch().client_id, id);
+    let mut contender = connect()?;
+    expect_code(contender.acquire_transport_lease(), ErrorCode::LeaseHeld)?;
+    hang_and_stop(worker)?;
+    wait_until("live lease released", || {
+        contender.acquire_transport_lease().is_ok()
+    })?;
+    let worker = LiveProcess::start(Some(contender), Path::new("/bin/false"))?;
+    let mut channel = live_command(&worker, 1)?;
+    channel.read_exact(&mut [0; 4])?;
+    server.0.kill()?;
+    server.0.wait()?;
+    #[cfg(target_os = "linux")]
+    assert_eq!(channel.read(&mut [0])?, 0, "worker survived daemon death");
+    Ok(())
+}
+
+fn embedded_listener_handoff() -> Result<()> {
+    // This process is both the embedded server and its trusted sibling.
+    let test = std::env::current_exe()?;
+    let bin = tempfile::tempdir_in(test.parent().unwrap())?;
+    let host = bin.path().join("mz");
+    fs::hard_link(test, &host)?;
+    ensure!(
+        Command::new(host)
+            .arg("--embedded-handoff")
+            .status()?
+            .success()
+    );
+    Ok(())
+}
+
+fn embedded_handoff() -> Result<()> {
+    for background in [false, true] {
+        let f = fixture()?;
+        let pool = SupervisedWorkerPool::new("/bin/false", vec![], Duration::from_secs(1));
+        let server = DaemonServer::bind(&f.root, &f.socket, pool)?;
+        let (direct, handle) = if background {
+            (None, Some(server.spawn()?))
+        } else {
+            (Some(server), None)
+        };
+        let connect = || -> Result<Session> {
+            if let Some(server) = &direct {
+                // A direct server needs one explicit accept for each Hello.
+                thread::scope(|scope| {
+                    let session = scope.spawn(|| Session::connect(&f.root, f.config()));
+                    server.serve_connection()?;
+                    Ok(session.join().unwrap()?)
+                })
+            } else {
+                Ok(Session::connect(&f.root, f.config())?)
+            }
+        };
+        let mut old = connect()?;
+        old.acquire_edit_lease()?;
+        let change = f.param_change(0)?;
+        let worker = LiveProcess::start(Some(connect()?), Path::new("/bin/false"))?;
+        let mut stream = live_command(&worker, 1)?;
+        let mut pid = [0; 4];
+        stream.read_exact(&mut pid)?;
+        let pid = u32::from_le_bytes(pid) as libc::pid_t;
+
+        drop((direct, handle));
+        // The old engine must already have been reaped before a new listener
+        // can grant transport. Neither old client has closed its socket.
+        // SAFETY: signal zero checks existence without delivering a signal.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        assert_eq!(stream.read(&mut [0])?, 0);
+        let replacement = f.daemon()?;
+        let mut current = Session::connect(&f.root, f.config())?;
+        current.acquire_edit_lease()?;
+        current.acquire_transport_lease()?;
+        expect_code(old.acquire_transport_lease(), ErrorCode::ShuttingDown)?;
+        expect_code(old.stage_change(&change), ErrorCode::ShuttingDown)?;
+        assert_eq!(
+            replacement.lease_holders(),
+            (Some(current.client_id()), Some(current.client_id()))
+        );
+        assert_eq!(current.stage_change(&change)?, Fenced::Applied(()));
+    }
     Ok(())
 }

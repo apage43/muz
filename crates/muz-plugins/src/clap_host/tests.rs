@@ -656,6 +656,17 @@ fn editor_contract_embeds_resizes_and_destroys() {
     host.close_editor(handle).unwrap();
     assert_eq!(take_log(), ["gui.hide", "gui.destroy"]);
 
+    // No display handle, no embed and no transient-parent request.
+    host.open_editor(handle, ParentWindowHandle::Standalone)
+        .unwrap();
+    assert_eq!(take_log(), ["gui.create \"\" floating=true", "gui.show"]);
+    // SAFETY: the fake plugin owns this host until unloading below.
+    unsafe { host_gui_closed(&instance.shared.host, true) };
+    host.idle().unwrap();
+    assert!(!host.editor_open(handle).unwrap());
+    host.set_floating_editor(handle, false).unwrap();
+    assert_eq!(take_log(), ["gui.destroy"]);
+
     host.open_editor(handle, ParentWindowHandle::WaylandSurface(9))
         .unwrap();
     assert_eq!(

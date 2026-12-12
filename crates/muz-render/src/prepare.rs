@@ -12,9 +12,9 @@ use muz_plugins::vocal_runner::{
     synthesize_vocals_cached_or_preview_for_piece, synthesize_vocals_for_piece,
 };
 use muz_plugins::{
-    ActivationConfig, IsolatedPluginKernel, MainThreadHost, PluginController, PluginHandle,
-    PluginHealth, RenderMode, VocalAudioBuffer, VocalPlaybackKernel, locate_device_plugin,
-    plugin_input_fingerprint, resolve_external_automations,
+    ActivationConfig, HostError, IsolatedPluginKernel, MainThreadHost, PluginController,
+    PluginHandle, PluginHealth, RenderMode, VocalAudioBuffer, VocalPlaybackKernel,
+    locate_device_plugin, plugin_input_fingerprint, resolve_external_automations,
 };
 use muz_proto::VocalSynthRequest;
 use muz_rt::{AudioBlock, AudioKernel};
@@ -938,6 +938,7 @@ impl PreparedRender {
             spine: self.topology.spine.clone(),
             paths,
             session: self.plugins,
+            dirty: BTreeSet::new(),
             sample_rate: self.sample_rate,
         };
         (
@@ -1003,6 +1004,7 @@ pub struct LiveRender {
 /// checked, so this stays on the thread that prepared it; drop it only after
 /// the executor holding the plugins' kernels.
 pub struct LivePlugins {
+    dirty: BTreeSet<NodeId>,
     session: PluginSession,
     spine: FormSpine,
     paths: BTreeMap<NodeId, String>,
@@ -1012,6 +1014,71 @@ pub struct LivePlugins {
 impl LivePlugins {
     pub fn is_empty(&self) -> bool {
         self.session.handles.is_empty()
+    }
+
+    fn handle(&self, node: NodeId) -> Result<PluginHandle, HostError> {
+        self.session
+            .handles
+            .get(&node)
+            .copied()
+            .ok_or(HostError::UnknownHandle)
+    }
+
+    /// Service UI callbacks on the same thread that owns the controllers.
+    pub fn idle(&mut self) -> Result<&BTreeSet<NodeId>, HostError> {
+        self.session.host.idle()?;
+        for (&node, &handle) in &self.session.handles {
+            if self.session.host.take_state_dirty(handle)? {
+                self.dirty.insert(node);
+            }
+            self.session.host.drain_output_params(handle, |_| {})?;
+        }
+        Ok(&self.dirty)
+    }
+
+    /// Reconcile windows closed from the plugin UI as well as by Desk.
+    pub fn open_editors(&mut self) -> Result<BTreeSet<NodeId>, HostError> {
+        let mut open = BTreeSet::new();
+        for (&node, &handle) in &self.session.handles {
+            if self.session.host.editor_open(handle)? {
+                open.insert(node);
+            }
+        }
+        Ok(open)
+    }
+
+    pub fn editor(&mut self, node: NodeId, open: bool) -> Result<(), HostError> {
+        let handle = self.handle(node)?;
+        self.session.host.set_floating_editor(handle, open)?;
+        if open {
+            self.dirty.insert(node);
+        }
+        Ok(())
+    }
+
+    fn closed_handle(&mut self, node: NodeId) -> Result<PluginHandle, HostError> {
+        let handle = self.handle(node)?;
+        if self.session.host.editor_open(handle)? {
+            return Err(HostError::EditorAlreadyOpen);
+        }
+        self.idle()?;
+        Ok(handle)
+    }
+
+    /// The block loop must stay quiescent throughout this call.
+    pub fn capture(&mut self, node: NodeId) -> Result<Vec<u8>, HostError> {
+        let handle = self.closed_handle(node)?;
+        let bytes = self.session.host.capture_live_state(handle)?;
+        self.dirty.remove(&node);
+        Ok(bytes)
+    }
+
+    /// Restore a complete capture on a stopped graph before resuming it.
+    pub fn restore(&mut self, node: NodeId, bytes: &[u8]) -> Result<(), HostError> {
+        let handle = self.closed_handle(node)?;
+        self.session.host.restore_live_state(handle, bytes)?;
+        self.dirty.remove(&node);
+        Ok(())
     }
 
     /// Restarts `node`'s plugin. `old` is the kernel the block loop took out

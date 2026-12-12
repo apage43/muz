@@ -94,6 +94,11 @@ impl DeskState {
     // ---- Transport & Navigation ----
 
     pub fn play(&mut self) {
+        if self.recovery.status.stopped() {
+            self.shell.show_engine_popover = true;
+            self.shell.show_diagnostics_popover = false;
+            return;
+        }
         if !self.is_compatible_switch
             && let Some((target, _)) = self.piece_loading_summary()
         {
@@ -149,6 +154,11 @@ impl DeskState {
     }
 
     pub fn toggle_play(&mut self) {
+        if self.recovery.status.stopped() {
+            self.shell.show_engine_popover = true;
+            self.shell.show_diagnostics_popover = false;
+            return;
+        }
         if !self.is_compatible_switch
             && let Some((target, _)) = self.piece_loading_summary()
         {

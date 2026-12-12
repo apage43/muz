@@ -47,6 +47,9 @@ pub(super) fn panel(s: &DeskState, w: f32, h: f32) -> El {
                 .key(format!("flow-replay-{}",nid.0))
                 .help("This device cannot save exact state. Starting partway through may require a cached stem or replay from the beginning.")));
         let mut line = row().w(w).items_center().gap(6.0).child(inspect);
+        if dev.is_external_plugin() {
+            line = line.child(crate::view::recovery::plugin_buttons(s, nid, "flow"));
+        }
         if s.document.workspace.device_origins.contains_key(&nid)
             || s.strips
                 .iter()

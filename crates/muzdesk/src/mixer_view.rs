@@ -3314,7 +3314,49 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
         groups_col = groups_col.child(vocal_card);
     }
 
-    if groups_order.is_empty() && vocal_tr.is_none() {
+    let mut has_plugin = false;
+    for dev in s.mix_reference_topology().devices.iter().filter(|dev| {
+        dev.is_external_plugin()
+            && (st.chain_nodes.contains(&dev.node_id) || st.node_id == dev.node_id)
+    }) {
+        has_plugin = true;
+        let node = dev.node_id;
+        let status = &s.recovery.status;
+        let state = if status.dirty.contains(&node) {
+            "Uncaptured edits"
+        } else if status.captured.contains(&node) {
+            "Captured for restart"
+        } else {
+            "Score settings"
+        };
+        groups_col = groups_col.child(
+            col()
+                .key(format!("insp-plugin-{}", node.0))
+                .w(inner_w)
+                .padding(10.0)
+                .gap(6.0)
+                .radius(6.0)
+                .fill(theme::bg())
+                .border(1.0, theme::line())
+                .child(
+                    body_bold(&dev.path, theme::text())
+                        .w_full()
+                        .truncate()
+                        .help_when_truncated(&dev.path),
+                )
+                .child(meta_text(
+                    state,
+                    if status.dirty.contains(&node) {
+                        theme::warn()
+                    } else {
+                        theme::dim()
+                    },
+                ))
+                .child(crate::view::recovery::plugin_buttons(s, node, "insp")),
+        );
+    }
+
+    if groups_order.is_empty() && vocal_tr.is_none() && !has_plugin {
         groups_col = groups_col.child(body_text(
             "No adjustable parameters on this strip.",
             theme::faint(),
