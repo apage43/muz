@@ -74,6 +74,14 @@ check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(
 
 ## 2. Three-Layer Semantic Core (`S → P → G`)
 
+### What a compile shares
+
+`CompileSession` keeps the analysis and lowering caches across edits. `compiler/loading.rs` resolves imports and records the ordered text buffers, project root and partial routing assumptions in a `LoadedTarget`. `compiler/pipeline/analysis.rs` binds those modules into one `BoundProject`. The pipeline then evaluates the spine and parts. If the score omits `form`, it measures the parts once and repeats evaluation at the inferred length on the same inputs. Routing validates track and bus names, attaches checks and publishes the result.
+
+A `CompiledWorkspace` shares an immutable `SourceSnapshot`, compiled parts and a `SessionTopology`. Each part carries its score, performance metadata, voices and origin. Kit pads identify the generating track, source part and pad. A preview overlays changed text and reuses equal products, including their source locations. A fresh load discovers membership changes on disk.
+
+### Layer responsibilities
+
 1. **Layer `S` (`muz-score` — Symbolic Score & `FormSpine`):**
    - `FormSpine` defines global sections, meters (including mid-section meter changes), tempo curves, piece and per-section keys, optional `pickup` bars, and structured `ChordSpec` maps (including `NC`/`-`), with optional lexical `(section_id, part_id)` `LocalTonalScope` overrides for polymetric and polychordal passages sharing the master `ScoreTick` clock.
    - Compiled score events (`ScoreEvent::Voicing`) preserve three orthogonal relationships:
