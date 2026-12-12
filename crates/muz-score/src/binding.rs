@@ -997,11 +997,6 @@ pub(crate) struct ModuleInput<'a> {
     pub is_project: bool,
     /// True when this module is the piece's `spine.mz`.
     pub is_spine: bool,
-    /// True when this module can see sibling piece-level `patch` declarations
-    /// (piece files in a spine directory, or single-file checks beside `spine.mz`).
-    pub sees_piece_patches: bool,
-    /// True when this module exports its `patch` declarations to sibling piece files.
-    pub exports_piece_patches: bool,
     /// The spine module this one sees implicitly, if any.
     pub implicit_spine: Option<String>,
 }
@@ -1011,8 +1006,6 @@ pub(crate) struct Scopes {
     pub modules: BTreeMap<String, ModuleScope>,
     /// Every declared part with the module and span of its first declaration.
     pub parts: BTreeMap<String, (String, ByteSpan)>,
-    /// Piece-level `patch` declarations shared across sibling piece files.
-    pub piece_patches: BTreeMap<String, Vec<String>>,
     /// Core builtin names shadowed by `spine.mz` declarations (`name -> spine key`).
     pub spine_shadowed_builtins: BTreeMap<String, String>,
 }
@@ -1065,19 +1058,12 @@ impl Scopes {
         let mut out = Scopes::default();
         for input in inputs {
             for item in input.items {
-                match item {
-                    Item::Part(p) if input.is_project => {
-                        out.parts
-                            .entry(p.name.name.clone())
-                            .or_insert_with(|| (input.key.clone(), p.name.span));
-                    }
-                    Item::Patch(p) if input.exports_piece_patches => {
-                        let origins = out.piece_patches.entry(p.name.name.clone()).or_default();
-                        if !origins.iter().any(|k| k == &input.key) {
-                            origins.push(input.key.clone());
-                        }
-                    }
-                    _ => {}
+                if let Item::Part(p) = item
+                    && input.is_project
+                {
+                    out.parts
+                        .entry(p.name.name.clone())
+                        .or_insert_with(|| (input.key.clone(), p.name.span));
                 }
             }
         }
@@ -1189,35 +1175,6 @@ impl Scopes {
                     }
                 }
                 import_into(&mut scope, spine_key, target);
-            }
-            // Sibling piece-level `patch` declarations resolve across piece files
-            // without forcing explicit sibling imports. Local declarations,
-            // explicit imports, and `spine.mz` declarations always win.
-            if input.sees_piece_patches {
-                for (patch_name, origins) in &out.piece_patches {
-                    if scope.names.contains_key(patch_name) {
-                        continue;
-                    }
-                    match origins.as_slice() {
-                        [origin] if origin != &input.key => {
-                            scope.names.insert(
-                                patch_name.clone(),
-                                Binding::Import {
-                                    origin: origin.clone(),
-                                },
-                            );
-                        }
-                        many if many.len() > 1 => {
-                            scope.names.insert(
-                                patch_name.clone(),
-                                Binding::Ambiguous {
-                                    origins: many.to_vec(),
-                                },
-                            );
-                        }
-                        _ => {}
-                    }
-                }
             }
             // A part shares the project's namespace with the values of every
             // project module, so the same name cannot be both. Aliased helper

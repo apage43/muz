@@ -93,6 +93,15 @@ fn X_cli_a_detached_binary_compiles_std_imports_from_its_built_in_library() {
             Path::new(path).starts_with(&library),
             "{module} came from {path}, not the built-in library"
         );
+        assert!(
+            json["membership"]["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["path"] == *path
+                    && f["role"] == "embedded_library"
+                    && !f["imported_by"].as_array().unwrap().is_empty())
+        );
         let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join(module);

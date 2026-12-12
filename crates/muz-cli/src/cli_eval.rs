@@ -345,6 +345,19 @@ pub fn run_eval(path: &Path, json: bool) -> Result<String> {
         "piece: {} ({:.2}s total)\n",
         ws.topology.piece_name, total_s
     ));
+    out.push_str("sources:\n");
+    for file in &ws.membership.files {
+        out.push_str(&format!("  {} ({:?})\n", file.path.display(), file.role));
+    }
+    for (kind, names) in [
+        ("track", &ws.membership.assumed_tracks),
+        ("bus", &ws.membership.assumed_buses),
+        ("part", &ws.membership.assumed_parts),
+    ] {
+        for name in names {
+            out.push_str(&format!("  assumed {kind} {name}\n"));
+        }
+    }
     if let Some(key) = ws.topology.spine.key {
         out.push_str(&format!("key: {:?} {:?}\n", key.root, key.mode));
     }

@@ -24,6 +24,7 @@ use std::path::PathBuf;
 pub(crate) struct EvalReport<'a> {
     piece: &'a str,
     loaded_files: &'a [PathBuf],
+    membership: &'a muz_score::LoadReport,
     topology: &'a SessionTopology,
     parts: &'a BTreeMap<String, PartScore>,
     part_performance: &'a BTreeMap<String, PartPerformanceData>,
@@ -180,6 +181,7 @@ pub(crate) fn eval_report<'a>(
     EvalReport {
         piece: &ws.topology.piece_name,
         loaded_files: &ws.loaded_files,
+        membership: &ws.membership,
         topology: &ws.topology,
         parts: &ws.parts,
         part_performance: &ws.part_performance,

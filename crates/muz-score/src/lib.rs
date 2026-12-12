@@ -21,8 +21,8 @@ mod topology;
 
 pub use binding::{BindIssue, PartRole};
 pub use compiler::{
-    CompiledWorkspace, compile_source_str, compile_target, resolve_source_import,
-    target_source_files,
+    CompiledWorkspace, LoadReport, LoadedSource, SourceRole, compile_source_str, compile_target,
+    resolve_source_import, target_source_files,
 };
 pub use lens::{
     LensEditError, LensPutResult, OverrideWindow, apply_change_to_source,

@@ -165,7 +165,7 @@ check bass_bus: true_peak(< -1dBTP)
 }
 
 #[test]
-fn single_file_and_directory_checks_resolve_sibling_patches_without_imports() {
+fn single_file_and_directory_checks_require_an_explicit_sibling_patch_import() {
     let dir = tempfile::tempdir().unwrap();
     write(
         dir.path(),
@@ -193,16 +193,59 @@ part lead_part in a : Poly {
 "#,
     );
 
-    // Single-file check of `a_routing.mz` compiles `lead_voice` from `z_lead.mz`.
+    let routing = dir.path().join("a_routing.mz");
+    for target in [routing.as_path(), dir.path()] {
+        let errors = compile_target(target).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.code == DiagCode::E0320 && d.message.contains("use \"./z_lead.mz\"")),
+            "{errors:#?}"
+        );
+    }
+    write(dir.path(), "other.mz", "fn lead_voice(x) = x\n");
+    for target in [routing.as_path(), dir.path()] {
+        let errors = compile_target(target).unwrap_err();
+        assert!(
+            errors.iter().any(|d| d.code == DiagCode::E0368
+                && d.message.contains("other.mz")
+                && d.message.contains("z_lead.mz")
+                && d.message.contains("use ")),
+            "{errors:#?}"
+        );
+    }
+    write(
+        dir.path(),
+        "a_routing.mz",
+        &format!(
+            "use \"./z_lead.mz\"\n{}",
+            std::fs::read_to_string(&routing).unwrap()
+        ),
+    );
+    write(
+        dir.path(),
+        "other.mz",
+        "part bed in a : Poly { score { | d4:w | } }\ntrack spare = bed -> synth.studio() -> master\n",
+    );
+    write(dir.path(), "scratch/broken.mz", "fn oops(\n");
     let single = compile_target(&dir.path().join("a_routing.mz"))
         .expect("single-file check resolves sibling patch and part");
     assert!(single.warnings.is_empty(), "{:?}", single.warnings);
     assert_eq!(single.topology.tracks.len(), 1);
 
-    // Full directory compile also resolves `lead_voice` cleanly regardless of order.
+    assert_eq!(single.membership.files.len(), 3);
+    assert!(single.membership.assumed_tracks.contains("spare"));
+    assert!(
+        single
+            .membership
+            .files
+            .iter()
+            .any(|f| f.role == muz_score::SourceRole::Import && f.imported_by == [routing.clone()])
+    );
+    // Full directory compile includes both routed tracks.
     let full = compile_target(dir.path()).expect("directory compile succeeds");
     assert!(full.warnings.is_empty(), "{:?}", full.warnings);
-    assert_eq!(full.topology.tracks.len(), 1);
+    assert_eq!(full.topology.tracks.len(), 2);
     assert_eq!(notes(&full, "lead_part").len(), 1);
 }
 
@@ -720,4 +763,38 @@ automate master.gain: -2dB -> 0dB
         "expected W0321 in single-file check, got: {:?}",
         ws.warnings
     );
+}
+
+#[test]
+fn imports_select_executable_code_even_with_duplicate_or_unfinished_neighbors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "spine.mz",
+        "piece probe\nmeter 4/4\ntempo 120bpm\nform a:1\nlet common = 12\n",
+    );
+    for file in ["first.mz", "copy.mz"] {
+        write(root, file, "fn adjust(x) = x + 1\n");
+    }
+    write(root, "unfinished.mz", "fn adjust(\n");
+    let path = root.join("part.mz");
+    let mut session = muz_score::CompileSession::new();
+    write(root, "part.mz", "check adjust(common) == 13\n");
+    let errors = session.compile_target(&path).unwrap_err();
+    let diag = errors.iter().find(|d| d.code == DiagCode::E0368).unwrap();
+    assert!(diag.message.contains("copy.mz") && diag.message.contains("first.mz"));
+    assert!(!diag.message.contains("unfinished.mz"));
+    for provider in ["copy.mz", "first.mz"] {
+        write(
+            root,
+            "part.mz",
+            &format!("use \"./{provider}\"\ncheck adjust(common) == 13\n"),
+        );
+        let warm = session.compile_target(&path).unwrap();
+        assert_eq!(warm.membership, compile_target(&path).unwrap().membership);
+        assert!(warm.check_assertions.iter().all(|a| a.passed));
+        assert_eq!(warm.loaded_files.len(), 3);
+        assert!(warm.loaded_files.iter().any(|p| p.ends_with(provider)));
+    }
 }
