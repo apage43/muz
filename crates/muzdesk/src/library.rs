@@ -1314,7 +1314,7 @@ use "ancestor_helper"
         wait_for_load(state);
         assert_eq!(state.document.compile_target_path.as_ref(), Some(&a));
         assert!(state.document.workspace.parts.contains_key("tone_a"));
-        assert!(state.playing);
+        assert!(state.transport.playing);
         let deadline = Instant::now() + Duration::from_secs(2);
         let engine = state.services.engine.as_ref().unwrap();
         while engine.telemetry().playing == 0 {
@@ -1327,7 +1327,7 @@ use "ancestor_helper"
         state.open_piece_path(&other);
         wait_for_load(state);
         assert_eq!(state.playhead_tick(), ScoreTick::ZERO);
-        assert!(!state.playing);
+        assert!(!state.transport.playing);
         // A changed bar map in the same physical spine also resets the transport.
         state.open_piece_path(&a);
         wait_for_load(state);
@@ -1352,7 +1352,7 @@ use "ancestor_helper"
                 .current_tick,
             0
         );
-        assert!(!state.playing);
+        assert!(!state.transport.playing);
         state.shutdown();
     }
     #[test]
@@ -1453,7 +1453,7 @@ use "ancestor_helper"
         assert!(state.pending_switch_target.is_none());
         assert_eq!(engine.loaded_seq(), seq);
         assert_eq!(state.failed_library_targets[&broken].len(), 2);
-        assert!(state.playing);
+        assert!(state.transport.playing);
         state.shutdown();
     }
 
@@ -1478,15 +1478,15 @@ use "ancestor_helper"
             end: ScoreTick(CANONICAL_PPQ * 12),
         };
         state.set_loop_span(Some(span));
-        state.looping = true;
+        state.transport.looping = true;
         state.seek_to_tick(tick);
         state.open_piece_path(&b);
         wait_for_load(&mut state);
         let snap = state.services.engine.as_ref().unwrap().telemetry();
         assert_eq!(snap.current_tick, tick.0);
         assert_eq!(snap.playing, 0);
-        assert_eq!(state.loop_span, Some(span));
-        assert!(state.looping);
+        assert_eq!(state.transport.loop_span, Some(span));
+        assert!(state.transport.looping);
         assert_eq!(state.previous_target_path, Some(a));
         state.shutdown();
     }

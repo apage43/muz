@@ -215,7 +215,7 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
 /// and the status-bar `Engine ▾` popover.
 pub fn playback_source_selector(s: &DeskState, key_prefix: &str, tight: bool) -> El {
     let seg = |mode: PlaybackSourceMode, id_suffix: &str, lbl: &str, tip: &str| {
-        let active = s.playback_source_mode == mode;
+        let active = s.transport.playback_source_mode == mode;
         let active_fill = if mode == PlaybackSourceMode::Bounce {
             theme::frozen()
         } else {
@@ -439,7 +439,7 @@ fn piece_loading_chrome(s: &DeskState, stage_w: f32) -> Option<El> {
     let card_max_w = (stage_w - 32.0).clamp(240.0, 480.0);
 
     let mut actions = row().items_center().gap(6.0);
-    if s.play_when_ready {
+    if s.transport.play_when_ready {
         actions = actions.child(
             row()
                 .px(8.0)
@@ -682,12 +682,12 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
     let play_btn = if let Some((target, phase)) = &loading_summary
         && !s.is_compatible_switch
     {
-        let lbl = if s.play_when_ready {
+        let lbl = if s.transport.play_when_ready {
             "Queued"
         } else {
             "Loading…"
         };
-        let tip = if s.play_when_ready {
+        let tip = if s.transport.play_when_ready {
             format!("Queued to play {target} once ready ({phase}) — click or press Space to cancel")
         } else {
             format!(
@@ -697,7 +697,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         toggle(
             "transport-play",
             lbl,
-            s.play_when_ready,
+            s.transport.play_when_ready,
             theme::ok(),
             theme::well(),
             tip,
@@ -705,7 +705,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         .px(if ultra_narrow { 7.0 } else { 10.0 })
         .border(
             1.0,
-            if s.play_when_ready {
+            if s.transport.play_when_ready {
                 theme::ok()
             } else {
                 theme::accent()
@@ -716,11 +716,11 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
     } else {
         toggle(
             "transport-play",
-            if s.playing { "Pause" } else { "Play" },
-            s.playing,
+            if s.transport.playing { "Pause" } else { "Play" },
+            s.transport.playing,
             theme::ok(),
             theme::well(),
-            if s.playing {
+            if s.transport.playing {
                 "Pause playback"
             } else {
                 "Start playback"
@@ -734,10 +734,10 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
     let loop_btn = toggle(
         "transport-loop",
         "Loop",
-        s.looping,
+        s.transport.looping,
         theme::playhead(),
         theme::well(),
-        if s.looping {
+        if s.transport.looping {
             "Turn loop playback off"
         } else {
             "Loop active selection or section"
@@ -751,7 +751,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         toggle(
             "transport-follow",
             "Follow",
-            s.follow_playhead,
+            s.transport.follow_playhead,
             theme::accent(),
             theme::well(),
             "Follow playhead during playback (F)",
@@ -1278,7 +1278,7 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
     });
 
     let cpu_color = crate::clock::cpu_load_color(&s.telemetry);
-    let cpu_dot = crate::clock::cpu_dot_color(&s.telemetry, s.playing);
+    let cpu_dot = crate::clock::cpu_dot_color(&s.telemetry, s.transport.playing);
     let cpu_placeholder = if compact_cpu {
         "CPU 99.9% · 48k · 0 xr"
     } else {
@@ -1349,7 +1349,8 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                     .on_press(|st: &mut DeskState| st.cancel_bg_job_of_kind(&BgJobKind::Bounce)),
                 ),
         )
-    } else if s.playback_source_mode == PlaybackSourceMode::Bounce || s.render_play_active {
+    } else if s.transport.playback_source_mode == PlaybackSourceMode::Bounce || s.render_play_active
+    {
         Some(
             row()
                 .key("status-bounce-badge")
@@ -1594,7 +1595,7 @@ fn engine_popover(s: &DeskState, l: &DeskLayout) -> El {
                 .child(playback_source_selector(s, "engine-src", false)),
         )
         .child(meta_text(
-            match s.playback_source_mode {
+            match s.transport.playback_source_mode {
                 PlaybackSourceMode::Auto => {
                     "Auto plays live synthesis and switches to cached bounces when requested"
                 }
@@ -1658,14 +1659,18 @@ fn engine_popover(s: &DeskState, l: &DeskLayout) -> El {
         .child(
             compact_toggle(
                 "status-perfect-seek",
-                if s.perfect_seek { "On" } else { "Off" },
-                s.perfect_seek,
+                if s.transport.perfect_seek {
+                    "On"
+                } else {
+                    "Off"
+                },
+                s.transport.perfect_seek,
                 "Sample-identical seeks by saving checkpoints while playing (slower far seeks); \
                  off uses a fast 4 s pre-roll that sounds the same without being bit-identical",
             )
             .on_press(|st: &mut DeskState| {
-                st.set_perfect_seek(!st.perfect_seek);
-                st.set_status(if st.perfect_seek {
+                st.set_perfect_seek(!st.transport.perfect_seek);
+                st.set_status(if st.transport.perfect_seek {
                     "Perfect seek on (exact)"
                 } else {
                     "Perfect seek off (4 s pre-roll)"
@@ -2475,9 +2480,9 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         );
 
     // ---- Visual Replay Buffer Mini Piano Roll ----
-    let now_tick = s
-        .noodle
-        .effective_tick_readonly(s.playhead_tick(), s.playing, s.active_bpm());
+    let now_tick =
+        s.noodle
+            .effective_tick_readonly(s.playhead_tick(), s.transport.playing, s.active_bpm());
     let (t_lo, t_hi) = s.noodle.visual_time_bounds(now_tick);
     let t_span = (t_hi.0 - t_lo.0).max(CANONICAL_PPQ) as f64;
     let (p_lo, p_hi) = s.noodle.visual_pitch_bounds();

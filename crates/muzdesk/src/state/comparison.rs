@@ -448,7 +448,7 @@ impl DeskState {
         let span = self
             .selection
             .bars
-            .or(self.loop_span)
+            .or(self.transport.loop_span)
             .or_else(|| self.active_section().map(|s| s.span))
             .unwrap_or(self.sketch.span);
         let offset_secs = self.document.topology.spine.ticks_to_seconds(span.start).0;

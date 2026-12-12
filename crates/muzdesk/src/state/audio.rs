@@ -174,7 +174,7 @@ impl DeskState {
         }
         if switching {
             self.gates_report = None;
-            self.playback_source_mode = PlaybackSourceMode::Auto;
+            self.transport.playback_source_mode = PlaybackSourceMode::Auto;
             self.dismiss_bounce_prompt();
         }
         self.gates_stale = !switching;

@@ -172,7 +172,7 @@ pub fn scene_switcher(s: &mut DeskState) {
 }
 
 fn apply_active_meters(s: &mut DeskState) {
-    s.playing = true;
+    s.transport.playing = true;
     s.telemetry.playing = 1;
     s.telemetry.cpu_load_permille = 248;
     s.telemetry.peak_load_permille = 312;

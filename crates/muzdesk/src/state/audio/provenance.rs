@@ -218,7 +218,7 @@ impl DeskState {
     }
 
     pub(in crate::state) fn refresh_provenance(&mut self, now: Instant, immediate: bool) -> bool {
-        if self.playing
+        if self.transport.playing
             && !immediate
             && self.audio_backend.provenance_at.is_some_and(|then| {
                 now.saturating_duration_since(then) < Duration::from_millis(250)
@@ -226,8 +226,8 @@ impl DeskState {
         {
             return false;
         }
-        self.audio_backend.provenance_at = self.playing.then_some(now);
-        let locations = if self.playing {
+        self.audio_backend.provenance_at = self.transport.playing.then_some(now);
+        let locations = if self.transport.playing {
             self.active_source_locations(self.playhead_tick())
         } else {
             Vec::new()

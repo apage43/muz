@@ -264,7 +264,7 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         s.library.active_path.as_deref(),
                         s.pending_switch_target.as_deref(),
                         s.library.tree_focused,
-                        s.playing,
+                        s.transport.playing,
                         compact,
                         inner_w.to_bits(),
                         s.library_scanning,
@@ -434,7 +434,11 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         BounceStatus::Ready(_) => (
                             if is_active {
                                 tag(
-                                    if s.playing { "Playing" } else { "Active" },
+                                    if s.transport.playing {
+                                        "Playing"
+                                    } else {
+                                        "Active"
+                                    },
                                     theme::accent_fill(),
                                     theme::accent(),
                                 )
@@ -650,7 +654,7 @@ fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El
         } else if is_active {
             dot(
                 6.0,
-                if st.playing {
+                if st.transport.playing {
                     theme::ok()
                 } else {
                     theme::accent()
@@ -686,7 +690,7 @@ fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El
                 .child(dot(5.0, theme::warn()))
                 .child(meta_mono("…", theme::text())),
         )
-    } else if is_active && st.playing {
+    } else if is_active && st.transport.playing {
         Some(
             row()
                 .key(format!("{}-playing-badge", item.row_key))
@@ -879,7 +883,7 @@ fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El
                 .children((!is_broken && is_active && has_children).then(|| {
                     dot(
                         6.0,
-                        if st.playing {
+                        if st.transport.playing {
                             theme::ok()
                         } else {
                             theme::accent()
@@ -901,7 +905,7 @@ fn build_tree_row(st: &DeskState, row_i: usize, row_w: f32, compact: bool) -> El
     if is_active {
         line = line.fill(theme::focus_card()).border(
             1.0,
-            if st.playing {
+            if st.transport.playing {
                 theme::ok()
             } else {
                 theme::accent()

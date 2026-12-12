@@ -1303,16 +1303,16 @@ mod tests {
             Some(proj.join("electronic/pulse_study/mix_club.mz").as_path())
         );
 
-        assert!(!rt.state.playing);
+        assert!(!rt.state.transport.playing);
         rt.key(key_ev(Key::Text(" ".into())));
         rt.frame(0.016);
         assert!(
-            rt.state.playing,
+            rt.state.transport.playing,
             "Space must toggle playback even while Library tree is focused"
         );
         rt.key(key_ev(Key::Text(" ".into())));
         rt.frame(0.016);
-        assert!(!rt.state.playing);
+        assert!(!rt.state.transport.playing);
 
         assert_eq!(rt.state.shell.dock, None);
         rt.key(key_ev(Key::Text("2".into())));
@@ -1322,11 +1322,11 @@ mod tests {
             Some(Dock::Mix),
             "number shortcut `2` must still open Mix while Library tree is focused"
         );
-        assert!(!rt.state.looping);
+        assert!(!rt.state.transport.looping);
         rt.key(key_ev(Key::Text("l".into())));
         rt.frame(0.016);
         assert!(
-            rt.state.looping,
+            rt.state.transport.looping,
             "letter shortcut `l` must still toggle Loop while Library tree is focused"
         );
 

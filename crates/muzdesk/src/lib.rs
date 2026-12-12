@@ -479,7 +479,7 @@ part lead_part in chorus : Poly {
             12,
             "12 buses compiled (11 sub + master)"
         );
-        assert!(!st.looping, "Loop must start OFF");
+        assert!(!st.transport.looping, "Loop must start OFF");
         assert!(
             !st.collapsed_buses.is_empty(),
             "Bus groups auto-collapse above 12 tracks"
@@ -1003,14 +1003,14 @@ part lead_part in chorus : Poly {
         assert!(!st.qwerty_armed);
         st.toggle_keys();
         assert!(st.shell.keys_open && st.qwerty_armed);
-        assert!(!st.playing);
+        assert!(!st.transport.playing);
         let mut tx = rune::Tx::default();
         let space_ev = rune::KeyEvent {
             key: rune::Key::Text(" ".into()),
             mods: rune::Mods::default(),
         };
         assert!(keys::on_key(&mut st, &space_ev, &mut tx));
-        assert!(st.playing);
+        assert!(st.transport.playing);
 
         let ctrl_k = rune::KeyEvent {
             key: rune::Key::Command('k'),
@@ -1259,13 +1259,16 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         st.toggle_mute(0);
         st.toggle_loop();
         st.zoom_arrangement(3.0, 0.5);
-        assert!(st.strips[0].mute && st.looping && st.camera.zoom > 1.5);
+        assert!(st.strips[0].mute && st.transport.looping && st.camera.zoom > 1.5);
 
         st.open_piece_path_sync(&b);
         assert_eq!(st.document.topology.piece_name, "piece_b");
         assert!(!st.strips[0].mute, "mute must reset on piece switch");
         assert!(!st.strips[0].solo, "solo must reset on piece switch");
-        assert!(!st.looping, "loop must reset to OFF on piece switch");
+        assert!(
+            !st.transport.looping,
+            "loop must reset to OFF on piece switch"
+        );
         assert!(
             (st.camera.zoom - 1.0).abs() < 1e-3,
             "zoom must reset on piece switch"
@@ -1349,7 +1352,10 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
     fn follow_playhead_auto_scrolls_pauses_on_manual_scroll_and_toggles_via_f() {
         let mut st = DeskState::demo_session(true);
         st.viewport = (1680.0, 980.0);
-        assert!(st.follow_playhead, "Follow playhead defaults to ON");
+        assert!(
+            st.transport.follow_playhead,
+            "Follow playhead defaults to ON"
+        );
 
         // Toggle via `F` keyboard shortcut
         let mut tx = rune::Tx::default();
@@ -1358,14 +1364,14 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
             mods: rune::Mods::default(),
         };
         assert!(keys::on_key(&mut st, &f_key, &mut tx));
-        assert!(!st.follow_playhead, "F toggles Follow off");
+        assert!(!st.transport.follow_playhead, "F toggles Follow off");
         assert!(keys::on_key(&mut st, &f_key, &mut tx));
-        assert!(st.follow_playhead, "F toggles Follow back on");
+        assert!(st.transport.follow_playhead, "F toggles Follow back on");
 
         // Zoom in 4x at bar 1 and play: advancing playhead past 85% edge triggers clean page-turn
         st.seek_to_tick(ScoreTick::ZERO);
         st.zoom_arrangement(4.0, 0.0);
-        st.playing = true;
+        st.transport.playing = true;
         let g0 = st.timeline_geometry();
         assert!((g0.scroll_beat - 0.0).abs() < 1e-3);
         let past_edge_beat = g0.visible_beats() * 0.90;
@@ -1386,7 +1392,7 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         // Manual horizontal scroll during playback automatically pauses Follow!
         st.pan_arrangement(80.0, g1.width);
         assert!(
-            !st.follow_playhead,
+            !st.transport.follow_playhead,
             "manual horizontal scroll while playing must pause Follow so viewport isn't yanked back"
         );
         // Advancing playhead further does NOT yank viewport while paused
@@ -1398,7 +1404,10 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
 
         // Pressing Home resumes Follow cleanly and jumps back to bar 1
         st.jump_home();
-        assert!(st.follow_playhead, "Home should resume auto-paused Follow");
+        assert!(
+            st.transport.follow_playhead,
+            "Home should resume auto-paused Follow"
+        );
         assert!((st.camera.scroll_beat - 0.0).abs() < 1e-6);
     }
 
@@ -2808,12 +2817,12 @@ track lead = lead -> synth.studio() -> master
         .unwrap();
 
         let mut st = DeskState::load_project_dir(&piece_a, true);
-        st.playing = true;
+        st.transport.playing = true;
         st.open_piece_path(&piece_b);
 
         // Immediately paused old piece and entered switching state
         assert!(
-            !st.playing,
+            !st.transport.playing,
             "opening a new piece must immediately pause the old piece"
         );
         assert!(
@@ -2824,11 +2833,11 @@ track lead = lead -> synth.studio() -> master
         // Pressing Play / Space while switching queues playback instead of resuming the old piece
         st.toggle_play();
         assert!(
-            !st.playing,
+            !st.transport.playing,
             "pressing Play during piece switch must NOT resume playing the old piece"
         );
         assert!(
-            st.play_when_ready,
+            st.transport.play_when_ready,
             "pressing Play during piece switch must queue auto-play when ready"
         );
 
@@ -2849,10 +2858,10 @@ track lead = lead -> synth.studio() -> master
         }
         assert_eq!(rt.state.document.topology.piece_name, "beta_song");
         assert!(
-            rt.state.playing,
+            rt.state.transport.playing,
             "queued play_when_ready must auto-start playback once the new piece is ready"
         );
-        assert!(!rt.state.play_when_ready);
+        assert!(!rt.state.transport.play_when_ready);
         rt.state.shutdown();
     }
 
@@ -3069,7 +3078,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         base.document.pending_workspace = Some(Box::new(state::PreparedSource::prepare(
             base.document.workspace.clone(),
         )));
-        base.playback_source_mode = state::PlaybackSourceMode::Bounce;
+        base.transport.playback_source_mode = state::PlaybackSourceMode::Bounce;
         base.gates_report = Some(state::DeskGatesReport {
             source_generation: base.document.source_generation,
             passed: 2,
@@ -3849,7 +3858,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         //    and dragging > 4px on sec-0 starts a bar-range selection.
         st.viewport = (1280.0, 800.0);
         st.zoom_arrangement_keyboard(2.0);
-        st.looping = true;
+        st.transport.looping = true;
         st.set_loop_span(Some(TickSpan {
             start: ScoreTick::ZERO,
             end: ScoreTick(CANONICAL_PPQ * 16),
@@ -3983,7 +3992,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         if let Some(last) = long_st.document.topology.spine.sections.last_mut() {
             last.span.end = end_tick;
         }
-        long_st.looping = true;
+        long_st.transport.looping = true;
         long_st.set_loop_span(Some(TickSpan {
             start: bar_64_tick,
             end: ScoreTick(bar_64_tick.0 + bar_ticks * 4),
@@ -4017,7 +4026,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             rt.pointer_move(cx, cy);
             rt.pointer_up(cx, cy);
             rt.frame(0.016);
-            let after_start = rt.state.loop_span.expect("loop span").start;
+            let after_start = rt.state.transport.loop_span.expect("loop span").start;
             assert_eq!(
                 after_start, bar_64_tick,
                 "Alt drag at bar 64 must have 0-tick quantization error (got {:?}, expected {:?})",
@@ -4365,7 +4374,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         assert!(rt.presented("underrun-bounce-prompt").is_none());
 
         // Mix-stale bounce prompt renders and Back to live switches mode cleanly
-        rt.state.playback_source_mode = state::PlaybackSourceMode::Bounce;
+        rt.state.transport.playback_source_mode = state::PlaybackSourceMode::Bounce;
         rt.state.render_play_active = true;
         rt.state.bounce_mix_stale = true;
         rt.invalidate();
@@ -4397,7 +4406,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         rt.pointer_up(lx, ly);
         rt.frame(0.016);
         assert_eq!(
-            rt.state.playback_source_mode,
+            rt.state.transport.playback_source_mode,
             state::PlaybackSourceMode::Live
         );
         assert!(!rt.state.bounce_mix_stale);
@@ -4742,6 +4751,7 @@ track lead = lead -> synth.studio() -> master @ -6dB
             drag_handle(&mut rt, "sel-handle-left", dx, alt);
             let sp = rt
                 .state
+                .transport
                 .loop_span
                 .expect("pickup loop span after left drag");
             assert!(
@@ -4755,6 +4765,7 @@ track lead = lead -> synth.studio() -> master @ -6dB
             drag_handle(&mut rt, "sel-handle-right", dx, alt);
             let sp = rt
                 .state
+                .transport
                 .loop_span
                 .expect("pickup loop span after right drag");
             assert!(
@@ -4769,7 +4780,11 @@ track lead = lead -> synth.studio() -> master @ -6dB
             rt.invalidate();
             rt.frame(0.016);
             drag_handle(&mut rt, "sel-handle-right", dx, alt);
-            let sp = rt.state.loop_span.expect("coda loop span after right drag");
+            let sp = rt
+                .state
+                .transport
+                .loop_span
+                .expect("coda loop span after right drag");
             assert!(
                 sp.start >= ScoreTick::ZERO && sp.start < sp.end && sp.end <= ScoreTick(total),
                 "invalid coda span after right drag (alt={alt}, dx={dx}): {sp:?}"
@@ -4779,7 +4794,11 @@ track lead = lead -> synth.studio() -> master @ -6dB
             rt.invalidate();
             rt.frame(0.016);
             drag_handle(&mut rt, "sel-handle-left", dx, alt);
-            let sp = rt.state.loop_span.expect("coda loop span after left drag");
+            let sp = rt
+                .state
+                .transport
+                .loop_span
+                .expect("coda loop span after left drag");
             assert!(
                 sp.start >= ScoreTick::ZERO && sp.start < sp.end && sp.end <= ScoreTick(total),
                 "invalid coda span after left drag (alt={alt}, dx={dx}): {sp:?}"
@@ -4910,7 +4929,7 @@ track lead = lead -> synth.studio() -> master @ -6dB
         wait_bounce(&mut rt.state);
         assert_eq!(rt.state.loading_bounce_record_id(), None);
         assert_eq!(rt.state.active_bounce_record_id(), Some(first_id));
-        assert!(rt.state.playing);
+        assert!(rt.state.transport.playing);
         rt.invalidate();
         rt.frame(0.016);
         rt.frame(0.5);

@@ -399,13 +399,13 @@ fn playing_an_older_bounce_uses_its_exact_pcm_and_arms_loop_records() {
         &older_pcm
     );
     desk.play_bounce_record(older);
-    assert!(!desk.playing);
+    assert!(!desk.transport.playing);
     wait_for_job(&mut desk, BgJobKind::Bounce);
     let active = desk.audio_backend.bounce.as_ref().unwrap();
     assert_eq!(active.record_id, older);
     assert_eq!(active.playback.pcm(), &older_pcm);
     assert_eq!(desk.bounce_history.len(), 2);
-    assert!(desk.playing);
+    assert!(desk.transport.playing);
 
     desk.pause();
     let span = TickSpan {
@@ -419,9 +419,9 @@ fn playing_an_older_bounce_uses_its_exact_pcm_and_arms_loop_records() {
     desk.seek_to_tick(ScoreTick::ZERO);
     desk.play_bounce_record(loop_id);
     wait_for_job(&mut desk, BgJobKind::Bounce);
-    assert!(desk.playing);
-    assert!(desk.looping);
-    assert_eq!(desk.loop_span, Some(span));
+    assert!(desk.transport.playing);
+    assert!(desk.transport.looping);
+    assert_eq!(desk.transport.loop_span, Some(span));
     assert_eq!(desk.playhead_tick(), span.start);
     assert_eq!(
         desk.audio_backend.bounce.as_ref().unwrap().record_id,
@@ -502,7 +502,7 @@ fn an_engine_load_failure_keeps_the_previous_target_and_frozen_mix() {
     assert_eq!(engine.loaded_seq(), installed_seq);
     assert_eq!(desk.strips[strip(&desk, "lead")].gain_db, -13.0);
     assert!(Arc::ptr_eq(&desk.frozen_strips["lead"].input.pcm, &pcm));
-    assert!(desk.playing);
+    assert!(desk.transport.playing);
     assert!(
         desk.bg_job_errors
             .iter()
@@ -667,7 +667,7 @@ fn bounce_over_thirty_seconds_caches_and_mix_edits_mark_it_stale() {
     assert!(reopened.bounce_history[0].cached_hit);
     assert_eq!(reopened.bounce_history[0].status, BounceStatus::Ready(path));
     assert!(reopened.render_play_active);
-    assert!(!reopened.playing);
+    assert!(!reopened.transport.playing);
     reopened.toggle_mute(strip(&reopened, "lead"));
     assert!(reopened.bounce_mix_stale);
     assert!(
@@ -725,9 +725,12 @@ fn late_bounce_after_piece_switch_never_takes_transport() {
         .unwrap();
     desk.poll_background_jobs();
     assert_eq!(desk.playhead_tick(), tick);
-    assert_eq!(desk.playback_source_mode, PlaybackSourceMode::Auto);
+    assert_eq!(
+        desk.transport.playback_source_mode,
+        PlaybackSourceMode::Auto
+    );
     assert!(!desk.render_play_active);
-    assert!(!desk.playing);
+    assert!(!desk.transport.playing);
     desk.shutdown();
 }
 

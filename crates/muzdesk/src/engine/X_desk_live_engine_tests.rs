@@ -1002,7 +1002,7 @@ fn play_bounce_across_source_refresh(fail_load: bool) {
         desk.bounce_history[0].status,
         BounceStatus::Ready(_)
     ));
-    assert!(desk.playing && h.worker.playing);
+    assert!(desk.transport.playing && h.worker.playing);
     assert_eq!(h.worker.current_frame, original.start_frame());
     assert_eq!(h.worker.loop_span, Some(span));
     assert!(h.worker.looping);
@@ -1099,7 +1099,7 @@ fn play_bounce_across_refreshed_audition(load_after_audition: bool) {
     h.drain_commands(&commands);
     assert_eq!(desk.active_bounce_record_id(), Some(id));
     assert!(desk.bounce_mix_stale);
-    assert!(desk.playing && h.worker.playing);
+    assert!(desk.transport.playing && h.worker.playing);
     assert_eq!(
         h.worker.cached_bounce.as_ref().unwrap().pcm(),
         original.pcm()

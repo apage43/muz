@@ -364,31 +364,32 @@ pub fn source_stage_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .active_source_entry()
         .map(|(_, src)| src.lines().count())
         .unwrap_or(0);
-    let provenance_badge = (s.playing && !s.active_provenance_lines.is_empty()).then(|| {
-        let lbl = if s.provenance_exact {
-            "Live notes"
-        } else {
-            "Live declaration"
-        };
-        let tip = if s.provenance_exact {
-            "Highlighting exact sounding note lines at the playhead"
-        } else {
-            "Highlighting active part declarations at the playhead"
-        };
-        row()
-            .key("src-provenance-badge")
-            .h(22.0)
-            .px(7.0)
-            .gap(5.0)
-            .items_center()
-            .radius(5.0)
-            .fill(theme::well())
-            .border(1.0, theme::playhead().alpha(0.65))
-            .cursor(Cursor::Default)
-            .help(tip)
-            .child(dot(6.0, theme::playhead()))
-            .child(meta_bold(lbl, theme::playhead()))
-    });
+    let provenance_badge =
+        (s.transport.playing && !s.active_provenance_lines.is_empty()).then(|| {
+            let lbl = if s.provenance_exact {
+                "Live notes"
+            } else {
+                "Live declaration"
+            };
+            let tip = if s.provenance_exact {
+                "Highlighting exact sounding note lines at the playhead"
+            } else {
+                "Highlighting active part declarations at the playhead"
+            };
+            row()
+                .key("src-provenance-badge")
+                .h(22.0)
+                .px(7.0)
+                .gap(5.0)
+                .items_center()
+                .radius(5.0)
+                .fill(theme::well())
+                .border(1.0, theme::playhead().alpha(0.65))
+                .cursor(Cursor::Default)
+                .help(tip)
+                .child(dot(6.0, theme::playhead()))
+                .child(meta_bold(lbl, theme::playhead()))
+        });
 
     let header = row()
         .size(inner_w, header_h)

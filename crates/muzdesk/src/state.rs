@@ -7,7 +7,9 @@
 mod audio;
 mod comparison;
 mod document;
+mod transport;
 pub use document::{DeskDocument, PendingEdits};
+pub use transport::DeskTransport;
 mod selection;
 use crate::audio_cache::CachedAudio;
 pub(crate) use audio::OfflineMix;
@@ -1536,17 +1538,13 @@ pub struct SketchDraftKey {
 /// Complete live state backing `mz desk`.
 #[derive(Clone, Debug)]
 pub struct DeskState {
+    pub transport: DeskTransport,
     pub edits: PendingEdits,
     pub document: DeskDocument,
     pub primary_library_root: Option<PathBuf>,
     pub telemetry: ShmTelemetrySnapshot,
     pub viewport: (f32, f32),
     pub silent: bool,
-    pub playing: bool,
-    pub looping: bool,
-    pub loop_span: Option<TickSpan>,
-    pub follow_playhead: bool,
-    pub follow_paused_by_scroll: bool,
     pub selection: Selection,
     pub camera: ArrangementCamera,
     /// Vertical lane height zoom level (`0` = Compact 34px, `1` = Medium 52px, `2` = Tall 80px).
@@ -1617,7 +1615,6 @@ pub struct DeskState {
     pub frozen_strips: BTreeMap<String, FrozenStrip>,
     pub gates_report: Option<DeskGatesReport>,
     pub gates_stale: bool,
-    pub playback_source_mode: PlaybackSourceMode,
     pub bounce_history: Vec<BounceRecord>,
     pub suggest_bounce_prompt: bool,
     pub bounce_mix_stale: bool,
@@ -1647,9 +1644,6 @@ pub struct DeskState {
     /// Piece name while the audio loader thread is still building instruments/samples for a
     /// newly opened or switched piece (prevents accidentally playing the old piece).
     pub engine_loading_piece: Option<String>,
-    /// If the user presses Play while a piece switch is still compiling or loading instruments,
-    /// start playing automatically the instant the new piece is ready.
-    pub play_when_ready: bool,
     /// Optional piece path deferred to background compilation right after the window opens.
     pub pending_initial_target: Option<PathBuf>,
     library_query: LibraryQuery,
@@ -1664,9 +1658,6 @@ pub struct DeskState {
     // Library & live engine
     pub library: LibraryState,
     pub auto_follow: bool,
-    /// Seeks resume sample-identical to playing from the start, at the cost of checkpoints
-    /// saved while playing; off, a seek pre-rolls a few seconds with held notes chased.
-    pub perfect_seek: bool,
     /// Fader and pan source values as they were before a refresh (an apply elsewhere, a source
     /// change before staging) moved them, until the next source is installed: a fader still
     /// at its earlier source value is untouched and follows the installed source.
@@ -1937,6 +1928,7 @@ impl DeskState {
         ));
 
         let mut st = Self {
+            transport: DeskTransport::default(),
             edits: Default::default(),
             document: DeskDocument {
                 workspace: ws,
@@ -1953,11 +1945,6 @@ impl DeskState {
             telemetry,
             viewport: (1680.0, 980.0),
             silent,
-            playing: false,
-            looping: false,
-            loop_span: None,
-            follow_playhead: true,
-            follow_paused_by_scroll: false,
             selection: Selection {
                 track: selected_track,
                 ..Default::default()
@@ -2004,7 +1991,6 @@ impl DeskState {
             frozen_strips: BTreeMap::new(),
             gates_report: None,
             gates_stale: false,
-            playback_source_mode: PlaybackSourceMode::default(),
             bounce_history: Vec::new(),
             suggest_bounce_prompt: false,
             bounce_mix_stale: false,
@@ -2032,7 +2018,6 @@ impl DeskState {
             library_scanning: false,
             loading_piece_label: None,
             engine_loading_piece: None,
-            play_when_ready: false,
             pending_initial_target: None,
             library_query,
             library_scan_seq: 0,
@@ -2044,7 +2029,6 @@ impl DeskState {
             fast_null_sink: false,
             library,
             auto_follow: true,
-            perfect_seek: false,
             source_values_before_refresh: SourceValues::new(),
             live,
             collab_store_error: None,
@@ -2165,8 +2149,8 @@ impl DeskState {
             ) {
                 Ok(handle) => {
                     handle.send(EngineCmd::SetSeekMode(self.seek_mode()));
-                    handle.send(EngineCmd::SetLooping(self.looping));
-                    handle.send(EngineCmd::SetLoop(self.loop_span));
+                    handle.send(EngineCmd::SetLooping(self.transport.looping));
+                    handle.send(EngineCmd::SetLoop(self.transport.loop_span));
                     let mix = compute_live_mix_state(self.mix_reference_topology(), &self.strips);
                     handle.send(EngineCmd::SetAllMix {
                         overrides: mix.overrides,
@@ -2674,7 +2658,7 @@ impl DeskState {
     }
 
     pub fn seek_mode(&self) -> SeekMode {
-        if self.perfect_seek {
+        if self.transport.perfect_seek {
             SeekMode::Exact
         } else {
             SeekMode::PreRoll
@@ -2683,7 +2667,7 @@ impl DeskState {
 
     /// Switches between exact and pre-roll seeks; the engine keeps the mode across reloads.
     pub fn set_perfect_seek(&mut self, on: bool) {
-        self.perfect_seek = on;
+        self.transport.perfect_seek = on;
         if let Some(eng) = &self.services.engine {
             eng.send(EngineCmd::SetSeekMode(self.seek_mode()));
         }
@@ -2850,12 +2834,12 @@ impl DeskState {
             self.loading_piece_label = None;
             self.pending_switch_target = None;
             self.is_compatible_switch = false;
-            self.play_when_ready = false;
+            self.transport.play_when_ready = false;
             let resume = self
                 .switch_origin
                 .take()
                 .is_some_and(|origin| origin.playing);
-            if resume && !self.playing {
+            if resume && !self.transport.playing {
                 self.play();
             }
             self.set_status("Cancelled piece switch");
@@ -2891,9 +2875,9 @@ impl DeskState {
         self.is_compatible_switch = same_spine || same_project;
         let origin = self.switch_origin.unwrap_or_else(|| SwitchOrigin {
             tick: self.playhead_tick(),
-            playing: self.playing || self.play_when_ready,
+            playing: self.transport.playing || self.transport.play_when_ready,
         });
-        if self.playing && !self.is_compatible_switch {
+        if self.transport.playing && !self.is_compatible_switch {
             self.pause();
         }
         self.switch_origin = Some(origin);
@@ -2901,7 +2885,8 @@ impl DeskState {
         self.cancel_bg_job_kind(&BgJobKind::Bounce);
         self.pending_switch_target = Some(path.to_path_buf());
         self.panic_audition();
-        self.play_when_ready |= self.is_compatible_switch && origin.playing && !self.playing;
+        self.transport.play_when_ready |=
+            self.is_compatible_switch && origin.playing && !self.transport.playing;
     }
 
     /// Open a target on the serial compile worker. A newer request replaces queued work.
@@ -2976,8 +2961,8 @@ impl DeskState {
             .switch_origin
             .take()
             .is_some_and(|origin| origin.playing);
-        self.play_when_ready = false;
-        if resume && !self.playing {
+        self.transport.play_when_ready = false;
+        if resume && !self.transport.playing {
             self.play();
         }
         let message = diagnostics
@@ -3024,12 +3009,12 @@ impl DeskState {
         let switching_piece = self.document.compile_target_path.as_deref() != Some(path);
         let keep_position = self.can_keep_switch_position(path, &piece.source);
         self.is_compatible_switch = keep_position;
-        if !keep_position && self.playing {
-            let queued = self.play_when_ready;
+        if !keep_position && self.transport.playing {
+            let queued = self.transport.play_when_ready;
             let origin = self.switch_origin;
             self.pause();
             self.switch_origin = origin;
-            self.play_when_ready = queued;
+            self.transport.play_when_ready = queued;
         }
         if self.services.engine.is_none() {
             self.finish_open_piece(path, piece, !keep_position);
@@ -3116,7 +3101,7 @@ impl DeskState {
     fn finish_switch_load(&mut self) {
         self.pending_switch_target = None;
         self.is_compatible_switch = false;
-        if std::mem::take(&mut self.play_when_ready) {
+        if std::mem::take(&mut self.transport.play_when_ready) {
             self.play();
         }
     }
@@ -3142,8 +3127,8 @@ impl DeskState {
                     .switch_origin
                     .take()
                     .is_some_and(|origin| origin.playing);
-                self.play_when_ready = false;
-                if resume && !self.playing {
+                self.transport.play_when_ready = false;
+                if resume && !self.transport.playing {
                     self.play();
                 }
                 if !failed {
@@ -3166,7 +3151,7 @@ impl DeskState {
                         self.pending_switch_target.take(),
                         self.switch_origin.take(),
                         self.is_compatible_switch,
-                        std::mem::take(&mut self.play_when_ready),
+                        std::mem::take(&mut self.transport.play_when_ready),
                     )
                 });
                 self.finish_open_piece(&path, *piece, reset_playhead);
@@ -3175,7 +3160,7 @@ impl DeskState {
                     self.pending_switch_target = target;
                     self.switch_origin = origin;
                     self.is_compatible_switch = compatible;
-                    self.play_when_ready = play;
+                    self.transport.play_when_ready = play;
                 }
             }
             Some(PendingSourceLoad::Refresh {
@@ -3194,7 +3179,7 @@ impl DeskState {
                     && self.loading_piece_label.is_none()
                 {
                     self.finish_switch_load();
-                    if !self.playing {
+                    if !self.transport.playing {
                         self.set_status(format!("Ready · {label}"));
                     }
                 }
@@ -3202,8 +3187,8 @@ impl DeskState {
         }
         self.push_live_mix();
         self.push_bounce_playback();
-        if self.playback_source_mode == PlaybackSourceMode::Bounce
-            && self.playing
+        if self.transport.playback_source_mode == PlaybackSourceMode::Bounce
+            && self.transport.playing
             && !self.render_play_active
             && self.active_bg_job_of_kind(&BgJobKind::Bounce).is_none()
         {
@@ -3269,9 +3254,9 @@ impl DeskState {
                     if std::mem::take(&mut self.awaiting_library_target) {
                         self.library.drawer_open |= launch.launched_on_library_dir;
                         if let Some(target) = launch.compile_target {
-                            let queued = self.play_when_ready;
+                            let queued = self.transport.play_when_ready;
                             self.open_piece_path(&target);
-                            self.play_when_ready |= queued;
+                            self.transport.play_when_ready |= queued;
                         } else {
                             self.loading_piece_label = None;
                             self.start_runtime(self.services.waker.0.clone(), self.fast_null_sink);
@@ -3531,7 +3516,7 @@ impl DeskState {
         self.preserve_strip_mix(&mut strips, switching_piece, !reset_playhead);
         let mode = if reset_playhead {
             SwapMode::Seek(ScoreTick::ZERO)
-        } else if switching_piece && !self.playing {
+        } else if switching_piece && !self.transport.playing {
             SwapMode::Seek(self.playhead_tick())
         } else {
             SwapMode::Gapless
@@ -3642,7 +3627,7 @@ impl DeskState {
                 .services
                 .engine
                 .as_ref()
-                .filter(|_| self.playing)
+                .filter(|_| self.transport.playing)
                 .map(|engine| ScoreTick(engine.telemetry().current_tick));
             live_tick
                 .or_else(|| self.switch_origin.map(|origin| origin.tick))
@@ -3711,10 +3696,10 @@ impl DeskState {
 
         if switching_piece {
             if reset_playhead {
-                self.looping = false;
-                self.loop_span = None;
+                self.transport.looping = false;
+                self.transport.loop_span = None;
                 self.camera = ArrangementCamera::default();
-                self.follow_paused_by_scroll = false;
+                self.transport.follow_paused_by_scroll = false;
                 self.selection.bars = None;
             }
             self.sketch_view.pinned_notice = None;
@@ -3808,8 +3793,8 @@ impl DeskState {
         self.reset_audio_source(audio_source, switching_piece);
 
         if let Some(eng) = &self.services.engine {
-            eng.send(EngineCmd::SetLooping(self.looping));
-            eng.send(EngineCmd::SetLoop(self.loop_span));
+            eng.send(EngineCmd::SetLooping(self.transport.looping));
+            eng.send(EngineCmd::SetLoop(self.transport.loop_span));
         }
 
         self.set_status(status);
@@ -3825,250 +3810,6 @@ impl DeskState {
                 false,
                 "Loaded the updated source".to_owned(),
             );
-        }
-    }
-
-    // ---- Transport & Navigation ----
-
-    pub fn play(&mut self) {
-        if !self.is_compatible_switch
-            && let Some((target, _)) = self.piece_loading_summary()
-        {
-            self.play_when_ready = true;
-            if let Some(origin) = &mut self.switch_origin {
-                origin.playing = true;
-            }
-            self.set_status(format!(
-                "Will play {target} as soon as it finishes loading…"
-            ));
-            return;
-        }
-        if !self.looping && self.playhead_tick() >= self.total_ticks() {
-            self.telemetry.current_tick = 0;
-            self.telemetry.current_frame = 0;
-        }
-        self.playing = true;
-        self.telemetry.playing = 1;
-        self.refresh_provenance(std::time::Instant::now(), true);
-        if self.playback_source_mode == PlaybackSourceMode::Bounce
-            && !self.render_play_active
-            && !self
-                .bg_jobs
-                .values()
-                .any(|entry| entry.kind == BgJobKind::Bounce)
-        {
-            self.refresh_bounce_for_mix();
-        }
-        if self.follow_paused_by_scroll {
-            self.follow_playhead = true;
-            self.follow_paused_by_scroll = false;
-        }
-        if let Some(eng) = &self.services.engine {
-            eng.send(EngineCmd::Play);
-        }
-        self.update_follow_playhead();
-        self.set_status(format!(
-            "Playing {} at {}",
-            self.document.topology.piece_name,
-            self.playhead_bar_beat()
-        ));
-    }
-
-    pub fn pause(&mut self) {
-        let tick = self.playhead_tick();
-        if let Some(origin) = &mut self.switch_origin {
-            origin.playing = false;
-            origin.tick = tick;
-        }
-        self.play_when_ready = false;
-        self.playing = false;
-        self.telemetry.playing = 0;
-        self.refresh_provenance(std::time::Instant::now(), true);
-        if let Some(eng) = &self.services.engine {
-            eng.send(EngineCmd::Pause);
-        }
-        self.set_status(format!("Paused at {}", self.playhead_bar_beat()));
-    }
-
-    pub fn toggle_play(&mut self) {
-        if !self.is_compatible_switch
-            && let Some((target, _)) = self.piece_loading_summary()
-        {
-            self.play_when_ready = !self.play_when_ready;
-            if let Some(origin) = &mut self.switch_origin {
-                origin.playing = self.play_when_ready;
-            }
-            self.set_status(if self.play_when_ready {
-                format!("Queued to play {target} as soon as it's ready…")
-            } else {
-                format!("Loading {target}… (play cancelled)")
-            });
-            return;
-        }
-        if self.playing {
-            self.pause();
-        } else {
-            self.play();
-        }
-    }
-
-    pub fn seek_to_tick(&mut self, tick: ScoreTick) {
-        let clamped = ScoreTick(tick.0.clamp(0, self.total_ticks().0));
-        if let Some(origin) = &mut self.switch_origin {
-            origin.tick = clamped;
-        }
-        let secs = self.document.topology.spine.ticks_to_seconds(clamped).0;
-        self.telemetry.current_tick = clamped.0;
-        self.telemetry.current_frame = (secs * f64::from(self.audio_sample_rate()))
-            .round()
-            .max(0.0) as u64;
-        self.handle_bounce_transport_edit(clamped);
-        if let Some(eng) = &self.services.engine {
-            eng.send(EngineCmd::SeekTick(clamped));
-        }
-        self.refresh_provenance(std::time::Instant::now(), true);
-        self.sync_keyboard_to_playhead();
-        self.sync_live_bindings();
-    }
-
-    pub fn skip_to_first_sound(&mut self) {
-        let t = first_sounding_tick(&self.document.workspace);
-        self.seek_to_tick(t);
-        self.set_status(format!(
-            "Skipped to first sound ({})",
-            self.playhead_bar_beat()
-        ));
-    }
-
-    pub fn first_sound_tick(&self) -> ScoreTick {
-        first_sounding_tick(&self.document.workspace)
-    }
-
-    pub fn seek_to_section(&mut self, sec_idx: usize) {
-        if let Some(sec) = self.document.topology.spine.sections.get(sec_idx).cloned() {
-            self.seek_to_tick(sec.span.start);
-            self.on_selection_or_playhead_changed();
-            self.set_status(format!("Section {}", self.humanized_section_name(&sec.id)));
-        }
-    }
-
-    pub fn loop_section(&mut self, sec_idx: usize) {
-        if let Some(sec) = self.document.topology.spine.sections.get(sec_idx).cloned() {
-            self.looping = true;
-            self.set_loop_span(Some(sec.span));
-            self.seek_to_tick(sec.span.start);
-            self.sync_note_scope_from_context();
-            self.handle_bounce_transport_edit(self.playhead_tick());
-            self.on_selection_or_playhead_changed();
-            self.set_status(format!("Looping {}", self.humanized_section_name(&sec.id)));
-        }
-    }
-
-    pub fn set_loop_span(&mut self, span: Option<TickSpan>) {
-        self.loop_span = span;
-        if let Some(eng) = &self.services.engine {
-            eng.send(EngineCmd::SetLoop(span));
-            eng.send(EngineCmd::SetLooping(self.looping));
-        }
-        self.handle_bounce_transport_edit(self.playhead_tick());
-        self.sync_note_scope_from_context();
-    }
-
-    pub fn toggle_loop(&mut self) {
-        self.looping = !self.looping;
-        if self.looping && self.loop_span.is_none() {
-            // Adopt active bar selection, or active section
-            let span = self
-                .selection
-                .bars
-                .or_else(|| self.active_section().map(|s| s.span));
-            self.loop_span = span;
-            if let Some(eng) = &self.services.engine {
-                eng.send(EngineCmd::SetLoop(span));
-            }
-        }
-        if let Some(eng) = &self.services.engine {
-            eng.send(EngineCmd::SetLooping(self.looping));
-        }
-        self.handle_bounce_transport_edit(self.playhead_tick());
-        self.set_status(if self.looping { "Loop on" } else { "Loop off" });
-    }
-
-    pub fn set_bar_selection(&mut self, span: Option<TickSpan>) {
-        self.selection.bars = span;
-        self.sync_note_scope_from_context();
-        self.on_selection_or_playhead_changed();
-    }
-
-    pub fn clear_selection(&mut self) {
-        self.selection.bars = None;
-        self.sync_note_scope_from_context();
-    }
-
-    pub fn jump_home(&mut self) {
-        if self.follow_paused_by_scroll {
-            self.follow_playhead = true;
-            self.follow_paused_by_scroll = false;
-        }
-        if self.follow_playhead {
-            self.camera.scroll_beat = 0.0;
-        }
-        self.seek_to_tick(ScoreTick::ZERO);
-        self.on_selection_or_playhead_changed();
-        self.set_status("Jumped to bar 1");
-    }
-
-    pub fn jump_end(&mut self) {
-        let end = self.total_ticks();
-        self.seek_to_tick(end);
-        if self.follow_playhead {
-            self.ensure_playhead_visible(true);
-        }
-        self.on_selection_or_playhead_changed();
-        self.set_status("Jumped to end of piece");
-    }
-
-    pub fn jump_section(&mut self, delta: isize) {
-        let len = self.document.topology.spine.sections.len();
-        if len == 0 {
-            return;
-        }
-        let cur_idx = self
-            .active_section()
-            .and_then(|a| {
-                self.document
-                    .topology
-                    .spine
-                    .sections
-                    .iter()
-                    .position(|s| s.id == a.id)
-            })
-            .unwrap_or(0);
-        let next = (cur_idx as isize + delta).clamp(0, len as isize - 1) as usize;
-        self.seek_to_section(next);
-    }
-
-    pub fn step_bars(&mut self, delta_bars: i64) {
-        let tick = self.playhead_tick();
-        let current = self.document.bars.number_at(tick);
-        let next = i64::from(current).saturating_add(delta_bars);
-        let target = if next < i64::from(self.document.bars.first_number()) {
-            ScoreTick::ZERO
-        } else if next > i64::from(self.document.bars.last_number()) {
-            self.total_ticks()
-        } else if let Some(dest) = self.document.bars.span(next as u32, next as u32) {
-            let offset = self
-                .document
-                .bars
-                .at(tick)
-                .map_or(0, |b| tick.0 - b.bar.start.0);
-            ScoreTick((dest.start.0 + offset).min(dest.end.0 - 1))
-        } else {
-            return;
-        };
-        self.seek_to_tick(target);
-        if self.follow_playhead {
-            self.ensure_playhead_visible(true);
         }
     }
 
@@ -4218,9 +3959,9 @@ impl DeskState {
     pub fn pan_arrangement(&mut self, delta_px: f32, timeline_w: f32) {
         let total_beats = self.total_beats();
         if self.camera.pan_by_px(delta_px, timeline_w, total_beats) {
-            if self.playing && self.follow_playhead && delta_px.abs() > 0.5 {
-                self.follow_playhead = false;
-                self.follow_paused_by_scroll = true;
+            if self.transport.playing && self.transport.follow_playhead && delta_px.abs() > 0.5 {
+                self.transport.follow_playhead = false;
+                self.transport.follow_paused_by_scroll = true;
             }
             self.sync_live_bindings();
         }
@@ -4233,9 +3974,9 @@ impl DeskState {
             .camera
             .set_scroll_beat(scroll_beat, l.timeline_w, total_beats)
         {
-            if manual_user_drag && self.playing && self.follow_playhead {
-                self.follow_playhead = false;
-                self.follow_paused_by_scroll = true;
+            if manual_user_drag && self.transport.playing && self.transport.follow_playhead {
+                self.transport.follow_playhead = false;
+                self.transport.follow_paused_by_scroll = true;
             }
             self.sync_live_bindings();
         }
@@ -4248,9 +3989,9 @@ impl DeskState {
 
     /// Toggle Follow Playhead mode (`F` shortcut or transport bar toggle).
     pub fn toggle_follow_playhead(&mut self) {
-        self.follow_playhead = !self.follow_playhead;
-        self.follow_paused_by_scroll = false;
-        if self.follow_playhead {
+        self.transport.follow_playhead = !self.transport.follow_playhead;
+        self.transport.follow_paused_by_scroll = false;
+        if self.transport.follow_playhead {
             self.ensure_playhead_visible(true);
             self.set_status("Follow playhead on");
         } else {
@@ -4261,14 +4002,14 @@ impl DeskState {
     /// Smart page-turn follow during playback: if playhead crosses 85% of viewport width
     /// or falls behind the left edge while zoomed in, turn cleanly so playhead sits at ~15%.
     pub fn update_follow_playhead(&mut self) -> bool {
-        if !self.follow_playhead || !self.playing {
+        if !self.transport.follow_playhead || !self.transport.playing {
             return false;
         }
         self.ensure_playhead_visible(false)
     }
 
     fn ensure_playhead_visible(&mut self, force_when_paused: bool) -> bool {
-        if !force_when_paused && (!self.follow_playhead || !self.playing) {
+        if !force_when_paused && (!self.transport.follow_playhead || !self.transport.playing) {
             return false;
         }
         let geom = self.timeline_geometry();
@@ -5817,7 +5558,7 @@ impl DeskState {
         self.review.note_scope_bars = self
             .selection
             .bars
-            .or(self.loop_span)
+            .or(self.transport.loop_span)
             .or_else(|| self.active_section().map(|s| s.span));
         self.review.note_scope_track = Some(self.selection.track);
     }
@@ -5988,7 +5729,7 @@ impl DeskState {
         let bpm = self.active_bpm();
         let tick = self
             .noodle
-            .effective_tick(self.playhead_tick(), self.playing, bpm);
+            .effective_tick(self.playhead_tick(), self.transport.playing, bpm);
         if let Some(nid) = self.selected_instrument_node() {
             self.noodle
                 .handle_kb_event(self.services.engine.as_ref(), nid, ev, tick);
@@ -6843,7 +6584,7 @@ impl DeskState {
             return None;
         }
         let (path, src) = self.active_source_entry()?;
-        if self.playing
+        if self.transport.playing
             && let Some(line_1based) = self
                 .active_provenance_lines
                 .get(path)
@@ -7118,7 +6859,7 @@ impl DeskState {
     }
 
     pub fn ring_out_seconds(&self) -> f64 {
-        if !self.playing {
+        if !self.transport.playing {
             return 0.0;
         }
         let rate = f64::from(self.audio_sample_rate());
@@ -7525,13 +7266,13 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
         if seq != s.last_telemetry_seq && (!s.is_piece_loading() || s.is_compatible_switch) {
             s.last_telemetry_seq = seq;
             let snap = eng.telemetry();
-            let was_playing = s.playing;
+            let was_playing = s.transport.playing;
             s.telemetry = snap;
-            s.playing = snap.playing != 0;
+            s.transport.playing = snap.playing != 0;
             let now = std::time::Instant::now();
             structural_change |= s.update_bounce_prompt(&eng, now, was_playing);
-            structural_change |= s.refresh_provenance(now, s.playing != was_playing);
-            if s.playing != was_playing {
+            structural_change |= s.refresh_provenance(now, s.transport.playing != was_playing);
+            if s.transport.playing != was_playing {
                 structural_change = true;
             }
             if s.update_follow_playhead() {
@@ -7564,7 +7305,7 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
             }
         }
 
-        if eng.is_active() || s.playing {
+        if eng.is_active() || s.transport.playing {
             tx.wake_after(Duration::from_millis(16));
         }
     }

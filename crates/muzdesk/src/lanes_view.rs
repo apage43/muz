@@ -401,8 +401,8 @@ fn arrangement_header(
     }
 
     let mut header_right = row().items_center().gap(if very_tight { 4.0 } else { 6.0 });
-    if let Some(loop_sp) = s.loop_span
-        && s.looping
+    if let Some(loop_sp) = s.transport.loop_span
+        && s.transport.looping
         && content_w >= 540.0
     {
         header_right = header_right.child(
@@ -413,7 +413,7 @@ fn arrangement_header(
             )
             .px(if tight { 5.0 } else { 8.0 })
             .on_press(|st: &mut DeskState| {
-                st.looping = false;
+                st.transport.looping = false;
                 st.set_loop_span(None);
                 st.set_status("Loop cleared");
             }),
@@ -771,8 +771,8 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
 
     // Loop range overlay + left/right resize handles painted ABOVE the viewport bracket so
     // loop handles stay draggable even inside the zoomed viewport bracket.
-    if let Some(span) = s.loop_span
-        && s.looping
+    if let Some(span) = s.transport.loop_span
+        && s.transport.looping
     {
         let lx0 = overview_geom.tick_to_x(span.start).clamp(0.0, timeline_w);
         let lx1 = overview_geom.tick_to_x(span.end).clamp(0.0, timeline_w);
@@ -793,7 +793,7 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                     .help("Drag to adjust loop start (Alt for unsnapped)")
                     .absolute((lx0 - 3.0).clamp(0.0, (timeline_w - 8.0).max(0.0)), 0.0)
                     .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
-                        if let Some(cur) = st.loop_span {
+                        if let Some(cur) = st.transport.loop_span {
                             let ov = st.overview_geometry_for(timeline_w);
                             let dx_ticks = ((d.dx as f64 / ov.px_per_beat.max(1e-6))
                                 * CANONICAL_PPQ as f64)
@@ -844,7 +844,7 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                     .help("Drag to adjust loop end (Alt for unsnapped)")
                     .absolute((lx1 - 4.0).clamp(0.0, (timeline_w - 8.0).max(0.0)), 0.0)
                     .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
-                        if let Some(cur) = st.loop_span {
+                        if let Some(cur) = st.transport.loop_span {
                             let ov = st.overview_geometry_for(timeline_w);
                             let dx_ticks = ((d.dx as f64 / ov.px_per_beat.max(1e-6))
                                 * CANONICAL_PPQ as f64)
@@ -1989,8 +1989,8 @@ fn lane_timeline_body(
     }
 
     // Active Loop span tint (amber top rail when looping is ON)
-    if let Some(span) = s.loop_span
-        && s.looping
+    if let Some(span) = s.transport.loop_span
+        && s.transport.looping
     {
         let lx0 = geom.tick_to_x(span.start);
         let lx1 = geom.tick_to_x(span.end);
@@ -2381,8 +2381,8 @@ fn expanded_folder_divider_body(
     }
 
     // Active loop indicator rail
-    if let Some(span) = s.loop_span
-        && s.looping
+    if let Some(span) = s.transport.loop_span
+        && s.transport.looping
     {
         let lx0 = geom.tick_to_x(span.start);
         let lx1 = geom.tick_to_x(span.end);

@@ -80,11 +80,11 @@ impl std::fmt::Debug for BounceJobOutput {
 
 impl DeskState {
     pub fn set_playback_source_mode(&mut self, mode: PlaybackSourceMode) {
-        if self.playback_source_mode == mode {
+        if self.transport.playback_source_mode == mode {
             return;
         }
         self.cancel_bg_job_kind(&BgJobKind::Bounce);
-        self.playback_source_mode = mode;
+        self.transport.playback_source_mode = mode;
         if mode == PlaybackSourceMode::Bounce {
             self.dismiss_bounce_prompt();
             self.refresh_bounce_for_mix();
@@ -99,7 +99,7 @@ impl DeskState {
     }
 
     pub fn refresh_bounce_for_mix(&mut self) {
-        self.playback_source_mode = PlaybackSourceMode::Bounce;
+        self.transport.playback_source_mode = PlaybackSourceMode::Bounce;
         self.dismiss_bounce_prompt();
         self.request_bounce(self.current_bounce_scope(), false);
     }
@@ -109,13 +109,14 @@ impl DeskState {
     }
 
     pub fn start_bounce(&mut self, scope: BounceScope) {
-        self.playback_source_mode = PlaybackSourceMode::Bounce;
+        self.transport.playback_source_mode = PlaybackSourceMode::Bounce;
         self.dismiss_bounce_prompt();
         self.request_bounce(scope, false);
     }
 
     pub fn active_loop_bounce_scope(&self) -> Option<BounceScope> {
-        self.loop_span
+        self.transport
+            .loop_span
             .or(self.selection.bars)
             .map(BounceScope::Loop)
     }
@@ -151,7 +152,7 @@ impl DeskState {
         if self.pending_switch_target.is_some() || artifact.rate != self.audio_sample_rate() {
             return;
         }
-        self.playback_source_mode = PlaybackSourceMode::Bounce;
+        self.transport.playback_source_mode = PlaybackSourceMode::Bounce;
         self.dismiss_bounce_prompt();
         if let Some(active) = &mut self.audio_backend.bounce
             && active.record_id == record_id
@@ -191,8 +192,8 @@ impl DeskState {
             self.stop_abx_compare();
         }
         if let BounceScope::Loop(span) = scope {
-            self.looping = true;
-            self.loop_span = Some(span);
+            self.transport.looping = true;
+            self.transport.loop_span = Some(span);
             self.telemetry.current_tick = span.start.0;
             if let Some(active) = &self.audio_backend.bounce {
                 self.telemetry.current_frame = active.playback.start_frame();
@@ -223,7 +224,7 @@ impl DeskState {
         }
         self.audio_backend.loading_bounce = None;
         if self.pending_switch_target.is_some()
-            || self.playback_source_mode != PlaybackSourceMode::Bounce
+            || self.transport.playback_source_mode != PlaybackSourceMode::Bounce
             || rate != self.audio_sample_rate()
         {
             return;
@@ -251,8 +252,8 @@ impl DeskState {
     }
 
     fn current_bounce_scope(&self) -> BounceScope {
-        if self.looping
-            && let Some(span) = self.loop_span
+        if self.transport.looping
+            && let Some(span) = self.transport.loop_span
             && contains_tick(span, self.playhead_tick())
         {
             return BounceScope::Loop(span);
@@ -388,7 +389,7 @@ impl DeskState {
             Ok(output) => {
                 if self.document.revision != output.revision
                     || rate != output.sample_rate
-                    || self.playback_source_mode != PlaybackSourceMode::Bounce
+                    || self.transport.playback_source_mode != PlaybackSourceMode::Bounce
                     || self.pending_switch_target.is_some()
                     || mix_signature != output.mix_signature
                 {
@@ -486,14 +487,16 @@ impl DeskState {
                 .as_ref()
                 .is_some_and(|bounce| match bounce.scope {
                     BounceScope::Loop(span) => {
-                        !self.looping || self.loop_span != Some(span) || !contains_tick(span, tick)
+                        !self.transport.looping
+                            || self.transport.loop_span != Some(span)
+                            || !contains_tick(span, tick)
                     }
                     BounceScope::WholePiece => false,
                 });
         let pending_wrong_scope = self.bounce_history.first().is_some_and(|record| {
             matches!(record.status, BounceStatus::Rendering(_))
                 && matches!(record.scope, BounceScope::Loop(span)
-                    if !self.looping || self.loop_span != Some(span) || !contains_tick(span, tick))
+                    if !self.transport.looping || self.transport.loop_span != Some(span) || !contains_tick(span, tick))
         });
         if needs_whole || pending_wrong_scope {
             self.clear_active_bounce();
@@ -541,11 +544,15 @@ impl DeskState {
         now: Instant,
         was_playing: bool,
     ) -> bool {
-        if !self.playing || !was_playing || self.render_play_active || self.abx.compare_active {
+        if !self.transport.playing
+            || !was_playing
+            || self.render_play_active
+            || self.abx.compare_active
+        {
             self.audio_backend.underruns_since = Some(now);
             return false;
         }
-        if self.playback_source_mode != PlaybackSourceMode::Bounce
+        if self.transport.playback_source_mode != PlaybackSourceMode::Bounce
             && !self.suggest_bounce_prompt
             && engine.has_recent_live_underruns(now, self.audio_backend.underruns_since)
         {
@@ -565,7 +572,7 @@ impl DeskState {
         {
             self.cancel_bg_job_kind(&BgJobKind::Bounce);
         } else {
-            self.playback_source_mode = PlaybackSourceMode::Bounce;
+            self.transport.playback_source_mode = PlaybackSourceMode::Bounce;
             self.dismiss_bounce_prompt();
             self.request_bounce(BounceScope::WholePiece, true);
         }

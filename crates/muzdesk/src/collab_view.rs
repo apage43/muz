@@ -746,7 +746,7 @@ fn notes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                             )
                             .on_press(move |st: &mut DeskState| {
                                 if let Some(span) = note_span {
-                                    st.looping = true;
+                                    st.transport.looping = true;
                                     st.set_loop_span(Some(span));
                                     st.seek_to_tick(span.start);
                                 } else if let Some(sec_id) = &note_sec
