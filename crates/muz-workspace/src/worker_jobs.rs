@@ -68,18 +68,18 @@ fn execute_with(
     ensure!(!preview || section.is_some(), "render.preview_section");
     let (revision, ws) =
         crate::CollaborationStore::open(root)?.compile_snapshot(Path::new(path))?;
-    let topo = ensure_renderable_topology(&ws);
+    let plan = muz_perform::PerformancePlan::owned(&ws, ensure_renderable_topology(&ws));
     let gates = matches!(req, DaemonRequest::RunGates { .. });
     let mut metrics = if gates || matches!(req, DaemonRequest::CheckTarget { .. }) {
         // The score rules judge the parts as performed, `with` modifiers included.
-        let performed = performed_parts(&ws, &topo.spine).map_err(|e| {
+        let performed = performed_parts(&plan).map_err(|e| {
             let at = e.at.as_ref().map_or(String::new(), |(file, span)| {
                 format!(" (at {file}:{}..{})", span.start, span.end)
             });
             anyhow::anyhow!("error[{}]: {e}{at}", e.code())
         })?;
         evaluate_static_checks(&StaticCheckInput {
-            topology: &topo,
+            topology: plan.topology(),
             parts: &ws.parts,
             performed: &performed,
             assertions: &ws.check_assertions,
@@ -102,7 +102,7 @@ fn execute_with(
         },
         ..Default::default()
     };
-    let mut prepared = PreparedRender::prepare(&ws, topo, &options).map_err(render_error)?;
+    let mut prepared = PreparedRender::prepare_planned(plan, &options).map_err(render_error)?;
     emit_warnings(&prepared.warnings);
     let mode = if preview {
         SectionMode::Preview

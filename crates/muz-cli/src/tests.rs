@@ -1409,3 +1409,36 @@ track lead_trk = lead -> synth.studio() -> master @ -3dB\n",
     assert!(std::fs::read(&mid).unwrap().starts_with(b"MThd"));
     assert!(run_dawproject(&piece, &mid, false, true).is_err());
 }
+
+#[test]
+fn eval_reports_every_layer_without_choosing_the_first_instrument() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("layers.mz");
+    let report = |a: &str, b: &str| {
+        std::fs::write(&path,format!("piece layers\nmeter 4/4\ntempo 120bpm\nform a:1\npart lead in a : Poly {{\n score {{ | g4:h a4:h | }}\n with vibrato(5Hz, 20c, 30ms)\n}}\n{a}\n{b}\n")).unwrap();
+        serde_json::from_str::<serde_json::Value>(&run_eval(&path, true).unwrap()).unwrap()
+    };
+    let a = "track synth_layer = lead -> synth.studio() -> master";
+    let b = "track bow_layer = lead -> synth.string_instrument() -> master";
+    let first = report(a, b);
+    let last = report(b, a);
+    for key in [
+        "track_performances",
+        "performed",
+        "target_performances",
+        "ambiguous_parts",
+        "failing_checks",
+    ] {
+        assert_eq!(first[key], last[key], "{key}");
+    }
+    assert_eq!(first["track_performances"]["bow_layer"], "lead/violin/1");
+    assert_eq!(first["track_performances"]["synth_layer"], "lead/generic");
+    assert_eq!(
+        first["ambiguous_parts"]["lead"],
+        serde_json::json!(["lead/generic", "lead/violin/1"])
+    );
+    let violin = &first["target_performances"]["lead/violin/1"];
+    assert_eq!(violin["string_plan"]["notes"].as_array().unwrap().len(), 2);
+    assert_eq!(first["performed"]["lead"]["tones"], violin["tones"]);
+    assert_ne!(first["performed"]["lead"]["gestures"], violin["gestures"]);
+}

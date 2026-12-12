@@ -1841,7 +1841,7 @@ fn lower_modifiers_located(
 
 /// A sample-rate-independent string-lane ramp planned in seconds; lowered to
 /// [`GestureKind::StringLaneRamp`] with frame-accurate duration at render time.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct TimedStringLaneRamp {
     pub at: Seconds,
     pub target: muz_types::StringLaneTarget,
@@ -1854,6 +1854,9 @@ pub struct TimedStringLaneRamp {
 /// per-tone MPE expression/articulation metadata, and timed CC/PitchBend/Keyswitch gestures.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PerformedPart {
+    /// Includes reuse during release tails as well as audible held-note steals.
+    pub stolen: Vec<crate::StolenVoice>,
+    pub string_plan: Option<crate::StringPlanReport>,
     pub tones: Vec<PerformedTone>,
     pub allocations: Vec<(u16, bool)>,
     pub tone_meta: BTreeMap<DefId, TonePerformanceMeta>,

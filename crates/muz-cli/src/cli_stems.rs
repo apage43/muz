@@ -144,9 +144,10 @@ fn stem_selection(topo: &SessionTopology, args: &StemArgs<'_>) -> Result<(Select
 pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
     let mut daemon = cli_daemon::attach_render(&args.daemon, path, "stems")?;
     let ws = compile_or_report(path)?;
-    emit_performance_warnings(&ws);
-    let topo = ensure_renderable_topology(&ws);
-    let (tracks, buses) = stem_selection(&topo, args)?;
+    let plan = muz_perform::PerformancePlan::owned(&ws, ensure_renderable_topology(&ws));
+    let topo = plan.topology();
+    emit_performance_warnings(&plan);
+    let (tracks, buses) = stem_selection(topo, args)?;
     let stems_dir = args
         .out_dir
         .map(Path::to_path_buf)
@@ -227,7 +228,7 @@ pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
             (section, parts, written)
         }
         None => {
-            let mut prepared = prepare_render(&ws, topo, vocals, true, false, rate)?;
+            let mut prepared = prepare_render(plan, vocals, true, false, rate)?;
             let parts = vocal_fallback_parts(prepared.warnings.iter().map(|w| w.code()));
             let output = prepared
                 .render_streamed(&request, &mut files, &|_| true)

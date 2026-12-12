@@ -27,7 +27,7 @@ pub use capture::{
     AudioFileKind, AudioFileWriter, Capture, CaptureFiles, CaptureSink, MemoryCaptures,
     SampleFormat, WrittenFile, write_audio_file,
 };
-pub use coverage::{CoverageIssue, CoverageKind, instrument_coverage};
+pub use coverage::{CoverageIssue, CoverageKind, instrument_coverage, planned_coverage};
 pub use error::{KeyswitchMiss, PluginFailure, RenderError, RenderWarning};
 pub use prepare::{
     LivePlugins, LiveRender, PerformFailures, PluginHostCommand, PluginHosting, PluginLoader,

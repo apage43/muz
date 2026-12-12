@@ -265,11 +265,10 @@ pub(crate) fn kernel_diagnostics(
 /// What each track's instrument does not do with what its part sends it
 /// (W0351-W0353: expression lanes it ignores, keyswitches that select none of
 /// its articulations, keys nothing answers), at the instrument expression.
-pub(crate) fn coverage_diagnostics(
-    ws: &CompiledWorkspace,
-    topo: &SessionTopology,
-) -> Vec<Diagnostic> {
-    let issues = muz_render::instrument_coverage(ws, topo);
+pub(crate) fn coverage_diagnostics(plan: &muz_perform::PerformancePlan<'_>) -> Vec<Diagnostic> {
+    let ws = plan.workspace();
+    let topo = plan.topology();
+    let issues = muz_render::planned_coverage(plan);
     if issues.is_empty() {
         return Vec::new();
     }

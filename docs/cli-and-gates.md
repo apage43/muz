@@ -34,6 +34,16 @@ Every public subcommand and option matches `mz <command> --help`:
 | `mz changes discard <change_ulid>` | Withdraw a staged record without applying it (moved to `.muzdesk/changes/discarded/`). | `--path <path>` |
 | `mz docs [topic]` | Print bundled offline documentation. Use `mz docs fields` for score, performance and patch signatures. With no topic, prints the index and topic list. | Topics: `index`, `lang`, `check`, `desk`, `architecture`, `friction`, `fields`, `std`, `packs` |
 
+### Which performance am I hearing?
+
+Start with `track_performances[track]` in `mz eval --json`. Two tracks can play the same notes differently. A synth playing `lead` might use `lead/generic` with pitch bends. A violin playing the same part might use `lead/violin/1` with bow changes and vibrato on individual notes. If several versions are audible, `ambiguous_parts[part]` lists them in a stable order. Changing the track order leaves the selection unchanged.
+
+- `parts[part]` is the written score, including syllable spans. `part_performance[part]` gives the modifiers and source information.
+- `performed[part]` always gives the generic performance used by score rules, including on a string-only part. Its `name` identifies the version. Earlier reports selected the first instrument on the part.
+- `target_performances[name]` gives the instrument-specific versions. Render preparation and coverage use each track's version. Diagnostics inspect each distinct audible version once. When there are several, a diagnostic names its version.
+
+Each performance pairs `tones` and `allocations` in order. An allocation gives the voice slot and whether the note continues that voice. `stolen` identifies the old and new tone, slot and time in seconds. A held note was still sounding before note-off. A release tail can also lose its slot. A null `release_tail_s` keeps a released slot busy until needed. For bowed strings, `string_plan.notes` records fingering, bow and technique by tone ID. `string_ramps` gives the control movements with start and duration in seconds.
+
 ### Finding a beat in `mz eval --json`
 
 Use `timeline.bars` for the conductor's clock. Each entry names the section occurrence, the global `bar`, the one-based `section_bar` and the meter. A pickup is global bar 0. Each bar and every entry in its `beats` array gives `start_tick`, `end_tick`, `start_s` and `end_s` from the start of the piece. Start is inclusive and end is exclusive. At an exact boundary, select the following beat. Beats count the denominator of the meter. Three beats of 3/8 each last half a quarter note. Use the supplied seconds during tempo ramps.

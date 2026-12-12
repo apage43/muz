@@ -63,8 +63,13 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
                 fallback: VocalFallback::Error,
                 ..Default::default()
             };
-            let mut prepared =
-                prepare_render(&ws, topo.clone(), vocals, true, false, DEFAULT_SAMPLE_RATE)?;
+            let mut prepared = prepare_render(
+                muz_perform::PerformancePlan::new(&ws, &topo),
+                vocals,
+                true,
+                false,
+                DEFAULT_SAMPLE_RATE,
+            )?;
             let output = prepared
                 .render(&RenderRequest::full().stems(Selection::All))
                 .map_err(render_error)?;

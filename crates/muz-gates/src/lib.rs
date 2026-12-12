@@ -46,6 +46,16 @@ use std::path::Path;
 /// (`muz_perform::allocate_voices`).
 pub type PerformedPart = (Vec<PerformedTone>, Vec<(u16, bool)>);
 
+/// Borrow the tones and allocations directly from the performance plan.
+pub type GatePerformance<'a> = (&'a [PerformedTone], &'a [(u16, bool)]);
+
+fn views(parts: &BTreeMap<String, PerformedPart>) -> BTreeMap<String, GatePerformance<'_>> {
+    parts
+        .iter()
+        .map(|(id, (tones, voices))| (id.clone(), (tones.as_slice(), voices.as_slice())))
+        .collect()
+}
+
 /// Left and right channels of one rendered target.
 pub type StereoSignal = (Vec<f32>, Vec<f32>);
 
@@ -336,24 +346,31 @@ impl PartNotPerformed {
     }
 }
 
-/// Every part of `ws` as it is performed (after its `with` modifiers), with its voice
-/// allocations: what the score rules (`range`, `monophonic`, `prosody`) of
-/// [`evaluate_static_checks`] judge. A part that cannot be performed is an error naming
-/// it; nothing falls back to the written score.
-pub fn performed_parts(
-    ws: &muz_score::CompiledWorkspace,
-    spine: &FormSpine,
-) -> Result<BTreeMap<String, PerformedPart>, PartNotPerformed> {
-    ws.parts
+/// Score rules judge each generic performance once, with its local modifiers.
+/// A physical fingering or bow choice on a particular track cannot change the
+/// score's range, voice or prosody verdict.
+pub fn performed_parts<'p>(
+    plan: &'p muz_perform::PerformancePlan<'_>,
+) -> Result<BTreeMap<String, GatePerformance<'p>>, PartNotPerformed> {
+    plan.workspace()
+        .parts
         .iter()
         .map(|(part_id, part)| {
-            let perf = Some(&part.performance);
-            muz_perform::lower_part_performed(&part.score, perf, spine)
-                .map(|p| (part_id.clone(), (p.tones, p.allocations)))
+            let generic = plan
+                .generic(part_id)
+                .expect("every written part has a generic performance");
+            generic
+                .performed()
+                .map(|p| {
+                    (
+                        part_id.clone(),
+                        (p.tones.as_slice(), p.allocations.as_slice()),
+                    )
+                })
                 .map_err(|error| PartNotPerformed {
                     part_id: part_id.clone(),
-                    at: perf.and_then(|p| error.written_at(p)),
-                    error,
+                    at: error.written_at(&part.performance),
+                    error: error.clone(),
                 })
         })
         .collect()
@@ -367,7 +384,7 @@ pub struct StaticCheckInput<'a> {
     pub parts: &'a muz_score::CompiledParts,
     /// The parts as performed, after their `with` modifiers ([`performed_parts`]): the
     /// score rules judge these tones.
-    pub performed: &'a BTreeMap<String, PerformedPart>,
+    pub performed: &'a BTreeMap<String, GatePerformance<'a>>,
     /// `check <expr>` results from compilation.
     pub assertions: &'a [CheckAssertionResult],
     /// Directory that relative sample paths resolve against.
@@ -376,8 +393,8 @@ pub struct StaticCheckInput<'a> {
 
 /// The tones of `performed` with a voice allocation each, allocating here when
 /// the caller passed none.
-fn allocations(performed: &PerformedPart) -> Cow<'_, [(u16, bool)]> {
-    let (tones, given) = performed;
+fn allocations<'a>(performed: &GatePerformance<'a>) -> Cow<'a, [(u16, bool)]> {
+    let (tones, given) = *performed;
     if given.len() == tones.len() {
         Cow::Borrowed(given)
     } else {
@@ -502,7 +519,7 @@ fn evaluate_static(input: &StaticCheckInput<'_>, knows_buses: bool) -> Vec<GateM
             continue;
         };
         let performed = &input.performed[part_id];
-        let tones = &performed.0;
+        let tones = performed.0;
         let from = metrics.len();
         for (index, rule) in decl.rules.iter().enumerate() {
             let rule_from = metrics.len();
@@ -613,7 +630,7 @@ fn evaluate_static(input: &StaticCheckInput<'_>, knows_buses: bool) -> Vec<GateM
         let Some(performed) = input.performed.get(part_id) else {
             continue;
         };
-        let notes = zones::uncovered_notes(zones, &performed.0, &allocations(performed));
+        let notes = zones::uncovered_notes(zones, performed.0, &allocations(performed));
         if !notes.is_empty() {
             metrics.push(note_count_metric(
                 "zone_coverage",
@@ -654,12 +671,11 @@ fn note_count_metric(
 /// `zone_coverage` report that they have no zone sampler, and only
 /// declarations holding a score rule are checked for an unknown target.
 /// Prefer [`evaluate_static_checks`].
-#[allow(clippy::type_complexity)]
 pub fn evaluate_static_gates_with_tracks(
     decls: &[GateDecl],
     tracks: &[TrackBinding],
     parts: &muz_score::CompiledParts,
-    performed: &BTreeMap<String, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
+    performed: &BTreeMap<String, PerformedPart>,
     spine: &FormSpine,
 ) -> Vec<GateMetric> {
     let topology = SessionTopology {
@@ -672,7 +688,7 @@ pub fn evaluate_static_gates_with_tracks(
         &StaticCheckInput {
             topology: &topology,
             parts,
-            performed,
+            performed: &views(performed),
             assertions: &[],
             root_dir: Path::new(""),
         },
@@ -682,11 +698,10 @@ pub fn evaluate_static_gates_with_tracks(
 
 /// Evaluate score and performance rules for the declared parts.
 /// See [`evaluate_static_gates_with_tracks`].
-#[allow(clippy::type_complexity)]
 pub fn evaluate_static_gates(
     decls: &[GateDecl],
     parts: &muz_score::CompiledParts,
-    performed: &BTreeMap<String, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
+    performed: &BTreeMap<String, PerformedPart>,
     spine: &FormSpine,
 ) -> Vec<GateMetric> {
     evaluate_static_gates_with_tracks(decls, &[], parts, performed, spine)

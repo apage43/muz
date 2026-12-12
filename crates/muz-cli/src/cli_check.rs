@@ -123,27 +123,27 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     let run_audio = opts.runs_audio();
     let mut daemon = attach_check_daemon(opts, path, run_audio)?;
     let ws = compile_workspace(path, false)?;
-    let events = performance_warnings(&ws)?;
+    let plan = muz_perform::PerformancePlan::owned(&ws, ensure_renderable_topology(&ws));
+    let events = performance_warnings(&plan)?;
     let mut compile_warnings = ws.warnings.clone();
     if !opts.json {
         compile_warnings.extend(check_report::group_performance(&events));
     }
-    let topo = ensure_renderable_topology(&ws);
-    let mut metrics = static_check_metrics(&ws, &topo)?;
-    let references = check_report::load_references(&opts.references, &topo, DEFAULT_SAMPLE_RATE)?;
+    let mut metrics = static_check_metrics(&plan)?;
+    let references =
+        check_report::load_references(&opts.references, plan.topology(), DEFAULT_SAMPLE_RATE)?;
 
     if !run_audio {
         if opts.json {
             metrics.extend(events.into_iter().map(check_report::performance_metric));
         }
-        return static_report(&ws, &topo, metrics, &mut compile_warnings, opts.json);
+        return static_report(&plan, metrics, &mut compile_warnings, opts.json);
     }
     if !opts.json && !compile_warnings.is_empty() {
         eprintln!("{}", render_diagnostics(&compile_warnings));
     }
 
-    let (topo, section) =
-        run_check_render(&ws, topo, opts, daemon.as_mut(), &references, &mut metrics)?;
+    let (topo, section) = run_check_render(plan, opts, daemon.as_mut(), &references, &mut metrics)?;
     let comparison = apply_baselines(opts, &ws, &mut metrics);
     if let Err(error) = &comparison {
         eprintln!("error: {error:#}");
@@ -177,8 +177,10 @@ fn attach_check_daemon(
 
 /// Performance errors stop the check. Keep the original warning events until
 /// the caller has chosen text or JSON.
-fn performance_warnings(ws: &CompiledWorkspace) -> Result<Vec<muz_perform::PerformanceEvent>> {
-    let (errors, warnings): (Vec<_>, Vec<_>) = muz_perform::performance_events(ws)
+fn performance_warnings(
+    plan: &muz_perform::PerformancePlan<'_>,
+) -> Result<Vec<muz_perform::PerformanceEvent>> {
+    let (errors, warnings): (Vec<_>, Vec<_>) = muz_perform::planned_events(plan)
         .into_iter()
         .partition(|e| e.diagnostic.severity == DiagnosticSeverity::Error);
     if !errors.is_empty() {
@@ -197,18 +199,19 @@ fn performance_warnings(ws: &CompiledWorkspace) -> Result<Vec<muz_perform::Perfo
 /// other device that cannot be built an error), then the diagnostics, the
 /// rule rows and the summary line.
 fn static_report(
-    ws: &CompiledWorkspace,
-    topo: &SessionTopology,
+    plan: &muz_perform::PerformancePlan<'_>,
     mut metrics: Vec<GateMetric>,
     compile_warnings: &mut Vec<Diagnostic>,
     json: bool,
 ) -> Result<(String, bool)> {
+    let ws = plan.workspace();
+    let topo = plan.topology();
     let (kernel_errors, kernel_warnings): (Vec<Diagnostic>, Vec<Diagnostic>) =
         crate::cli_kernels::kernel_diagnostics(ws, topo, DEFAULT_SAMPLE_RATE)
             .into_iter()
             .partition(|d| d.severity == DiagnosticSeverity::Error);
     compile_warnings.extend(kernel_warnings);
-    compile_warnings.extend(crate::cli_kernels::coverage_diagnostics(ws, topo));
+    compile_warnings.extend(crate::cli_kernels::coverage_diagnostics(plan));
     let failed =
         !kernel_errors.is_empty() || metrics.iter().any(|m| m.severity == GateSeverity::Fail);
     if json {
@@ -277,19 +280,20 @@ fn static_summary(ws: &CompiledWorkspace) -> String {
 /// and leaves no audio to measure. Returns the rendered topology and the
 /// resolved section id.
 fn run_check_render(
-    ws: &CompiledWorkspace,
-    topo: SessionTopology,
+    plan: muz_perform::PerformancePlan<'_>,
     opts: &CheckOptions<'_>,
     daemon: Option<&mut Session>,
     references: &BTreeMap<String, StereoSignal>,
     metrics: &mut Vec<GateMetric>,
 ) -> Result<(SessionTopology, Option<String>)> {
+    let ws = plan.workspace();
+    let topo = plan.topology();
     let vocals = VocalPolicy {
         fresh: false,
         fallback: opts.vocals,
         ..Default::default()
     };
-    let bus_targets: BTreeSet<String> = acoustic_bus_targets(&topo).into_iter().collect();
+    let bus_targets: BTreeSet<String> = acoustic_bus_targets(topo).into_iter().collect();
     let request = match opts.section {
         Some(section) => RenderRequest::section(section, SectionMode::Exact),
         None => RenderRequest::full(),
@@ -306,7 +310,7 @@ fn run_check_render(
     let mut fallback_parts = 0;
     let (rendered, topo, section_id) = match daemon {
         Some(session) => {
-            let section_id = resolve(&topo)?;
+            let section_id = resolve(topo)?;
             let rendered = match cli_daemon::render(
                 session,
                 ws,
@@ -328,10 +332,10 @@ fn run_check_render(
                     None => return Err(cli_daemon::render_failure(error)),
                 },
             };
-            (rendered, topo, section_id)
+            (rendered, plan.into_topology(), section_id)
         }
         None => {
-            let mut prepared = prepare_render(ws, topo, vocals, true, false, DEFAULT_SAMPLE_RATE)?;
+            let mut prepared = prepare_render(plan, vocals, true, false, DEFAULT_SAMPLE_RATE)?;
             fallback_parts = vocal_fallback_parts(prepared.warnings.iter().map(|w| w.code()));
             let section_id = resolve(&prepared.topology)?;
             let rendered = match prepared.render(&request) {
@@ -408,11 +412,12 @@ fn apply_baselines(
 /// The score and performance rules and `check <expr>` assertions of `ws`,
 /// judged on the topology that would be rendered.
 pub(crate) fn static_check_metrics(
-    ws: &CompiledWorkspace,
-    topo: &SessionTopology,
+    plan: &muz_perform::PerformancePlan<'_>,
 ) -> Result<Vec<GateMetric>> {
     // The score rules judge the parts as performed, `with` modifiers included.
-    let performed = muz_gates::performed_parts(ws, &topo.spine)
+    let ws = plan.workspace();
+    let topo = plan.topology();
+    let performed = muz_gates::performed_parts(plan)
         .map_err(|e| compile_failed(format!("error[{}]: {e}", e.code())))?;
     Ok(evaluate_static_checks(&StaticCheckInput {
         topology: topo,

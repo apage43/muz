@@ -6,9 +6,7 @@ use crate::vocals::{CANONICAL_VOCAL_SAMPLE_RATE, build_vocal_synth_requests, voc
 use crate::{PluginFailure, RenderError, RenderWarning, asset_source_digest, total_piece_frames};
 use muz_graph::{AuditionCache, GraphExecutor};
 use muz_kernels::{GainKernel, UnansweredNotes, instantiate_on_timeline};
-use muz_perform::{
-    GestureSchedule, PerformedPart, lower_part_performed_for, string_target_for_device,
-};
+use muz_perform::{GestureSchedule, PerformancePlan};
 use muz_plugins::vocal_runner::{
     VocalFallbackPolicy, VocalRenderOutput, mix_vocal_renders, synthesize_vocals_builtin,
     synthesize_vocals_cached_or_preview_for_piece, synthesize_vocals_for_piece,
@@ -394,9 +392,19 @@ impl PreparedRender {
     /// caller), builds every kernel and compiles the graph.
     pub fn prepare(
         ws: &CompiledWorkspace,
-        mut topology: SessionTopology,
+        topology: SessionTopology,
         options: &PrepareOptions,
     ) -> Result<Self, RenderError> {
+        Self::prepare_planned(PerformancePlan::owned(ws, topology), options)
+    }
+
+    /// Reuse the decisions already inspected by diagnostics and score gates.
+    pub fn prepare_planned(
+        plan: PerformancePlan<'_>,
+        options: &PrepareOptions,
+    ) -> Result<Self, RenderError> {
+        let ws = plan.workspace();
+        let topology = plan.topology();
         let rate = options.sample_rate;
         let mut warnings = Vec::new();
         if ws.topology.tracks.is_empty() && !ws.parts.is_empty() {
@@ -406,22 +414,12 @@ impl PreparedRender {
         }
 
         let start = std::time::Instant::now();
-        let mut performed: BTreeMap<NodeId, PerformedPart> = BTreeMap::new();
+        let mut performed = BTreeMap::new();
         for tr in &topology.tracks {
             if let (Some(part_id), Some(node)) = (&tr.part_id, tr.instrument_node)
-                && let Some(part) = ws.parts.get(part_id)
+                && let Some(realization) = plan.track(&tr.track_id)
             {
-                let string_target = topology
-                    .devices
-                    .iter()
-                    .find(|d| d.node_id == node)
-                    .and_then(string_target_for_device);
-                match lower_part_performed_for(
-                    &part.score,
-                    Some(&part.performance),
-                    &topology.spine,
-                    string_target,
-                ) {
+                match realization.performed() {
                     Ok(part_performed) => {
                         performed.insert(node, part_performed);
                     }
@@ -429,13 +427,13 @@ impl PreparedRender {
                         warnings.push(RenderWarning::PartNotPerformed {
                             part: part_id.clone(),
                             track: tr.track_id.clone(),
-                            error,
+                            error: error.clone(),
                         });
                     }
                     Err(error) => {
                         return Err(RenderError::Perform {
                             part: part_id.clone(),
-                            error,
+                            error: error.clone(),
                         });
                     }
                 }
@@ -508,17 +506,25 @@ impl PreparedRender {
             resolved_devs.insert(dev.node_id, resolved);
         }
         let (host, handles) = (&mut plugins.host, &plugins.handles);
-        for message in resolve_external_automations(&mut topology.automations, |node, key| {
-            match handles.get(&node) {
-                Some(&handle) => Some(host.resolve_param(handle, key)),
-                None => isolated.get(&node).map(|kernel| kernel.resolve_param(key)),
+        // Host parameter IDs belong to scheduling. Fork the lane data only
+        // for a session that actually has unresolved plugin controls.
+        let mut automations = std::borrow::Cow::Borrowed(topology.automations.as_slice());
+        if automations
+            .iter()
+            .any(|a| a.param == muz_types::UNRESOLVED_EXTERNAL_PARAM)
+        {
+            for message in resolve_external_automations(automations.to_mut(), |node, key| {
+                match handles.get(&node) {
+                    Some(&handle) => Some(host.resolve_param(handle, key)),
+                    None => isolated.get(&node).map(|kernel| kernel.resolve_param(key)),
+                }
+            }) {
+                warnings.push(RenderWarning::PluginAutomation { message });
             }
-        }) {
-            warnings.push(RenderWarning::PluginAutomation { message });
         }
 
         let start = std::time::Instant::now();
-        let mut schedule = GestureSchedule::new(&topology.automations, &topology.spine, rate);
+        let mut schedule = GestureSchedule::new(&automations, &topology.spine, rate);
         for (&node, part) in &performed {
             schedule.add_part(node, part);
         }
@@ -548,7 +554,7 @@ impl PreparedRender {
             .iter()
             .filter_map(|t| t.instrument_node.map(|n| (n, t)))
             .collect();
-        let vocal_total_frames = vocal_piece_frames(&topology, CANONICAL_VOCAL_SAMPLE_RATE);
+        let vocal_total_frames = vocal_piece_frames(topology, CANONICAL_VOCAL_SAMPLE_RATE);
         let mut plugin_modes = Vec::new();
         let mut restart_signals = BTreeMap::new();
         let mut plugin_health = Vec::new();
@@ -687,7 +693,7 @@ impl PreparedRender {
         // played into silence (W0369), which covers the rendered window only
         // and would otherwise say the same thing twice.
         let start = std::time::Instant::now();
-        let coverage = crate::coverage::coverage(ws, &topology, &performed);
+        let coverage = crate::coverage::coverage(&plan);
         let coverage_time = start.elapsed();
         warnings.extend(
             coverage
@@ -697,6 +703,14 @@ impl PreparedRender {
                 .map(RenderWarning::Coverage),
         );
 
+        let resolved = match automations {
+            std::borrow::Cow::Owned(lanes) => Some(lanes),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        let mut topology = plan.into_topology();
+        if let Some(lanes) = resolved {
+            topology.automations = lanes;
+        }
         let audition = options.audition.then(|| {
             AuditionCache::attach(
                 &topology,

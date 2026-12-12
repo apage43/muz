@@ -6,14 +6,14 @@ use crate::errors::Coded;
 use crate::errors::usage;
 use crate::{cli_daemon, cli_kernels, compile_or_report, render_diagnostics, render_profile};
 use anyhow::{Context, Result};
+use muz_perform::PerformancePlan;
 use muz_render::{
     AudioFileKind, Checkpoints, DEFAULT_SAMPLE_RATE, Exactness, PluginHosting, PrepareOptions,
     PreparedRender, RenderError, RenderOutput, RenderRequest, RenderWarning, SampleFormat,
     SectionMode, VocalFallback, VocalPolicy, ensure_renderable_topology, write_audio_file,
 };
-use muz_score::CompiledWorkspace;
 use muz_types::{DiagCode, DiagnosticSeverity};
-use muz_types::{GateMetric, GateSeverity, SessionTopology};
+use muz_types::{GateMetric, GateSeverity};
 use std::path::{Path, PathBuf};
 
 /// `mz render` arguments.
@@ -114,8 +114,8 @@ pub(crate) fn render_error(error: RenderError) -> anyhow::Error {
 /// Prints on stderr, as `mz check` reports them, what performing the parts
 /// changes unasked: a note clamped at the start, a stolen voice, notes that
 /// start after the render ends. Performance errors fail the render itself.
-pub(crate) fn emit_performance_warnings(ws: &CompiledWorkspace) {
-    let events: Vec<_> = muz_perform::performance_events(ws)
+pub(crate) fn emit_performance_warnings(plan: &PerformancePlan<'_>) {
+    let events: Vec<_> = muz_perform::planned_events(plan)
         .into_iter()
         .filter(|e| e.diagnostic.severity == DiagnosticSeverity::Warning)
         .collect();
@@ -134,8 +134,7 @@ pub(crate) fn emit_render_warnings(warnings: &[RenderWarning]) {
 }
 
 pub(crate) fn prepare_render(
-    ws: &CompiledWorkspace,
-    topology: SessionTopology,
+    plan: PerformancePlan<'_>,
     vocals: VocalPolicy,
     offline: bool,
     audition: bool,
@@ -151,7 +150,8 @@ pub(crate) fn prepare_render(
         plugin_hosting: PluginHosting::Isolated(plugin_host_command),
         ..Default::default()
     };
-    let prepared = PreparedRender::prepare(ws, topology, &options).map_err(|error| {
+    let ws = plan.workspace();
+    let prepared = PreparedRender::prepare_planned(plan, &options).map_err(|error| {
         // A refused patch program is shown at the expression it came from.
         if let RenderError::Device(kernel_error) = &error
             && let Some(d) = cli_kernels::patch_rejection(ws, kernel_error)
@@ -313,7 +313,9 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
         topo.spine.tail_s = Some(tail);
         std::sync::Arc::make_mut(&mut ws.topology).spine.tail_s = Some(tail);
     }
-    emit_performance_warnings(&ws);
+    let plan = PerformancePlan::owned(&ws, topo);
+    let topo = plan.topology();
+    emit_performance_warnings(&plan);
     let out_path = args
         .out
         .map(Path::to_path_buf)
@@ -359,10 +361,10 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
                 .filter(|m| matches!(*m, "1" | "full" | "audition"))
             {
                 let mut live =
-                    prepare_render(&ws, topo.clone(), vocals, false, mode == "audition", rate)?;
+                    prepare_render(plan.clone(), vocals, false, mode == "audition", rate)?;
                 render_profile::measure(&mut live, mode != "1", mode == "audition")?;
             }
-            let mut prepared = prepare_render(&ws, topo, vocals, true, false, rate)?;
+            let mut prepared = prepare_render(plan, vocals, true, false, rate)?;
             let parts = vocal_fallback_parts(prepared.warnings.iter().map(RenderWarning::code));
             let offline_profile = profile.as_deref() == Some("offline");
             if offline_profile {

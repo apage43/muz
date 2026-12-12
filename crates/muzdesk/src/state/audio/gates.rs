@@ -296,7 +296,8 @@ impl DeskState {
             move |entry| {
                 let run = || -> Result<_> {
                     let topology = ensure_renderable_topology(&ws);
-                    let performed = muz_gates::performed_parts(&ws, &topology.spine)?;
+                    let plan = muz_perform::PerformancePlan::new(&ws, &topology);
+                    let performed = muz_gates::performed_parts(&plan)?;
                     let mut metrics = muz_gates::evaluate_static_checks(&StaticCheckInput {
                         topology: &topology,
                         parts: &ws.parts,

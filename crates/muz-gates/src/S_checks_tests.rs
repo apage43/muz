@@ -163,7 +163,7 @@ impl Piece {
         evaluate_static_checks(&StaticCheckInput {
             topology: &self.topology,
             parts: &self.parts,
-            performed: &self.performed,
+            performed: &views(&self.performed),
             assertions,
             root_dir,
         })

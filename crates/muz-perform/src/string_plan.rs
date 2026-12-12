@@ -25,7 +25,7 @@ use muz_types::{
 use std::collections::BTreeMap;
 
 /// Calibrated orchestral string family for physical string-layout planning.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StringFamilyId {
     Violin = 0,
     Viola = 1,
@@ -78,7 +78,7 @@ impl StringFamilyId {
 
 /// Target instrument configuration passed from the track/device graph into the
 /// phrase-bounded string planner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StringPlanTarget {
     pub family: StringFamilyId,
     pub players: u16,
@@ -117,7 +117,7 @@ pub fn string_target_for_device(device: &DeviceInstanceSpec) -> Option<StringPla
 }
 
 /// Planned realization of one tone, for inspection and tests.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct PlannedStringNote {
     pub tone_id: DefId,
     pub string_idx: u8,
@@ -127,7 +127,7 @@ pub struct PlannedStringNote {
     pub technique: StringTechnique,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct StringPlanReport {
     pub notes: Vec<PlannedStringNote>,
 }

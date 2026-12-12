@@ -16,7 +16,8 @@ fn rules(score: &str, with: &str) -> (GateMetric, GateMetric) {
          check lead: monophonic(1/32beats), range(C4..C5)\n"
     );
     let ws = compile_source_str("rules.mz", &src).unwrap_or_else(|d| panic!("{d:#?}"));
-    let performed = performed_parts(&ws, &ws.topology.spine).unwrap();
+    let plan = muz_perform::PerformancePlan::new(&ws, &ws.topology);
+    let performed = performed_parts(&plan).unwrap();
     let metrics = evaluate_static_checks(&StaticCheckInput {
         topology: &ws.topology,
         parts: &ws.parts,

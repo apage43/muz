@@ -309,8 +309,11 @@ pub fn run_eval(path: &Path, json: bool) -> Result<String> {
     let ws = compile_or_report(path)?;
     // A part that cannot be performed is shown as `mz check` shows it: with its
     // code and the `with` item that raised it.
-    let perform_errors: Vec<Diagnostic> = muz_perform::performance_diagnostics(&ws)
+    let topo = ensure_renderable_topology(&ws);
+    let plan = muz_perform::PerformancePlan::new(&ws, &topo);
+    let perform_errors: Vec<Diagnostic> = muz_perform::planned_events(&plan)
         .into_iter()
+        .map(|event| event.diagnostic)
         .filter(|d| d.severity == DiagnosticSeverity::Error)
         .collect();
     if !perform_errors.is_empty() {
@@ -321,15 +324,13 @@ pub fn run_eval(path: &Path, json: bool) -> Result<String> {
         )));
     }
     // Failing checks are shown, not enforced: `mz check` is the gate.
-    let topo = ensure_renderable_topology(&ws);
     let bounds = check_report::RuleBounds::of(&topo);
-    let failing: Vec<GateMetric> = static_check_metrics(&ws, &topo)?
+    let failing: Vec<GateMetric> = static_check_metrics(&plan)?
         .into_iter()
         .filter(|m| m.severity == GateSeverity::Fail)
         .collect();
     if json {
-        let performed = eval_json::perform_parts(&ws)?;
-        let report = eval_json::eval_report(&ws, &performed, &failing);
+        let report = eval_json::eval_report(&plan, &failing)?;
         return Ok(serde_json::to_string_pretty(&report)?);
     }
 

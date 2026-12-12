@@ -406,6 +406,7 @@ pub(crate) fn group_performance(events: &[muz_perform::PerformanceEvent]) -> Vec
         if let Some(previous) = &event.previous_modifier {
             let key = (
                 &event.part,
+                &event.realization,
                 &event.section,
                 previous,
                 &event.diagnostic.file,

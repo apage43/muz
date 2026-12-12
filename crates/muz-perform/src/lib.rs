@@ -142,6 +142,16 @@ pub fn lower_part_performed_for(
     spine: &FormSpine,
     string_target: Option<StringPlanTarget>,
 ) -> Result<PerformedPart, PerformError> {
+    realize(part, perf, spine, string_target, VoicePolicy::default())
+}
+
+fn realize(
+    part: &PartScore,
+    perf: Option<&muz_score::PartPerformanceData>,
+    spine: &FormSpine,
+    string_target: Option<StringPlanTarget>,
+    policy: VoicePolicy,
+) -> Result<PerformedPart, PerformError> {
     let mut tones = lower_part(part, spine)?;
     let suppress_pb_vib = string_target.is_some();
     let (tone_meta, outcome) = match perf {
@@ -160,7 +170,7 @@ pub fn lower_part_performed_for(
     {
         string_plan::roll_stops(&mut tones, &tone_meta, &outcome.strummed, target);
     }
-    let voices = allocate_voices_with(&tones, &VoicePolicy::default());
+    let voices = allocate_voices_with(&tones, &policy);
     warnings.extend(past_end(&tones, spine));
     warnings.extend(
         voices
@@ -176,14 +186,23 @@ pub fn lower_part_performed_for(
     let mut performed = PerformedPart {
         tones,
         allocations: voices.allocations,
+        stolen: voices.stolen,
         tone_meta,
         extra_gestures: outcome.extra_gestures,
         warnings,
         ..Default::default()
     };
     if let Some(target) = string_target {
-        string_plan::plan_string_performance(&part.part_id, &mut performed, perf, target, spine)
-            .map_err(PerformError::StringPlan)?;
+        performed.string_plan = Some(
+            string_plan::plan_string_performance(
+                &part.part_id,
+                &mut performed,
+                perf,
+                target,
+                spine,
+            )
+            .map_err(PerformError::StringPlan)?,
+        );
     }
     Ok(performed)
 }
@@ -346,6 +365,7 @@ pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_typ
 
 /// An individual diagnostic with its musical context, before display grouping.
 pub struct PerformanceEvent {
+    pub realization: Option<String>,
     pub diagnostic: muz_types::Diagnostic,
     pub part: String,
     pub section: Option<String>,
@@ -354,6 +374,12 @@ pub struct PerformanceEvent {
 }
 
 pub fn performance_events(ws: &muz_score::CompiledWorkspace) -> Vec<PerformanceEvent> {
+    planned_events(&PerformancePlan::new(ws, &ws.topology))
+}
+
+/// Diagnose every distinct audible version, including generic layers.
+pub fn planned_events(plan: &PerformancePlan<'_>) -> Vec<PerformanceEvent> {
+    let ws = plan.workspace();
     use muz_types::{ByteSpan, DiagCode, Diagnostic, DiagnosticSeverity};
     let target = ws.source.target_path.display().to_string();
     let diagnostic = |code: DiagCode,
@@ -362,6 +388,7 @@ pub fn performance_events(ws: &muz_score::CompiledWorkspace) -> Vec<PerformanceE
                       part_id: &str,
                       message: String| {
         PerformanceEvent {
+            realization: None,
             part: part_id.to_owned(),
             section: None,
             previous_modifier: None,
@@ -376,34 +403,12 @@ pub fn performance_events(ws: &muz_score::CompiledWorkspace) -> Vec<PerformanceE
         }
     };
     let mut out = Vec::new();
-    let mut string_targets = std::collections::BTreeMap::<_, Vec<_>>::new();
-    for track in &ws.topology.tracks {
-        if let (Some(part), Some(node)) = (&track.part_id, track.instrument_node)
-            && let Some(device) = ws.topology.devices.iter().find(|d| d.node_id == node)
-            && let Some(target) = string_target_for_device(device)
-        {
-            let targets = string_targets.entry(part.as_str()).or_default();
-            if !targets.contains(&target) {
-                targets.push(target);
-            }
-        }
-    }
     for (part_id, part) in &ws.parts {
         let perf = &part.performance;
-        let targets = string_targets.get(part_id.as_str());
-        let passes = targets
-            .into_iter()
-            .flatten()
-            .copied()
-            .map(Some)
-            .chain(targets.is_none().then_some(None));
-        for string_target in passes {
-            match lower_part_performed_for(
-                &part.score,
-                Some(perf),
-                &ws.topology.spine,
-                string_target,
-            ) {
+        let layered = plan.audio(part_id).nth(1).is_some();
+        for realization in plan.audio(part_id) {
+            let start = out.len();
+            match realization.performed() {
                 Ok(performed) => out.extend(performed.warnings.iter().map(|w| {
                     let at = warning_source(w, perf)
                         .unwrap_or_else(|| (target.clone(), ByteSpan::default()));
@@ -444,6 +449,15 @@ pub fn performance_events(ws: &muz_score::CompiledWorkspace) -> Vec<PerformanceE
                         part_id,
                         e.to_string(),
                     ));
+                }
+            }
+            if layered {
+                for event in &mut out[start..] {
+                    event.realization = Some(realization.name());
+                    event
+                        .diagnostic
+                        .message
+                        .push_str(&format!(" [{}]", realization.name()));
                 }
             }
         }
@@ -516,7 +530,7 @@ impl Default for VoicePolicy {
 }
 
 /// A tone whose voice slot was taken before its release tail had ended.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct StolenVoice {
     pub slot: u16,
     /// The tone that lost the slot.
@@ -736,6 +750,8 @@ mod tests {
 pub mod builtin;
 mod clock;
 mod gestures;
+mod plan;
+pub use plan::{PerformancePlan, Realization};
 pub mod program;
 pub mod string_plan;
 mod table;

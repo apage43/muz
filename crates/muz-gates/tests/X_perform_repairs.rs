@@ -17,7 +17,8 @@ fn max_phrase(with: &str) -> GateMetric {
          check vox: prosody(max_phrase = 2.5s)\n"
     );
     let ws = compile_source_str("breath.mz", &src).unwrap_or_else(|d| panic!("{d:#?}"));
-    let performed = performed_parts(&ws, &ws.topology.spine).unwrap();
+    let plan = muz_perform::PerformancePlan::new(&ws, &ws.topology);
+    let performed = performed_parts(&plan).unwrap();
     let metrics = evaluate_static_checks(&StaticCheckInput {
         topology: &ws.topology,
         parts: &ws.parts,

@@ -1,0 +1,150 @@
+#![allow(non_snake_case)]
+
+use muz_perform::{PerformancePlan, planned_events};
+use muz_score::compile_source_str;
+use muz_types::GestureKind;
+
+const HEAD: &str = "piece plans\nmeter 4/4\ntempo 120bpm\nform a:1\n";
+const TRACKS: [&str; 3] = [
+    "track keys = lead -> synth.studio() -> master",
+    "track arco = lead -> synth.string_instrument() -> master",
+    "track doubled = lead -> synth.string_instrument() -> master",
+];
+
+#[test]
+fn layers_share_equal_decisions_in_either_track_order() {
+    let inspect = |tracks: [&str; 3]| {
+        let source = format!(
+            "{HEAD}part lead in a : Poly {{
+  score {{ | g4:q g4:q a4:h | }}
+  with vibrato(5Hz, 20c, 30ms), vibrato(6Hz, 30c, 10ms)
+}}\n{}\n",
+            tracks.join("\n")
+        );
+        let ws = compile_source_str("test.mz", &source).unwrap();
+        let plan = PerformancePlan::new(&ws, &ws.topology);
+        assert_eq!(plan.lowering_count(), 0);
+        let errors = planned_events(&plan)
+            .into_iter()
+            .map(|e| e.diagnostic)
+            .collect::<Vec<_>>();
+        assert!(!errors.is_empty());
+        assert_eq!(plan.lowering_count(), 2);
+        let keys = plan.track("keys").unwrap();
+        let arco = plan.track("arco").unwrap();
+        assert_eq!(keys.name(), "lead/generic");
+        assert_eq!(arco.name(), "lead/violin/1");
+        assert!(std::ptr::eq(keys.written(), arco.written()));
+        let ordinary = keys.performed().unwrap();
+        let bowed = arco.performed().unwrap();
+        assert!(std::ptr::eq(
+            ordinary,
+            plan.generic("lead").unwrap().performed().unwrap()
+        ));
+        assert!(std::ptr::eq(
+            bowed,
+            plan.track("doubled").unwrap().performed().unwrap()
+        ));
+        assert_eq!(ordinary.tones, bowed.tones);
+        assert_ne!(ordinary.tones[0].tone_id, ordinary.tones[1].tone_id);
+        assert!(ordinary.string_plan.is_none());
+        assert_eq!(bowed.string_plan.as_ref().unwrap().notes.len(), 3);
+        assert!(
+            ordinary
+                .extra_gestures
+                .iter()
+                .any(|(_, g)| matches!(g, GestureKind::PitchBend { .. }))
+        );
+        assert!(
+            !bowed
+                .extra_gestures
+                .iter()
+                .any(|(_, g)| matches!(g, GestureKind::PitchBend { .. }))
+        );
+        assert_eq!(plan.lowering_count(), 2);
+        (ordinary.clone(), bowed.clone(), errors)
+    };
+    let mut reversed = TRACKS;
+    reversed.reverse();
+    assert_eq!(inspect(TRACKS), inspect(reversed));
+}
+
+#[test]
+fn allocation_explains_held_voice_stealing() {
+    let src = format!(
+        "{HEAD}part lead in a : Poly = chord([C3,D3,E3,F3,G3,A3,B3,C4,D4,E4,F4,G4,A4,B4,C5,D5,E5], 4beats)\n"
+    );
+    let ws = compile_source_str("steal.mz", &src).unwrap();
+    let plan = PerformancePlan::new(&ws, &ws.topology);
+    let r = plan.generic("lead").unwrap();
+    assert_eq!(r.policy().max_voices, 16);
+    let p = r.performed().unwrap();
+    assert_eq!(p.stolen.len(), 1);
+    let steal = p.stolen[0];
+    assert!(steal.held);
+    assert_eq!(steal.by, p.tones[16].tone_id);
+    assert_eq!(steal.at, p.tones[16].onset);
+    assert_eq!(steal.slot, p.allocations[16].0);
+    assert_eq!(steal.tone_id, p.tones[steal.slot as usize].tone_id);
+}
+
+#[test]
+fn siblings_ties_and_syllables_keep_their_own_identity() {
+    for (notes, modifiers, tied) in [
+        ("[g3~ d4~]:h [g3 d4]:h", "", true),
+        (
+            "[g3 d4 a4]:h e5:h",
+            "with strum(down 10ms), accent_bar_start(20%)",
+            false,
+        ),
+    ] {
+        let inspect = |tracks: [&str; 3]| {
+            let src = format!(
+                "{HEAD}part lead in a : Poly {{\n score {{ | {notes} | }}\n {modifiers}\n}}\npart song in a : Mono {{\n score {{ | g4:h a4:h | }}\n lyrics \"one two\"\n}}\n{}\n",
+                tracks.join("\n")
+            );
+            let ws = compile_source_str("siblings.mz", &src).unwrap();
+            let plan = PerformancePlan::new(&ws, &ws.topology);
+            let words = &plan.generic("song").unwrap().written().score.syllables;
+            assert_eq!(words.len(), 2);
+            assert_eq!(words[0].span.end, words[1].span.start);
+            assert_ne!(words[0].text, words[1].text);
+            let keys = plan.track("keys").unwrap();
+            assert!(keys.written().score.syllables.is_empty());
+            let ordinary = keys.performed().unwrap();
+            let bowed = plan.track("arco").unwrap().performed().unwrap();
+            for (a, b) in ordinary.tones.iter().zip(&bowed.tones) {
+                assert_eq!(
+                    (a.tone_id, a.voicing_id, a.velocity, a.tie_from),
+                    (b.tone_id, b.voicing_id, b.velocity, b.tie_from)
+                );
+                assert!(
+                    keys.written()
+                        .performance
+                        .tone_sources
+                        .contains_key(&a.tone_id)
+                );
+            }
+            if tied {
+                assert_eq!(
+                    ordinary
+                        .tones
+                        .iter()
+                        .filter(|t| t.tie_from.is_some())
+                        .count(),
+                    2
+                );
+                assert_eq!(ordinary.allocations, bowed.allocations);
+                assert!(bowed.allocations[2].1 && bowed.allocations[3].1);
+            } else {
+                assert!(ordinary.tones[0].velocity > ordinary.tones[3].velocity);
+                assert!(ordinary.tones[0].release.0 > bowed.tones[0].release.0);
+                assert_eq!(bowed.tones[0].release, bowed.tones[2].onset);
+            }
+            (ordinary.clone(), bowed.clone(), words.clone())
+        };
+        let mut reverse = TRACKS;
+        reverse.reverse();
+        assert_eq!(inspect(TRACKS), inspect(reverse));
+    }
+}

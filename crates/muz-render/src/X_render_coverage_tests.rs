@@ -287,3 +287,31 @@ fn unanswered_keys_are_reported_once_by_a_render() {
     assert_eq!(silent.len(), 1, "{:?}", out.warnings);
     assert!(out.warnings.iter().all(|w| w.code() != "W0353"));
 }
+
+#[test]
+fn inspection_and_preparation_share_both_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = compile(
+        dir.path(),
+        r#"piece layers
+meter 4/4
+tempo 120bpm
+form a:1
+part line in a : Poly {
+  score { | g4:h a4:h | }
+  with vibrato(5Hz, 20c, 30ms)
+}
+track keys = line -> synth.studio() -> master
+track violin = line -> synth.string_instrument() -> master
+track unison = line -> synth.string_instrument() -> master
+"#,
+    );
+    let plan = muz_perform::PerformancePlan::owned(&ws, ensure_renderable_topology(&ws));
+    let clone = plan.clone();
+    let _ = muz_perform::planned_events(&plan);
+    assert_eq!(clone.lowering_count(), 2);
+    let _ = planned_coverage(&plan);
+    let p = PreparedRender::prepare_planned(plan, &PrepareOptions::default()).unwrap();
+    assert_eq!(clone.lowering_count(), 2);
+    assert_eq!(p.topology.tracks.len(), 3);
+}

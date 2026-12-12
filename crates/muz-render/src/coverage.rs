@@ -6,9 +6,7 @@
 //! render can name the keyswitch behind notes that went silent.
 
 use muz_kernels::{EXPRESSION_LANES, InstrumentProfile, instrument_profile};
-use muz_perform::{
-    PerformedPart, lower_part_performed_for, lower_performed_to_gestures, string_target_for_device,
-};
+use muz_perform::{PerformancePlan, PerformedPart, lower_performed_to_gestures};
 use muz_score::CompiledWorkspace;
 use muz_types::DiagCode;
 use muz_types::{FormSpine, GestureKind, NodeId, SessionTopology};
@@ -185,42 +183,23 @@ pub fn instrument_coverage(
     ws: &CompiledWorkspace,
     topology: &SessionTopology,
 ) -> Vec<CoverageIssue> {
-    let performed: BTreeMap<NodeId, PerformedPart> = topology
-        .tracks
-        .iter()
-        .filter_map(|track| {
-            let part = ws.parts.get(track.part_id.as_deref()?)?;
-            let node = track.instrument_node?;
-            let string_target = topology
-                .devices
-                .iter()
-                .find(|d| d.node_id == node)
-                .and_then(string_target_for_device);
-            let performed = lower_part_performed_for(
-                &part.score,
-                Some(&part.performance),
-                &topology.spine,
-                string_target,
-            )
-            .ok()?;
-            Some((node, performed))
-        })
-        .collect();
-    coverage(ws, topology, &performed).issues
+    planned_coverage(&PerformancePlan::new(ws, topology))
 }
 
-pub(crate) fn coverage(
-    ws: &CompiledWorkspace,
-    topology: &SessionTopology,
-    performed: &BTreeMap<NodeId, PerformedPart>,
-) -> Coverage {
+pub fn planned_coverage(plan: &PerformancePlan<'_>) -> Vec<CoverageIssue> {
+    coverage(plan).issues
+}
+
+pub(crate) fn coverage(plan: &PerformancePlan<'_>) -> Coverage {
+    let ws = plan.workspace();
+    let topology = plan.topology();
     let mut out = Coverage::default();
     for track in &topology.tracks {
         let (Some(part), Some(node)) = (track.part_id.as_deref(), track.instrument_node) else {
             continue;
         };
         let (Some(performed), Some(dev)) = (
-            performed.get(&node),
+            plan.track(&track.track_id).and_then(|r| r.performed().ok()),
             topology.devices.iter().find(|d| d.node_id == node),
         ) else {
             continue;

@@ -5,10 +5,10 @@ use crate::check_report::MetricRow;
 use crate::errors::compile_failed;
 use anyhow::Result;
 use muz_perform::{
-    PerformedPart, PerformedTone, lower_part_performed_for, string_target_for_device,
+    PerformancePlan, PerformedTone, Realization, StolenVoice, StringPlanReport, TimedStringLaneRamp,
 };
 use muz_score::{
-    CompiledWorkspace, PartPerformanceData, PartScore,
+    PartPerformanceData, PartScore,
     perf_meta::{ExpressCurve, TonePerformanceMeta, VocalNoteMeta},
 };
 use muz_types::{
@@ -29,8 +29,11 @@ pub(crate) struct EvalReport<'a> {
     parts: BTreeMap<&'a str, &'a PartScore>,
     part_performance: BTreeMap<&'a str, &'a PartPerformanceData>,
     timeline: Timeline<'a>,
-    /// Every part as performed, `with` modifiers applied, by part id.
+    /// The generic projection used by score checks, keyed by part id.
     performed: BTreeMap<&'a str, PerformedJson<'a>>,
+    target_performances: BTreeMap<String, PerformedJson<'a>>,
+    track_performances: BTreeMap<&'a str, String>,
+    ambiguous_parts: BTreeMap<&'a str, Vec<String>>,
     /// The checks that fail, as `mz check --json` rows. `mz eval` shows them
     /// and still succeeds: `mz check` is the gate.
     failing_checks: Vec<MetricRow<'a>>,
@@ -158,6 +161,14 @@ struct WaypointJson {
 /// One part as performed.
 #[derive(Serialize)]
 struct PerformedJson<'a> {
+    name: String,
+    part: &'a str,
+    max_voices: u16,
+    release_tail_s: Option<f64>,
+    allocations: &'a [(u16, bool)],
+    stolen: &'a [StolenVoice],
+    string_plan: Option<&'a StringPlanReport>,
+    string_ramps: &'a [TimedStringLaneRamp],
     tones: Vec<ToneJson<'a>>,
     /// Score-level gestures, in time order.
     gestures: Vec<GestureJson>,
@@ -229,16 +240,42 @@ impl From<GestureKind> for GestureKindJson {
 
 /// The `mz eval --json` document of `ws`, with `failing` as its failing checks.
 pub(crate) fn eval_report<'a>(
-    ws: &'a CompiledWorkspace,
-    performed: &'a BTreeMap<String, PerformedPart>,
+    plan: &'a PerformancePlan<'_>,
     failing: &'a [GateMetric],
-) -> EvalReport<'a> {
+) -> Result<EvalReport<'a>> {
+    let ws = plan.workspace();
+    let mut performed = BTreeMap::new();
+    let mut target_performances = BTreeMap::new();
+    let mut ambiguous_parts = BTreeMap::new();
+    for id in ws.parts.keys() {
+        let generic = plan.generic(id).expect("compiled part");
+        performed.insert(id.as_str(), performed_json(generic)?);
+        let mut versions = Vec::new();
+        for r in plan.audio(id) {
+            versions.push(r.name());
+            if r.target().is_some() {
+                target_performances.insert(r.name(), performed_json(r)?);
+            }
+        }
+        if versions.len() > 1 {
+            ambiguous_parts.insert(id.as_str(), versions);
+        }
+    }
+    let track_performances = plan
+        .topology()
+        .tracks
+        .iter()
+        .filter_map(|t| {
+            plan.track(&t.track_id)
+                .map(|r| (t.track_id.as_str(), r.name()))
+        })
+        .collect();
     let spine = &ws.topology.spine;
     let total_end = spine
         .sections
         .last()
         .map_or(ScoreTick::ZERO, |s| s.span.end);
-    EvalReport {
+    Ok(EvalReport {
         piece: &ws.topology.piece_name,
         loaded_files: &ws.source.loaded_files,
         membership: &ws.source.membership,
@@ -293,37 +330,12 @@ pub(crate) fn eval_report<'a>(
                 .map(|auto| automation_json(spine, auto))
                 .collect(),
         },
-        performed: performed
-            .iter()
-            .map(|(part_id, part)| (part_id.as_str(), performed_json(part)))
-            .collect(),
+        performed,
+        target_performances,
+        track_performances,
+        ambiguous_parts,
         failing_checks: failing.iter().map(MetricRow::from).collect(),
-    }
-}
-
-/// Every part of `ws` performed, by part id.
-pub(crate) fn perform_parts(ws: &CompiledWorkspace) -> Result<BTreeMap<String, PerformedPart>> {
-    ws.parts
-        .iter()
-        .map(|(part_id, part)| {
-            let string_target = ws
-                .topology
-                .tracks
-                .iter()
-                .find(|tr| tr.part_id.as_deref() == Some(part_id.as_str()))
-                .and_then(|tr| tr.instrument_node)
-                .and_then(|nid| ws.topology.devices.iter().find(|d| d.node_id == nid))
-                .and_then(string_target_for_device);
-            let performed = lower_part_performed_for(
-                &part.score,
-                Some(&part.performance),
-                &ws.topology.spine,
-                string_target,
-            )
-            .map_err(|e| compile_failed(format!("failed to perform part `{part_id}`: {e}")))?;
-            Ok((part_id.clone(), performed))
-        })
-        .collect()
+    })
 }
 
 fn section_json<'a>(spine: &FormSpine, sec: &'a SectionSpine) -> SectionJson<'a> {
@@ -385,7 +397,11 @@ fn automation_json<'a>(spine: &FormSpine, auto: &'a AutomationSegment) -> Automa
     }
 }
 
-fn performed_json(part: &PerformedPart) -> PerformedJson<'_> {
+fn performed_json(r: Realization<'_>) -> Result<PerformedJson<'_>> {
+    let part = r
+        .performed()
+        .map_err(|e| compile_failed(format!("failed to perform `{}`: {e}", r.name())))?;
+    let tail = r.policy().release_tail.0;
     let mut gestures: Vec<GestureJson> = part
         .extra_gestures
         .iter()
@@ -395,14 +411,22 @@ fn performed_json(part: &PerformedPart) -> PerformedJson<'_> {
         })
         .collect();
     gestures.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
-    PerformedJson {
+    Ok(PerformedJson {
+        name: r.name(),
+        part: &r.written().score.part_id,
+        max_voices: r.policy().max_voices,
+        release_tail_s: tail.is_finite().then_some(tail),
+        allocations: &part.allocations,
+        stolen: &part.stolen,
+        string_plan: part.string_plan.as_ref(),
+        string_ramps: &part.extra_string_ramps,
         tones: part
             .tones
             .iter()
             .map(|t| tone_json(t, part.tone_meta.get(&t.tone_id)))
             .collect(),
         gestures,
-    }
+    })
 }
 
 fn tone_json<'a>(t: &'a PerformedTone, meta: Option<&'a TonePerformanceMeta>) -> ToneJson<'a> {
