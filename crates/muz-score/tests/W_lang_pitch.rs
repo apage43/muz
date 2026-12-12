@@ -1,5 +1,5 @@
-//! Pitch arithmetic (a pitch used as a number is its MIDI note number), plain
-//! numbers beside score time read as beats, and spellings across the B/C boundary.
+//! Pitch arithmetic (a pitch used as a number is its MIDI note number), explicit
+//! score time units, and spellings across the B/C boundary.
 #![allow(non_snake_case)]
 
 mod S_eval_common;
@@ -63,11 +63,12 @@ fn pitch_arithmetic_passes_the_static_checker() {
 }
 
 #[test]
-fn a_plain_number_beside_score_time_is_beats() {
-    assert_eq!(num("let d = 1beats + 2"), (3.0 * BEAT, DimHint::Ticks));
-    assert_eq!(num("let d = 2 - 1beats"), (BEAT, DimHint::Ticks));
-    assert_eq!(num("let d = 3beats % 2"), (BEAT, DimHint::Ticks));
-    assert_eq!(num("let d = 2 / 1beats"), (2.0, DimHint::None));
+fn score_time_requires_explicit_units_except_for_scaling() {
+    for expr in ["1beats + 2", "2 - 1beats", "3beats % 2", "2 / 1beats"] {
+        assert_eq!(code(&format!("let d = {expr}")), "E0342");
+    }
+    assert_eq!(num("let d = 3beats % 2beats"), (BEAT, DimHint::Ticks));
+    assert_eq!(num("let d = 2beats / 1beats"), (2.0, DimHint::None));
     assert_eq!(num("let d = 1beats * 2"), (2.0 * BEAT, DimHint::Ticks));
     // Comparisons and min/max never mix score time with a plain number
     // (DESIGN 37): write the unit.

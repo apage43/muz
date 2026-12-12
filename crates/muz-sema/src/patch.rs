@@ -43,7 +43,7 @@
 //! complete compile ([`PatchExternData::complete`]) reports any that it was not given or
 //! that is not a valid table of its kind (E0203, E0247), never substituting a default.
 
-use crate::types::{DimType, check_add_sub, check_div, check_mul, normalize_unit_value};
+use crate::types::{DimType, normalize_unit_value};
 use muz_syntax::*;
 use muz_types::DiagCode;
 use muz_types::{
@@ -1937,15 +1937,19 @@ impl<'a> PatchLowerer<'a> {
                 let (value, dim) = match op {
                     BinaryOp::Add => (
                         l.value + r.value,
-                        check_add_sub(l.dim, r.dim).map_err(dim_err)?,
+                        crate::quantities::arithmetic(*op, l.dim, r.dim).map_err(dim_err)?,
                     ),
                     BinaryOp::Sub => (
                         l.value - r.value,
-                        check_add_sub(l.dim, r.dim).map_err(dim_err)?,
+                        crate::quantities::arithmetic(*op, l.dim, r.dim).map_err(dim_err)?,
                     ),
-                    BinaryOp::Mul => (l.value * r.value, check_mul(l.dim, r.dim).map_err(dim_err)?),
+                    BinaryOp::Mul => (
+                        l.value * r.value,
+                        crate::quantities::arithmetic(*op, l.dim, r.dim).map_err(dim_err)?,
+                    ),
                     BinaryOp::Div => {
-                        let dim = check_div(l.dim, r.dim).map_err(dim_err)?;
+                        let dim =
+                            crate::quantities::arithmetic(*op, l.dim, r.dim).map_err(dim_err)?;
                         if r.value == 0.0 {
                             return Err(err(PatchErrorKind::ConstDomain {
                                 op: "/".to_owned(),
@@ -2099,7 +2103,7 @@ impl<'a> PatchLowerer<'a> {
             "min" | "max" => {
                 let mut acc = (v0, d0);
                 for &(v, d) in &vals[1..] {
-                    let dim = check_add_sub(acc.1, d).map_err(dim_err)?;
+                    let dim = crate::quantities::comparable(acc.1, d).map_err(dim_err)?;
                     let value = if path == "max" {
                         acc.0.max(v)
                     } else {
@@ -2112,8 +2116,8 @@ impl<'a> PatchLowerer<'a> {
             "clamp" => {
                 let (lo, lo_d) = vals[1];
                 let (hi, hi_d) = vals[2];
-                check_add_sub(d0, lo_d).map_err(dim_err)?;
-                check_add_sub(d0, hi_d).map_err(dim_err)?;
+                crate::quantities::comparable(d0, lo_d).map_err(dim_err)?;
+                crate::quantities::comparable(d0, hi_d).map_err(dim_err)?;
                 if lo > hi {
                     return domain("lower bound exceeds upper bound");
                 }
@@ -2716,9 +2720,9 @@ impl<'a> PatchLowerer<'a> {
                     );
                 }
                 let checked = match op {
-                    BinaryOp::Add | BinaryOp::Sub => check_add_sub(l_dim, r_dim),
-                    BinaryOp::Mul => check_mul(l_dim, r_dim),
-                    BinaryOp::Div => check_div(l_dim, r_dim),
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+                        crate::quantities::arithmetic(*op, l_dim, r_dim)
+                    }
                     _ => bool_op_dim(*op, l_dim, r_dim),
                 };
                 let dim = match checked {
@@ -2891,7 +2895,7 @@ impl<'a> PatchLowerer<'a> {
                 let (min, min_dim) = self.sig_arg(path, sig, &b, 1, c);
                 let (max, max_dim) = self.sig_arg(path, sig, &b, 2, c);
                 for d in [min_dim, max_dim] {
-                    if let Err(msg) = check_add_sub(sdim, d) {
+                    if let Err(msg) = crate::quantities::comparable(sdim, d) {
                         self.report(
                             PatchErrorKind::Dimension {
                                 message: format!("`clamp`: {msg}"),
@@ -2909,7 +2913,7 @@ impl<'a> PatchLowerer<'a> {
                     rhs_list.push(self.lower_expr(&extra.value, c));
                 }
                 for (rhs, rhs_dim) in rhs_list {
-                    acc_dim = match check_add_sub(acc_dim, rhs_dim) {
+                    acc_dim = match crate::quantities::comparable(acc_dim, rhs_dim) {
                         Ok(d) => d,
                         Err(msg) => {
                             self.error(DiagCode::E0201, span, format!("`{path}`: {msg}"));

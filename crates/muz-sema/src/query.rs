@@ -5,7 +5,7 @@ use crate::hash::{
     Fingerprint, combine_hashes, item_fingerprint, item_identity, module_def_id, structural_def_id,
 };
 use crate::patch::{CompiledPatch, compile_patch, expr_dotted_name};
-use crate::types::{DimType, EffectSet, check_add_sub, check_div, check_mul, normalize_unit_value};
+use crate::types::{DimType, EffectSet, normalize_unit_value};
 use muz_syntax::*;
 use muz_types::DiagCode;
 use muz_types::{ByteSpan, DefId, Diagnostic, DiagnosticSeverity, SemanticHash, SourceSpanTable};
@@ -1072,24 +1072,11 @@ impl<'a> ExprChecker<'a> {
                 let (r_ty, r_eff) = self.check_expr(rhs);
                 let eff = l_eff.union(r_eff);
                 let ty = match op {
-                    BinaryOp::Add | BinaryOp::Sub => match check_add_sub(l_ty, r_ty) {
-                        Ok(d) => d,
-                        Err(msg) => {
-                            self.error(DiagCode::E0201, expr.span, msg);
-                            DimType::Any
-                        }
-                    },
-                    // A factor of unknown dimension leaves the product unknown;
-                    // it must not be read as the other factor's dimension.
-                    BinaryOp::Mul if l_ty == DimType::Any || r_ty == DimType::Any => DimType::Any,
-                    BinaryOp::Mul => match check_mul(l_ty, r_ty) {
-                        Ok(d) => d,
-                        Err(msg) => {
-                            self.error(DiagCode::E0201, expr.span, msg);
-                            DimType::Any
-                        }
-                    },
-                    BinaryOp::Div | BinaryOp::Mod => match check_div(l_ty, r_ty) {
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Mod => match crate::quantities::arithmetic(*op, l_ty, r_ty) {
                         Ok(d) => d,
                         Err(msg) => {
                             self.error(DiagCode::E0201, expr.span, msg);
@@ -1097,14 +1084,13 @@ impl<'a> ExprChecker<'a> {
                         }
                     },
                     BinaryOp::Range | BinaryOp::Arrow => {
-                        if !l_ty.is_compatible_with(r_ty) && !r_ty.is_compatible_with(l_ty) {
-                            self.error(
-                                DiagCode::E0201,
-                                expr.span,
-                                format!("range endpoints have incompatible dimensions `{l_ty}` and `{r_ty}`"),
-                            );
+                        match crate::quantities::comparable(l_ty, r_ty) {
+                            Ok(dim) => dim,
+                            Err(msg) => {
+                                self.error(DiagCode::E0201, expr.span, msg);
+                                DimType::Any
+                            }
                         }
-                        l_ty
                     }
                     BinaryOp::SendAt => {
                         if !r_ty.is_compatible_with(DimType::Db) {

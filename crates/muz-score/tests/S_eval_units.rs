@@ -273,3 +273,92 @@ fn faders_take_levels_in_db_only() {
         "{PART}track t = p -> synth.studio() -> master @ -6dB\n"
     ));
 }
+
+#[test]
+fn quantity_rules_survive_late_binding_and_collection_access() {
+    for src in [
+        "let result = 1s + 1",
+        "let one = 1\nlet result = 1s + one",
+        "let result = [1s][0] + 1",
+        "let t = { wait: 1s }\nlet result = t.wait + 1",
+        "fn plus(x) = x + 1\nlet result = plus(1s)",
+        "fn shift(x) = 0 - x\nlet result = shift(1s)",
+        "let result = map([1s], fn(x) => x + 1)",
+        "let result = [1s, 2s] == [1s, 2]",
+        "let result = contains([1s, 2s], 1)",
+        "let result = min([1s][0], 0)",
+        "let result = clamp(1s, 0, 2s)",
+        "let result = 2st - C4",
+        "let result = 1 / 4beats",
+    ] {
+        assert_eq!(code(src), "E0342", "{src}");
+        let errors = messages(&compile_errors(&format!("{PART}{src}\n")));
+        assert!(
+            errors.contains("E0201") || errors.contains("E0342"),
+            "{src} {errors}"
+        );
+    }
+    for src in [
+        "let result = 1 / 4beats",
+        "fn recip(x) = 1 / x\nlet result = recip(4beats)",
+    ] {
+        let errors = messages(&compile_errors(&format!("{PART}{src}\n")));
+        assert!(errors.contains("1beats / 4"), "{errors}");
+    }
+    for src in [
+        "let result = 1 / 0Hz",
+        "fn recip(x) = 1 / x\nlet result = recip(0s)",
+    ] {
+        assert_eq!(code(src), "E0334");
+    }
+}
+
+#[test]
+fn a_deferred_product_keeps_its_dimension_until_the_operands_are_known() {
+    use muz_score::eval::{DimHint::*, Value};
+    for (body, expected, dim) in [
+        ("1 / 2Hz", 0.5, Seconds),
+        ("1 / 500ms", 2.0, Hz),
+        ("50% / 2Hz", 0.25, Seconds),
+        ("1 / [2Hz][0]", 0.5, Seconds),
+        ("500ms + 0s", 0.5, Seconds),
+        ("1beats / 4", 240000.0, Ticks),
+        ("1/4beats", 240000.0, Ticks),
+        ("50% * 2s", 1.0, Seconds),
+        ("2s * 0", 0.0, Seconds),
+        ("1s / 500ms", 2.0, None),
+        ("C4 + 2st", 62.0, Pitch),
+        ("C4 - 1st", 59.0, Pitch),
+        ("2st + C4", 62.0, Pitch),
+        ("C4 - C3", 12.0, None),
+        ("2Hz * 1s", 2.0, None),
+    ] {
+        for src in [
+            format!("let result = {body}"),
+            format!("fn ident(x) = x\nlet result = ident({body})"),
+        ] {
+            let Value::Num { value, dim: actual } = value(&src) else {
+                panic!("{src}")
+            };
+            assert_eq!((value, actual), (expected, dim), "{src}");
+            compile_ok(&format!("{PART}{src}\n"));
+        }
+    }
+    compile_ok(&format!(
+        "{PART}fn period(x) = 1 / x\nlet result = period(2Hz) + 1s\n"
+    ));
+}
+
+#[test]
+fn patch_uses_the_same_reciprocal_and_addition_rules() {
+    let instrument = |expr: &str| {
+        format!(
+            "patch voice(period: Time = 2ms) : Instrument {{\n node osc1 = osc.saw({expr})\n out stereo(osc1)\n}}\n{PART}track t = p -> voice() -> master\n"
+        )
+    };
+    compile_ok(&instrument("1 / period + 10Hz"));
+    for expr in ["1 / period + 1", "1 / (period + 1)", "max(1 / period, 2s)"] {
+        let e = messages(&compile_errors(&instrument(expr)));
+        assert!(e.contains("incompatible dimensions"), "{expr} {e}");
+    }
+}

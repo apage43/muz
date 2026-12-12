@@ -106,9 +106,12 @@ Numeric literals carry physical or musical dimensions. Static analysis checks di
 ### Dimensional Rules
 
 - **No cross-dimension coercion (`E0201` / `E0342`):**
-  - Addition/subtraction (`+`, `-`), comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), and `min`/`max`/`clamp` require matching dimensions—including rejecting a dimensioned quantity compared or combined with a plain number (for example `1kHz == 1000`, `1s + 1`, `min(1s, 2)`), as well as mismatched elements inside lists or records.
-  - Same-dimension arithmetic keeps the dimension (`1s + 500ms == 1.5s`). `Hz * s` and `d / d` yield a plain scalar (`1kHz * 2s == 2000`, `1s / 500ms == 2`). A ratio or plain scalar scales any dimension (`100Hz * 50% == 50Hz`).
-  - A pitch used as a number is its MIDI note number as a plain number (`C4 == 60`, `A4 - C4 == 9`). Adding or subtracting an interval (`st`, `c`) transposes a pitch (`C4 + 7st`).
+  - Use matching units for addition, subtraction, remainder, range endpoints, comparisons, `min`, `max`, `clamp`, and `sum`. Units in one dimension convert automatically, so `1s + 500ms == 1.5s`. Write `0s` to add zero seconds. A plain `0` has no unit. The rules also apply inside functions and when comparing lists or records.
+  - A percentage represents a dimensionless ratio. Both ratios and plain numbers scale a quantity, as in `100Hz * 50% == 50Hz`. Dividing like quantities cancels their units (`1s / 500ms == 2`), as does multiplying frequency by time (`1kHz * 2s == 2000`).
+  - Dividing a scalar by frequency gives a period (`1 / 2Hz == 500ms`). Dividing by seconds gives frequency (`1 / 500ms == 2Hz`). To get a frequency ratio, put units on both frequencies, as in `220Hz / 440Hz`.
+  - Write a quarter beat as `1/4beats` or `1beats / 4`. Spaces around the slash in `1 / 4beats` turn it into division by a score duration, which has no scalar reciprocal.
+  - Adding an interval (`st`, `c`) to a pitch or subtracting it from a pitch transposes the note. For example, `C4 + 7st` is G4. A pitch used numerically reads as its MIDI note number (`C4 == 60`, `A4 - C4 == 9`). An interval minus a pitch is invalid.
+  - At an input that explicitly accepts a plain number, the input supplies its native unit. For example, `swing(60%, 0.5)` reads the grid in beats. Inside an expression use `0.5beats`. A curve can use a plain zero as its origin. A device parameter accepts plain numbers in its documented storage unit.
   - `float(x)` and `int(x)` strip the dimension, returning beats for score time (`float(2beats) == 2`).
   - `str(x)` and `format(...)` preserve units and structural summaries (`1beats`, `[1beats, "a"]`, `<pattern: 4 notes over 4beats>`, `<device fx.reverb>`).
 - **Pan:** `pan` (and `pan_bias` on `fx.rack` branches) on tracks, buses, rack branches, and kit pads accepts a plain number in `-1..1` or a percentage (`-100%..100%`). Wrong dimensions (`E0346`), wrong types (`E0327`), or out-of-range values (`E0347`) are errors, never clamped.

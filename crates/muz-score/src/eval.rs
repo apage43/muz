@@ -110,15 +110,19 @@ pub enum DimHint {
 
 impl DimHint {
     pub fn from_unit(u: UnitSuffix) -> Self {
-        match u {
-            UnitSuffix::None => Self::None,
-            UnitSuffix::Hz | UnitSuffix::KHz => Self::Hz,
-            UnitSuffix::Seconds | UnitSuffix::Millis => Self::Seconds,
-            UnitSuffix::Db | UnitSuffix::DbTp | UnitSuffix::Lufs | UnitSuffix::Lu => Self::Db,
-            UnitSuffix::Percent => Self::Ratio,
-            UnitSuffix::Bpm => Self::Bpm,
-            UnitSuffix::Semitones | UnitSuffix::Cents => Self::Semitones,
-            UnitSuffix::Ticks | UnitSuffix::Beats => Self::Ticks,
+        Self::from_type(muz_sema::DimType::from_unit(u))
+    }
+    fn from_type(ty: muz_sema::DimType) -> Self {
+        match ty {
+            muz_sema::DimType::ScoreTick => DimHint::Ticks,
+            muz_sema::DimType::Seconds => DimHint::Seconds,
+            muz_sema::DimType::Hz => DimHint::Hz,
+            muz_sema::DimType::Db => DimHint::Db,
+            muz_sema::DimType::Ratio => DimHint::Ratio,
+            muz_sema::DimType::Bpm => DimHint::Bpm,
+            muz_sema::DimType::Semitones => DimHint::Semitones,
+            muz_sema::DimType::Pitch => DimHint::Pitch,
+            _ => DimHint::None,
         }
     }
 
@@ -138,64 +142,45 @@ impl DimHint {
     }
 }
 
-/// Dimension of `a <op> b` for two numbers, or `None` when the combination
-/// means nothing (`1s + 1Hz`, `2s * 3dB`, `2s / 1beats`). A plain number takes
-/// the other operand's dimension; a ratio scales one.
-///
-/// A pitch used as a number is its MIDI note number, a plain number: only an
-/// interval transposes it (`c4 + 2st` is a pitch), while `c4 - 45`, `c4 - a3`,
-/// `c4 * 0.5` and `c4 % 12` are plain numbers, whether the pitch came from a
-/// literal or from `notes(...)`.
-fn arithmetic_dim(op: BinaryOp, a: DimHint, b: DimHint) -> Option<DimHint> {
-    use DimHint::{Hz, Pitch, Ratio, Seconds, Semitones};
-    let none = DimHint::None;
-    let plain = |d: DimHint| if d == Pitch { none } else { d };
-    match op {
-        BinaryOp::Add | BinaryOp::Sub => match (a, b) {
-            (Pitch, Semitones) => Some(Pitch),
-            (Semitones, Pitch) if op == BinaryOp::Add => Some(Pitch),
-            (Pitch, Pitch) => Some(none),
-            (Pitch, x) | (x, Pitch) if x == none => Some(none),
-            _ if a == b => Some(a),
-            (x, y) if y == none => Some(x),
-            (x, y) if x == none => Some(y),
-            _ => None,
-        },
-        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod if a == Pitch || b == Pitch => {
-            arithmetic_dim(op, plain(a), plain(b))
+impl From<DimHint> for muz_sema::DimType {
+    fn from(dim: DimHint) -> Self {
+        use muz_sema::DimType;
+        match dim {
+            DimHint::None => DimType::Scalar,
+            DimHint::Ticks => DimType::ScoreTick,
+            DimHint::Seconds => DimType::Seconds,
+            DimHint::Hz => DimType::Hz,
+            DimHint::Db => DimType::Db,
+            DimHint::Ratio => DimType::Ratio,
+            DimHint::Bpm => DimType::Bpm,
+            DimHint::Semitones => DimType::Semitones,
+            DimHint::Pitch => DimType::Pitch,
         }
-        BinaryOp::Mul => match (a, b) {
-            (x, y) if y == none || y == Ratio => Some(x),
-            (x, y) if x == none || x == Ratio => Some(y),
-            (Hz, Seconds) | (Seconds, Hz) => Some(none),
-            _ => None,
-        },
-        // A plain numerator is read in the denominator's unit, as a plain
-        // operand of `+` is: `220 / f0` is the ratio of 220 Hz to `f0`.
-        BinaryOp::Div => match (a, b) {
-            _ if a == b => Some(none),
-            (x, y) if y == none || y == Ratio => Some(x),
-            (x, _) if x == none => Some(none),
-            _ => None,
-        },
-        BinaryOp::Mod => (b == none || b == a).then_some(a),
-        _ => Some(none),
     }
 }
 
-/// The dimension two values share when they are compared or passed to
-/// `min`/`max`/`clamp`, or `None` when they may not meet. Values of one
-/// dimension meet; plain numbers, pitches (MIDI note numbers) and ratios are
-/// all dimensionless readings and meet each other. A quantity never meets a
-/// plain number: `1kHz == 1000` and `min(2beats, 1)` are errors.
-pub(crate) fn comparable_dim(a: DimHint, b: DimHint) -> Option<DimHint> {
-    let plain = |d: DimHint| matches!(d, DimHint::None | DimHint::Pitch | DimHint::Ratio);
-    match (a, b) {
-        _ if a == b => Some(a),
-        (DimHint::None, d) | (d, DimHint::None) if plain(d) => Some(d),
-        _ if plain(a) && plain(b) => Some(DimHint::None),
-        _ => None,
+fn quantity_error(function: &'static str, a: DimHint, b: DimHint) -> EvalErrorKind {
+    if (function, a, b) == ("/", DimHint::None, DimHint::Ticks) {
+        EvalErrorKind::ScoreTimeDivision
+    } else {
+        EvalErrorKind::DimensionMismatch {
+            function,
+            lhs: a.label(),
+            rhs: b.label(),
+        }
     }
+}
+
+fn arithmetic_dim(op: BinaryOp, a: DimHint, b: DimHint) -> Option<DimHint> {
+    muz_sema::quantities::arithmetic(op, a.into(), b.into())
+        .ok()
+        .map(DimHint::from_type)
+}
+
+pub(crate) fn comparable_dim(a: DimHint, b: DimHint) -> Option<DimHint> {
+    muz_sema::quantities::comparable(a.into(), b.into())
+        .ok()
+        .map(DimHint::from_type)
 }
 
 /// The dimensions of the first two numbers at one place in `a` and `b` (the
@@ -217,51 +202,6 @@ fn incomparable_dims(a: &Value, b: &Value) -> Option<(DimHint, DimHint)> {
     }
 }
 
-/// The operands of `lhs <op> rhs` with a plain number beside score time read
-/// as beats, as a range reads it: `1beats + 2` is three beats, never three
-/// raw ticks.
-fn plain_as_beats(op: BinaryOp, lhs: Value, rhs: Value) -> (Value, Value) {
-    let ticks = |v: &Value| {
-        matches!(
-            v,
-            Value::Num {
-                dim: DimHint::Ticks,
-                ..
-            }
-        )
-    };
-    let plain = |v: &Value| {
-        matches!(
-            v,
-            Value::Num {
-                dim: DimHint::None,
-                ..
-            }
-        )
-    };
-    let beats = |v: Value| match v {
-        Value::Num {
-            value,
-            dim: DimHint::None,
-        } => Value::Num {
-            value: value * CANONICAL_PPQ as f64,
-            dim: DimHint::None,
-        },
-        other => other,
-    };
-    let (scale_lhs, scale_rhs) = match op {
-        BinaryOp::Add | BinaryOp::Sub => (plain(&lhs) && ticks(&rhs), ticks(&lhs) && plain(&rhs)),
-        BinaryOp::Mod => (false, ticks(&lhs) && plain(&rhs)),
-        // A plain numerator is read in the denominator's unit.
-        BinaryOp::Div => (plain(&lhs) && ticks(&rhs), false),
-        _ => (false, false),
-    };
-    (
-        if scale_lhs { beats(lhs) } else { lhs },
-        if scale_rhs { beats(rhs) } else { rhs },
-    )
-}
-
 /// The one dimension shared by every dimensioned entry of `dims` (plain
 /// numbers aside), or the first two that differ.
 fn uniform_dim(dims: impl IntoIterator<Item = DimHint>) -> Result<DimHint, (DimHint, DimHint)> {
@@ -281,20 +221,10 @@ fn uniform_dim(dims: impl IntoIterator<Item = DimHint>) -> Result<DimHint, (DimH
 /// The numeric dimension a type annotation names; `None` for plain numbers
 /// and for types that are not numbers.
 fn dim_of_type(name: &str) -> DimHint {
-    match muz_sema::DimType::from_type_ref(&TypeRef {
+    DimHint::from_type(muz_sema::DimType::from_type_ref(&TypeRef {
         name: name.to_owned(),
         span: ByteSpan::default(),
-    }) {
-        muz_sema::DimType::ScoreTick => DimHint::Ticks,
-        muz_sema::DimType::Seconds => DimHint::Seconds,
-        muz_sema::DimType::Hz => DimHint::Hz,
-        muz_sema::DimType::Db => DimHint::Db,
-        muz_sema::DimType::Ratio => DimHint::Ratio,
-        muz_sema::DimType::Bpm => DimHint::Bpm,
-        muz_sema::DimType::Semitones => DimHint::Semitones,
-        muz_sema::DimType::Pitch => DimHint::Pitch,
-        _ => DimHint::None,
-    }
+    }))
 }
 
 /// The role a device plays where it is used.
@@ -2628,10 +2558,6 @@ impl Evaluator {
             BinaryOp::Arrow => "->",
             _ => "",
         };
-        // Operands were checked above, so a pair of numbers always has a
-        // result dimension; `true`/`false` carry none.
-        let result_dim =
-            |da: DimHint, db: DimHint| arithmetic_dim(op, da, db).unwrap_or(DimHint::None);
         let mismatch = |lv: &Value, rv: &Value| EvalErrorKind::OperandType {
             op: symbol,
             lhs: lv.type_name(),
@@ -2645,22 +2571,19 @@ impl Evaluator {
             };
             Some((lv.as_f64()?, dim(lv), rv.as_f64()?, dim(rv)))
         };
-        // Arithmetic on two numbers with dimensions must make sense
-        // (`1s + 1Hz`, `c4 + 3s` and `2s * 3dB` are errors); see
-        // `arithmetic_dim`. Code that wants raw magnitudes strips the
-        // dimension with `float(x)` first.
-        if matches!(
+        // Strings, lists and pattern repetition are dispatched below.
+        let result_dim = if matches!(
             op,
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
-        ) && let (Value::Num { dim: da, .. }, Value::Num { dim: db, .. }) = (&lv, &rv)
-            && arithmetic_dim(op, *da, *db).is_none()
+        ) && let Some((_, da, _, db)) = numbers(&lv, &rv)
         {
-            return self.fail(EvalErrorKind::DimensionMismatch {
-                function: symbol,
-                lhs: da.label(),
-                rhs: db.label(),
-            });
-        }
+            let Some(dim) = arithmetic_dim(op, da, db) else {
+                return self.fail(quantity_error(symbol, da, db));
+            };
+            dim
+        } else {
+            DimHint::None
+        };
         // Comparing two different dimensions (`1s == 1Hz`, `1kHz > 999s`,
         // `1kHz == 1000`, `[1s] == [1]`) is an error; see `comparable_dim`.
         if matches!(
@@ -2684,7 +2607,6 @@ impl Evaluator {
                 rhs: db.label(),
             });
         }
-        let (lv, rv) = plain_as_beats(op, lv, rv);
         match op {
             BinaryOp::Add => match (lv, rv) {
                 (Value::Str(a), Value::Str(b)) => Ok(Value::Str(format!("{a}{b}"))),
@@ -2696,17 +2618,17 @@ impl Evaluator {
                     Ok(Value::List(a))
                 }
                 (a, b) => match numbers(&a, &b) {
-                    Some((x, da, y, db)) => Ok(Value::Num {
+                    Some((x, _, y, _)) => Ok(Value::Num {
                         value: x + y,
-                        dim: result_dim(da, db),
+                        dim: result_dim,
                     }),
                     None => self.fail(mismatch(&a, &b)),
                 },
             },
             BinaryOp::Sub => match numbers(&lv, &rv) {
-                Some((x, da, y, db)) => Ok(Value::Num {
+                Some((x, _, y, _)) => Ok(Value::Num {
                     value: x - y,
-                    dim: result_dim(da, db),
+                    dim: result_dim,
                 }),
                 None => self.fail(mismatch(&lv, &rv)),
             },
@@ -2717,9 +2639,9 @@ impl Evaluator {
                     Ok(Value::pattern(repeat_pattern(&p, count as usize)))
                 }
                 (a, b) => match numbers(&a, &b) {
-                    Some((x, da, y, db)) => Ok(Value::Num {
+                    Some((x, _, y, _)) => Ok(Value::Num {
                         value: x * y,
-                        dim: result_dim(da, db),
+                        dim: result_dim,
                     }),
                     None => self.fail(mismatch(&a, &b)),
                 },
@@ -2728,9 +2650,9 @@ impl Evaluator {
                 Some((_, _, y, _)) if y.abs() <= 1e-15 => {
                     self.fail(EvalErrorKind::DivisionByZero { op: "division" })
                 }
-                Some((x, da, y, db)) => Ok(Value::Num {
+                Some((x, _, y, _)) => Ok(Value::Num {
                     value: x / y,
-                    dim: result_dim(da, db),
+                    dim: result_dim,
                 }),
                 None => self.fail(mismatch(&lv, &rv)),
             },
@@ -2738,9 +2660,9 @@ impl Evaluator {
                 Some((_, _, y, _)) if y.abs() <= 1e-15 => {
                     self.fail(EvalErrorKind::DivisionByZero { op: "modulo" })
                 }
-                Some((x, da, y, db)) => Ok(Value::Num {
+                Some((x, _, y, _)) => Ok(Value::Num {
                     value: x.rem_euclid(y),
-                    dim: result_dim(da, db),
+                    dim: result_dim,
                 }),
                 None => self.fail(mismatch(&lv, &rv)),
             },
@@ -2762,28 +2684,9 @@ impl Evaluator {
                 }))
             }
             BinaryOp::Range | BinaryOp::Arrow => match numbers(&lv, &rv) {
-                // Both ends share one dimension; a plain end adopts the other's.
-                Some((start, da, end, db)) => match uniform_dim([da, db]) {
-                    Ok(dim) => {
-                        // A plain end beside score time is beats.
-                        let beats = |v: f64, d: DimHint| {
-                            if dim == DimHint::Ticks && d == DimHint::None {
-                                v * CANONICAL_PPQ as f64
-                            } else {
-                                v
-                            }
-                        };
-                        Ok(Value::Range {
-                            start: beats(start, da),
-                            end: beats(end, db),
-                            dim,
-                        })
-                    }
-                    Err(_) => self.fail(EvalErrorKind::DimensionMismatch {
-                        function: symbol,
-                        lhs: da.label(),
-                        rhs: db.label(),
-                    }),
+                Some((start, da, end, db)) => match comparable_dim(da, db) {
+                    Some(dim) => Ok(Value::Range { start, end, dim }),
+                    None => self.fail(quantity_error(symbol, da, db)),
                 },
                 None => self.fail(mismatch(&lv, &rv)),
             },
@@ -4415,17 +4318,20 @@ impl Evaluator {
             }
             "sum" => {
                 // Adds like `+`: items of unrelated dimensions are an error.
-                let mut total = Value::num(0.0);
+                let mut total = None;
                 if let Some(Value::List(xs)) = pos.first() {
                     for x in xs.iter() {
                         if !matches!(x, Value::Num { .. }) {
                             let kind = wrong_type(name, "item", "a number", x);
                             return self.fail(kind);
                         }
-                        total = self.eval_binary(BinaryOp::Add, total, x.clone())?;
+                        total = Some(match total {
+                            Some(prev) => self.eval_binary(BinaryOp::Add, prev, x.clone())?,
+                            None => x.clone(),
+                        });
                     }
                 }
-                return Ok(total);
+                return Ok(total.unwrap_or_else(|| Value::num(0.0)));
             }
             "find" => {
                 if let (Some(Value::List(xs)), Some(f)) = (pos.first(), pos.get(1)) {
@@ -4442,6 +4348,14 @@ impl Evaluator {
                 let item = pos.get(1).unwrap_or(&Value::Null);
                 match pos.first() {
                     Some(Value::List(xs)) => {
+                        if let Some((lhs, rhs)) = xs.iter().find_map(|x| incomparable_dims(x, item))
+                        {
+                            return self.fail(EvalErrorKind::DimensionMismatch {
+                                function: "contains",
+                                lhs: lhs.label(),
+                                rhs: rhs.label(),
+                            });
+                        }
                         return Ok(Value::Bool(xs.iter().any(|x| x.eq_val(item))));
                     }
                     Some(Value::Str(s)) => {

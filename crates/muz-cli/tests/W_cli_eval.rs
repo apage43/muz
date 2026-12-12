@@ -151,3 +151,35 @@ fn curves_and_devices_print_their_contents() {
     assert_eq!(value["type_id"], "synth.studio");
     assert_eq!(value["params"]["cutoff_hz"], serde_json::json!(1234));
 }
+
+#[test]
+fn expression_probes_use_the_same_quantity_rules_as_checked_sources() {
+    let p = Project::new();
+    p.write(
+        "units.mz",
+        &piece("units", "c4:w", "fn plus(x) = x + 1\nlet times = [1s]\n"),
+    );
+    for (expr, diagnostic) in [
+        ("1s + 1", "E0342"),
+        ("plus(1s)", "E0342"),
+        ("times[0] + 1", "E0342"),
+        ("1 / 4beats", "1beats / 4"),
+        ("1 / 0Hz", "E0334"),
+    ] {
+        let run = p.mz(&["eval", "units.mz", expr]);
+        assert!(
+            !run.ok && run.stderr.contains(diagnostic),
+            "{expr} {}",
+            run.all()
+        );
+    }
+    for (expr, display) in [
+        ("1 / 2Hz", "0.5s"),
+        ("1 / 500ms", "2Hz"),
+        ("1/4beats", "0.25beats"),
+    ] {
+        let run = p.mz(&["eval", "units.mz", expr]);
+        assert!(run.ok, "{}", run.all());
+        assert_eq!(run.stdout.trim(), display);
+    }
+}

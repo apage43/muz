@@ -93,6 +93,7 @@ pub enum EvalErrorKind {
         lo: f64,
         hi: f64,
     },
+    ScoreTimeDivision,
     /// Arguments of `min`, `max` or `clamp` with different dimensions.
     DimensionMismatch {
         function: &'static str,
@@ -246,7 +247,7 @@ impl EvalErrorKind {
             Self::AutomationOutOfOrder => DiagCode::E0354,
             Self::UnknownDevice { .. } => DiagCode::E0340,
             Self::UnknownDeviceParameter { .. } => DiagCode::E0341,
-            Self::DimensionMismatch { .. } => DiagCode::E0342,
+            Self::DimensionMismatch { .. } | Self::ScoreTimeDivision => DiagCode::E0342,
             Self::AutomationUnknownSection { .. } => DiagCode::E0343,
             Self::AutomationBars { .. } => DiagCode::E0344,
             Self::PositionOutsideSection { .. } | Self::BeatOutsideBar { .. } => DiagCode::E0345,
@@ -364,6 +365,7 @@ impl EvalErrorKind {
             Self::MathOverflow { function, value } => {
                 format!("`{function}` of {value} is too large to represent")
             }
+            Self::ScoreTimeDivision => muz_sema::quantities::SCORE_TIME_DIVISION.into(),
             Self::DimensionMismatch { function, lhs, rhs } => {
                 format!("`{function}` cannot combine a {lhs} with a {rhs}")
             }

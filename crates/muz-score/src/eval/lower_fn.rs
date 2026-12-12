@@ -740,7 +740,11 @@ impl Lowering {
         match (a, b) {
             (Sym::Note(x), Sym::Note(y)) if x == y => Ok(Sym::Note(x)),
             (Sym::Index(x), Sym::Index(y)) if x == y => Ok(Sym::Index(x)),
-            (Sym::Val(x), Sym::Val(y)) if x.eq_val(&y) && x.type_name() == y.type_name() => {
+            (Sym::Val(x), Sym::Val(y))
+                if x.eq_val(&y)
+                    && super::incomparable_dims(&x, &y).is_none()
+                    && x.type_name() == y.type_name() =>
+            {
                 Ok(Sym::Val(x))
             }
             (
@@ -753,11 +757,9 @@ impl Lowering {
             (a, b) if self.is_number(&a) && self.is_number(&b) => {
                 let (x, da) = self.num(&a).expect("number");
                 let (y, db) = self.num(&b).expect("number");
-                // A plain number beside a dimensioned one is read in its unit, as `+` reads it.
-                let dim = match (da, db) {
-                    (DimHint::None, d) | (d, DimHint::None) => d,
-                    (x, y) if x == y => x,
-                    _ => {
+                let dim = match super::comparable_dim(da, db) {
+                    Some(dim) => dim,
+                    None => {
                         return self.fail(
                             ev,
                             FnReason::Unsupported {
@@ -935,15 +937,7 @@ impl Lowering {
             );
         };
         let mismatch = |ev: &mut Evaluator, this: &Self| {
-            this.err::<Sym>(
-                ev,
-                EvalErrorKind::DimensionMismatch {
-                    function: symbol,
-                    lhs: da.label(),
-                    rhs: db.label(),
-                },
-                span,
-            )
+            this.err::<Sym>(ev, super::quantity_error(symbol, da, db), span)
         };
         let arith = |op| match op {
             BinaryOp::Add => Some(FnBinary::Add),

@@ -3,6 +3,7 @@
 
 pub mod hash;
 pub mod patch;
+pub mod quantities;
 pub mod query;
 pub mod types;
 
@@ -21,8 +22,7 @@ pub use query::{
     RelocatableDiagnostics,
 };
 pub use types::{
-    DimType, EffectSet, builtin_device_specs, check_add_sub, check_div, check_mul,
-    normalize_unit_value, resolve_builtin_type_id,
+    DimType, EffectSet, builtin_device_specs, normalize_unit_value, resolve_builtin_type_id,
 };
 
 #[cfg(test)]

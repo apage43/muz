@@ -647,3 +647,14 @@ fn s_fmt_refuses_with_a_diagnostic_instead_of_emitting_a_broken_file() {
             .all(|d| d.code != muz_syntax::fmt::FMT_REFUSAL_CODE)
     );
 }
+
+#[test]
+fn rational_durations_and_division_stay_distinct_with_comments() {
+    let source = "// Keep the fraction\nlet a=1/4beats // rational\nlet b=1 / 4beats // division\nlet c=1beats / 4 // scale\n";
+    let formatted = assert_fmt_properties("beat fractions", source);
+    for comment in ["Keep the fraction", "rational", "division", "scale"] {
+        assert_eq!(formatted.matches(comment).count(), 1);
+    }
+    assert!(formatted.contains("1/4beats"));
+    assert!(formatted.contains("1 / 4beats"));
+}

@@ -253,3 +253,16 @@ fn W_vm_functions_in_a_with_list_are_lowered_item_by_item() {
         [(72.0, 10.0), (74.0, 510.0), (76.0, 1010.0), (77.0, 1510.0)]
     );
 }
+
+#[test]
+fn modifier_math_checks_the_units_of_note_fields_and_captured_values() {
+    let ws = compile(&lead("fn late(n) = { onset: n.onset + 1 / 100Hz }", "late"));
+    assert_eq!(sounding(&perform(&ws, "lead").unwrap())[0].1, 10.0);
+    for expr in ["n.onset + 1", "min(n.onset, 0)", "n.onset + 1Hz"] {
+        let src = lead(&format!("fn late(n) = {{ onset: {expr} }}"), "late");
+        assert!(
+            diagnostics(&src).iter().any(|(code, _)| code == "E0342"),
+            "{expr}"
+        );
+    }
+}

@@ -44,21 +44,21 @@ fn arithmetic_on_unrelated_dimensions_is_an_error() {
 #[test]
 fn arithmetic_that_means_something_keeps_or_derives_its_dimension() {
     assert_eq!(num("let x = 1s + 250ms"), (1.25, DimHint::Seconds));
-    assert_eq!(num("let x = 2s + 1"), (3.0, DimHint::Seconds));
+    assert_eq!(code("let x = 2s + 1"), "E0342");
     assert_eq!(num("let x = c4 + 3st"), (63.0, DimHint::Pitch));
     assert_eq!(num("let x = 3st + c4"), (63.0, DimHint::Pitch));
     assert_eq!(num("let x = 5Hz * 2s"), (10.0, DimHint::None));
     assert_eq!(num("let x = 50% * 2s"), (1.0, DimHint::Seconds));
     assert_eq!(num("let x = 2s * 50%"), (1.0, DimHint::Seconds));
-    // A plain numerator is in the denominator's unit: a ratio.
-    assert_eq!(num("let x = 1 / 2s"), (0.5, DimHint::None));
-    assert_eq!(num("let x = 220 / 440Hz"), (0.5, DimHint::None));
+    // The reciprocal of time is frequency and vice versa.
+    assert_eq!(num("let x = 1 / 2s"), (0.5, DimHint::Hz));
+    assert_eq!(num("let x = 220 / 440Hz"), (0.5, DimHint::Seconds));
     assert_eq!(num("let x = 4s / 2s"), (2.0, DimHint::None));
     assert_eq!(num("let x = 4s / 2"), (2.0, DimHint::Seconds));
     let (v, d) = num("let x = 5beats % 2beats");
     assert_eq!((v, d), (CANONICAL_PPQ as f64, DimHint::Ticks));
     // `float` strips the dimension for code that wants the raw magnitude.
-    assert_eq!(num("let x = float(1s) + 1Hz"), (2.0, DimHint::Hz));
+    assert_eq!(num("let x = float(1s) + float(1Hz)"), (2.0, DimHint::None));
 }
 
 fn gain_piece(automate: &str) -> String {
@@ -249,7 +249,9 @@ fn math_builtins_keep_or_reject_dimensions() {
     assert_eq!(code("let x = mod(5s, 2Hz)"), "E0342");
     assert_eq!(code("let x = 1 .. 2Hz + 1s"), "E0342");
     assert_eq!(code("let x = 1s .. 2Hz"), "E0342");
-    assert_eq!(num("let x = sum([1s, 2s, 1])"), (4.0, DimHint::Seconds));
+    assert_eq!(code("let x = sum([1s, 2s, 1])"), "E0342");
+    assert_eq!(num("let x = sum([1s, 2s, 1s])"), (4.0, DimHint::Seconds));
+    assert_eq!(num("let x = sum([])"), (0.0, DimHint::None));
     assert_eq!(num("let x = mod(5beats, 2beats)").1, DimHint::Ticks);
     assert_eq!(num("let x = sin(0)"), (0.0, DimHint::None));
     assert_eq!(num("let x = sqrt(25%)"), (0.5, DimHint::None));
@@ -265,9 +267,9 @@ fn math_builtins_keep_or_reject_dimensions() {
         num("let x = ceil(0.25beats)"),
         (CANONICAL_PPQ as f64, DimHint::Ticks)
     );
-    // A plain end beside score time is beats.
+    assert_eq!(code("let x = 1 .. 2beats"), "E0342");
     assert!(matches!(
-        value("let x = 1 .. 2beats"),
+        value("let x = 1beats .. 2beats"),
         Value::Range { start, dim: DimHint::Ticks, .. } if start == CANONICAL_PPQ as f64
     ));
 }

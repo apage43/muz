@@ -4260,7 +4260,7 @@ fn collect_extern_value(
     const MAX_DEPTH: usize = 8;
     match v {
         Value::Num { value, dim } => {
-            consts.insert(full.to_owned(), (*value, dim_type_of(*dim)));
+            consts.insert(full.to_owned(), (*value, (*dim).into()));
         }
         Value::List(xs) => {
             consts.insert(full.to_owned(), (f64::NAN, DimType::List));
@@ -4295,21 +4295,6 @@ fn collect_extern_map(
 ) {
     for (k, v) in env {
         collect_extern_value(&format!("{prefix}.{k}"), v, depth, consts, extern_data);
-    }
-}
-
-/// The patch-compiler dimension of an evaluator value's dimension.
-pub(crate) fn dim_type_of(dim: DimHint) -> DimType {
-    match dim {
-        DimHint::None => DimType::Scalar,
-        DimHint::Ticks => DimType::ScoreTick,
-        DimHint::Seconds => DimType::Seconds,
-        DimHint::Hz => DimType::Hz,
-        DimHint::Db => DimType::Db,
-        DimHint::Ratio => DimType::Ratio,
-        DimHint::Bpm => DimType::Bpm,
-        DimHint::Semitones => DimType::Semitones,
-        DimHint::Pitch => DimType::Pitch,
     }
 }
 
