@@ -233,17 +233,28 @@ impl AbxState {
         } else {
             "Ready"
         };
+        let owner = key
+            .request
+            .as_deref()
+            .map(|id| format!("Request {id}"))
+            .unwrap_or_else(|| "Source vs edits".into());
         Some(format!(
-            "{state} pair {} · A {} · B {}",
+            "{owner} · {state} pair {} · A {} · B {}",
             key.generation, key.ids[0], key.ids[1]
         ))
+    }
+
+    pub(crate) fn request_id(&self) -> Option<&str> {
+        self.key()?.request.as_deref()
     }
 
     pub fn heard_x(&self) -> bool {
         self.heard & AbxSide::X.playback_mask() != 0
     }
     pub(crate) fn scene_pair(&mut self) {
-        self.phase = TrialPhase::Ready(TrialKey::staged());
+        let key = TrialKey::staged();
+        [self.label_a, self.label_b] = key.ids.clone();
+        self.phase = TrialPhase::Ready(key);
         self.mode = ListeningMode::Discrimination;
     }
 
@@ -406,17 +417,36 @@ impl DeskState {
         Ok([resolve(&ids[0])?, resolve(&ids[1])?])
     }
 
+    pub(crate) fn trial_owner(&self) -> String {
+        match self.abx.request_id() {
+            Some(id) => self
+                .requests
+                .iter()
+                .position(|r| r.ulid == id)
+                .map(|idx| format!("Request #{} · {id}", idx + 1))
+                .unwrap_or_else(|| format!("Request {id}")),
+            None => "Current source vs pending edits".into(),
+        }
+    }
+
     pub fn load_request_pair(&mut self, idx: usize, ids: [String; 2]) {
         self.discard_trial();
+        if self.requests.get(idx).is_some() {
+            self.review.expanded_request_idx = idx;
+            self.review.confirm_unauditioned_req = None;
+        }
         let files = match self.pair_files(idx, &ids) {
             Ok(files) => files,
             Err(reason) => {
+                let reason = format!(
+                    "Request #{} · {reason}. Check the candidate files before retrying.",
+                    idx.saturating_add(1)
+                );
                 self.abx.disabled_reason = Some(reason.clone());
                 self.set_error(reason);
                 return;
             }
         };
-        self.review.expanded_request_idx = idx;
         let key = TrialKey {
             request: Some(self.requests[idx].ulid.clone()),
             ids,

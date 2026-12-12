@@ -16,6 +16,10 @@ pub const SCENES: &[(&str, Scene)] = &[
     ("playing-meters", scene_playing_meters),
     ("mix-view", scene_mix_view),
     ("signal-flow", scene_signal_flow_list),
+    ("flow-devices", |s| {
+        scene_signal_flow_list(s);
+        s.shell.flow_mode = FlowMode::Devices;
+    }),
     ("signal-flow-graph", scene_signal_flow_graph),
     ("sketch-keys", scene_sketch_keys),
     ("review-abx", scene_review_abx),

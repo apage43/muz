@@ -189,6 +189,34 @@ impl DeskState {
         }
     }
 
+    pub(crate) fn jump_to_device(&mut self, node: NodeId, tx: &mut Tx) {
+        self.select_device(node);
+        let mut trail = SourceTrail::default();
+        self.add_device_origin(&mut trail, node);
+        if let Some(strip) = self
+            .strips
+            .iter()
+            .find(|st| st.node_id == node || st.chain_nodes.contains(&node))
+        {
+            self.add_binding(
+                &mut trail,
+                &strip.id,
+                Some(if strip.is_bus { Kind::Bus } else { Kind::Track }),
+            );
+        }
+        self.open_trail(trail, tx);
+    }
+
+    fn add_device_origin(&self, trail: &mut SourceTrail, node: NodeId) {
+        let ws = &self.document.workspace;
+        if let Some(origin) = ws.device_origins.get(&node) {
+            trail.span(ws, "Device", &origin.file, origin.constructor);
+            for &span in &origin.adapters {
+                trail.span(ws, "Caller", &origin.file, span);
+            }
+        }
+    }
+
     pub fn jump_to_source_for_id(&mut self, id: &str, tx: &mut Tx) {
         let mut trail = SourceTrail::default();
         let track = self
@@ -216,17 +244,8 @@ impl DeskState {
                 .strips
                 .iter()
                 .any(|s| s.id == id && (s.node_id == node || s.chain_nodes.contains(&node)))
-            && let Some(origin) = self.document.workspace.device_origins.get(&node)
         {
-            trail.span(
-                &self.document.workspace,
-                "Device",
-                &origin.file,
-                origin.constructor,
-            );
-            for &span in &origin.adapters {
-                trail.span(&self.document.workspace, "Caller", &origin.file, span);
-            }
+            self.add_device_origin(&mut trail, node);
         }
         self.open_trail(trail, tx);
     }

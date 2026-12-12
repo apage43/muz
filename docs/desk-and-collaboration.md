@@ -15,6 +15,7 @@
    - **Bottom Dock (one at a time, resizable):**
      - **`Mix`:** Channel strips built from `DeviceSpec` (`ParamScale`, `automatable`, `per_voice`) with relative-drag faders, pans, M/S toggles, a pinned Master strip, and the **`Auto | Live | Bounce`** playback-source selector. Strip faders and pans stage `gain_db`/`pan` on the track or bus; device knobs stage `DeviceSpec` parameter IDs on `<track>.instrument`, `<track>.<insert>`, or `<bus>.<insert>`.
      - **`Flow`:** Hierarchical signal-flow `List` and `Graph` views (`Piece → Bus → Track Chain`), per-node CPU % (sampled 1 block in 8 during live playback), and persistent background **`Freeze` / `Unfreeze` / `Refreeze`** on tracks and eligible buses (cached under `.muz-freeze/`). Bus Freeze checks upstream routing safety (refusing buses whose inputs have external pre-fader send or sidechain taps with plain-English tooltips, while keeping the frozen bus's own fader, pan, and M/S live).
+     - **Flow → Devices** ranks individual processors by CPU use. The reading says whether it came from live playback or an offline measurement. **Needs replay** marks a device that declares it cannot save exact state. Select a row to inspect the chain, or **Source** to visit the constructor and its caller. Generated stages lead back to their track or bus.
      - **`Sketch` (`muz-sketch`):** Switchable chromatic roll with `Off`/`Scale`/`Chord` harmonic tinting resolved from `FormSpine::key` and `FormSpine::chord_at`, exact `ScoreTick` grid snapping (`Alt` for unsnapped drags), incoming-sustain boundary indicators, and target-local draft isolation (unsaved Sketch edits stay preserved per piece target across switches and failed staging, with an inline notice to jump back to a kept draft).
 3. **Right Rail (`Review` or `Inspector`):**
    - **`Review`:** Lists all listening requests (`To answer`), `Notes`, and pending `Edits` from `.muzdesk/` with plain-language edit classifications (`Value edit`, `Passage rewrite`, `Pinned` — corresponding internally to `Iso`, `Proj`, `Opaque`), live `.mz` diff previews, per-card or batch **Apply all** (rebasing remaining edits between applies and reporting any edit that cannot apply), **Discard**, and loudness-matched A/B/X comparison (choose any pair of attached bounces).
@@ -48,7 +49,7 @@ Automated checks never open desktop windows or hardware audio devices:
 mz desk <piece_dir> --silent --check-render /tmp/desk_check.png
 ```
 
-`--check-render` renders on `wgpu` with no software fallback (exiting non-zero without writing a file if GPU rendering or PNG output fails). Valid `--scene <name>` values are `default`, `auto-lanes`, `playing-meters`, `mix-view`, `signal-flow`, `signal-flow-graph`, `sketch-keys`, `review-abx`, `source-view`, and `switcher`.
+`--check-render` renders on `wgpu` with no software fallback (exiting non-zero without writing a file if GPU rendering or PNG output fails). Valid `--scene <name>` values are `default`, `auto-lanes`, `playing-meters`, `mix-view`, `signal-flow`, `flow-devices`, `signal-flow-graph`, `sketch-keys`, `review-abx`, `source-view`, and `switcher`.
 
 ### Live Engine, Telemetry, & Plugin Isolation Scope
 
@@ -100,6 +101,8 @@ All collaboration artifacts are immutable ULID TOML records under `.muzdesk/` ma
 For a preference vote, use `mz request --blind` with a prompt and two or more candidates. Desk hides recommendation badges on that request. A regular request with multiple choices recommends the first by default. Append `:recommended` to any one candidate to pick a different default, or append `:false` to the first to omit the default. For a candidate without an audio path, use an empty field as in `A:First::false`. Candidate IDs must be distinct. Older records with competing recommendations keep their flags on disk and show no badge.
 
 In **Review**, choose a pair, then press Space to play. The two slots always use the A and B keys. For example, when comparing A with C, the B key plays C. The banner shows both assignments. Desk matches the louder recording to the quieter one. It ignores every other file. Export the same span with the same start for both files. Desk converts sample rates and checks duration but cannot detect a shifted start in two files of equal length.
+
+Read the heading above A/B/X before voting. It identifies the request by number and ID or names the comparison between current source and pending edits. A request without two attached files can still receive an answer. If an attached file is missing, restore it and retry the pair.
 
 **Heard** means the audio output received non-silent samples from that candidate in its own slot. Loading, switching and playing X leave that mark alone. Use **Choose** and **Send answer** to vote for the stored candidate ID. Sending an unheard choice with audio available takes a second press. Blind requests show IDs in place of labels, so choose neutral IDs and a neutral prompt.
 

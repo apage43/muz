@@ -161,6 +161,22 @@ pub fn source_changes_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El 
 fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
     let mut container = col().key("requests-section").w(inner_w).gap(8.0);
 
+    if let Some(reason) = &s.abx.disabled_reason {
+        container = container.child(
+            body_text(reason, theme::warn())
+                .key("trial-error")
+                .wrap()
+                .w(inner_w),
+        );
+    }
+    if s.abx.rendering() || s.abx.clips_loaded() {
+        container = container.child(
+            meta_bold(s.trial_owner(), theme::text())
+                .key("trial-owner")
+                .wrap()
+                .w(inner_w),
+        );
+    }
     // Active A/B/X comparator banner when clips are loaded
     if s.abx.rendering() {
         container = container.child(
@@ -409,7 +425,10 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                     .cursor(Cursor::Default)
                     .help("Expand or focus this listening request")
                     .on_press(move |st: &mut DeskState| st.focus_request(ri))
-                    .child(meta_mono(format!("Request #{}", ri + 1), theme::dim()))
+                    .child(
+                        meta_mono(format!("Request #{}", ri + 1), theme::dim())
+                            .help(req.ulid.clone()),
+                    )
                     .child(status_tag),
             )
             .child(
@@ -437,10 +456,30 @@ fn requests_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
         }
 
         // Unanswered request: show honest audio comparison button + candidate choices + send step
-        if req.candidates.len() >= 2 {
+        if req.candidates.len() >= 2
+            && req
+                .candidates
+                .iter()
+                .filter(|c| c.audio_path.is_some())
+                .count()
+                < 2
+        {
+            card = card.child(
+                body_text(
+                    "Comparison unavailable. Ask for two audio files or answer without listening.",
+                    theme::warn(),
+                )
+                .key(format!("req-unavailable-{ri}"))
+                .wrap()
+                .w_full(),
+            );
+        } else if req.candidates.len() >= 2 {
             let mut pairs = row().w_full().gap(4.0);
             for (i, a) in req.candidates.iter().enumerate() {
                 for b in &req.candidates[i + 1..] {
+                    if a.audio_path.is_none() || b.audio_path.is_none() {
+                        continue;
+                    }
                     let ids = [a.id.clone(), b.id.clone()];
                     let uid = req.ulid.clone();
                     pairs = pairs.child(

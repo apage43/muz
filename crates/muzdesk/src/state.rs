@@ -196,6 +196,7 @@ pub enum Stage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlowMode {
     List,
+    Devices,
     Graph,
 }
 
@@ -3358,6 +3359,7 @@ impl DeskState {
                     match result {
                         Ok(clips) => self.install_abx_clips(key, clips, offset_secs),
                         Err(err) => {
+                            let err = format!("{} · {err}", self.trial_owner());
                             self.abx.phase = TrialPhase::Idle;
                             self.abx.compare_active = false;
                             self.abx.disabled_reason = Some(err.clone());

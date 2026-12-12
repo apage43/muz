@@ -244,3 +244,42 @@ fn pair_readout_keeps_x_blind_even_when_output_lags_a_new_selection() {
     assert!(loaded.contains("A Current source · B Pending edits"));
     assert!(!loaded.contains(&format!("pair {g} ·")));
 }
+
+#[test]
+fn loaded_owner_stays_distinct_from_an_unavailable_request() {
+    use rune::{Env, Runtime};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut d = session(tmp.path());
+    d.requests[0].candidates[0].audio_path = None;
+    d.requests[0].candidates[1].audio_path = None;
+    d.load_abx_for_request(1);
+    let key = finish(&mut d);
+    let owner = d.trial_owner();
+    assert!(owner.starts_with("Request #2"));
+    assert!(owner.contains(key.request.as_ref().unwrap()));
+    assert!(!d.abx.pair_summary().unwrap().contains("Take"));
+    d.shell.rail = Some(Rail::Review);
+    d.shell.review_tab = ReviewTab::ToAnswer;
+    d.viewport = (1280., 720.);
+    let mut rt = Runtime::new(d, crate::view::desk_view, (1280., 720.), Env::new(true, 1.));
+    rt.frame(0.);
+    rt.frame(0.016);
+    for name in ["trial-owner", "abx-active-bar", "req-unavailable-0"] {
+        assert!(rt.presented(name).is_some(), "{name}");
+    }
+    assert!(rt.presented("req-compare-0-A-B").is_none());
+    assert_eq!(rt.state.abx.key(), Some(&key));
+    rt.state.load_request_pair(1, ["A".into(), "C".into()]);
+    rt.invalidate();
+    rt.frame(0.016);
+    assert!(rt.state.abx.key().is_none());
+    assert!(
+        rt.state
+            .abx
+            .disabled_reason
+            .as_ref()
+            .unwrap()
+            .contains("Request #2")
+    );
+    assert!(rt.presented("trial-error").unwrap().0[3] > 20.);
+}

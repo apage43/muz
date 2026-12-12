@@ -12,6 +12,8 @@
 //!   (`Piece -> Bus -> Track Chain`) with accurate per-bus sidechain counts.
 //! - Zero `Checkpoint`/`FiniteHist`/`CachedStem` internal jargon anywhere.
 
+mod devices;
+
 use crate::mix::param_to_norm;
 use crate::state::{
     Control, ControlEdit, DeskState, FlowDrill, FlowMode, FlowSort, FreezeRejectReason,
@@ -774,6 +776,11 @@ pub fn flow_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     "Graph",
                     "Hierarchical routing diagram (Piece -> Bus -> Track chain)",
                 ))
+                .child(mode_btn(
+                    FlowMode::Devices,
+                    "Devices",
+                    "Show the most expensive devices first and find those that need replay",
+                ))
                 .children(sort_btn),
         )
         .child(
@@ -829,6 +836,7 @@ pub fn flow_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         );
 
     let body = match s.shell.flow_mode {
+        FlowMode::Devices => devices::panel(s, body_w, body_h),
         FlowMode::List => flow_list_view(s, body_w, body_h, compact),
         FlowMode::Graph => flow_graph_view(s, body_w, body_h, compact),
     };
@@ -1879,7 +1887,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
                         accent: theme::track(*ti),
                         col_index: di,
                         badge: None,
-                        inspect_nid: Some(st.node_id),
+                        inspect_nid: Some(nid),
                         represented_nodes: vec![nid],
                         drill: None,
                         sort_group: 0,
