@@ -123,14 +123,8 @@ track t = p -> synth.string_instrument() -> [fx.stage(), fx.reverb()] -> master
     let ws = compile_source_str("catalogue_export.mz", src).expect("fixture compiles");
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("catalogue.dawproject");
-    let report = export_dawproject(
-        &ws.topology,
-        &ws.parts,
-        &ws.part_performance,
-        &DawProjectOptions::default(),
-        &out,
-    )
-    .expect("export succeeds");
+    let report = export_dawproject(&ws.topology, &ws.parts, &DawProjectOptions::default(), &out)
+        .expect("export succeeds");
     // Every device is hosted, with nothing lost.
     assert!(
         report.issues.iter().all(|i| i.code == "device.muz2_state"),

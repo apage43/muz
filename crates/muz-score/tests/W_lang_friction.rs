@@ -15,6 +15,7 @@ fn a_block_part_splicing_a_whole_song_pattern_without_in_covers_every_section() 
     let ws = compile_source_str("p.mz", src).expect("compiles");
     assert!(ws.warnings.is_empty(), "{:?}", ws.warnings);
     let pitches: Vec<i32> = ws.parts["x"]
+        .score
         .events
         .iter()
         .flat_map(|ScoreEvent::Voicing { tones, .. }| {

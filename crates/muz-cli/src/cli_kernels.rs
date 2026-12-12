@@ -36,7 +36,7 @@ struct RouteDecl {
 
 fn route_decls(ws: &CompiledWorkspace) -> BTreeMap<String, RouteDecl> {
     let mut decls = BTreeMap::new();
-    for (path, src) in &ws.sources {
+    for (path, src) in &ws.source.files {
         let file = path.to_string_lossy().into_owned();
         let text = |span: ByteSpan| {
             src.get(span.start as usize..span.end as usize)
@@ -121,7 +121,7 @@ fn device_location(
         .and_then(|route| decls.get(*route).map(|decl| (*route, decl)))
     else {
         return (
-            ws.target_path.to_string_lossy().into_owned(),
+            ws.source.target_path.to_string_lossy().into_owned(),
             ByteSpan::default(),
         );
     };
@@ -240,7 +240,7 @@ pub(crate) fn kernel_diagnostics(
     let mut decls = None;
     let mut out = Vec::new();
     for dev in &topo.devices {
-        let resolved = muz_score::resolve_device_paths(dev, &ws.root_dir);
+        let resolved = muz_score::resolve_device_paths(dev, &ws.source.root_dir);
         if resolved.is_external_plugin() {
             if let Err(err) = locate_device_plugin(&resolved) {
                 let decls = decls.get_or_insert_with(|| route_decls(ws));

@@ -23,7 +23,7 @@ fn max_phrase(with: &str) -> GateMetric {
         parts: &ws.parts,
         performed: &performed,
         assertions: &[],
-        root_dir: &ws.root_dir,
+        root_dir: &ws.source.root_dir,
     });
     metrics
         .into_iter()

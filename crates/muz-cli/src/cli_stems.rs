@@ -150,7 +150,7 @@ pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
     let stems_dir = args
         .out_dir
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| ws.root_dir.join("stems"));
+        .unwrap_or_else(|| ws.source.root_dir.join("stems"));
     std::fs::create_dir_all(&stems_dir)?;
 
     let vocals = VocalPolicy {

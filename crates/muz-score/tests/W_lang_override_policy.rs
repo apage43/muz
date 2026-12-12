@@ -18,6 +18,7 @@ fn ok(src: &str) -> CompiledWorkspace {
 /// (onset, duration) in beats and gate of every voicing of a part.
 fn notes(ws: &CompiledWorkspace, part: &str) -> Vec<(i64, i64, f32)> {
     ws.parts[part]
+        .score
         .events
         .iter()
         .map(|ScoreEvent::Voicing { at, dur, gate, .. }| (at.0 / BEAT, dur.0 / BEAT, *gate))

@@ -11,7 +11,7 @@ fn a_grace_note_never_takes_the_syllable_text() {
                part v : Poly {\n  score { | c4:g d4:q e4:q f4:q g4:q | }\n  lyrics \"la di da do\"\n}\n\
                track t = v -> synth.studio() -> master\n";
     let ws = compile_source_str("g.mz", src).unwrap_or_else(|d| panic!("{d:#?}"));
-    let mut tones = lower_part(&ws.parts["v"], &ws.topology.spine).unwrap();
+    let mut tones = lower_part(&ws.parts["v"].score, &ws.topology.spine).unwrap();
     tones.sort_by_key(|t| t.tick_span.start);
     let lyrics: Vec<&str> = tones.iter().map(|t| t.lyric.as_str()).collect();
     assert_eq!(lyrics, ["", "la", "di", "da", "do"]);

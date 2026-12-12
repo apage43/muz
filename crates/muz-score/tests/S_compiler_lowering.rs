@@ -34,6 +34,7 @@ fn expect_code(src: &str, code: &str) -> Diagnostic {
 /// (onset in beats, MIDI pitches) of every voicing of a part.
 fn notes(ws: &CompiledWorkspace, part: &str) -> Vec<(f64, Vec<i32>)> {
     ws.parts[part]
+        .score
         .events
         .iter()
         .map(|ScoreEvent::Voicing { at, tones, .. }| {
@@ -52,6 +53,7 @@ fn notes(ws: &CompiledWorkspace, part: &str) -> Vec<(f64, Vec<i32>)> {
 /// Which tones are tied or slurred from an earlier one, per voicing.
 fn links(ws: &CompiledWorkspace, part: &str) -> Vec<Vec<bool>> {
     ws.parts[part]
+        .score
         .events
         .iter()
         .map(|ScoreEvent::Voicing { tones, .. }| {
@@ -62,6 +64,7 @@ fn links(ws: &CompiledWorkspace, part: &str) -> Vec<Vec<bool>> {
 
 fn tone_ids(ws: &CompiledWorkspace, part: &str) -> Vec<DefId> {
     ws.parts[part]
+        .score
         .events
         .iter()
         .flat_map(
@@ -121,8 +124,8 @@ fn drum_blocks_and_drum_values_give_the_same_hits() {
     assert_eq!(notes(&ws, "dblk"), expected);
     assert_eq!(notes(&ws, "dval"), expected);
     for part in ["dblk", "dval"] {
-        let perf = &ws.part_performance[part];
-        let ScoreEvent::Voicing { tones, .. } = &ws.parts[part].events[0];
+        let perf = &ws.parts[part].performance;
+        let ScoreEvent::Voicing { tones, .. } = &ws.parts[part].score.events[0];
         assert_eq!(perf.tone_meta[&tones[0].id].tags, vec!["kick".to_owned()]);
         assert_eq!(perf.tone_meta[&tones[1].id].tags, vec!["hat".to_owned()]);
     }
@@ -220,8 +223,8 @@ fn editing_one_part_keeps_the_ids_of_another() {
     assert_eq!(tone_ids(&before, "keys"), tone_ids(&alone, "keys"));
     // Humanize metadata keyed by those ids is unchanged as well.
     assert_eq!(
-        before.part_performance["keys"].tone_meta,
-        after.part_performance["keys"].tone_meta
+        before.parts["keys"].performance.tone_meta,
+        after.parts["keys"].performance.tone_meta
     );
 }
 
@@ -236,6 +239,7 @@ fn inserting_a_note_keeps_the_ids_of_notes_at_other_onsets() {
     ));
     let ids = |ws: &CompiledWorkspace| -> Vec<(i64, Vec<DefId>)> {
         ws.parts["p"]
+            .score
             .events
             .iter()
             .map(|ScoreEvent::Voicing { at, tones, .. }| {
@@ -316,7 +320,7 @@ fn velocity_outside_its_range_is_an_error() {
     let src = "piece vel\nmeter 4/4\nform a:1\npart p { score { | c4:w@vel(30) | } }\n";
     expect_code(src, "E0378");
     let ws = ok("piece vel\nmeter 4/4\nform a:1\npart p { score { | c4:w@vel(30%) | } }\n");
-    let ScoreEvent::Voicing { tones, .. } = &ws.parts["p"].events[0];
+    let ScoreEvent::Voicing { tones, .. } = &ws.parts["p"].score.events[0];
     assert!((tones[0].velocity - 0.3).abs() < 1e-6);
 }
 
@@ -324,8 +328,8 @@ fn velocity_outside_its_range_is_an_error() {
 fn every_articulation_on_a_note_is_kept() {
     let src = "piece arts\nmeter 4/4\nform a:1\npart p { score { | c4:w@accent@tenuto | } }\n";
     let ws = ok(src);
-    let ScoreEvent::Voicing { tones, .. } = &ws.parts["p"].events[0];
-    let meta = &ws.part_performance["p"].tone_meta[&tones[0].id];
+    let ScoreEvent::Voicing { tones, .. } = &ws.parts["p"].score.events[0];
+    let meta = &ws.parts["p"].performance.tone_meta[&tones[0].id];
     assert_eq!(meta.articulation.as_deref(), Some("accent+tenuto"));
     // Both effects apply: accent raises the velocity, tenuto barely shortens.
     assert!((tones[0].velocity - 0.8 * 1.15 * 1.02).abs() < 1e-5);
@@ -335,6 +339,7 @@ fn every_articulation_on_a_note_is_kept() {
 
 fn voicing(ws: &CompiledWorkspace, part: &str, beat: i64) -> (i64, f32, Vec<bool>) {
     ws.parts[part]
+        .score
         .events
         .iter()
         .find_map(

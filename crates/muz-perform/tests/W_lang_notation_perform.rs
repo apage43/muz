@@ -13,8 +13,8 @@ fn compile(src: &str) -> CompiledWorkspace {
 /// (onset s, release s, MIDI pitch, velocity) of every performed tone of `part`.
 fn performed(ws: &CompiledWorkspace, part: &str) -> Vec<(f64, f64, f64, f32)> {
     let p = lower_part_performed(
-        &ws.parts[part],
-        ws.part_performance.get(part),
+        &ws.parts[part].score,
+        Some(&ws.parts[part].performance),
         &ws.topology.spine,
     )
     .unwrap_or_else(|e| panic!("{e:?}"));

@@ -502,7 +502,7 @@ pub(crate) fn enter_job_context(context: &JobContext) -> io::Result<()> {
 /// Digest of every source file a compile read, by path.
 pub fn source_digest(ws: &CompiledWorkspace) -> String {
     let mut hash = Sha256::new();
-    for (path, text) in &ws.sources {
+    for (path, text) in &ws.source.files {
         for bytes in [path.as_os_str().as_bytes(), text.as_bytes()] {
             hash.update((bytes.len() as u64).to_le_bytes());
             hash.update(bytes);
@@ -572,7 +572,7 @@ pub fn render_job(
         StemCaching::Off => job_cache(None, false),
     };
     RenderJob {
-        path: ws.target_path.to_string_lossy().into_owned(),
+        path: ws.source.target_path.to_string_lossy().into_owned(),
         source_digest: source_digest(ws),
         tail_s,
         vocal_fresh: vocals.fresh,

@@ -20,14 +20,8 @@ type Elements = Vec<(String, BTreeMap<String, String>)>;
 fn export(ws: &CompiledWorkspace) -> (FidelityReport, Elements) {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("x.dawproject");
-    let report = export_dawproject(
-        &ws.topology,
-        &ws.parts,
-        &ws.part_performance,
-        &DawProjectOptions::default(),
-        &out,
-    )
-    .unwrap();
+    let report =
+        export_dawproject(&ws.topology, &ws.parts, &DawProjectOptions::default(), &out).unwrap();
     let xml = String::from_utf8(read_entry(&out, "project.xml")).unwrap();
     (report, parse_xml(&xml))
 }
@@ -182,7 +176,10 @@ track bowed_trk = bowed -> synth.string_instrument () -> master @ 0dB
     );
     // `~>` glides for 35 ms unless told otherwise; make two of them instant.
     for part in ["held", "bowed"] {
-        for event in &mut ws.parts.get_mut(part).unwrap().events {
+        for event in &mut std::sync::Arc::make_mut(ws.parts.get_mut(part).unwrap())
+            .score
+            .events
+        {
             let muz_score::ScoreEvent::Voicing { tones, .. } = event;
             for tie in tones.iter_mut().filter_map(|t| t.tie_from.as_mut()) {
                 tie.glide = muz_types::Seconds(0.0);

@@ -103,8 +103,8 @@ fn X_perform_a_clause_gate_has_the_one_gate_range() {
     let ws =
         compile_source_str("repairs.mz", &lead("gate(150%)")).unwrap_or_else(|d| panic!("{d:#?}"));
     let part = lower_part_performed(
-        &ws.parts["lead"],
-        ws.part_performance.get("lead"),
+        &ws.parts["lead"].score,
+        Some(&ws.parts["lead"].performance),
         &ws.topology.spine,
     )
     .unwrap();

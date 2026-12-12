@@ -44,7 +44,7 @@ fn W_vm_a_built_in_modifier_name_wins_on_the_pattern_method_path() {
     .unwrap();
     let ws = compile_target(&piece).unwrap_or_else(|d| panic!("{d:#?}"));
     assert_eq!(
-        ws.part_performance["lead"].scopes[0].modifiers,
+        ws.parts["lead"].performance.scopes[0].modifiers,
         vec![flam(), roll()]
     );
 
@@ -53,14 +53,14 @@ fn W_vm_a_built_in_modifier_name_wins_on_the_pattern_method_path() {
         "{HEAD}fn flam(pattern, spread = 0.04beats) = pattern\npart lead in a : Poly = seq([note(C4, 1beats)]).with(flam(30ms))\n"
     );
     assert_eq!(
-        compile(&src).part_performance["lead"].scopes[0].modifiers,
+        compile(&src).parts["lead"].performance.scopes[0].modifiers,
         vec![flam()]
     );
     // Away from `with` position the binding is still what a call means.
     let src = format!(
         "{HEAD}fn flam(pattern, spread = 0.04beats) = pattern\npart lead in a : Poly = flam(seq([note(C4, 1beats)]))\n"
     );
-    assert!(compile(&src).part_performance["lead"].scopes.is_empty());
+    assert!(compile(&src).parts["lead"].performance.scopes.is_empty());
 }
 
 #[test]

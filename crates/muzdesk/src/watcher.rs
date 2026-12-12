@@ -226,7 +226,7 @@ impl WatchLoop {
     fn compile(&mut self) {
         match compile_with(&self.session, &self.compile_path) {
             Ok(ws) => {
-                self.update_tracked_files(ws.loaded_files.iter().cloned());
+                self.update_tracked_files(ws.source.loaded_files.iter().cloned());
                 self.last_mz_fingerprint = fingerprint_mz_sources(
                     &self.watch_dir,
                     &self.compile_path,
@@ -234,7 +234,7 @@ impl WatchLoop {
                 );
                 // An edit during compilation must still be picked up even when it
                 // changed an import whose directory was registered just now.
-                if self.sources_changed(&ws.sources) {
+                if self.sources_changed(&ws.source.files) {
                     self.pending_mz = Some(Instant::now());
                     self.last_mz_fingerprint = [0; 32];
                 }
@@ -249,7 +249,7 @@ impl WatchLoop {
         self.wake();
     }
 
-    fn sources_changed(&self, sources: &BTreeMap<PathBuf, String>) -> bool {
+    fn sources_changed(&self, sources: &muz_score::SourceFiles) -> bool {
         sources
             .iter()
             .filter(|(path, _)| self.tracked_files.contains(*path))
@@ -297,7 +297,7 @@ impl WorkspaceWatcher {
     pub fn start_with_session(
         watch_dir: PathBuf,
         compile_path: PathBuf,
-        initial_sources: BTreeMap<PathBuf, String>,
+        initial_sources: muz_score::SourceFiles,
         waker: Option<Waker>,
         session: SharedCompileSession,
     ) -> anyhow::Result<Self> {
@@ -625,7 +625,8 @@ track bass_trk = bass -> synth.studio(cutoff = 900Hz) -> master @ -3.0dB
         match &evs[0] {
             WatchEvent::Compiled(src) => assert!(
                 src.workspace
-                    .sources
+                    .source
+                    .files
                     .values()
                     .any(|text| text.contains("tempo 128bpm")),
                 "compiled from the edited source"
@@ -682,7 +683,7 @@ track bass_trk = bass -> synth.studio(cutoff = 900Hz) -> master @ -3.0dB
         let watch = WorkspaceWatcher::start_with_session(
             piece,
             main,
-            initial.sources,
+            initial.source.files.clone(),
             None,
             new_compile_session(),
         )
@@ -705,7 +706,7 @@ track bass_trk = bass -> synth.studio(cutoff = 900Hz) -> master @ -3.0dB
                 .drain()
                 .iter()
                 .any(|event| matches!(event, WatchEvent::Compiled(source)
-            if source.workspace.sources.values().any(|src| src.contains("second = 2"))))
+            if source.workspace.source.files.values().any(|src| src.contains("second = 2"))))
         );
     }
 }

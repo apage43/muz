@@ -17,8 +17,8 @@ fn compile(body: &str) -> CompiledWorkspace {
 
 fn perform(ws: &CompiledWorkspace) -> PerformedPart {
     lower_part_performed(
-        &ws.parts["v"],
-        ws.part_performance.get("v"),
+        &ws.parts["v"].score,
+        Some(&ws.parts["v"].performance),
         &ws.topology.spine,
     )
     .unwrap()

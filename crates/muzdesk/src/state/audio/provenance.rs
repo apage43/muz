@@ -45,10 +45,11 @@ fn locate_note(
     exact_tone: bool,
 ) -> Option<ActiveSourceLocation> {
     let path = Path::new(&source.file);
-    let (file, text) = ws
-        .sources
-        .get_key_value(path)
-        .or_else(|| ws.sources.get_key_value(&ws.root_dir.join(path)))?;
+    let (file, text) = ws.source.files.get_key_value(path).or_else(|| {
+        ws.source
+            .files
+            .get_key_value(&ws.source.root_dir.join(path))
+    })?;
     let byte = source.span.start as usize;
     if !text.is_char_boundary(byte) {
         return None;
@@ -69,7 +70,8 @@ pub(super) fn provenance_index(
     topo: &SessionTopology,
 ) -> Vec<TrackProvenance> {
     let line_starts = ws
-        .sources
+        .source
+        .files
         .iter()
         .map(|(file, text)| {
             let starts = text.match_indices('\n').map(|(at, _)| at + 1).collect();
@@ -85,10 +87,9 @@ pub(super) fn provenance_index(
             let Some(part) = ws.parts.get(part_id) else {
                 return TrackProvenance::default();
             };
-            let Some(perf) = ws.part_performance.get(part_id) else {
-                return TrackProvenance::default();
-            };
-            let Ok(performed) = muz_perform::lower_part_performed(part, Some(perf), &topo.spine)
+            let perf = &part.performance;
+            let Ok(performed) =
+                muz_perform::lower_part_performed(&part.score, Some(perf), &topo.spine)
             else {
                 return TrackProvenance::default();
             };
@@ -111,6 +112,7 @@ pub(super) fn provenance_index(
                 .flatten()
                 .collect();
             let places: Vec<_> = part
+                .score
                 .events
                 .iter()
                 .filter_map(|event| {

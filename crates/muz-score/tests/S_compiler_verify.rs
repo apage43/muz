@@ -112,6 +112,7 @@ fn a_bar_range_reaching_past_the_section_says_so() {
 /// (onset in beats, first MIDI pitch) of every voicing of a part.
 fn onsets(ws: &CompiledWorkspace, part: &str) -> Vec<(f64, f64)> {
     ws.parts[part]
+        .score
         .events
         .iter()
         .map(|muz_score::ScoreEvent::Voicing { at, tones, .. }| {

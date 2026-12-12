@@ -116,7 +116,7 @@ pub(crate) fn run_pending(
     eval: &mut Evaluator,
     target_path: &Path,
     loaded_files: &[PathBuf],
-    sources: &BTreeMap<PathBuf, String>,
+    sources: &crate::SourceFiles,
 ) {
     PENDING.with(|p| {
         let mut slot = p.borrow_mut();

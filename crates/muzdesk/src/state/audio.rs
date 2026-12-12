@@ -52,10 +52,11 @@ impl OfflineMix {
 
 fn source_line(ws: &CompiledWorkspace, file: &str, byte: u32) -> Option<(PathBuf, usize)> {
     let path = Path::new(file);
-    let (path, source) = ws
-        .sources
-        .get_key_value(path)
-        .or_else(|| ws.sources.get_key_value(&ws.root_dir.join(path)))?;
+    let (path, source) = ws.source.files.get_key_value(path).or_else(|| {
+        ws.source
+            .files
+            .get_key_value(&ws.source.root_dir.join(path))
+    })?;
     let prefix = source.get(..byte as usize)?;
     Some((
         path.clone(),

@@ -42,6 +42,7 @@ fn expect_code(src: &str, code: &str) -> Diagnostic {
 /// (onset, length) in beats and MIDI pitches of every voicing of a part.
 fn voicings(ws: &CompiledWorkspace, part: &str) -> Vec<(f64, f64, Vec<i32>)> {
     ws.parts[part]
+        .score
         .events
         .iter()
         .map(|ScoreEvent::Voicing { at, dur, tones, .. }| {
@@ -123,7 +124,7 @@ fn drum_lane_names_and_grace_never_become_lyrics() {
                track u = p -> synth.studio() -> master\n";
     let ws = ok(src);
     for part in ["d", "p"] {
-        for meta in ws.part_performance[part].tone_meta.values() {
+        for meta in ws.parts[part].performance.tone_meta.values() {
             assert_eq!(meta.vocal.lyric, None, "{part}: {meta:?}");
         }
     }
@@ -144,12 +145,12 @@ fn a_grace_note_never_takes_a_syllable() {
         "{:#?}",
         ws.warnings
     );
-    let syl = &ws.parts["v"].syllables[0];
+    let syl = &ws.parts["v"].score.syllables[0];
     assert_eq!(syl.text, "la");
     // The grace sings into `la` (the span starts at it) but the main note at
     // the grace's end takes the text.
     assert_eq!(syl.span.start.0, 0);
-    let main_at = ws.parts["v"].events[1].clone();
+    let main_at = ws.parts["v"].score.events[1].clone();
     let ScoreEvent::Voicing { at, .. } = main_at;
     assert!(at.0 > 0);
     assert_eq!(syl.text_at, Some(at));
@@ -409,7 +410,19 @@ fn a_routed_kit_pad_gets_its_own_part() {
         .parts
         .get("drums.kick")
         .expect("the kick pad has its own part");
+    assert_eq!(
+        kick.origin,
+        muz_score::PartOrigin::KitPad {
+            source_part: "beat".into(),
+            track: "drums".into(),
+            pad: "kick".into()
+        }
+    );
+    assert!(
+        matches!(&ws.parts["beat"].origin, muz_score::PartOrigin::Declared(sites) if sites.len()==1)
+    );
     let onsets: Vec<f64> = kick
+        .score
         .events
         .iter()
         .map(|ScoreEvent::Voicing { at, .. }| at.0 as f64 / BEAT)
@@ -417,9 +430,13 @@ fn a_routed_kit_pad_gets_its_own_part() {
     assert_eq!(onsets, vec![0.0, 2.0]);
     assert!(ws.parts.contains_key("drums.snare"));
     assert_eq!(
-        ws.part_voice_modes.get("drums.kick"),
+        ws.parts.get("drums.kick").map(|p| &p.voice_mode),
         Some(&muz_types::VoiceMode::Poly)
     );
-    let perf = ws.part_performance.get("drums.kick").expect("pad metadata");
+    let perf = ws
+        .parts
+        .get("drums.kick")
+        .map(|p| &p.performance)
+        .expect("pad metadata");
     assert_eq!(perf.tone_meta.len(), 2);
 }

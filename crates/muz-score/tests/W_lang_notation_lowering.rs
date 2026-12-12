@@ -23,7 +23,7 @@ fn err_codes(src: &str) -> Vec<String> {
 /// (onset in beats, length in beats, MIDI pitch, velocity) of every tone of a part.
 fn tones(ws: &CompiledWorkspace, part: &str) -> Vec<(f64, f64, f64, f32)> {
     let mut out = Vec::new();
-    for ScoreEvent::Voicing { at, dur, tones, .. } in &ws.parts[part].events {
+    for ScoreEvent::Voicing { at, dur, tones, .. } in &ws.parts[part].score.events {
         for t in tones {
             let PitchSpec::Midi(m) = t.pitch else {
                 panic!("unresolved pitch")
@@ -40,9 +40,9 @@ fn onsets(ws: &CompiledWorkspace, part: &str) -> Vec<f64> {
 }
 
 fn tags_of(ws: &CompiledWorkspace, part: &str) -> Vec<(f64, Vec<String>)> {
-    let meta = &ws.part_performance[part].tone_meta;
+    let meta = &ws.parts[part].performance.tone_meta;
     let mut out = Vec::new();
-    for ScoreEvent::Voicing { at, tones, .. } in &ws.parts[part].events {
+    for ScoreEvent::Voicing { at, tones, .. } in &ws.parts[part].score.events {
         for t in tones {
             let tags = meta.get(&t.id).map(|m| m.tags.clone()).unwrap_or_default();
             out.push((at.0 as f64 / BEAT, tags));
@@ -341,7 +341,7 @@ fn a_fermata_holds_the_whole_piece_on_its_note() {
     assert!(close(secs(4.0), 3.0), "{}", secs(4.0));
     assert!(close(secs(8.0), 5.0), "{}", secs(8.0));
     // The note's own record shows the mark.
-    let meta = &ws.part_performance["p"].tone_meta;
+    let meta = &ws.parts["p"].performance.tone_meta;
     assert!(
         meta.values()
             .any(|m| m.articulation.as_deref() == Some("fermata"))
@@ -411,6 +411,7 @@ fn a_grace_note_sings_the_syllable_of_the_note_it_leads_into() {
         ws.warnings
     );
     let sung: Vec<(f64, f64, &str)> = ws.parts["vox"]
+        .score
         .syllables
         .iter()
         .map(|s| {

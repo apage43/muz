@@ -26,7 +26,7 @@ fn W_kernels_string_articulation_helpers_emit_typed_tokens_and_opt_in_keyswitche
         std::fs::write(&piece, &src).unwrap();
         let ws = compile_target(&piece).unwrap_or_else(|d| panic!("{helper}: {d:#?}"));
 
-        let metas = &ws.part_performance["lead"].tone_meta;
+        let metas = &ws.parts["lead"].performance.tone_meta;
         assert_eq!(metas.len(), 4, "{helper}: every note has performance data");
         assert!(
             metas
@@ -39,7 +39,7 @@ fn W_kernels_string_articulation_helpers_emit_typed_tokens_and_opt_in_keyswitche
                 .collect::<Vec<_>>()
         );
 
-        let sfz_metas = &ws.part_performance["sfz_lead"].tone_meta;
+        let sfz_metas = &ws.parts["sfz_lead"].performance.tone_meta;
         assert_eq!(sfz_metas.len(), 4);
         assert!(
             sfz_metas.values().all(|m| m.keyswitch == Some(key)),

@@ -346,13 +346,13 @@ pub fn run_eval(path: &Path, json: bool) -> Result<String> {
         ws.topology.piece_name, total_s
     ));
     out.push_str("sources:\n");
-    for file in &ws.membership.files {
+    for file in &ws.source.membership.files {
         out.push_str(&format!("  {} ({:?})\n", file.path.display(), file.role));
     }
     for (kind, names) in [
-        ("track", &ws.membership.assumed_tracks),
-        ("bus", &ws.membership.assumed_buses),
-        ("part", &ws.membership.assumed_parts),
+        ("track", &ws.source.membership.assumed_tracks),
+        ("bus", &ws.source.membership.assumed_buses),
+        ("part", &ws.source.membership.assumed_parts),
     ] {
         for name in names {
             out.push_str(&format!("  assumed {kind} {name}\n"));
@@ -379,6 +379,7 @@ pub fn run_eval(path: &Path, json: bool) -> Result<String> {
         out.push_str("parts:\n");
         for (id, part) in &ws.parts {
             let tone_count: usize = part
+                .score
                 .events
                 .iter()
                 .map(|ev| match ev {
@@ -388,9 +389,9 @@ pub fn run_eval(path: &Path, json: bool) -> Result<String> {
             out.push_str(&format!(
                 "  - {:<14} {} voicings, {} tones, {} syllables\n",
                 id,
-                part.events.len(),
+                part.score.events.len(),
                 tone_count,
-                part.syllables.len()
+                part.score.syllables.len()
             ));
         }
     }

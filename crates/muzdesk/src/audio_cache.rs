@@ -31,9 +31,9 @@ pub struct CachedAudio {
 
 pub(crate) fn workspace_key(ws: &CompiledWorkspace) -> String {
     let mut hash = Sha256::new();
-    for path in &ws.loaded_files {
+    for path in &ws.source.loaded_files {
         add(&mut hash, path.as_os_str().as_encoded_bytes());
-        if let Some(source) = ws.sources.get(path) {
+        if let Some(source) = ws.source.files.get(path) {
             add(&mut hash, source.as_bytes());
         }
     }
@@ -43,7 +43,7 @@ pub(crate) fn workspace_key(ws: &CompiledWorkspace) -> String {
 pub(crate) fn asset_key(ws: &CompiledWorkspace, topology: &SessionTopology) -> [u8; 32] {
     let mut hash = Sha256::new();
     for device in &topology.devices {
-        let resolved = muz_score::resolve_device_paths(device, &ws.root_dir);
+        let resolved = muz_score::resolve_device_paths(device, &ws.source.root_dir);
         let digest = muz_render::asset_source_digest(&resolved);
         hash.update(device.node_id.0.to_le_bytes());
         hash.update(digest.to_le_bytes());

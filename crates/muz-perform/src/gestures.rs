@@ -1795,8 +1795,8 @@ automate lead_trk.instrument.cutoff_hz = curve([[0beats, 500Hz], [2beats, 2000Hz
 "#;
         let ws = compile_source_str("perf_demo.mz", src).expect("perf demo compiles");
         let performed_lead = lower_part_performed(
-            &ws.parts["lead"],
-            ws.part_performance.get("lead"),
+            &ws.parts["lead"].score,
+            Some(&ws.parts["lead"].performance),
             &ws.topology.spine,
         )
         .unwrap();
@@ -1879,8 +1879,8 @@ automate lead_trk.instrument.cutoff_hz = curve([[0beats, 500Hz], [2beats, 2000Hz
         )));
 
         let performed_ks = lower_part_performed(
-            &ws.parts["ks_part"],
-            ws.part_performance.get("ks_part"),
+            &ws.parts["ks_part"].score,
+            Some(&ws.parts["ks_part"].performance),
             &ws.topology.spine,
         )
         .unwrap();
@@ -1927,8 +1927,8 @@ part lead in verse : Poly {
         )
         .unwrap();
         let performed = lower_part_performed(
-            &ws.parts["lead"],
-            ws.part_performance.get("lead"),
+            &ws.parts["lead"].score,
+            Some(&ws.parts["lead"].performance),
             &ws.topology.spine,
         )
         .unwrap();

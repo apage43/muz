@@ -493,15 +493,21 @@ pub fn import_part(
 /// Compiles the piece with the part added to its target file, so a part
 /// that would not compile is an error here rather than in the next command.
 fn verify(ws: &CompiledWorkspace, name: &str, source: &str) -> Result<(), PartImportError> {
-    let target = if ws.sources.contains_key(&ws.target_path) {
-        ws.target_path.clone()
+    let target = if ws.source.files.contains_key(&ws.source.target_path) {
+        ws.source.target_path.clone()
     } else {
-        ws.loaded_files
+        ws.source
+            .loaded_files
             .first()
             .cloned()
-            .unwrap_or_else(|| ws.target_path.clone())
+            .unwrap_or_else(|| ws.source.target_path.clone())
     };
-    let mut text = ws.sources.get(&target).cloned().unwrap_or_default();
+    let mut text = ws
+        .source
+        .files
+        .get(&target)
+        .map(ToString::to_string)
+        .unwrap_or_default();
     text.push('\n');
     text.push_str(source);
     let compiled = recompile_with_sources(

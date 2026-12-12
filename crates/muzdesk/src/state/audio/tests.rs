@@ -351,8 +351,14 @@ fn auditioned_score_edits_feed_bounce_and_freeze() {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert_ne!(desk.audible_workspace().sources, desk.workspace.sources);
-    assert_eq!(desk.audible_workspace().root_dir, desk.workspace.root_dir);
+    assert_ne!(
+        desk.audible_workspace().source.files,
+        desk.workspace.source.files
+    );
+    assert_eq!(
+        desk.audible_workspace().source.root_dir,
+        desk.workspace.source.root_dir
+    );
     wait_for_job(&mut desk, BgJobKind::Freeze("lead".into()));
     assert_eq!(desk.freeze_status_for("lead"), FreezeStatus::OutOfDate);
     desk.start_freeze_track("lead".into()).unwrap();

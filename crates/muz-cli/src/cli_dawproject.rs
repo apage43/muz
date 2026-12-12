@@ -54,7 +54,7 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
         ));
     }
     let res = if is_smf {
-        export_smf(&topo, &ws.parts, &ws.part_performance, out, strict)
+        export_smf(&topo, &ws.parts, out, strict)
     } else {
         let mut audio_stems = BTreeMap::new();
         if with_stems {
@@ -80,7 +80,7 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
             strict,
             audio_stems: Some(&audio_stems),
         };
-        export_dawproject(&topo, &ws.parts, &ws.part_performance, &options, out)
+        export_dawproject(&topo, &ws.parts, &options, out)
     };
 
     let print_issue = |issue: &muz_types::FidelityIssue| {

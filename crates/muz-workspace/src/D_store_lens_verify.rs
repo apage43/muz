@@ -174,6 +174,7 @@ fn melody_edit(ws: &muz_score::CompiledWorkspace) -> ChangeMutation {
         .0;
     let at = verse + CANONICAL_PPQ;
     let hash = ws.parts["melody"]
+        .score
         .events
         .iter()
         .find(|e| matches!(e, muz_score::ScoreEvent::Voicing { at: t, .. } if t.0 == at))

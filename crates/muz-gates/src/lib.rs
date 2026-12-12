@@ -30,7 +30,9 @@ pub use prosody::{check_part_prosody, check_pitch_range, lookup_word_phones, wor
 pub use samples::sample_seconds;
 
 use muz_perform::{PerformedTone, allocate_voices};
-use muz_score::{CheckAssertionResult, PartScore};
+use muz_score::CheckAssertionResult;
+#[cfg(test)]
+use muz_score::PartScore;
 use muz_types::{
     AnalysisSettings, FormSpine, GateAnalysis, GateBound, GateDecl, GateDetail, GateMetric,
     GateRule, GateSeverity, GateUnevaluated, Seconds, SessionTopology, SourceLocation,
@@ -345,8 +347,8 @@ pub fn performed_parts(
     ws.parts
         .iter()
         .map(|(part_id, part)| {
-            let perf = ws.part_performance.get(part_id);
-            muz_perform::lower_part_performed(part, perf, spine)
+            let perf = Some(&part.performance);
+            muz_perform::lower_part_performed(&part.score, perf, spine)
                 .map(|p| (part_id.clone(), (p.tones, p.allocations)))
                 .map_err(|error| PartNotPerformed {
                     part_id: part_id.clone(),
@@ -362,7 +364,7 @@ pub struct StaticCheckInput<'a> {
     /// The topology that will be rendered; its `gates` are the declarations
     /// evaluated, and its tracks, buses and devices resolve their targets.
     pub topology: &'a SessionTopology,
-    pub parts: &'a BTreeMap<String, PartScore>,
+    pub parts: &'a muz_score::CompiledParts,
     /// The parts as performed, after their `with` modifiers ([`performed_parts`]): the
     /// score rules judge these tones.
     pub performed: &'a BTreeMap<String, PerformedPart>,
@@ -508,7 +510,7 @@ fn evaluate_static(input: &StaticCheckInput<'_>, knows_buses: bool) -> Vec<GateM
                 GateRule::Prosody { max_phrase_s } => {
                     if let Some(part) = input.parts.get(part_id) {
                         let mut prosody =
-                            check_part_prosody(part, tones, &topology.spine, *max_phrase_s);
+                            check_part_prosody(&part.score, tones, &topology.spine, *max_phrase_s);
                         for m in &mut prosody {
                             m.target = decl.target.clone();
                         }
@@ -656,7 +658,7 @@ fn note_count_metric(
 pub fn evaluate_static_gates_with_tracks(
     decls: &[GateDecl],
     tracks: &[TrackBinding],
-    parts: &BTreeMap<String, PartScore>,
+    parts: &muz_score::CompiledParts,
     performed: &BTreeMap<String, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
     spine: &FormSpine,
 ) -> Vec<GateMetric> {
@@ -683,7 +685,7 @@ pub fn evaluate_static_gates_with_tracks(
 #[allow(clippy::type_complexity)]
 pub fn evaluate_static_gates(
     decls: &[GateDecl],
-    parts: &BTreeMap<String, PartScore>,
+    parts: &muz_score::CompiledParts,
     performed: &BTreeMap<String, (Vec<PerformedTone>, Vec<(u16, bool)>)>,
     spine: &FormSpine,
 ) -> Vec<GateMetric> {

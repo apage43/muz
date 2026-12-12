@@ -147,6 +147,7 @@ fn bars_follow_a_meter_change_inside_a_section() {
     let ws = compile_source_str("warn_demo.mz", src).unwrap();
     assert_eq!(ws.warnings, Vec::new());
     let onsets: Vec<i64> = ws.parts["p"]
+        .score
         .events
         .iter()
         .map(|muz_score::ScoreEvent::Voicing { at, .. }| at.0 / muz_types::CANONICAL_PPQ)

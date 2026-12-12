@@ -98,14 +98,7 @@ fn modifier_matrix_exports_the_performed_notes() {
         let performed = performed_notes(&ws, "keys");
         let dir = tempfile::tempdir().unwrap();
         let daw = dir.path().join("m.dawproject");
-        export_dawproject(
-            &ws.topology,
-            &ws.parts,
-            &ws.part_performance,
-            &DawProjectOptions::default(),
-            &daw,
-        )
-        .unwrap();
+        export_dawproject(&ws.topology, &ws.parts, &DawProjectOptions::default(), &daw).unwrap();
         assert_notes_match(
             &format!("dawproject {modifier}"),
             &dawproject_notes(&ws, &daw, "keys_trk"),
@@ -114,8 +107,7 @@ fn modifier_matrix_exports_the_performed_notes() {
             0.0,
         );
         let mid = dir.path().join("m.mid");
-        let report =
-            export_smf(&ws.topology, &ws.parts, &ws.part_performance, &mid, false).unwrap();
+        let report = export_smf(&ws.topology, &ws.parts, &mid, false).unwrap();
         assert_notes_match(
             &format!("smf {modifier}"),
             &smf_notes(&ws, &mid, "keys_trk"),
@@ -158,14 +150,7 @@ track lead_trk = lead -> synth.studio () -> master @ 0dB
     );
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("g.dawproject");
-    export_dawproject(
-        &ws.topology,
-        &ws.parts,
-        &ws.part_performance,
-        &DawProjectOptions::default(),
-        &out,
-    )
-    .unwrap();
+    export_dawproject(&ws.topology, &ws.parts, &DawProjectOptions::default(), &out).unwrap();
     let elements = project(&out);
     let target = |lane: &[&(String, BTreeMap<String, String>)], expression: &str| {
         lane.iter().any(|(n, a)| {
@@ -179,7 +164,7 @@ track lead_trk = lead -> synth.studio () -> master @ 0dB
     assert!(target(&lead, "timbre"));
 
     let mid = dir.path().join("g.mid");
-    let report = export_smf(&ws.topology, &ws.parts, &ws.part_performance, &mid, false).unwrap();
+    let report = export_smf(&ws.topology, &ws.parts, &mid, false).unwrap();
     assert!(
         report
             .issues
@@ -215,7 +200,6 @@ fn dawproject_report(
     export_dawproject(
         &ws.topology,
         &ws.parts,
-        &ws.part_performance,
         &DawProjectOptions {
             strict,
             audio_stems: None,
@@ -281,9 +265,8 @@ part keys in a : Poly {
 track keys_trk = keys -> clap("/opt/plugins/Example.clap", {}) -> master @ 0dB
 "#,
     );
-    ws.part_performance
-        .entry("keys".into())
-        .or_default()
+    std::sync::Arc::make_mut(ws.parts.get_mut("keys").unwrap())
+        .performance
         .gestures
         .push(muz_score::ScoreGesture::PitchBend {
             at: ScoreTick(CANONICAL_PPQ),
@@ -299,7 +282,7 @@ track keys_trk = keys -> clap("/opt/plugins/Example.clap", {}) -> master @ 0dB
 
     let dir = tempfile::tempdir().unwrap();
     let mid = dir.path().join("nan.mid");
-    let report = export_smf(&ws.topology, &ws.parts, &ws.part_performance, &mid, false).unwrap();
+    let report = export_smf(&ws.topology, &ws.parts, &mid, false).unwrap();
     assert!(has_invalid(&report), "{report:?}");
     assert!(
         read_smf_file(&mid).unwrap().tracks[1]
@@ -331,7 +314,6 @@ bus band = [fx.reverb()] -> master @ -2dB, pan = 0.5
     let report = export_dawproject(
         &ws.topology,
         &ws.parts,
-        &ws.part_performance,
         &DawProjectOptions {
             strict: true,
             audio_stems: None,
@@ -378,14 +360,8 @@ track lead_trk = lead -> clap("/opt/plugins/Example.clap", {}) -> master @ 0dB
     );
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("level.dawproject");
-    let report = export_dawproject(
-        &ws.topology,
-        &ws.parts,
-        &ws.part_performance,
-        &DawProjectOptions::default(),
-        &out,
-    )
-    .unwrap();
+    let report =
+        export_dawproject(&ws.topology, &ws.parts, &DawProjectOptions::default(), &out).unwrap();
     let expression_issues: Vec<_> = report
         .non_exact()
         .iter()

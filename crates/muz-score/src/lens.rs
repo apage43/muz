@@ -1123,7 +1123,11 @@ impl ParamCtx<'_> {
         let origin = if let Some(origin) = self.workspace.and_then(|ws| {
             let o = ws.device_origins.get(&dev.device.node_id)?;
             (o.binding == dev.expr.span
-                && ws.sources.get(&o.file).is_some_and(|text| text == self.src))
+                && ws
+                    .source
+                    .files
+                    .get(&o.file)
+                    .is_some_and(|text| text.as_ref() == self.src))
             .then_some(o)
         }) {
             origin
@@ -1847,7 +1851,11 @@ pub fn put_score_checked(
     let spine = &ws.topology.spine;
     let w = override_window(op, spine)?;
     let empty = PartScore::default();
-    let part = ws.parts.get(&op.part_id).unwrap_or(&empty);
+    let part = ws
+        .parts
+        .get(&op.part_id)
+        .map(|p| &p.score)
+        .unwrap_or(&empty);
     // The override replaces the events starting in the window, so a tone sounding across either
     // barline of the window (by length or by a tie) changes outside the edited bars.
     let crossing =
@@ -1950,7 +1958,7 @@ pub fn apply_change_to_source(
     Ok((current, outcomes))
 }
 
-/// Applies one mutation to `src`, the text of `file` (one of `ws.loaded_files`), using `ws` for
+/// Applies one mutation to `src`, the text of `file` (one of `ws.source.loaded_files`), using `ws` for
 /// device specs, current values, ownership and score guards.
 pub fn apply_mutation_checked(
     ws: &CompiledWorkspace,
@@ -1972,23 +1980,18 @@ pub fn apply_mutation_checked(
 }
 
 /// Recompiles `ws` with some of its loaded files replaced by new text (keys as in
-/// `ws.loaded_files`) through `session`, so declarations the edit does not touch are taken
+/// `ws.source.loaded_files`) through `session`, so declarations the edit does not touch are taken
 /// from its memo. Errors are the compile diagnostics.
 pub fn recompile_with_sources(
     session: &mut crate::CompileSession,
     ws: &CompiledWorkspace,
     replaced: &BTreeMap<PathBuf, String>,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
-    let mut sources = ws.sources.clone();
+    let mut input = (*ws.source).clone();
     for (path, text) in replaced {
-        sources.insert(path.clone(), text.clone());
+        input.files.insert(path.clone(), text.as_str().into());
     }
-    session.compile_sources(
-        ws.root_dir.clone(),
-        ws.target_path.clone(),
-        ws.loaded_files.clone(),
-        sources,
-    )
+    session.compile_preview(&input, ws)
 }
 
 /// The loaded file of `ws` that declares the anchor of `mutation` (the node path's first segment,
@@ -1999,8 +2002,12 @@ pub fn anchor_file(
     mutation: &ChangeMutation,
 ) -> Result<PathBuf, LensEditError> {
     let mut hits = Vec::new();
-    for path in &ws.loaded_files {
-        let Some(src) = sources.get(path).or_else(|| ws.sources.get(path)) else {
+    for path in &ws.source.loaded_files {
+        let Some(src) = sources
+            .get(path)
+            .map(String::as_str)
+            .or_else(|| ws.source.files.get(path).map(AsRef::as_ref))
+        else {
             continue;
         };
         if declares_anchor(&parse("<anchor>", src).file, mutation) {
@@ -2066,11 +2073,11 @@ pub fn apply_change_to_workspace_checked(
         let file = anchor_file(&current, &edited, mutation)?;
         let src = edited
             .get(&file)
-            .or_else(|| current.sources.get(&file))
-            .cloned()
+            .map(String::as_str)
+            .or_else(|| current.source.files.get(&file).map(AsRef::as_ref))
             .unwrap_or_default();
         let res =
-            apply_mutation_checked(&current, &src, mutation, &change.acknowledged_shared_buses)?;
+            apply_mutation_checked(&current, src, mutation, &change.acknowledged_shared_buses)?;
         let next = recompile_with_sources(
             &mut session,
             ws,
@@ -2082,8 +2089,8 @@ pub fn apply_change_to_workspace_checked(
             verify_param_scope(
                 &current.topology,
                 &next.topology,
-                file.strip_prefix(&ws.root_dir).unwrap_or(&file),
-                &src,
+                file.strip_prefix(&ws.source.root_dir).unwrap_or(&file),
+                src,
                 &res.updated_source,
                 op,
                 &change.acknowledged_shared_buses,
@@ -2115,7 +2122,7 @@ pub fn apply_change_to_workspace(
     apply_change_to_workspace_checked(ws, change).map_err(LensError::from)
 }
 
-/// Path helper for callers matching store-relative paths against `ws.loaded_files`.
+/// Path helper for callers matching store-relative paths against `ws.source.loaded_files`.
 pub fn same_file(a: &Path, b: &Path) -> bool {
     a == b
         || match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {

@@ -9,8 +9,8 @@ const HEAD: &str = "piece strums\nmeter 4/4\ntempo 120bpm\nkey C major\nform a:1
 
 fn perform(ws: &CompiledWorkspace, part: &str) -> PerformedPart {
     lower_part_performed(
-        &ws.parts[part],
-        ws.part_performance.get(part),
+        &ws.parts[part].score,
+        Some(&ws.parts[part].performance),
         &ws.topology.spine,
     )
     .unwrap()

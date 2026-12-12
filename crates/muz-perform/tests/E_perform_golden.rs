@@ -399,8 +399,7 @@ fn render() -> String {
     let ws = compile_source_str("golden.mz", PIECE).unwrap_or_else(|d| panic!("{d:#?}"));
     for (part_id, part) in &ws.parts {
         let performed =
-            lower_part_performed(part, ws.part_performance.get(part_id), &ws.topology.spine)
-                .unwrap();
+            lower_part_performed(&part.score, Some(&part.performance), &ws.topology.spine).unwrap();
         write_part(&mut out, part_id, &performed);
     }
     out

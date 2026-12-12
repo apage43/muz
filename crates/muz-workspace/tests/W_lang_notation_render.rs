@@ -22,7 +22,7 @@ fn render(ws: &CompiledWorkspace, seconds: f64) -> Vec<f32> {
     let topo = &ws.topology;
     let mut parts = BTreeMap::new();
     for (id, part) in &ws.parts {
-        let tones = lower_part(part, &topo.spine).expect("lowers");
+        let tones = lower_part(&part.score, &topo.spine).expect("lowers");
         let voices = allocate_voices(&tones);
         parts.insert(id.clone(), (tones, voices));
     }
@@ -37,7 +37,7 @@ fn render(ws: &CompiledWorkspace, seconds: f64) -> Vec<f32> {
     }
     let mut kernels: BTreeMap<NodeId, Box<dyn muz_rt::AudioKernel>> = BTreeMap::new();
     for device in &topo.devices {
-        let resolved = resolve_device_paths(device, &ws.root_dir);
+        let resolved = resolve_device_paths(device, &ws.source.root_dir);
         let mut kernel = instantiate_kernel(&resolved, RATE).expect("kernel");
         kernel.reset(RATE);
         kernels.insert(device.node_id, kernel);

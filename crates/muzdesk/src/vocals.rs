@@ -198,7 +198,7 @@ fn vocal_mode_label(mode: VocalMode) -> &'static str {
 /// Extract vocal track metadata, breath-delimited phrases, inline syllable labels, and
 /// cache status from a compiled workspace & session topology.
 pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVocals {
-    let resolution = VocalBackend::resolve_for_piece(Some(&ws.root_dir));
+    let resolution = VocalBackend::resolve_for_piece(Some(&ws.source.root_dir));
     let (has_external_backend, backend_label) = match &resolution.backend {
         VocalBackend::Builtin => (false, "Builtin formant".to_owned()),
         VocalBackend::Command { program, args, .. } => {
@@ -231,7 +231,7 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
             .instrument_node
             .and_then(|nid| dev_by_id.get(&nid).copied());
         let is_vocal_device = dev.is_some_and(|d| d.spec.category == DeviceCategory::VocalSynth);
-        let has_part_syllables = !part.syllables.is_empty();
+        let has_part_syllables = !part.score.syllables.is_empty();
         if !is_vocal_device && !has_part_syllables {
             continue;
         }
@@ -240,9 +240,9 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
         let (voice, mode) = match dev
             .map(|d| &d.voice_mode)
             .filter(|vm| matches!(vm, VoiceMode::Vocal { .. }))
-            .or_else(|| ws.part_voice_modes.get(part_id))
+            .unwrap_or(&part.voice_mode)
         {
-            Some(VoiceMode::Vocal { voice, mode }) => (
+            VoiceMode::Vocal { voice, mode } => (
                 if !distinct_voices.is_empty() {
                     distinct_voices.join(", ")
                 } else if voice.is_empty() {
@@ -266,7 +266,7 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
 
         // 1. Build inline syllable labels anchored to their voicing pitch & tick span.
         let mut note_pitch_by_start: BTreeMap<i64, f32> = BTreeMap::new();
-        for ev in &part.events {
+        for ev in &part.score.events {
             let ScoreEvent::Voicing { at, tones, .. } = ev;
             if let Some(first_tone) = tones.first() {
                 let midi = resolve_pitch(&first_tone.pitch, part_id, *at, &topo.spine)
@@ -274,8 +274,8 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
                 note_pitch_by_start.entry(at.0).or_insert(midi);
             }
         }
-        let mut syllables = Vec::with_capacity(part.syllables.len());
-        for syl in &part.syllables {
+        let mut syllables = Vec::with_capacity(part.score.syllables.len());
+        for syl in &part.score.syllables {
             let label = if !syl.text.is_empty() {
                 syl.text.clone()
             } else {
@@ -290,6 +290,7 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
                 .unwrap_or(64.0);
             // Melisma detection: multiple voicing events inside this single syllable span
             let covered_notes = part
+                .score
                 .events
                 .iter()
                 .filter(|ev| match ev {
@@ -306,19 +307,18 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
         }
 
         // 2. Check expression metadata on this part
-        let perf = ws.part_performance.get(part_id);
-        let has_any_expr = perf.is_some_and(|p| {
-            p.tone_meta
-                .values()
-                .any(|m| !m.express.is_empty() || m.bend_semitones.is_some())
-        });
+        let perf = &part.performance;
+        let has_any_expr = perf
+            .tone_meta
+            .values()
+            .any(|m| !m.express.is_empty() || m.bend_semitones.is_some());
 
         // 3. Build breath-delimited phrases (uses vocal_runner's canonical phrase plan so
         //    cache status always reflects the shared VocalCache — even offline when cached
         //    external phrases are present on disk).
         let mut phrases: Vec<DeskVocalPhrase> = Vec::new();
         if is_vocal_device
-            && let Ok(performed) = lower_part_performed(part, perf, &topo.spine)
+            && let Ok(performed) = lower_part_performed(&part.score, Some(perf), &topo.spine)
             && let Ok(reqs) = build_vocal_synth_requests_for_track(
                 ws,
                 part_id,
@@ -329,7 +329,7 @@ pub fn extract_vocals(ws: &CompiledWorkspace, topo: &SessionTopology) -> DeskVoc
             )
         {
             for req in &reqs {
-                if let Ok(planned) = plan_vocal_phrases_for_piece(req, Some(&ws.root_dir)) {
+                if let Ok(planned) = plan_vocal_phrases_for_piece(req, Some(&ws.source.root_dir)) {
                     for ph in planned {
                         let sr = ph.request.sample_rate.max(1) as f64;
                         let start_s = ph.start_frame as f64 / sr;
@@ -530,12 +530,8 @@ track vocal = lead_vox -> vocal.synth() -> master
             .devices
             .iter()
             .find(|d| d.spec.category == DeviceCategory::VocalSynth);
-        let performed = lower_part_performed(
-            part,
-            ws.part_performance.get("lead_vox"),
-            &ws.topology.spine,
-        )
-        .unwrap();
+        let performed =
+            lower_part_performed(&part.score, Some(&part.performance), &ws.topology.spine).unwrap();
         let (reqs, _) = muz_workspace::build_vocal_synth_requests_canonical(
             &ws,
             "lead_vox",
@@ -556,7 +552,7 @@ track vocal = lead_vox -> vocal.synth() -> master
 
         let (out, _) = muz_plugins::synthesize_vocals_resolved_for_piece(
             &reqs[0],
-            Some(&ws.root_dir),
+            Some(&ws.source.root_dir),
             None,
             false,
         )
@@ -572,7 +568,7 @@ track vocal = lead_vox -> vocal.synth() -> master
         // 4. Live desk preview loader returns cached external audio without spawning the worker.
         let preview = muz_plugins::synthesize_vocals_cached_or_preview_for_piece(
             &reqs[0],
-            Some(&ws.root_dir),
+            Some(&ws.source.root_dir),
             None,
         )
         .unwrap();

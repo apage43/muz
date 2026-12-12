@@ -134,6 +134,7 @@ fn a_rebuilt_chord_still_strums() {
          track t = p -> synth.studio() -> master\n",
     );
     let voicings: Vec<usize> = ws.parts["p"]
+        .score
         .events
         .iter()
         .map(|ev| match ev {
@@ -142,7 +143,7 @@ fn a_rebuilt_chord_still_strums() {
         .collect();
     // One three-note voicing, not three single notes, reached by the strum.
     assert_eq!(voicings, vec![3]);
-    let perf = &ws.part_performance["p"];
+    let perf = &ws.parts["p"].performance;
     assert!(
         perf.scopes
             .iter()

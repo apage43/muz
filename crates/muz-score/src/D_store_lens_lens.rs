@@ -243,7 +243,7 @@ fn applied_notes(src: &str, op: &ScoreOverrideOp) -> (String, Vec<(i64, i64, i32
         "{bar_warnings:#?}\n{}",
         out.updated_source
     );
-    let part = &w2.parts["lead"];
+    let part = &w2.parts["lead"].score;
     let mut notes = Vec::new();
     for ev in &part.events {
         let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
@@ -408,7 +408,7 @@ fn chord_degree_overrides_resolve_against_the_active_chord() {
 
 #[test]
 fn unrepresentable_sketches_are_errors_not_plausible_text() {
-    let spine = ws(SONG).topology.spine;
+    let spine = ws(SONG).topology.spine.clone();
     let overlap = op(
         (1, 2),
         SketchCoordinateSpace::Chromatic,
@@ -487,6 +487,7 @@ fn crossing_sustain_policy_is_checked_against_the_compiled_part() {
 fn opaque_precondition_compares_current_semantic_hashes() {
     let w = ws(SONG);
     let ev = w.parts["lead"]
+        .score
         .events
         .iter()
         .find(|e| {
@@ -537,12 +538,12 @@ track lead_trk = lead -> synth.studio(cutoff = 1.8kHz) -> [amp.crunch(gain = 42%
     );
     let results = apply_change_to_workspace_checked(&mut w, &change).unwrap();
     assert_eq!(results.len(), 2);
-    let text = &w.sources[&w.target_path];
+    let text = &w.source.files[&w.source.target_path];
     assert!(
         text.contains("gain = 65%")
             && text.contains("override a#1 / lead [bars 1..2, incoming = clip]")
     );
-    let before = w.sources.clone();
+    let before = w.source.files.clone();
     let bad = ChangeRecord::new(
         "01J00000000000000000000002",
         0,
@@ -551,6 +552,6 @@ track lead_trk = lead -> synth.studio(cutoff = 1.8kHz) -> [amp.crunch(gain = 42%
         vec![ChangeMutation::Param(param("nowhere", "gain_db", 0.0, 1.0))],
     );
     assert!(apply_change_to_workspace_checked(&mut w, &bad).is_err());
-    assert_eq!(w.sources, before);
+    assert_eq!(w.source.files, before);
     let _ = PitchSpec::Midi(0.0);
 }

@@ -10,7 +10,7 @@ use crate::{
     write_atomic,
 };
 use muz_perform::lower_to_gestures;
-use muz_score::{ExpressCurve, PartPerformanceData, PartScore, expression_lane_slot};
+use muz_score::{ExpressCurve, expression_lane_slot};
 use muz_types::{
     AutomationSegment, CANONICAL_PPQ, DeviceCategory, DeviceExtraSpec, DeviceInstanceSpec,
     FidelitySeverity, GestureKind, Meter, NodeId, ParamIdx, ParamScale, ScoreTick, Seconds,
@@ -1497,8 +1497,7 @@ fn stem_file_name(track_id: &str, used: &mut BTreeSet<String>) -> String {
 
 fn build<'a>(
     topology: &SessionTopology,
-    parts: &BTreeMap<String, PartScore>,
-    performance: &BTreeMap<String, PartPerformanceData>,
+    parts: &muz_score::CompiledParts,
     audio_stems: &'a Stems,
 ) -> Result<Bundle<'a>, InterchangeError> {
     let mut builder = Builder::new(topology);
@@ -1531,10 +1530,10 @@ fn build<'a>(
             continue;
         };
         bound.insert(part_id);
-        if !part.syllables.is_empty() {
+        if !part.score.syllables.is_empty() {
             builder.report.dropped("note.lyrics", part_id);
         }
-        let timeline = perform_part(part, performance.get(part_id), &topology.spine)?;
+        let timeline = perform_part(&part.score, Some(&part.performance), &topology.spine)?;
         if !timeline.notes.is_empty() || !timeline.gestures.is_empty() {
             let instrument = spec.devices.first().and_then(|n| builder.devices.get(n));
             let target = ClipTarget::of(instrument.copied());
@@ -1543,7 +1542,7 @@ fn build<'a>(
         }
     }
     for (part_id, part) in parts {
-        if !bound.contains(part_id.as_str()) && !part.events.is_empty() {
+        if !bound.contains(part_id.as_str()) && !part.score.events.is_empty() {
             builder.report.dropped("part.unbound", part_id);
         }
     }
@@ -1687,20 +1686,18 @@ fn stem_wav(rate: u32, left: &[f32], right: &[f32]) -> Result<Vec<u8>, Interchan
     Ok(bytes.into_inner())
 }
 
-/// Exports the performed session as a `.dawproject` archive. `performance` is
-/// the compiled workspace's per-part performance table. With
+/// Exports the performed session as a `.dawproject` archive. With
 /// `options.strict`, any non-`Exact` fidelity record rejects the export before
 /// anything is written.
 pub fn export_dawproject(
     topology: &SessionTopology,
-    parts: &BTreeMap<String, PartScore>,
-    performance: &BTreeMap<String, PartPerformanceData>,
+    parts: &muz_score::CompiledParts,
     options: &DawProjectOptions<'_>,
     out_zip_path: &Path,
 ) -> Result<FidelityReport, InterchangeError> {
     let no_stems = AudioStems::new();
     let audio_stems = options.audio_stems.unwrap_or(&no_stems);
-    let bundle = build(topology, parts, performance, audio_stems)?;
+    let bundle = build(topology, parts, audio_stems)?;
     if options.strict && !bundle.report.passes_strict() {
         return Err(InterchangeError::StrictFidelityRejected(bundle.report));
     }

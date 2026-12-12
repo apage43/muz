@@ -39,7 +39,7 @@ pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<St
     let ws = compile_or_report(path)?;
     let vocals_dir = out_dir
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| ws.root_dir.join("vocals"));
+        .unwrap_or_else(|| ws.source.root_dir.join("vocals"));
     std::fs::create_dir_all(&vocals_dir)?;
 
     let total_frames = vocal_piece_frames(&ws.topology, CANONICAL_VOCAL_SAMPLE_RATE);
@@ -62,30 +62,25 @@ pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<St
     let mut rendered_count = 0usize;
     for (part_id, part) in &ws.parts {
         let dev = dev_by_part.get(part_id.as_str()).copied();
-        let is_vocal_part = matches!(
-            ws.part_voice_modes.get(part_id),
-            Some(VoiceMode::Vocal { .. })
-        ) || ws
-            .part_section_voice_modes
-            .get(part_id)
-            .is_some_and(|list| {
-                list.iter()
-                    .any(|s| matches!(s.voice_mode, VoiceMode::Vocal { .. }))
-            })
+        let is_vocal_part = matches!(part.voice_mode, VoiceMode::Vocal { .. })
+            || part
+                .section_voices
+                .iter()
+                .any(|s| matches!(s.voice_mode, VoiceMode::Vocal { .. }))
             || dev.is_some_and(|d| {
                 d.spec.type_id == "vocal.synth" || d.spec.category == DeviceCategory::VocalSynth
             })
-            || !part.syllables.is_empty();
+            || !part.score.syllables.is_empty();
         if !is_vocal_part {
             continue;
         }
         let performed =
-            lower_part_performed(part, ws.part_performance.get(part_id), &ws.topology.spine)
+            lower_part_performed(&part.score, Some(&part.performance), &ws.topology.spine)
                 .map_err(|e| {
                     compile_failed(format!("failed to perform vocal part `{part_id}`: {e}"))
                 })?;
         let has_lyrics = performed.tones.iter().any(|t| !t.lyric.trim().is_empty())
-            || !part.syllables.is_empty();
+            || !part.score.syllables.is_empty();
         let reqs = build_vocal_synth_requests(
             &ws,
             part_id,
@@ -101,7 +96,7 @@ pub fn run_vocals(path: &Path, out_dir: Option<&Path>, fresh: bool) -> Result<St
         };
         let (out, warnings) = synthesize_vocal_part(
             part_id,
-            Some(&ws.root_dir),
+            Some(&ws.source.root_dir),
             &reqs,
             has_lyrics,
             &policy,

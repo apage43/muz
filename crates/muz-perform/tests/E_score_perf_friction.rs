@@ -31,8 +31,8 @@ part keys in a : Poly = stack([dbl, pad])
 "#;
     let ws = compile_ok(src);
     let perf = lower_part_performed(
-        &ws.parts["keys"],
-        ws.part_performance.get("keys"),
+        &ws.parts["keys"].score,
+        Some(&ws.parts["keys"].performance),
         &ws.topology.spine,
     )
     .unwrap();
@@ -75,8 +75,8 @@ part keys in a : Poly = stack([a, b])
 "#;
     let ws_d = compile_ok(distinct);
     let perf_d = lower_part_performed(
-        &ws_d.parts["keys"],
-        ws_d.part_performance.get("keys"),
+        &ws_d.parts["keys"].score,
+        Some(&ws_d.parts["keys"].performance),
         &ws_d.topology.spine,
     )
     .unwrap();
@@ -108,8 +108,8 @@ part keys in a : Poly = stack([a, b])
 "#;
     let ws_o = compile_ok(opted_out);
     let perf_o = lower_part_performed(
-        &ws_o.parts["keys"],
-        ws_o.part_performance.get("keys"),
+        &ws_o.parts["keys"].score,
+        Some(&ws_o.parts["keys"].performance),
         &ws_o.topology.spine,
     )
     .unwrap();
@@ -145,8 +145,8 @@ part gtr in chorus : Poly {
     std::fs::write(&file, src).unwrap();
     let ws = compile_target(&file).unwrap_or_else(|d| panic!("{d:#?}"));
     let performed = lower_part_performed(
-        &ws.parts["gtr"],
-        ws.part_performance.get("gtr"),
+        &ws.parts["gtr"].score,
+        Some(&ws.parts["gtr"].performance),
         &ws.topology.spine,
     )
     .unwrap();
@@ -248,8 +248,8 @@ fn swing_anchor_and_phase_handle_odd_meter_7_8() {
         );
         let ws = compile_ok(&src);
         let perf = lower_part_performed(
-            &ws.parts["lead"],
-            ws.part_performance.get("lead"),
+            &ws.parts["lead"].score,
+            Some(&ws.parts["lead"].performance),
             &ws.topology.spine,
         )
         .unwrap();
@@ -319,8 +319,8 @@ part lead in a : Poly {
 "#;
     let ws = compile_ok(src);
     let perf = lower_part_performed(
-        &ws.parts["lead"],
-        ws.part_performance.get("lead"),
+        &ws.parts["lead"].score,
+        Some(&ws.parts["lead"].performance),
         &ws.topology.spine,
     )
     .unwrap();
@@ -376,8 +376,8 @@ part vln in a : Poly = stack([slow, fast, plain])
         low_extension: false,
     };
     let perf = lower_part_performed_for(
-        &ws.parts["vln"],
-        ws.part_performance.get("vln"),
+        &ws.parts["vln"].score,
+        Some(&ws.parts["vln"].performance),
         &ws.topology.spine,
         Some(target),
     )

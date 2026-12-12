@@ -21,7 +21,8 @@ mod topology;
 
 pub use binding::{BindIssue, PartRole};
 pub use compiler::{
-    CompiledWorkspace, LoadReport, LoadedSource, SourceRole, compile_source_str, compile_target,
+    CompiledPart, CompiledParts, CompiledWorkspace, LoadReport, LoadedSource, PartOrigin,
+    SourceFiles, SourceRole, SourceSnapshot, compile_source_str, compile_target,
     resolve_source_import, target_source_files,
 };
 pub use lens::{
@@ -459,16 +460,16 @@ track bass_trk = bass -> synth.studio(cutoff = 900Hz) -> master @ -3.0dB
 
         // Isolated single-part compile MUST succeed and NEVER read `broken.mz`!
         let ws = compile_target(&bass_path).expect("isolated bass.mz should compile cleanly");
-        assert_eq!(ws.loaded_files.len(), 2);
-        assert!(ws.loaded_files.iter().all(|p| p != &broken_path));
+        assert_eq!(ws.source.loaded_files.len(), 2);
+        assert!(ws.source.loaded_files.iter().all(|p| p != &broken_path));
         assert_eq!(ws.topology.piece_name, "iso_demo");
         assert_eq!(ws.topology.spine.sections.len(), 2);
         assert!(ws.parts.contains_key("bass"));
-        assert_eq!(ws.parts["bass"].events.len(), 6);
+        assert_eq!(ws.parts["bass"].score.events.len(), 6);
 
         // Standalone spine check also succeeds cleanly
         let spine_ws = compile_target(&spine_path).expect("spine.mz should compile cleanly");
-        assert_eq!(spine_ws.loaded_files.len(), 1);
+        assert_eq!(spine_ws.source.loaded_files.len(), 1);
     }
 
     #[test]
@@ -539,10 +540,10 @@ check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(
         assert_eq!(ws.topology.gates.len(), 2);
 
         // Verify drums lowered to Voicings
-        assert!(!ws.parts["kit"].events.is_empty());
+        assert!(!ws.parts["kit"].score.events.is_empty());
 
         // Verify vocal melisma SyllableSpan (`hold`, `lied ~ ~` covering 3 notes, `home`)
-        let vox = &ws.parts["lead_vox"];
+        let vox = &ws.parts["lead_vox"].score;
         assert_eq!(vox.syllables.len(), 3);
         assert_eq!(vox.syllables[0].nucleus_vowel, "OW1");
         assert_eq!(vox.syllables[1].onset_consonants, vec!["L"]);
@@ -550,7 +551,7 @@ check master: lufs(-10.5LUFS .. -8.5LUFS), true_peak(< -1.0dBTP), sub_mono_corr(
         assert!(vox.syllables[1].span.end.0 > vox.syllables[1].span.start.0 + CANONICAL_PPQ);
 
         // Verify chord-to-chord glide override produced explicit `TieFrom` edges
-        let gtr = &ws.parts["gtr_rhythm"];
+        let gtr = &ws.parts["gtr_rhythm"].score;
         let has_glide_tie = gtr.events.iter().any(|ev| match ev {
             ScoreEvent::Voicing { tones, .. } => tones.iter().any(|t| {
                 t.tie_from
@@ -681,7 +682,7 @@ track lead_trk = lead -> synth.studio(cutoff = 1.8kHz) -> [amp.crunch(gain = 42%
         };
         let results = apply_change_to_workspace(&mut ws, &change).unwrap();
         assert_eq!(results.len(), 2);
-        let updated_src = &ws.sources[&ws.target_path];
+        let updated_src = &ws.source.files[&ws.source.target_path];
         assert!(updated_src.contains("gain = 65%"));
         assert!(updated_src.contains("override verse#1 / lead [bars 1..2]"));
     }
@@ -896,7 +897,7 @@ check disjoint(base_motif, base_motif.shift(4beats))
         assert_eq!(ws.check_assertions.len(), 6);
         assert!(ws.check_assertions.iter().all(|c| c.passed));
         // Check part performance metadata (articulations, express, modifiers)
-        let bass_perf = &ws.part_performance["bass"];
+        let bass_perf = &ws.parts["bass"].performance;
         assert_eq!(bass_perf.all_modifiers().count(), 2);
         assert!(
             bass_perf
@@ -904,7 +905,7 @@ check disjoint(base_motif, base_motif.shift(4beats))
                 .values()
                 .any(|m| m.express.contains_key("brightness"))
         );
-        let lead_perf = &ws.part_performance["lead"];
+        let lead_perf = &ws.parts["lead"].performance;
         assert!(lead_perf.tone_meta.values().any(|m| m.keyswitch == Some(24)
             && m.bend_semitones == Some(-2.0)
             && !m.cc.is_empty()));
@@ -941,7 +942,12 @@ track lead = lead -> synth.studio() -> mix.hp(80Hz) -> master @ -3dB
         let ws = compile_target(&piece_path)
             .expect("isolated TempDir piece importing std/mix.mz must compile");
         assert_eq!(ws.topology.piece_name, "external_demo");
-        assert!(ws.loaded_files.iter().any(|p| p.ends_with("std/mix.mz")));
+        assert!(
+            ws.source
+                .loaded_files
+                .iter()
+                .any(|p| p.ends_with("std/mix.mz"))
+        );
 
         // 2. Unit-test every fallback search order stage (a)-(e) deterministically
         let env_tmp = tempfile::tempdir().unwrap();
@@ -1101,7 +1107,7 @@ part p_clamped = clamped
         // Ensure no onset tick was double-multiplied by CANONICAL_PPQ (960_000)!
         let max_expected = ScoreTick(4 * CANONICAL_PPQ);
         for part_name in ["p_hum", "p_clamped"] {
-            let part = &ws.parts[part_name];
+            let part = &ws.parts[part_name].score;
             assert_eq!(part.events.len(), 3);
             for ev in &part.events {
                 let ScoreEvent::Voicing { at, dur, .. } = ev;
@@ -1175,7 +1181,7 @@ automate master.gain in main [bars 1..5]: 0dB -> -3dB smooth
         assert_eq!(topo.spine.sections[0].harmony.len(), 4);
 
         // 2. Piano pedal & soft_pedal emitted real CC64 & CC67 ScoreGestures
-        let perf = &ws.part_performance["pno"];
+        let perf = &ws.parts["pno"].performance;
         assert!(
             perf.gestures
                 .iter()
@@ -1376,6 +1382,7 @@ automate drum_bus.send.aux_room in main [bars 1..3]: -12dB -> -3dB smooth
         // 1. `drums(...)` did NOT hijack `'o'` to 46 on explicitly mapped `hat_closed: 42`,
         //    while unmapped `hat` lane still maps `'o'` -> 46.
         let dr_pitches: Vec<i32> = ws.parts["dr"]
+            .score
             .events
             .iter()
             .flat_map(|ScoreEvent::Voicing { tones, .. }| tones.iter())
@@ -2037,8 +2044,8 @@ automate drums.snare.send.room in main [bars 1..2]: -12dB -> -4dB smooth
             .parts
             .get("drums.hat_o")
             .expect("desugared drums.hat_o part must exist");
-        assert_eq!(hat_o_part.events.len(), 1);
-        match &hat_o_part.events[0] {
+        assert_eq!(hat_o_part.score.events.len(), 1);
+        match &hat_o_part.score.events[0] {
             ScoreEvent::Voicing { at, dur, .. } => {
                 assert_eq!(*at, ScoreTick(0));
                 assert_eq!(
@@ -2173,8 +2180,8 @@ check drop_chords[1].symbol == "Fmaj7" && drop_chords[1].at == 12beats
 
         // Pad part generated from `harmony("drop")` has 4 chords starting at 8beats (drop start)
         let pad_part = ws.parts.get("pad_part").expect("pad_part exists");
-        assert_eq!(pad_part.events.len(), 4);
-        match &pad_part.events[0] {
+        assert_eq!(pad_part.score.events.len(), 4);
+        match &pad_part.score.events[0] {
             ScoreEvent::Voicing { at, dur, tones, .. } => {
                 assert_eq!(*at, ScoreTick(8 * CANONICAL_PPQ));
                 assert_eq!(*dur, ScoreTick(4 * CANONICAL_PPQ));
@@ -2420,7 +2427,7 @@ track t = p -> synth.studio() -> master
     fn rc_value_eval_handles_nested_map_fold_over_large_lists_without_quadratic_cloning() {
         let ws = compile_source_str("eval_perf_test.mz", RC_EVAL_SRC)
             .expect("nested map/fold over large captured lists must compile");
-        assert_eq!(ws.parts["p"].events.len(), 200);
+        assert_eq!(ws.parts["p"].score.events.len(), 200);
     }
 
     /// Wall-clock bounds. They depend on the machine and its load, so they run only when

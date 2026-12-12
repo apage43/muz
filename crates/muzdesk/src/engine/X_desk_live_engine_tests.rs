@@ -890,7 +890,7 @@ fn audition_returns_to_source_after_an_overlapping_load(poll_while_pending: bool
     h.worker
         .swap_prepared(Box::new(prepared(&h, &edited, edit_seq)));
     assert_eq!(h.worker.telemetry.loaded_seq(), edit_seq);
-    assert_eq!(desk.audible_workspace().sources, ws.sources);
+    assert_eq!(desk.audible_workspace().source.files, ws.source.files);
 
     desk.revert_change_card(0);
     assert!(desk.changes.is_empty());
@@ -899,7 +899,7 @@ fn audition_returns_to_source_after_an_overlapping_load(poll_while_pending: bool
     assert!(source_seq > edit_seq);
     if poll_while_pending {
         assert!(desk.poll_audition_load());
-        assert_eq!(desk.audible_workspace().sources, edited.sources);
+        assert_eq!(desk.audible_workspace().source.files, edited.source.files);
         assert!(desk.audition.has_pending_loads());
     }
 
@@ -908,7 +908,7 @@ fn audition_returns_to_source_after_an_overlapping_load(poll_while_pending: bool
     h.worker.swap_prepared(Box::new(failed));
     assert!(desk.poll_audition_load());
     assert!(!desk.audition.has_pending_loads());
-    assert_eq!(desk.audible_workspace().sources, edited.sources);
+    assert_eq!(desk.audible_workspace().source.files, edited.source.files);
     assert_eq!(h.worker.telemetry.loaded_seq(), edit_seq);
 
     desk.audition.requested = None;
@@ -917,7 +917,7 @@ fn audition_returns_to_source_after_an_overlapping_load(poll_while_pending: bool
     h.worker
         .swap_prepared(Box::new(prepared(&h, &ws, retry_seq)));
     assert!(desk.poll_audition_load());
-    assert_eq!(desk.audible_workspace().sources, ws.sources);
+    assert_eq!(desk.audible_workspace().source.files, ws.source.files);
 }
 
 #[test]
@@ -1084,9 +1084,9 @@ fn play_bounce_across_refreshed_audition(load_after_audition: bool) {
     let frame_before_audition = h.worker.current_frame;
     h.worker.swap_prepared(Box::new(prepared(&h, &edited, seq)));
     assert!(desk.poll_audition_load());
-    assert_eq!(desk.workspace.sources, updated.sources);
-    assert_eq!(desk.audible_workspace().sources, edited.sources);
-    assert_ne!(edited.sources, updated.sources);
+    assert_eq!(desk.workspace.source.files, updated.source.files);
+    assert_eq!(desk.audible_workspace().source.files, edited.source.files);
+    assert_ne!(edited.source.files, updated.source.files);
     assert!(desk.audition_failure(&staged).is_none());
 
     if let Some(deferred) = deferred {

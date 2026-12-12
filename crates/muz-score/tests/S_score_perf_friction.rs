@@ -19,7 +19,7 @@ fn compile_ok(src: &str) -> muz_score::CompiledWorkspace {
 fn part_midi_pitches_by_bar(ws: &muz_score::CompiledWorkspace, part_id: &str) -> Vec<Vec<i32>> {
     let bar_ticks = 4 * CANONICAL_PPQ;
     let mut by_bar: std::collections::BTreeMap<i64, Vec<i32>> = std::collections::BTreeMap::new();
-    for ev in &ws.parts[part_id].events {
+    for ev in &ws.parts[part_id].score.events {
         let ScoreEvent::Voicing { at, tones, .. } = ev;
         let bar = at.0 / bar_ticks;
         for t in tones {
@@ -52,6 +52,7 @@ part keys in a : Poly = stack([short_dbl, base])
 "#;
     let ws = compile_ok(src);
     let c4_durs: Vec<i64> = ws.parts["keys"]
+        .score
         .events
         .iter()
         .flat_map(|ev| {
@@ -176,14 +177,14 @@ track t2 = keys -> synth.studio() -> master
         dup_warnings.is_empty(),
         "part-wide default `with` must not emit W0316 duplicate placement: {dup_warnings:?}"
     );
-    let gtr_mods: Vec<_> = ws.part_performance["gtr"].all_modifiers().collect();
+    let gtr_mods: Vec<_> = ws.parts["gtr"].performance.all_modifiers().collect();
     assert!(
         gtr_mods
             .iter()
             .any(|m| matches!(m, PerformModifier::Gate { ratio } if (*ratio - 0.80).abs() < 1e-6)),
         "expected part-wide gate(80%) on gtr, got: {gtr_mods:?}"
     );
-    let keys_mods: Vec<_> = ws.part_performance["keys"].all_modifiers().collect();
+    let keys_mods: Vec<_> = ws.parts["keys"].performance.all_modifiers().collect();
     assert!(
         keys_mods
             .iter()
@@ -211,14 +212,14 @@ part kit in a : Drums {
 }
 "#;
     let ws = compile_ok(src);
-    let gtr_meta = &ws.part_performance["gtr"].tone_meta;
+    let gtr_meta = &ws.parts["gtr"].performance.tone_meta;
     let mute_count = gtr_meta
         .values()
         .filter(|m| m.tags.iter().any(|t| t == "mute"))
         .count();
     assert_eq!(mute_count, 2, "expected both [:x] mutes tagged `mute`");
 
-    let gtr_mods: Vec<_> = ws.part_performance["gtr"].all_modifiers().collect();
+    let gtr_mods: Vec<_> = ws.parts["gtr"].performance.all_modifiers().collect();
     assert!(gtr_mods.iter().any(|m| matches!(
         m,
         PerformModifier::Filtered { modifier, except, .. }
@@ -234,7 +235,7 @@ part kit in a : Drums {
         } if (*phase_beats - 0.5).abs() < 1e-9
     )));
 
-    let kit_meta = &ws.part_performance["kit"].tone_meta;
+    let kit_meta = &ws.parts["kit"].performance.tone_meta;
     let ghost_count = kit_meta
         .values()
         .filter(|m| m.tags.iter().any(|t| t == "ghost"))
@@ -262,7 +263,7 @@ part onset_ann in a : Poly {
     let ws = compile_ok(src);
 
     // Default `~>` splits the half note in half (pre = 1 beat, target starts at beat 1).
-    let split_events = &ws.parts["split_p"].events;
+    let split_events = &ws.parts["split_p"].score.events;
     assert_eq!(split_events.len(), 2);
     let ScoreEvent::Voicing { at: split_at, .. } = &split_events[1];
     assert_eq!(split_at.0, CANONICAL_PPQ);
@@ -270,7 +271,7 @@ part onset_ann in a : Poly {
     // Onset-aligned `~>>` and `@glide(38ms, align = onset)` start the glide immediately at
     // tick 0 (+1 tick tie anchor) and hold the target for the full written half note.
     for name in ["onset_op", "onset_ann"] {
-        let evs = &ws.parts[name].events;
+        let evs = &ws.parts[name].score.events;
         assert_eq!(evs.len(), 2, "{name}");
         let ScoreEvent::Voicing {
             at: at0, dur: dur0, ..
@@ -386,7 +387,7 @@ part reply in chorus [pickup = 1beats] : Poly = score { | c5:q d5:w | }
 
     // `lead` placed in verse (0..4beats) spills its 2nd note to beat 4 (in chorus), where
     // `^1_4` resolves against chorus's `G` chord (G4 = 67)!
-    let lead_evs = &ws.parts["lead"].events;
+    let lead_evs = &ws.parts["lead"].score.events;
     assert_eq!(lead_evs.len(), 2);
     let ScoreEvent::Voicing {
         at: at0, tones: t0, ..
@@ -400,7 +401,7 @@ part reply in chorus [pickup = 1beats] : Poly = score { | c5:q d5:w | }
     assert_eq!(t1[0].pitch, PitchSpec::Midi(67.0)); // G4 in chorus!
 
     // `reply` placed in chorus (4..8beats) with `[pickup = 1beats]` starts at beat 3!
-    let reply_evs = &ws.parts["reply"].events;
+    let reply_evs = &ws.parts["reply"].score.events;
     assert_eq!(reply_evs.len(), 2);
     let ScoreEvent::Voicing { at: r0, .. } = &reply_evs[0];
     let ScoreEvent::Voicing { at: r1, .. } = &reply_evs[1];

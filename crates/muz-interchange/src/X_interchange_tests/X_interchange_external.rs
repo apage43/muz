@@ -25,8 +25,7 @@ track keys_trk = keys -> synth.studio () -> [fx.gain()] -> master
 #[test]
 fn a_vst3_looking_type_id_is_not_an_external_plugin() {
     let mut ws = compile(PIECE);
-    let device = ws
-        .topology
+    let device = std::sync::Arc::make_mut(&mut ws.topology)
         .devices
         .iter_mut()
         .find(|d| d.path == "keys_trk.gain")
@@ -34,14 +33,8 @@ fn a_vst3_looking_type_id_is_not_an_external_plugin() {
     device.spec.type_id = "vst3:0123456789abcdef".into();
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("external.dawproject");
-    let report = export_dawproject(
-        &ws.topology,
-        &ws.parts,
-        &ws.part_performance,
-        &DawProjectOptions::default(),
-        &out,
-    )
-    .unwrap();
+    let report =
+        export_dawproject(&ws.topology, &ws.parts, &DawProjectOptions::default(), &out).unwrap();
     let codes: Vec<_> = report
         .issues
         .iter()

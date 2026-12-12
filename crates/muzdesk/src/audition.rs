@@ -55,9 +55,9 @@ pub fn evaluate_changes(
                     .into_iter()
                     .flatten()
                     .map(|r| r.join(&rel))
-                    .find(|p| ws.sources.contains_key(p));
+                    .find(|p| ws.source.files.contains_key(p));
                 if let Some(key) = key {
-                    ws.sources.insert(key, contents);
+                    ws.set_source(key, contents);
                 }
             }
         }

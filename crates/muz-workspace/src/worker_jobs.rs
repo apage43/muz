@@ -83,7 +83,7 @@ fn execute_with(
             parts: &ws.parts,
             performed: &performed,
             assertions: &ws.check_assertions,
-            root_dir: &ws.root_dir,
+            root_dir: &ws.source.root_dir,
         })
     } else {
         Vec::new()

@@ -15,6 +15,7 @@ fn ok(src: &str) -> CompiledWorkspace {
 fn notes(ws: &CompiledWorkspace, part: &str) -> Vec<(f64, f64)> {
     let beat = CANONICAL_PPQ as f64;
     ws.parts[part]
+        .score
         .events
         .iter()
         .map(|ScoreEvent::Voicing { at, dur, .. }| (at.0 as f64 / beat, dur.0 as f64 / beat))

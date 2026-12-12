@@ -13,7 +13,7 @@ use muz_types::{
 /// never choose an instrument. Track sends and bus pans are already in the
 /// compiled topology (send devices and the bus fader's pan).
 pub fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
-    let mut topo = ws.topology.clone();
+    let mut topo = (*ws.topology).clone();
     if topo.tracks.is_empty() && !ws.parts.is_empty() {
         let spec = |type_id: &str| {
             builtin_device_spec(type_id)
@@ -52,7 +52,7 @@ pub fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
             });
             id
         };
-        for part_id in ws.parts.keys() {
+        for (part_id, part) in &ws.parts {
             let inst_id = NodeId(next_id);
             next_id += 1;
             topo.devices.push(DeviceInstanceSpec {
@@ -60,11 +60,7 @@ pub fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
                 path: format!("{part_id}.inst"),
                 spec: spec("synth.studio"),
                 param_values: Vec::new(),
-                voice_mode: ws
-                    .part_voice_modes
-                    .get(part_id)
-                    .cloned()
-                    .unwrap_or(VoiceMode::Poly),
+                voice_mode: part.voice_mode.clone(),
                 patch: None,
                 asset_path: None,
                 plugin_bundle_id: None,

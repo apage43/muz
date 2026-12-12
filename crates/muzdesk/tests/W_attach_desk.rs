@@ -306,8 +306,8 @@ fn desk_starts_the_daemon_and_renders_the_saved_piece_there() -> Result<()> {
     // Source that is not saved (pending edits evaluated in memory) is not the daemon's to
     // render: the desk renders it itself.
     let mut unsaved = st.workspace.clone();
-    for text in unsaved.sources.values_mut() {
-        text.push_str("\n// unsaved\n");
+    for (path, text) in &st.workspace.source.files {
+        unsaved.set_source(path.clone(), format!("{text}\n// unsaved\n"));
     }
     ensure!(
         daemon_render(

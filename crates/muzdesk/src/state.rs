@@ -380,7 +380,7 @@ impl PreparedSource {
         let automation_lanes = build_automation_lanes(&ws, &topology);
         let vocals = extract_vocals(&ws, &topology);
         let stamp = SourceStamp {
-            files: ws.sources.clone(),
+            files: ws.source.files.clone(),
             values: source_values_of(&strips),
         };
         Self {
@@ -556,7 +556,7 @@ impl CompileWorker {
 
     fn compile(path: &Path) -> Result<Box<CompiledPiece>, Vec<Diagnostic>> {
         let workspace = muz_score::compile_target(path)?;
-        let collaboration = load_collab_snapshot(&workspace.root_dir);
+        let collaboration = load_collab_snapshot(&workspace.source.root_dir);
         Ok(Box::new(CompiledPiece {
             source: PreparedSource::prepare(workspace),
             collaboration,
@@ -1940,7 +1940,7 @@ impl DeskState {
             .map(|t| (t.track_id.clone(), FreezeStatus::Live))
             .collect();
         let source_stamp = SourceStamp {
-            files: ws.sources.clone(),
+            files: ws.source.files.clone(),
             values: source_values_of(&strips),
         };
         let desk_worker = DeskWorker::inline(DeskWorkerCore::new(
@@ -2231,7 +2231,7 @@ impl DeskState {
             if let Ok(w) = WorkspaceWatcher::start_with_session(
                 root.clone(),
                 target,
-                self.workspace.sources.clone(),
+                self.workspace.source.files.clone(),
                 waker.clone(),
                 self.services.compile_session.clone(),
             ) {
@@ -2254,7 +2254,7 @@ impl DeskState {
             self.compile_target_path.clone(),
             self.services.collab_scanner.clone(),
             Some(SourceStamp {
-                files: self.workspace.sources.clone(),
+                files: self.workspace.source.files.clone(),
                 values: source_values_of(&self.strips),
             }),
         )
@@ -3128,7 +3128,7 @@ impl DeskState {
         if reset_playhead {
             self.switch_origin = None;
         }
-        self.project_root = Some(source.workspace.root_dir.clone());
+        self.project_root = Some(source.workspace.source.root_dir.clone());
         self.compile_target_path = Some(path.to_path_buf());
         self.library.activate(path);
         self.loading_piece_label = None;
@@ -3859,7 +3859,7 @@ impl DeskState {
                 .shell
                 .source_file_path
                 .as_ref()
-                .is_none_or(|p| !self.workspace.sources.contains_key(p))
+                .is_none_or(|p| !self.workspace.source.files.contains_key(p))
             {
                 self.shell.source_file_path = pick_default_source_path(
                     &self.workspace,
@@ -6501,7 +6501,7 @@ impl DeskState {
         let mut std_files = Vec::new();
         let mut pack_files = Vec::new();
 
-        for path in self.workspace.sources.keys() {
+        for path in self.workspace.source.files.keys() {
             let norm = path.to_string_lossy().replace('\\', "/");
             let file_name = path
                 .file_name()
@@ -6606,9 +6606,9 @@ impl DeskState {
         groups
     }
 
-    pub fn active_source_entry(&self) -> Option<(&PathBuf, &String)> {
+    pub fn active_source_entry(&self) -> Option<(&PathBuf, &std::sync::Arc<str>)> {
         if let Some(p) = &self.shell.source_file_path
-            && let Some(src) = self.workspace.sources.get(p)
+            && let Some(src) = self.workspace.source.files.get(p)
         {
             return Some((p, src));
         }
@@ -6617,7 +6617,7 @@ impl DeskState {
             self.project_root.as_deref(),
             self.compile_target_path.as_deref(),
         )?;
-        self.workspace.sources.get_key_value(&fallback)
+        self.workspace.source.files.get_key_value(&fallback)
     }
 
     pub fn active_source_rel_path(&self) -> String {
@@ -6649,27 +6649,27 @@ impl DeskState {
             return None;
         }
         let target = Path::new(file);
-        if self.workspace.sources.contains_key(target) {
+        if self.workspace.source.files.contains_key(target) {
             return Some(target.to_path_buf());
         }
         if let Ok(canon) = std::fs::canonicalize(target)
-            && self.workspace.sources.contains_key(&canon)
+            && self.workspace.source.files.contains_key(&canon)
         {
             return Some(canon);
         }
         if let Some(root) = &self.project_root {
             let joined = root.join(target);
-            if self.workspace.sources.contains_key(&joined) {
+            if self.workspace.source.files.contains_key(&joined) {
                 return Some(joined);
             }
             if let Ok(canon) = std::fs::canonicalize(&joined)
-                && self.workspace.sources.contains_key(&canon)
+                && self.workspace.source.files.contains_key(&canon)
             {
                 return Some(canon);
             }
         }
         let norm = file.replace('\\', "/");
-        if let Some(found) = self.workspace.sources.keys().find(|p| {
+        if let Some(found) = self.workspace.source.files.keys().find(|p| {
             let ps = p.to_string_lossy().replace('\\', "/");
             ps == norm || ps.ends_with(&format!("/{norm}")) || norm.ends_with(&format!("/{ps}"))
         }) {
@@ -6695,8 +6695,8 @@ impl DeskState {
         let owned_text;
         let src: Option<&str> = match path.as_ref() {
             Some(p) => {
-                if let Some(text) = self.workspace.sources.get(p) {
-                    Some(text.as_str())
+                if let Some(text) = self.workspace.source.files.get(p) {
+                    Some(text.as_ref())
                 } else if let Ok(text) = std::fs::read_to_string(p) {
                     owned_text = text;
                     Some(owned_text.as_str())
@@ -6748,10 +6748,10 @@ impl DeskState {
         let (line_1based, _) = self.diagnostic_line_col(&diag);
         let line_0based = line_1based.saturating_sub(1);
         if let Some(path) = self.resolve_diagnostic_source_path(&diag.file) {
-            if !self.workspace.sources.contains_key(&path)
+            if !self.workspace.source.files.contains_key(&path)
                 && let Ok(text) = std::fs::read_to_string(&path)
             {
-                self.workspace.sources.insert(path.clone(), text);
+                self.workspace.set_source(path.clone(), text);
                 self.cancel_bg_job_kind(&BgJobKind::Gates);
                 self.cancel_bg_job_kind(&BgJobKind::Bounce);
                 self.gates_stale = true;
@@ -6791,7 +6791,7 @@ impl DeskState {
         };
         let line_1based = metric.source_line.unwrap_or(1).max(1);
         let line_0based = line_1based.saturating_sub(1);
-        let resolved = if self.workspace.sources.contains_key(raw_file) {
+        let resolved = if self.workspace.source.files.contains_key(raw_file) {
             Some(raw_file.clone())
         } else {
             self.resolve_diagnostic_source_path(&raw_file.to_string_lossy())
@@ -6804,10 +6804,10 @@ impl DeskState {
             .unwrap_or("source")
             .to_owned();
         if let Some(path) = resolved {
-            if !self.workspace.sources.contains_key(&path)
+            if !self.workspace.source.files.contains_key(&path)
                 && let Ok(text) = std::fs::read_to_string(&path)
             {
-                self.workspace.sources.insert(path.clone(), text);
+                self.workspace.set_source(path.clone(), text);
                 if self.abx.key().is_some() {
                     self.discard_trial();
                 }
@@ -6876,7 +6876,7 @@ impl DeskState {
             .collect();
 
         for path in &ordered_paths {
-            if let Some(src) = self.workspace.sources.get(path) {
+            if let Some(src) = self.workspace.source.files.get(path) {
                 for (li, line) in src.lines().enumerate() {
                     if matches_decl(line) {
                         self.shell.source_file_path = Some(path.clone());
@@ -7679,11 +7679,11 @@ pub fn pick_default_source_path(
     compile_target: Option<&Path>,
 ) -> Option<PathBuf> {
     if let Some(target) = compile_target {
-        if ws.sources.contains_key(target) {
+        if ws.source.files.contains_key(target) {
             return Some(target.to_path_buf());
         }
         if let Ok(canon) = target.canonicalize()
-            && ws.sources.contains_key(&canon)
+            && ws.source.files.contains_key(&canon)
         {
             return Some(canon);
         }
@@ -7691,11 +7691,11 @@ pub fn pick_default_source_path(
         if target.is_dir() {
             for candidate in ["spine.mz", "song.mz", "piece.mz"] {
                 let p = target.join(candidate);
-                if ws.sources.contains_key(&p) {
+                if ws.source.files.contains_key(&p) {
                     return Some(p);
                 }
                 if let Ok(c) = p.canonicalize()
-                    && ws.sources.contains_key(&c)
+                    && ws.source.files.contains_key(&c)
                 {
                     return Some(c);
                 }
@@ -7705,7 +7705,8 @@ pub fn pick_default_source_path(
 
     // Prefer files under project_root (excluding std/ and packs/), prioritizing spine.mz/song.mz/piece.mz
     let mut piece_candidates: Vec<&PathBuf> = ws
-        .sources
+        .source
+        .files
         .keys()
         .filter(|p| {
             let s = p.to_string_lossy().replace('\\', "/");
@@ -7734,28 +7735,23 @@ pub fn pick_default_source_path(
     }
 
     // Fallback: any non-std, non-pack source
-    ws.sources
+    ws.source
+        .files
         .keys()
         .find(|p| {
             let s = p.to_string_lossy().replace('\\', "/");
             !s.contains("/std/") && !s.contains("/packs/")
         })
-        .or_else(|| ws.sources.keys().next())
+        .or_else(|| ws.source.files.keys().next())
         .cloned()
 }
 
-/// Compile a mutated `CompiledWorkspace` cleanly using the piece's own entry file
-/// (writing multi-file workspaces into an isolated temp directory when needed).
+/// Recompile edited buffers against the piece's captured membership.
 pub(crate) fn compile_mutated_workspace(
     ws: &CompiledWorkspace,
 ) -> Result<CompiledWorkspace, String> {
     muz_score::CompileSession::new()
-        .compile_sources(
-            ws.root_dir.clone(),
-            ws.target_path.clone(),
-            ws.loaded_files.clone(),
-            ws.sources.clone(),
-        )
+        .compile_preview(&ws.source, ws)
         .map_err(|diagnostics| format!("{diagnostics:?}"))
 }
 
@@ -8100,7 +8096,7 @@ pub fn classify_drum_midi(midi: f64) -> DrumBand {
 pub fn detect_drum_tracks(ws: &CompiledWorkspace, topo: &SessionTopology) -> Vec<bool> {
     // Collect any part IDs explicitly declared with `: Drums` in workspace sources
     let mut declared_drum_parts: BTreeSet<String> = BTreeSet::new();
-    for src in ws.sources.values() {
+    for src in ws.source.files.values() {
         for line in src.lines() {
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("part ")
@@ -8148,12 +8144,12 @@ pub fn detect_drum_tracks(ws: &CompiledWorkspace, topo: &SessionTopology) -> Vec
                 && let Some(pid) = tr.part_id.as_deref()
                 && !is_melodic_name_hint(pid)
                 && let Some(part) = ws.parts.get(pid)
-                && part.events.len() >= 8
+                && part.score.events.len() >= 8
             {
-                let mut durs: Vec<i64> = Vec::with_capacity(part.events.len());
+                let mut durs: Vec<i64> = Vec::with_capacity(part.score.events.len());
                 let mut distinct_notes: BTreeSet<i32> = BTreeSet::new();
                 let mut all_in_gm_drum_range = true;
-                for ev in &part.events {
+                for ev in &part.score.events {
                     let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
                     if tones.is_empty() {
                         continue;
@@ -8248,7 +8244,7 @@ fn build_timeline_clips(
                 .or_else(|| drum_band_from_name(part_id))
                 .or_else(|| drum_band_from_name(&tr.output_bus));
             let mut distinct_pitches: BTreeSet<i32> = BTreeSet::new();
-            for ev in &part.events {
+            for ev in &part.score.events {
                 let ScoreEvent::Voicing { at, tones, .. } = ev;
                 for tone in tones {
                     if let Ok(m) = resolve_pitch(&tone.pitch, part_id, *at, &topo.spine) {
@@ -8264,7 +8260,7 @@ fn build_timeline_clips(
             }
             let single_voice_track = distinct_pitches.len() <= 1;
 
-            for ev in &part.events {
+            for ev in &part.score.events {
                 let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
                 for tone in tones {
                     let midi =
@@ -8294,7 +8290,7 @@ fn build_timeline_clips(
             continue;
         }
 
-        let perf = ws.part_performance.get(part_id);
+        let perf = ws.parts.get(part_id).map(|p| &p.performance);
         let vibrato = perf.and_then(|p| {
             p.all_modifiers().find_map(|m| match m {
                 PerformModifier::Vibrato {
@@ -8331,7 +8327,7 @@ fn build_timeline_clips(
         let mut max_midi = f32::NEG_INFINITY;
         let mut prev_note_end_midi: Option<(ScoreTick, f32)> = None;
 
-        for ev in &part.events {
+        for ev in &part.score.events {
             let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
             if tones.is_empty() {
                 continue;
@@ -8762,7 +8758,7 @@ pub fn build_automation_lanes(
         let Some(part_id) = tr.part_id.as_deref() else {
             continue;
         };
-        let Some(perf) = ws.part_performance.get(part_id) else {
+        let Some(perf) = ws.parts.get(part_id).map(|p| &p.performance) else {
             continue;
         };
         let part = ws.parts.get(part_id);
@@ -8789,7 +8785,7 @@ pub fn build_automation_lanes(
             }
         }
         if let Some(part) = part {
-            for ev in &part.events {
+            for ev in &part.score.events {
                 let ScoreEvent::Voicing { at, tones, .. } = ev;
                 for tone in tones {
                     if let Some(meta) = perf.tone_meta.get(&tone.id) {
@@ -8816,7 +8812,7 @@ pub fn build_automation_lanes(
                     let mut pts = Vec::new();
                     let mut last_at = i64::MIN;
                     let mut last_end = ScoreTick::ZERO;
-                    for ev in &part.events {
+                    for ev in &part.score.events {
                         let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
                         if tones.is_empty() {
                             continue;
@@ -8888,7 +8884,7 @@ pub fn build_automation_lanes(
             }
         }
         if let Some(part) = part {
-            for ev in &part.events {
+            for ev in &part.score.events {
                 let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
                 for tone in tones {
                     if let Some(meta) = perf.tone_meta.get(&tone.id) {
@@ -8943,7 +8939,7 @@ pub fn build_automation_lanes(
         // 2c. Per-note MPE Expression sub-lanes (`expression`, `volume`, `level`, `brightness`, etc.)
         if let Some(part) = part {
             let mut expr_map: BTreeMap<String, Vec<AutoPoint>> = BTreeMap::new();
-            for ev in &part.events {
+            for ev in &part.score.events {
                 let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
                 for tone in tones {
                     if let Some(meta) = perf.tone_meta.get(&tone.id) {
@@ -9226,7 +9222,7 @@ fn build_sketch_for_track(
     };
 
     // Check if the part plays inside req_span
-    let has_in_req = part.events.iter().any(|ev| {
+    let has_in_req = part.score.events.iter().any(|ev| {
         let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
         !tones.is_empty() && *at < req_span.end && ScoreTick(at.0 + dur.0) > req_span.start
     });
@@ -9234,6 +9230,7 @@ fn build_sketch_for_track(
     let (actual_span, notice, requested_span) = if has_in_req || explicit_span.is_some() {
         (req_span, None, None)
     } else if let Some(nearest_tick) = part
+        .score
         .events
         .iter()
         .filter_map(|ev| {
@@ -9267,7 +9264,7 @@ fn build_sketch_for_track(
         .unwrap_or_else(|| "section#1".into());
 
     let mut roll = SketchRoll::from_part_score(
-        part,
+        &part.score,
         OccurrencePath(vec![sec_id.clone()]),
         actual_span,
         topo.spine.clone(),
@@ -9332,8 +9329,9 @@ fn compatible_bars(old: &muz_types::FormSpine, new: &muz_types::FormSpine) -> bo
 }
 
 fn compiled_local_spine(ws: &CompiledWorkspace) -> Option<PathBuf> {
-    let spine = ws.root_dir.join("spine.mz").canonicalize().ok()?;
-    ws.loaded_files
+    let spine = ws.source.root_dir.join("spine.mz").canonicalize().ok()?;
+    ws.source
+        .loaded_files
         .iter()
         .filter(|file| file.file_name().is_some_and(|name| name == "spine.mz"))
         .any(|file| file.canonicalize().ok().as_ref() == Some(&spine))

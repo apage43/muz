@@ -128,7 +128,7 @@ fn bus(id: &str, node: u32) -> BusBinding {
 /// A piece with one part `keys` played by track `keys_trk` on `instrument`.
 struct Piece {
     topology: SessionTopology,
-    parts: BTreeMap<String, PartScore>,
+    parts: muz_score::CompiledParts,
     performed: BTreeMap<String, PerformedPart>,
 }
 
@@ -145,7 +145,10 @@ impl Piece {
         let tones = lower_part(&keys, &topology.spine).unwrap();
         let voices = allocate_voices(&tones);
         Self {
-            parts: BTreeMap::from([("keys".to_owned(), keys)]),
+            parts: BTreeMap::from([(
+                "keys".to_owned(),
+                muz_score::CompiledPart::from_score(keys, muz_types::VoiceMode::Poly).into(),
+            )]),
             performed: BTreeMap::from([("keys".to_owned(), (tones, voices))]),
             topology,
         }

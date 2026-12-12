@@ -13,7 +13,6 @@ fn report(ws: &CompiledWorkspace) -> FidelityReport {
     export_dawproject(
         &ws.topology,
         &ws.parts,
-        &ws.part_performance,
         &DawProjectOptions::default(),
         &dir.path().join("x.dawproject"),
     )

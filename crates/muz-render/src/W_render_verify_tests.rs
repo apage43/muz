@@ -240,7 +240,10 @@ track t = p -> sampler.sfz("inst.sfz") -> [fx.convolution("room.wav")] -> master
             .iter()
             .find(|d| d.spec.type_id == type_id)
             .unwrap_or_else(|| panic!("no `{type_id}`"));
-        asset_source_digest(&muz_score::resolve_device_paths(device, &ws.root_dir))
+        asset_source_digest(&muz_score::resolve_device_paths(
+            device,
+            &ws.source.root_dir,
+        ))
     };
     let sfz = digest_of("sampler.sfz");
     let ir = digest_of("fx.convolution");
@@ -324,8 +327,7 @@ track t = p -> broken -> [fx.gain()] -> master
 "#,
     );
     let insert = ws.topology.tracks[0].insert_nodes[0];
-    let device = ws
-        .topology
+    let device = std::sync::Arc::make_mut(&mut ws.topology)
         .devices
         .iter_mut()
         .find(|d| d.node_id == insert)

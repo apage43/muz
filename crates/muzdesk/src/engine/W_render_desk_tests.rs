@@ -123,8 +123,7 @@ fn W_render_desk_trackless_parts_never_guess_drums_from_their_names() {
 fn workspace_with_fake_insert(bundle_id: &str) -> CompiledWorkspace {
     let mut ws = workspace();
     let insert = ws.topology.tracks[0].insert_nodes[0];
-    let dev = ws
-        .topology
+    let dev = std::sync::Arc::make_mut(&mut ws.topology)
         .devices
         .iter_mut()
         .find(|d| d.node_id == insert)

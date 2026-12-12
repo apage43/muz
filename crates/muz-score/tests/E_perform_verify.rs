@@ -123,7 +123,7 @@ fn a_list_valued_with_item_keeps_written_order() {
     let ws = compile(&part_with(
         "[displace(5ms), swing(60%)], humanize(time = 3ms, vel = 0%)",
     ));
-    let names: Vec<_> = ws.part_performance["lead"].scopes[0]
+    let names: Vec<_> = ws.parts["lead"].performance.scopes[0]
         .modifiers
         .iter()
         .map(PerformModifier::name)

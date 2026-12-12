@@ -85,8 +85,8 @@ fn a_push_before_the_start_is_refused_with_the_modifier_span() {
     let src = "piece verify\nmeter 4/4\ntempo 120bpm\nform a:1\npart lead in a : Poly {\n  score { | c4:q d4:q e4:q f4:q | }\n  with swing(60%), displace(-100ms)\n}\n";
     let ws = compile(src);
     let err = lower_part_performed(
-        &ws.parts["lead"],
-        ws.part_performance.get("lead"),
+        &ws.parts["lead"].score,
+        Some(&ws.parts["lead"].performance),
         &ws.topology.spine,
     )
     .unwrap_err();
@@ -125,8 +125,8 @@ fn a_hairpin_runs_once_per_occurrence() {
         "piece verify\nmeter 4/4\ntempo 120bpm\nform a:1 a:1\npart lead in a : Poly {\n  score { | c4:q d4:q e4:q f4:q | }\n  with dynamics(0.5, 1.0)\n}\n",
     );
     let part = lower_part_performed(
-        &ws.parts["lead"],
-        ws.part_performance.get("lead"),
+        &ws.parts["lead"].score,
+        Some(&ws.parts["lead"].performance),
         &ws.topology.spine,
     )
     .unwrap();
@@ -150,8 +150,8 @@ fn swing_in_a_recurring_section_after_an_odd_bar_keeps_its_phase() {
         "piece verify\nmeter 4/4, b#1: 7/8\ntempo 120bpm\nform a:1 b:1 a:1\npart lead in a : Poly {\n  score { | c4:e d4:e e4:e f4:e g4:e a4:e b4:e c5:e | }\n  with swing(66%)\n}\n",
     );
     let part = lower_part_performed(
-        &ws.parts["lead"],
-        ws.part_performance.get("lead"),
+        &ws.parts["lead"].score,
+        Some(&ws.parts["lead"].performance),
         &ws.topology.spine,
     )
     .unwrap();

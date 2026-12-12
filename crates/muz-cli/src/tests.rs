@@ -742,8 +742,8 @@ track vocal = lead_vox -> vocal.synth(
         .iter()
         .find(|d| Some(d.node_id) == tr.instrument_node)
         .unwrap();
-    let part = &ws.parts["lead_vox"];
-    let perf = ws.part_performance.get("lead_vox");
+    let part = &ws.parts["lead_vox"].score;
+    let perf = ws.parts.get("lead_vox").map(|p| &p.performance);
     let performed = lower_part_performed(part, perf, &topo.spine).unwrap();
     let total_frames = muz_render::total_piece_frames(&topo, DEFAULT_SAMPLE_RATE);
 
@@ -806,8 +806,8 @@ track vocal = lead_vox -> vocal.synth() -> master
         .iter()
         .find(|d| Some(d.node_id) == tr.instrument_node)
         .unwrap();
-    let part = &ws.parts["lead_vox"];
-    let perf = ws.part_performance.get("lead_vox");
+    let part = &ws.parts["lead_vox"].score;
+    let perf = ws.parts.get("lead_vox").map(|p| &p.performance);
     let performed = lower_part_performed(part, perf, &topo.spine).unwrap();
     let total_frames = muz_render::total_piece_frames(&topo, DEFAULT_SAMPLE_RATE);
 
@@ -1155,8 +1155,8 @@ track seeded = seeded_vox -> vocal.synth(seed = 42) -> master
         .iter()
         .find(|d| Some(d.node_id) == vocal_tr.instrument_node)
         .unwrap();
-    let lead_part = &ws.parts["lead_vox"];
-    let lead_perf = ws.part_performance.get("lead_vox");
+    let lead_part = &ws.parts["lead_vox"].score;
+    let lead_perf = ws.parts.get("lead_vox").map(|p| &p.performance);
     let lead_performed = lower_part_performed(lead_part, lead_perf, &topo.spine).unwrap();
 
     let reqs = build_vocal_synth_requests(
@@ -1224,8 +1224,8 @@ track seeded = seeded_vox -> vocal.synth(seed = 42) -> master
         .iter()
         .find(|d| Some(d.node_id) == seeded_tr.instrument_node)
         .unwrap();
-    let seeded_part = &ws.parts["seeded_vox"];
-    let seeded_perf = ws.part_performance.get("seeded_vox");
+    let seeded_part = &ws.parts["seeded_vox"].score;
+    let seeded_perf = ws.parts.get("seeded_vox").map(|p| &p.performance);
     let seeded_performed = lower_part_performed(seeded_part, seeded_perf, &topo.spine).unwrap();
     let seeded_reqs = build_vocal_synth_requests(
         &ws,

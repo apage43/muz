@@ -17,7 +17,7 @@ use midly::{
     Format, Header, MetaMessage, MidiMessage, PitchBend, Smf, Timing, TrackEvent, TrackEventKind,
     num::{u4, u7, u14, u15, u24, u28},
 };
-use muz_score::{PartPerformanceData, PartScore, expression_lane_slot};
+use muz_score::expression_lane_slot;
 use muz_types::{
     CANONICAL_PPQ, DeviceCategory, DeviceInstanceSpec, FidelitySeverity, FormSpine, GestureKind,
     ScoreTick, Seconds, SessionTopology, TempoCurve, TrackBinding,
@@ -513,12 +513,10 @@ fn write_gestures(
 }
 
 /// Exports the performed timeline as a format-1 SMF at [`SMF_TICKS_PER_BEAT`].
-/// `performance` is the compiled workspace's per-part performance table. With
-/// `strict`, any non-`Exact` record rejects the export before writing.
+/// With `strict`, any non-`Exact` record rejects the export before writing.
 pub fn export_smf(
     topology: &SessionTopology,
-    parts: &BTreeMap<String, PartScore>,
-    performance: &BTreeMap<String, PartPerformanceData>,
+    parts: &muz_score::CompiledParts,
     out_mid_path: &Path,
     strict: bool,
 ) -> Result<FidelityReport, InterchangeError> {
@@ -556,7 +554,7 @@ pub fn export_smf(
             continue;
         };
         bound.insert(part_id);
-        if !part.syllables.is_empty() {
+        if !part.score.syllables.is_empty() {
             report.dropped("note.lyrics", part_id);
         }
         let is_drums = binding
@@ -585,7 +583,7 @@ pub fn export_smf(
             notes,
             gestures,
             tone_meta,
-        } = perform_part(part, performance.get(part_id), spine)?;
+        } = perform_part(&part.score, Some(&part.performance), spine)?;
         let sounding: BTreeSet<_> = notes
             .iter()
             .flat_map(|n| n.segments.iter().map(|s| s.tone_id))
@@ -639,7 +637,7 @@ pub fn export_smf(
         smf.tracks.push(timeline.finish(&mut report, name));
     }
     for (part_id, part) in parts {
-        if !bound.contains(part_id.as_str()) && !part.events.is_empty() {
+        if !bound.contains(part_id.as_str()) && !part.score.events.is_empty() {
             report.dropped("part.unbound", part_id);
         }
     }

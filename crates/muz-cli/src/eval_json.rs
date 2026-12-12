@@ -26,8 +26,8 @@ pub(crate) struct EvalReport<'a> {
     loaded_files: &'a [PathBuf],
     membership: &'a muz_score::LoadReport,
     topology: &'a SessionTopology,
-    parts: &'a BTreeMap<String, PartScore>,
-    part_performance: &'a BTreeMap<String, PartPerformanceData>,
+    parts: BTreeMap<&'a str, &'a PartScore>,
+    part_performance: BTreeMap<&'a str, &'a PartPerformanceData>,
     timeline: Timeline<'a>,
     /// Every part as performed, `with` modifiers applied, by part id.
     performed: BTreeMap<&'a str, PerformedJson<'a>>,
@@ -180,11 +180,19 @@ pub(crate) fn eval_report<'a>(
         .map_or(ScoreTick::ZERO, |s| s.span.end);
     EvalReport {
         piece: &ws.topology.piece_name,
-        loaded_files: &ws.loaded_files,
-        membership: &ws.membership,
+        loaded_files: &ws.source.loaded_files,
+        membership: &ws.source.membership,
         topology: &ws.topology,
-        parts: &ws.parts,
-        part_performance: &ws.part_performance,
+        parts: ws
+            .parts
+            .iter()
+            .map(|(id, p)| (id.as_str(), &p.score))
+            .collect(),
+        part_performance: ws
+            .parts
+            .iter()
+            .map(|(id, p)| (id.as_str(), &p.performance))
+            .collect(),
         timeline: Timeline {
             total_s: spine.ticks_to_seconds(total_end).0,
             tail_s: spine.tail_s,
@@ -222,8 +230,8 @@ pub(crate) fn perform_parts(ws: &CompiledWorkspace) -> Result<BTreeMap<String, P
                 .and_then(|nid| ws.topology.devices.iter().find(|d| d.node_id == nid))
                 .and_then(string_target_for_device);
             let performed = lower_part_performed_for(
-                part,
-                ws.part_performance.get(part_id),
+                &part.score,
+                Some(&part.performance),
                 &ws.topology.spine,
                 string_target,
             )

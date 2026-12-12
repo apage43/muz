@@ -28,6 +28,7 @@ use std::rc::Rc;
 
 /// A part made by splitting a kit track's part by pad: `<track>.<pad>`.
 pub(crate) struct KitPadPart {
+    pub origin: crate::PartOrigin,
     pub part: PartScore,
     pub performance: Option<PartPerformanceData>,
     pub voice_mode: VoiceMode,
@@ -2044,6 +2045,11 @@ fn split_kit_part_by_pads(
             }
         });
         out.push(KitPadPart {
+            origin: crate::PartOrigin::KitPad {
+                source_part: source_part.part_id.clone(),
+                track: track_name.to_owned(),
+                pad: pad.name.clone(),
+            },
             part: PartScore {
                 part_id: pad_part_id,
                 events: evs,

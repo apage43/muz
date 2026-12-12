@@ -1780,7 +1780,7 @@ pub fn sketch_track_picker_overlay(s: &DeskState) -> Option<El> {
             .part_id
             .as_deref()
             .and_then(|pid| s.workspace.parts.get(pid))
-            .map(|p| p.events.len())
+            .map(|p| p.score.events.len())
             .unwrap_or(0);
         let is_sel = ti == s.selected_track;
         list = list.child(

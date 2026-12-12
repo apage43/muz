@@ -72,10 +72,7 @@ fn build(session: &mut CompileSession, path: &Path) -> Result<(Value, String)> {
         .iter()
         .map(|d| (d.node_id, render.schedule.node_event_digest(d.node_id)))
         .collect();
-    let identity = format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
-        ws.topology, ws.parts, ws.warnings, ws.check_assertions, render.warnings, events
-    );
+    let identity = format!("{ws:?}|{:?}|{events:?}", render.warnings);
     Ok((data, format!("{:x}", Sha256::digest(identity))))
 }
 

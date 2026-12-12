@@ -22,7 +22,7 @@ fn rules(score: &str, with: &str) -> (GateMetric, GateMetric) {
         parts: &ws.parts,
         performed: &performed,
         assertions: &[],
-        root_dir: &ws.root_dir,
+        root_dir: &ws.source.root_dir,
     });
     let find = |id: &str| {
         metrics

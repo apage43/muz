@@ -355,7 +355,7 @@ pub struct PerformanceEvent {
 
 pub fn performance_events(ws: &muz_score::CompiledWorkspace) -> Vec<PerformanceEvent> {
     use muz_types::{ByteSpan, DiagCode, Diagnostic, DiagnosticSeverity};
-    let target = ws.target_path.display().to_string();
+    let target = ws.source.target_path.display().to_string();
     let diagnostic = |code: DiagCode,
                       severity,
                       (file, span): (String, ByteSpan),
@@ -389,7 +389,7 @@ pub fn performance_events(ws: &muz_score::CompiledWorkspace) -> Vec<PerformanceE
         }
     }
     for (part_id, part) in &ws.parts {
-        let perf = ws.part_performance.get(part_id);
+        let perf = &part.performance;
         let targets = string_targets.get(part_id.as_str());
         let passes = targets
             .into_iter()
@@ -398,10 +398,14 @@ pub fn performance_events(ws: &muz_score::CompiledWorkspace) -> Vec<PerformanceE
             .map(Some)
             .chain(targets.is_none().then_some(None));
         for string_target in passes {
-            match lower_part_performed_for(part, perf, &ws.topology.spine, string_target) {
+            match lower_part_performed_for(
+                &part.score,
+                Some(perf),
+                &ws.topology.spine,
+                string_target,
+            ) {
                 Ok(performed) => out.extend(performed.warnings.iter().map(|w| {
-                    let at = perf
-                        .and_then(|p| warning_source(w, p))
+                    let at = warning_source(w, perf)
                         .unwrap_or_else(|| (target.clone(), ByteSpan::default()));
                     let mut event = diagnostic(
                         w.code(),
@@ -420,7 +424,7 @@ pub fn performance_events(ws: &muz_score::CompiledWorkspace) -> Vec<PerformanceE
                         event.section = section.clone();
                         event.affected_notes = Some(*count);
                         event.previous_modifier = previous.and_then(|(scope, item)| {
-                            let clause = perf?.scopes.get(scope)?;
+                            let clause = perf.scopes.get(scope)?;
                             Some(muz_types::SourceLocation {
                                 file: clause.file.clone(),
                                 span: *clause.item_spans.get(item)?,
@@ -430,8 +434,8 @@ pub fn performance_events(ws: &muz_score::CompiledWorkspace) -> Vec<PerformanceE
                     event
                 })),
                 Err(e) => {
-                    let at = perf
-                        .and_then(|p| e.written_at(p))
+                    let at = e
+                        .written_at(perf)
                         .unwrap_or_else(|| (target.clone(), ByteSpan::default()));
                     out.push(diagnostic(
                         e.code(),

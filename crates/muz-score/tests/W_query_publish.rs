@@ -8,7 +8,7 @@ use muz_score::{PitchSpec, ScoreEvent, compile_source_str};
 fn pitches(src: &str, part: &str) -> Vec<f64> {
     let ws = compile_source_str("publish.mz", src).unwrap_or_else(|e| panic!("{e:?}"));
     let mut out = Vec::new();
-    for ev in &ws.parts[part].events {
+    for ev in &ws.parts[part].score.events {
         let ScoreEvent::Voicing { tones, .. } = ev;
         for t in tones {
             if let PitchSpec::Midi(m) = t.pitch {

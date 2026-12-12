@@ -211,7 +211,6 @@ fn chain_nulls(rate: u32) {
     let report = export_dawproject(
         &ws.topology,
         &ws.parts,
-        &ws.part_performance,
         &DawProjectOptions {
             strict: true,
             audio_stems: None,

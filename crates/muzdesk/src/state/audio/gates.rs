@@ -302,7 +302,7 @@ impl DeskState {
                         parts: &ws.parts,
                         performed: &performed,
                         assertions: &ws.check_assertions,
-                        root_dir: &ws.root_dir,
+                        root_dir: &ws.source.root_dir,
                     });
                     measure_acoustic_gates(
                         &ws,

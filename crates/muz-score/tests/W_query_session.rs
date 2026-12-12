@@ -294,31 +294,19 @@ fn W_query_session_compiles_unsaved_source_sets() {
     // The full load set, std modules included, as a disk compile finds it.
     let on_disk = compile_target(&proj).expect("the etude compiles");
     let set = |bass_edit: &str| {
-        let sources = on_disk
-            .sources
-            .iter()
-            .map(|(p, text)| {
-                let text = if p.ends_with("bass.mz") {
-                    format!("{bass_edit}{text}")
-                } else {
-                    text.clone()
-                };
-                (p.clone(), text)
-            })
-            .collect();
-        (
-            on_disk.root_dir.clone(),
-            on_disk.target_path.clone(),
-            on_disk.loaded_files.clone(),
-            sources,
-        )
+        let mut source = (*on_disk.source).clone();
+        for (path, text) in &mut source.files {
+            if path.ends_with("bass.mz") {
+                *text = format!("{bass_edit}{text}").into();
+            }
+        }
+        source
     };
     let mut s = CompileSession::new();
     for edit in ["", "\n// unsaved\n", "let unsaved_gain = -2dB\n", ""] {
-        let (root, target, files, sources) = set(edit);
-        let warm = s.compile_sources(root.clone(), target.clone(), files.clone(), sources);
-        let (_, _, _, sources) = set(edit);
-        let cold = CompileSession::new().compile_sources(root, target, files, sources);
+        let input = set(edit);
+        let warm = s.compile_snapshot(&input);
+        let cold = CompileSession::new().compile_snapshot(&input);
         assert_eq!(shown(&warm), shown(&cold), "{edit:?}");
         assert!(warm.is_ok(), "{edit:?}: {warm:?}");
     }
@@ -422,4 +410,63 @@ fn W_query_property_session_after_random_edits_equals_cold_compile() {
             );
         }
     }
+}
+
+#[test]
+fn a_preview_keeps_unmodified_buffers_and_the_original_route_assumptions() {
+    use std::sync::Arc;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let entry = root.join("lead.mz");
+    let spine = root.join("spine.mz");
+    let sibling = root.join("bus.mz");
+    std::fs::write(
+        &spine,
+        "piece layer_probe\nmeter 4/4\ntempo 120bpm\nform a:1\n",
+    )
+    .unwrap();
+    std::fs::write(&entry,"part p in a : Poly { score { | c4:w | } }\ntrack keys = p -> synth.studio() -> mix_group @ -2dB\n").unwrap();
+    std::fs::write(&sibling, "bus mix_group = [comp()] -> master\n").unwrap();
+    let mut session = CompileSession::new();
+    let original = session.compile_target(&entry).unwrap();
+    let mut candidate = original.clone();
+    assert!(Arc::ptr_eq(&candidate.source, &original.source));
+    candidate.set_source(
+        entry.clone(),
+        candidate.source.files[&entry].replace("-2dB", "-4dB"),
+    );
+    std::fs::remove_file(&sibling).unwrap();
+    let preview = session
+        .compile_preview(&candidate.source, &original)
+        .unwrap();
+    assert!(Arc::ptr_eq(&original.parts["p"], &preview.parts["p"]));
+    assert!(!Arc::ptr_eq(&original.topology, &preview.topology));
+    candidate.set_source(
+        entry.clone(),
+        original.source.files[&entry].replace("c4:w", "e4:w"),
+    );
+    let changed = session
+        .compile_preview(&candidate.source, &original)
+        .unwrap();
+    assert!(Arc::ptr_eq(&original.topology, &changed.topology));
+    assert!(!Arc::ptr_eq(&original.parts["p"], &changed.parts["p"]));
+    assert!(Arc::ptr_eq(
+        &preview.source.files[&spine],
+        &original.source.files[&spine]
+    ));
+    assert!(!Arc::ptr_eq(
+        &preview.source.files[&entry],
+        &original.source.files[&entry]
+    ));
+    assert_eq!(preview.source.membership, original.source.membership);
+    assert!(
+        preview
+            .source
+            .membership
+            .assumed_buses
+            .contains("mix_group")
+    );
+    assert_eq!(original.topology.tracks[0].send_gain_db, -2.);
+    assert_eq!(preview.topology.tracks[0].send_gain_db, -4.);
+    assert!(session.compile_target(&entry).is_err());
 }

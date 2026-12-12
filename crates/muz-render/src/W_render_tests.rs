@@ -229,7 +229,7 @@ fn asset_digests_follow_file_edits_not_just_paths() {
         .iter()
         .find(|d| d.spec.type_id == "sampler.zones")
         .unwrap();
-    let resolved = muz_score::resolve_device_paths(sampler, &ws.root_dir);
+    let resolved = muz_score::resolve_device_paths(sampler, &ws.source.root_dir);
     let before = asset_source_digest(&resolved);
     assert_ne!(before, 0);
     assert_eq!(asset_source_digest(&resolved), before);

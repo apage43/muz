@@ -28,7 +28,7 @@
 
 use crate::binding::FreeVars;
 use crate::compiler::{
-    BodyLowering, CompiledWorkspace, compile_loaded_sources_with, compile_source_str_with,
+    BodyLowering, CompiledWorkspace, compile_snapshot_with, compile_source_str_with,
     compile_target_with,
 };
 use crate::eval::{Evaluator, Value};
@@ -872,21 +872,24 @@ impl CompileSession {
         self.run(|memo| compile_source_str_with(file, src, memo))
     }
 
-    /// Compiles an in-memory source set (for example editor buffers that are not saved).
-    /// `loaded_files` lists every module in load order, imports before their importers,
-    /// library (`std/`, `packs/`) modules included; `sources` holds the text of each. A
-    /// `use` is matched to a loaded module by the path it resolves to on disk, so the
-    /// files must exist there even when their text here differs.
-    pub fn compile_sources(
+    /// Compile an overlay against the original source membership, import
+    /// resolutions and route assumptions. Reload on disk to discover new files.
+    pub fn compile_snapshot(
         &mut self,
-        root_dir: PathBuf,
-        target_path: PathBuf,
-        loaded_files: Vec<PathBuf>,
-        sources: BTreeMap<PathBuf, String>,
+        source: &crate::SourceSnapshot,
     ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
-        self.run(|memo| {
-            compile_loaded_sources_with(root_dir, target_path, loaded_files, sources, memo)
-        })
+        self.run(|memo| compile_snapshot_with(source, memo))
+    }
+
+    /// Evaluate editor buffers with the captured membership and share unchanged products.
+    pub fn compile_preview(
+        &mut self,
+        source: &crate::SourceSnapshot,
+        base: &CompiledWorkspace,
+    ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
+        let mut candidate = self.compile_snapshot(source)?;
+        candidate.share_unchanged(base);
+        Ok(candidate)
     }
 
     /// What the last compile recomputed.

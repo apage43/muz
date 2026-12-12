@@ -458,12 +458,12 @@ part lead_part in chorus : Poly {
         let spine_path = build_25_track_12_bus_fixture(tmp.path());
         let mut st = DeskState::load_project_dir(&spine_path, true);
 
-        // Inject synthetic std/ and packs/ entries into workspace.sources to prove piece-first ordering
-        st.workspace.sources.insert(
+        // Inject synthetic std/ and packs/ entries into workspace.source.files to prove piece-first ordering
+        st.workspace.set_source(
             Path::new("/packs/a_pack_first.mz").to_path_buf(),
             "// sample pack\n".into(),
         );
-        st.workspace.sources.insert(
+        st.workspace.set_source(
             Path::new("/std/a_std_first.mz").to_path_buf(),
             "// standard library\n".into(),
         );
@@ -2045,14 +2045,13 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         let spine_path = build_25_track_12_bus_fixture(tmp.path());
         let mut st = DeskState::load_project_dir(&spine_path, true);
         let patch_path = tmp.path().join("patches.mz");
-        st.workspace.sources.insert(
+        st.workspace.set_source(
             patch_path.clone(),
             "// custom patches\npatch warm_cello {\n  osc(220Hz)\n}\n".into(),
         );
         st.workspace
-            .sources
-            .insert(Path::new("/std/fx.mz").to_path_buf(), "// std\n".into());
-        st.workspace.sources.insert(
+            .set_source(Path::new("/std/fx.mz").to_path_buf(), "// std\n".into());
+        st.workspace.set_source(
             Path::new("/packs/kit.mz").to_path_buf(),
             "// packs\n".into(),
         );
@@ -2065,7 +2064,7 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
             Some(spine_path.as_path())
         );
         let bass_line = st.shell.source_focus_line.expect("bass_sub focus line");
-        let spine_src = st.workspace.sources[&spine_path].clone();
+        let spine_src = st.workspace.source.files[&spine_path].clone();
         assert!(
             spine_src
                 .lines()
@@ -2152,8 +2151,7 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         deep_src.push_str("patch deep_pad {\n  osc(110Hz)\n}\n");
         deep_src.push_str(&"// tail\n".repeat(200));
         st.workspace
-            .sources
-            .insert(tmp.path().join("deep.mz"), deep_src);
+            .set_source(tmp.path().join("deep.mz"), deep_src);
 
         let mut rt = Runtime::new(st, view::desk_view, (1680.0, 980.0), Env::new(true, 1.0));
         rt.frame(0.0);
@@ -2191,7 +2189,7 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
 
         // A second link into the same file, far above, scrolls back up to it.
         let early_line = 120usize;
-        let mut src = rt.state.workspace.sources[&tmp.path().join("deep.mz")].clone();
+        let mut src = rt.state.workspace.source.files[&tmp.path().join("deep.mz")].to_string();
         src.replace_range(
             src.match_indices('\n').nth(early_line - 1).unwrap().0 + 1
                 ..src.match_indices('\n').nth(early_line).unwrap().0,
@@ -2199,8 +2197,7 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         );
         rt.state
             .workspace
-            .sources
-            .insert(tmp.path().join("deep.mz"), src);
+            .set_source(tmp.path().join("deep.mz"), src);
         rt.update(|s, tx| s.jump_to_source_for_id("early_pad", tx));
         for _ in 0..40 {
             rt.frame(0.016);
@@ -3224,7 +3221,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             .active_source_entry()
             .map(|(p, _)| p.clone())
             .expect("active source file");
-        let original = rt.state.workspace.sources[&active_path].clone();
+        let original = rt.state.workspace.source.files[&active_path].clone();
         let line_count = original.lines().count();
         rt.invalidate();
         rt.frame(0.016);
@@ -3238,7 +3235,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             line_count,
             "test requires same line count"
         );
-        rt.state.workspace.sources.insert(active_path, edited);
+        rt.state.workspace.set_source(active_path, edited);
         rt.state.source_generation = rt.state.source_generation.wrapping_add(1);
         rt.invalidate();
         rt.frame(0.016);
@@ -3366,7 +3363,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             .active_source_entry()
             .map(|(p, _)| p.clone())
             .expect("active source path");
-        let src_text = st.workspace.sources[&active_path].clone();
+        let src_text = st.workspace.source.files[&active_path].clone();
         // Find byte offset of line 3 (0-based line 2)
         let line3_offset = src_text
             .match_indices('\n')

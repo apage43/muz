@@ -2,7 +2,7 @@
 use super::*;
 use muz_types::{NodeId, ParamDomain, ParamIdx, ParamUnit};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeviceOrigin {
     pub file: PathBuf,
     pub binding: ByteSpan,
@@ -13,14 +13,14 @@ pub struct DeviceOrigin {
     pub tempo: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ParamOrigin {
     pub domain: ParamDomain,
     pub argument: Option<ByteSpan>,
     pub site: ParamSite,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ParamSite {
     Literal {
         span: ByteSpan,
@@ -58,7 +58,7 @@ pub(super) fn written_unit(unit: UnitSuffix) -> Option<ParamUnit> {
 /// after trivia edits. A synthetic or expanded chain has no direct insertion site.
 pub(crate) fn collect<'a>(
     modules: impl Iterator<Item = (&'a PathBuf, &'a SourceFile)>,
-    sources: &BTreeMap<PathBuf, String>,
+    sources: &crate::SourceFiles,
     topology: &SessionTopology,
     tempo: f64,
 ) -> BTreeMap<NodeId, DeviceOrigin> {

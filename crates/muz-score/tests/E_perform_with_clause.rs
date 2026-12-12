@@ -135,7 +135,7 @@ fn well_formed_clauses_still_compile() {
     let ws = compile(&part_with(
         "strum(down 4ms), gate(78%), humanize(time = 6ms, vel = 8%, seed = 3), swing(60%, 0.5beats), groove([0ms, 12ms], [100%, 90%], 0.5), pocket(-4ms), rubato(20ms, 8beats), flam(25ms, 50%), roll(3, 0.6, 1.0), dynamics(0.7, 1.0), pedal(gap = 30ms, level = 80%, cc = 64), releases(offset = 12st, velocity = 0.4, dur = 50ms), vibrato(rate = 5.4Hz, depth = 32c, delay = 220ms), slur(20ms), accent_bar_start(12%)",
     ));
-    let scopes = &ws.part_performance["lead"].scopes;
+    let scopes = &ws.parts["lead"].performance.scopes;
     assert_eq!(scopes[0].modifiers.len(), 15);
     assert!(scopes[0].modifiers.contains(&PerformModifier::Vibrato {
         rate_hz: 5.4,
@@ -158,7 +158,7 @@ fn a_built_in_modifier_name_wins_in_with_position() {
     );
     let ws = compile(&src);
     assert_eq!(
-        ws.part_performance["lead"].scopes[0].modifiers,
+        ws.parts["lead"].performance.scopes[0].modifiers,
         vec![
             PerformModifier::Flam {
                 grace_offset_s: 0.03,
@@ -176,7 +176,7 @@ fn a_built_in_modifier_name_wins_in_with_position() {
         "{HEAD}fn tight() = humanize(time = 3ms, vel = 4%)\npart lead in a : Poly {{\n  score {{ | c4:q d4:q e4:q f4:q | }}\n  with tight()\n}}\n"
     );
     assert_eq!(
-        compile(&src).part_performance["lead"].scopes[0]
+        compile(&src).parts["lead"].performance.scopes[0]
             .modifiers
             .len(),
         1
@@ -202,7 +202,7 @@ fn each_clause_is_scoped_to_its_declaration_and_occurrence() {
         "{HEAD}part lead in a : Poly {{\n  score {{ | c4:q d4:q e4:q f4:q | }}\n  with humanize(time = 6ms, vel = 8%)\n}}\npart lead in b : Poly {{\n  score {{ | g4:h a4:h | }}\n  with swing(60%)\n}}\noverride a#2 / lead [bars 1..2] {{\n  score {{ | c5:h d5:h | }}\n  with pocket(5ms)\n}}\n"
     );
     let ws = compile(&src);
-    let perf = &ws.part_performance["lead"];
+    let perf = &ws.parts["lead"].performance;
     assert!(
         perf.modifiers.is_empty(),
         "nothing applies to the whole part"
@@ -230,7 +230,7 @@ fn each_clause_is_scoped_to_its_declaration_and_occurrence() {
         ]
     );
     // No tone is claimed by two clauses, and the override's tones are its own.
-    let tones = &ws.parts["lead"].events;
+    let tones = &ws.parts["lead"].score.events;
     assert_eq!(tones.len(), 4 + 2 + 2);
     assert_eq!(perf.all_modifiers().count(), 4);
 }
@@ -242,7 +242,7 @@ fn a_part_used_as_a_pattern_carries_its_clause_once_as_written() {
         "{HEAD}part lead in a : Poly {{\n  score {{ | c4:q d4:q e4:q f4:q | }}\n  with displace(5ms), displace(5ms)\n}}\npart echo : Poly = lead\n"
     );
     let ws = compile(&src);
-    let echo = &ws.part_performance["echo"];
+    let echo = &ws.parts["echo"].performance;
     // One scope per occurrence of `lead`, as `lead` itself performs it, each reaching only
     // the notes of that occurrence and reported at `lead`'s clause.
     assert_eq!(echo.scopes.len(), 2);
@@ -267,7 +267,7 @@ fn shipped_examples_carry_each_with_clause_once_per_occurrence() {
     ] {
         let path = format!("{}/../../examples/{file}", env!("CARGO_MANIFEST_DIR"));
         let ws = compile_target(std::path::Path::new(&path)).unwrap_or_else(|d| panic!("{d:#?}"));
-        let perf = &ws.part_performance[part];
+        let perf = &ws.parts[part].performance;
         assert!(perf.modifiers.is_empty(), "{file}");
         assert_eq!(
             perf.scopes.len(),
@@ -442,7 +442,7 @@ fn strum_direction_is_a_word_even_when_up_and_down_are_bound() {
         "{HEAD}fn up(x) = x\nfn down(x) = x\npart lead in a : Poly {{\n  score {{ | [c4 e4 g4]:w | }}\n  with strum(up 5ms)\n}}\n"
     );
     assert_eq!(
-        compile(&src).part_performance["lead"].scopes[0].modifiers,
+        compile(&src).parts["lead"].performance.scopes[0].modifiers,
         vec![PerformModifier::Strum {
             direction: muz_types::StrumDirection::Up,
             step_s: 0.005
@@ -454,7 +454,7 @@ fn strum_direction_is_a_word_even_when_up_and_down_are_bound() {
         "{HEAD}fn up(x) = x\npart lead in a : Poly = chord([C4, E4, G4], 4beats).with(strum(up 5ms))\n"
     );
     assert_eq!(
-        compile(&src).part_performance["lead"].scopes[0].modifiers,
+        compile(&src).parts["lead"].performance.scopes[0].modifiers,
         vec![PerformModifier::Strum {
             direction: muz_types::StrumDirection::Up,
             step_s: 0.005

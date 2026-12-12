@@ -14,6 +14,7 @@ fn ok(src: &str) -> CompiledWorkspace {
 fn hits(ws: &CompiledWorkspace, part: &str) -> Vec<(f64, f64)> {
     let eighth = CANONICAL_PPQ as f64 / 2.0;
     ws.parts[part]
+        .score
         .events
         .iter()
         .map(|ScoreEvent::Voicing { at, dur, .. }| (at.0 as f64 / eighth, dur.0 as f64 / eighth))
@@ -61,7 +62,7 @@ fn sequences_and_modifiers_keep_the_meter_of_the_place() {
         onsets,
         vec![8.0, 11.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0]
     );
-    assert_eq!(ws.part_performance["k"].scopes.len(), 1);
+    assert_eq!(ws.parts["k"].performance.scopes.len(), 1);
 }
 
 #[test]

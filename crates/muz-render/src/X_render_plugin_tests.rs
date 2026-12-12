@@ -34,8 +34,7 @@ fn piece_with_plugin_insert(dir: &Path, module: &Path) -> CompiledWorkspace {
     std::fs::write(&path, PIECE).unwrap();
     let mut ws = compile_target(&path).unwrap_or_else(|d| panic!("{d:#?}"));
     let insert = ws.topology.tracks[0].insert_nodes[0];
-    let device = ws
-        .topology
+    let device = std::sync::Arc::make_mut(&mut ws.topology)
         .devices
         .iter_mut()
         .find(|d| d.node_id == insert)
@@ -204,7 +203,7 @@ fn a_plugin_that_fails_to_activate_fails_preparing() {
     let ws = piece_with_plugin_insert(dir.path(), &installed_module(dir.path()));
     // A bundle of its own: tests run in parallel and share the registry.
     let mut ws = ws;
-    for device in &mut ws.topology.devices {
+    for device in &mut std::sync::Arc::make_mut(&mut ws.topology).devices {
         if device.plugin_bundle_id.is_some() {
             device.plugin_bundle_id = Some("test.x_render.refuses".to_owned());
         }

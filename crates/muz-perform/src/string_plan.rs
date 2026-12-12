@@ -1505,8 +1505,8 @@ part cello in a : Poly {
         .unwrap();
         let play = |target| {
             crate::lower_part_performed_for(
-                &ws.parts["cello"],
-                ws.part_performance.get("cello"),
+                &ws.parts["cello"].score,
+                Some(&ws.parts["cello"].performance),
                 &ws.topology.spine,
                 target,
             )
@@ -1545,8 +1545,8 @@ part cello in phrase : Poly { score { | r:w | [c2 g2 e3]:w | } }
         )
         .unwrap();
         let error = crate::lower_part_performed_for(
-            &ws.parts["cello"],
-            ws.part_performance.get("cello"),
+            &ws.parts["cello"].score,
+            Some(&ws.parts["cello"].performance),
             &ws.topology.spine,
             Some(CELLO),
         )

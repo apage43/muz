@@ -30,24 +30,25 @@ fn smoothed_paths(path: &str, param: u16, at: i64, value: f32) -> Vec<String> {
         .unwrap()
         .node_id;
     let beat = CANONICAL_PPQ;
-    ws.topology.automations.push(AutomationSegment {
-        target_node: node,
-        node_path: path.into(),
-        param: ParamIdx(param),
-        span: TickSpan {
-            start: ScoreTick(at * beat),
-            end: ScoreTick((at + 1) * beat),
-        },
-        from_value: value,
-        to_value: value,
-        smooth: false,
-        waypoints: Vec::new(),
-    });
+    std::sync::Arc::make_mut(&mut ws.topology)
+        .automations
+        .push(AutomationSegment {
+            target_node: node,
+            node_path: path.into(),
+            param: ParamIdx(param),
+            span: TickSpan {
+                start: ScoreTick(at * beat),
+                end: ScoreTick((at + 1) * beat),
+            },
+            from_value: value,
+            to_value: value,
+            smooth: false,
+            waypoints: Vec::new(),
+        });
     let dir = tempfile::tempdir().unwrap();
     let report = export_dawproject(
         &ws.topology,
         &ws.parts,
-        &ws.part_performance,
         &DawProjectOptions::default(),
         &dir.path().join("automated.dawproject"),
     )

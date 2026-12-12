@@ -117,7 +117,7 @@ fn compile(piece: &str) -> CompiledWorkspace {
     let mut ws = compile_source_str("roundtrip.mz", piece).unwrap();
     // `~>` glides for 35 ms unless told otherwise; an instant glide is exact.
     for part in ws.parts.values_mut() {
-        for event in &mut part.events {
+        for event in &mut std::sync::Arc::make_mut(part).score.events {
             let ScoreEvent::Voicing { tones, .. } = event;
             for tie in tones.iter_mut().filter_map(|t| t.tie_from.as_mut()) {
                 tie.glide = Seconds(0.0);
@@ -130,8 +130,12 @@ fn compile(piece: &str) -> CompiledWorkspace {
 /// The native render of `part` on `track`'s instrument, in one call.
 fn native(ws: &CompiledWorkspace, part: &str, track: &str) -> Stereo {
     let spine = &ws.topology.spine;
-    let performed =
-        lower_part_performed(&ws.parts[part], ws.part_performance.get(part), spine).unwrap();
+    let performed = lower_part_performed(
+        &ws.parts[part].score,
+        Some(&ws.parts[part].performance),
+        spine,
+    )
+    .unwrap();
     let gestures =
         lower_performed_to_gestures(&performed, &[], None, spine, RATE, 0, FRAMES as u32);
     let path = format!("{track}.instrument");
@@ -335,14 +339,8 @@ fn replay(
         strict,
         ..DawProjectOptions::default()
     };
-    let report = export_dawproject(
-        &ws.topology,
-        &ws.parts,
-        &ws.part_performance,
-        &options,
-        &archive,
-    )
-    .expect("the export is written");
+    let report = export_dawproject(&ws.topology, &ws.parts, &options, &archive)
+        .expect("the export is written");
     let losses = report
         .non_exact()
         .iter()

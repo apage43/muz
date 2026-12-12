@@ -21,6 +21,7 @@ fn compile_str(src: &str) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
 
 fn notes(ws: &CompiledWorkspace, part: &str) -> Vec<(f64, Vec<i32>)> {
     ws.parts[part]
+        .score
         .events
         .iter()
         .map(|ScoreEvent::Voicing { at, tones, .. }| {
@@ -233,10 +234,11 @@ part lead_part in a : Poly {
     assert!(single.warnings.is_empty(), "{:?}", single.warnings);
     assert_eq!(single.topology.tracks.len(), 1);
 
-    assert_eq!(single.membership.files.len(), 3);
-    assert!(single.membership.assumed_tracks.contains("spare"));
+    assert_eq!(single.source.membership.files.len(), 3);
+    assert!(single.source.membership.assumed_tracks.contains("spare"));
     assert!(
         single
+            .source
             .membership
             .files
             .iter()
@@ -792,9 +794,17 @@ fn imports_select_executable_code_even_with_duplicate_or_unfinished_neighbors() 
             &format!("use \"./{provider}\"\ncheck adjust(common) == 13\n"),
         );
         let warm = session.compile_target(&path).unwrap();
-        assert_eq!(warm.membership, compile_target(&path).unwrap().membership);
+        assert_eq!(
+            warm.source.membership,
+            compile_target(&path).unwrap().source.membership
+        );
         assert!(warm.check_assertions.iter().all(|a| a.passed));
-        assert_eq!(warm.loaded_files.len(), 3);
-        assert!(warm.loaded_files.iter().any(|p| p.ends_with(provider)));
+        assert_eq!(warm.source.loaded_files.len(), 3);
+        assert!(
+            warm.source
+                .loaded_files
+                .iter()
+                .any(|p| p.ends_with(provider))
+        );
     }
 }

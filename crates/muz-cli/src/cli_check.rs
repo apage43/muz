@@ -253,11 +253,11 @@ fn static_report(
 
 /// The `ok: ...` line of a static check that passed.
 fn static_summary(ws: &CompiledWorkspace) -> String {
-    let total_voicings: usize = ws.parts.values().map(|p| p.events.len()).sum();
+    let total_voicings: usize = ws.parts.values().map(|p| p.score.events.len()).sum();
     format!(
         "ok: {} ({}, {} sections, {} parts, {} voicings, {} patches, {} tracks, {})",
         ws.topology.piece_name,
-        check_report::counted(ws.loaded_files.len(), "file"),
+        check_report::counted(ws.source.loaded_files.len(), "file"),
         ws.topology.spine.sections.len(),
         ws.parts.len(),
         total_voicings,
@@ -419,7 +419,7 @@ pub(crate) fn static_check_metrics(
         parts: &ws.parts,
         performed: &performed,
         assertions: &ws.check_assertions,
-        root_dir: &ws.root_dir,
+        root_dir: &ws.source.root_dir,
     }))
 }
 

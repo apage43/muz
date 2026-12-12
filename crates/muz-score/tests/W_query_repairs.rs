@@ -56,7 +56,7 @@ fn W_query_repair_body_reading_a_part_through_a_string_binding() {
 fn pitches(src: &str, part: &str) -> Vec<f64> {
     let ws = compile_source_str("repair.mz", src).unwrap_or_else(|e| panic!("{e:?}"));
     let mut out = Vec::new();
-    for ev in &ws.parts[part].events {
+    for ev in &ws.parts[part].score.events {
         let muz_score::ScoreEvent::Voicing { tones, .. } = ev;
         for t in tones {
             if let muz_score::PitchSpec::Midi(m) = t.pitch {

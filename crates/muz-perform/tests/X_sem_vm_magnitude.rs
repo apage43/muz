@@ -12,8 +12,8 @@ fn a_per_note_function_reads_score_time_magnitudes_in_beats() {
                part lead in a : Poly {\n  score { | c4:q d4:q e4:q f4:q | }\n  with ramp\n}\n";
     let ws = compile_source_str("piece.mz", src).unwrap_or_else(|d| panic!("{d:#?}"));
     let part = lower_part_performed(
-        &ws.parts["lead"],
-        ws.part_performance.get("lead"),
+        &ws.parts["lead"].score,
+        Some(&ws.parts["lead"].performance),
         &ws.topology.spine,
     )
     .unwrap();

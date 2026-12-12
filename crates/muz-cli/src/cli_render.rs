@@ -311,7 +311,7 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
             )));
         }
         topo.spine.tail_s = Some(tail);
-        ws.topology.spine.tail_s = Some(tail);
+        std::sync::Arc::make_mut(&mut ws.topology).spine.tail_s = Some(tail);
     }
     emit_performance_warnings(&ws);
     let out_path = args

@@ -34,6 +34,7 @@ fn expect_code(src: &str, code: &str) -> Diagnostic {
 /// (onset in beats, MIDI pitches) of every voicing of a part.
 fn notes(ws: &CompiledWorkspace, part: &str) -> Vec<(f64, Vec<i32>)> {
     ws.parts[part]
+        .score
         .events
         .iter()
         .map(|ScoreEvent::Voicing { at, tones, .. }| {

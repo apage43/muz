@@ -108,7 +108,7 @@ fn step_holds_the_first_value_and_jumps_at_the_end() {
 
 #[test]
 fn a_two_point_segment_without_breakpoints_ramps() {
-    let spine = compile("").topology.spine;
+    let spine = compile("").topology.spine.clone();
     let segment = |smooth| AutomationSegment {
         target_node: NodeId(9),
         node_path: "t.x".into(),
@@ -147,7 +147,7 @@ fn automation_keeps_moving_through_the_export_tail() {
 
 #[test]
 fn transport_position_keeps_moving_through_the_export_tail() {
-    let spine = compile("").topology.spine;
+    let spine = compile("").topology.spine.clone();
     let ten_beats = ScoreTick(10 * BEAT);
     assert_eq!(
         TempoMap::new(&spine).seconds_to_tick(Seconds(5.0)),
@@ -271,7 +271,7 @@ fn note_on(slot: u16, id: u64, pitch: f64) -> GestureKind {
 
 #[test]
 fn a_seek_chases_held_notes_controllers_bend_keyswitch_and_expression() {
-    let spine = compile("").topology.spine;
+    let spine = compile("").topology.spine.clone();
     let node = NodeId(3);
     let fade = AutomationSegment {
         target_node: node,
@@ -354,7 +354,7 @@ fn a_seek_chases_held_notes_controllers_bend_keyswitch_and_expression() {
 
 #[test]
 fn the_chase_fits_the_reserved_block_capacity_and_reaches_a_render_from_mid_piece() {
-    let spine = compile("").topology.spine;
+    let spine = compile("").topology.spine.clone();
     let node = NodeId(3);
     let mut schedule = GestureSchedule::new(&[], &spine, RATE);
     schedule.add_part(node, &chase_part());
@@ -395,7 +395,7 @@ fn chase_interpolates_lanes_and_preserves_held_tone_identity() {
         BowDirection, StringConstraint, StringLaneTarget, StringStroke, StringTechnique,
         devices::param::synth_string_instrument as sp,
     };
-    let spine = compile("").topology.spine;
+    let spine = compile("").topology.spine.clone();
     let node = NodeId(4);
     let mut schedule = GestureSchedule::new(&[], &spine, RATE);
 
@@ -625,11 +625,15 @@ track t = lead -> synth.studio() -> master
     )
     .unwrap();
     let topo = &ws.topology;
-    let score = &ws.parts["lead"];
+    let score = &ws.parts["lead"].score;
     for target in [None, Some(StringPlanTarget::default())] {
-        let part =
-            lower_part_performed_for(score, ws.part_performance.get("lead"), &topo.spine, target)
-                .unwrap();
+        let part = lower_part_performed_for(
+            score,
+            ws.parts.get("lead").map(|p| &p.performance),
+            &topo.spine,
+            target,
+        )
+        .unwrap();
         let events = lower_performed_to_gestures(&part, &[], None, &topo.spine, RATE, 0, RATE + 1);
         let tone = &part.tones[0];
         let midpoint = ((tone.release.0 - tone.onset.0) * 0.5 * f64::from(RATE)).round() as u32;
@@ -692,13 +696,14 @@ fn repeated_placements_keep_distinct_tone_and_voicing_ids_through_string_lowerin
     let src = HEAD.replace("form a:2", "form a:2 a:2");
     let ws = compile_source_str("auto.mz", &src).unwrap();
     let part = muz_perform::lower_part_performed_for(
-        &ws.parts["lead"],
-        ws.part_performance.get("lead"),
+        &ws.parts["lead"].score,
+        Some(&ws.parts["lead"].performance),
         &ws.topology.spine,
         Some(muz_perform::StringPlanTarget::default()),
     )
     .unwrap();
     let authored: Vec<_> = ws.parts["lead"]
+        .score
         .events
         .iter()
         .flat_map(|ev| {
@@ -726,7 +731,7 @@ fn repeated_placements_keep_distinct_tone_and_voicing_ids_through_string_lowerin
 
 #[test]
 fn seek_does_not_resurrect_a_stale_glide_on_an_empty_or_reused_slot() {
-    let spine = compile("").topology.spine;
+    let spine = compile("").topology.spine.clone();
     let node = NodeId(22);
     let glide = |predecessor_tone_id, tone_id, pitch| GestureKind::NoteGlide {
         voice_slot: 0,

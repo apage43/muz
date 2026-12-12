@@ -161,7 +161,7 @@ fn static_declarations_use_the_target_performance_and_return_typed_results() {
     let (part, spine) = vocal_fixture(1, "music");
     let target = part.part_id.clone();
     let tones = lower_part(&part, &spine).unwrap();
-    let parts = BTreeMap::from([(target.clone(), part)]);
+    let parts = BTreeMap::from([(target.clone(), compiled(part))]);
     let performed = BTreeMap::from([(target.clone(), (tones, vec![]))]);
     let decls = [GateDecl::new(
         target,
@@ -453,7 +453,7 @@ fn monophonic_static_check_passes_within_tolerance_and_fails_on_overlap_or_chord
     )];
     let metrics = evaluate_static_gates(
         &decls,
-        &BTreeMap::from([("bass".into(), ok_part.clone())]),
+        &BTreeMap::from([("bass".into(), compiled(ok_part.clone()))]),
         &BTreeMap::from([("bass".into(), (ok_tones, vec![]))]),
         &spine,
     );
@@ -484,7 +484,7 @@ fn monophonic_static_check_passes_within_tolerance_and_fails_on_overlap_or_chord
     let bad_tones = lower_part(&bad_part, &spine).unwrap();
     let bad_metrics = evaluate_static_gates(
         &decls,
-        &BTreeMap::from([("bass".into(), bad_part)]),
+        &BTreeMap::from([("bass".into(), compiled(bad_part))]),
         &BTreeMap::from([("bass".into(), (bad_tones, vec![]))]),
         &spine,
     );
@@ -603,7 +603,7 @@ fn static_gates_resolve_track_targets_run_stress_meter_and_warn_unresolved() {
     let metrics = evaluate_static_gates_with_tracks(
         &decls,
         &tracks,
-        &BTreeMap::from([("lead_vox".into(), inverted_part)]),
+        &BTreeMap::from([("lead_vox".into(), compiled(inverted_part))]),
         &BTreeMap::from([("lead_vox".into(), (inverted_tones, vec![]))]),
         &spine,
     );
@@ -649,7 +649,7 @@ fn static_gates_resolve_track_targets_run_stress_meter_and_warn_unresolved() {
     let aligned_metrics = evaluate_static_gates_with_tracks(
         &decls[..1],
         &tracks,
-        &BTreeMap::from([("lead_vox".into(), aligned_part)]),
+        &BTreeMap::from([("lead_vox".into(), compiled(aligned_part))]),
         &BTreeMap::from([("lead_vox".into(), (aligned_tones, vec![]))]),
         &spine,
     );
@@ -666,7 +666,7 @@ fn static_gates_resolve_track_targets_run_stress_meter_and_warn_unresolved() {
     let arpabet_metrics = evaluate_static_gates_with_tracks(
         &decls[..1],
         &tracks,
-        &BTreeMap::from([("lead_vox".into(), arpabet_part)]),
+        &BTreeMap::from([("lead_vox".into(), compiled(arpabet_part))]),
         &BTreeMap::from([("lead_vox".into(), (arpabet_tones, vec![]))]),
         &spine,
     );
@@ -772,4 +772,8 @@ fn repeated_measurements_must_agree_and_missing_values_cannot_compare() {
     another.detail = Some(GateDetail::Unevaluated(GateUnevaluated::NoReference));
     attach_baseline_deltas("p", &mut current, "p", &[another]).unwrap();
     assert!(current.iter().all(|r| r.baseline_delta.is_none()));
+}
+
+fn compiled(part: PartScore) -> std::sync::Arc<muz_score::CompiledPart> {
+    muz_score::CompiledPart::from_score(part, muz_types::VoiceMode::Poly).into()
 }

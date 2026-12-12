@@ -2,6 +2,7 @@
 //! backed by the pure functional `.mz` evaluator and qualified module loader.
 
 mod membership;
+mod parts;
 use crate::CompileCosts;
 use crate::binding::{
     BindIssue, Binding, DeclKind, DepGraph, FreeVars, ModuleInput, Needs, NodeKey, PartRole,
@@ -28,6 +29,7 @@ use muz_types::{
     KeySignature, LocalTonalScope, Meter, NodeId, PICKUP_SECTION, PICKUP_SECTION_ID, ScoreTick,
     SectionSpine, SessionTopology, SourceLocation, TempoCurve, TickSpan, VoiceMode,
 };
+pub use parts::{CompiledPart, CompiledParts, PartOrigin};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -125,31 +127,47 @@ pub struct SectionVoiceMode {
     pub synth_opts: VocalSynthOptions,
 }
 
+/// One immutable compilation input. Text is shared per file, so overlaying a
+/// single edit keeps the other buffers and their import resolution intact.
+pub type SourceFiles = BTreeMap<PathBuf, std::sync::Arc<str>>;
+
 #[derive(Clone, Debug)]
-pub struct CompiledWorkspace {
+pub struct SourceSnapshot {
     pub root_dir: PathBuf,
     pub target_path: PathBuf,
     pub loaded_files: Vec<PathBuf>,
+    pub files: SourceFiles,
     pub membership: std::sync::Arc<LoadReport>,
-    pub topology: SessionTopology,
+    import_map: BTreeMap<(PathBuf, String), PathBuf>,
+    context: LoadContext,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompiledWorkspace {
+    pub source: std::sync::Arc<SourceSnapshot>,
+    /// Immutable routing plan, independent of score buffers.
+    pub topology: std::sync::Arc<SessionTopology>,
     /// Per-slot origins for editable, directly bound tracks and buses.
     pub device_origins: std::sync::Arc<BTreeMap<NodeId, crate::lens::DeviceOrigin>>,
-    pub parts: BTreeMap<String, PartScore>,
-    pub part_voice_modes: BTreeMap<String, VoiceMode>,
-    /// Span/section-keyed voice modes and vocal synthesis options per `part_id`.
-    pub part_section_voice_modes: BTreeMap<String, Vec<SectionVoiceMode>>,
+    pub parts: CompiledParts,
     /// Per-device vocal synthesis options extracted from `vocal.synth(...)` calls.
     pub device_vocal_opts: BTreeMap<NodeId, VocalSynthOptions>,
-    pub part_performance: BTreeMap<String, PartPerformanceData>,
     pub check_assertions: Vec<CheckAssertionResult>,
     /// Non-fatal diagnostics; the workspace is still renderable.
     pub warnings: Vec<Diagnostic>,
     pub patches: BTreeMap<String, CompiledPatch>,
     pub assets: BTreeMap<String, String>,
-    pub sources: BTreeMap<PathBuf, String>,
 }
 
 impl CompiledWorkspace {
+    /// Replace an editor buffer without mutating any published snapshot.
+    /// Call `CompileSession::compile_snapshot` to evaluate the new text.
+    pub fn set_source(&mut self, path: PathBuf, text: String) {
+        std::sync::Arc::make_mut(&mut self.source)
+            .files
+            .insert(path, text.into());
+    }
+
     /// Returns the active section-scoped voice mode & vocal synthesis options for
     /// `part_id` at `tick`, if any section entry covers `tick`.
     pub fn section_voice_mode_at(
@@ -157,18 +175,21 @@ impl CompiledWorkspace {
         part_id: &str,
         tick: ScoreTick,
     ) -> Option<&SectionVoiceMode> {
-        self.part_section_voice_modes.get(part_id).and_then(|list| {
-            list.iter()
-                .rev()
-                .find(|entry| tick >= entry.span.start && tick < entry.span.end)
-        })
+        self.parts
+            .get(part_id)
+            .map(|p| &p.section_voices)
+            .and_then(|list| {
+                list.iter()
+                    .rev()
+                    .find(|entry| tick >= entry.span.start && tick < entry.span.end)
+            })
     }
 
     /// Returns distinct non-empty vocal voice identifiers declared across sections
     /// of `part_id` in chronological order.
     pub fn distinct_vocal_voices(&self, part_id: &str) -> Vec<String> {
         let mut voices = Vec::new();
-        if let Some(entries) = self.part_section_voice_modes.get(part_id) {
+        if let Some(entries) = self.parts.get(part_id).map(|p| &p.section_voices) {
             for entry in entries {
                 if let VoiceMode::Vocal { voice, .. } = &entry.voice_mode
                     && !voice.is_empty()
@@ -179,7 +200,8 @@ impl CompiledWorkspace {
             }
         }
         if voices.is_empty()
-            && let Some(VoiceMode::Vocal { voice, .. }) = self.part_voice_modes.get(part_id)
+            && let Some(VoiceMode::Vocal { voice, .. }) =
+                self.parts.get(part_id).map(|p| &p.voice_mode)
             && !voice.is_empty()
         {
             voices.push(voice.clone());
@@ -251,7 +273,7 @@ struct LoadContext {
 struct LoadedTarget {
     root_dir: PathBuf,
     loaded_files: Vec<PathBuf>,
-    sources: BTreeMap<PathBuf, String>,
+    sources: SourceFiles,
     import_map: BTreeMap<(PathBuf, String), PathBuf>,
     context: LoadContext,
 }
@@ -585,8 +607,16 @@ pub(crate) fn compile_source_str_with(
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     let mut sources = BTreeMap::new();
-    sources.insert(pb.clone(), src.to_owned());
-    compile_loaded_sources_with(root_dir, pb.clone(), vec![pb], sources, memo)
+    sources.insert(pb.clone(), src.into());
+    compile_loaded_sources_with_imports(
+        root_dir,
+        pb.clone(),
+        vec![pb],
+        sources,
+        BTreeMap::new(),
+        LoadContext::default(),
+        memo,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -599,7 +629,7 @@ fn load_file_recursive(
     visited: &mut BTreeSet<PathBuf>,
     import_stack: &mut Vec<PathBuf>,
     loaded_files: &mut Vec<PathBuf>,
-    sources: &mut BTreeMap<PathBuf, String>,
+    sources: &mut SourceFiles,
     import_map: &mut BTreeMap<(PathBuf, String), PathBuf>,
     context: &mut LoadContext,
     diagnostics: &mut Vec<Diagnostic>,
@@ -620,7 +650,7 @@ fn load_file_recursive(
     // free-variable scan even without a use, for their neighboring spine.
     if !is_imported && !src.contains("use") {
         loaded_files.push(path.to_path_buf());
-        sources.insert(path.to_path_buf(), src);
+        sources.insert(path.to_path_buf(), src.into());
         return;
     }
     let parsed = costs.parse_source(&path.to_string_lossy(), &src);
@@ -744,7 +774,7 @@ fn load_file_recursive(
     import_stack.pop();
 
     loaded_files.push(path.to_path_buf());
-    sources.insert(path.to_path_buf(), src);
+    sources.insert(path.to_path_buf(), src.into());
 }
 
 /// `path` relative to the project root when it lies inside it.
@@ -1014,50 +1044,19 @@ pub(crate) fn resolve_import_with_env(
         .map(plain))
 }
 
-/// Compiles an in-memory source set (see [`crate::CompileSession::compile_sources`]) reading
+/// Compiles an in-memory source set (see [`crate::CompileSession::compile_snapshot`]) reading
 /// and filling `memo`.
-pub(crate) fn compile_loaded_sources_with(
-    root_dir: PathBuf,
-    target_path: PathBuf,
-    loaded_files: Vec<PathBuf>,
-    sources: BTreeMap<PathBuf, String>,
+pub(crate) fn compile_snapshot_with(
+    source: &SourceSnapshot,
     memo: &mut CompileMemo,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
-    let mut context = LoadContext::default();
-    let spine_path = root_dir.join("spine.mz");
-    let spine_canon = canonical_or_self(&spine_path);
-    let target_canon = canonical_or_self(&target_path);
-    let has_spine = loaded_files
-        .iter()
-        .any(|p| canonical_or_self(p) == spine_canon);
-    if !target_path.is_dir() && has_spine && target_canon != spine_canon {
-        let loaded_canons: BTreeSet<PathBuf> =
-            loaded_files.iter().map(|p| canonical_or_self(p)).collect();
-        if let Ok(entries) = std::fs::read_dir(&root_dir) {
-            let mut siblings: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_file()
-                        && p.extension().is_some_and(|e| e == "mz")
-                        && !loaded_canons.contains(&canonical_or_self(p))
-                })
-                .collect();
-            siblings.sort();
-            for sib in siblings {
-                if let Ok(src) = std::fs::read_to_string(&sib) {
-                    context.index_sibling(&sib, &parse(&sib.to_string_lossy(), &src));
-                }
-            }
-        }
-    }
     compile_loaded_sources_with_imports(
-        root_dir,
-        target_path,
-        loaded_files,
-        sources,
-        BTreeMap::new(),
-        context,
+        source.root_dir.clone(),
+        source.target_path.clone(),
+        source.loaded_files.clone(),
+        source.files.clone(),
+        source.import_map.clone(),
+        source.context.clone(),
         memo,
     )
 }
@@ -1079,7 +1078,7 @@ fn compile_loaded_sources_with_imports(
     root_dir: PathBuf,
     target_path: PathBuf,
     loaded_files: Vec<PathBuf>,
-    sources: BTreeMap<PathBuf, String>,
+    sources: SourceFiles,
     import_map: BTreeMap<(PathBuf, String), PathBuf>,
     context: LoadContext,
     memo: &mut CompileMemo,
@@ -1137,7 +1136,7 @@ fn compile_on_this_thread(
     root_dir: PathBuf,
     target_path: PathBuf,
     loaded_files: Vec<PathBuf>,
-    sources: BTreeMap<PathBuf, String>,
+    sources: SourceFiles,
     import_map: BTreeMap<(PathBuf, String), PathBuf>,
     context: LoadContext,
     memo: &mut CompileMemo,
@@ -3377,7 +3376,7 @@ fn compile_pass(
     root_dir: &Path,
     target_path: &Path,
     loaded_files: &[PathBuf],
-    sources: &BTreeMap<PathBuf, String>,
+    sources: &SourceFiles,
     import_map: &BTreeMap<(PathBuf, String), PathBuf>,
     context: &LoadContext,
     main_bars: Option<u32>,
@@ -3398,7 +3397,7 @@ fn compile_pass(
 
     let parse_before = query_db.parse_time();
     for path in loaded_files {
-        let src = sources.get(path).map(String::as_str).unwrap_or("");
+        let src = sources.get(path).map(AsRef::as_ref).unwrap_or("");
         query_db.set_source(path.to_string_lossy(), src);
     }
     for path in loaded_files {
@@ -3751,7 +3750,7 @@ fn compile_pass(
         mut parts,
         mut part_performance,
         mut part_voice_modes,
-        part_section_voice_modes,
+        mut part_section_voice_modes,
         part_order,
         missing_parts,
         written_end,
@@ -3949,8 +3948,23 @@ fn compile_pass(
         &mut eval,
         &mut diagnostics,
     );
+    let mut declarations = BTreeMap::<String, Vec<SourceLocation>>::new();
+    for (file, part) in &part_decls {
+        declarations
+            .entry(part.name.name.clone())
+            .or_default()
+            .push(SourceLocation {
+                file: file.clone(),
+                span: part.span,
+            });
+    }
+    let mut origins: BTreeMap<_, _> = declarations
+        .into_iter()
+        .map(|(name, spans)| (name, PartOrigin::Declared(spans)))
+        .collect();
     for kit in kit_parts {
         let id = kit.part.part_id.clone();
+        origins.insert(id.clone(), kit.origin);
         if let Some(perf) = kit.performance {
             part_performance.insert(id.clone(), perf);
         }
@@ -4067,29 +4081,43 @@ fn compile_pass(
         &topology,
         eval.current_bpm(),
     ));
+    let parts = parts
+        .into_iter()
+        .map(|(id, score)| {
+            let part = CompiledPart {
+                score,
+                performance: part_performance.remove(&id).unwrap_or_default(),
+                voice_mode: part_voice_modes.remove(&id).expect("lowered voice"),
+                section_voices: part_section_voice_modes.remove(&id).unwrap_or_default(),
+                origin: origins.remove(&id).expect("lowered part origin"),
+            };
+            (id, std::sync::Arc::new(part))
+        })
+        .collect();
     costs.routing += routing_start.elapsed();
     Ok(PassOutcome::Done(Box::new(CompiledWorkspace {
-        root_dir: root_dir.to_path_buf(),
-        target_path: target_path.to_path_buf(),
-        loaded_files: loaded_files.to_vec(),
-        membership: std::sync::Arc::new(membership::report(
-            target_path,
-            &module_inputs,
-            &library,
-            context,
-        )),
+        source: std::sync::Arc::new(SourceSnapshot {
+            root_dir: root_dir.to_path_buf(),
+            target_path: target_path.to_path_buf(),
+            loaded_files: loaded_files.to_vec(),
+            files: sources.clone(),
+            context: context.clone(),
+            import_map: import_map.clone(),
+            membership: std::sync::Arc::new(membership::report(
+                target_path,
+                &module_inputs,
+                &library,
+                context,
+            )),
+        }),
         device_origins,
-        topology,
+        topology: topology.into(),
         parts,
-        part_voice_modes,
-        part_section_voice_modes,
         device_vocal_opts,
-        part_performance,
         check_assertions,
         warnings: std::mem::take(&mut eval.warnings),
         patches,
         assets,
-        sources: sources.clone(),
     })))
 }
 

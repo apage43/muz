@@ -93,5 +93,5 @@ fn a_routing_id_nested_in_a_lyrics_expression_is_not_sung_as_text() {
         "let words = \"one two three four\"\n{}",
         vocal("words + \" five\"")
     ));
-    assert_eq!(ws.parts["vox"].syllables.len(), 5);
+    assert_eq!(ws.parts["vox"].score.syllables.len(), 5);
 }

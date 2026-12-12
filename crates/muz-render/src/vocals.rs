@@ -160,7 +160,7 @@ pub fn build_vocal_synth_request(
 }
 
 /// Builds per-voice-group [`VocalSynthRequest`] payloads for `part_id`, honoring
-/// piece-local `<ws.root_dir>/{vocals,voices}.json` before user global config.
+/// piece-local `<ws.source.root_dir>/{vocals,voices}.json` before user global config.
 pub fn build_vocal_synth_requests(
     ws: &CompiledWorkspace,
     part_id: &str,
@@ -169,9 +169,10 @@ pub fn build_vocal_synth_requests(
     sample_rate: u32,
     total_frames: u64,
 ) -> Result<Vec<VocalSynthRequest>> {
-    let perf = ws.part_performance.get(part_id);
+    let part = ws.parts.get(part_id);
+    let perf = part.map(|p| &p.performance);
     let dev_opts = dev.and_then(|d| ws.device_vocal_opts.get(&d.node_id));
-    let section_modes = ws.part_section_voice_modes.get(part_id);
+    let section_modes = part.map(|p| &p.section_voices);
     let has_section_modes = section_modes.is_some_and(|list| !list.is_empty());
     let unsectioned_part_vibrato = (!has_section_modes)
         .then(|| {
@@ -226,7 +227,7 @@ pub fn build_vocal_synth_requests(
                 _ => None,
             })
             .or_else(|| eff_opts.voice.as_deref().filter(|s| !s.is_empty()))
-            .or_else(|| match ws.part_voice_modes.get(part_id) {
+            .or_else(|| match part.map(|p| &p.voice_mode) {
                 Some(VoiceMode::Vocal { voice, .. }) if !voice.is_empty() => Some(voice.as_str()),
                 _ => None,
             })
@@ -254,10 +255,10 @@ pub fn build_vocal_synth_requests(
             }
         }
 
-        let voice_cfg = resolve_voice_config_for_piece(&voice_id, Some(&ws.root_dir))?;
+        let voice_cfg = resolve_voice_config_for_piece(&voice_id, Some(&ws.source.root_dir))?;
         let (prompt_wav, prompt_text) = match eff_opts.prompt_wav.as_deref() {
             Some(raw) => (
-                Some(expand_user_path(&ws.root_dir, raw)),
+                Some(expand_user_path(&ws.source.root_dir, raw)),
                 eff_opts.prompt_text.clone(),
             ),
             None => match voice_cfg.as_ref() {

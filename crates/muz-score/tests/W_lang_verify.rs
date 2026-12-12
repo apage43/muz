@@ -33,7 +33,7 @@ fn all_pass(ws: &CompiledWorkspace) {
 
 fn tones(ws: &CompiledWorkspace, part: &str) -> Vec<(f64, f64, f64, f32)> {
     let mut out = Vec::new();
-    for ScoreEvent::Voicing { at, dur, tones, .. } in &ws.parts[part].events {
+    for ScoreEvent::Voicing { at, dur, tones, .. } in &ws.parts[part].score.events {
         for t in tones {
             let PitchSpec::Midi(m) = t.pitch else {
                 panic!("unresolved pitch")
@@ -62,7 +62,7 @@ fn v_lyrics_names() {
     let ok_ws = ok(&format!(
         "{HEAD}form a:1\nlet words = \"la la\"\npart v : Vocal(voice = \"alto\", mode = Melody) {{\n score {{ | c4:h d4:h | }}\n lyrics words + \"\" }}\n"
     ));
-    assert_eq!(ok_ws.parts["v"].syllables.len(), 2);
+    assert_eq!(ok_ws.parts["v"].score.syllables.len(), 2);
     let d = errs(&format!(
         "{HEAD}form a:1\npart q {{ score {{ | c4:w | }} }}\npart v : Vocal(voice = \"alto\", mode = Melody) {{\n score {{ | c4:h d4:h | }}\n lyrics \"la \" + q }}\n"
     ));

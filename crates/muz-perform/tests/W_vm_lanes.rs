@@ -86,8 +86,8 @@ fn events(ws: &CompiledWorkspace, node: NodeId) -> Vec<(u64, GestureKind)> {
     for track in &ws.topology.tracks {
         if let (Some(part), Some(inst)) = (&track.part_id, track.instrument_node) {
             let performed = lower_part_performed(
-                &ws.parts[part],
-                ws.part_performance.get(part),
+                &ws.parts[part].score,
+                Some(&ws.parts[part].performance),
                 &ws.topology.spine,
             )
             .unwrap();
@@ -196,7 +196,7 @@ track u = w -> reed() -> master",
     // A step lane holds each value until the next breakpoint.
     assert!(w_air[0].waypoints.iter().all(|w| !w.2));
     // The block part's notes still start on beat 0: the lane takes no time.
-    let notes = &ws.parts["w"].events;
+    let notes = &ws.parts["w"].score.events;
     assert_eq!(notes.len(), 2);
 }
 

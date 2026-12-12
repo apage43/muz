@@ -36,8 +36,7 @@ fn compile(dir: &Path, src: &str) -> CompiledWorkspace {
 /// The piece with its insert replaced by the fake plugin `bundle_id`.
 fn with_fake_insert(ws: &mut CompiledWorkspace, bundle_id: &str) -> NodeId {
     let insert = ws.topology.tracks[0].insert_nodes[0];
-    let dev = ws
-        .topology
+    let dev = std::sync::Arc::make_mut(&mut ws.topology)
         .devices
         .iter_mut()
         .find(|d| d.node_id == insert)
@@ -353,7 +352,10 @@ fn a_part_that_cannot_be_performed_fails_unless_the_caller_skips_it() {
     );
     let mut ws = compile(dir.path(), &src);
     // A chord degree in a piece without harmony cannot be performed.
-    for ev in &mut ws.parts.get_mut("bass").unwrap().events {
+    for ev in &mut std::sync::Arc::make_mut(ws.parts.get_mut("bass").unwrap())
+        .score
+        .events
+    {
         let muz_score::ScoreEvent::Voicing { tones, .. } = ev;
         for tone in tones {
             tone.pitch = muz_score::PitchSpec::ChordDegree {

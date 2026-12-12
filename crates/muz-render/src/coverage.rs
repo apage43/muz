@@ -197,8 +197,8 @@ pub fn instrument_coverage(
                 .find(|d| d.node_id == node)
                 .and_then(string_target_for_device);
             let performed = lower_part_performed_for(
-                part,
-                ws.part_performance.get(&part.part_id),
+                &part.score,
+                Some(&part.performance),
                 &topology.spine,
                 string_target,
             )
@@ -225,7 +225,7 @@ pub(crate) fn coverage(
         ) else {
             continue;
         };
-        let resolved = muz_score::resolve_device_paths(dev, &ws.root_dir);
+        let resolved = muz_score::resolve_device_paths(dev, &ws.source.root_dir);
         let Ok(profile) = instrument_profile(&resolved) else {
             continue;
         };

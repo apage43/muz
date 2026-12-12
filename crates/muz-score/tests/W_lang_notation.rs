@@ -17,6 +17,7 @@ fn ok(src: &str) -> CompiledWorkspace {
 /// MIDI pitches of every tone of a part, in order.
 fn pitches(ws: &CompiledWorkspace, part: &str) -> Vec<f64> {
     ws.parts[part]
+        .score
         .events
         .iter()
         .flat_map(|ScoreEvent::Voicing { tones, .. }| {
@@ -94,7 +95,7 @@ fn a_mapped_degree_note_with_its_pitch_unchanged_still_follows_the_chord() {
     assert_eq!(pitches(&ws, "x"), vec![69.0, 72.0, 67.0, 71.0]);
     // A pitch the function changed is that pitch: C#4, not a degree over Am.
     assert_eq!(pitches(&ws, "y"), vec![61.0]);
-    let ScoreEvent::Voicing { tones, .. } = &ws.parts["x"].events[0];
+    let ScoreEvent::Voicing { tones, .. } = &ws.parts["x"].score.events[0];
     assert_eq!(tones[0].velocity, 0.5);
 }
 

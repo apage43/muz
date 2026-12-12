@@ -200,6 +200,7 @@ fn from_notes_separates_inherited_template_groups_with_different_durations() {
     );
     assert!(ws.check_assertions.iter().all(|c| c.passed));
     let mut durs: Vec<i64> = ws.parts["p"]
+        .score
         .events
         .iter()
         .map(|ev| match ev {
@@ -232,6 +233,7 @@ fn from_notes_clip_option_trims_and_drops_notes_past_span_without_e0365() {
     );
     assert!(ws.check_assertions.iter().all(|c| c.passed));
     let ends: Vec<ScoreTick> = ws.parts["p"]
+        .score
         .events
         .iter()
         .map(|ev| match ev {

@@ -21,8 +21,8 @@ fn compile(src: &str) -> CompiledWorkspace {
 
 fn perform(ws: &CompiledWorkspace, part: &str) -> PerformedPart {
     lower_part_performed(
-        &ws.parts[part],
-        ws.part_performance.get(part),
+        &ws.parts[part].score,
+        Some(&ws.parts[part].performance),
         &ws.topology.spine,
     )
     .unwrap()
@@ -262,7 +262,7 @@ fn a_with_clause_reaches_only_its_own_declaration_once_per_occurrence() {
     let ws = compile(
         "piece scope\nmeter 4/4\ntempo 120bpm\nform a:1 b:1 a:1\npart lead in a : Poly {\n  score { | c4:q d4:q e4:q f4:q | }\n  with displace(10ms), roll(2)\n}\npart lead in b : Poly {\n  score { | g4:q a4:q b4:q c5:q | }\n}\n",
     );
-    let perf = &ws.part_performance["lead"];
+    let perf = &ws.parts["lead"].performance;
     assert!(perf.modifiers.is_empty());
     assert_eq!(perf.scopes.len(), 2, "one scope per occurrence of `a`");
     for scope in &perf.scopes {
@@ -299,9 +299,7 @@ fn the_shipped_band_example_humanizes_each_section_by_its_own_amount() {
     let spine = &ws.topology.spine;
     let mut checked = 0;
     for (part_id, score) in &ws.parts {
-        let Some(perf) = ws.part_performance.get(part_id) else {
-            continue;
-        };
+        let perf = &score.performance;
         let widest = perf
             .all_modifiers()
             .filter_map(|m| match m {
@@ -312,7 +310,7 @@ fn the_shipped_band_example_humanizes_each_section_by_its_own_amount() {
         if widest == 0.0 || perf.all_modifiers().count() != perf.scopes.len() {
             continue;
         }
-        let part = lower_part_performed(score, Some(perf), spine).unwrap();
+        let part = lower_part_performed(&score.score, Some(perf), spine).unwrap();
         for t in &part.tones {
             let nominal = spine.ticks_to_seconds(t.tick_span.start).0;
             assert!(

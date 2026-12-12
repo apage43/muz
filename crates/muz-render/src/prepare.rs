@@ -417,8 +417,8 @@ impl PreparedRender {
                     .find(|d| d.node_id == node)
                     .and_then(string_target_for_device);
                 match lower_part_performed_for(
-                    part,
-                    ws.part_performance.get(part_id),
+                    &part.score,
+                    Some(&part.performance),
                     &topology.spine,
                     string_target,
                 ) {
@@ -466,7 +466,7 @@ impl PreparedRender {
         // External plugins load first so their parameter tables exist before
         // automation targets on them are resolved.
         for dev in &topology.devices {
-            let resolved = muz_score::resolve_device_paths(dev, &ws.root_dir);
+            let resolved = muz_score::resolve_device_paths(dev, &ws.source.root_dir);
             if resolved.is_external_plugin() {
                 plugin_labels.insert(dev.node_id, plugin_reference_label(&resolved).to_owned());
                 let supplied = options.plugin_loader.and_then(|load| load(&resolved));
@@ -602,7 +602,7 @@ impl PreparedRender {
                     || ws
                         .parts
                         .get(part_id)
-                        .is_some_and(|p| !p.syllables.is_empty());
+                        .is_some_and(|p| !p.score.syllables.is_empty());
                 let requests = build_vocal_synth_requests(
                     ws,
                     part_id,
@@ -619,7 +619,7 @@ impl PreparedRender {
                     match requests.and_then(|requests| {
                         preview_vocal_part(
                             part_id,
-                            Some(&ws.root_dir),
+                            Some(&ws.source.root_dir),
                             &requests,
                             vocal_total_frames,
                             rate,
@@ -637,7 +637,7 @@ impl PreparedRender {
                 } else {
                     let (output, vocal_warnings) = synthesize_vocal_part(
                         part_id,
-                        Some(&ws.root_dir),
+                        Some(&ws.source.root_dir),
                         &requests?,
                         has_lyrics,
                         &options.vocals,

@@ -287,8 +287,8 @@ pub fn synthesize_workspace_vocals_offline(
         let Some(part) = ws.parts.get(part_id) else {
             continue;
         };
-        let perf = ws.part_performance.get(part_id);
-        let performed = lower_part_performed(part, perf, &topo.spine)
+        let perf = Some(&part.performance);
+        let performed = lower_part_performed(&part.score, perf, &topo.spine)
             .map_err(|e| anyhow::anyhow!("vocal lower failed for `{part_id}`: {e}"))?;
         let reqs = build_vocal_synth_requests(
             ws,
@@ -299,7 +299,7 @@ pub fn synthesize_workspace_vocals_offline(
             total_frames,
         )?;
         let has_lyrics = performed.tones.iter().any(|t| !t.lyric.trim().is_empty())
-            || !part.syllables.is_empty();
+            || !part.score.syllables.is_empty();
         let policy = VocalPolicy {
             fresh,
             fallback: VocalFallback::Error,
@@ -307,7 +307,7 @@ pub fn synthesize_workspace_vocals_offline(
         };
         let (_, warnings) = synthesize_vocal_part(
             part_id,
-            Some(&ws.root_dir),
+            Some(&ws.source.root_dir),
             &reqs,
             has_lyrics,
             &policy,
@@ -462,7 +462,7 @@ pub(crate) fn render_desk_audio(
 pub fn first_sounding_tick(ws: &CompiledWorkspace) -> ScoreTick {
     let mut earliest: Option<ScoreTick> = None;
     for part in ws.parts.values() {
-        for ev in &part.events {
+        for ev in &part.score.events {
             let ScoreEvent::Voicing { at, tones, .. } = ev;
             if !tones.is_empty() {
                 earliest = Some(match earliest {
@@ -3985,8 +3985,7 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
         // bounce: nothing stands in for it.
         let mut missing = ws.clone();
         let insert_id = missing.topology.tracks[0].insert_nodes[0];
-        let insert_dev = missing
-            .topology
+        let insert_dev = std::sync::Arc::make_mut(&mut missing.topology)
             .devices
             .iter_mut()
             .find(|d| d.node_id == insert_id)
@@ -4018,34 +4017,40 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
             .into_iter()
             .find(|s| s.type_id == "bus.stereo")
             .unwrap();
-        ws.topology.devices.push(DeviceInstanceSpec {
-            node_id: aux_id,
-            path: "aux_r".to_owned(),
-            spec: bus_spec,
-            param_values: vec![(ParamIdx(0), 0.0), (ParamIdx(1), 1.0)],
-            voice_mode: VoiceMode::Poly,
-            patch: None,
-            asset_path: None,
-            plugin_bundle_id: None,
-            extra: None,
-        });
-        ws.topology.buses.push(BusBinding {
-            bus_id: "aux_r".to_owned(),
-            node_id: aux_id,
-            insert_nodes: Vec::new(),
-            output_bus: Some("master".to_owned()),
-            gain_db: 0.0,
-            pan: 1.0,
-        });
-        ws.topology
+        std::sync::Arc::make_mut(&mut ws.topology)
+            .devices
+            .push(DeviceInstanceSpec {
+                node_id: aux_id,
+                path: "aux_r".to_owned(),
+                spec: bus_spec,
+                param_values: vec![(ParamIdx(0), 0.0), (ParamIdx(1), 1.0)],
+                voice_mode: VoiceMode::Poly,
+                patch: None,
+                asset_path: None,
+                plugin_bundle_id: None,
+                extra: None,
+            });
+        std::sync::Arc::make_mut(&mut ws.topology)
+            .buses
+            .push(BusBinding {
+                bus_id: "aux_r".to_owned(),
+                node_id: aux_id,
+                insert_nodes: Vec::new(),
+                output_bus: Some("master".to_owned()),
+                gain_db: 0.0,
+                pan: 1.0,
+            });
+        std::sync::Arc::make_mut(&mut ws.topology)
             .edges
             .retain(|e| !(e.to == master_id && !e.is_sidechain));
-        ws.topology.edges.push(AudioEdge {
-            from: aux_id,
-            to: master_id,
-            gain_db: 0.0,
-            is_sidechain: false,
-        });
+        std::sync::Arc::make_mut(&mut ws.topology)
+            .edges
+            .push(AudioEdge {
+                from: aux_id,
+                to: master_id,
+                gain_db: 0.0,
+                is_sidechain: false,
+            });
         let track = &ws.topology.tracks[0];
         let track_out = track
             .insert_nodes
@@ -4053,12 +4058,14 @@ track vocal = lead_vox -> vocal.synth() -> [hp(110Hz)] -> master @ -2.0dB
             .copied()
             .or(track.instrument_node)
             .unwrap();
-        ws.topology.edges.push(AudioEdge {
-            from: track_out,
-            to: aux_id,
-            gain_db: 0.0,
-            is_sidechain: false,
-        });
+        std::sync::Arc::make_mut(&mut ws.topology)
+            .edges
+            .push(AudioEdge {
+                from: track_out,
+                to: aux_id,
+                gain_db: 0.0,
+                is_sidechain: false,
+            });
 
         let span = ws.topology.spine.sections[0].span;
         let clip = render_workspace_span_clip("vocal_test", &ws, span, DEFAULT_SAMPLE_RATE)
@@ -4418,8 +4425,8 @@ track vocal = lead_vox -> vocal.synth(
             .iter()
             .find(|d| Some(d.node_id) == tr.instrument_node)
             .unwrap();
-        let part = &ws.parts["lead_vox"];
-        let perf = ws.part_performance.get("lead_vox");
+        let part = &ws.parts["lead_vox"].score;
+        let perf = ws.parts.get("lead_vox").map(|p| &p.performance);
         let performed = lower_part_performed(part, perf, &topo.spine).unwrap();
 
         let reqs = build_vocal_synth_requests_for_track(
@@ -4486,8 +4493,8 @@ track vocal = lead_vox -> vocal.synth(vibrato_rate = 5.0Hz) -> master
             .iter()
             .find(|d| Some(d.node_id) == tr.instrument_node)
             .unwrap();
-        let part = &ws.parts["lead_vox"];
-        let perf = ws.part_performance.get("lead_vox");
+        let part = &ws.parts["lead_vox"].score;
+        let perf = ws.parts.get("lead_vox").map(|p| &p.performance);
         let performed = lower_part_performed(part, perf, &topo.spine).unwrap();
 
         let reqs = build_vocal_synth_requests_for_track(

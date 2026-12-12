@@ -101,6 +101,7 @@ pub(crate) fn score_edit(root: &Path, target: &str, track: usize, pitch: i16) ->
     let start = section.span.start.0;
     let bar = CANONICAL_PPQ * 4;
     let hash = ws.parts[&part]
+        .score
         .events
         .iter()
         .find(|e| matches!(e, muz_score::ScoreEvent::Voicing { at, .. } if at.0 == start))

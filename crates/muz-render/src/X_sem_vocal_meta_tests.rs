@@ -14,8 +14,8 @@ fn compile(dir: &Path, src: &str) -> CompiledWorkspace {
 fn requests(ws: &CompiledWorkspace, part: &str) -> Vec<muz_proto::VocalSynthRequest> {
     let topo = ensure_renderable_topology(ws);
     let performed = muz_perform::lower_part_performed(
-        &ws.parts[part],
-        ws.part_performance.get(part),
+        &ws.parts[part].score,
+        Some(&ws.parts[part].performance),
         &topo.spine,
     )
     .unwrap();

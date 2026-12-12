@@ -1297,7 +1297,7 @@ impl CollaborationStore {
                 file: rel.to_owned(),
                 diagnostics,
             })?;
-        for (path, src) in &ws.sources {
+        for (path, src) in &ws.source.files {
             let key = membership::file_key(&self.root, path)?;
             if let Some((_, expected)) = files.iter().find(|(file, _)| *file == key) {
                 ensure!(
@@ -1340,6 +1340,7 @@ impl CollaborationStore {
         for (rel, text) in edits {
             let abs = self.root.join(rel);
             if let Some(key) = ws
+                .source
                 .loaded_files
                 .iter()
                 .find(|p| muz_score::lens::same_file(p, &abs))
@@ -1502,7 +1503,8 @@ impl CollaborationStore {
                             return false;
                         }
                         let abs = self.root.join(p);
-                        ws.loaded_files
+                        ws.source
+                            .loaded_files
                             .iter()
                             .any(|l| muz_score::lens::same_file(l, &abs))
                     })

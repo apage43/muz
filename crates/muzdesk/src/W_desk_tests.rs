@@ -134,7 +134,7 @@ fn W_desk_apply_runs_on_the_worker_while_the_ui_thread_returns_at_once() {
     assert_ne!(std::fs::read_to_string(&piece).unwrap(), PIECE);
     // The recompiled source came back by message and is what the desk now shows.
     assert_eq!(
-        st.workspace.sources.values().next().map(String::as_str),
+        st.workspace.source.files.values().next().map(AsRef::as_ref),
         Some(std::fs::read_to_string(&piece).unwrap().as_str())
     );
     for (si, pi, value) in wanted {
@@ -267,7 +267,7 @@ fn W_desk_an_apply_elsewhere_reported_by_the_scanner_refreshes_source_values() {
     assert!(st.changes.is_empty());
     assert!((st.strips[si].params[pi].default_value - applied_value).abs() < 1e-2);
     assert_eq!(
-        st.workspace.sources.values().next().map(String::as_str),
+        st.workspace.source.files.values().next().map(AsRef::as_ref),
         Some(std::fs::read_to_string(&piece).unwrap().as_str()),
         "auto-follow loads the applied source"
     );
@@ -295,7 +295,7 @@ fn W_desk_without_auto_follow_an_outside_apply_refreshes_only_the_source_values(
     let tmp = tempfile::tempdir().unwrap();
     let (mut st, _) = open_threaded(tmp.path());
     st.auto_follow = false;
-    let shown_source = st.workspace.sources.clone();
+    let shown_source = st.workspace.source.files.clone();
     let (si, pi) = knob(&st, "bass_trk.comp", "ratio");
     st.set_strip_param_norm(si, pi, 0.9, true);
     assert!(st.wait_for_desk_worker(WAIT));
@@ -310,7 +310,7 @@ fn W_desk_without_auto_follow_an_outside_apply_refreshes_only_the_source_values(
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
     assert!((st.strips[si].params[pi].default_value - param(&staged).1).abs() < 1e-2);
     assert_eq!(
-        st.workspace.sources, shown_source,
+        st.workspace.source.files, shown_source,
         "still playing what it played"
     );
     assert!(
@@ -318,7 +318,7 @@ fn W_desk_without_auto_follow_an_outside_apply_refreshes_only_the_source_values(
         "the new source waits for Update"
     );
     st.apply_pending_workspace();
-    assert_ne!(st.workspace.sources, shown_source);
+    assert_ne!(st.workspace.source.files, shown_source);
 }
 
 #[test]

@@ -36,7 +36,10 @@ fn probe_workspace() -> CompiledWorkspace {
 /// no harmony, so those tones cannot be resolved to a pitch and the part fails to lower.
 fn workspace_with_unlowerable_bass() -> CompiledWorkspace {
     let mut ws = probe_workspace();
-    for ev in &mut ws.parts.get_mut("bass").expect("bass part").events {
+    for ev in &mut std::sync::Arc::make_mut(ws.parts.get_mut("bass").expect("bass part"))
+        .score
+        .events
+    {
         let ScoreEvent::Voicing { tones, .. } = ev;
         for tone in tones {
             tone.pitch = PitchSpec::ChordDegree {

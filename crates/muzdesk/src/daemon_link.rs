@@ -183,11 +183,10 @@ pub fn unattached_text(error: &AttachError) -> String {
 /// Whether `ws` is the piece as saved: every source file still has the text it was compiled
 /// from. Only then can a daemon worker, which compiles the files itself, render it.
 pub fn is_saved_piece(ws: &CompiledWorkspace) -> bool {
-    !ws.sources.is_empty()
-        && ws
-            .sources
-            .iter()
-            .all(|(path, text)| std::fs::read_to_string(path).is_ok_and(|disk| disk == *text))
+    !ws.source.files.is_empty()
+        && ws.source.files.iter().all(|(path, text)| {
+            std::fs::read_to_string(path).is_ok_and(|disk| disk == text.as_ref())
+        })
 }
 
 /// An offline desk render in a daemon worker: the A/B, freeze and Render & Play renders, with

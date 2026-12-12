@@ -156,7 +156,7 @@ fn played(src: &str, o: &ScoreOverrideOp) -> (String, Vec<(i64, i64, i32, i64)>)
         out.updated_source
     );
     let mut raw = Vec::new();
-    for ev in &w2.parts["lead"].events {
+    for ev in &w2.parts["lead"].score.events {
         let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
         if *at < o.span.start || *at >= o.span.end {
             continue;

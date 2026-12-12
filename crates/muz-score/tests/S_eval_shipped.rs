@@ -153,7 +153,7 @@ fn std_functions_built_on_group_by_work() {
     };
     assert_eq!(ws.check_assertions.len(), 5);
     // A pedal lift and catch on each of the two chord changes, then the final lift.
-    assert_eq!(ws.part_performance["p"].gestures.len(), 5);
+    assert_eq!(ws.parts["p"].performance.gestures.len(), 5);
 }
 
 /// A sample argument for a required parameter, from its type annotation or,
@@ -297,7 +297,8 @@ fn every_std_and_packs_module_imports() {
             .expect("write probe piece");
             match compile_target(&piece) {
                 Ok(ws) => assert!(
-                    ws.loaded_files
+                    ws.source
+                        .loaded_files
                         .iter()
                         .any(|f| f.ends_with(format!("{library}/{name}"))),
                     "{library}/{name} was not loaded"

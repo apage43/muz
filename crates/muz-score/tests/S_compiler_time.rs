@@ -38,6 +38,7 @@ fn beats(t: ScoreTick) -> f64 {
 /// (onset in beats, MIDI pitches) of every voicing of a part.
 fn notes(ws: &CompiledWorkspace, part: &str) -> Vec<(f64, Vec<i32>)> {
     ws.parts[part]
+        .score
         .events
         .iter()
         .map(|ScoreEvent::Voicing { at, tones, .. }| {
@@ -72,7 +73,7 @@ fn sections(ws: &CompiledWorkspace) -> Vec<(String, f64, f64)> {
 fn a_spine_with_part_local_meter_and_harmony_serialises_to_json() {
     let ws = ok("piece p\nform a:2\nharmony a = | C | G |\n\
          part poly in a : Poly { meter 5/8\n harmony | Am | F |\n score { | c4:q. e4:q | d4:q. f4:q | } }\n");
-    let json = serde_json::to_value(&ws.topology).expect("topology serialises");
+    let json = serde_json::to_value(ws.topology.as_ref()).expect("topology serialises");
     let overrides = &json["spine"]["part_overrides"];
     assert_eq!(overrides[0]["section"], "a#1");
     assert_eq!(overrides[0]["part"], "poly");
@@ -86,7 +87,7 @@ fn the_shipped_multi_file_example_serialises_to_json() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/polyrhythm_etude");
     let ws = compile_target(&root).unwrap_or_else(|d| panic!("{d:#?}"));
     assert!(!spine(&ws).part_overrides.is_empty());
-    serde_json::to_string(&ws.topology).expect("topology serialises");
+    serde_json::to_string(ws.topology.as_ref()).expect("topology serialises");
 }
 
 // ------------------------------------------------------------ tempo ramps
@@ -198,7 +199,7 @@ fn a_section_can_change_key() {
     );
     // Over E minor, ^2 is F in C major and F# in E minor.
     assert_eq!(notes(&ws, "lead"), [(0.0, vec![65]), (4.0, vec![66])]);
-    let json = serde_json::to_value(&ws.topology).unwrap();
+    let json = serde_json::to_value(ws.topology.as_ref()).unwrap();
     assert_eq!(json["spine"]["section_keys"]["b#1"]["root"], "E");
 }
 
@@ -275,6 +276,7 @@ fn an_override_without_lyrics_takes_the_old_words_with_it() {
          override a / vox [bars 2..3] {{ score {{ | g5:w | }} }}\n"
     ));
     let sung: Vec<(f64, &str)> = ws.parts["vox"]
+        .score
         .syllables
         .iter()
         .map(|s| (beats(s.span.start), s.text.as_str()))
@@ -306,7 +308,7 @@ fn a_word_of_several_syllables_on_one_note_keeps_its_vowels_out_of_the_coda() {
     let ws = ok(&format!(
         "{VOX}part vox : Vocal(voice = \"alto\", mode = Melody) {{\n score {{ | c5:w | d5:w | }}\n lyrics \"rhythm | go\" }}\n"
     ));
-    let s = &ws.parts["vox"].syllables[0];
+    let s = &ws.parts["vox"].score.syllables[0];
     assert_eq!(s.nucleus_vowel, "IH1");
     assert!(s.coda_consonants.is_empty(), "{:?}", s.coda_consonants);
     assert_eq!(s.following.len(), 1);
@@ -376,6 +378,7 @@ fn notes_drums_and_lyrics_follow_the_bar_table() {
     assert_eq!(onsets("lead"), [8.0, 12.0, 16.0, 19.0]);
     assert_eq!(onsets("kit"), [8.0, 12.0, 16.0, 19.0]);
     let sung: Vec<f64> = ws.parts["lead"]
+        .score
         .syllables
         .iter()
         .map(|s| beats(s.span.start))

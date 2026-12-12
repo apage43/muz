@@ -21,8 +21,8 @@ fn compile(src: &str) -> CompiledWorkspace {
 fn perform(src: &str) -> PerformedPart {
     let ws = compile(src);
     lower_part_performed(
-        &ws.parts["lead"],
-        ws.part_performance.get("lead"),
+        &ws.parts["lead"].score,
+        Some(&ws.parts["lead"].performance),
         &ws.topology.spine,
     )
     .unwrap_or_else(|e| panic!("{e}"))
@@ -157,7 +157,7 @@ fn X_perform_an_onset_that_runs_away_is_an_error_at_the_modifier() {
 #[test]
 fn X_perform_a_non_finite_onset_from_a_program_is_refused() {
     let ws = compile(&lead("| c4:q d4:q e4:q f4:q |", "humanize(0ms, 0)"));
-    let mut tones = muz_perform::lower_part(&ws.parts["lead"], &ws.topology.spine).unwrap();
+    let mut tones = muz_perform::lower_part(&ws.parts["lead"].score, &ws.topology.spine).unwrap();
     let program = PerformProgram::new(vec![builtin::displace(f64::INFINITY)], Vec::new());
     let err = program
         .execute(

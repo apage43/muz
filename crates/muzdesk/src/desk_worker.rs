@@ -49,7 +49,7 @@ pub type SourceValues = BTreeMap<ControlKey, f32>;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SourceStamp {
     /// Text of every loaded source file, by the path it was loaded from.
-    pub files: BTreeMap<PathBuf, String>,
+    pub files: muz_score::SourceFiles,
     pub values: SourceValues,
 }
 
@@ -388,7 +388,9 @@ impl DeskWorkerCore {
             .filter(|(path, _)| {
                 path.starts_with(root) || canon.as_deref().is_some_and(|c| path.starts_with(c))
             })
-            .all(|(path, text)| std::fs::read_to_string(path).is_ok_and(|disk| disk == *text))
+            .all(|(path, text)| {
+                std::fs::read_to_string(path).is_ok_and(|disk| disk == text.as_ref())
+            })
     }
 
     /// Compile the project's target and make it the shown source.

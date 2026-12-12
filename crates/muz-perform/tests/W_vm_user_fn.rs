@@ -14,8 +14,8 @@ fn compile(src: &str) -> CompiledWorkspace {
 
 fn perform(ws: &CompiledWorkspace, part: &str) -> Result<PerformedPart, PerformError> {
     lower_part_performed(
-        &ws.parts[part],
-        ws.part_performance.get(part),
+        &ws.parts[part].score,
+        Some(&ws.parts[part].performance),
         &ws.topology.spine,
     )
 }
@@ -59,7 +59,7 @@ fn W_vm_a_pure_function_accents_downbeats() {
     let defs = "fn accent(n) {\n  let scale = if n.in_bar == 0beats { 1.25 } else { 0.5 }\n  { velocity: clamp(n.velocity * scale, 0.0, 1.0) }\n}";
     let ws = compile(&lead(defs, "accent"));
     assert!(matches!(
-        ws.part_performance["lead"].scopes[0].modifiers[..],
+        ws.parts["lead"].performance.scopes[0].modifiers[..],
         [PerformModifier::Function(_)]
     ));
     let unaccented =

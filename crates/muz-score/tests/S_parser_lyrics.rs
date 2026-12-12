@@ -9,6 +9,7 @@ fn syllable_texts(body: &str) -> Vec<String> {
     let src = format!("{HEAD}{body}");
     let ws = compile_source_str("lyric_expr.mz", &src).expect("compiles");
     ws.parts["vox"]
+        .score
         .syllables
         .iter()
         .map(|s| s.text.clone())

@@ -679,7 +679,7 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
             move |st: &DeskState, row_i| {
                 let line = active_path
                     .as_ref()
-                    .and_then(|p| st.workspace.sources.get(p))
+                    .and_then(|p| st.workspace.source.files.get(p))
                     .and_then(|src| src.lines().nth(row_i))
                     .unwrap_or("");
                 let line_1based = row_i + 1;
