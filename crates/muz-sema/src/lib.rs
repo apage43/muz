@@ -616,14 +616,14 @@ patch trig_test(angle: Scalar = 0.0) : Fx {
 }
 
 patch lfo_sine_test() : Fx {
-  let l = lfo.sync(0.5)
-  let r = lfo.sync(0.5, wave = "sine", phase = 0.25)
+  let l = lfo.sync(2beats)
+  let r = lfo.sync(period = 1920000ticks, wave = "sine", phase = 0.25)
   out stereo(l, r)
 }
 
 patch lfo_tri_test() : Fx {
-  let l = lfo.sync(1.0, wave = "triangle")
-  let r = lfo.sync(1.0, wave = "saw")
+  let l = lfo.sync(1beats, wave = "triangle")
+  let r = lfo.sync(1beats, wave = "saw")
   out stereo(l, r)
 }
 "#;
@@ -653,6 +653,10 @@ patch lfo_tri_test() : Fx {
                         PatchOp::Add(a, b) => regs[*a as usize] + regs[*b as usize],
                         PatchOp::Sub(a, b) => regs[*a as usize] - regs[*b as usize],
                         PatchOp::Mul(a, b) => regs[*a as usize] * regs[*b as usize],
+                        PatchOp::Div(a, b) => regs[*a as usize] / regs[*b as usize],
+                        PatchOp::Clamp { src, min, max } => {
+                            regs[*src as usize].clamp(regs[*min as usize], regs[*max as usize])
+                        }
                         PatchOp::Abs(a) => regs[*a as usize].abs(),
                         PatchOp::Osc {
                             waveform,
@@ -708,7 +712,7 @@ patch lfo_tri_test() : Fx {
             );
         }
 
-        // 2. Verify `lfo.sync(0.5)` completes 1 cycle every 2 beats (sin(2*pi*(0.5*beats)))
+        // 2. Verify `lfo.sync(2beats)` completes 1 cycle every 2 beats (sin(2*pi*(0.5*beats)))
         let lfo_sine = &analysis.patches["lfo_sine_test"].program;
         for &(beats, exp_l, exp_r) in &[
             (0.0_f32, 0.0_f32, 1.0_f32),
@@ -728,7 +732,7 @@ patch lfo_tri_test() : Fx {
             );
         }
 
-        // 3. Verify `lfo.sync(1.0, wave = "triangle")` and `wave = "saw"` produce exact waveforms
+        // 3. Verify `lfo.sync(1beats, wave = "triangle")` and `wave = "saw"` produce exact waveforms
         let lfo_tri = &analysis.patches["lfo_tri_test"].program;
         for &(beats, exp_tri, exp_saw) in &[
             (0.0_f32, 0.0_f32, -1.0_f32),

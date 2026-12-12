@@ -18,11 +18,6 @@ Record language, type-system, standard-library, or engine friction encountered w
 
 ## Active Friction Log
 
-### Tempo-synced patch LFO requires an untyped beat count
-
-- **Reproduction:** A patch node using `lfo.sync(1.75beats, wave = "sine", phase = 0.23)` fails with `E0201`. The `rate_beats` name and other beat-synced device parameters suggest a typed duration.
-- **Workaround:** Write `lfo.sync(1.75, wave = "sine", phase = 0.23)` for a 1.75-beat cycle. Document this parameter's unit convention or accept typed beats alongside plain counts.
-
 ### Checkpoint fallback warning is difficult to trace in a large routing graph
 
 An exact section render and the headless desk engine check on a multi-bus score both report `W0366` with a numeric node ID and `UnsupportedByKernel`. The section is correct after rendering from the beginning. The diagnostic gives no track, bus, device name or source span to identify which processor prevents checkpoint reuse. Including that ownership information would make it possible to isolate the unsupported device during an audition.

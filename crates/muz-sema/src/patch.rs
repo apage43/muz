@@ -997,6 +997,7 @@ impl StateContext {
 pub enum ArgDim {
     /// `Scalar`, `Ratio`, `Signal` or `Bool`.
     Dimless,
+    ScoreTime,
     Hz,
     Seconds,
     Bool,
@@ -1021,6 +1022,7 @@ impl ArgDim {
         }
         match self {
             Self::Dimless => dimless,
+            Self::ScoreTime => d == D::ScoreTick,
             Self::Hz => d == D::Hz,
             Self::Seconds => d == D::Seconds,
             Self::Bool => d == D::Bool,
@@ -1044,6 +1046,7 @@ impl ArgDim {
 
     fn default_dim(self) -> DimType {
         match self {
+            Self::ScoreTime => DimType::ScoreTick,
             Self::Hz => DimType::Hz,
             Self::Seconds => DimType::Seconds,
             Self::Bool => DimType::Bool,
@@ -1058,6 +1061,7 @@ impl fmt::Display for ArgDim {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
             Self::Dimless => "a dimensionless value",
+            Self::ScoreTime => "a period in beats or ticks",
             Self::Hz => "`Hz`",
             Self::Seconds => "a time (`s`/`ms`)",
             Self::Bool => "`Bool`",
@@ -1425,7 +1429,15 @@ op_sig!(
 op_sig!(
     LFO_SYNC,
     [
-        aliased(opt("rate_beats", SIG_DIMLESS, 1.0), "rate"),
+        within(
+            opt(
+                "period",
+                ArgKind::Signal(ArgDim::ScoreTime),
+                muz_types::CANONICAL_PPQ as f64
+            ),
+            1.,
+            f64::INFINITY
+        ),
         aliased(
             opt("wave", ArgKind::Choice(ChoiceSet::Waveform), 0.0),
             "waveform"
@@ -3046,12 +3058,23 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "lfo.sync" => {
-                let (rate_beats, _) = self.sig_arg(path, sig, &b, 0, c);
+                let (period, _) = self.sig_arg(path, sig, &b, 0, c);
                 let waveform = self.choice_arg(path, sig, &b, 1);
                 let (phase_off, _) = self.sig_arg(path, sig, &b, 2, c);
                 let beats = self.push_op(PatchOp::SongBeats);
-                let prod = self.push_op(PatchOp::Mul(beats, rate_beats));
-                let total_phase = self.push_op(PatchOp::Add(prod, phase_off));
+                // Patch score-time signals are stored in ticks. Protect an
+                // automated period at zero just as the literal range does.
+                let min = self.push_op(PatchOp::Const(1.0));
+                let max = self.push_op(PatchOp::Const(f32::MAX));
+                let ticks = self.push_op(PatchOp::Clamp {
+                    src: period,
+                    min,
+                    max,
+                });
+                let ppq = self.push_op(PatchOp::Const(muz_types::CANONICAL_PPQ as f32));
+                let beats_per_cycle = self.push_op(PatchOp::Div(ticks, ppq));
+                let cycles = self.push_op(PatchOp::Div(beats, beats_per_cycle));
+                let total_phase = self.push_op(PatchOp::Add(cycles, phase_off));
                 let zero = self.push_op(PatchOp::Const(0.0));
                 let duty = self.push_op(PatchOp::Const(0.5));
                 if waveform == 3 {

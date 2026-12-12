@@ -173,8 +173,8 @@ fn duplicate_and_surplus_and_missing_arguments_are_errors() {
         "  node o = osc.saw(note.freq)\n  out stereo(filter.svf_lp(o, cutoff = 1kHz, cutoff = 2kHz))",
     );
     expect_one(&src, "E0233", "`cutoff`");
-    let src = wrap("  out stereo(lfo.sync(rate = 1, rate_beats = 2))");
-    expect_one(&src, "E0233", "`rate_beats`");
+    let src = wrap(r#"  out stereo(lfo.sync(wave = "sine", waveform = "triangle"))"#);
+    expect_one(&src, "E0233", "`wave`");
     let src = wrap("  out stereo(osc.sine(2Hz, 3, 4, 5))");
     expect_one(&src, "E0234", "at most 1 arguments, found 4");
     let src = wrap("  node o = osc.saw(note.freq)\n  out stereo(filter.svf_lp(o, 2kHz, 0.7, 9))");
@@ -239,7 +239,8 @@ fn every_dimensioned_argument_is_checked() {
         "  out stereo(osc.saw(note.freq * detune(30Hz)))",
         "  out stereo(osc.saw(note.freq) * keys_held(gap = 3Hz))",
         "  out stereo(exp2(cut))",
-        "  out stereo(osc.saw(note.freq) * lfo.sync(1beats))",
+        "  out stereo(osc.saw(note.freq) * lfo.sync(1s))",
+        "  out stereo(osc.saw(note.freq) * lfo.sync(1.75))",
     ] {
         let src = wrap(body);
         let ds = diags(&src);
@@ -268,7 +269,7 @@ fn enumerated_arguments_reject_unknown_values() {
     expect_one(&src, "E0237", "\"sinee\"");
     let src = wrap("  out stereo(osc(9, note.freq))");
     expect_one(&src, "E0237", "9");
-    let src = wrap("  out stereo(lfo.sync(1, wave = \"squiggle\"))");
+    let src = wrap("  out stereo(lfo.sync(1beats, wave = \"squiggle\"))");
     expect_one(&src, "E0237", "squiggle");
     let src = wrap(
         "  node s = shape(osc.saw(note.freq), [[-1, -1], [1, 1]], quality = \"fancy\")\n  out stereo(s)",
@@ -655,4 +656,11 @@ fn every_shipped_patch_compiles_without_diagnostics() {
         patches >= 33,
         "expected every shipped patch, found {patches}"
     );
+}
+
+#[test]
+fn synced_lfo_takes_a_positive_score_period() {
+    let src = wrap(r#"  out stereo(lfo.sync(1.75beats, wave = "sine", phase = 0.23))"#);
+    assert!(diags(&src).is_empty(), "{:?}", diags(&src));
+    expect_one(&wrap("  out stereo(lfo.sync(0beats))"), "E0246", "`period`");
 }

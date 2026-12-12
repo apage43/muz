@@ -41,6 +41,7 @@ fn unit(dim: ArgDim) -> &'static str {
         ArgDim::Dimless => "unitless",
         ArgDim::Hz => "Hz",
         ArgDim::Seconds => "seconds",
+        ArgDim::ScoreTime => "beats or ticks",
         ArgDim::Bool => "bool",
         ArgDim::DbOrDimless => "dB or number",
         ArgDim::CentsOrScalar => "interval or cents",
