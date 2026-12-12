@@ -104,6 +104,9 @@ impl DeskVocalTrack {
     }
 
     pub fn missing_count(&self) -> usize {
+        if !self.has_external_backend {
+            return 0;
+        }
         self.phrases.iter().filter(|p| !p.cached).count()
     }
 
@@ -112,13 +115,16 @@ impl DeskVocalTrack {
         if total == 0 {
             return "no phrases".to_owned();
         }
+        if !self.has_external_backend {
+            return self.backend_label.clone();
+        }
         let missing = self.missing_count();
         if missing == 0 {
-            format!("{total} phrase(s) ready")
+            format!("{total} cached")
         } else if missing == total {
-            format!("{missing} phrase(s) not synthesized")
+            format!("Built-in preview · {missing} uncached")
         } else {
-            format!("{}/{total} ready ({missing} pending)", total - missing)
+            format!("{} cached · {missing} preview", total - missing)
         }
     }
 }
@@ -203,7 +209,7 @@ pub fn extract_vocals(plan: &muz_perform::PerformancePlan<'_>) -> DeskVocals {
     let topo = plan.topology();
     let resolution = VocalBackend::resolve_for_piece(Some(&ws.source.root_dir));
     let (has_external_backend, backend_label) = match &resolution.backend {
-        VocalBackend::Builtin => (false, "Builtin formant".to_owned()),
+        VocalBackend::Builtin => (false, "Built-in formant".to_owned()),
         VocalBackend::Command { program, args, .. } => {
             let script_name = args
                 .iter()
@@ -353,7 +359,7 @@ pub fn extract_vocals(plan: &muz_perform::PerformancePlan<'_>) -> DeskVocals {
                         let hit = cache
                             .as_ref()
                             .is_some_and(|c| c.has_phrase_hit(&ph.request));
-                        let cached = if has_external_backend { hit } else { true };
+                        let cached = has_external_backend && hit;
                         phrases.push(DeskVocalPhrase {
                             start_tick,
                             end_tick,
@@ -394,7 +400,7 @@ pub fn extract_vocals(plan: &muz_perform::PerformancePlan<'_>) -> DeskVocals {
                         dur_s: (cur_end_s - cur_start_s).max(0.05),
                         text: raw,
                         sung_text: joined,
-                        cached: !has_external_backend || !is_vocal_device,
+                        cached: false,
                         has_expr: has_any_expr,
                     });
                     cur_start_tick = syl.at_tick;
@@ -417,7 +423,7 @@ pub fn extract_vocals(plan: &muz_perform::PerformancePlan<'_>) -> DeskVocals {
                 dur_s: (cur_end_s - cur_start_s).max(0.05),
                 text: raw,
                 sung_text: joined,
-                cached: !has_external_backend || !is_vocal_device,
+                cached: false,
                 has_expr: has_any_expr,
             });
         }
@@ -429,7 +435,11 @@ pub fn extract_vocals(plan: &muz_perform::PerformancePlan<'_>) -> DeskVocals {
             device_node: tr.instrument_node,
             voice,
             mode,
-            backend_label: backend_label.clone(),
+            backend_label: if is_vocal_device {
+                backend_label.clone()
+            } else {
+                "Lyrics only".to_owned()
+            },
             has_external_backend: has_external_backend && is_vocal_device,
             phrases,
             syllables,
@@ -508,6 +518,18 @@ track vocal = lead_vox -> vocal.synth() -> master
         let extracted = extract_vocals(&muz_perform::PerformancePlan::new(&ws, &ws.topology));
         assert_eq!(extracted.tracks.len(), 1);
         assert_eq!(extracted.tracks[0].voice, "alto_warm, tenor_bright");
+        let mut track = extracted.tracks[0].clone();
+        track.backend_label = "Built-in formant".into();
+        track.has_external_backend = false;
+        assert_eq!(track.status_summary(), "Built-in formant");
+        assert_eq!(track.missing_count(), 0);
+        track.has_external_backend = true;
+        for ph in &mut track.phrases {
+            ph.cached = false;
+        }
+        assert!(track.status_summary().contains("Built-in preview"));
+        track.phrases[0].cached = true;
+        assert!(track.status_summary().contains("1 cached"));
     }
 
     const SHARED_CACHE_CHILD_ENV: &str = "MZ_DESK_TEST_SHARED_VOCAL_DIR";

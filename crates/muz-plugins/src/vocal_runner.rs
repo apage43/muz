@@ -338,6 +338,8 @@ impl From<hound::Error> for VocalError {
 /// Which engine produced a render.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VocalSource {
+    /// At least one external and one built-in phrase.
+    Mixed,
     ExternalBackend,
     BuiltinFormant,
 }
@@ -361,6 +363,7 @@ pub struct VocalRenderOutput {
 /// One assembled phrase.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VocalPhraseRender {
+    pub source: VocalSource,
     pub start_frame: u64,
     /// Content digest, the phrase's cache key.
     pub digest: String,
@@ -419,6 +422,8 @@ pub enum VocalBackendOrigin {
 /// built-in formant synthesizer instead of an external singing-voice backend.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VocalFallbackReason {
+    /// Live playback substitutes the formant voice for uncached phrases.
+    Preview { mixed: bool },
     /// Built-in formant synthesis was explicitly requested (`MZ_VOCAL_BACKEND=builtin`
     /// or `default_backend: "builtin"`).
     ExplicitBuiltin,
@@ -441,7 +446,7 @@ impl VocalBackendResolution {
         output: &VocalRenderOutput,
         has_lyrics: bool,
     ) -> Option<VocalFallbackReason> {
-        if !has_lyrics || output.source != VocalSource::BuiltinFormant {
+        if !has_lyrics || output.source == VocalSource::ExternalBackend {
             return None;
         }
         match &self.origin {
@@ -1346,12 +1351,12 @@ pub fn mix_vocal_renders(
     let mut left = vec![0.0_f32; frames];
     let mut right = vec![0.0_f32; frames];
     let mut any_builtin = false;
+    let mut any_external = false;
     let mut all_cached = !outputs.is_empty();
     let mut phrases = Vec::new();
     for out in outputs {
-        if out.source == VocalSource::BuiltinFormant {
-            any_builtin = true;
-        }
+        any_builtin |= out.source != VocalSource::ExternalBackend;
+        any_external |= out.source != VocalSource::BuiltinFormant;
         if !out.cache_hit {
             all_cached = false;
         }
@@ -1368,10 +1373,10 @@ pub fn mix_vocal_renders(
         sample_rate,
         left,
         right,
-        source: if any_builtin {
-            VocalSource::BuiltinFormant
-        } else {
-            VocalSource::ExternalBackend
+        source: match (any_builtin, any_external) {
+            (true, true) => VocalSource::Mixed,
+            (_, true) => VocalSource::ExternalBackend,
+            _ => VocalSource::BuiltinFormant,
         },
         cache_hit: all_cached,
         audio_path: None,
@@ -2047,6 +2052,7 @@ pub fn synthesize_vocals_with_piece(
     let renders: Vec<_> = phrases
         .iter()
         .map(|p| VocalPhraseRender {
+            source: VocalSource::ExternalBackend,
             start_frame: p.start_frame,
             digest: p.request.request_digest.clone(),
             cache_hit: audio.contains_key(&p.request.request_digest),
@@ -2193,6 +2199,11 @@ pub fn synthesize_vocals_cached_or_preview_as(
     let renders: Vec<_> = phrases
         .iter()
         .map(|p| VocalPhraseRender {
+            source: if audio.contains_key(&p.request.request_digest) {
+                VocalSource::ExternalBackend
+            } else {
+                VocalSource::BuiltinFormant
+            },
             start_frame: p.start_frame,
             digest: p.request.request_digest.clone(),
             cache_hit: audio.contains_key(&p.request.request_digest),
@@ -2217,7 +2228,11 @@ pub fn synthesize_vocals_cached_or_preview_as(
         sample_rate: request.sample_rate,
         left,
         right,
-        source: VocalSource::ExternalBackend,
+        source: if all_cached {
+            VocalSource::ExternalBackend
+        } else {
+            VocalSource::Mixed
+        },
         cache_hit: all_cached,
         audio_path: None,
         phrases: renders,

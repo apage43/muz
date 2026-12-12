@@ -2048,7 +2048,7 @@ fn lane_timeline_body(
             && let Some(vt) = s.vocals.track_by_index(primary_ti)
         {
             for (pi, ph) in vt.phrases.iter().enumerate() {
-                if ph.cached {
+                if !vt.has_external_backend || ph.cached {
                     continue;
                 }
                 let px0 = geom.tick_to_x(ph.start_tick);

@@ -363,6 +363,13 @@ impl std::fmt::Display for RenderWarning {
                         "part `{part}` uses the built-in voice because no vocal backend is configured (checked `{checked}`), so lyrics will not be intelligible; set `$MZ_VOCAL_BACKEND` or configure `~/.config/mz/vocals.json` (`MZ_VOCAL_BACKEND=builtin` selects the built-in voice explicitly)"
                     )
                 }
+                VocalFallbackReason::Preview { mixed: true } => write!(
+                    f,
+                    "part `{part}` mixes cached singing with a built-in preview for uncached phrases"
+                ),
+                VocalFallbackReason::Preview { mixed: false } => {
+                    write!(f, "part `{part}` uses the built-in voice for this preview")
+                }
                 VocalFallbackReason::ExplicitBuiltin => write!(
                     f,
                     "part `{part}` uses the built-in voice (`builtin` vocal backend selected explicitly)"

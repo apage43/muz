@@ -1394,7 +1394,15 @@ fn builtin_cache_is_isolated_from_external_phrases_and_preview_is_non_blocking()
     let mut edited = song();
     edited.notes[0].lyric = "edited".into();
     let partial = synthesize_vocals_cached_or_preview_as(&edited, &cache, Some(&identity)).unwrap();
-    assert_eq!(partial.source, VocalSource::ExternalBackend);
+    assert_eq!(partial.source, VocalSource::Mixed);
+    assert_eq!(partial.phrases[0].source, VocalSource::ExternalBackend);
+    assert_eq!(partial.phrases[1].source, VocalSource::BuiltinFormant);
+    let combined = mix_vocal_renders(
+        vec![partial.clone(), preview_hit.clone()],
+        edited.sample_rate,
+        edited.total_frames,
+    );
+    assert_eq!(combined.source, VocalSource::Mixed);
     assert!(!partial.cache_hit);
     assert_eq!(
         partial

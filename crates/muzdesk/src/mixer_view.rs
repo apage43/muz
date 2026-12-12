@@ -3171,8 +3171,15 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
                 } else {
                     ph.sung_text.clone()
                 };
+                let (symbol, tint, source) = if !vt.has_external_backend {
+                    ("–", theme::dim(), vt.backend_label.as_str())
+                } else if ph.cached {
+                    ("●", theme::ok(), "Cached singing")
+                } else {
+                    ("○", theme::warn(), "Built-in preview")
+                };
                 let tip = format!(
-                    "{:.2}s · {:.1}s · {} — click to seek",
+                    "{source} · {:.2}s · {:.1}s · {} — click to seek",
                     ph.start_s, ph.dur_s, phrase_display
                 );
                 let mut prow = row()
@@ -3202,14 +3209,7 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
                     .help(tip)
                     .on_press(move |state: &mut DeskState| state.seek_to_tick(start_tick))
                     .child(meta_mono(bb, theme::faint()).w(36.0))
-                    .child(meta_bold(
-                        if ph.cached { "●" } else { "○" },
-                        if ph.cached {
-                            theme::ok()
-                        } else {
-                            theme::warn()
-                        },
-                    ))
+                    .child(meta_bold(symbol, tint))
                     .child(
                         meta_text(
                             &phrase_display,

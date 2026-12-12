@@ -134,6 +134,8 @@ An external vocal backend renders a track one phrase at a time at 48 kHz. A phra
 
 By default `mz vocals` writes one WAV per part. If two vocal tracks play the same part, select one with `mz vocals piece.mz --track lead_double`. The file is then named `lead_double.wav`. An instrumental layer on the part has no effect on that choice. An unrouted vocal part uses the generic performance.
 
+During live playback, a filled dot in the Desk vocal inspector means cached singing. A hollow dot marks an uncached phrase that plays with a built-in preview. A dash marks a track without an external singer. The phrase tooltip names the source. When a part mixes cached singing with built-in previews, `W0363` reports the mix. A cache hit says which audio is available. It says nothing about listening approval.
+
 Desk reads the syllables from the written score. It follows the active notes of each audible track using that track's performance and builds phrase requests with that singer's settings. The same chord can have fewer active notes on a rolling bow than on a keyboard.
 
 `mz vocals`, `mz render`, `mz stems`, `mz check --audio`, and `mz desk` share one request builder, one resolution order, and one phrase cache:

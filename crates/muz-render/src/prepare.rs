@@ -631,7 +631,17 @@ impl PreparedRender {
                             rate,
                         )
                     }) {
-                        Ok(buffer) => Some(buffer),
+                        Ok((buffer, source)) => {
+                            if source != muz_plugins::VocalSource::ExternalBackend {
+                                warnings.push(RenderWarning::VocalBuiltin {
+                                    part: part_id.to_owned(),
+                                    reason: muz_plugins::VocalFallbackReason::Preview {
+                                        mixed: source == muz_plugins::VocalSource::Mixed,
+                                    },
+                                });
+                            }
+                            Some(buffer)
+                        }
                         Err(error) => {
                             warnings.push(RenderWarning::VocalPreviewUnavailable {
                                 part: part_id.to_owned(),
@@ -861,7 +871,7 @@ fn preview_vocal_part(
     requests: &[VocalSynthRequest],
     total_frames: u64,
     sample_rate: u32,
-) -> Result<VocalAudioBuffer, RenderError> {
+) -> Result<(VocalAudioBuffer, muz_plugins::VocalSource), RenderError> {
     let vocal_error = |error| RenderError::Vocal {
         part: part_id.to_owned(),
         error,
@@ -872,7 +882,10 @@ fn preview_vocal_part(
         .collect::<Result<Vec<_>, _>>()
         .map_err(vocal_error)?;
     let mixed = mix_vocal_renders(outputs, CANONICAL_VOCAL_SAMPLE_RATE, total_frames);
-    VocalAudioBuffer::from_render_resampled(mixed, sample_rate).map_err(vocal_error)
+    let source = mixed.source;
+    let buffer =
+        VocalAudioBuffer::from_render_resampled(mixed, sample_rate).map_err(vocal_error)?;
+    Ok((buffer, source))
 }
 
 /// A prepared render for a real-time block loop (see
