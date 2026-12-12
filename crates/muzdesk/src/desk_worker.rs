@@ -162,7 +162,7 @@ pub enum DeskReply {
     },
     Applied(Box<ApplyOutcome>),
     Rebased {
-        result: Result<(usize, usize), String>,
+        result: Result<(usize, BTreeMap<String, String>), String>,
         snapshot: Option<CollabSnapshot>,
     },
     SourceRefreshed {
@@ -788,9 +788,15 @@ impl DeskWorkerCore {
         let result = (|| {
             let store = self.open_store(&root)?;
             let digest = compute_mz_tree_digest(&root)?;
-            let (rebased, conflicts) = store.rebase_changes(&digest)?;
+            let (rebased, conflicts) = store.rebase_changes_explained(&digest)?;
             self.note_mutation();
-            anyhow::Ok((rebased.len(), conflicts.len()))
+            anyhow::Ok((
+                rebased.len(),
+                conflicts
+                    .into_iter()
+                    .map(|(id, err)| (id, err.to_string()))
+                    .collect(),
+            ))
         })()
         .map_err(|e| e.to_string());
         DeskReply::Rebased {

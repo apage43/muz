@@ -44,10 +44,11 @@ impl CollaborationStore {
     /// the current tree through the same anchor resolution `apply_staged_change` uses.
     /// Nothing is written and the revision does not move. A record that cannot be applied
     /// leaves the copy as it was and is listed in `failures` with its store error; later
-    /// records still apply. Base revision and digest are not checked: a preview always
-    /// runs against the tree as it is now.
+    /// records still apply. A preview uses the current tree. A changed digest is
+    /// acceptable when the stored reference, control scope and passage still agree.
     pub fn preview_changes(&self, changes: &[ChangeRecord]) -> Result<ChangePreview> {
         let _lock = self.lock()?;
+        let state = self.state()?;
         let mut snapshots = BTreeMap::new();
         // Edits so far, resolved on top of the tree as it is on disk so every record compiles
         // against the sources the earlier records produced.
@@ -63,7 +64,13 @@ impl CollaborationStore {
                         entry.insert(files)
                     }
                 };
-                self.resolve_over(snapshot, change, edits.clone())
+                let resolved = self.resolve_over(snapshot, change, edits.clone())?;
+                state.compare(
+                    change,
+                    &resolved.reviewed,
+                    digest(snapshot) != change.base_tree_digest,
+                )?;
+                Ok(resolved.writes)
             };
             match resolve() {
                 Ok(updates) => {

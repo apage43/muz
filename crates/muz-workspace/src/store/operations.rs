@@ -60,23 +60,8 @@ impl Pending<'_> {
                 received: change.base_revision
             }
         );
-        self.store.validate_stage(&self.state, change)?;
-        let rel = record_rel("changes", &change.ulid);
-        let contents = toml::to_string(change)?;
-        let mut writes = vec![self.receipt];
-        match fs::read(self.store.root.join(&rel)) {
-            Ok(bytes) => ensure!(
-                bytes == contents.as_bytes(),
-                StoreError::RecordExists {
-                    id: change.ulid.clone()
-                }
-            ),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                writes.push(Update::write(rel, contents))
-            }
-            Err(e) => return Err(e.into()),
-        }
-        self.store.commit(&self.state, writes, None)
+        self.store
+            .stage_locked(self.state, change, vec![self.receipt])
     }
 
     pub(crate) fn apply(self, id: &str) -> Result<u64> {

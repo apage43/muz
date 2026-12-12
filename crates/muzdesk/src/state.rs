@@ -2456,9 +2456,13 @@ impl DeskState {
                     self.apply_collab_snapshot(snap);
                 }
                 match result {
-                    Ok((rebased, conflicts)) => self.set_status(format!(
-                        "Updated {rebased} edit(s), {conflicts} conflict(s)"
-                    )),
+                    Ok((rebased, conflicts)) => {
+                        self.set_status(format!(
+                            "Updated {rebased} edit(s), {} conflict(s)",
+                            conflicts.len()
+                        ));
+                        self.edits.rebase_conflicts = conflicts;
+                    }
                     Err(e) => self.set_error(format!("Update failed: {e}")),
                 }
             }
@@ -3667,6 +3671,7 @@ impl DeskState {
         self.inspector_expanded_all.clear();
         self.shell.trail = Default::default();
         self.shell.source_focus_line = None;
+        self.edits.rebase_conflicts.clear();
         self.document.install(ws, topo, local_spine);
         for (track, strip) in self.document.topology.tracks.iter_mut().zip(&new_strips) {
             track.solo = strip.solo;

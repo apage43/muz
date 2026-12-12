@@ -854,3 +854,90 @@ fn simultaneous_approved_edits_publish_only_one_mix() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn rebase_needs_new_consent_for_a_different_reference_bus_input_or_incoming_tie() -> Result<()> {
+    let referenced = PIECE
+        .replace(
+            "track lead_trk",
+            "let first = -2dB\nlet second = -2dB\ntrack lead_trk",
+        )
+        .replace("@ -2dB", "@ first");
+    let mut local = param("lead_trk", "gain_db", -2., -7.);
+    let ChangeMutation::Param(p) = &mut local else {
+        unreachable!()
+    };
+    p.scope = Some(ParamScope::Local);
+    let bus = PIECE.replace("-> master @ -3dB", "-> band_bus @ -3dB");
+    let extended = format!("{bus}track doubled = pad -> synth.studio() -> band_bus\n");
+    let tied = PIECE.replace("c4:w | d4:w", "d4~:w | d4:w");
+    let q = muz_types::CANONICAL_PPQ;
+    let trim = ChangeMutation::Score(ScoreOverrideOp {
+        part_id: "lead".into(),
+        occurrence: OccurrencePath(vec!["a#1".into()]),
+        span: TickSpan {
+            start: ScoreTick(q * 4),
+            end: ScoreTick(q * 8),
+        },
+        space: SketchCoordinateSpace::Chromatic,
+        mode: ScoreOverrideMode::QuantizedScore,
+        boundary_policy: BoundaryPolicy::ClipIncomingSustainsAtStart,
+        notes: vec![],
+        asset_rel_path: None,
+    });
+    for (base, changed, mutation, reason) in [
+        (
+            referenced.clone(),
+            referenced.replace("@ first", "@ second"),
+            local,
+            "reference second",
+        ),
+        (
+            bus,
+            extended,
+            param("band_bus", "gain_db", -1., -5.),
+            "doubled",
+        ),
+        (PIECE.to_owned(), tied, trim, "1 incoming"),
+    ] {
+        let dir = tempdir()?;
+        let root = dir.path();
+        let path = root.join("piece.mz");
+        fs::write(&path, &base)?;
+        let store = CollaborationStore::open(root)?;
+        let mut edit = record(root, &store, vec![mutation])?;
+        edit.acknowledged_shared_buses.push("band_bus".into());
+        assert!(
+            store
+                .preview_changes(std::slice::from_ref(&edit))?
+                .failures
+                .is_empty(),
+            "{reason}"
+        );
+        store.stage_change(&edit)?;
+        let request = RequestRecord {
+            ulid: generate_ulid(),
+            base_revision: 0,
+            blind: true,
+            prompt: "Compare".into(),
+            candidates: vec![],
+        };
+        store.write_request(&request)?;
+        drop(store);
+        fs::write(&path, &changed)?;
+        let store = CollaborationStore::open(root)?;
+        let preview = store.preview_changes(std::slice::from_ref(&edit))?;
+        assert!(preview.files.is_empty(), "{reason}");
+        let (ids, conflicts) = store.rebase_changes_explained(&compute_mz_tree_digest(root)?)?;
+        assert!(ids.is_empty());
+        let msg = conflicts[0].1.to_string();
+        for expected in ["Proposed", "Reviewed", "Current", reason] {
+            assert!(msg.contains(expected), "{expected} missing from {msg}");
+        }
+        assert_eq!(preview.failures, vec![(edit.ulid.clone(), msg)]);
+        assert_eq!(store.list_changes()?, [edit]);
+        assert_eq!(store.list_requests()?, [request]);
+        assert_eq!(fs::read_to_string(&path)?, changed);
+    }
+    Ok(())
+}

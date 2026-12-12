@@ -331,3 +331,29 @@ fn D_desk_check_render_to_an_unwritable_path_fails_before_rendering() {
     assert!(format!("{err:#}").contains("shot.png"), "{err:#}");
     assert!(out.is_dir(), "nothing at the output path is replaced");
 }
+
+#[test]
+fn D_desk_update_displays_conflicts_on_the_original_card() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut desk, path) = open(tmp.path());
+    let (si, pi) = knob(&desk, "band.comp", "ratio");
+    desk.set_strip_param_norm(si, pi, 0.8, true);
+    let staged = pending(tmp.path());
+    std::fs::write(&path, PIECE.replace("ratio = 3.0", "ratio = 5.0")).unwrap();
+    desk.rebase_all_changes();
+    assert_eq!(pending(tmp.path()), staged);
+    assert!(desk.edits.rebase_conflicts[&staged[0].ulid].contains("ratio"));
+    desk.shell.rail = Some(crate::Rail::Review);
+    desk.shell.review_tab = crate::ReviewTab::PendingEdits;
+    desk.viewport = (1280., 720.);
+    let mut rt = rune::Runtime::new(
+        desk,
+        crate::view::desk_view,
+        (1280., 720.),
+        rune::Env::new(true, 1.),
+    );
+    rt.frame(0.);
+    rt.frame(0.016);
+    assert!(rt.presented("chg-error-0").is_some());
+    assert!(rt.presented("chg-scope-0-0").is_some());
+}

@@ -827,8 +827,18 @@ fn edit_scope(s: &DeskState, mutation: &muz_proto::ChangeMutation) -> String {
             Some(ParamScope::Linked(impact)) => {
                 format!("Linked · {} controls\n{impact}", impact.controls.len())
             }
-            Some(ParamScope::Local) => format!("Local · {}.{}", op.node_path, op.param_id),
-            None => format!("Single control · {}.{}", op.node_path, op.param_id),
+            scope => format!(
+                "{} · {}.{} · {} → {}",
+                if scope.is_some() {
+                    "Local"
+                } else {
+                    "Single control"
+                },
+                op.node_path,
+                op.param_id,
+                op.from_value,
+                op.to_value
+            ),
         },
         ChangeMutation::Score(op) => {
             let (first, last) = s.bars_covering(op.span);
@@ -903,8 +913,16 @@ fn changes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
 
     for (ci, ch) in s.edits.changes.iter().enumerate() {
         let (lbg, lfg, llbl) = theme::lens_colors(ch.lens_grade);
-        let audition_failure = s.audition_failure(&ch.record.ulid).map(|why| {
-            body_text(format!("Not heard as staged: {why}"), theme::bad())
+        let conflict = s.edits.rebase_conflicts.get(&ch.record.ulid);
+        let message = conflict
+            .map(|why| format!("Could not update this edit\n{why}"))
+            .or_else(|| {
+                s.audition_failure(&ch.record.ulid)
+                    .map(|why| format!("Could not audition this edit\n{why}"))
+            });
+        let audition_failure = message.map(|msg| {
+            body_text(msg, theme::bad())
+                .key(format!("chg-error-{ci}"))
                 .wrap()
                 .w_full()
         });

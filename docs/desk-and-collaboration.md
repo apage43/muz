@@ -126,6 +126,8 @@ Suppose two tracks use `@ level` and the score says `let level = -6dB`. As you d
 
 The first `mz stage` attempt prints the source line and the linked controls. Repeat the command with `--local` or add the printed `--linked <review-id>`. A shared bus still requires `--acknowledge-bus <bus>`. Apply and rebase check the list and values again. If someone connects a third track to the level, review the new list before staging another edit.
 
+When you stage an edit, the store keeps its reviewed scope in `.muzdesk/state.toml`. Moving a declaration or adding a comment can leave that scope intact. Switching to another reference with the same value, adding an input to a shared bus, or tying a note into a passage changes what you would hear. **Update to current source** and `mz changes rebase` leave the original proposal pending in those cases. Review the proposed edit and the current controls in **Edits**, then audition a fresh edit before applying it. A proposal without a stored preview also needs fresh review if its source has changed. Existing requests and their candidate IDs stay intact.
+
 Desk audition, offline A/B renders and `mz apply` evaluate the same stored edit. Repeating a move on one control supersedes the previous record. Returning to its source value or choosing Discard moves the pending record to `changes/discarded/`. Use `mz changes list --all` to see the history, `mz changes rebase` to update stale edits and `mz changes discard <ulid>` to withdraw one.
 
 ---

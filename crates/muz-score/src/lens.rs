@@ -39,6 +39,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LensPutResult {
+    /// Written fader or pan reference before following or detaching it.
+    pub reference: Option<String>,
     pub grade: LensKind,
     pub updated_source: String,
     pub needs_generalize: bool,
@@ -596,6 +598,7 @@ fn put_param(
             updated_source: src.into(),
             needs_generalize: false,
             expected_semantic_hash: None,
+            reference: splice.reference,
         });
     }
     let updated_source = splice_cst_span(&parsed.cst, src, splice.span, &splice.text)
@@ -604,6 +607,7 @@ fn put_param(
         grade: LensKind::Iso,
         updated_source,
         needs_generalize: false,
+        reference: splice.reference,
         expected_semantic_hash: None,
     })
 }
@@ -646,24 +650,10 @@ pub fn verify_param_written(
 /// Who owns the controls of bus `bus_id`: a bus fed (directly, through sends, or through other
 /// buses) by more than one track is shared by those tracks' parts.
 pub fn bus_owner(topology: &SessionTopology, bus_id: &str) -> ControlOwner {
-    let mut feeders = BTreeSet::new();
-    let mut seen = BTreeSet::new();
-    let mut stack = vec![bus_id.to_owned()];
-    while let Some(bus) = stack.pop() {
-        if !seen.insert(bus.clone()) {
-            continue;
-        }
-        for tr in &topology.tracks {
-            if tr.output_bus == bus || tr.extra_sends.iter().any(|s| s.bus_id == bus) {
-                feeders.insert(tr.part_id.clone().unwrap_or_else(|| tr.track_id.clone()));
-            }
-        }
-        for b in &topology.buses {
-            if b.output_bus.as_deref() == Some(bus.as_str()) {
-                stack.push(b.bus_id.clone());
-            }
-        }
-    }
+    let feeders: BTreeSet<_> = bus_inputs(topology, bus_id)
+        .into_iter()
+        .map(|(_, part)| part)
+        .collect();
     if feeders.len() > 1 {
         ControlOwner::SharedBus {
             bus_id: bus_id.to_owned(),
@@ -679,7 +669,35 @@ pub fn bus_owner(topology: &SessionTopology, bus_id: &str) -> ControlOwner {
     }
 }
 
+/// Sorted track and part identities reaching a bus, including sends and sub-buses.
+/// Two layers of the same part still represent two inputs when comparing edits.
+pub fn bus_inputs(topology: &SessionTopology, bus_id: &str) -> BTreeSet<(String, String)> {
+    let mut feeders = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![bus_id.to_owned()];
+    while let Some(bus) = stack.pop() {
+        if !seen.insert(bus.clone()) {
+            continue;
+        }
+        for tr in &topology.tracks {
+            if tr.output_bus == bus || tr.extra_sends.iter().any(|s| s.bus_id == bus) {
+                feeders.insert((
+                    tr.track_id.clone(),
+                    tr.part_id.clone().unwrap_or_else(|| tr.track_id.clone()),
+                ));
+            }
+        }
+        for b in &topology.buses {
+            if b.output_bus.as_deref() == Some(bus.as_str()) {
+                stack.push(b.bus_id.clone());
+            }
+        }
+    }
+    feeders
+}
+
 struct Splice {
+    reference: Option<String>,
     span: ByteSpan,
     text: String,
 }
@@ -707,6 +725,7 @@ fn after_insert_list(src: &str, end: u32) -> u32 {
 
 fn insert_at(pos: u32, text: String) -> Splice {
     Splice {
+        reference: None,
         span: ByteSpan {
             start: pos,
             end: pos,
@@ -989,6 +1008,8 @@ impl ParamCtx<'_> {
             .filter(|e| literal_number(e).is_some())
             .ok_or_else(|| self.not_literal(expr.span))?;
         let mut splice = self.replace_literal(literal, current)?;
+        splice.reference =
+            Some(self.src[expr.span.start as usize..expr.span.end as usize].to_owned());
         if matches!(self.op.scope, Some(muz_proto::ParamScope::Local)) {
             splice.span = expr.span;
         }
@@ -1049,6 +1070,7 @@ impl ParamCtx<'_> {
             _ => written.map_or("", ParamUnit::suffix),
         };
         Ok(Splice {
+            reference: None,
             span,
             text: format!("{}{suffix}", format_scaled(self.op.to_value, scale)),
         })
@@ -1899,6 +1921,7 @@ fn write_override(
         grade,
         updated_source,
         needs_generalize: grade == LensKind::Opaque,
+        reference: None,
         expected_semantic_hash,
     })
 }

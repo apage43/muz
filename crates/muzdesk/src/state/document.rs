@@ -21,6 +21,7 @@ pub struct DeskDocument {
 #[derive(Clone, Debug, Default)]
 pub struct PendingEdits {
     pub changes: Vec<ChangeCard>,
+    pub(crate) rebase_conflicts: std::collections::BTreeMap<String, String>,
     /// Live audition of the pending records (see [`crate::audition`]).
     pub audition: LiveAudition,
     pub(crate) scope_reviews: std::collections::VecDeque<crate::desk_worker::ScopeReview>,
@@ -81,6 +82,9 @@ impl DeskDocument {
             .collect::<Vec<_>>();
         let pending_changed = next != edits.changes;
         if pending_changed {
+            edits
+                .rebase_conflicts
+                .retain(|id, _| next.iter().any(|ch| &ch.record.ulid == id));
             edits.changes = next;
         }
         StoreDelta {

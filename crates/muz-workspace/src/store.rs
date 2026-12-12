@@ -388,6 +388,8 @@ struct State {
     superseded: BTreeMap<String, String>,
     #[serde(default)]
     discarded: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reviewed: BTreeMap<String, Vec<Reviewed>>,
 }
 
 impl State {
@@ -418,6 +420,8 @@ pub struct CollaborationStore {
 
 mod desk_changes;
 mod membership;
+mod review;
+use review::{Resolution, Reviewed};
 pub(crate) mod operations;
 pub use desk_changes::ChangePreview;
 pub use membership::ChangeListing;
@@ -1046,8 +1050,51 @@ impl CollaborationStore {
     /// contents is [`StoreError::RecordExists`] — use [`Self::replace_staged_change`].
     pub fn stage_change(&self, record: &ChangeRecord) -> Result<()> {
         let _lock = self.lock()?;
-        self.validate_stage(&self.state()?, record)?;
-        self.write_immutable("changes", &record.ulid, &toml::to_string(record)?)
+        self.stage_locked(self.state()?, record, Vec::new())
+    }
+
+    fn stage_locked(
+        &self,
+        mut state: State,
+        record: &ChangeRecord,
+        mut writes: Vec<Update>,
+    ) -> Result<()> {
+        self.validate_stage(&state, record)?;
+        let rel = record_rel("changes", &record.ulid);
+        let contents = toml::to_string(record)?;
+        match fs::read(self.root.join(&rel)) {
+            Ok(bytes) => ensure!(
+                bytes == contents.as_bytes(),
+                StoreError::RecordExists {
+                    id: record.ulid.clone()
+                }
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.remember_review(&mut state, record)?;
+                writes.push(Update::write(rel, contents));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        if writes.is_empty() {
+            return Ok(());
+        }
+        self.commit(&state, writes, None)
+    }
+
+    // A proposal can be parked while its source is broken or unavailable.
+    // Only a successful preview on its recorded base authorizes later rebases.
+    fn remember_review(&self, state: &mut State, record: &ChangeRecord) -> Result<()> {
+        let target = self.check_target_file(record)?;
+        if !record.mutations.is_empty()
+            && let Ok(files) = self.source_files(target.as_deref(), false)
+            && digest(&files) == record.base_tree_digest
+            && let Ok(resolved) = self.resolve(&files, record)
+        {
+            state
+                .reviewed
+                .insert(record.ulid.clone(), resolved.reviewed);
+        }
+        Ok(())
     }
 
     fn validate_stage(&self, state: &State, record: &ChangeRecord) -> Result<()> {
@@ -1226,7 +1273,8 @@ impl CollaborationStore {
         if let Some(status) = state.status(&new.ulid) {
             return Err(self.not_staged_error(&new.ulid, status).into());
         }
-        self.check_target_file(new)?;
+        self.remember_review(&mut state, new)?;
+        state.reviewed.remove(old_id);
         let status = ChangeStatus::Superseded {
             by: new.ulid.clone(),
         };
@@ -1247,6 +1295,7 @@ impl CollaborationStore {
         let (_, text) = self.staged(&state, id)?;
         let mut updates = Vec::new();
         Self::retire(&mut updates, id, text, &ChangeStatus::Discarded);
+        state.reviewed.remove(id);
         state.discarded.insert(id.to_owned());
         self.commit(&state, updates, None)
     }
@@ -1288,7 +1337,10 @@ impl CollaborationStore {
                 received: change.base_revision
             }
         );
-        updates.extend(self.resolve(&files, &change)?);
+        let resolved = self.resolve(&files, &change)?;
+        state.compare(&change, &resolved.reviewed, false)?;
+        state.reviewed.remove(id);
+        updates.extend(resolved.writes);
         Self::retire(&mut updates, id, text, &ChangeStatus::Applied);
         state.applied.insert(id.to_owned());
         state.revision += 1;
@@ -1368,7 +1420,7 @@ impl CollaborationStore {
         out
     }
 
-    fn resolve(&self, files: &[(PathBuf, Vec<u8>)], change: &ChangeRecord) -> Result<Vec<Update>> {
+    fn resolve(&self, files: &[(PathBuf, Vec<u8>)], change: &ChangeRecord) -> Result<Resolution> {
         self.resolve_over(files, change, BTreeMap::new())
     }
 
@@ -1380,7 +1432,7 @@ impl CollaborationStore {
         files: &[(PathBuf, Vec<u8>)],
         change: &ChangeRecord,
         edits: BTreeMap<PathBuf, String>,
-    ) -> Result<Vec<Update>> {
+    ) -> Result<Resolution> {
         let target = self.check_target_file(change)?;
         if let Some(rel) = &target
             && rel.extension().is_some_and(|e| e == "mz")
@@ -1504,7 +1556,7 @@ impl CollaborationStore {
         change: &ChangeRecord,
         mut edits: BTreeMap<PathBuf, String>,
         narrowed: Option<&[PathBuf]>,
-    ) -> Result<Vec<Update>> {
+    ) -> Result<Resolution> {
         // Compile contexts by entry (see `entry_for`). Anchors resolve among the files the target
         // loads; older records without a target resolve across the whole tree.
         let mut contexts: BTreeMap<PathBuf, CompiledWorkspace> = BTreeMap::new();
@@ -1535,6 +1587,7 @@ impl CollaborationStore {
             files.iter().map(|(p, d)| (p, d.as_slice())).collect();
         // (mutation, file, compile entry) of each parameter edit, read back after all edits.
         let mut written: Vec<(&ParamOverrideOp, PathBuf, PathBuf)> = Vec::new();
+        let mut reviewed = Vec::new();
         let mut last_compile = None;
         for mutation in &change.mutations {
             let anchor = match mutation {
@@ -1629,6 +1682,7 @@ impl CollaborationStore {
                     source,
                 },
             })?;
+            reviewed.push(Reviewed::capture(ws, mutation, res.reference));
             edits.insert(file.clone(), res.updated_source);
             last_compile = None;
             if let ChangeMutation::Param(op) = mutation {
@@ -1679,10 +1733,13 @@ impl CollaborationStore {
                 },
             )?;
         }
-        Ok(edits
-            .into_iter()
-            .map(|(path, contents)| Update::write(path, contents))
-            .collect())
+        Ok(Resolution {
+            reviewed,
+            writes: edits
+                .into_iter()
+                .map(|(path, contents)| Update::write(path, contents))
+                .collect(),
+        })
     }
 
     /// Re-stage every staged change that no longer matches the current tree against
@@ -1739,13 +1796,18 @@ impl CollaborationStore {
             if change.base_tree_digest == base && change.base_revision == state.revision {
                 continue;
             }
-            if let Err(reason) = self.resolve(&files, &change) {
+            if let Err(reason) = self.resolve(&files, &change).and_then(|resolved| {
+                state.compare(&change, &resolved.reviewed, base != change.base_tree_digest)
+            }) {
                 conflicts.push((change.ulid, reason));
                 continue;
             }
             let new_id = generate_ulid();
             let status = ChangeStatus::Superseded { by: new_id.clone() };
             Self::retire(&mut updates, &id, text, &status);
+            if let Some(reviewed) = state.reviewed.remove(&id) {
+                state.reviewed.insert(new_id.clone(), reviewed);
+            }
             state.superseded.insert(id, new_id.clone());
             change.ulid = new_id.clone();
             change.base_tree_digest = base;
