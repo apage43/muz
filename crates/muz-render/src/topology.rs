@@ -94,22 +94,6 @@ pub fn bus_output_node(bus: &BusBinding) -> NodeId {
     bus.insert_nodes.last().copied().unwrap_or(bus.node_id)
 }
 
-/// Buses (other than master) that an acoustic check rule measures, so a
-/// check render captures them.
-pub fn acoustic_bus_targets(topo: &SessionTopology) -> Vec<String> {
-    topo.buses
-        .iter()
-        .filter(|b| {
-            b.bus_id != "master"
-                && topo
-                    .gates
-                    .iter()
-                    .any(|g| g.target == b.bus_id && g.rules.iter().any(|r| !r.is_static()))
-        })
-        .map(|b| b.bus_id.clone())
-        .collect()
-}
-
 /// Resolves a section name: an exact id (`chorus#2`), or a bare name that
 /// occurs once (`bridge` for `bridge#1`).
 pub fn resolve_section<'a>(spine: &'a FormSpine, query: &str) -> Result<&'a str, RenderError> {

@@ -15,6 +15,8 @@
 
 pub mod acoustic;
 mod baseline;
+mod capture;
+pub use capture::AcousticCapture;
 pub mod phys_lint;
 pub mod presentation;
 pub mod prosody;
@@ -730,26 +732,24 @@ fn reference_digest(left: &[f32], right: &[f32]) -> String {
 fn measure_acoustic_rules(
     decl: &GateDecl,
     section: Option<&str>,
-    (left, right): (&[f32], &[f32]),
-    sample_rate: u32,
+    audio: &AudioMeasurements<'_>,
     start_frame: u64,
     reference: Option<(&[f32], &[f32])>,
     metrics: &mut Vec<GateMetric>,
 ) {
     let target = decl.target.as_str();
     let reference_hash = std::cell::OnceCell::new();
-    let measurements = std::cell::OnceCell::new();
-    let audio = || measurements.get_or_init(|| AudioMeasurements::new(left, right, sample_rate));
+    let (left, right, sample_rate) = (audio.left, audio.right, audio.sample_rate);
     for (index, rule) in decl.rules.iter().enumerate() {
-        if !rule.scope().is_some_and(|scope| scope.applies_to(section)) {
+        if !capture::in_scope(rule, section) {
             continue;
         }
         let ltas_id;
         let (id, value, bound) = match rule {
-            GateRule::Lufs { bound, .. } => ("lufs", audio().integrated_lufs, bound),
-            GateRule::Lra { bound, .. } => ("lra", audio().lra_lu, bound),
-            GateRule::TruePeak { bound, .. } => ("true_peak", audio().true_peak_dbtp, bound),
-            GateRule::CrestFactor { bound, .. } => ("crest", audio().crest_db, bound),
+            GateRule::Lufs { bound, .. } => ("lufs", audio.integrated_lufs, bound),
+            GateRule::Lra { bound, .. } => ("lra", audio.lra_lu, bound),
+            GateRule::TruePeak { bound, .. } => ("true_peak", audio.true_peak_dbtp, bound),
+            GateRule::CrestFactor { bound, .. } => ("crest", audio.crest_db, bound),
             GateRule::LtasBand {
                 low_hz,
                 high_hz,
@@ -760,16 +760,16 @@ fn measure_acoustic_rules(
                 ltas_id = format!("ltas.{low_hz}-{high_hz}");
                 (
                     ltas_id.as_str(),
-                    audio().ltas_band_db(*low_hz, *high_hz),
+                    audio.ltas_band_db(*low_hz, *high_hz),
                     bound,
                 )
             }
-            GateRule::MidSideRatio { bound, .. } => ("ms_ratio", audio().mid_side_db, bound),
+            GateRule::MidSideRatio { bound, .. } => ("ms_ratio", audio.mid_side_db, bound),
             GateRule::SubMonoCorr {
                 cutoff_hz, bound, ..
             } => (
                 "sub_mono_corr",
-                audio().sub_mono_correlation(*cutoff_hz),
+                audio.sub_mono_correlation(*cutoff_hz),
                 bound,
             ),
             GateRule::StemNull { bound, .. } => {
@@ -842,7 +842,7 @@ fn measure_acoustic_rules(
             frames: left.len() as u64,
             settings,
         });
-        if !audio().is_valid() {
+        if !audio.is_valid() {
             m.severity = GateSeverity::Fail;
             m.detail = Some(GateDetail::Unevaluated(GateUnevaluated::InvalidAudio));
         }
@@ -866,16 +866,9 @@ pub fn evaluate_acoustic_gates(
     reference_stem: Option<(&[f32], &[f32])>,
 ) -> Vec<GateMetric> {
     let mut metrics = Vec::new();
+    let audio = AudioMeasurements::new(left, right, sample_rate);
     for decl in decls.iter().filter(|decl| decl.target == target) {
-        measure_acoustic_rules(
-            decl,
-            section,
-            (left, right),
-            sample_rate,
-            0,
-            reference_stem,
-            &mut metrics,
-        );
+        measure_acoustic_rules(decl, section, &audio, 0, reference_stem, &mut metrics);
     }
     metrics
 }
@@ -905,46 +898,46 @@ pub struct AcousticCheckInput<'a> {
 /// unknown name, a part on no track or on several, or a track or bus that
 /// was not captured.
 pub fn evaluate_acoustic_checks(input: &AcousticCheckInput<'_>) -> Vec<GateMetric> {
-    let topology = input.topology;
+    evaluate_signals(input, false)
+}
+
+/// Include the nine master measurements, sharing the analysis of each
+/// signal with its rules, even when several declarations name that signal.
+pub fn evaluate_acoustic_report(input: &AcousticCheckInput<'_>) -> Vec<GateMetric> {
+    evaluate_signals(input, true)
+}
+
+fn evaluate_signals(input: &AcousticCheckInput<'_>, telemetry: bool) -> Vec<GateMetric> {
+    use capture::Signal;
     let mut metrics = Vec::new();
-    for decl in &topology.gates {
-        let in_scope = decl
+    let mut measured = BTreeMap::new();
+    let master = || AudioMeasurements::new(input.master.0, input.master.1, input.sample_rate);
+    for decl in &input.topology.gates {
+        let count = decl
             .rules
             .iter()
-            .filter(|r| r.scope().is_some_and(|s| s.applies_to(input.section)))
+            .filter(|r| capture::in_scope(r, input.section))
             .count();
-        if in_scope == 0 {
+        if count == 0 {
             continue;
         }
         let target = decl.target.as_str();
-        let stem = |id: &str| {
-            input
-                .stems
-                .get(id)
-                .map(|(l, r)| (l.as_slice(), r.as_slice()))
-        };
-        let part_tracks: Vec<&TrackBinding> = topology
-            .tracks
-            .iter()
-            .filter(|t| t.part_id.as_deref() == Some(target))
-            .collect();
-        let signal = if target == "master" {
-            Ok(input.master)
-        } else if let Some(found) = stem(target) {
-            Ok(found)
-        } else if topology.tracks.iter().any(|t| t.track_id == target)
-            || topology.buses.iter().any(|b| b.bus_id == target)
-        {
-            Err(GateUnevaluated::NotRendered)
-        } else {
-            match part_tracks.as_slice() {
-                [only] => stem(&only.track_id).ok_or(GateUnevaluated::NotRendered),
-                [] => Err(GateUnevaluated::NotRendered),
-                _ => Err(GateUnevaluated::PartNotOnOneTrack),
-            }
-        };
+        let signal = Signal::resolve(input.topology, target).and_then(|signal| {
+            let samples = match signal {
+                Signal::Master => input.master,
+                Signal::Track(id) | Signal::Bus(id) => input
+                    .stems
+                    .get(id)
+                    .map(|(l, r)| (l.as_slice(), r.as_slice()))
+                    .ok_or(GateUnevaluated::NotRendered)?,
+            };
+            Ok((signal, samples))
+        });
         match signal {
-            Ok(signal) => {
+            Ok((signal, (l, r))) => {
+                let audio = measured
+                    .entry(signal)
+                    .or_insert_with(|| AudioMeasurements::new(l, r, input.sample_rate));
                 let reference = input
                     .references
                     .get(target)
@@ -952,14 +945,40 @@ pub fn evaluate_acoustic_checks(input: &AcousticCheckInput<'_>) -> Vec<GateMetri
                 measure_acoustic_rules(
                     decl,
                     input.section,
-                    signal,
-                    input.sample_rate,
+                    audio,
                     input.start_frame,
                     reference,
                     &mut metrics,
                 );
             }
-            Err(reason) => metrics.push(unresolved(decl, input.section, in_scope, reason)),
+            Err(reason) => metrics.push(unresolved(decl, input.section, count, reason)),
+        }
+    }
+    if telemetry {
+        let audio = measured.entry(Signal::Master).or_insert_with(master);
+        for (gate_id, value) in [
+            ("telemetry.lufs", audio.integrated_lufs),
+            ("telemetry.lra", audio.lra_lu),
+            ("telemetry.true_peak_dbtp", audio.true_peak_dbtp),
+            ("telemetry.crest_db", audio.crest_db),
+            ("telemetry.ltas_2k_4k_db", audio.ltas_band_db(2000., 4000.)),
+            ("telemetry.ltas_4k_8k_db", audio.ltas_band_db(4000., 8000.)),
+            (
+                "telemetry.ltas_8k_16k_db",
+                audio.ltas_band_db(8000., 16000.),
+            ),
+            ("telemetry.mid_side_db", audio.mid_side_db),
+            ("telemetry.sub_150hz_corr", audio.sub_mono_correlation(150.)),
+        ] {
+            let mut row = GateMetric::new(gate_id, "master", value, GateSeverity::Info);
+            row.section = input.section.map(str::to_owned);
+            row.analysis = Some(GateAnalysis {
+                sample_rate: input.sample_rate,
+                start_frame: input.start_frame,
+                frames: input.master.0.len() as u64,
+                settings: AnalysisSettings::Standard,
+            });
+            metrics.push(row);
         }
     }
     metrics

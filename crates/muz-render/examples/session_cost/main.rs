@@ -2,10 +2,9 @@
 mod fixture;
 use anyhow::{Result, bail, ensure};
 use fixture::{Edit, Fixture, RATE};
-use muz_gates::{AcousticCheckInput, AudioMeasurements, evaluate_acoustic_checks};
+use muz_gates::{AcousticCheckInput, evaluate_acoustic_report};
 use muz_render::{
-    Checkpoints, PreparedRender, RenderRequest, Selection, StemCaching, acoustic_bus_targets,
-    song_end_frame,
+    Checkpoints, PreparedRender, RenderRequest, Selection, StemCaching, song_end_frame,
 };
 use muz_score::{CompileSession, CompiledWorkspace};
 use serde_json::{Value, json};
@@ -158,11 +157,10 @@ fn live(render: &mut PreparedRender) -> Result<Value> {
 }
 
 fn capture(render: &mut PreparedRender) -> Result<Value> {
+    let capture = muz_gates::AcousticCapture::for_render(&render.topology, None);
     let request = RenderRequest::full()
-        .stems(Selection::All)
-        .buses(Selection::Only(
-            acoustic_bus_targets(&render.topology).into_iter().collect(),
-        ))
+        .stems(Selection::Only(capture.tracks))
+        .buses(Selection::Only(capture.buses))
         .checkpoints(Checkpoints::Off)
         .stem_cache(StemCaching::Off);
     let prepared = rss_kib()?;
@@ -178,7 +176,7 @@ fn capture(render: &mut PreparedRender) -> Result<Value> {
         .map(|(l, r)| (l.len() + r.len()) * size_of::<f32>())
         .sum::<usize>();
     let start = Instant::now();
-    let metrics = evaluate_acoustic_checks(&AcousticCheckInput {
+    let metrics = evaluate_acoustic_report(&AcousticCheckInput {
         topology: &render.topology,
         section: None,
         sample_rate: RATE,
@@ -187,22 +185,11 @@ fn capture(render: &mut PreparedRender) -> Result<Value> {
         stems: &stems,
         references: &BTreeMap::new(),
     });
-    let m = AudioMeasurements::new(&left, &right, RATE);
-    let values = [
-        m.integrated_lufs,
-        m.lra_lu,
-        m.true_peak_dbtp,
-        m.crest_db,
-        m.ltas_band_db(2000., 4000.),
-        m.ltas_band_db(4000., 8000.),
-        m.ltas_band_db(8000., 16000.),
-        m.mid_side_db,
-        m.sub_mono_correlation(150.),
-    ];
+    let values: Vec<_> = metrics.iter().skip(1).map(|row| row.value).collect();
     let check_ms = ms(start.elapsed());
     ensure!(
-        metrics.len() == 1
-            && metrics[0].value == m.true_peak_dbtp
+        metrics.len() == 10
+            && metrics[0].value == values[2]
             && values.iter().all(|v| v.is_finite()),
         "invalid acoustic fixture"
     );

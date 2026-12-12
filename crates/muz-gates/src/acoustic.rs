@@ -22,9 +22,10 @@ pub struct AudioMeasurements<'a> {
     pub true_peak_dbtp: f64,
     pub crest_db: f64,
     pub mid_side_db: f64,
-    left: &'a [f32],
-    right: &'a [f32],
-    sample_rate: u32,
+    pub(super) left: &'a [f32],
+    pub(super) right: &'a [f32],
+    pub(super) sample_rate: u32,
+    sub_150: OnceCell<f64>,
     valid: bool,
     spectrum: OnceCell<Spectrum>,
 }
@@ -46,6 +47,7 @@ impl<'a> AudioMeasurements<'a> {
             sample_rate,
             valid,
             spectrum: OnceCell::new(),
+            sub_150: OnceCell::new(),
         };
         if !valid {
             return measurements;
@@ -120,6 +122,13 @@ impl<'a> AudioMeasurements<'a> {
 
     /// Normalized inner product after independent second-order Butterworth low passes.
     pub fn sub_mono_correlation(&self, cutoff_hz: f32) -> f64 {
+        if cutoff_hz == 150. {
+            return *self.sub_150.get_or_init(|| self.correlation(cutoff_hz));
+        }
+        self.correlation(cutoff_hz)
+    }
+
+    fn correlation(&self, cutoff_hz: f32) -> f64 {
         if !self.valid || !cutoff_hz.is_finite() || cutoff_hz <= 0.0 {
             return f64::NAN;
         }

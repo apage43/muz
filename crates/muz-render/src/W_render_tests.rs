@@ -264,8 +264,8 @@ check band: true_peak(< 0dBTP, scope = any)
     );
     let mut prepared = prepare(&ws);
     assert_eq!(
-        acoustic_bus_targets(&prepared.topology),
-        vec!["band".to_owned()]
+        muz_gates::AcousticCapture::for_render(&prepared.topology, Some("a#1")).buses,
+        BTreeSet::from(["band".to_owned()])
     );
     let only_band = Selection::Only(BTreeSet::from(["band".to_owned()]));
     let full = prepared

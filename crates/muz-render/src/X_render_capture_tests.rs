@@ -249,3 +249,66 @@ fn only_selected_captures_reach_the_sink() {
     drop(files);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn check_capture_follows_occurrences_and_preserves_full_capture_measurements() {
+    use muz_gates::{AcousticCapture, AcousticCheckInput, evaluate_acoustic_report};
+    let dir = tempfile::tempdir().unwrap();
+    let ws = compile(
+        dir.path(),
+        &format!(
+            r#"{ROUTED}
+part extra in a : Poly = score {{ | e4:w | d4:w | c4:w | }}
+track spare = extra -> synth.studio() -> master @ -9dB
+check master: true_peak(< 0dBTP), sub_mono_corr(< 150Hz, > -1)
+check p: stem_null(< -90dB, scope = "a#1")
+check lead: true_peak(< 0dBTP, scope = section)
+check bass: true_peak(< 0dBTP, scope = section)
+check verb: true_peak(< 0dBTP, scope = "a")
+check spare: monophonic(0beats)
+"#
+        ),
+    );
+    let mut prepared = prepare(&ws);
+    let whole = AcousticCapture::for_render(&prepared.topology, None);
+    assert_eq!(whole, AcousticCapture::default());
+    let scope = Some("a#1");
+    let required = AcousticCapture::for_render(&prepared.topology, scope);
+    assert_eq!(required.tracks, ["lead".into(), "bass".into()].into());
+    assert_eq!(required.buses, ["verb".into()].into());
+    assert_eq!(required.references, ["p".into()].into());
+    let request = RenderRequest::section("a", SectionMode::Exact).checkpoints(Checkpoints::Off);
+    let all = prepared
+        .render(&request.clone().stems(Selection::All).buses(Selection::All))
+        .unwrap();
+    let selected = prepared
+        .render(
+            &request
+                .stems(Selection::Only(required.tracks))
+                .buses(Selection::Only(required.buses)),
+        )
+        .unwrap();
+    assert_eq!(selected.stems.len(), 2);
+    assert!(!selected.stems.contains_key("spare"));
+    assert_eq!(selected.buses.len(), 1);
+    let references =
+        std::collections::BTreeMap::from([("p".to_owned(), all.stems["lead"].clone())]);
+    let report = |mut output: RenderOutput| {
+        output.stems.extend(output.buses);
+        evaluate_acoustic_report(&AcousticCheckInput {
+            topology: &prepared.topology,
+            section: scope,
+            sample_rate: 48_000,
+            start_frame: output.start_frame,
+            master: (&output.master.0, &output.master.1),
+            stems: &output.stems,
+            references: &references,
+        })
+    };
+    let rows = report(selected);
+    assert_eq!(rows.len(), 15);
+    assert!(rows.iter().any(|m| m.gate_id == "stem_null"
+        && m.target == "p"
+        && m.severity == muz_types::GateSeverity::Pass));
+    assert_eq!(rows, report(all));
+}

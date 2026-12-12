@@ -102,3 +102,32 @@ fn a_reference_at_another_sample_rate_or_with_many_channels_is_an_error() {
         assert!(run.stderr.contains(why), "{file}: {}", run.stderr);
     }
 }
+
+#[test]
+fn out_of_scope_references_are_validated_without_decoding_audio() {
+    let p = Project::new();
+    p.write(
+        "nulls.mz",
+        &piece(
+            "nulls",
+            "c4:q e4:q g4:q c5:q",
+            "check lead: stem_null(< -60dB, scope = \"a#1\")\n",
+        ),
+    );
+    let args = ["check", "nulls.mz", "--reference", "lead=absent.wav"];
+    let full = p.mz(&args);
+    assert!(full.ok, "{}", full.all());
+    assert!(!full.stdout.contains("stem_null"));
+    let section = p.mz(&[&args[..], &["--section", "a"]].concat());
+    assert!(
+        !section.ok && section.all().contains("absent.wav"),
+        "{}",
+        section.all()
+    );
+    let duplicate = p.mz(&[&args[..], &["--reference", "lead=other.wav"]].concat());
+    assert!(
+        !duplicate.ok && duplicate.all().contains("more than once"),
+        "{}",
+        duplicate.all()
+    );
+}

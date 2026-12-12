@@ -41,9 +41,7 @@ pub use timeline::{
     DEFAULT_SAMPLE_RATE, RENDER_TAIL_SECONDS, TAIL_SILENCE_PEAK, TAIL_SILENCE_SECONDS,
     explicit_tail_seconds, piece_tail_policy, song_end_frame, total_piece_frames,
 };
-pub use topology::{
-    acoustic_bus_targets, bus_output_node, ensure_renderable_topology, resolve_section,
-};
+pub use topology::{bus_output_node, ensure_renderable_topology, resolve_section};
 
 #[cfg(test)]
 #[allow(non_snake_case)]

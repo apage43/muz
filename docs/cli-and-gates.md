@@ -178,6 +178,10 @@ Desk reads the syllables from the written score. It follows the active notes of 
 - **Warnings:** Compile, performance, and device warnings (`W0301` bar-length mismatch, `W0302` lyric/note count mismatch, `W0350` missing external asset or plugin, `W0351` ignored expression lane, `W0352` keyswitch selecting nothing, `W0353` unanswered keys, `W0357` notes past explicit tail, `W0358` note clamped at start, `W0359` voice stolen, etc.) print as diagnostics and do not fail a command on their own. `mz check --json` lists compile/perform/device warnings as `compile.<code>` rows.
 - **Acoustic `mz check --audio <path>`** renders the piece (or `--section <sec#k>`, always exact—never `--preview`), evaluates both static and acoustic checks, and appends master `telemetry.*` measurements.
 
+Only in-scope acoustic rules request track and bus audio. A part rule follows the one track that plays it. A part on several tracks needs an explicit track target. A master-only check still renders the mix and reports all nine master measurements. It retains no track stems for analysis.
+
+For a part rule, pass the written part name in `--reference`, even when the sound comes from a differently named track. The CLI checks duplicate and undeclared reference names on every run. It opens a WAV only when a resolved target needs it in the selected scope.
+
 Read the report from the top. Failures come first, followed by unverified checks and warnings. An unverified check lacks an input, such as an installed sampler or a reference recording. A dash takes the place of the missing value. A measured row shows a value with no pass condition. Desk uses the same distinctions.
 
 In JSON, `status` is one of `Failed`, `Unverified`, `Warned`, `Passed` or `Measured`. The `severity` field still determines the exit code. When two vibrato modifiers overlap, the text report groups repeated occurrences by part, section and the source locations of both modifiers. It shows a count and the first example. JSON keeps every occurrence, with the earlier modifier and affected note count under `detail.Diagnostic`.

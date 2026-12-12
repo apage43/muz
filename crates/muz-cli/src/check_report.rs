@@ -578,9 +578,11 @@ pub(crate) fn parse_reference_spec(spec: &str) -> Result<(String, PathBuf)> {
 pub(crate) fn load_references(
     specs: &[(String, PathBuf)],
     topo: &SessionTopology,
+    capture: &muz_gates::AcousticCapture,
     sample_rate: u32,
 ) -> Result<BTreeMap<String, StereoSignal>> {
     let mut out = BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
     for (target, path) in specs {
         let declared = topo.gates.iter().any(|decl| {
             decl.target == *target
@@ -594,10 +596,13 @@ pub(crate) fn load_references(
                 "`--reference {target}=...`: no `stem_null` rule is declared on `{target}`"
             )));
         }
-        if out.contains_key(target) {
+        if !seen.insert(target) {
             return Err(usage(format!(
                 "`--reference {target}=...` is given more than once"
             )));
+        }
+        if !capture.references.contains(target) {
+            continue;
         }
         let signal = read_wav_stereo(path, sample_rate).with_context(|| {
             format!("failed reading `stem_null` reference `{}`", path.display())

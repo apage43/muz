@@ -494,6 +494,9 @@ fn acoustic_rules_run_on_buses_and_fail_on_targets_without_a_signal() {
         GateDecl::new("pad", ceiling()),
         GateDecl::new("mastre", ceiling()),
     ];
+    let capture = AcousticCapture::for_render(&piece.topology, None);
+    assert_eq!(capture.tracks, ["keys_trk".into()].into());
+    assert_eq!(capture.buses, ["mix_bus".into(), "dry_bus".into()].into());
     let stems = BTreeMap::from([
         ("mix_bus".to_owned(), (loud.clone(), loud.clone())),
         ("keys_trk".to_owned(), (quiet.clone(), quiet.clone())),

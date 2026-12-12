@@ -91,7 +91,7 @@ Use `stem_null` whenever a change is expected to be **observationally equivalent
    ```
    - Without `--reference` for a target that declares `stem_null`, the rule reports an `Unverified` result.
    - A reference with a different frame count fails with a `Failed` result naming both frame counts.
-   - Passing `--reference` for a target with no `stem_null` rule or passing the same target twice exits `2` (usage error); a missing, unreadable, or non-48 kHz reference WAV exits `4` (runtime failure).
+   - Passing `--reference` for a target with no `stem_null` rule or passing the same target twice exits `2` (usage error); a missing, unreadable, or non-48 kHz reference WAV needed in the selected scope exits `4` (runtime failure).
 5. **Section-vs-full equivalence:** `--section <sec#k>` renders are sample-identical to the corresponding frames of the full render (state is restored from `$XDG_CACHE_HOME/mz/checkpoints/`, or the prefix is rendered and checkpointed), so a checkpointed section render nulls against the matching frame slice of the full render.
 6. **External plugins:** If an external CLAP/VST3 plugin is in the chain, note its `RenderHorizon::OpaqueCachedStem` status and pass `--fresh` on `mz render` when confirming uncached determinism (bypassing `$XDG_CACHE_HOME/mz/stems/`).
 

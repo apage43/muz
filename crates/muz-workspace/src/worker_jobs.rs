@@ -1,7 +1,7 @@
 use super::*;
 use anyhow::ensure;
 use muz_gates::{
-    AcousticCheckInput, StaticCheckInput, evaluate_acoustic_checks, evaluate_static_checks,
+    AcousticCheckInput, StaticCheckInput, evaluate_acoustic_report, evaluate_static_checks,
     performed_parts,
 };
 use muz_kernels::write_wav_stereo;
@@ -11,7 +11,7 @@ use muz_proto::{
 use muz_render::{
     Checkpoints, DEFAULT_SAMPLE_RATE, PrepareOptions, PreparedRender, RenderError, RenderOutput,
     RenderRequest, RenderWarning, SectionMode, Selection, VocalFallback, VocalPolicy,
-    acoustic_bus_targets, ensure_renderable_topology,
+    ensure_renderable_topology,
 };
 use std::collections::BTreeMap;
 
@@ -116,12 +116,14 @@ fn execute_with(
     .fresh_stem_cache(fresh)
     .checkpoints(checkpoints.clone());
     if gates {
-        // Buses named by an acoustic rule are measured under their bus ids.
-        request = request.stems(Selection::All).buses(Selection::Only(
-            acoustic_bus_targets(&prepared.topology)
-                .into_iter()
-                .collect(),
-        ));
+        let occurrence = section
+            .map(|s| muz_render::resolve_section(&prepared.topology.spine, s))
+            .transpose()
+            .map_err(render_error)?;
+        let capture = muz_gates::AcousticCapture::for_render(&prepared.topology, occurrence);
+        request = request
+            .stems(Selection::Only(capture.tracks))
+            .buses(Selection::Only(capture.buses));
     }
     let output = match prepared.render(&request) {
         Ok(output) => output,
@@ -154,7 +156,7 @@ fn execute_with(
     } = output;
     if gates {
         stems.extend(buses);
-        metrics.extend(evaluate_acoustic_checks(&AcousticCheckInput {
+        metrics.extend(evaluate_acoustic_report(&AcousticCheckInput {
             topology: &topo,
             start_frame,
             section: section.as_deref(),

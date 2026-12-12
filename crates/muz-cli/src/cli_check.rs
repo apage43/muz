@@ -12,19 +12,19 @@ use crate::errors::{check_failed, compile_failed};
 use crate::{compile_workspace, render_diagnostics};
 use anyhow::{Context, Result};
 use muz_gates::{
-    AcousticCheckInput, AudioMeasurements, StaticCheckInput, StereoSignal, attach_baseline_deltas,
-    evaluate_acoustic_checks, evaluate_static_checks,
+    AcousticCapture, AcousticCheckInput, StaticCheckInput, StereoSignal, attach_baseline_deltas,
+    evaluate_acoustic_report, evaluate_static_checks,
 };
 use muz_render::{
     Checkpoints, DEFAULT_SAMPLE_RATE, RenderOutput, RenderRequest, SectionMode, Selection,
-    VocalFallback, VocalPolicy, acoustic_bus_targets, ensure_renderable_topology,
+    VocalFallback, VocalPolicy, ensure_renderable_topology,
 };
 use muz_score::CompiledWorkspace;
 use muz_types::{
     Diagnostic, DiagnosticSeverity, GateMetric, GateSeverity, GateStatus, SessionTopology,
 };
 use muz_workspace::{DaemonChoice, DaemonMode, Session};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// `mz check` arguments.
@@ -138,9 +138,6 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         compile_warnings.extend(check_report::group_performance(&events));
     }
     let mut metrics = static_check_metrics(&plan)?;
-    let references =
-        check_report::load_references(&opts.references, plan.topology(), DEFAULT_SAMPLE_RATE)?;
-
     if !run_audio {
         if opts.json {
             metrics.extend(events.into_iter().map(check_report::performance_metric));
@@ -151,7 +148,7 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
         eprintln!("{}", render_diagnostics(&compile_warnings));
     }
 
-    let (topo, section) = run_check_render(plan, opts, daemon.as_mut(), &references, &mut metrics)?;
+    let (topo, section) = run_check_render(plan, opts, daemon.as_mut(), &mut metrics)?;
     let comparison = apply_baselines(opts, &ws, &mut metrics);
     if let Err(error) = &comparison {
         eprintln!("error: {error:#}");
@@ -281,7 +278,7 @@ fn static_summary(ws: &CompiledWorkspace) -> String {
     )
 }
 
-/// Renders the master, every track stem and the buses acoustic rules measure
+/// Renders the master and the tracks and buses covered by acoustic rules
 /// (a section exactly, through the checkpoint store), in the daemon when one
 /// is attached, and runs the acoustic checks on the result. A render that
 /// fails as a check (a non-finite sample: `render.non_finite`) adds its row
@@ -291,7 +288,6 @@ fn run_check_render(
     plan: muz_perform::PerformancePlan<'_>,
     opts: &CheckOptions<'_>,
     daemon: Option<&mut Session>,
-    references: &BTreeMap<String, StereoSignal>,
     metrics: &mut Vec<GateMetric>,
 ) -> Result<(SessionTopology, Option<String>)> {
     let ws = plan.workspace();
@@ -301,24 +297,24 @@ fn run_check_render(
         fallback: opts.vocals,
         ..Default::default()
     };
-    let bus_targets: BTreeSet<String> = acoustic_bus_targets(topo).into_iter().collect();
+    let section_id = opts
+        .section
+        .map(|s| muz_render::resolve_section(&topo.spine, s).map(str::to_owned))
+        .transpose()
+        .map_err(render_error)?;
+    let capture = AcousticCapture::for_render(topo, section_id.as_deref());
+    let references =
+        check_report::load_references(&opts.references, topo, &capture, DEFAULT_SAMPLE_RATE)?;
     let request = match opts.section {
         Some(section) => RenderRequest::section(section, SectionMode::Exact),
         None => RenderRequest::full(),
     }
-    .stems(Selection::All)
-    .buses(Selection::Only(bus_targets))
+    .stems(Selection::Only(capture.tracks))
+    .buses(Selection::Only(capture.buses))
     .checkpoints(opts.checkpoints.clone());
-    let resolve = |topo: &SessionTopology| {
-        opts.section
-            .map(|s| muz_render::resolve_section(&topo.spine, s).map(str::to_owned))
-            .transpose()
-            .map_err(render_error)
-    };
     let mut fallback_parts = 0;
-    let (rendered, topo, section_id) = match daemon {
+    let (rendered, topo) = match daemon {
         Some(session) => {
-            let section_id = resolve(topo)?;
             let rendered = match cli_daemon::render(
                 session,
                 ws,
@@ -340,12 +336,11 @@ fn run_check_render(
                     None => return Err(cli_daemon::render_failure(error)),
                 },
             };
-            (rendered, plan.into_topology(), section_id)
+            (rendered, plan.into_topology())
         }
         None => {
             let mut prepared = prepare_render(plan, vocals, true, false, DEFAULT_SAMPLE_RATE)?;
             fallback_parts = vocal_fallback_parts(prepared.warnings.iter().map(|w| w.code()));
-            let section_id = resolve(&prepared.topology)?;
             let rendered = match prepared.render(&request) {
                 Ok(output) => Some(output),
                 Err(error) => match error.as_failed_check(section_id.as_deref()) {
@@ -357,7 +352,7 @@ fn run_check_render(
                     None => return Err(render_error(error)),
                 },
             };
-            (rendered, prepared.topology.clone(), section_id)
+            (rendered, prepared.topology.clone())
         }
     };
     if fallback_parts > 0 {
@@ -365,7 +360,7 @@ fn run_check_render(
     }
     if let Some(output) = rendered {
         emit_render_warnings(&output.warnings);
-        measure_check_render(output, &topo, section_id.as_deref(), references, metrics);
+        measure_check_render(output, &topo, section_id.as_deref(), &references, metrics);
     }
     Ok((topo, section_id))
 }
@@ -436,20 +431,6 @@ pub(crate) fn static_check_metrics(
     }))
 }
 
-/// The master telemetry rows every acoustic report carries, unless a rule
-/// already measured the same quantity on the master.
-const TELEMETRY_ROWS: [&str; 9] = [
-    "telemetry.lufs",
-    "telemetry.lra",
-    "telemetry.true_peak_dbtp",
-    "telemetry.crest_db",
-    "telemetry.ltas_2k_4k_db",
-    "telemetry.ltas_4k_8k_db",
-    "telemetry.ltas_8k_16k_db",
-    "telemetry.mid_side_db",
-    "telemetry.sub_150hz_corr",
-];
-
 /// Runs the acoustic checks on a check render and appends the master's
 /// telemetry rows.
 fn measure_check_render(
@@ -469,7 +450,7 @@ fn measure_check_render(
     // Buses are measured under their bus ids.
     stems.extend(buses);
 
-    metrics.extend(evaluate_acoustic_checks(&AcousticCheckInput {
+    metrics.extend(evaluate_acoustic_report(&AcousticCheckInput {
         topology: topo,
         start_frame,
         section: resolved_section,
@@ -478,33 +459,4 @@ fn measure_check_render(
         stems: &stems,
         references,
     }));
-
-    let meas = AudioMeasurements::new(&master_l, &master_r, DEFAULT_SAMPLE_RATE);
-    let values = [
-        meas.integrated_lufs,
-        meas.lra_lu,
-        meas.true_peak_dbtp,
-        meas.crest_db,
-        meas.ltas_band_db(2_000.0, 4_000.0),
-        meas.ltas_band_db(4_000.0, 8_000.0),
-        meas.ltas_band_db(8_000.0, 16_000.0),
-        meas.mid_side_db,
-        meas.sub_mono_correlation(150.0),
-    ];
-    for (gate_id, value) in TELEMETRY_ROWS.into_iter().zip(values) {
-        if !metrics
-            .iter()
-            .any(|m| m.target == "master" && m.gate_id == gate_id)
-        {
-            let mut row = GateMetric::new(gate_id, "master", value, GateSeverity::Info);
-            row.section = resolved_section.map(str::to_owned);
-            row.analysis = Some(muz_types::GateAnalysis {
-                sample_rate: DEFAULT_SAMPLE_RATE,
-                start_frame,
-                frames: master_l.len() as u64,
-                settings: muz_types::AnalysisSettings::Standard,
-            });
-            metrics.push(row);
-        }
-    }
 }

@@ -210,11 +210,10 @@ fn measure_acoustic_gates(
         } else {
             (topology.clone(), RenderRequest::full())
         };
-        let request = request.stems(Selection::All).buses(Selection::Only(
-            muz_render::acoustic_bus_targets(&measurement_topology)
-                .into_iter()
-                .collect(),
-        ));
+        let capture = muz_gates::AcousticCapture::for_render(&measurement_topology, section);
+        let request = request
+            .stems(Selection::Only(capture.tracks))
+            .buses(Selection::Only(capture.buses));
         let rendered = render_desk_audio(
             ws,
             topology.clone(),
