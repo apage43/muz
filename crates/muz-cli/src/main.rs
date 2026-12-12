@@ -57,7 +57,7 @@ enum Command {
     Render(cli_render::RenderCmd),
     /// Export track and bus stems to WAV and/or WavPack
     Stems(cli_stems::StemsCmd),
-    /// Export a DAWProject bundle or `.mid` file, reporting any loss (`--strict` refuses inexact ones)
+    /// Export DAWProject or MIDI (`--strict` checks only content within the chosen format)
     Dawproject(cli_dawproject::DawprojectCmd),
     /// Import a file into a piece
     Import {

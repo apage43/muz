@@ -10,6 +10,9 @@
 //! file holds performed lengths, so the part plays them as written
 //! (`.gate(100%)`).
 
+mod readable;
+pub use readable::NoteTiming;
+
 use crate::smf_import::{SmfImport, SmfNote, SmfReadIssue};
 use muz_proto::{ScoreOverrideMode, ScoreOverrideOp, SketchCoordinateSpace, SketchNoteAtom};
 use muz_score::{CompiledWorkspace, LensEditError, recompile_with_sources, render_score_bars};
@@ -45,6 +48,8 @@ pub struct PartImport {
     pub notes: usize,
     /// What the part does not carry from the file, for the caller to report.
     pub issues: Vec<PartImportIssue>,
+    /// Present for every written note in readable mode. Empty in performed mode.
+    pub timing: Vec<NoteTiming>,
 }
 
 /// Something in the file the written part does not carry exactly.
@@ -76,23 +81,43 @@ pub enum PartImportIssue {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PartImportError {
+    Reconstruction {
+        reason: String,
+    },
     /// Not a name a part can take.
-    InvalidPartName { name: String },
+    InvalidPartName {
+        name: String,
+    },
     /// The piece already declares a part of this name.
-    PartExists { name: String },
+    PartExists {
+        name: String,
+    },
     /// `track` is not a track chunk of the file.
-    TrackNotFound { track: usize, tracks: usize },
+    TrackNotFound {
+        track: usize,
+        tracks: usize,
+    },
     /// The chosen track holds no notes.
-    EmptyTrack { track: usize },
+    EmptyTrack {
+        track: usize,
+    },
     /// No track holds notes.
     NoNotes,
     /// Several tracks hold notes; one must be chosen.
-    SeveralTracks { tracks: Vec<usize> },
+    SeveralTracks {
+        tracks: Vec<usize>,
+    },
     /// The track's notes are on several channels (a format-0 file holds
     /// every instrument in one track); one must be chosen.
-    SeveralChannels { track: usize, channels: Vec<u8> },
+    SeveralChannels {
+        track: usize,
+        channels: Vec<u8>,
+    },
     /// The track holds no notes on the chosen channel.
-    EmptyChannel { track: usize, channel: u8 },
+    EmptyChannel {
+        track: usize,
+        channel: u8,
+    },
     /// A note starts outside the piece's form.
     OutsideForm {
         at: ScoreTick,
@@ -105,12 +130,17 @@ pub enum PartImportError {
         error: LensEditError,
     },
     /// The written part does not compile with the piece.
-    Compile { diagnostics: Vec<Diagnostic> },
+    Compile {
+        diagnostics: Vec<Diagnostic>,
+    },
 }
 
 impl fmt::Display for PartImportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Reconstruction { reason } => {
+                write!(f, "cannot reconstruct readable notation because {reason}")
+            }
             Self::InvalidPartName { name } => write!(f, "`{name}` is not a valid part name"),
             Self::PartExists { name } => write!(f, "piece already declares part `{name}`"),
             Self::TrackNotFound { track, tracks } => {
@@ -293,6 +323,26 @@ pub fn import_part(
     ws: &CompiledWorkspace,
     options: &PartImportOptions<'_>,
 ) -> Result<PartImport, PartImportError> {
+    import(smf, ws, options, None)
+}
+
+/// Infer named durations and a gate per section. Refuse if either edge of
+/// any re-performed note differs by more than `budget` canonical ticks.
+pub fn import_readable_part(
+    smf: &SmfImport,
+    ws: &CompiledWorkspace,
+    options: &PartImportOptions<'_>,
+    budget: u64,
+) -> Result<PartImport, PartImportError> {
+    import(smf, ws, options, Some(budget))
+}
+
+fn import(
+    smf: &SmfImport,
+    ws: &CompiledWorkspace,
+    options: &PartImportOptions<'_>,
+    budget: Option<u64>,
+) -> Result<PartImport, PartImportError> {
     let name = options.part;
     if !valid_part_name(name) {
         return Err(PartImportError::InvalidPartName {
@@ -375,6 +425,16 @@ pub fn import_part(
         .filter(|n| on_channel(n.channel))
         .collect();
     sorted.sort_by_key(|n| (n.start, n.key));
+    if budget.is_some()
+        && issues
+            .iter()
+            .any(|issue| matches!(issue, PartImportIssue::Read(_)))
+    {
+        return Err(PartImportError::Reconstruction {
+            reason: "the track contains rounded positions or ambiguous note edges".into(),
+        });
+    }
+    let mut gates = BTreeMap::new();
     let mut zero_length = 0;
     let mut rounded = (0, 0.0_f32);
     let mut written = 0;
@@ -392,6 +452,14 @@ pub fn import_part(
             }
             if note.start < section.span.start || note.start >= section.span.end {
                 continue;
+            }
+            if budget.is_some() && (note.end <= note.start || note.end > section.span.end) {
+                return Err(PartImportError::Reconstruction {
+                    reason: format!(
+                        "MIDI {} at tick {} requires a cut or has no duration",
+                        note.key, note.start.0
+                    ),
+                });
             }
             if note.end <= note.start {
                 zero_length += 1;
@@ -421,7 +489,15 @@ pub fn import_part(
         }
         written += notes.len();
         let mut scores = Vec::new();
-        for voice in voices(&notes) {
+        let mut parts = voices(&notes);
+        let gate = if let Some(limit) = budget {
+            let gate = readable::infer(section, &mut parts, limit)?;
+            gates.insert(section.span.start, gate);
+            gate
+        } else {
+            100
+        };
+        for voice in parts {
             let op = ScoreOverrideOp {
                 part_id: name.to_owned(),
                 occurrence: OccurrencePath(vec![section.id.clone()]),
@@ -451,7 +527,7 @@ pub fn import_part(
             })?;
             scores.push(bars);
         }
-        write_part(&mut source, name, &section.id, &scores);
+        write_part(&mut source, name, &section.id, &scores, gate);
     }
     if written == 0 {
         return Err(PartImportError::EmptyTrack { track: track.index });
@@ -481,8 +557,13 @@ pub fn import_part(
     if bends > 0 {
         issues.push(PartImportIssue::PitchBends { count: bends });
     }
-    verify(ws, name, &source)?;
+    let compiled = verify(ws, name, &source)?;
+    let timing = match budget {
+        Some(limit) => readable::measure(&compiled, name, sorted, &gates, limit)?,
+        None => Vec::new(),
+    };
     Ok(PartImport {
+        timing,
         source,
         track: track.index,
         notes: written,
@@ -492,7 +573,11 @@ pub fn import_part(
 
 /// Compiles the piece with the part added to its target file, so a part
 /// that would not compile is an error here rather than in the next command.
-fn verify(ws: &CompiledWorkspace, name: &str, source: &str) -> Result<(), PartImportError> {
+fn verify(
+    ws: &CompiledWorkspace,
+    name: &str,
+    source: &str,
+) -> Result<CompiledWorkspace, PartImportError> {
     let target = if ws.source.files.contains_key(&ws.source.target_path) {
         ws.source.target_path.clone()
     } else {
@@ -521,7 +606,7 @@ fn verify(ws: &CompiledWorkspace, name: &str, source: &str) -> Result<(), PartIm
             diagnostics: Vec::new(),
         });
     }
-    Ok(())
+    Ok(compiled)
 }
 
 /// The track, and the channel where there is one, of a read issue.
@@ -537,7 +622,7 @@ fn read_issue_place(issue: &SmfReadIssue) -> (usize, Option<u8>) {
 /// Appends one section's declaration: a `score` value, or a `stack` of
 /// one per voice, played at the written lengths (`.gate(100%)`), since the
 /// file's lengths are already performed.
-fn write_part(out: &mut String, name: &str, section: &str, scores: &[Vec<String>]) {
+fn write_part(out: &mut String, name: &str, section: &str, scores: &[Vec<String>], gate: u8) {
     if !out.is_empty() {
         out.push('\n');
     }
@@ -565,7 +650,7 @@ fn write_part(out: &mut String, name: &str, section: &str, scores: &[Vec<String>
             out.push_str("])");
         }
     }
-    out.push_str(".gate(100%)\n");
+    out.push_str(&format!(".gate({gate}%)\n"));
 }
 
 #[cfg(test)]
@@ -599,7 +684,7 @@ mod tests {
         )
         .unwrap();
         let good = "part x in a#1 : Poly = score {\n  | c4:w |\n}.gate(100%)\n";
-        assert_eq!(verify(&ws, "x", good), Ok(()));
+        assert!(verify(&ws, "x", good).is_ok());
         let unknown_section = good.replace("a#1", "b#1");
         assert!(matches!(
             verify(&ws, "x", &unknown_section),

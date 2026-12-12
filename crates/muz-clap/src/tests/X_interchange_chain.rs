@@ -12,7 +12,7 @@ use muz_render::{
     Checkpoints, PrepareOptions, PreparedRender, RenderRequest, Selection, StemCaching,
     ensure_renderable_topology,
 };
-use muz_score::{CompiledWorkspace, compile_source_str};
+use muz_score::compile_source_str;
 use std::path::Path;
 
 /// A patch instrument through a built-in insert, a patch effect and the
@@ -139,7 +139,6 @@ fn host_device(
 #[allow(clippy::too_many_arguments)] // test helper; each argument is part of the host setup
 fn host_channel(
     rate: u32,
-    ws: &CompiledWorkspace,
     archive: &Path,
     project: &Element,
     name: &str,
@@ -153,10 +152,7 @@ fn host_channel(
     for (i, device) in devices.iter().enumerate() {
         let instrument = i == 0 && signal.is_none();
         let (kind, events) = if instrument {
-            (
-                Muz2PluginKind::Instrument,
-                host_events(ws, project, name, rate),
-            )
+            (Muz2PluginKind::Instrument, host_events(project, name, rate))
         } else {
             (Muz2PluginKind::Fx, Vec::new())
         };
@@ -205,7 +201,19 @@ fn the_chain_nulls_at_a_44k1_host_rate() {
 }
 
 fn chain_nulls(rate: u32) {
-    let ws = compile_source_str("chain.mz", PIECE).unwrap_or_else(|d| panic!("{d:#?}"));
+    verify_chain(rate, PIECE, false)
+}
+
+const TRANSFER: &str = include_str!("../../tests/fixtures/transfer.mz");
+
+#[test]
+fn layered_expression_and_tempo_steps_replay_from_the_archive() {
+    let (strict, _) = TRANSFER.split_once("automate ").unwrap();
+    verify_chain(48_000, strict, true);
+}
+
+fn verify_chain(rate: u32, source: &str, layered: bool) {
+    let ws = compile_source_str("chain.mz", source).unwrap_or_else(|d| panic!("{d:#?}"));
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("chain.dawproject");
     let report = export_dawproject(
@@ -220,6 +228,31 @@ fn chain_nulls(rate: u32) {
     assert!(report.passes_strict(), "{:?}", report.non_exact());
     let project = parse(&String::from_utf8(read_entry(&archive, "project.xml")).unwrap());
 
+    let mut channels = vec![("line_trk", None), ("pad_trk", Some("keys_bus"))];
+    if layered {
+        channels.push(("shadow", Some("keys_bus")));
+    }
+    let mut tracks = Vec::new();
+    project.find("Track", &mut tracks);
+    let channel = |name: &str| {
+        tracks
+            .iter()
+            .find(|t| t.attrs["name"] == name)
+            .unwrap()
+            .all("Channel")
+            .next()
+            .unwrap()
+    };
+    for &(track, bus) in &channels {
+        assert_eq!(
+            channel(track).attrs["destination"],
+            channel(bus.unwrap_or("master")).attrs["id"]
+        );
+    }
+    assert_eq!(
+        channel("keys_bus").attrs["destination"],
+        channel("master").attrs["id"]
+    );
     let mut prepared = PreparedRender::prepare(
         &ws,
         ensure_renderable_topology(&ws),
@@ -249,8 +282,8 @@ fn chain_nulls(rate: u32) {
     for (blocks, exact) in [(ALIGNED, true), (IRREGULAR, false)] {
         let mut keys_bus_in: Stereo = [vec![0.; frames], vec![0.; frames]];
         let mut master_in: Stereo = [vec![0.; frames], vec![0.; frames]];
-        for (track, bus) in [("line_trk", None), ("pad_trk", Some("keys_bus"))] {
-            let hosted = host_channel(rate, &ws, &archive, &project, track, None, frames, blocks);
+        for &(track, bus) in &channels {
+            let hosted = host_channel(rate, &archive, &project, track, None, frames, blocks);
             // Instrument, inserts and fader, sample for sample.
             let stem = stereo(&rendered.stems[track]);
             let db = residual_db(&hosted, &stem);
@@ -269,7 +302,6 @@ fn chain_nulls(rate: u32) {
         }
         let keys_bus = host_channel(
             rate,
-            &ws,
             &archive,
             &project,
             "keys_bus",
@@ -286,7 +318,6 @@ fn chain_nulls(rate: u32) {
         );
         let master = host_channel(
             rate,
-            &ws,
             &archive,
             &project,
             "master",
@@ -297,4 +328,81 @@ fn chain_nulls(rate: u32) {
         let master_db = residual_db(&master, &stereo(&rendered.master));
         assert!(master_db < -120., "master residual {master_db} dBFS");
     }
+}
+
+#[test]
+fn automation_reaches_the_instrument_on_the_new_tempo_boundary() {
+    let ws = compile_source_str("transfer.mz", TRANSFER).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("transfer.dawproject");
+    let report = export_dawproject(
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
+        &DawProjectOptions::default(),
+        &archive,
+    )
+    .unwrap();
+    assert!(
+        report
+            .non_exact()
+            .iter()
+            .any(|i| i.code == "automation.host_smoothed"),
+        "{report:?}"
+    );
+    let project = parse(&String::from_utf8(read_entry(&archive, "project.xml")).unwrap());
+    let events = host_events(&project, "line_trk", 48_000);
+    let moves = events
+        .iter()
+        .filter_map(|&(at, event)| match event {
+            Muz2EventKind::ParamValue { param, value } => Some((at, param, value)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let cutoff = ws
+        .topology
+        .devices
+        .iter()
+        .find(|dev| dev.path == "line_trk.instrument")
+        .unwrap()
+        .spec
+        .params
+        .iter()
+        .find(|p| p.id == "cutoff_hz")
+        .unwrap()
+        .index;
+    assert_eq!(moves, [(0, cutoff, 1800.), (96_000, cutoff, 400.)]);
+    let attacks = events
+        .iter()
+        .filter_map(|&(at, event)| matches!(event, Muz2EventKind::NoteOn { .. }).then_some(at))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        attacks,
+        [0, 24000, 48000, 60000, 72000, 72000, 96000, 156000, 156000]
+    );
+    let device = channel_devices(&project, "line_trk")[0];
+    let play = |events: &[(usize, Muz2EventKind)]| {
+        host_device(
+            48_000,
+            &archive,
+            device,
+            Muz2PluginKind::Instrument,
+            events,
+            None,
+            216000,
+            IRREGULAR,
+        )
+    };
+    let automated = play(&events);
+    let held = play(
+        &events
+            .into_iter()
+            .filter(|(at, e)| *at == 0 || !matches!(e, Muz2EventKind::ParamValue { .. }))
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(automated[0][..96_000], held[0][..96_000]);
+    assert!(
+        automated[0][96_000..]
+            .iter()
+            .zip(&held[0][96_000..])
+            .any(|(a, b)| (a - b).abs() > 1e-4)
+    );
 }

@@ -43,7 +43,10 @@ pub use smf_import::{
     SmfControl, SmfImport, SmfMeter, SmfNote, SmfPitchBend, SmfReadError, SmfReadIssue, SmfTempo,
     SmfTrack, read_smf, read_smf_file,
 };
-pub use smf_part::{PartImport, PartImportError, PartImportIssue, PartImportOptions, import_part};
+pub use smf_part::{
+    NoteTiming, PartImport, PartImportError, PartImportIssue, PartImportOptions, import_part,
+    import_readable_part,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FidelityReport {

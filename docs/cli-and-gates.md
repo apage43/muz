@@ -15,8 +15,8 @@ Every public subcommand and option matches `mz <command> --help`:
 | `mz fmt [paths...]` | Canonical CST formatter preserving all tokens and comments (normalizes whitespace and indentation; refuses with `E0149` if reformatted output would not re-lex and re-parse equivalently). | `--check` (exits `1` if formatting differs) |
 | `mz render <path>` | Offline audio render to WAV (default `<piece_name>.wav`). | `-o`/`--out <wav>`, `--section <sec#k>`, `--fresh`, `--preview` (requires `--section`), `--tail <seconds>`, `--allow-vocal-fallback`, `--sample-rate <8000..=384000>` (default `48000`), `--bit-depth 16\|24\|32` (default `32`), `--daemon`, `--no-daemon` |
 | `mz stems <path>` | Export per-track stems (and optional `bus_<id>` bus stems) to a directory (default `<piece_root>/stems`). | `-o`/`--out-dir <dir>`, `--buses` (conflicts with `--only`), `--only <ids>` (comma-separated or repeated track/bus ids), `--section <sec#k>`, `--format wav\|wavpack\|both` (default `both`), `--allow-vocal-fallback`, `--sample-rate <8000..=384000>` (default `48000`), `--bit-depth 16\|24\|32` (default `32`), `--daemon`, `--no-daemon` |
-| `mz dawproject <path> -o <file>` | Export a `.dawproject` session bundle—or a Standard MIDI File when `<file>` ends in `.mid`/`.midi`—with a per-item fidelity report. | `-o`/`--out <file>` (required), `--strict` (exits `1` on any `Approximated` or `Dropped` issue), `--stems` (render every track and embed stems as muted audio tracks; invalid with `.mid`/`.midi`) |
-| `mz import midi <file.mid> --part <name>` | Write one track and MIDI channel of a Standard MIDI File as a `.mz` part file for a piece (prints to stdout unless `-o` is given). | `--part <name>` (required), `--piece <path>` (default `.`), `--track <n>` (0-based; default: only track with notes), `--channel <1..=16>` (default: only channel with notes), `-o`/`--out <path>` (never overwrites an existing file) |
+| `mz dawproject <path> -o <file>` | Export a `.dawproject` session bundle—or a Standard MIDI File when `<file>` ends in `.mid`/`.midi`—with a per-item fidelity report. | `-o`/`--out <file>` (required), `--strict` (exits `1` for in-scope losses), `--json`, `--stems` (render every track and embed stems as muted audio tracks; invalid with `.mid`/`.midi`) |
+| `mz import midi <file.mid> --part <name>` | Write one track and MIDI channel of a Standard MIDI File as a `.mz` part file for a piece (prints to stdout unless `-o` is given). | `--part <name>` (required), `--readable <ticks>`, `--piece <path>` (default `.`), `--track <n>` (0-based; default: only track with notes), `--channel <1..=16>` (default: only channel with notes), `-o`/`--out <path>` (never overwrites an existing file) |
 | `mz vocals <path>` | Synthesize or warm cached vocal parts to WAV (default `<piece_root>/vocals`) via the configured JSON-stdio backend (`scripts/mz_vocal_worker.py`). | `--track <id>`, `-o`/`--out-dir <dir>`, `--fresh` |
 | `mz devices list` | List all 42 built-in devices with categories, I/O layouts, and parameter names. | `--json` |
 | `mz devices inspect <alias_or_path>` | Inspect a built-in device ID or an external CLAP/VST3 plugin alias or path. | `--json`, `--daemon`, `--no-daemon` |
@@ -70,7 +70,7 @@ Every `mz` invocation exits with one of five status codes:
 | Exit Status | Meaning | Examples |
 | --- | --- | --- |
 | `0` | Success | Command completed (`mz eval` exits `0` even when `failing_checks` is non-empty; `mz check` is the gate). |
-| `1` | Check failed | `mz check` rules or assertions failed; `mz fmt --check` found unformatted files; `mz dawproject --strict` rejected `Approximated` or `Dropped` fidelity issues. |
+| `1` | Check failed | `mz check` rules or assertions failed; `mz fmt --check` found unformatted files; `mz dawproject --strict` rejected in-scope `Approximated` or `Dropped` fidelity issues. |
 | `2` | Usage error | Unknown command or flag; malformed or out-of-range CLI arguments; semantic usage errors such as `--preview` without `--section`, an invalid `--tail`, a bad `--size`, a malformed or duplicate `--reference`, `--stems` with a `.mid`/`.midi` output, an unknown `mz docs` topic, a missing collaboration root, `mz request --answer` with neither `--pick` nor `--comment`, or a non-existent `mz fmt` path. |
 | `3` | Compile error | Parse, semantic analysis, patch compilation, evaluation, check-rule lowering, or performance errors. |
 | `4` | Runtime failure | Rendering, I/O, daemon, external plugin, vocal backend, or other runtime errors. |
@@ -233,10 +233,16 @@ A dash (`null` in JSON) means there is no comparable finite value. Assertions, d
 
 Editable notes in both formats use the generic performance, including timing and velocity changes from `with`. Two tracks playing the same part get the same editable notes. Bow choices, string-specific releases and individual string control movements belong to the instrument performance. Use `--stems` on a DAWProject export to keep each track's rendered version alongside the editable notes.
 
-`mz dawproject <path> -o <file>` is export-only (there is no DAWProject import). Export is not full fidelity across all `.mz` constructs; instead, every item is audited and every loss is reported as a `FidelityIssue` graded `Exact`, `Approximated`, or `Dropped`:
+`mz dawproject <path> -o <file>` exports a session. Choose a `.mid` or `.midi` destination for a performance-only Standard MIDI File. To decide whether the result will serve your purpose, read both lists in the report.
 
-- `--strict` refuses the export (exit `1`, writing nothing) whenever any `FidelityIssue` is `Approximated` or `Dropped`.
-- Serializes `FormSpine`, `SessionTopology`, tracks, buses, automation, and `DeviceState` from the 42-device `BUILTIN_DEVICES` catalogue.
+- **Strict blockers** are `Approximated` or `Dropped` items within the chosen format. For MIDI these include timing beyond the file’s resolution, unsupported gestures and lost note expression. A lost solo instruction also blocks strict export because it changes which parts would sound. For DAWProject the device graph and its automation are in scope too.
+- **Outside the format** lists content that the file cannot represent by design. MIDI leaves behind instruments, inserts, sidechains, audio routing, graph automation and mix settings. A successful strict MIDI export can still require you to rebuild the mix.
+
+`--strict` exits with status 1 if the first list has any entries. Refusal leaves the destination absent or unchanged. With `--json`, stdout carries `format`, `strict`, `exported`, `passes_strict`, all in-scope `issues`, the `strict_blockers` subset and `outside_format`, including on refusal. Without the flag, the CLI prints both counts and lists losses by code and path.
+
+DAWProject export covers the following session data.
+
+- `FormSpine`, `SessionTopology`, tracks, buses, automation, and `DeviceState` from the 42-device `BUILTIN_DEVICES` catalogue.
 - Native devices and `patch` devices travel as `Muz2.clap` instances (`Exact` / `device.muz2_state`), except `patch` devices referencing external sample files (`Approximated` / `device.asset_external`) and devices carrying rack/kit/zone/IR specs (`Approximated` / `device.unhosted_spec`).
 - Track `Mute` is always written `false`; sends and bus pan come from `.mz` topology only.
 - Scheduled automation that a host delivers as smoothed parameter changes is reported as `automation.host_smoothed` (`Approximated`); automation targeting devices inside an `fx.rack` is reported as `automation.unmapped_param` (`Dropped`).
@@ -245,11 +251,17 @@ Editable notes in both formats use the generic performance, including timing and
 
 ### Standard MIDI Import (`mz import midi`)
 
-`mz import midi <file.mid> --part <name> [--piece <path>] [--track <n>] [--channel <1..=16>] [-o <out.mz>]` writes one track and MIDI channel of a Standard MIDI File as a `.mz` part file bound to the target piece's form and bars:
+`mz import midi <file.mid> --part <name> [--piece <path>] [--track <n>] [--channel <1..=16>] [--readable <ticks>] [-o <out.mz>]` writes one track and MIDI channel of a Standard MIDI File as a `.mz` part file bound to the target piece's form and bars:
 
 - Refuses to merge notes from multiple tracks or channels (require `--track` / `--channel` when more than one has notes).
 - Never overwrites an existing `--out` file.
 - Reports non-imported or adjusted items (controllers, pitch bends, tempo/meter mismatches, rounded velocities, notes trimmed at section ends) to stderr.
+
+By default the writer keeps performed note lengths with `.gate(100%)`. For example, a whole note played at 92% gate returns as `c4:92/25 r:8/25`. To try recovering simpler notation without moving either sounding edge, use `mz import midi take.mid --piece piece.mz --part take --readable 0`. In this example you get `c4:w` with `.gate(92%)`.
+
+The number after `--readable` is the maximum error for **each** onset and release in canonical ticks (960,000 per beat). For example, 9,600 ticks is one hundredth of a beat. The importer rounds attacks to the nearest thirty-second from each section start, tries named durations and chooses a whole percentage gate for each section. It minimizes the largest release error and favors a larger gate on ties. The result is an inference. MIDI does not record what the player saw on the page.
+
+The importer compiles and performs the proposed part, then prints each key, original start tick, gate and signed timing errors to stderr. Positive errors mean later. It refuses to write when timing exceeds the budget, the note count or pitch changes, the input has ambiguous or rounded positions, or a note would need trimming at a section boundary. Omit `--readable` to return to performed lengths.
 
 ### `Muz2.clap`
 
@@ -259,7 +271,23 @@ What the test suite establishes for `Muz2.clap`:
 - Replaying a strict `DAWProject` export—covering a custom `patch` instrument, a built-in instrument, built-in and `patch` insert FX, track faders (gain and pan), a bus with inserts, and a master chain—through `Muz2.clap` at both 48 kHz and 44.1 kHz host sample rates nulls against `mz render`'s track stems, bus outputs, and master (bit-exact on engine-aligned block sizes over the form, and below `-120 dBFS` across irregular block sizes and summed buses/master).
 - Subnormal inputs flush to zero identically to the engine, and host parameter changes (in-block and flushed) glide using the same 20 ms live parameter policy as `mz desk`.
 
-Parity is not established for external third-party plugins or for device configurations exported as `Approximated` or `Dropped`.
+These tests use a local replay harness. They do not establish compatibility with a particular DAW or external plugin.
+
+#### Check an installed host
+
+Use [the transfer fixture](../crates/muz-clap/tests/fixtures/transfer.mz) for an attended check. From the repository root, create a session and reference files in a fresh directory.
+
+```sh
+piece=crates/muz-clap/tests/fixtures/transfer.mz
+out=$(mktemp -d)
+mz dawproject "$piece" --stems --json -o "$out/transfer.dawproject" > "$out/fidelity.json"
+mz render "$piece" --sample-rate 48000 --bit-depth 32 -o "$out/master.wav"
+mz stems "$piece" --sample-rate 48000 --bit-depth 32 --buses -o "$out/stems"
+```
+
+Record the host version, platform, plugin build, block size and sample rate. Import at 48 kHz. Leave reference tracks muted. Check that the two layers follow the same nine attacks, including the chord at frame 156,000. The tempo changes from 120 to 96 BPM at frame 96,000. The cutoff on `line_trk` moves from 1,800 to 400 Hz there. The report flags `automation.host_smoothed` because live CLAP parameter changes glide. Check the volume expressions and verify that `shadow` and `pad_trk` feed `keys_bus` while `line_trk` feeds master directly.
+
+Export the host’s note timeline, track and bus stems and master from frame zero with the half-second tail. Disable normalization and dither. Compare event offsets, listen to each pair and measure the residual at unity gain. Repeat after saving and reopening the session to test state restoration. Record missing features and audible differences alongside the files. Keep any claim specific to that combination.
 
 ---
 

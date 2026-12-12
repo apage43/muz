@@ -1708,22 +1708,23 @@ fn midi_to_scientific(midi: i32) -> String {
     format!("{}{}", NAMES[pc], oct)
 }
 
+/// Beat fractions and the notation names used by the score writer.
+pub const NAMED_DURATIONS: [(i64, i64, &str); 11] = [
+    (6, 1, "w."),
+    (4, 1, "w"),
+    (3, 1, "h."),
+    (2, 1, "h"),
+    (3, 2, "q."),
+    (1, 1, "q"),
+    (3, 4, "e."),
+    (1, 2, "e"),
+    (3, 8, "s."),
+    (1, 4, "s"),
+    (1, 8, "t"),
+];
 fn format_duration_ticks(ticks: ScoreTick) -> String {
-    const NAMED: [(i64, i64, &str); 11] = [
-        (6, 1, "w."),
-        (4, 1, "w"),
-        (3, 1, "h."),
-        (2, 1, "h"),
-        (3, 2, "q."),
-        (1, 1, "q"),
-        (3, 4, "e."),
-        (1, 2, "e"),
-        (3, 8, "s."),
-        (1, 4, "s"),
-        (1, 8, "t"),
-    ];
     let t = ticks.0;
-    for (n, d, name) in NAMED {
+    for (n, d, name) in NAMED_DURATIONS {
         if t * d == CANONICAL_PPQ * n {
             return name.to_owned();
         }

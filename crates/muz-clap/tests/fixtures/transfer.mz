@@ -1,0 +1,26 @@
+piece transfer
+meter 4/4
+tempo 120bpm, turn#1: 96bpm
+key C major
+form opening:1 turn:1
+tail 0.5s
+
+part line : Poly = score {
+  | c4:q e4:q@vel(60%) g4:e a4:e [c5 e5]:q |
+  | d4:h [f4 a4]:h |
+}.express({ volume: 0.625 })
+
+part pad : Poly {
+  score {
+    | [c3 g3 e4]:w |
+    | [d3 a3 f4]:h. r:q |
+  }
+}
+
+track line_trk = line -> synth.studio(cutoff = 1800Hz) -> [hp(90Hz)] -> master @ -4dB, pan = -0.3
+track shadow = line -> synth.studio(cutoff = 700Hz) -> keys_bus @ -9dB
+track pad_trk = pad -> synth.studio() -> [comp(thresh = -18dB, ratio = 3.0)] -> keys_bus @ -2dB, pan = 0.25
+bus keys_bus = [hp(60Hz)] -> master @ -1.5dB
+bus master = [comp(thresh = -10dB, ratio = 2.0)]
+
+automate line_trk.instrument.cutoff_hz = curve([[0beats, 1800Hz], [4beats, 400Hz]], "step")

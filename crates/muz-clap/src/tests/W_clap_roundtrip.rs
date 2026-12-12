@@ -166,15 +166,37 @@ fn native(ws: &CompiledWorkspace, part: &str, track: &str) -> Stereo {
 /// What a host sends for the clip of `track`, at absolute frames of `rate`:
 /// notes and their expressions, channel controllers and pitch bend.
 pub(super) fn host_events(
-    ws: &CompiledWorkspace,
     project: &Element,
     track: &str,
     rate: u32,
 ) -> Vec<(usize, Muz2EventKind)> {
-    let spine = &ws.topology.spine;
+    // Read the clock back from the archive. Consulting the input score here
+    // would hide a missing or displaced tempo point.
+    let mut timelines = Vec::new();
+    project.find("TempoAutomation", &mut timelines);
+    let [tempo] = timelines[..] else {
+        panic!("one tempo map")
+    };
+    let points = tempo
+        .all("RealPoint")
+        .map(|point| {
+            assert_eq!(point.attrs["interpolation"], "hold");
+            (point.attr::<f64>("time"), point.attr::<f64>("value"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(points[0].0, 0.0);
     let frame = |beats: f64| {
-        let tick = ScoreTick((beats * CANONICAL_PPQ as f64).round() as i64);
-        (spine.ticks_to_seconds(tick).0 * f64::from(rate)).round() as usize
+        let mut seconds = 0.;
+        for (i, &(start, bpm)) in points.iter().enumerate() {
+            if start >= beats {
+                break;
+            }
+            let end = points
+                .get(i + 1)
+                .map_or(beats, |&(next, _)| beats.min(next));
+            seconds += (end - start) * 60. / bpm;
+        }
+        (seconds * f64::from(rate)).round() as usize
     };
     let mut tracks = Vec::new();
     project.find("Track", &mut tracks);
@@ -271,6 +293,40 @@ pub(super) fn host_events(
             events.push((frame(point.attr("time")), 1, kind));
         }
     }
+    let mut devices = Vec::new();
+    project.find("ClapPlugin", &mut devices);
+    let instrument = devices
+        .iter()
+        .find(|d| d.attrs["name"] == format!("{track}.instrument"))
+        .unwrap();
+    let mut params = Vec::new();
+    instrument.find("RealParameter", &mut params);
+    let mut automations = Vec::new();
+    project.find("Points", &mut automations);
+    for timeline in automations {
+        let Some(id) = timeline
+            .all("Target")
+            .next()
+            .and_then(|t| t.attrs.get("parameter"))
+        else {
+            continue;
+        };
+        let Some(param) = params.iter().find(|p| p.attrs.get("id") == Some(id)) else {
+            continue;
+        };
+        let param = ParamIdx(param.attr("parameterID"));
+        for point in timeline.all("RealPoint") {
+            assert_eq!(point.attrs["interpolation"], "hold");
+            events.push((
+                frame(point.attr("time")),
+                1,
+                Muz2EventKind::ParamValue {
+                    param,
+                    value: point.attr("value"),
+                },
+            ));
+        }
+    }
     events.sort_by_key(|e| (e.0, e.1));
     events.into_iter().map(|(at, _, kind)| (at, kind)).collect()
 }
@@ -360,7 +416,7 @@ fn replay(
             .find(|d| d.attrs["name"] == format!("{track}.instrument"))
             .unwrap();
         let state_path = &instrument.all("State").next().unwrap().attrs["path"];
-        let events = host_events(ws, &project, track, RATE);
+        let events = host_events(&project, track, RATE);
         let rendered = hosted(&read_entry(&archive, state_path), &events);
         let reference = native(ws, part, track);
         super::assert_null(&rendered, &reference);

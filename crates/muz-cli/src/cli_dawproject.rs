@@ -22,9 +22,12 @@ pub(crate) struct DawprojectCmd {
     /// Output `.dawproject` or `.mid` file path
     #[arg(short, long)]
     out: PathBuf,
-    /// Fail if any part of the piece would be approximated or dropped
+    /// Reject approximations and losses in the selected format. MIDI omits the audio graph even in strict mode.
     #[arg(long)]
     strict: bool,
+    /// Print a JSON fidelity report, including on strict refusal
+    #[arg(long)]
+    json: bool,
     /// Render every track and embed the stems as muted audio tracks (`.dawproject` only)
     #[arg(long)]
     stems: bool,
@@ -32,14 +35,20 @@ pub(crate) struct DawprojectCmd {
 
 /// `mz dawproject`.
 pub(crate) fn run(cmd: DawprojectCmd) -> Result<()> {
-    println!(
-        "{}",
-        run_dawproject(&cmd.path, &cmd.out, cmd.strict, cmd.stems)?
-    );
+    let summary = run_dawproject(&cmd.path, &cmd.out, cmd.strict, cmd.stems, cmd.json)?;
+    if !cmd.json {
+        println!("{summary}");
+    }
     Ok(())
 }
 
-pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -> Result<String> {
+pub fn run_dawproject(
+    path: &Path,
+    out: &Path,
+    strict: bool,
+    with_stems: bool,
+    json: bool,
+) -> Result<String> {
     let ws = compile_or_report(path)?;
     let plan = muz_perform::PerformancePlan::owned(&ws, ensure_renderable_topology(&ws));
     if let Some(parent) = out.parent()
@@ -83,43 +92,50 @@ pub fn run_dawproject(path: &Path, out: &Path, strict: bool, with_stems: bool) -
         export_dawproject(&plan, &options, out)
     };
 
-    let print_issue = |issue: &muz_types::FidelityIssue| {
-        eprintln!(
-            "fidelity[{:?}:{}]: {}",
-            issue.severity, issue.code, issue.node_path
-        );
-    };
-    match res {
-        Ok(report) => {
-            let non_exact = report.non_exact();
-            for &issue in &non_exact {
-                print_issue(issue);
-            }
-            for issue in &report.outside_format {
-                eprintln!(
-                    "outside format[{:?}:{}]: {}",
-                    issue.severity, issue.code, issue.node_path
-                );
-            }
-            Ok(format!(
-                "exported `{}` -> {} (strict={}, {} non-exact fidelity issue(s), {} outside the format)",
-                plan.topology().piece_name,
-                out.display(),
-                strict,
-                non_exact.len(),
-                report.outside_format.len()
-            ))
-        }
-        Err(InterchangeError::StrictFidelityRejected(report)) => {
-            let non_exact = report.non_exact();
-            for &issue in &non_exact {
-                print_issue(issue);
-            }
-            Err(check_failed(format!(
-                "`--strict` export rejected due to {} non-exact fidelity issue(s)",
-                non_exact.len()
-            )))
-        }
+    let (report, exported) = match res {
+        Ok(report) => (report, true),
+        Err(InterchangeError::StrictFidelityRejected(report)) => (report, false),
         Err(other) => bail!("export failed: {other}"),
+    };
+    let format = if is_smf { "midi" } else { "dawproject" };
+    let blockers = report.non_exact();
+    let outside = &report.outside_format;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "format":format,"strict":strict,"exported":exported,
+                "passes_strict":report.passes_strict(),
+                "issues":report.issues,"strict_blockers":blockers,"outside_format":outside,
+            }))?
+        );
+    } else {
+        for issue in &blockers {
+            eprintln!(
+                "strict blocker[{:?}:{}]: {}",
+                issue.severity, issue.code, issue.node_path
+            );
+        }
+        for issue in outside {
+            eprintln!(
+                "outside format[{:?}:{}]: {}",
+                issue.severity, issue.code, issue.node_path
+            );
+        }
     }
+    let scope = format!(
+        "{} strict blocker(s), {} outside the format",
+        blockers.len(),
+        outside.len()
+    );
+    if !exported {
+        return Err(check_failed(format!(
+            "`--strict` {format} export rejected ({scope})"
+        )));
+    }
+    Ok(format!(
+        "exported `{}` -> {} (strict={strict}, {scope})",
+        plan.topology().piece_name,
+        out.display()
+    ))
 }

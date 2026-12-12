@@ -1399,7 +1399,7 @@ track lead_trk = lead -> synth.studio() -> master @ -3dB\n",
     )
     .unwrap();
     let bundle = tmp.path().join("out/piece.dawproject");
-    run_dawproject(&piece, &bundle, false, true).unwrap();
+    run_dawproject(&piece, &bundle, false, true, false).unwrap();
     // Zip entry names are stored uncompressed in the archive's headers.
     let bytes = std::fs::read(&bundle).unwrap();
     let has = |name: &[u8]| bytes.windows(name.len()).any(|w| w == name);
@@ -1408,9 +1408,9 @@ track lead_trk = lead -> synth.studio() -> master @ -3dB\n",
     assert!(has(b".wav"), "stems are embedded");
 
     let mid = tmp.path().join("out/piece.mid");
-    run_dawproject(&piece, &mid, false, false).unwrap();
+    run_dawproject(&piece, &mid, false, false, false).unwrap();
     assert!(std::fs::read(&mid).unwrap().starts_with(b"MThd"));
-    assert!(run_dawproject(&piece, &mid, false, true).is_err());
+    assert!(run_dawproject(&piece, &mid, false, true, false).is_err());
 }
 
 #[test]

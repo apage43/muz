@@ -358,3 +358,42 @@ fn notes_on_several_channels_need_a_channel() {
             .contains(&PartImportIssue::Controllers { count: 1 })
     );
 }
+
+#[test]
+fn readable_measures_each_compiled_note_and_enforces_both_edges() {
+    let example = compile(&format!(
+        "{SPINE}\npart lead in a : Poly = score {{ | [c4 e4]:q g4:q r:h | c5:w | }}\n{TRACK}"
+    ));
+    let (bytes, _) = smf_notes(&example, "lead_trk");
+    let mut smf = read_smf(&bytes).unwrap();
+    let piece = compile(SPINE);
+    let opts = PartImportOptions {
+        part: "copy",
+        track: None,
+        channel: None,
+    };
+    let read =
+        |smf: &crate::SmfImport, limit| crate::import_readable_part(smf, &piece, &opts, limit);
+    assert!(
+        read(&smf, 0)
+            .unwrap()
+            .timing
+            .iter()
+            .all(|n| n.gate_percent == 92)
+    );
+    let track = smf.tracks.iter().position(|t| !t.notes.is_empty()).unwrap();
+    let notes = &mut smf.tracks[track].notes;
+    notes[2].start.0 += 37;
+    notes[2].end.0 -= 45;
+    let result = read(&smf, 45).unwrap();
+    assert_eq!(result.timing.len(), 4);
+    assert_eq!(
+        (result.timing[2].onset_error, result.timing[2].release_error),
+        (-37, 45)
+    );
+    assert!(read(&smf, 44).is_err());
+    smf.tracks[track].notes[2].start.0 += 10;
+    assert!(read(&smf, 45).is_err());
+    smf.tracks[track].notes[3].end.0 = 9 * muz_types::CANONICAL_PPQ;
+    assert!(read(&smf, u64::MAX).is_err());
+}
