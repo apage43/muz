@@ -204,8 +204,16 @@ pub fn daemon_render(
     cancel: &AtomicBool,
     progress_pct: &AtomicU8,
 ) -> Option<anyhow::Result<RenderOutput>> {
-    daemon_job(link, ws, request, sample_rate, cancel, progress_pct, None)
-        .map(|result| result.map(|r| r.output))
+    daemon_job(
+        link,
+        ws,
+        request,
+        sample_rate,
+        cancel,
+        (progress_pct, None),
+        None,
+    )
+    .map(|result| result.map(|r| r.output))
 }
 
 pub(crate) fn daemon_job(
@@ -214,7 +222,7 @@ pub(crate) fn daemon_job(
     request: &RenderRequest,
     sample_rate: u32,
     cancel: &AtomicBool,
-    progress_pct: &AtomicU8,
+    (progress_pct, prepass): (&AtomicU8, Option<&AtomicBool>),
     analysis: Option<muz_proto::JobAnalysis>,
 ) -> Option<anyhow::Result<attach::DaemonRender>> {
     let link = link?;
@@ -227,6 +235,9 @@ pub(crate) fn daemon_job(
     };
     let watch = |progress: Option<attach::DaemonRenderProgress>| {
         if let Some(p) = progress {
+            if let Some(flag) = prepass {
+                flag.store(p.progress.prepass, Ordering::Relaxed);
+            }
             let pct = (p.progress.fraction() * 98.0).clamp(2.0, 99.0) as u8;
             progress_pct.store(pct, Ordering::Relaxed);
         }

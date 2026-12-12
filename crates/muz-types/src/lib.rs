@@ -465,7 +465,7 @@ pub enum RenderHorizon {
         prefix_digest: u64,
         max_interval_frames: u64,
     },
-    /// Opaque external plugin (CLAP/VST3) memoized via bounded LRU WavPack stem cache keyed by `input_digest`.
+    /// Opaque external plugin (CLAP/VST3) memoized via bounded LRU MZSTEM01 stem cache keyed by `input_digest`.
     OpaqueCachedStem { input_digest: u64 },
     /// Fast audition pre-roll approximation (`--preview` only; never permitted for final master delivery).
     ApproximateAudition {

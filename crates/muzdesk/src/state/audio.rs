@@ -45,6 +45,35 @@ impl OfflineMix {
             && self.score_muted.is_empty()
     }
 
+    fn recorded_overrides(&self, topo: &SessionTopology) -> BTreeMap<String, String> {
+        let name = |id: NodeId| {
+            topo.devices
+                .iter()
+                .find(|d| d.node_id == id)
+                .map_or_else(|| id.0.to_string(), |d| d.path.clone())
+        };
+        let mut rows = BTreeMap::new();
+        for (&id, value) in &self.live.overrides {
+            rows.insert(
+                format!("mix/{}", name(id)),
+                format!(
+                    "gain {} pan {} audible {}",
+                    value.gain_scale, value.pan, value.audible
+                ),
+            );
+        }
+        for &(from, to) in &self.live.muted_edges {
+            rows.insert(format!("edge/{}/{}", name(from), name(to)), "muted".into());
+        }
+        for (&(id, param), value) in &self.params {
+            rows.insert(format!("param/{}/{}", name(id), param.0), value.to_string());
+        }
+        for id in &self.score_muted {
+            rows.insert(format!("track/{id}"), "muted".into());
+        }
+        rows
+    }
+
     fn signature(&self) -> String {
         let levels = self
             .live

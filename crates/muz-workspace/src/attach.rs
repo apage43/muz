@@ -588,6 +588,8 @@ pub fn render_job(
         buses: job_selection(&request.buses),
         nodes: request.nodes.clone(),
         checkpoints,
+        receipt: request.receipt,
+        overrides: request.overrides.clone(),
         fresh_stem_cache: request.fresh_stem_cache,
         stem_cache,
         capture_dir: capture_dir.to_string_lossy().into_owned(),
@@ -634,6 +636,8 @@ pub(crate) fn render_request(job: &RenderJob) -> RenderRequest {
         JobCache::Dir(dir) => Checkpoints::Dir(dir.into()),
         JobCache::Off => Checkpoints::Off,
     };
+    request.receipt = job.receipt;
+    request.overrides.clone_from(&job.overrides);
     request.fresh_stem_cache = job.fresh_stem_cache;
     request.stem_cache = match &job.stem_cache {
         JobCache::Default => StemCaching::Default,
@@ -727,6 +731,7 @@ pub(crate) fn write_captures(
         None => muz_proto::RenderedResult::Master(write("master.f32".into(), &output.master)?),
     };
     Ok(RenderedCaptures {
+        receipt: output.receipt.clone(),
         result,
         section: output.section.clone(),
         start_frame: output.start_frame,
@@ -896,6 +901,7 @@ pub fn read_render_progress(capture_dir: &Path) -> io::Result<Option<DaemonRende
     let frame = read.snapshot();
     Ok(Some(DaemonRenderProgress {
         progress: muz_render::RenderProgress {
+            prepass: frame.playing == 2,
             frame: frame.current_frame,
             last_frame: frame.current_tick.max(0) as u64,
         },
@@ -1013,6 +1019,7 @@ pub fn render_job_watched(
         muz_proto::RenderedResult::Master(path) => (captures.load(&path)?, Vec::new()),
     };
     let output = RenderOutput {
+        receipt: rendered.receipt,
         section: rendered.section,
         master,
         stems: named(&rendered.stems)?,

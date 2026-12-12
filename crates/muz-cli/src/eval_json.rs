@@ -22,6 +22,7 @@ use std::path::PathBuf;
 /// The whole `mz eval --json` document.
 #[derive(Serialize)]
 pub(crate) struct EvalReport<'a> {
+    recording_identity: muz_proto::RecordingIdentity,
     piece: &'a str,
     loaded_files: &'a [PathBuf],
     membership: &'a muz_score::LoadReport,
@@ -276,6 +277,7 @@ pub(crate) fn eval_report<'a>(
         .last()
         .map_or(ScoreTick::ZERO, |s| s.span.end);
     Ok(EvalReport {
+        recording_identity: muz_render::recording_identity(&ws.source, spine),
         piece: &ws.topology.piece_name,
         loaded_files: &ws.source.loaded_files,
         membership: &ws.source.membership,

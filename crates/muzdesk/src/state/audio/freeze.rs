@@ -323,6 +323,7 @@ impl DeskState {
                         rate,
                         0,
                         pcm,
+                        None,
                         &entry.cancel,
                     )?;
                     anyhow::ensure!(

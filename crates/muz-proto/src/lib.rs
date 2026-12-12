@@ -1,6 +1,9 @@
 //! Single typed protocol shared across in-process `mz` CLI execution,
 //! `$XDG_RUNTIME_DIR/mz/daemon.sock`, `mz desk`, and `.muzdesk/` ULID event files.
 
+mod recording;
+pub use recording::{CacheDecision, RecordingIdentity, RecordingReceipt, Resource};
+
 use muz_types::{
     BoundaryPolicy, DiagCode, Diagnostic, FencedCommand, GateMetric, NodeId, OccurrencePath,
     ParamIdx, ScoreTick, SemanticHash, TickSpan,
@@ -491,7 +494,7 @@ impl Default for ShmTelemetrySnapshot {
 
 /// Version of the `DaemonRequest`/`DaemonResponse` wire protocol spoken over `daemon.sock`.
 /// A client states it in `DaemonRequest::Hello`; a daemon speaking another version refuses.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 4;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DaemonRequest {
@@ -770,6 +773,8 @@ fn acoustic_wire_preserves_undefined_and_finite_measurements() {
 /// `mz check --audio` make it in-process.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderJob {
+    pub receipt: bool,
+    pub overrides: std::collections::BTreeMap<String, String>,
     pub analysis: Option<JobAnalysis>,
     /// The `.mz` file as the client named it (relative paths are relative to `context.cwd`).
     pub path: String,
@@ -835,6 +840,7 @@ pub enum RenderedResult {
 /// What a render job produced. Any audio is in files inside the job's `capture_dir`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderedCaptures {
+    pub receipt: Option<Box<RecordingReceipt>>,
     pub result: RenderedResult,
     pub section: Option<String>,
     pub start_frame: u64,

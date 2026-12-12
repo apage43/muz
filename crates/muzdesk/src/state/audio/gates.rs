@@ -202,7 +202,7 @@ fn measure_acoustic_gates(
             &request,
             rate,
             &job.cancel,
-            &job.progress_pct,
+            (&job.progress_pct, Some(&job.prepass)),
             Some(muz_proto::JobAnalysis::Desk),
         ) {
             result.map(|r| r.metrics)
@@ -221,7 +221,7 @@ fn measure_acoustic_gates(
                         &mut prepared,
                         &request,
                         &muz_proto::JobAnalysis::Desk,
-                        &crate::engine::background_monitor(&job.cancel, &job.progress_pct),
+                        &crate::engine::job_monitor(job),
                     )
                 })
                 .map(|(_, rows)| rows)

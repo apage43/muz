@@ -29,7 +29,7 @@ pub struct StemKey {
 }
 
 impl StemKey {
-    fn digest(&self) -> String {
+    pub fn digest(&self) -> String {
         key_digest(&[
             b"mz-stem-1",
             self.plugin_bundle_id.as_bytes(),
@@ -124,6 +124,14 @@ impl StemCache {
 
     pub fn total_bytes(&self) -> io::Result<u64> {
         self.lru.total_bytes()
+    }
+
+    /// A candidate on disk is not a hit until the checksum, frame count
+    /// and container have been verified.
+    pub fn has_candidate(&self, key: &StemKey) -> bool {
+        self.root()
+            .join(format!("{}.{}", key.digest(), EXTENSION))
+            .is_file()
     }
 
     /// Looks up a stem and marks it recently used.

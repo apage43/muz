@@ -1247,10 +1247,15 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
             )
             .children(s.active_bg_job().map(|job| {
                 let pct = job.progress_pct.load(Ordering::Relaxed);
+                let label = if job.prepass.load(Ordering::Relaxed) {
+                    "Plugin stems"
+                } else {
+                    &job.label
+                };
                 row()
                     .items_center()
                     .gap(6.0)
-                    .child(meta_mono(format!("{} {pct}%", job.label), theme::accent()))
+                    .child(meta_mono(format!("{label} {pct}%"), theme::accent()))
                     .child(
                         link(
                             "status-cancel-job",

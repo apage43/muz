@@ -221,3 +221,50 @@ fn non_finite_audio_fails_render_with_its_source_and_fails_check() {
         assert_eq!(row.section.as_deref(), section.map(|_| "b#1"));
     }
 }
+
+#[test]
+fn a_recording_receipt_identifies_the_written_file_and_portable_score() {
+    let dir = tempfile::tempdir().unwrap();
+    let render = |folder: &str, src: &str| {
+        let root = dir.path().join(folder);
+        std::fs::create_dir_all(&root).unwrap();
+        let piece = root.join("piece.mz");
+        let wav = root.join("copy.wav");
+        std::fs::write(&piece, src).unwrap();
+        let message = run_render(
+            &piece,
+            &RenderArgs {
+                out: Some(&wav),
+                receipt: true,
+                tail: Some(0.25),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(message.contains("copy.wav.receipt.json"));
+        let receipt: muz_proto::RecordingReceipt =
+            serde_json::from_slice(&std::fs::read(root.join("copy.wav.receipt.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            receipt.file_sha256.unwrap(),
+            muz_render::file_sha256(&wav).unwrap()
+        );
+        assert_eq!(receipt.tail_frames, 12000);
+        assert_eq!(receipt.overrides["tail_s"], "0.25");
+        assert_eq!(receipt.checkpoint, "full_render");
+        (
+            receipt.identity,
+            receipt.realization_sha256,
+            receipt.pcm_sha256,
+        )
+    };
+    let a = render("a", SCOPED);
+    assert_eq!(a, render("b", SCOPED));
+    let comment = render("c", &format!("// note\n{SCOPED}"));
+    assert_ne!(comment.0.source_sha256, a.0.source_sha256);
+    assert_eq!(comment.1, a.1);
+    assert_eq!(comment.2, a.2);
+    let changed = render("d", &SCOPED.replace("e4:w", "g4:w"));
+    assert_ne!(changed.1, a.1);
+    assert_ne!(changed.2, a.2);
+}

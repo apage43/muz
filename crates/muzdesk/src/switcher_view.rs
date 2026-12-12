@@ -534,7 +534,34 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                                             })),
                                     )
                                     .child(action_btn),
-                            ),
+                            )
+                            .children(rec.artifact.as_ref().map(|artifact| {
+                                if let Some(r) = artifact.receipt.as_ref() {
+                                    let misses = r
+                                        .cache
+                                        .values()
+                                        .filter(|d| {
+                                            !matches!(
+                                                d.lookup.as_str(),
+                                                "hit" | "disabled" | "fresh"
+                                            )
+                                        })
+                                        .count();
+                                    let label = if misses == 0 {
+                                        format!("Receipt · {} Hz", r.sample_rate)
+                                    } else {
+                                        format!(
+                                            "Receipt · {misses} cache {}",
+                                            if misses == 1 { "miss" } else { "misses" }
+                                        )
+                                    };
+                                    meta_mono(label, theme::dim())
+                                        .truncate()
+                                        .help(artifact.receipt_help.clone())
+                                } else {
+                                    meta_mono("Unverified · no receipt", theme::warn())
+                                }
+                            })),
                     );
                 }
             }

@@ -15,6 +15,8 @@ mod capture;
 mod coverage;
 mod error;
 mod prepare;
+mod receipt;
+pub use receipt::{file_sha256, recording_identity};
 mod render;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

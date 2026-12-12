@@ -619,6 +619,7 @@ pub struct BgJobEntry {
     pub kind: BgJobKind,
     pub label: String,
     pub progress_pct: Arc<AtomicU8>,
+    pub prepass: Arc<AtomicBool>,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -5386,6 +5387,7 @@ impl DeskState {
             kind,
             label,
             progress_pct: Arc::new(AtomicU8::new(0)),
+            prepass: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
         };
         self.bg_jobs.insert(job.stamp.job_id, job.clone());

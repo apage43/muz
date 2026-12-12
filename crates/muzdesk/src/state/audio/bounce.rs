@@ -44,6 +44,8 @@ pub struct BounceRecord {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BounceArtifact {
+    pub(crate) receipt: Option<Box<muz_proto::RecordingReceipt>>,
+    pub(crate) receipt_help: String,
     spine: Arc<FormSpine>,
     start_frame: u64,
     frames: usize,
@@ -310,13 +312,15 @@ impl DeskState {
             },
         );
         self.bounce_history.truncate(20);
-        let (request, start_frame) = match bounce_request(&topo, scope, rate) {
+        let (mut request, start_frame) = match bounce_request(&topo, scope, rate) {
             Ok(request) => request,
             Err(err) => {
                 self.complete_bounce(job.stamp, Err(err.to_string()));
                 return;
             }
         };
+        request.receipt = true;
+        request.overrides = mix.recorded_overrides(&topo);
         let ws = self.audible_workspace().clone();
         let daemon = self.services.daemon.clone();
         self.spawn_bg_job(
@@ -356,6 +360,7 @@ impl DeskState {
                                 rate,
                                 start_frame,
                                 output.master,
+                                output.receipt,
                                 &entry.cancel,
                             )?
                         }
@@ -417,6 +422,10 @@ impl DeskState {
                     .map_or(BounceStatus::MemoryOnly, BounceStatus::Ready);
                 record.cached_hit = output.cached_hit;
                 let artifact = BounceArtifact {
+                    receipt_help: output.audio.receipt.as_ref().map_or_else(String::new, |r| {
+                        toml::to_string(r.as_ref()).unwrap_or_else(|_| r.pcm_sha256.clone())
+                    }),
+                    receipt: output.audio.receipt.clone(),
                     spine,
                     start_frame: output.audio.start_frame,
                     frames: output.audio.pcm.0.len(),

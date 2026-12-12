@@ -20,10 +20,13 @@ struct Manifest {
     start_frame: u64,
     frames: usize,
     pcm_sha256: String,
+    #[serde(default)]
+    receipt: Option<muz_proto::RecordingReceipt>,
 }
 
 #[derive(Clone, Debug)]
 pub struct CachedAudio {
+    pub receipt: Option<Box<muz_proto::RecordingReceipt>>,
     pub path: Option<PathBuf>,
     pub start_frame: u64,
     pub pcm: FrozenStem,
@@ -149,14 +152,25 @@ pub(crate) fn load(
     ensure!(manifest.format == FORMAT && manifest.key == key && manifest.sample_rate == rate);
     ensure!(manifest.start_frame == start_frame && manifest.frames > 0);
     let pcm_path = pcm_path(path, &manifest);
-    load_pcm(
+    if let Some(r) = &manifest.receipt {
+        ensure!(
+            r.version == 1
+                && r.sample_rate == rate
+                && r.start_frame == start_frame
+                && r.identity.audio_build == muz_graph::identity::AUDIO_BUILD_ID
+                && r.pcm_sha256 == manifest.pcm_sha256
+        );
+    }
+    let mut audio = load_pcm(
         &pcm_path,
         rate,
         start_frame,
         manifest.frames,
         &manifest.pcm_sha256,
         cancel,
-    )
+    )?;
+    audio.receipt = manifest.receipt.map(Box::new);
+    Ok(audio)
 }
 
 pub(crate) fn load_artifact(
@@ -216,6 +230,7 @@ fn load_pcm(
         let _ = file.set_modified(std::time::SystemTime::now());
     }
     Ok(CachedAudio {
+        receipt: None,
         path: Some(pcm_path.to_path_buf()),
         start_frame,
         pcm: Arc::new(pcm),
@@ -286,15 +301,28 @@ pub(crate) fn publish(
     rate: u32,
     start_frame: u64,
     pcm: (Vec<f32>, Vec<f32>),
+    receipt: Option<Box<muz_proto::RecordingReceipt>>,
     cancel: &AtomicBool,
 ) -> Result<CachedAudio> {
     ensure!(!cancel.load(Ordering::Relaxed));
     ensure!(!pcm.0.is_empty() && pcm.0.len() == pcm.1.len());
     let pcm = Arc::new(pcm);
     ensure!(pcm.0.iter().chain(&pcm.1).all(|s| s.is_finite()));
-    let saved = path.and_then(|path| write_cache(path, key, rate, start_frame, &pcm, cancel).ok());
+    let saved = path.and_then(|path| {
+        write_cache(
+            path,
+            key,
+            rate,
+            start_frame,
+            &pcm,
+            receipt.as_deref(),
+            cancel,
+        )
+        .ok()
+    });
     ensure!(!cancel.load(Ordering::Relaxed));
     Ok(CachedAudio {
+        receipt,
         path: saved,
         start_frame,
         pcm,
@@ -307,6 +335,7 @@ fn write_cache(
     rate: u32,
     start_frame: u64,
     pcm: &FrozenStem,
+    receipt: Option<&muz_proto::RecordingReceipt>,
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
     ensure!(valid_digest(key) && (pcm.0.len() as u64) * 8 + 68 <= AUDIO_BUDGET);
@@ -340,6 +369,7 @@ fn write_cache(
         start_frame,
         frames: pcm.0.len(),
         pcm_sha256: format!("{:x}", digest.finalize()),
+        receipt: receipt.cloned(),
     };
     let final_pcm = pcm_path(path, &manifest);
     let temp_manifest = TempFile::new(dir)?;
@@ -412,6 +442,7 @@ mod tests {
             48000,
             0,
             (vec![0.1; 100], vec![0.2; 100]),
+            None,
             &AtomicBool::new(false),
         )
         .unwrap();

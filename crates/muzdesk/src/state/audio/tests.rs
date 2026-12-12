@@ -679,6 +679,17 @@ fn bounce_over_thirty_seconds_caches_and_mix_edits_mark_it_stale() {
     assert!(reopened.active_bg_job_of_kind(&BgJobKind::Bounce).is_some());
     wait_for_job(&mut reopened, BgJobKind::Bounce);
     assert!(reopened.bounce_history[0].cached_hit);
+    let receipt = record.artifact.as_ref().unwrap().receipt.as_ref().unwrap();
+    assert_eq!(
+        reopened.bounce_history[0]
+            .artifact
+            .as_ref()
+            .unwrap()
+            .receipt
+            .as_ref(),
+        Some(receipt)
+    );
+    assert_eq!(receipt.pcm_sha256.len(), 64);
     assert_eq!(reopened.bounce_history[0].status, BounceStatus::Ready(path));
     assert!(reopened.active_bounce_record_id().is_some());
     assert!(!reopened.transport.playing);
@@ -724,6 +735,7 @@ fn late_bounce_after_piece_switch_never_takes_transport() {
             job: stamp,
             result: Ok(BounceJobOutput {
                 audio: CachedAudio {
+                    receipt: None,
                     path: Some(first.target.clone()),
                     start_frame: 0,
                     pcm: Arc::new((vec![1.0], vec![1.0])),

@@ -13,7 +13,9 @@ use muz_graph::{
 };
 use muz_plugins::stem_cache::DEFAULT_STEM_CACHE_BYTES;
 use muz_plugins::{StemCache, StemKey};
+use muz_proto::CacheDecision;
 use muz_types::NodeId;
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -121,6 +123,9 @@ pub enum StemCaching {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderRequest {
+    /// Record a portable manifest and the hash of the rendered PCM.
+    pub receipt: bool,
+    pub overrides: BTreeMap<String, String>,
     pub scope: RenderScope,
     /// Track stems to return, keyed by track id.
     pub stems: Selection,
@@ -137,6 +142,8 @@ pub struct RenderRequest {
 impl RenderRequest {
     pub fn full() -> Self {
         Self {
+            receipt: false,
+            overrides: BTreeMap::new(),
             scope: RenderScope::Full,
             stems: Selection::None,
             buses: Selection::None,
@@ -184,6 +191,8 @@ impl RenderRequest {
 /// How far a render has come, for a progress display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderProgress {
+    /// True while preparing missing opaque stems for a partial render.
+    pub prepass: bool,
     /// Timeline frame reached (prefix renders included).
     pub frame: u64,
     /// Timeline frame where the render ends at the latest (range end plus
@@ -216,6 +225,7 @@ pub enum Exactness {
 
 #[derive(Debug)]
 pub struct RenderOutput {
+    pub receipt: Option<Box<muz_proto::RecordingReceipt>>,
     /// The resolved section id, for a section render.
     pub section: Option<String>,
     pub master: StereoBuffer,
@@ -410,14 +420,33 @@ impl PreparedRender {
         // External plugins and expensive native instruments render once into the
         // stem cache; later renders replay the cached stem directly.
         let full_frames = total_piece_frames(&self.topology, rate);
-        let (stem_cache, mut missed) =
-            self.freeze_cached_stems(&request.stem_cache, request.fresh_stem_cache, full_frames);
+        let mut decisions = BTreeMap::new();
+        let (stem_cache, mut missed) = self.freeze_cached_stems(
+            &request.stem_cache,
+            request.fresh_stem_cache,
+            full_frames,
+            request.receipt.then_some(&mut decisions),
+        );
         // Other misses execute normally, as with caching disabled. An
         // unfrozen opaque node forces exact replay from the beginning.
         admit_misses(&mut missed, MISS_CAPTURE_BYTES);
         let has_missed_opaque = missed
             .iter()
             .any(|(_, _, kind)| *kind == StemCacheKind::Opaque);
+        if request.receipt {
+            for (node, _, _) in &missed {
+                if let Some(decision) = decisions.get_mut(node) {
+                    decision.action = if !partial {
+                        "render"
+                    } else if has_missed_opaque {
+                        "full_prepass"
+                    } else {
+                        "render_range"
+                    }
+                    .into();
+                }
+            }
+        }
         if partial {
             if has_missed_opaque {
                 let mut captured = miss_buffers(&missed);
@@ -430,8 +459,9 @@ impl PreparedRender {
                     Some(&mut captured),
                     &|frame| {
                         monitor(RenderProgress {
-                            frame: 0,
-                            last_frame: last_frame.max(frame),
+                            prepass: true,
+                            frame,
+                            last_frame: full_frames,
                         })
                     },
                 )?;
@@ -440,7 +470,7 @@ impl PreparedRender {
                         stem.0.resize(key.frames, 0.0);
                         stem.1.resize(key.frames, 0.0);
                         if let Some(cache) = &stem_cache {
-                            let _ = cache.put(&key, &stem);
+                            record_store(decisions.get_mut(&node), cache.put(&key, &stem));
                         }
                         self.executor.set_frozen_stem(node, Arc::new(stem));
                     }
@@ -472,6 +502,7 @@ impl PreparedRender {
             _ => None,
         };
         let router = RefCell::new(Router {
+            hash: (request.receipt && sink.streams_master()).then(Sha256::new),
             tracks: tracks.into_iter().collect(),
             buses: bus_nodes,
             requested: request.nodes.iter().copied().collect(),
@@ -486,13 +517,19 @@ impl PreparedRender {
             store.as_ref(),
             Some(&router),
             (!stem_captures.is_empty()).then_some(&mut stem_captures),
-            &|frame| monitor(RenderProgress { frame, last_frame }),
+            &|frame| {
+                monitor(RenderProgress {
+                    prepass: false,
+                    frame,
+                    last_frame,
+                })
+            },
         )?;
         for (node, key, _) in &missed {
             if let (Some(cache), Some((mut l, mut r))) = (&stem_cache, stem_captures.remove(node)) {
                 l.resize(key.frames, 0.0);
                 r.resize(key.frames, 0.0);
-                let _ = cache.put(key, &(l, r));
+                record_store(decisions.get_mut(node), cache.put(key, &(l, r)));
             }
         }
 
@@ -521,7 +558,8 @@ impl PreparedRender {
                     }
                 }),
         );
-        Ok(RenderOutput {
+        let mut output = RenderOutput {
+            receipt: None,
             section,
             master: rendered.master,
             stems: BTreeMap::new(),
@@ -541,7 +579,21 @@ impl PreparedRender {
             },
             checkpoints_written: rendered.checkpoints_written,
             warnings,
-        })
+        };
+        if request.receipt {
+            let hash = router.into_inner().hash.unwrap_or_else(|| {
+                let mut hash = Sha256::new();
+                crate::receipt::hash_frames(&mut hash, &output.master.0, &output.master.1);
+                hash
+            });
+            output.receipt = Some(Box::new(self.receipt(
+                request,
+                &output,
+                decisions,
+                format!("{:x}", hash.finalize()),
+            )));
+        }
+        Ok(output)
     }
 
     fn full_tail(&self) -> TailPolicy {
@@ -564,6 +616,7 @@ impl PreparedRender {
         caching: &StemCaching,
         fresh: bool,
         full_frames: u64,
+        mut decisions: Option<&mut BTreeMap<NodeId, CacheDecision>>,
     ) -> (Option<StemCache>, Vec<StemMiss>) {
         self.last_stem_cache_hits.clear();
         let cacheable = self.executor.graph().cacheable_stem_nodes();
@@ -578,7 +631,8 @@ impl PreparedRender {
         let cache = match caching {
             StemCaching::Default => StemCache::open_default(DEFAULT_STEM_CACHE_BYTES).ok(),
             StemCaching::Dir(dir) => StemCache::new(dir.clone(), DEFAULT_STEM_CACHE_BYTES).ok(),
-            StemCaching::Off => return (None, Vec::new()),
+            StemCaching::Off if decisions.is_none() => return (None, Vec::new()),
+            StemCaching::Off => None,
         };
         let mut missed = Vec::new();
         for CacheableStemNode {
@@ -620,19 +674,63 @@ impl PreparedRender {
                 sample_rate: self.sample_rate,
                 frames: full_frames as usize,
             };
-            if !fresh
-                && let Some(cache) = &cache
-                && let Ok(Some(stem)) = cache.get(&key)
-            {
-                self.executor.set_frozen_stem(node_id, Arc::new(stem));
-                self.last_stem_cache_hits.insert(node_id);
-            } else {
+            let mut hit = false;
+            let lookup = match &cache {
+                _ if matches!(caching, StemCaching::Off) => "disabled",
+                _ if fresh => "fresh",
+                None => "store_unavailable",
+                Some(cache) => {
+                    let candidate = decisions.is_some() && cache.has_candidate(&key);
+                    match cache.get(&key) {
+                        Ok(Some(stem)) => {
+                            self.executor.set_frozen_stem(node_id, Arc::new(stem));
+                            self.last_stem_cache_hits.insert(node_id);
+                            hit = true;
+                            "hit"
+                        }
+                        Ok(None) if candidate => "invalid_entry",
+                        Ok(None) => "no_matching_key",
+                        Err(_) => "read_error",
+                    }
+                }
+            };
+            if let Some(log) = decisions.as_deref_mut() {
+                log.insert(
+                    node_id,
+                    CacheDecision {
+                        kind: if kind == StemCacheKind::Opaque {
+                            "plugin_stem"
+                        } else {
+                            "native_stem"
+                        }
+                        .into(),
+                        key: key.digest(),
+                        lookup: lookup.into(),
+                        action: if hit {
+                            "play"
+                        } else if matches!(caching, StemCaching::Off) {
+                            "render"
+                        } else {
+                            "render_without_write_budget"
+                        }
+                        .into(),
+                    },
+                );
+            }
+            if !hit && !matches!(caching, StemCaching::Off) {
                 missed.push((node_id, key, kind));
             }
         }
-        // A node shielded behind a downstream frozen stem is not processed,
-        // so its (silent) output must not be cached.
-        missed.retain(|(id, _, _)| self.executor.is_slot_needed(*id));
+        // A downstream hit shields earlier nodes from processing.
+        missed.retain(|(id, _, _)| {
+            let needed = self.executor.is_slot_needed(*id);
+            if !needed
+                && let Some(decision) = decisions.as_deref_mut().and_then(|log| log.get_mut(id))
+            {
+                decision.action = "covered_by_downstream_stem".into();
+            }
+            needed
+        });
         (cache, missed)
     }
 
@@ -750,9 +848,23 @@ impl PreparedRender {
     }
 }
 
+fn record_store(
+    decision: Option<&mut CacheDecision>,
+    result: Result<bool, muz_plugins::stem_cache::StemCacheError>,
+) {
+    if let Some(decision) = decision {
+        decision.action.push_str(match result {
+            Ok(true) => "_stored",
+            Ok(false) => "_skipped",
+            Err(_) => "_write_error",
+        });
+    }
+}
+
 /// Routes the executor's stems and node outputs while a render runs: the
 /// selected stems, bus outputs and requested nodes to the caller's sink.
 struct Router<'s> {
+    hash: Option<Sha256>,
     /// Track stems to hand on.
     tracks: BTreeSet<String>,
     /// Bus ids and the nodes whose outputs they are.
@@ -774,6 +886,9 @@ impl<'s> Router<'s> {
     /// Starts every capture over, for a new attempt at the render.
     fn restart(&mut self) -> Result<(), RenderError> {
         self.error = None;
+        if let Some(hash) = &mut self.hash {
+            hash.reset();
+        }
         match self.sink.as_deref_mut().map(|sink| sink.restart()) {
             Some(Err(error)) => Err(RenderError::Capture {
                 capture: None,
@@ -784,6 +899,11 @@ impl<'s> Router<'s> {
     }
 
     fn send(&mut self, capture: Capture, left: &[f32], right: &[f32]) -> bool {
+        if matches!(capture, Capture::Master)
+            && let Some(hash) = &mut self.hash
+        {
+            crate::receipt::hash_frames(hash, left, right);
+        }
         let Some(sink) = self.sink.as_deref_mut() else {
             return true;
         };

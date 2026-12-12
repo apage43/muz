@@ -28,7 +28,10 @@ pub(crate) struct RenderCmd {
     /// sample-identical to the same frames of the full render
     #[arg(long)]
     section: Option<String>,
-    /// Re-synthesize vocals and re-render external plugins instead of reading their caches
+    /// Save hashes, cache decisions and playback details next to the WAV as .receipt.json
+    #[arg(long)]
+    receipt: bool,
+    /// Bypass vocal and plugin/native stem reads. Exact section checkpoints remain enabled
     #[arg(long)]
     fresh: bool,
     /// Audition `--section` from a cold start one second before it instead of rendering
@@ -51,6 +54,7 @@ pub(crate) struct RenderCmd {
 pub(crate) fn run(cmd: RenderCmd) -> Result<()> {
     let args = RenderArgs {
         out: cmd.out.as_deref(),
+        receipt: cmd.receipt,
         section: cmd.section.as_deref(),
         fresh: cmd.fresh,
         preview: cmd.preview,
@@ -216,9 +220,9 @@ pub(crate) fn describe_section_render(output: &RenderOutput, sample_rate: u32) -
 #[derive(Debug, Default, Clone)]
 pub struct RenderArgs<'a> {
     pub out: Option<&'a Path>,
+    pub receipt: bool,
     pub section: Option<&'a str>,
-    /// Re-synthesize vocals and re-render external plugins instead of
-    /// reading their caches.
+    /// Skip vocal and native or plugin stem reads. Checkpoints remain eligible.
     pub fresh: bool,
     /// Audition the section from a cold start instead of rendering it exactly.
     pub preview: bool,
@@ -295,6 +299,52 @@ pub(crate) fn emit_clipped(path: &Path, samples: u64, format: SampleFormat) {
     }
 }
 
+/// The same progress signal serves direct renders and worker telemetry.
+#[derive(Default)]
+pub(crate) struct PrepassProgress(std::sync::atomic::AtomicU8);
+
+impl PrepassProgress {
+    pub(crate) fn update(&self, p: muz_render::RenderProgress) -> bool {
+        use std::sync::atomic::Ordering;
+        if p.prepass {
+            let bucket = (p.fraction() * 10.0) as u8;
+            if self.0.fetch_max(bucket + 1, Ordering::Relaxed) <= bucket {
+                eprintln!(
+                    "Preparing missing plugin stems across the full piece ({}%, {} of {} frames)",
+                    bucket * 10,
+                    p.frame,
+                    p.last_frame
+                );
+            }
+        } else if self.0.swap(0, Ordering::Relaxed) > 0 {
+            eprintln!("Rendering the requested interval");
+        }
+        true
+    }
+}
+
+fn write_receipt(wav: &Path, mut receipt: Box<muz_proto::RecordingReceipt>) -> Result<PathBuf> {
+    use std::io::Write;
+    let mut name = wav.as_os_str().to_owned();
+    name.push(".receipt.json");
+    let path = PathBuf::from(name);
+    receipt.file_sha256 = Some(muz_render::file_sha256(wav)?);
+    let temp = path.with_file_name(format!(".{}.tmp", muz_workspace::generate_ulid()));
+    let mut file = std::fs::File::create_new(&temp)?;
+    let result = (|| -> Result<()> {
+        serde_json::to_writer_pretty(&mut file, &receipt)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        std::fs::rename(&temp, &path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result?;
+    Ok(path)
+}
+
 pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
     if args.preview && args.section.is_none() {
         return Err(usage(
@@ -331,7 +381,7 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
         ..Default::default()
     };
 
-    let request = match args.section {
+    let mut request = match args.section {
         Some(section) => RenderRequest::section(
             section,
             if args.preview {
@@ -344,6 +394,13 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
     }
     .checkpoints(args.checkpoints.clone())
     .fresh_stem_cache(args.fresh);
+    request.receipt = args.receipt;
+    if let Some(tail) = args.tail {
+        request.overrides.insert("tail_s".into(), tail.to_string());
+    }
+    if args.fresh {
+        request.overrides.insert("fresh".into(), "true".into());
+    }
     let rate = args.output.sample_rate;
     let (output, piece_name, fallback_parts) = match daemon.as_mut() {
         Some(session) => {
@@ -370,7 +427,10 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
             if offline_profile {
                 prepared.executor.set_node_profiling(true);
             }
-            let output = prepared.render(&request).map_err(render_error)?;
+            let progress = PrepassProgress::default();
+            let output = prepared
+                .render_monitored(&request, &|p| progress.update(p))
+                .map_err(render_error)?;
             emit_render_warnings(&output.warnings);
             if offline_profile {
                 render_profile::offline(&prepared.executor, &prepared.topology);
@@ -405,6 +465,25 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
         message.push('\n');
         message.push_str(&note);
     }
+    if args.receipt {
+        use std::fmt::Write;
+        let receipt = output
+            .receipt
+            .context("render returned no recording evidence")?;
+        for (id, decision) in &receipt.cache {
+            write!(
+                &mut message,
+                "\n{id} {} {} ({})",
+                decision.kind, decision.lookup, decision.action
+            )?;
+        }
+        let path = write_receipt(&out_path, receipt)?;
+        write!(
+            &mut message,
+            "\nRecording receipt saved to {}",
+            path.display()
+        )?;
+    }
     Ok(message)
 }
 
@@ -434,6 +513,7 @@ mod tests {
     #[test]
     fn a_section_report_counts_the_tail_it_writes() {
         let output = RenderOutput {
+            receipt: None,
             section: Some("outro".into()),
             master: (Vec::new(), Vec::new()),
             stems: Default::default(),

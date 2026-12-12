@@ -342,3 +342,74 @@ fn opaque_inputs_identify_binary_and_state_bytes_even_with_unchanged_timestamps(
         assert_eq!(before, key(48000, true));
     }
 }
+
+#[test]
+fn receipt_separates_full_plugin_prepass_from_the_requested_interval() {
+    use std::sync::Mutex;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = piece_with_plugin_insert(dir.path(), &installed_module(dir.path()));
+    FakePlugin::register(BUNDLE, 0);
+    let mut render = PreparedRender::prepare(
+        &ws,
+        ensure_renderable_topology(&ws),
+        &PrepareOptions {
+            plugin_loader: Some(fake_plugin_loader),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let request = RenderRequest {
+        receipt: true,
+        scope: RenderScope::Span {
+            frames: 48000..72000,
+            mode: SectionMode::Exact,
+        },
+        ..RenderRequest::full()
+            .stem_cache(StemCaching::Dir(dir.path().join("stems")))
+            .checkpoints(Checkpoints::Off)
+    };
+    let events = Mutex::new(Vec::new());
+    let watch = |p: RenderProgress| {
+        events.lock().unwrap().push(p);
+        true
+    };
+    let first = render.render_monitored(&request, &watch).unwrap();
+    let mut frames = events.lock().unwrap();
+    assert!(
+        frames
+            .iter()
+            .any(|p| p.prepass && p.frame > 72000 && p.last_frame >= 96000)
+    );
+    assert!(frames.iter().any(|p| !p.prepass && p.last_frame == 72000));
+    frames.clear();
+    drop(frames);
+    let cold = first.receipt.unwrap();
+    let d = cold
+        .cache
+        .values()
+        .find(|d| d.kind == "plugin_stem")
+        .unwrap();
+    assert_eq!(d.lookup, "no_matching_key");
+    assert_eq!(d.action, "full_prepass_stored");
+    assert!(
+        cold.resources
+            .iter()
+            .any(|r| r.kind == "plugin_and_state" && r.fingerprint.is_some())
+    );
+    let warm = render.render_monitored(&request, &watch).unwrap();
+    assert!(events.lock().unwrap().iter().all(|p| !p.prepass));
+    let hit = warm.receipt.unwrap();
+    assert!(hit.cache.values().any(|d| d.lookup == "hit"));
+    assert_eq!(hit.pcm_sha256, cold.pcm_sha256);
+    assert_eq!(warm.master, first.master);
+    let fresh = render.render(&request.fresh_stem_cache(true)).unwrap();
+    assert!(
+        fresh
+            .receipt
+            .unwrap()
+            .cache
+            .values()
+            .any(|d| d.lookup == "fresh")
+    );
+    assert_eq!(fresh.master, first.master);
+}

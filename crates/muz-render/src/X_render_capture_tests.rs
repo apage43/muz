@@ -318,7 +318,10 @@ fn master_sink_restarts_without_publishing_cancelled_audio() {
     let dir = tempfile::tempdir().unwrap();
     let ws = compile(dir.path(), ROUTED);
     let mut prepared = prepare(&ws);
-    let request = RenderRequest::full();
+    let request = RenderRequest {
+        receipt: true,
+        ..RenderRequest::full()
+    };
     let baseline = prepared.render(&request).unwrap();
     let dest = dir.path().join("master.wav");
     std::fs::write(&dest, b"previous").unwrap();
@@ -335,6 +338,10 @@ fn master_sink_restarts_without_publishing_cancelled_audio() {
     let run = prepared
         .render_streamed(&request, &mut sink, &|_| true)
         .unwrap();
+    assert_eq!(
+        run.receipt.as_ref().unwrap().pcm_sha256,
+        baseline.receipt.as_ref().unwrap().pcm_sha256
+    );
     assert_eq!(run.end_frame, baseline.end_frame);
     assert_eq!(run.tail_frames, baseline.tail_frames);
     assert_eq!(run.master.0.capacity() + run.master.1.capacity(), 0);

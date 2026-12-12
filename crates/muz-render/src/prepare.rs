@@ -243,6 +243,9 @@ impl PluginSession {
 
 /// A piece ready to render.
 pub struct PreparedRender {
+    pub(crate) source: Arc<muz_score::SourceSnapshot>,
+    pub(crate) resource_ids: BTreeMap<NodeId, u64>,
+    pub(crate) vocal_cache: BTreeMap<String, muz_proto::CacheDecision>,
     pub(crate) device_origins: Arc<BTreeMap<NodeId, muz_score::lens::DeviceOrigin>>,
     /// Performance lowering plus schedule construction, before graph execution.
     pub performance_time: std::time::Duration,
@@ -535,12 +538,16 @@ impl PreparedRender {
 
         // Per-node source digests: scheduled events, plus the identity of
         // the plugin binary and settings or of the asset files read.
+        let mut resource_ids = BTreeMap::new();
+        let mut vocal_cache = BTreeMap::new();
         let mut source_digests: BTreeMap<NodeId, u64> = BTreeMap::new();
         for dev in &topology.devices {
             let mut digest = schedule.node_event_digest(dev.node_id);
             if let Some(resolved) = resolved_devs.get(&dev.node_id) {
                 let extra = if resolved.is_external_plugin() {
-                    plugin_input_fingerprint(resolved, rate, options.offline)
+                    let fingerprint = plugin_input_fingerprint(resolved, rate, options.offline);
+                    resource_ids.insert(dev.node_id, fingerprint);
+                    fingerprint
                 } else {
                     asset_source_digest(resolved)
                 };
@@ -663,6 +670,52 @@ impl PreparedRender {
                         vocal_total_frames,
                     )?;
                     warnings.extend(vocal_warnings);
+                    for (index, phrase) in output.phrases.iter().enumerate() {
+                        vocal_cache.insert(
+                            format!("{}#{}", dev.path, index + 1),
+                            muz_proto::CacheDecision {
+                                kind: "vocal_phrase".into(),
+                                key: phrase.digest.clone(),
+                                lookup: if options.vocals.fresh {
+                                    "fresh"
+                                } else if phrase.cache_hit {
+                                    "hit"
+                                } else {
+                                    "miss"
+                                }
+                                .into(),
+                                action: if phrase.cache_hit {
+                                    "play"
+                                } else {
+                                    "synthesize"
+                                }
+                                .into(),
+                            },
+                        );
+                    }
+                    if output.phrases.is_empty() {
+                        vocal_cache.insert(
+                            dev.path.clone(),
+                            muz_proto::CacheDecision {
+                                kind: "builtin_vocal".into(),
+                                key: String::new(),
+                                lookup: if options.vocals.fresh {
+                                    "fresh"
+                                } else if output.cache_hit {
+                                    "hit"
+                                } else {
+                                    "miss"
+                                }
+                                .into(),
+                                action: if output.cache_hit {
+                                    "play"
+                                } else {
+                                    "synthesize"
+                                }
+                                .into(),
+                            },
+                        );
+                    }
                     Some(
                         VocalAudioBuffer::from_render_resampled(output, rate).map_err(|error| {
                             RenderError::Vocal {
@@ -678,7 +731,12 @@ impl PreparedRender {
                     kernel.reset(rate);
                     // Stems and checkpoints downstream must change with the audio.
                     let source = source_digests.entry(dev.node_id).or_default();
-                    *source = combine_digest(*source, kernel.content_id());
+                    let id = kernel.content_id();
+                    resource_ids.insert(dev.node_id, id);
+                    if let Some(decision) = vocal_cache.get_mut(&dev.path) {
+                        decision.key = format!("{id:016x}");
+                    }
+                    *source = combine_digest(*source, id);
                     kernels.insert(dev.node_id, kernel);
                     vocal_nodes.insert(dev.node_id);
                     continue;
@@ -748,6 +806,9 @@ impl PreparedRender {
             .map_err(RenderError::Graph)?;
         executor.reserve_gestures(&schedule);
         Ok(Self {
+            source: ws.source.clone(),
+            resource_ids,
+            vocal_cache,
             device_origins: ws.device_origins.clone(),
             performance_time,
             coverage_time,

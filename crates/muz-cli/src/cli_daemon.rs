@@ -324,6 +324,7 @@ pub(crate) fn run_job(
     sample_rate: u32,
     analysis: Option<muz_proto::JobAnalysis>,
 ) -> Result<attach::DaemonRender, DaemonRenderError> {
+    let progress = crate::cli_render::PrepassProgress::default();
     match attach::render_job_watched(
         session,
         ws,
@@ -332,7 +333,7 @@ pub(crate) fn run_job(
         request,
         sample_rate,
         analysis,
-        &|_| true,
+        &|read| read.is_none_or(|p| progress.update(p.progress)),
     ) {
         Ok(rendered) => {
             print_warnings(&rendered.warnings);

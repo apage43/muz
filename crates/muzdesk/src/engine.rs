@@ -14,7 +14,7 @@ pub use live_chase::{
 };
 pub use profile::{DeskBlockProfile, profile_workspace};
 
-use crate::daemon_link::{DaemonLink, ShmPublisher, TelemetryRegion, daemon_render};
+use crate::daemon_link::{DaemonLink, ShmPublisher, TelemetryRegion, daemon_job};
 use crate::mix::LiveMixState;
 use crate::player::{BounceClip, BouncePlayer, MatchedPair};
 use crate::rt_sched::{RealtimeScheduling, promote_current_thread};
@@ -380,6 +380,14 @@ fn ensure_render_running(cancel: &AtomicBool) -> Result<()> {
 
 /// A progress monitor for a cancellable background render: stores the percentage
 /// done (2..=99) in `progress_pct` and stops when `cancel` is set.
+pub(crate) fn job_monitor(job: &BgJobEntry) -> impl Fn(RenderProgress) -> bool + '_ {
+    let update = background_monitor(&job.cancel, &job.progress_pct);
+    move |progress| {
+        job.prepass.store(progress.prepass, Ordering::Relaxed);
+        update(progress)
+    }
+}
+
 pub(crate) fn background_monitor<'a>(
     cancel: &'a AtomicBool,
     progress_pct: &'a AtomicU8,
@@ -414,16 +422,17 @@ pub(crate) fn render_desk_audio(
         RenderOrigin::Modified
     };
     if let RenderOrigin::Score(daemon) = origin
-        && let Some(output) = daemon_render(
+        && let Some(output) = daemon_job(
             daemon,
             ws,
             request,
             sample_rate,
             &job.cancel,
-            &job.progress_pct,
+            (&job.progress_pct, Some(&job.prepass)),
+            None,
         )
     {
-        return output;
+        return output.map(|r| r.output);
     }
     for track in &mut topology.tracks {
         if mix.score_muted.contains(&track.track_id) {
@@ -463,10 +472,7 @@ pub(crate) fn render_desk_audio(
             .checkpoints(muz_render::Checkpoints::Off)
             .stem_cache(muz_render::StemCaching::Off);
     }
-    Ok(prepared.render_monitored(
-        &request,
-        &background_monitor(&job.cancel, &job.progress_pct),
-    )?)
+    Ok(prepared.render_monitored(&request, &job_monitor(job))?)
 }
 
 /// Earliest `ScoreTick` across all parts that has a sounding event (aligned to its section start

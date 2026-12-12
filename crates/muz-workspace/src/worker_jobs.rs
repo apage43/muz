@@ -268,7 +268,8 @@ impl ProgressRegion {
         }
         region.1 = std::time::Instant::now();
         region.0.publish(&muz_proto::ShmTelemetrySnapshot {
-            playing: 1,
+            // This private job progress region uses 2 for the full stem pass.
+            playing: if progress.prepass { 2 } else { 1 },
             sample_rate: self.1,
             current_frame: progress.frame,
             current_tick: progress.last_frame as i64,

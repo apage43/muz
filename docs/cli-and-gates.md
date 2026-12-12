@@ -13,7 +13,7 @@ Every public subcommand and option matches `mz <command> --help`:
 | `mz check <path>` | Compile, perform, check devices, and run static rules and assertions; render and run acoustic rules with `--audio` (or any flag that implies it). | `--resources <file>`, `--audio`, `--section <sec#k>` (implies `--audio`), `--baseline <path>` (implies `--audio`), `--save-baseline <path>` (implies `--audio`), `--json`, `--reference <TARGET=WAV>` (repeatable; implies `--audio`), `--allow-vocal-fallback`, `--daemon`, `--no-daemon` |
 | `mz eval <path> [expr]` | Inspect resolved `FormSpine` sections, harmony timelines, `PartScore` counts, `SessionTopology`, and (with `--json`) `part_performance`, second-resolved `timeline`, lowered `performed` events/gestures, and `failing_checks`; or evaluate `[expr]` in `<path>`. Exits `0` even when checks fail (`mz check` is the gate). | `--json` |
 | `mz fmt [paths...]` | Canonical CST formatter preserving all tokens and comments (normalizes whitespace and indentation; refuses with `E0149` if reformatted output would not re-lex and re-parse equivalently). | `--check` (exits `1` if formatting differs) |
-| `mz render <path>` | Offline audio render to WAV (default `<piece_name>.wav`). | `-o`/`--out <wav>`, `--section <sec#k>`, `--fresh`, `--preview` (requires `--section`), `--tail <seconds>`, `--allow-vocal-fallback`, `--sample-rate <8000..=384000>` (default `48000`), `--bit-depth 16\|24\|32` (default `32`), `--daemon`, `--no-daemon` |
+| `mz render <path>` | Offline audio render to WAV (default `<piece_name>.wav`). | `-o`/`--out <wav>`, `--section <sec#k>`, `--fresh`, `--receipt`, `--preview` (requires `--section`), `--tail <seconds>`, `--allow-vocal-fallback`, `--sample-rate <8000..=384000>` (default `48000`), `--bit-depth 16\|24\|32` (default `32`), `--daemon`, `--no-daemon` |
 | `mz stems <path>` | Export per-track stems (and optional `bus_<id>` bus stems) to a directory (default `<piece_root>/stems`). | `-o`/`--out-dir <dir>`, `--buses` (conflicts with `--only`), `--only <ids>` (comma-separated or repeated track/bus ids), `--section <sec#k>`, `--format wav\|wavpack\|both` (default `both`), `--allow-vocal-fallback`, `--sample-rate <8000..=384000>` (default `48000`), `--bit-depth 16\|24\|32` (default `32`), `--daemon`, `--no-daemon` |
 | `mz dawproject <path> -o <file>` | Export a `.dawproject` session bundle—or a Standard MIDI File when `<file>` ends in `.mid`/`.midi`—with a per-item fidelity report. | `-o`/`--out <file>` (required), `--strict` (exits `1` for in-scope losses), `--json`, `--stems` (render every track and embed stems as muted audio tracks; invalid with `.mid`/`.midi`) |
 | `mz import midi <file.mid> --part <name>` | Write one track and MIDI channel of a Standard MIDI File as a `.mz` part file for a piece (prints to stdout unless `-o` is given). | `--part <name>` (required), `--readable <ticks>`, `--piece <path>` (default `.`), `--track <n>` (0-based; default: only track with notes), `--channel <1..=16>` (default: only channel with notes), `-o`/`--out <path>` (never overwrites an existing file) |
@@ -108,6 +108,16 @@ Diagnostics print as `error[CODE]: message` or `warning[CODE]: message`, followe
 
 ## 4. Rendering, Section Exactness, Output Formats, & Caching
 
+### Keep a recording receipt
+
+Run `mz render piece.mz -o take.wav --receipt` to write `take.wav.receipt.json`. For a passage add `--section verse`. The CLI reports how each stem or vocal phrase was obtained. A missing plugin stem can require the whole piece to run before the requested interval starts. The progress display labels those two passes separately.
+
+Keep the WAV and its receipt together. Compare `sha256sum take.wav` with `file_sha256` before accepting a take. The separate `pcm_sha256` covers interleaved little-endian stereo float samples before conversion or dither. A missing receipt, unknown version or mismatched file hash leaves a recording **unverified**. A matching file hash identifies the audio. It does not certify a listening decision.
+
+Compare the receipt's `identity` with `recording_identity` in `mz eval --json` for the source, imported modules, timeline and audio build. An overridden tail changes the effective timeline. A comment can change the source hash while leaving `realization_sha256` and the audio unchanged. The receipt also records the sample rate, block size, start and end frames, actual tail, overrides, external inputs, warnings and cache decisions. A missing resource fingerprint means that file could not be verified. Plugin fingerprints cover resolved settings, state and the loaded binary. They cannot describe dependencies a third-party plugin keeps private.
+
+For exact sections, `exactness.Exact.from_checkpoint` gives the resumed frame or `null` for replay from the beginning. A preview records the pre-roll origin instead. Compare stem keys to distinguish a new input from a damaged entry under an existing key. A downstream hit can make an earlier node unnecessary. A missed native stem can also run only for the requested range without writing a new entry.
+
 ### Four-Tier `RenderHorizon`, Checkpoints, & Section Renders
 
 | Tier (`RenderHorizon`) | Behavior | Used For |
@@ -116,6 +126,10 @@ Diagnostics print as `error[CODE]: message` or `warning[CODE]: message`, followe
 | `ExactCheckpoint { prefix_digest, max_interval_frames }` | Restores flat `SnapshotBlob` arena state bit-accurately from `$XDG_CACHE_HOME/mz/checkpoints/` | Native synths, `patch` / `patch_jit`, all other built-in effects, racks, kits, and native SFZ / `sampler.zones` samplers |
 | `OpaqueCachedStem { input_digest }` | Reuses bounded LRU `MZSTEM01` stems in `$XDG_CACHE_HOME/mz/stems/` (keyed by gestures, vocal audio, plugin state, and resolved metadata/params). Offline renders set `CLAP_RENDER_OFFLINE`; `--fresh` bypasses the cache. | External CLAP/VST3 plugins |
 | `ApproximateAudition { pre_roll_frames, noise_floor_db }` | Cold start 1 s before the section | Explicit `--preview` only — never used by `mz check --audio` |
+
+The stem store holds full-piece stereo audio for external plugins and `synth.string_instrument`. Its `.mzstem` files start with `MZSTEM01`. Each channel uses constant, raw or packed bit differences in blocks of up to 4,096 frames. The metadata carries a SHA-256 checksum. Exporting stems as WAV or WavPack is independent of this store.
+
+`mz render --fresh` bypasses both external and built-in vocal reads and both native and plugin stem reads. New audio can still populate those caches. Exact section checkpoints remain eligible. For a reference rendered from frame zero, use a fresh full render and compare the corresponding frames.
 
 A cached stem depends on the audio build, sample rate, processing block size, upstream routing, device latency and performed input. Plugin keys also include the binary contents, state, resolved parameters and offline mode. A change to a native instrument invalidates the plugin stems it feeds. Moving the same executable leaves its audio build ID intact.
 
@@ -199,7 +213,7 @@ Desk reads the syllables from the written score. It follows the active notes of 
 
 Only in-scope acoustic rules request track and bus audio. A part rule follows the one track that plays it. A part on several tracks needs an explicit track target. A master-only check still renders the mix and reports all nine master measurements. It retains no track stems for analysis.
 
-Checks measure each signal as the renderer produces it. The meter keeps filter state, overlapping analysis windows and loudness history. A null check also uses a temporary file for the right channels so both the residual and the reference hash keep their original channel order. The system releases that file when the check ends or restarts. Daemon protocol v4 returns measurements to the client without transferring audio for check jobs.
+Checks measure each signal as the renderer produces it. The meter keeps filter state, overlapping analysis windows and loudness history. A null check also uses a temporary file for the right channels so both the residual and the reference hash keep their original channel order. The system releases that file when the check ends or restarts. Daemon protocol v5 returns measurements to the client without transferring audio for check jobs.
 
 For a part rule, pass the written part name in `--reference`, even when the sound comes from a differently named track. The CLI checks duplicate and undeclared reference names on every run. It opens a WAV only when a resolved target needs it in the selected scope.
 

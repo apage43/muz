@@ -233,7 +233,10 @@ fn W_attach_render_worker_publishes_its_progress() {
         &ws,
         None,
         VocalPolicy::default(),
-        &RenderRequest::full().checkpoints(Checkpoints::Off),
+        &RenderRequest {
+            receipt: true,
+            ..RenderRequest::full().checkpoints(Checkpoints::Off)
+        },
         captures.path(),
         current_job_context().unwrap(),
     );
@@ -241,6 +244,12 @@ fn W_attach_render_worker_publishes_its_progress() {
     let DaemonResponse::Rendered(rendered) = response else {
         panic!("{response:?}");
     };
+    let receipt = rendered.receipt.as_ref().unwrap();
+    assert_eq!(
+        receipt.identity,
+        muz_render::recording_identity(&ws.source, &ws.topology.spine)
+    );
+    assert_eq!(receipt.pcm_sha256.len(), 64);
     let read = read_render_progress(captures.path()).unwrap().unwrap();
     assert!(!read.worker_alive, "the job's writer is gone: {read:?}");
     assert!(read.progress.frame > 0, "{read:?}");
