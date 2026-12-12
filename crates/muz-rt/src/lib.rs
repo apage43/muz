@@ -126,7 +126,10 @@ pub trait AudioKernel: SnapshotBlob + Send {
 pub struct PcmRingCursors {
     write_frames: AtomicU64,
     read_frames: AtomicU64,
-    underruns: AtomicU64,
+    // Single sink writer. Even values count completed short periods twice.
+    // The low bit marks a missing-frame update in progress.
+    shortage_sequence: AtomicU64,
+    missing_frames: AtomicU64,
     capacity_frames: u64,
 }
 
@@ -135,7 +138,8 @@ impl PcmRingCursors {
         Self {
             write_frames: AtomicU64::new(0),
             read_frames: AtomicU64::new(0),
-            underruns: AtomicU64::new(0),
+            shortage_sequence: AtomicU64::new(0),
+            missing_frames: AtomicU64::new(0),
             capacity_frames,
         }
     }
@@ -155,21 +159,32 @@ impl PcmRingCursors {
         self.write_frames.fetch_add(frames, Ordering::Release);
     }
 
-    pub fn commit_read(&self, requested_frames: u64) -> u64 {
-        let avail = self.available_to_read();
-        if avail < requested_frames {
-            self.underruns.fetch_add(1, Ordering::Relaxed);
-            self.read_frames.fetch_add(avail, Ordering::Release);
-            avail
-        } else {
-            self.read_frames
-                .fetch_add(requested_frames, Ordering::Release);
-            requested_frames
+    /// Report the sink's actual observation. Never consult current occupancy
+    /// here: the producer may already have refilled the ring, or a pop may
+    /// precede commit_write for its block. Unpaced drains request only what
+    /// they actually consumed.
+    pub fn commit_read(&self, requested: u64, delivered: u64) -> u64 {
+        self.read_frames.fetch_add(delivered, Ordering::Release);
+        let missing = requested.saturating_sub(delivered);
+        if missing != 0 {
+            self.shortage_sequence.fetch_add(1, Ordering::SeqCst);
+            self.missing_frames.fetch_add(missing, Ordering::SeqCst);
+            self.shortage_sequence.fetch_add(1, Ordering::SeqCst);
         }
+        missing
     }
 
     pub fn underrun_count(&self) -> u64 {
-        self.underruns.load(Ordering::Relaxed)
+        self.shortage_sequence.load(Ordering::Acquire) / 2
+    }
+
+    /// One bounded read of (short periods, missing frames). A meter may
+    /// keep its previous pair during an overlapping sink update.
+    pub fn shortages(&self) -> Option<(u64, u64)> {
+        let seq = self.shortage_sequence.load(Ordering::SeqCst);
+        let frames = self.missing_frames.load(Ordering::SeqCst);
+        (seq & 1 == 0 && self.shortage_sequence.load(Ordering::SeqCst) == seq)
+            .then_some((seq / 2, frames))
     }
 }
 
@@ -181,8 +196,20 @@ mod tests {
     fn pcm_ring_cursors_never_block_on_underrun() {
         let ring = PcmRingCursors::new(1024);
         ring.commit_write(256);
-        assert_eq!(ring.commit_read(512), 256);
+        // The next block arrives between the last pop and accounting.
+        ring.commit_write(512);
+        assert_eq!(ring.commit_read(512, 256), 256);
+        assert_eq!(ring.available_to_read(), 512);
+        assert_eq!(ring.shortages(), Some((1, 256)));
+        assert_eq!(ring.commit_read(512, 512), 0);
         assert_eq!(ring.underrun_count(), 1);
+        assert_eq!(ring.commit_read(128, 0), 128);
+        assert_eq!(ring.shortages(), Some((2, 384)));
+        // A pop before the corresponding producer cursor update.
+        ring.commit_read(128, 128);
+        ring.commit_write(128);
+        assert_eq!(ring.available_to_read(), 0);
+        assert_eq!(ring.shortages(), Some((2, 384)));
     }
 }
 

@@ -63,6 +63,7 @@ fn status(socket: &std::path::Path) -> Result<()> {
                 "current_frame": s.current_frame,
                 "current_tick": s.current_tick,
                 "underrun_count": s.underrun_count,
+                "missing_frames": s.missing_frames,
                 "cpu_load_permille": s.cpu_load_permille,
                 "peak_load_permille": s.peak_load_permille,
                 "skipped_checkpoints": s.skipped_checkpoints,

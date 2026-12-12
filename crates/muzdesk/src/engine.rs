@@ -8,11 +8,13 @@
 
 mod live_chase;
 mod profile;
+mod telemetry;
 use live_chase::{ChaseContext, LiveChase, catch_up, live_param_events, score_events};
 pub use live_chase::{
     LIVE_CHECKPOINT_BUDGET_BYTES, LIVE_CHECKPOINT_INTERVAL_SECS, LIVE_PRE_ROLL_SECS, SeekMode,
 };
 pub use profile::{DeskBlockProfile, profile_workspace};
+use telemetry::{Latest, redraw_relay};
 
 use crate::daemon_link::{DaemonLink, ShmPublisher, TelemetryRegion, daemon_job};
 use crate::mix::LiveMixState;
@@ -1100,19 +1102,25 @@ impl AbxSide {
     }
 }
 
-/// Shared atomic/locked telemetry published from the render worker to the UI.
+// Sample once at callback entry so a simultaneous transport change cannot
+// reclassify a period. Startup is idle until the first block is submitted.
+const SINK_IDLE: u8 = 0;
+const SINK_LIVE: u8 = 1;
+const SINK_OTHER: u8 = 2;
+
+/// Shared telemetry published from the render worker to the UI.
 pub struct SharedTelemetry {
     heard: AtomicU64,
     last_output: AtomicU64,
-    snapshot: Mutex<ShmTelemetrySnapshot>,
-    node_cpu_pct: Mutex<BTreeMap<NodeId, f32>>,
+    snapshot: Latest<ShmTelemetrySnapshot>,
+    node_cpu_pct: Latest<BTreeMap<NodeId, f32>>,
     seq: AtomicU64,
     loaded_generation: AtomicU64,
     loaded_seq: AtomicU64,
     failed_load_seq: AtomicU64,
     cancelled_load_seq: AtomicU64,
     active_playing: AtomicBool,
-    live_playback: AtomicBool,
+    sink_demand: AtomicU8,
     live_underruns: RecentUnderruns,
     live_auditioning: AtomicBool,
     /// `0` = inactive; `1..=10001` = noodle replay progress in `[0.0, 1.0]`.
@@ -1133,7 +1141,21 @@ pub struct SharedTelemetry {
 }
 
 impl SharedTelemetry {
-    fn write_device(
+    fn sink_period<const AUDIBLE: bool>(
+        &self,
+        consumer: &mut rtrb::Consumer<OutputFrame>,
+        cursors: &PcmRingCursors,
+        out: &mut [f32],
+        channels: usize,
+    ) {
+        let demand = self.sink_demand.load(Ordering::Acquire);
+        let frames = out.len().div_ceil(channels.max(1));
+        self.note_sink_callback(frames);
+        let popped = self.write_device::<AUDIBLE>(consumer, out, channels);
+        self.finish_period(cursors, demand, frames as u64, popped);
+    }
+
+    fn write_device<const AUDIBLE: bool>(
         &self,
         consumer: &mut rtrb::Consumer<OutputFrame>,
         out: &mut [f32],
@@ -1153,9 +1175,11 @@ impl SharedTelemetry {
                 frame.fill(0.0);
             }
         }
-        self.last_output.store(last_output, Ordering::Relaxed);
-        if previous != heard {
-            self.heard.store(heard, Ordering::Relaxed);
+        if AUDIBLE {
+            self.last_output.store(last_output, Ordering::Relaxed);
+            if previous != heard {
+                self.heard.store(heard, Ordering::Relaxed);
+            }
         }
         popped
     }
@@ -1165,15 +1189,15 @@ impl SharedTelemetry {
         Self {
             heard: AtomicU64::new(0),
             last_output: AtomicU64::new(0),
-            snapshot: Mutex::new(initial),
-            node_cpu_pct: Mutex::new(BTreeMap::new()),
+            snapshot: Latest::new(initial),
+            node_cpu_pct: Latest::new(BTreeMap::new()),
             seq: AtomicU64::new(initial.sequence),
             loaded_generation: AtomicU64::new(0),
             loaded_seq: AtomicU64::new(0),
             failed_load_seq: AtomicU64::new(0),
             cancelled_load_seq: AtomicU64::new(0),
             active_playing: AtomicBool::new(initial.playing != 0),
-            live_playback: AtomicBool::new(false),
+            sink_demand: AtomicU8::new(SINK_IDLE),
             live_underruns: RecentUnderruns::new(),
             live_auditioning: AtomicBool::new(false),
             noodle_replay_progress: AtomicU32::new(0),
@@ -1194,8 +1218,14 @@ impl SharedTelemetry {
             .fetch_max(frames.min(u32::MAX as usize) as u32, Ordering::Relaxed);
     }
 
-    fn note_sink_shortfall(&self) {
-        if self.live_playback.load(Ordering::Relaxed) {
+    fn finish_period(&self, cursors: &PcmRingCursors, demand: u8, requested: u64, delivered: u64) {
+        let expected = if demand == SINK_IDLE {
+            delivered
+        } else {
+            requested
+        };
+        let missing = cursors.commit_read(expected, delivered);
+        if missing != 0 && demand == SINK_LIVE {
             self.live_underruns.record(Instant::now());
         }
     }
@@ -1228,19 +1258,24 @@ impl SharedTelemetry {
     }
 
     pub fn read(&self) -> ShmTelemetrySnapshot {
-        *self.snapshot.lock().unwrap()
+        self.snapshot.read()
     }
 
     pub fn read_node_cpu(&self) -> BTreeMap<NodeId, f32> {
-        self.node_cpu_pct.lock().unwrap().clone()
+        self.node_cpu_pct.read()
     }
 
     fn publish_node_cpu(&self, map: &BTreeMap<NodeId, f32>) {
-        if let Ok(mut published) = self.node_cpu_pct.try_lock() {
-            for (out, value) in published.values_mut().zip(map.values()) {
-                *out = *value;
+        self.node_cpu_pct.publish(|published| {
+            if published.keys().eq(map.keys()) {
+                for (out, value) in published.values_mut().zip(map.values()) {
+                    *out = *value;
+                }
+            } else {
+                // A graph change can replace the meter layout.
+                published.clone_from(map);
             }
-        }
+        });
     }
 
     pub fn sequence(&self) -> u64 {
@@ -1313,7 +1348,7 @@ impl SharedTelemetry {
     }
 
     fn publish(&self, snap: ShmTelemetrySnapshot, auditioning: bool) {
-        *self.snapshot.lock().unwrap() = snap;
+        self.snapshot.publish(|slot| *slot = snap);
         self.active_playing
             .store(snap.playing != 0, Ordering::Relaxed);
         self.live_auditioning.store(auditioning, Ordering::Relaxed);
@@ -1395,6 +1430,7 @@ impl NullSink {
             .spawn(move || {
                 let t0 = Instant::now();
                 let mut drained: u64 = 0;
+                let mut out = [0.0; Self::BLOCK * 2];
                 while !quit.load(Ordering::Relaxed) {
                     if fast_mode {
                         let mut popped = 0u64;
@@ -1406,27 +1442,14 @@ impl NullSink {
                             }
                         }
                         if popped > 0 {
-                            cursors.commit_read(popped);
+                            cursors.commit_read(popped, popped);
                         } else {
                             std::thread::sleep(Duration::from_millis(1));
                         }
                     } else {
                         let due = (t0.elapsed().as_secs_f64() * sample_rate as f64) as u64;
                         while drained + Self::BLOCK as u64 <= due {
-                            let mut popped = 0u64;
-                            for _ in 0..Self::BLOCK {
-                                if consumer.pop().is_ok() {
-                                    popped += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            if popped > 0 {
-                                cursors.commit_read(popped);
-                            }
-                            if popped < Self::BLOCK as u64 {
-                                telemetry.note_sink_shortfall();
-                            }
+                            telemetry.sink_period::<false>(&mut consumer, &cursors, &mut out, 2);
                             drained += Self::BLOCK as u64;
                         }
                         std::thread::sleep(Duration::from_millis(5));
@@ -1547,6 +1570,7 @@ impl EngineHandle {
         let worker_stop = stop_flag.clone();
         let vocal_playing_flag = Arc::new(AtomicBool::new(false));
         let load_seq = Arc::new(AtomicU64::new(1));
+        let waker = waker.map(redraw_relay).transpose()?;
         let (loader_tx, loader_rx) = mpsc::channel::<LoaderMsg>();
         let (frozen_reaper, retired_frozen) = rtrb::RingBuffer::new(64);
 
@@ -1840,17 +1864,7 @@ fn open_cpal_sink(
     let stream = device.build_output_stream::<f32, _, _>(
         config,
         move |out: &mut [f32], _| {
-            let frames = out.len() / channels.max(1);
-            telemetry.note_sink_callback(frames);
-            let popped = telemetry.write_device(&mut consumer, out, channels);
-            if popped < frames as u64 {
-                telemetry.note_sink_shortfall();
-            }
-            if popped > 0 {
-                cursors.commit_read(popped);
-            } else if frames > 0 && telemetry.is_active() {
-                cursors.commit_read(frames as u64);
-            }
+            telemetry.sink_period::<true>(&mut consumer, &cursors, out, channels);
         },
         move |err| {
             if !cpal_error_is_fatal(err.kind()) {
@@ -2267,6 +2281,7 @@ struct EngineWorker {
     total_frames: u64,
     tail_quiet_frames: usize,
     seq: u64,
+    shortages: (u64, u64),
     producer: rtrb::Producer<OutputFrame>,
     cursors: Arc<PcmRingCursors>,
     telemetry: Arc<SharedTelemetry>,
@@ -2351,6 +2366,7 @@ impl EngineWorker {
             total_frames: sample_rate as u64 * 8,
             tail_quiet_frames: 0,
             seq: 1,
+            shortages: (0, 0),
             producer,
             cursors,
             telemetry,
@@ -2561,7 +2577,7 @@ impl EngineWorker {
             .flat_map(|exec| exec.node_micros())
             .map(|&(id, _)| (id, 0.))
             .collect();
-        *self.telemetry.node_cpu_pct.lock().unwrap() = self.smooth_node_cpu.clone();
+        self.telemetry.publish_node_cpu(&self.smooth_node_cpu);
         match prep.mode {
             SwapMode::Seek(tick) if !prep.is_initial || !self.user_seeked => {
                 self.cached_bounce = None;
@@ -3781,6 +3797,15 @@ impl EngineWorker {
         }
         if written > 0 {
             self.cursors.commit_write(written);
+            let demand =
+                if self.playing && !self.bounce_player.enabled && self.cached_bounce.is_none() {
+                    SINK_LIVE
+                } else if self.playing || self.auditioning() {
+                    SINK_OTHER
+                } else {
+                    SINK_IDLE
+                };
+            self.telemetry.sink_demand.store(demand, Ordering::Release);
         }
 
         // Smooth meter ballistics (fast attack, smooth release)
@@ -3919,16 +3944,26 @@ impl EngineWorker {
             })
     }
 
+    fn auditioning(&self) -> bool {
+        !self.active_live_voices.is_empty()
+            || self.audition_tail_frames > 0
+            || self.noodle_replay.is_some()
+    }
+
     fn publish_snapshot(&mut self, cpu_permille: u32) {
         self.seq = self.seq.wrapping_add(1);
         let tick = self.tick_at_playhead();
+        if let Some(pair) = self.cursors.shortages() {
+            self.shortages = pair;
+        }
         let mut snap = ShmTelemetrySnapshot {
             sequence: self.seq,
             playing: u32::from(self.playing),
             sample_rate: self.sample_rate,
             current_frame: self.current_frame,
             current_tick: tick.0,
-            underrun_count: self.cursors.underrun_count(),
+            underrun_count: self.shortages.0,
+            missing_frames: self.shortages.1,
             cpu_load_permille: cpu_permille,
             peak_load_permille: self.load_peak_permille,
             skipped_checkpoints: u32::try_from(self.live.skipped).unwrap_or(u32::MAX),
@@ -3942,13 +3977,12 @@ impl EngineWorker {
         if snap.sample_rate == 0 {
             snap.sample_rate = DEFAULT_SAMPLE_RATE;
         }
-        let auditioning = !self.active_live_voices.is_empty()
-            || self.audition_tail_frames > 0
-            || self.noodle_replay.is_some();
-        self.telemetry.live_playback.store(
-            self.playing && !self.bounce_player.enabled && self.cached_bounce.is_none(),
-            Ordering::Relaxed,
-        );
+        let auditioning = self.auditioning();
+        if !self.playing && !auditioning {
+            self.telemetry
+                .sink_demand
+                .store(SINK_IDLE, Ordering::Release);
+        }
         self.telemetry.publish(snap, auditioning);
         if let Some(shm) = &mut self.shm {
             shm.publish(&snap);

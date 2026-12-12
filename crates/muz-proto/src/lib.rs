@@ -453,7 +453,10 @@ pub struct ShmTelemetrySnapshot {
     pub sample_rate: u32,
     pub current_frame: u64,
     pub current_tick: i64,
+    /// Output periods with any shortfall, since sink startup.
     pub underrun_count: u64,
+    /// Frames replaced with silence in those periods.
+    pub missing_frames: u64,
     /// The last block's render time as a share of its duration.
     pub cpu_load_permille: u32,
     /// The highest `cpu_load_permille` of the last couple of seconds: a single block that
@@ -468,7 +471,7 @@ pub struct ShmTelemetrySnapshot {
     pub master_peak_r: f32,
 }
 
-pub const SHM_TELEMETRY_MAGIC: u64 = 0x4D55_5A32_5445_4C4D; // "MUZ2TELM"
+pub const SHM_TELEMETRY_MAGIC: u64 = 0x4D55_5A32_5445_4C32; // "MUZ2TEL2"
 
 impl Default for ShmTelemetrySnapshot {
     fn default() -> Self {
@@ -480,6 +483,7 @@ impl Default for ShmTelemetrySnapshot {
             current_frame: 0,
             current_tick: 0,
             underrun_count: 0,
+            missing_frames: 0,
             cpu_load_permille: 0,
             peak_load_permille: 0,
             skipped_checkpoints: 0,

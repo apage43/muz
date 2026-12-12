@@ -129,8 +129,6 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
             let start = Instant::now();
             let mut received = 0;
             let mut demand = 0_u64;
-            let mut underruns = 0;
-            let mut missing = 0;
             while received < total {
                 let n = (total - received).min(RING_ASSUMED_CALLBACK_FRAMES as u64);
                 demand += n;
@@ -143,11 +141,7 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
                 while read < n && consumer.pop().is_ok() {
                     read += 1;
                 }
-                if read < n {
-                    underruns += 1;
-                    missing += n - read;
-                }
-                cursors.commit_read(read);
+                cursors.commit_read(n, read);
                 received += read;
             }
             while !sink_done.load(Ordering::Acquire) {
@@ -155,10 +149,10 @@ pub fn profile_workspace(ws: CompiledWorkspace, warm: bool) -> Result<DeskBlockP
                 while consumer.pop().is_ok() {
                     read += 1;
                 }
-                cursors.commit_read(read);
+                cursors.commit_read(read, read);
                 std::thread::sleep(Duration::from_millis(2));
             }
-            (underruns, missing)
+            cursors.shortages().expect("only this sink writes totals")
         })?;
     let (mut peak, mut error, mut power) = (0.0_f64, 0., 0.);
     while worker.playing {

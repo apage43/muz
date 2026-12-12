@@ -26,7 +26,7 @@ const SIZE: usize = size_of::<ShmTelemetrySnapshot>();
 const WORDS: usize = SIZE / 8;
 const SEQ: usize = std::mem::offset_of!(ShmTelemetrySnapshot, sequence) / 8;
 // The wire struct consists entirely of initialized integers and IEEE floats, without padding.
-const _: () = assert!(SIZE == 584 && SEQ == 1);
+const _: () = assert!(SIZE == 592 && SEQ == 1);
 
 /// How long a would-be writer waits for a region that is only briefly held: the daemon's idle
 /// publish, or a lock that lingers while a concurrently forked child has not yet exec'd.

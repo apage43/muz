@@ -843,7 +843,7 @@ fn cached_bounce_swaps_at_the_current_frame_and_seeks_and_loops_on_its_tempo_map
     let mut out = [0.0; 2];
     h.worker
         .telemetry
-        .write_device(&mut h.consumer, &mut out, 2);
+        .write_device::<true>(&mut h.consumer, &mut out, 2);
     assert_eq!(out, [17.0 / rate as f32; 2]);
     assert_eq!(engine.last_output(), OutputSource::Bounce(18));
     assert_eq!(engine.heard(), 0);
@@ -1288,7 +1288,7 @@ fn output_follows_consumption_even_when_the_worker_changes_seek_policy_ahead_of_
     ] {
         h.worker
             .telemetry
-            .write_device(&mut h.consumer, &mut out, 2);
+            .write_device::<true>(&mut h.consumer, &mut out, 2);
         assert_eq!(engine.last_output(), expected);
         assert_eq!(engine.heard(), 0);
     }
@@ -1391,4 +1391,57 @@ fn recovered_store_and_embedded_edits_match_the_live_ring_and_applied_source() {
     assert_eq!(store.revision().unwrap(), 1);
     assert_eq!(store.load_change(&edit.ulid).unwrap(), edit);
     assert!(store.list_changes().unwrap().is_empty());
+}
+
+#[test]
+fn X_desk_periods_count_only_requested_frames_not_delivered_by_the_sink() {
+    let mut h = loaded(&compile("desk_shortages", HELD_PIECE));
+    let tel = h.worker.telemetry.clone();
+    let cursors = h.worker.cursors.clone();
+    let mut period = [0.; ENGINE_BLOCK_FRAMES * 4];
+    let mut callback = |frames: usize| {
+        period.fill(f32::NAN);
+        tel.sink_period::<true>(&mut h.consumer, &cursors, &mut period[..frames * 2], 2);
+        assert!(period[..frames * 2].iter().all(|v| v.is_finite()));
+    };
+    callback(ENGINE_BLOCK_FRAMES);
+    h.worker.handle_cmd(EngineCmd::Play);
+    callback(ENGINE_BLOCK_FRAMES);
+    assert_eq!(cursors.shortages(), Some((0, 0)), "unprimed startup");
+
+    h.worker.render_one_block();
+    let n = ENGINE_BLOCK_FRAMES as u64;
+    callback(ENGINE_BLOCK_FRAMES * 2);
+    assert_eq!(cursors.shortages(), Some((1, n)));
+    assert_eq!(tel.live_underruns.cursor.load(Ordering::Relaxed), 1);
+    h.worker.publish_snapshot(0);
+    let snap = tel.read();
+    assert_eq!((snap.underrun_count, snap.missing_frames), (1, n));
+    callback(ENGINE_BLOCK_FRAMES);
+    assert_eq!(cursors.shortages(), Some((2, n * 2)));
+    h.worker.render_one_block();
+    callback(ENGINE_BLOCK_FRAMES);
+    assert_eq!(cursors.shortages(), Some((2, n * 2)));
+    // Every requested frame was delivered, even though its samples were silent.
+    for _ in 0..n {
+        assert!(
+            h.worker
+                .producer
+                .push(OutputFrame {
+                    samples: [0., 0.],
+                    source: 0
+                })
+                .is_ok()
+        );
+    }
+    cursors.commit_write(n);
+    callback(ENGINE_BLOCK_FRAMES);
+    assert_eq!(cursors.shortages(), Some((2, n * 2)));
+    callback(ENGINE_BLOCK_FRAMES);
+    assert!(tel.live_underruns.has_recent(Instant::now(), None));
+    h.worker.handle_cmd(EngineCmd::Pause);
+    callback(ENGINE_BLOCK_FRAMES);
+    assert_eq!(cursors.shortages(), Some((3, n * 3)));
+    let snap = tel.read();
+    assert_eq!((snap.underrun_count, snap.missing_frames), (3, n * 3));
 }
