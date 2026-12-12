@@ -1293,3 +1293,102 @@ fn output_follows_consumption_even_when_the_worker_changes_seek_policy_ahead_of_
         assert_eq!(engine.heard(), 0);
     }
 }
+
+#[test]
+fn recovered_store_and_embedded_edits_match_the_live_ring_and_applied_source() {
+    use crate::{DeskState, audition::evaluate_changes};
+    use muz_workspace::CollaborationStore;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("piece.mz");
+    let source = HELD_PIECE.replacen("@ -6.0dB", "@ -6.0dB, pan = 0.3", 1);
+    std::fs::write(&path, &source).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let identity = || {
+        let meta = path.metadata().unwrap();
+        (meta.uid(), meta.gid(), meta.mode())
+    };
+    let initial = identity();
+    let edit = {
+        let mut desk = DeskState::load_project_dir(&path, true);
+        desk.set_strip_gain_db(0, -15., true);
+        desk.edits.changes[0].record.clone()
+    };
+    let origin = compile_target(&path).unwrap();
+    let embedded = evaluate_changes(&origin, std::slice::from_ref(&edit), None).unwrap();
+    assert!(embedded.failures.is_empty(), "{:?}", embedded.failures);
+    let preview =
+        evaluate_changes(&origin, std::slice::from_ref(&edit), Some(temp.path())).unwrap();
+    assert!(preview.failures.is_empty(), "{:?}", preview.failures);
+    let mut desk = DeskState::load_project_dir(&path, true);
+    assert_eq!(desk.edits.changes[0].record, edit);
+    desk.sync_audition();
+    let until = Instant::now() + Duration::from_secs(10);
+    while desk.edits.audition.is_settling() {
+        desk.poll_background_jobs();
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let pending = desk.audible_workspace();
+    assert_eq!(pending.topology, preview.workspace.topology);
+    assert_eq!(pending.topology, embedded.workspace.topology);
+    assert_eq!(pending.topology.tracks[0].send_gain_db, -15.);
+    let span = TickSpan {
+        start: ScoreTick(0),
+        end: ScoreTick(muz_types::CANONICAL_PPQ),
+    };
+    let offline = |ws: &CompiledWorkspace| {
+        render_workspace_span_clip("pending", ws, span, DEFAULT_SAMPLE_RATE)
+            .unwrap()
+            .frames
+    };
+    let reference = offline(&preview.workspace);
+    assert!(reference.iter().any(|[l, r]| (l - r).abs() > 0.001));
+    let compare = |pcm: &[[f32; 2]]| {
+        assert_eq!(reference.len(), pcm.len());
+        if let Some(frame) = reference.iter().zip(pcm).position(|(a, b)| a != b) {
+            panic!(
+                "different stereo frame {frame}: {:?} vs {:?}",
+                reference[frame], pcm[frame]
+            );
+        }
+    };
+    compare(&offline(&embedded.workspace));
+    let mut h = loaded(pending);
+    h.worker.handle_cmd(EngineCmd::Play);
+    let mut live = Vec::new();
+    for _ in 0..reference.len().div_ceil(ENGINE_BLOCK_FRAMES) + 8 {
+        h.worker.render_one_block();
+        while let Ok(frame) = h.consumer.pop() {
+            live.push(frame.samples);
+        }
+        if live.len() >= reference.len() {
+            break;
+        }
+    }
+    live.truncate(reference.len());
+    compare(&live);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    drop(desk);
+    let link = temp.path().join("other-link");
+    std::fs::hard_link(&path, &link).unwrap();
+    let store = CollaborationStore::open(temp.path()).unwrap();
+    let error = store.apply_staged_change(&edit.ulid, 1, None).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<muz_workspace::store::StoreError>(),
+        Some(muz_workspace::store::StoreError::HardLinked { .. })
+    ));
+    assert_eq!(store.revision().unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(&link).unwrap(), source);
+    drop(store);
+    std::fs::remove_file(link).unwrap();
+    let mut reopened = DeskState::load_project_dir(&path, true);
+    reopened.apply_change_card(0).unwrap();
+    assert_eq!(identity(), initial);
+    let applied = compile_target(&path).unwrap();
+    compare(&offline(&applied));
+    let store = CollaborationStore::open(temp.path()).unwrap();
+    assert_eq!(store.revision().unwrap(), 1);
+    assert_eq!(store.load_change(&edit.ulid).unwrap(), edit);
+    assert!(store.list_changes().unwrap().is_empty());
+}
