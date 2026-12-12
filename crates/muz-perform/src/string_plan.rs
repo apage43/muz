@@ -132,6 +132,71 @@ pub struct StringPlanReport {
     pub notes: Vec<PlannedStringNote>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChordConstraint {
+    OccupiedStrings,
+    AdjacentStrings,
+    TwoBowedNotes,
+    Stroke,
+    Direction,
+    Contact,
+    Rhythm,
+    MeasuredTurn,
+}
+
+impl ChordConstraint {
+    pub fn explanation(self) -> &'static str {
+        match self {
+            Self::OccupiedStrings => "every string is already occupied",
+            Self::AdjacentStrings => "the bow needs two distinct adjacent strings",
+            Self::TwoBowedNotes => "one bow can sustain at most two notes at once",
+            Self::Stroke => "the strokes cannot share one bow",
+            Self::Direction => "the notes request conflicting bow directions",
+            Self::Contact => "the notes request different bow contact points",
+            Self::Rhythm => "the tremolo rhythms require different bow turns",
+            Self::MeasuredTurn => {
+                "the requested bow direction conflicts with a measured tremolo already in progress"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChordConflict {
+    pub notes: Vec<(DefId, f64)>,
+    pub at: Seconds,
+    pub section_bar: Option<(String, u32)>,
+    pub constraint: ChordConstraint,
+}
+
+struct WrittenPart<'a> {
+    spine: &'a FormSpine,
+    id: &'a str,
+}
+
+impl WrittenPart<'_> {
+    fn conflict(
+        &self,
+        others: impl Iterator<Item = (DefId, f64)>,
+        tone: &PerformedTone,
+        constraint: ChordConstraint,
+    ) -> StringPlanRejection {
+        let tick = tone.tick_span.start;
+        let section_bar = self.spine.section_at(tick).and_then(|section| {
+            let (bar, _) = self.spine.bar_at(self.id, tick)?;
+            Some((section.id.clone(), bar))
+        });
+        StringPlanRejection::ImpossibleChord(Box::new(ChordConflict {
+            notes: others
+                .chain(std::iter::once((tone.tone_id, tone.pitch_midi)))
+                .collect(),
+            at: tone.onset,
+            section_bar,
+            constraint,
+        }))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum StringPlanRejection {
     ImpossibleConstraint {
@@ -145,10 +210,7 @@ pub enum StringPlanRejection {
         pitch_class: PitchClass,
         family: StringFamilyId,
     },
-    ImpossibleChord {
-        tone_ids: Vec<DefId>,
-        at: Seconds,
-    },
+    ImpossibleChord(Box<ChordConflict>),
     InvalidMeasuredSubdivision {
         tone_id: DefId,
         value: String,
@@ -548,6 +610,7 @@ fn opposite(dir: BowDirection) -> BowDirection {
 /// frontiers retain only their cheapest path, so long drones do not require
 /// splitting the phrase or forgetting an earlier assignment.
 fn solve_strings(
+    part: &WrittenPart<'_>,
     tones: &[PerformedTone],
     parsed: &[ParsedStringArticulation],
     target: StringPlanTarget,
@@ -616,31 +679,33 @@ fn solve_strings(
             });
         }
 
-        // Expire untied releases before attacks. A tied predecessor occupies its
-        // register until the corresponding glide, even if a modifier shortened its gate.
+        // A glide replaces its predecessor at the onset, even if another
+        // voice at that same instant happens to come first in score order.
         let mut retained = [0; MAX_STRINGS];
         let mut count = 0;
         for (s, &k) in occupied.iter().enumerate() {
             let prev = &tones[k];
             let survives = lifetimes[k].successor.map_or_else(
                 || lifetimes[k].end.0 > tone.onset.0 || prev.onset == tone.onset,
-                |next| next > i,
+                |next| tones[next].onset.0 > tone.onset.0,
             );
             if target.players == 1 && survives {
                 retained[count] = s;
                 count += 1;
             }
         }
-        let reject_chord = || StringPlanRejection::ImpossibleChord {
-            tone_ids: retained[..count]
-                .iter()
-                .map(|&s| tones[occupied[s]].tone_id)
-                .chain(std::iter::once(tone.tone_id))
-                .collect(),
-            at: tone.onset,
+        let reject_chord = |constraint| {
+            part.conflict(
+                retained[..count].iter().map(|&s| {
+                    let old = &tones[occupied[s]];
+                    (old.tone_id, old.pitch_midi)
+                }),
+                tone,
+                constraint,
+            )
         };
         if count == open.len() {
-            return Err(reject_chord());
+            return Err(reject_chord(ChordConstraint::OccupiedStrings));
         }
         let bowed = retained[..count]
             .iter()
@@ -673,15 +738,20 @@ fn solve_strings(
                 (None, Some(_)) => old_tech.stroke != Some(StringStroke::TremoloUnmeasured),
                 (None, None) => true,
             };
-            if bowed >= 2
-                || !share_bow(old_tech.stroke)
-                || !share_bow(tech.stroke)
-                || !dir_matches
-                || !rhythm_matches
-                || !contacts_match
-            {
-                return Err(reject_chord());
-            }
+            let constraint = if bowed >= 2 {
+                ChordConstraint::TwoBowedNotes
+            } else if !share_bow(old_tech.stroke) || !share_bow(tech.stroke) {
+                ChordConstraint::Stroke
+            } else if !dir_matches {
+                ChordConstraint::Direction
+            } else if !rhythm_matches {
+                ChordConstraint::Rhythm
+            } else if !contacts_match {
+                ChordConstraint::Contact
+            } else {
+                continue;
+            };
+            return Err(reject_chord(constraint));
         }
         let compatible = |old: usize, old_string: u8, new_string: u8| {
             old_string != new_string && (!shares_hair(old) || old_string.abs_diff(new_string) == 1)
@@ -729,7 +799,7 @@ fn solve_strings(
             }
         }
         if next.is_empty() {
-            return Err(reject_chord());
+            return Err(reject_chord(ChordConstraint::AdjacentStrings));
         }
         for (j, &s) in retained[..count].iter().enumerate() {
             occupied[j] = occupied[s];
@@ -763,8 +833,51 @@ fn is_plucked(stroke: Option<StringStroke>) -> bool {
     )
 }
 
+/// A rolling bow can keep the last two stops sounding. Restrict this to
+/// explicit strums of one written chord. Independent lines, ties and
+/// simultaneous attacks must still satisfy the normal occupancy checks.
+pub(crate) fn roll_stops(
+    tones: &mut [PerformedTone],
+    meta: &BTreeMap<DefId, TonePerformanceMeta>,
+    strummed: &std::collections::BTreeSet<DefId>,
+    target: StringPlanTarget,
+) {
+    let tied: std::collections::BTreeSet<_> = tones
+        .iter()
+        .filter_map(|t| t.tie_from.map(|tie| tie.prev_tone))
+        .collect();
+    let mut groups = BTreeMap::<DefId, Vec<usize>>::new();
+    for (i, tone) in tones.iter().enumerate() {
+        if strummed.contains(&tone.tone_id) {
+            groups.entry(tone.voicing_id).or_default().push(i);
+        }
+    }
+    for indices in groups.values().filter(|g| g.len() > 2) {
+        if indices.iter().any(|&i| {
+            let t = &tones[i];
+            let raw = meta
+                .get(&t.tone_id)
+                .and_then(|m| m.articulation.as_deref())
+                .unwrap_or("");
+            let tech = parse_string_technique(raw, target.family, target.low_extension).technique;
+            t.tie_from.is_some() || tied.contains(&t.tone_id) || !share_bow(tech.stroke)
+        }) || indices
+            .windows(2)
+            .any(|w| tones[w[0]].onset.0 >= tones[w[1]].onset.0)
+        {
+            continue;
+        }
+        for window in indices.windows(3) {
+            let next = tones[window[2]].onset.0;
+            let release = &mut tones[window[0]].release.0;
+            *release = release.min(next);
+        }
+    }
+}
+
 /// Assigns physical strings and writes the authored tone's instrument gestures.
 pub fn plan_string_performance(
+    part_id: &str,
     performed: &mut PerformedPart,
     perf: Option<&PartPerformanceData>,
     target: StringPlanTarget,
@@ -791,7 +904,9 @@ pub fn plan_string_performance(
         .iter()
         .any(|p| p.measured_subdivision.is_some())
         .then(|| TempoMap::new(spine));
+    let part = WrittenPart { spine, id: part_id };
     let assignment = solve_strings(
+        &part,
         &performed.tones,
         &parsed,
         target,
@@ -896,10 +1011,16 @@ pub fn plan_string_performance(
             {
                 gestures.truncate(initial_gestures);
                 warnings.truncate(initial_warnings);
-                return Err(StringPlanRejection::ImpossibleChord {
-                    tone_ids: vec![phase.owner, tone.tone_id],
-                    at: tone.onset,
-                });
+                let owner = performed
+                    .tones
+                    .iter()
+                    .find(|t| t.tone_id == phase.owner)
+                    .expect("measured bow owner");
+                return Err(part.conflict(
+                    std::iter::once((owner.tone_id, owner.pitch_midi)),
+                    tone,
+                    ChordConstraint::MeasuredTurn,
+                ));
             }
             tech.bow_span_id = current_span_id;
             tech.bow_dir = current_bow_dir;
@@ -923,13 +1044,13 @@ pub fn plan_string_performance(
                 && (tone.onset.0 - performed.tones[i - 1].release.0) <= 0.025;
 
             let budget = MAX_BOW_SECONDS / f64::from(tone.velocity.clamp(0.25, 1.0));
-            let over_budget = span_elapsed_s + dur_s > budget && current_span_id > 0;
+            // A written reversal already starts a fresh bow. Only an
+            // unrequested break in a continuous slur merits a warning.
+            let continuing =
+                (tied_to_prev || prev_legato_slur) && !explicit_bow_change && current_span_id > 0;
+            let over_budget = continuing && span_elapsed_s + dur_s > budget;
 
-            if (tied_to_prev || prev_legato_slur)
-                && !explicit_bow_change
-                && !over_budget
-                && current_span_id > 0
-            {
+            if continuing && !over_budget {
                 // Continue uninterrupted inside the active BowSpan!
                 tech.bow_span_id = current_span_id;
                 tech.bow_dir = BowDirection::Auto;
@@ -944,7 +1065,7 @@ pub fn plan_string_performance(
                     BowDirection::Auto => opposite(current_bow_dir),
                     explicit => explicit,
                 };
-                if over_budget && (tied_to_prev || prev_legato_slur) {
+                if over_budget {
                     warnings.push(PerformWarning::StringPlan {
                         tone_id: tone.tone_id,
                         warning: StringPlanWarning::BowBudget { budget_s: budget },
@@ -1295,10 +1416,145 @@ mod tests {
             ..Default::default()
         };
         let report =
-            plan_string_performance(&mut part, None, CELLO, &FormSpine::default()).unwrap();
+            plan_string_performance("strings", &mut part, None, CELLO, &FormSpine::default())
+                .unwrap();
         assert_eq!(report.notes[0].string_idx, 2); // open D3
         assert_eq!(report.notes[1].string_idx, 1); // stopped D3 on G
         assert_ne!(report.notes[2].string_idx, report.notes[3].string_idx); // double stop on distinct strings
+    }
+
+    #[test]
+    fn a_tie_frees_its_string_at_the_same_instant_in_either_score_order() {
+        for reversed in [false, true] {
+            let mut tones = vec![
+                tone(1, 1, 0., 0.45, 50., None),
+                tone(2, 2, 0.5, 1., 43., None),
+                tone(3, 3, 0.5, 1., 48., Some(1)),
+            ];
+            if reversed {
+                tones.swap(1, 2);
+            }
+            let mut part = example(tones, &[(1, "sul_g"), (2, "open"), (3, "sul_c")]);
+            let plan =
+                plan_string_performance("cello", &mut part, None, CELLO, &FormSpine::default())
+                    .unwrap();
+            let string = |id| {
+                plan.notes
+                    .iter()
+                    .find(|n| n.tone_id == DefId(id))
+                    .unwrap()
+                    .string_idx
+            };
+            assert_eq!((string(1), string(2), string(3)), (1, 1, 0));
+        }
+    }
+
+    #[test]
+    fn a_written_reversal_resets_the_budget_and_an_exact_fit_needs_no_turn() {
+        for (end, direction, warns, same) in [
+            (4.5, "down", false, true),
+            (4.501, "down", true, false),
+            (4.501, "up", false, false),
+            (4.501, "retake", false, false),
+        ] {
+            let mut part = example(
+                vec![
+                    tone(1, 1, 0., 2., 50., None),
+                    tone(2, 2, 2., end, 51., Some(1)),
+                ],
+                &[(1, "down"), (2, direction)],
+            );
+            for t in &mut part.tones {
+                t.velocity = 1.0;
+            }
+            let plan =
+                plan_string_performance("cello", &mut part, None, CELLO, &FormSpine::default())
+                    .unwrap();
+            assert_eq!(
+                plan.notes[0].bow_span_id == plan.notes[1].bow_span_id,
+                same,
+                "{direction} {end}"
+            );
+            assert_eq!(
+                part.warnings.iter().any(|w| matches!(
+                    w,
+                    PerformWarning::StringPlan {
+                        warning: StringPlanWarning::BowBudget { .. },
+                        ..
+                    }
+                )),
+                warns
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_rolled_solo_chord_releases_the_first_stops_early() {
+        let ws = muz_score::compile_source_str(
+            "roll.mz",
+            r#"
+piece roll
+tempo 120bpm
+form a:1
+part cello in a : Poly {
+    score { | [c2 g2 e3 c4]:w | }
+    with strum(up 22ms)
+}
+"#,
+        )
+        .unwrap();
+        let play = |target| {
+            crate::lower_part_performed_for(
+                &ws.parts["cello"],
+                ws.part_performance.get("cello"),
+                &ws.topology.spine,
+                target,
+            )
+            .unwrap()
+        };
+        let written = play(None);
+        let solo = play(Some(CELLO));
+        let section = play(Some(StringPlanTarget {
+            players: 4,
+            ..CELLO
+        }));
+        assert_eq!(written.tones, section.tones);
+        for (i, n) in solo.tones.iter().enumerate() {
+            assert_eq!(n.onset, written.tones[i].onset);
+            assert_eq!(
+                n.release,
+                if i < 2 {
+                    solo.tones[i + 2].onset
+                } else {
+                    written.tones[i].release
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn reject_an_unrolled_chord_with_pitches_constraint_and_local_bar() {
+        let ws = muz_score::compile_source_str(
+            "chord.mz",
+            r#"
+piece held
+tempo 120bpm
+form phrase:2
+part cello in phrase : Poly { score { | r:w | [c2 g2 e3]:w | } }
+"#,
+        )
+        .unwrap();
+        let error = crate::lower_part_performed_for(
+            &ws.parts["cello"],
+            ws.part_performance.get("cello"),
+            &ws.topology.spine,
+            Some(CELLO),
+        )
+        .unwrap_err()
+        .to_string();
+        for expected in ["C2", "G2", "E3", "phrase#1", "bar 2", "at most two notes"] {
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]
@@ -1339,7 +1595,8 @@ mod tests {
             ..Default::default()
         };
         let report =
-            plan_string_performance(&mut part, None, CELLO, &FormSpine::default()).unwrap();
+            plan_string_performance("strings", &mut part, None, CELLO, &FormSpine::default())
+                .unwrap();
         assert_eq!(report.notes[0].bow_dir, BowDirection::Down);
         assert_eq!(report.notes[0].bow_span_id, report.notes[1].bow_span_id);
         assert_ne!(report.notes[1].bow_span_id, report.notes[2].bow_span_id);
@@ -1379,6 +1636,7 @@ mod tests {
                 ..Default::default()
             };
             let report = plan_string_performance(
+                "strings",
                 &mut part,
                 None,
                 StringPlanTarget::default(),
@@ -1412,8 +1670,14 @@ mod tests {
             }],
             ..Default::default()
         };
-        let _ =
-            plan_string_performance(&mut part, Some(&perf), CELLO, &FormSpine::default()).unwrap();
+        let _ = plan_string_performance(
+            "strings",
+            &mut part,
+            Some(&perf),
+            CELLO,
+            &FormSpine::default(),
+        )
+        .unwrap();
         assert_eq!(part.extra_string_ramps.len(), 1);
         let spine = muz_types::FormSpine::default();
         for sr in [44_100u32, 48_000, 96_000] {
@@ -1450,7 +1714,8 @@ mod tests {
         marks.push((72, "sul_c"));
         let mut part = example(tones, &marks);
         let report =
-            plan_string_performance(&mut part, None, CELLO, &FormSpine::default()).unwrap();
+            plan_string_performance("strings", &mut part, None, CELLO, &FormSpine::default())
+                .unwrap();
         assert_eq!(report.notes[0].string_idx, 1);
         assert!(report.notes[1..71].iter().all(|n| n.string_idx == 2));
         assert_eq!(report.notes[71].string_idx, 0);
@@ -1463,7 +1728,8 @@ mod tests {
         let b = tone(2, 1, 0.0, 1.0, 50.0, None);
         for tones in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
             let mut part = example(tones, &[(1, "open"), (2, "stopped+up")]);
-            plan_string_performance(&mut part, None, CELLO, &FormSpine::default()).unwrap();
+            plan_string_performance("strings", &mut part, None, CELLO, &FormSpine::default())
+                .unwrap();
             let techniques: BTreeMap<_, _> = part
                 .extra_gestures
                 .iter()
@@ -1527,7 +1793,7 @@ mod tests {
                 &[(5, "down+tremolo(16)")],
             );
             let spine = clock(tempo);
-            plan_string_performance(&mut part, None, CELLO, &spine).unwrap();
+            plan_string_performance("strings", &mut part, None, CELLO, &spine).unwrap();
             let events =
                 crate::lower_performed_to_gestures(&part, &[], None, &spine, 1000, 0, 2100);
             let turns: Vec<_> = events
@@ -1563,18 +1829,31 @@ mod tests {
         let spine = clock(TempoCurve::ConstantBpm(120.0));
         let a = tone(1, 1, 0.0, 1.0, 50.0, None);
         let b = tone(2, 2, 0.0, 1.0, 64.0, None);
-        for marks in [
-            [(1, "sul_g"), (2, "sul_a")],
-            [(1, "sul_d+tremolo(16)"), (2, "sul_a+tremolo(32)")],
-            [(1, "sul_d+pont"), (2, "sul_a+tasto")],
+        for (marks, constraint) in [
+            (
+                [(1, "sul_g"), (2, "sul_a")],
+                ChordConstraint::AdjacentStrings,
+            ),
+            (
+                [(1, "sul_d+tremolo(16)"), (2, "sul_a+tremolo(32)")],
+                ChordConstraint::Rhythm,
+            ),
+            (
+                [(1, "sul_d+pont"), (2, "sul_a+tasto")],
+                ChordConstraint::Contact,
+            ),
         ] {
             let mut part = example(vec![a.clone(), b.clone()], &marks);
             assert_eq!(
-                plan_string_performance(&mut part, None, CELLO, &spine),
-                Err(StringPlanRejection::ImpossibleChord {
-                    tone_ids: vec![DefId(1), DefId(2)],
-                    at: Seconds(0.0),
-                }),
+                plan_string_performance("strings", &mut part, None, CELLO, &spine),
+                Err(StringPlanRejection::ImpossibleChord(Box::new(
+                    ChordConflict {
+                        notes: vec![(DefId(1), 50.0), (DefId(2), 64.0)],
+                        at: Seconds(0.0),
+                        section_bar: Some(("s".into(), 1)),
+                        constraint,
+                    }
+                ))),
             );
         }
     }
@@ -1596,7 +1875,8 @@ mod tests {
                     (2, &format!("sul_a+tremolo(16)+{authored}")),
                 ],
             );
-            let report = plan_string_performance(&mut part, None, CELLO, &spine).unwrap();
+            let report =
+                plan_string_performance("strings", &mut part, None, CELLO, &spine).unwrap();
             assert_eq!(report.notes[0].bow_span_id, report.notes[1].bow_span_id);
             assert_eq!(report.notes[1].bow_dir, direction);
             let events =
@@ -1635,11 +1915,15 @@ mod tests {
                 ],
             );
             assert_eq!(
-                plan_string_performance(&mut part, None, CELLO, &spine),
-                Err(StringPlanRejection::ImpossibleChord {
-                    tone_ids: vec![DefId(1), DefId(2)],
-                    at: Seconds(at),
-                }),
+                plan_string_performance("strings", &mut part, None, CELLO, &spine),
+                Err(StringPlanRejection::ImpossibleChord(Box::new(
+                    ChordConflict {
+                        notes: vec![(DefId(1), 50.0), (DefId(2), 64.0)],
+                        at: Seconds(at),
+                        section_bar: Some(("s".into(), 1)),
+                        constraint: ChordConstraint::MeasuredTurn,
+                    }
+                ))),
             );
         }
     }
@@ -1656,7 +1940,8 @@ mod tests {
             &[(4, "harm(2)"), (9, "sul_d+harm(7st)")],
         );
         let report =
-            plan_string_performance(&mut part, None, CELLO, &FormSpine::default()).unwrap();
+            plan_string_performance("strings", &mut part, None, CELLO, &FormSpine::default())
+                .unwrap();
         assert_eq!(
             (report.notes[0].string_idx, report.notes[0].hand_position),
             (2, 0.0)
@@ -1744,10 +2029,12 @@ mod tests {
         assert_eq!(
             crate::lower_part_performed_for(&score, Some(&perf), &spine, Some(CELLO)),
             Err(crate::PerformError::StringPlan(
-                StringPlanRejection::ImpossibleChord {
-                    tone_ids: vec![DefId(41), DefId(42), DefId(43)],
+                StringPlanRejection::ImpossibleChord(Box::new(ChordConflict {
+                    notes: vec![(DefId(41), 50.0), (DefId(42), 56.0), (DefId(43), 60.0)],
                     at: Seconds(0.5),
-                }
+                    section_bar: Some(("s".into(), 1)),
+                    constraint: ChordConstraint::TwoBowedNotes,
+                }))
             ))
         );
 

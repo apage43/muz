@@ -582,7 +582,7 @@ impl PerformError {
                     StringPlanRejection::ImpossibleConstraint { tone_id, .. }
                     | StringPlanRejection::UnavailableString { tone_id, .. }
                     | StringPlanRejection::InvalidMeasuredSubdivision { tone_id, .. } => *tone_id,
-                    StringPlanRejection::ImpossibleChord { tone_ids, .. } => *tone_ids.last()?,
+                    StringPlanRejection::ImpossibleChord(conflict) => conflict.notes.last()?.0,
                 };
                 perf.source_of(tone)
                     .map(|source| (source.file.clone(), source.span))
@@ -711,13 +711,22 @@ impl std::fmt::Display for PerformError {
                          the physical string constraint cannot be realized"
                     )
                 }
-                StringPlanRejection::ImpossibleChord { tone_ids, at } => {
-                    let count = tone_ids.len();
+                StringPlanRejection::ImpossibleChord(conflict) => {
+                    let names = conflict
+                        .notes
+                        .iter()
+                        .map(|(_, midi)| pitch_name(*midi))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    write!(f, "cannot play {names} together")?;
+                    if let Some((section, bar)) = &conflict.section_bar {
+                        write!(f, " in `{section}`, bar {bar}")?;
+                    }
                     write!(
                         f,
-                        "{count} simultaneous note{} at {} cannot be played together within physical string and bow constraints",
-                        if count == 1 { "" } else { "s" },
-                        ArgUnit::Seconds.show(at.0),
+                        " at {} because {}",
+                        ArgUnit::Seconds.show(conflict.at.0),
+                        conflict.constraint.explanation()
                     )
                 }
                 StringPlanRejection::InvalidMeasuredSubdivision { value, .. } => write!(
@@ -967,6 +976,9 @@ pub struct PerformProgram {
 /// What performing a part's modifiers produced besides the edited tones.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PerformanceOutcome {
+    /// Exact selection after modifier filters. Only solo bowed strings need
+    /// to release earlier stops as the strum travels across the bridge.
+    pub(crate) strummed: std::collections::BTreeSet<DefId>,
     pub extra_gestures: Vec<(Seconds, GestureKind)>,
     pub warnings: Vec<PerformWarning>,
 }
@@ -1979,6 +1991,12 @@ fn record_vibrato(
     }
 }
 
+fn record_strum(m: &PerformModifier, tones: &[PerformedTone], outcome: &mut PerformanceOutcome) {
+    if matches!(m, PerformModifier::Strum { step_s, .. } if *step_s > 0.) {
+        outcome.strummed.extend(tones.iter().map(|t| t.tone_id));
+    }
+}
+
 /// Executes a slice of modifiers in written order, supporting per-modifier [`PerformModifier::Filtered`]
 /// note-class exemptions/inclusions and tracking overlapping `vibrato` targets across clauses.
 #[allow(clippy::too_many_arguments)]
@@ -1998,6 +2016,9 @@ fn execute_modifier_slice(
         .any(|m| matches!(m, PerformModifier::Filtered { .. }));
     if !has_filtered {
         for (idx, m) in modifiers.iter().enumerate() {
+            if string_targeted {
+                record_strum(m, tones, outcome);
+            }
             if is_vibrato_modifier(m) && !tones.is_empty() {
                 record_vibrato(tones, scope, idx, clock, vibrato_tones, outcome);
             }
@@ -2069,6 +2090,9 @@ fn execute_single_modifier(
         matched.sort_by(|a, b| a.onset.0.total_cmp(&b.onset.0));
         *tones = matched;
         return Ok(());
+    }
+    if string_targeted {
+        record_strum(m, tones, outcome);
     }
     if matches!(m, PerformModifier::Vibrato { .. }) && !tones.is_empty() {
         record_vibrato(tones, scope, mod_index, clock, vibrato_tones, outcome);

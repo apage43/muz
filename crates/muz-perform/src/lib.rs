@@ -154,6 +154,12 @@ pub fn lower_part_performed_for(
     tones.sort_by(|a, b| a.onset.0.total_cmp(&b.onset.0));
     let mut warnings = outcome.warnings;
     reconcile_same_pitch_overlaps(&mut tones, &tone_meta, &mut warnings);
+    if let Some(target) = string_target
+        && target.players == 1
+        && !outcome.strummed.is_empty()
+    {
+        string_plan::roll_stops(&mut tones, &tone_meta, &outcome.strummed, target);
+    }
     let voices = allocate_voices_with(&tones, &VoicePolicy::default());
     warnings.extend(past_end(&tones, spine));
     warnings.extend(
@@ -176,7 +182,7 @@ pub fn lower_part_performed_for(
         ..Default::default()
     };
     if let Some(target) = string_target {
-        string_plan::plan_string_performance(&mut performed, perf, target, spine)
+        string_plan::plan_string_performance(&part.part_id, &mut performed, perf, target, spine)
             .map_err(PerformError::StringPlan)?;
     }
     Ok(performed)

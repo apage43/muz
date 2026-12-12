@@ -68,7 +68,7 @@ part q_vln2 in concurrent_arco_pizz : Poly {
     | d4:q@pizz@mp a4:q@pizz d4:q@pizz a4:q@pizz |
     | c4:q@pizz@mp g4:q@pizz d4:q@pizz a4:q@pizz |
     | (f4:h@down@legato@mf e4:h) |
-    | d4:w@down@legato@f |
+    | d4:w@up@legato@f |
   }
 }
 
@@ -77,7 +77,7 @@ part q_vla in concurrent_arco_pizz : Poly {
     | a3:q@pizz@mp f3:q@pizz a3:q@pizz f3:q@pizz |
     | g3:q@pizz@mp e3:q@pizz a3:q@pizz f3:q@pizz |
     | (bb3:h@down@legato@mf a3:h) |
-    | d4:w@down@legato@f |
+    | d4:w@up@legato@f |
   }
 }
 

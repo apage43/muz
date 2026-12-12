@@ -345,6 +345,12 @@ check disjoint(lead_part, rest(1beats)), "lead pattern check"
 - **External CLAP/VST3 plugins (`plugin(...)` / `clap(...)` / `vst3(...)`):** Require a bundle ID string and accept only `id`, `alias`, `state`, `state_nih_json`, `offline`, `legato_notes`, `glide_mode`, `bend_range` (`{ up, down }` or number), `keyswitch_mode`, `params`, `voice_mode`, `sidechain`, and `p<u32>` CLAP parameter keys. `params` and `automate <track>.<plugin>.<ParamName_or_pID>` accept both numeric `p<u32>` IDs and human parameter names resolved against the plugin descriptor. `state_nih_json` frames UTF-8 JSON with the 8-byte little-endian `u64` length prefix required by `nih-plug` CLAP plugins. Per-note `.express({ volume, pan, expression, tuning, vibrato, brightness, pressure })` lowers to `CLAP_EVENT_NOTE_EXPRESSION`; `legato_notes: true` lowers slurred glides to overlapping legato notes.
 - **Static coverage warnings (`mz check`):** `W0350` (external sample pack or plugin not installed on this machine), `W0351` (per-note expression lane ignored by the instrument), `W0352` (keyswitch selecting nothing), `W0353` (notes no sampler zone or kit pad answers), `W0357` (notes starting past the explicit tail).
 
+### Playing a chord with one bow
+
+A solo string player can sustain two notes on adjacent strings. Use `with strum(up 22ms)` or `with strum(down 22ms)` to roll a larger chord. On the third attack the bow leaves the first string, and on the fourth it leaves the second. The final pair keeps its written releases. This applies to staggered, untied bowed notes in a single chord. Independent lines still need a playable fingering. A section can divide the notes among players.
+
+An explicit reversal such as `@up` after a down-bow starts a new bow even inside a slur. Repeating `@down` on a continuing down-bow keeps the current bow. Use `@retake` to reset it. If the slur exceeds the available bow, the player changes direction and reports `W0355`.
+
 ### Canonical 42 Built-In Devices
 
 Run `mz devices list` for the full parameter table and `mz devices inspect <id>` for scales and defaults.
