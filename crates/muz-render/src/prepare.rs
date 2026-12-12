@@ -249,6 +249,8 @@ pub struct PreparedRender {
     pub(crate) device_origins: Arc<BTreeMap<NodeId, muz_score::lens::DeviceOrigin>>,
     /// Performance lowering plus schedule construction, before graph execution.
     pub performance_time: std::time::Duration,
+    /// Portion of performance time spent resolving the track realizations.
+    pub realization_time: std::time::Duration,
     /// Time checking the already performed parts against their instruments.
     pub coverage_time: std::time::Duration,
     // Field order is drop order: the executor owns hosted plugin processors
@@ -445,7 +447,8 @@ impl PreparedRender {
             }
         }
 
-        let mut performance_time = start.elapsed();
+        let realization_time = start.elapsed();
+        let mut performance_time = realization_time;
 
         // Nothing stands in for an external plugin that cannot be used.
         let plugin_error = |dev: &DeviceInstanceSpec, failure| RenderError::Plugin {
@@ -807,6 +810,7 @@ impl PreparedRender {
             vocal_cache,
             device_origins: ws.device_origins.clone(),
             performance_time,
+            realization_time,
             coverage_time,
             executor,
             plugins,

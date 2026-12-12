@@ -37,20 +37,23 @@ fn compile(session: &mut CompileSession, path: &Path) -> Result<CompiledWorkspac
         .map_err(|d| anyhow::anyhow!("compile failed: {d:?}"))
 }
 
-fn build(session: &mut CompileSession, path: &Path) -> Result<(Value, String)> {
+fn build(session: &mut CompileSession, path: &Path, pcm: bool) -> Result<(Value, String)> {
     let start = Instant::now();
     let ws = compile(session, path)?;
     let compile_time = start.elapsed();
     let start = Instant::now();
-    let render = fixture::prepare(&ws, true)?;
+    let mut render = fixture::prepare(&ws, true)?;
     let preparation = start.elapsed();
     let c = session.last_costs();
     let report = session.last_report();
-    let data = json!({
+    let mut data = json!({
         "load_ms": ms(c.load),
         "parse_ms": ms(c.parse),
         "analysis_ms": ms(c.analysis),
         "evaluation_ms": ms(c.evaluation),
+        "bindings_ms": ms(c.bindings),
+        "parts_ms": ms(c.parts),
+        "realization_ms": ms(render.realization_time),
         "routing_ms": ms(c.routing),
         "compile_ms": ms(compile_time),
         "performance_ms": ms(render.performance_time),
@@ -73,19 +76,42 @@ fn build(session: &mut CompileSession, path: &Path) -> Result<(Value, String)> {
         .map(|d| (d.node_id, render.schedule.node_event_digest(d.node_id)))
         .collect();
     let identity = format!("{ws:?}|{:?}|{events:?}", render.warnings);
+    if pcm {
+        let mut request = RenderRequest::full()
+            .checkpoints(Checkpoints::Off)
+            .stem_cache(StemCaching::Off);
+        request.receipt = true;
+        let output = render.render(&request)?;
+        ensure!(!output.master.0.is_empty());
+        ensure!(
+            output
+                .master
+                .0
+                .iter()
+                .chain(&output.master.1)
+                .all(|v| v.is_finite())
+        );
+        data["pcm_sha256"] = json!(output.receipt.expect("requested receipt").pcm_sha256);
+    }
     Ok((data, format!("{:x}", Sha256::digest(identity))))
 }
 
-fn edits(fixture: Fixture, path: &Path) -> Result<Value> {
+fn edits(fixture: Fixture, path: &Path, pcm: bool) -> Result<Value> {
     let mut rows = BTreeMap::new();
     for edit in Edit::CHANGES {
         fs::write(path, fixture.score(Edit::Base))?;
         let mut session = CompileSession::new();
         compile(&mut session, path)?;
         fs::write(path, fixture.score(edit))?;
-        let (warm, a) = build(&mut session, path)?;
-        let (cold, b) = build(&mut CompileSession::new(), path)?;
+        let (warm, a) = build(&mut session, path, pcm)?;
+        let (cold, b) = build(&mut CompileSession::new(), path, pcm)?;
         ensure!(a == b, "{edit:?} warm and cold scores or schedules differ");
+        if pcm {
+            ensure!(
+                warm["pcm_sha256"] == cold["pcm_sha256"],
+                "{edit:?} warm and cold masters differ"
+            );
+        }
         rows.insert(format!("{edit:?}.warm"), warm);
         rows.insert(format!("{edit:?}.cold"), cold);
     }
@@ -244,8 +270,8 @@ fn run(f: Fixture, work: &str) -> Result<Value> {
     let dir = tempfile::tempdir()?;
     fixture::sample(dir.path())?;
     let path = dir.path().join("piece.mz");
-    if work == "edits" {
-        return edits(f, &path);
+    if matches!(work, "edits" | "verify-edits") {
+        return edits(f, &path, work == "verify-edits");
     }
     fs::write(&path, f.score(Edit::Base))?;
     let ws = compile(&mut CompileSession::new(), &path)?;
@@ -257,14 +283,14 @@ fn run(f: Fixture, work: &str) -> Result<Value> {
     match work {
         "capture" => capture(&mut render),
         "live" => live(&mut render),
-        _ => bail!("expected edits, capture or live"),
+        _ => bail!("expected edits, verify-edits, capture or live"),
     }
 }
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     ensure!(
         args.len() == 3,
-        "session_cost <8|24|48|long> <edits|capture|live>"
+        "session_cost <8|24|48|long> <edits|verify-edits|capture|live>"
     );
     println!("{}", run(Fixture::named(&args[1])?, &args[2])?);
     Ok(())
@@ -293,6 +319,13 @@ mod tests {
             .iter()
             .map(|name| row[*name].as_f64().unwrap())
             .sum::<f64>();
+            assert!(
+                row["bindings_ms"].as_f64().unwrap() + row["parts_ms"].as_f64().unwrap()
+                    <= row["evaluation_ms"].as_f64().unwrap()
+            );
+            assert!(
+                row["realization_ms"].as_f64().unwrap() <= row["performance_ms"].as_f64().unwrap()
+            );
             assert!(stages <= row["compile_ms"].as_f64().unwrap());
             assert!(row["source_bytes"].as_u64().unwrap() > 0);
         }

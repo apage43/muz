@@ -91,6 +91,9 @@ def compare(base, report):
                     results.append(f"{workload} {metric} changed")
             if not metric.endswith(("_ms", "_kib", "_bytes")) and metric != "overruns":
                 continue
+            if metric not in previous:
+                results.append(f"{workload} {metric} has no baseline")
+                continue
             old = previous[metric]
             limit = old["p95"] + 2 * (old["p95"] - old["p50"])
             if current["p95"] > limit:

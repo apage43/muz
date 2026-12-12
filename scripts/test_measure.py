@@ -15,6 +15,9 @@ class Measurements(unittest.TestCase):
         self.assertFalse(compare(report(old), report(summary([{"wall_ms": 37}]))))
         self.assertTrue(compare(report(old), report(summary([{"wall_ms": 38}]))))
 
+        self.assertEqual(compare(report(old), report(summary([{"parts_ms": 1}]))),
+                         ["8.live parts_ms has no baseline"])
+
     def test_different_settings_and_unstable_audio(self):
         with self.assertRaises(ValueError):
             compare({"machine": "a"}, {"machine": "b"})

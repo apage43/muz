@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Non-overlapping wall times for a successful compile. The loader reads
+/// Wall times for a successful compile. The loader reads
 /// sources and resolves membership. Its syntax scans and the query
 /// database's parses both count towards parsing. Repeated passes add up.
 #[derive(Debug, Default, Clone, Copy)]
@@ -56,7 +56,12 @@ pub struct CompileCosts {
     pub load: Duration,
     pub parse: Duration,
     pub analysis: Duration,
+    /// Includes binding, part lowering and checks.
     pub evaluation: Duration,
+    /// Subset of evaluation spent on module bindings and the spine.
+    pub bindings: Duration,
+    /// Subset of evaluation spent lowering parts including deferred bindings.
+    pub parts: Duration,
     pub routing: Duration,
 }
 

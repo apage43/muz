@@ -174,6 +174,8 @@ fn compile_pass(
     };
     // A piece without `form` is first lowered open-ended to measure it.
     let open_end = decls.form.is_none() && main_bars.is_none();
+    costs.bindings += evaluation_start.elapsed();
+    let part_start = Instant::now();
     let lowered = lower_parts(
         &decls.parts,
         &decls.overrides,
@@ -190,7 +192,9 @@ fn compile_pass(
         &mut diagnostics,
     );
 
+    costs.parts += part_start.elapsed();
     if open_end {
+        costs.evaluation += evaluation_start.elapsed();
         // Whole bars up to the end of the longest part; an empty piece keeps
         // the placeholder length.
         // The one section after any pickup.
