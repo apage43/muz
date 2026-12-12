@@ -482,7 +482,17 @@ pub fn instantiate_kernel_with_report(
     instance: &DeviceInstanceSpec,
     sample_rate: u32,
 ) -> Result<InstantiatedKernel, KernelError> {
-    let (kernel, unanswered_notes) = build_kernel(instance, sample_rate)?;
+    instantiate_on_timeline(instance, sample_rate, None)
+}
+
+/// Bind one immutable song clock before processing, including nested racks.
+/// Standalone hosts can supply transport slices instead.
+pub fn instantiate_on_timeline(
+    instance: &DeviceInstanceSpec,
+    sample_rate: u32,
+    clock: Option<&muz_types::TempoMap>,
+) -> Result<InstantiatedKernel, KernelError> {
+    let (kernel, unanswered_notes) = build_kernel(instance, sample_rate, clock)?;
     Ok(InstantiatedKernel {
         kernel,
         unanswered_notes,
@@ -491,7 +501,11 @@ pub fn instantiate_kernel_with_report(
 
 type Built = (Box<dyn AudioKernel>, Option<UnansweredNotes>);
 
-fn build_kernel(instance: &DeviceInstanceSpec, sample_rate: u32) -> Result<Built, KernelError> {
+fn build_kernel(
+    instance: &DeviceInstanceSpec,
+    sample_rate: u32,
+    clock: Option<&muz_types::TempoMap>,
+) -> Result<Built, KernelError> {
     let id = instance.node_id;
     if let Some(p) = &instance.patch {
         zone_without_path(instance, None, &p.sample_zones)?;
@@ -504,6 +518,9 @@ fn build_kernel(instance: &DeviceInstanceSpec, sample_rate: u32) -> Result<Built
         .map_err(|e| patch_error(instance, None, p, e))?;
         for p in &instance.spec.params {
             k.configure(p.index, p.default_value);
+        }
+        if let Some(map) = clock {
+            k.set_tempo_map(map);
         }
         for &(idx, value) in &instance.param_values {
             k.configure(idx, value);
@@ -599,7 +616,7 @@ fn build_kernel(instance: &DeviceInstanceSpec, sample_rate: u32) -> Result<Built
             }
             "fx.rack" => {
                 let mut k = match extra.and_then(|e| e.rack.as_ref()) {
-                    Some(spec) => RackKernel::from_spec(id, sample_rate, spec)?,
+                    Some(spec) => RackKernel::on_timeline(id, sample_rate, spec, clock)?,
                     None => RackKernel::new(id, sample_rate, vec![]),
                 };
                 let params = values(device, instance);

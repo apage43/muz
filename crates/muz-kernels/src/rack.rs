@@ -53,13 +53,23 @@ impl RackKernel {
         }
     }
     pub fn from_spec(id: NodeId, rate: u32, spec: &RackSpec) -> Result<Self, crate::KernelError> {
+        Self::on_timeline(id, rate, spec, None)
+    }
+    pub(crate) fn on_timeline(
+        id: NodeId,
+        rate: u32,
+        spec: &RackSpec,
+        clock: Option<&muz_types::TempoMap>,
+    ) -> Result<Self, crate::KernelError> {
         let branches = spec
             .branches
             .iter()
             .map(|b| {
                 b.devices
                     .iter()
-                    .map(|d| crate::instantiate_kernel(d, rate))
+                    .map(|d| {
+                        crate::instantiate_on_timeline(d, rate, clock).map(|built| built.kernel)
+                    })
                     .collect::<Result<RackBranch, _>>()
             })
             .collect::<Result<_, _>>()?;

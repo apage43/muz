@@ -4,7 +4,7 @@
 
 use muz_perform::{
     GestureSchedule, PerformedPart, PerformedTone, TempoMap, frame_to_transport_slice,
-    seconds_to_tick, ticks_to_seconds_through_tail,
+    seconds_to_tick,
 };
 use muz_score::{CompiledWorkspace, ExpressCurve, TonePerformanceMeta, compile_source_str};
 use muz_types::{
@@ -154,15 +154,9 @@ fn transport_position_keeps_moving_through_the_export_tail() {
         ten_beats
     );
     assert_eq!(seconds_to_tick(&spine, Seconds(5.0)), ten_beats);
-    assert_eq!(
-        ticks_to_seconds_through_tail(&spine, ScoreTick(12 * BEAT)),
-        Seconds(6.0)
-    );
+    assert_eq!(spine.ticks_to_seconds(ScoreTick(12 * BEAT)), Seconds(6.0));
     // Inside the form nothing changes.
-    assert_eq!(
-        ticks_to_seconds_through_tail(&spine, ScoreTick(6 * BEAT)),
-        Seconds(3.0)
-    );
+    assert_eq!(spine.ticks_to_seconds(ScoreTick(6 * BEAT)), Seconds(3.0));
     let slice = frame_to_transport_slice(&spine, RATE, 4500, 500);
     assert_eq!(
         (slice.start_tick, slice.end_tick),
@@ -189,10 +183,7 @@ fn transport_position_keeps_moving_through_the_export_tail() {
     };
     let end_s = slowing.ticks_to_seconds(ScoreTick(4 * BEAT)).0;
     let one_beat_on = ScoreTick(5 * BEAT);
-    assert_eq!(
-        ticks_to_seconds_through_tail(&slowing, one_beat_on),
-        Seconds(end_s + 1.0)
-    );
+    assert_eq!(slowing.ticks_to_seconds(one_beat_on), Seconds(end_s + 1.0));
     assert_eq!(
         TempoMap::new(&slowing).seconds_to_tick(Seconds(end_s + 1.0)),
         one_beat_on

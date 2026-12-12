@@ -357,9 +357,12 @@ impl<B: Backend> Patch<B> {
             for k in 0..samples {
                 let time =
                     (self.frame + (k / factor) as u64) as f64 + (k % factor) as f64 / factor as f64;
-                beats[k] = ((self.transport.start_tick.0 as f64 + time * self.ticks_per_frame)
-                    / ppq) as f32;
-                seconds[k] = ((self.transport.start_frame as f64 + time) / f64::from(rate)) as f32;
+                let now = (self.transport.start_frame as f64 + time) / f64::from(rate);
+                beats[k] = self.tempo_map.as_ref().map_or_else(
+                    || (self.transport.start_tick.0 as f64 + time * self.ticks_per_frame) / ppq,
+                    |map| map.position(muz_types::Seconds(now)).0,
+                ) as f32;
+                seconds[k] = now as f32;
             }
             let mut mix = [[0.; 2]; WIDTH];
             let mut mask = self.active_mask;

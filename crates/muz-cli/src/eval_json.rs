@@ -360,7 +360,7 @@ fn harmony_json<'a>(
 }
 
 fn automation_json<'a>(spine: &FormSpine, auto: &'a AutomationSegment) -> AutomationJson<'a> {
-    let seconds = |tick| muz_perform::ticks_to_seconds_through_tail(spine, tick).0;
+    let seconds = |tick| spine.ticks_to_seconds(tick).0;
     AutomationJson {
         target_node: auto.target_node.0,
         node_path: &auto.node_path,

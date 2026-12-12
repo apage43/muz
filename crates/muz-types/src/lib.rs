@@ -2217,8 +2217,12 @@ mod schema {
 
 #[cfg(feature = "alloc")]
 pub use schema::*;
+#[cfg(feature = "std")]
+mod tempo;
 #[cfg(feature = "alloc")]
 mod transport;
+#[cfg(feature = "std")]
+pub use tempo::{TempoMap, seconds_to_tick};
 #[cfg(feature = "alloc")]
 pub use transport::{BarMap, NumberedBar};
 

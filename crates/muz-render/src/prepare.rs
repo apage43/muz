@@ -5,7 +5,7 @@ use crate::coverage::{CoverageKind, SwitchedKeys};
 use crate::vocals::{CANONICAL_VOCAL_SAMPLE_RATE, build_vocal_synth_requests, vocal_piece_frames};
 use crate::{PluginFailure, RenderError, RenderWarning, asset_source_digest, total_piece_frames};
 use muz_graph::{AuditionCache, GraphExecutor};
-use muz_kernels::{GainKernel, UnansweredNotes, instantiate_kernel_with_report};
+use muz_kernels::{GainKernel, UnansweredNotes, instantiate_on_timeline};
 use muz_perform::{
     GestureSchedule, PerformedPart, lower_part_performed_for, string_target_for_device,
 };
@@ -667,7 +667,7 @@ impl PreparedRender {
                 }
             }
 
-            let built = instantiate_kernel_with_report(resolved, rate)?;
+            let built = instantiate_on_timeline(resolved, rate, Some(&schedule.tempo))?;
             if let Some(notes) = built.unanswered_notes {
                 unanswered.push((dev.path.clone(), notes));
             }

@@ -1416,6 +1416,7 @@ pub struct Patch<B> {
     held: HeldNotes,
     sustain: bool,
     active_mask: u16,
+    tempo_map: Option<muz_types::TempoMap>,
     ticks_per_frame: f64,
     effective_rate: f32,
     keys: [Key; 64],
@@ -1525,6 +1526,21 @@ impl PatchJitKernel {
 }
 #[allow(private_bounds)]
 impl<B: Backend> PatchKernel<B> {
+    /// The song clock is immutable setup data. Standalone hosts supply
+    /// their own positions in transport slices.
+    pub fn set_tempo_map(&mut self, map: &muz_types::TempoMap) {
+        if self
+            .0
+            .unit
+            .program
+            .ops
+            .iter()
+            .any(|op| matches!(op, PatchOp::SongBeats | PatchOp::Tempo))
+        {
+            self.0.unit.tempo_map = Some(map.clone());
+        }
+    }
+
     pub(crate) fn configure(&mut self, param: ParamIdx, value: f32) {
         self.0.configure(param, value);
     }
@@ -1654,6 +1670,7 @@ fn build<B: Backend>(
             backend,
             regs,
             active_mask: 0,
+            tempo_map: None,
             ticks_per_frame: 0.,
             effective_rate: rate.max(1) as f32 * factor as f32,
             notes: vec![Note::default(); voices],
@@ -1749,6 +1766,16 @@ impl<B: Backend> Patch<B> {
         let ticks_per_frame = self.ticks_per_frame;
         let ppq = CANONICAL_PPQ as f64;
         let frames = t.start_frame as f64 + subframe;
+        let seconds = frames / f64::from(rate);
+        let (beats, tempo) = self.tempo_map.as_ref().map_or_else(
+            || {
+                (
+                    (t.start_tick.0 as f64 + subframe * ticks_per_frame) / ppq,
+                    ticks_per_frame * 60. * f64::from(rate) / ppq,
+                )
+            },
+            |map| map.position(muz_types::Seconds(seconds)),
+        );
         let effective_rate = self.effective_rate;
         let lines = usize::from(self.program.delay_line_slots);
         let mut mask = if self.program.is_fx {
@@ -1793,9 +1820,9 @@ impl<B: Backend> Patch<B> {
                     target: freq(1, target),
                     age: (n.age - n.start) as f32 / effective_rate,
                     voice_age: n.age,
-                    beats: ((t.start_tick.0 as f64 + subframe * ticks_per_frame) / ppq) as f32,
-                    seconds: (frames / f64::from(rate)) as f32,
-                    tempo: (ticks_per_frame * 60. * f64::from(rate) / ppq) as f32,
+                    beats: beats as f32,
+                    seconds: seconds as f32,
+                    tempo: tempo as f32,
                     input,
                     expression,
                     gains: n.gains,

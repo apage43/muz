@@ -134,7 +134,7 @@ pub use asset_files::device_asset_files;
 pub use fx::{AmpCrunchKernel, CompressorKernel, FilterMode, StereoBusKernel, SvfFilterKernel};
 pub use registry::{
     InstantiatedKernel, KernelError, SfzLoadError, builtin_device_specs, instantiate_kernel,
-    instantiate_kernel_with_report, write_wav_stereo,
+    instantiate_kernel_with_report, instantiate_on_timeline, write_wav_stereo,
 };
 pub use synth::{DrumSynthKernel, StudioSynthKernel};
 

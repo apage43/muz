@@ -789,8 +789,7 @@ impl BouncePlayback {
     }
 
     fn frame_at(&self, tick: ScoreTick) -> u64 {
-        (muz_perform::ticks_to_seconds_through_tail(&self.spine, tick).0 * f64::from(self.rate))
-            .round() as u64
+        (self.spine.ticks_to_seconds(tick).0 * f64::from(self.rate)).round() as u64
     }
 
     fn render_block(

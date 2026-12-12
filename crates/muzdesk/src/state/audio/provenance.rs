@@ -187,7 +187,7 @@ pub(super) fn provenance_index(
 
 impl DeskState {
     pub fn active_source_locations(&self, tick: ScoreTick) -> Vec<ActiveSourceLocation> {
-        let now = muz_perform::ticks_to_seconds_through_tail(&self.topology.spine, tick).0;
+        let now = self.topology.spine.ticks_to_seconds(tick).0;
         let audible = self.track_audibilities();
         let bounce = self
             .audio_backend
