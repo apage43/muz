@@ -32,6 +32,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 mod errors;
+mod rhythm;
+use rhythm::{Durations, grid, repeat_pattern};
 mod lanes;
 pub(crate) use lanes::lane_dim;
 mod lower_fn;
@@ -2616,7 +2618,8 @@ impl Evaluator {
                 (Value::Pattern(p), n @ Value::Num { .. }) => {
                     let count =
                         self.modifier_number("*", "count", &n, Arg::Count(0.0, MAX_REPEAT))?;
-                    Ok(Value::pattern(repeat_pattern(&p, count as usize)))
+                    self.rhythm_result(repeat_pattern(&p, count as usize, None))
+                        .map(Value::pattern)
                 }
                 (a, b) => match numbers(&a, &b) {
                     Some((x, _, y, _)) => Ok(Value::Num {
@@ -3357,7 +3360,14 @@ impl Evaluator {
                         Arg::Count(0.0, MAX_REPEAT),
                         1.0,
                     )? as usize;
-                    Ok(Value::pattern(repeat_pattern(&p_rc, count)))
+                    let span = if let Some(value) = named.get("span") {
+                        let beats = self.modifier_number(&callee, "span", value, Arg::Beats)?;
+                        Some((beats * CANONICAL_PPQ as f64).round() as i64)
+                    } else {
+                        None
+                    };
+                    self.rhythm_result(repeat_pattern(&p_rc, count, span))
+                        .map(Value::pattern)
                 }
                 "slice" => {
                     let beats = |ticks: i64| ticks as f64 / CANONICAL_PPQ as f64;
@@ -5425,8 +5435,8 @@ impl Evaluator {
                         if steps.is_empty() {
                             continue;
                         }
-                        let step_ticks = (span_ticks / steps.len() as i64).max(1);
-                        for (i, ch) in steps.into_iter().enumerate() {
+                        let cells = self.rhythm_result(grid(span_ticks, steps.len()))?;
+                        for (cell, ch) in cells.zip(steps) {
                             let (midi, vel) = match ch {
                                 'x' => (base_midi, 0.80_f32),
                                 'X' => (base_midi, 0.96_f32),
@@ -5449,8 +5459,8 @@ impl Evaluator {
                             }
                             notes.push(PatternNote {
                                 source: None,
-                                at_ticks: i as i64 * step_ticks,
-                                dur_ticks: step_ticks,
+                                at_ticks: cell.start.0,
+                                dur_ticks: cell.end.0 - cell.start.0,
                                 pitch: PitchSpec::Midi(midi),
                                 velocity: vel,
                                 gate: 0.9,
@@ -7575,7 +7585,7 @@ impl Evaluator {
         frame: &mut ScoreFrame,
     ) -> Result<PatternVal, String> {
         let mut cursor: i64 = 0;
-        let mut current_dur: i64 = CANONICAL_PPQ;
+        let mut durations = Durations::default();
         let mut current_vel: f32 = 0.80;
         let mut notes: Vec<PatternNote> = Vec::new();
         let mut gestures: Vec<ScoreGesture> = Vec::new();
@@ -7604,7 +7614,8 @@ impl Evaluator {
                     bar_number += 1;
                     let bar_start = cursor;
                     let (meter, bar_ticks) = frame.grid.bar_at(bar_start, self.default_meter);
-                    let literal = literal_bar_ticks(bar, current_dur);
+                    durations.restart();
+                    let mut literal_bar = true;
                     for item in &bar.items {
                         let (pitches, duration, annotations, slur_start, slur_end, grace) =
                             match item {
@@ -7642,10 +7653,7 @@ impl Evaluator {
                                 ),
                                 ScoreItem::Rest { duration, .. } => {
                                     self.flush_graces(&mut graces, cursor, None, &mut notes);
-                                    if let Some(d) = duration {
-                                        current_dur = duration_spec_to_ticks(*d);
-                                    }
-                                    cursor += current_dur;
+                                    cursor += self.rhythm_result(durations.next(*duration))?;
                                     in_slur = false;
                                     continue;
                                 }
@@ -7687,9 +7695,7 @@ impl Evaluator {
                                     }
                                     continue;
                                 }
-                                if let Some(d) = duration {
-                                    current_dur = duration_spec_to_ticks(*d);
-                                }
+                                let current_dur = self.rhythm_result(durations.next(*duration))?;
                                 if ann.level_set
                                     && let Some((start_at, start_vel, first)) = hairpin.take()
                                 {
@@ -7727,6 +7733,7 @@ impl Evaluator {
                             }
                             ScoreItem::Rest { .. } => {}
                             ScoreItem::Interpolation { expr, .. } => {
+                                literal_bar = false;
                                 let val = match self.eval_expr(expr, locals) {
                                     Ok(val) => val,
                                     Err(msg) => {
@@ -7753,7 +7760,9 @@ impl Evaluator {
                                         gestures.push(g);
                                     }
                                     cursor += p.span_ticks;
+                                    durations.restart();
                                 } else if let Some(pitches) = pitches {
+                                    let current_dur = self.rhythm_result(durations.next(None))?;
                                     let vg = self.alloc_group();
                                     for m in pitches {
                                         notes.push(PatternNote {
@@ -7795,7 +7804,8 @@ impl Evaluator {
                     // meter, longer or shorter, is meant for a section in that
                     // meter: it is neither reported nor padded, so the value
                     // gives the same music there as a part block.
-                    let length = literal.unwrap_or(cursor - bar_start);
+                    let length = cursor - bar_start;
+                    let literal = literal_bar.then_some(length);
                     let other_meter = !frame.grid.is_placed()
                         && length != bar_ticks
                         && self.declared_bar_ticks.contains(&length);
@@ -8091,8 +8101,9 @@ impl Evaluator {
                             };
                             self.score_warning(issue, lane.span);
                         }
-                        let step_ticks = (bar_ticks / n_steps as i64).max(1);
-                        for (idx, &(step_kind, span)) in steps.iter().enumerate() {
+                        let cells = self.rhythm_result(grid(bar_ticks, n_steps))?;
+                        for (idx, (cell, &(step_kind, span))) in cells.zip(steps.iter()).enumerate()
+                        {
                             let (midi, mut vel) = match step_kind {
                                 DrumStepKind::Rest => continue,
                                 DrumStepKind::Hit => (base_midi, 0.80_f32),
@@ -8115,7 +8126,8 @@ impl Evaluator {
                                 vel = step.0;
                                 flam = step.1;
                             }
-                            let mut at = cursor + idx as i64 * step_ticks;
+                            let step_ticks = cell.end.0 - cell.start.0;
+                            let mut at = cursor + cell.start.0;
                             let file = self.current_module.clone();
                             let is_ghost = step_kind == DrumStepKind::Ghost;
                             let hit = |at: i64, dur: i64, velocity: f32, vg: u64| {
@@ -8753,27 +8765,6 @@ fn apply_hairpin(notes: &mut [PatternNote], start: (i64, f32), end: (i64, f32)) 
     }
 }
 
-/// Written length of a bar in ticks, given the duration carried into it; `None`
-/// when a `#{...}` splice makes it depend on evaluation.
-pub(crate) fn literal_bar_ticks(bar: &ScoreBar, mut current: i64) -> Option<i64> {
-    let mut total = 0;
-    for item in &bar.items {
-        match item {
-            ScoreItem::Note { grace: true, .. } | ScoreItem::Chord { grace: true, .. } => {}
-            ScoreItem::Rest { duration, .. }
-            | ScoreItem::Note { duration, .. }
-            | ScoreItem::Chord { duration, .. } => {
-                if let Some(d) = duration {
-                    current = duration_spec_to_ticks(*d);
-                }
-                total += current;
-            }
-            ScoreItem::Interpolation { .. } => return None,
-        }
-    }
-    Some(total)
-}
-
 /// One step of the SplitMix64 generator: a fixed, platform-independent mixer.
 fn splitmix64(state: u64) -> u64 {
     let mut z = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -8896,16 +8887,6 @@ fn format_template(template: &str, args: &[Value]) -> Result<String, EvalErrorKi
     Ok(out)
 }
 
-fn duration_spec_to_ticks(d: DurationSpec) -> i64 {
-    ScoreTick::from_beats_exact(d.beats_numer, d.beats_denom)
-        .map(|t| t.0)
-        .unwrap_or_else(|_| {
-            ((d.beats_numer as f64 / d.beats_denom.max(1) as f64) * CANONICAL_PPQ as f64)
-                .round()
-                .max(1.0) as i64
-        })
-}
-
 /// Applies a modifier, or a list of them, to `p`. Anything else is rejected
 /// with the name of the offending value's kind, and a modifier the performance
 /// layer cannot honour as written is rejected by its own check.
@@ -8926,37 +8907,6 @@ fn apply_modifier_to_pattern(p: &mut PatternVal, v: Value) -> Result<(), Modifie
             found: other.type_name(),
         }),
     }
-}
-
-fn repeat_pattern(p: &PatternVal, n: usize) -> PatternVal {
-    if n == 0 {
-        return PatternVal::default();
-    }
-    let mut notes = Vec::with_capacity(p.notes.len() * n);
-    let mut gestures = Vec::with_capacity(p.gestures.len() * n);
-    for i in 0..n {
-        let off = i as i64 * p.span_ticks;
-        let vg_off = (i as u64) * 1_000_003;
-        for mut note in p.notes.clone() {
-            note.at_ticks += off;
-            note.voicing_group = note.voicing_group.wrapping_add(vg_off);
-            notes.push(note);
-        }
-        for mut g in p.gestures.clone() {
-            shift_gesture_mut(&mut g, off);
-            gestures.push(g);
-        }
-    }
-    let mut out = PatternVal {
-        notes,
-        span_ticks: p.span_ticks * n as i64,
-        gestures,
-        modifiers: p.modifiers.clone(),
-        scopes: p.scopes.clone(),
-        notation: Default::default(),
-    };
-    out.notation = NotationSource::concat(std::iter::repeat_n(p, n), &out);
-    out
 }
 
 fn shift_gesture_mut(g: &mut ScoreGesture, delta: i64) {

@@ -99,7 +99,7 @@ asset kit_sfz = "virtuosity-drums/assets/Programs/02-full-kit.sfz"
 
 | Receiver | Methods |
 | --- | --- |
-| **Pattern** | `.gate(ratio)`, `.express(record_or_named)`, `.tag(str)`, `.transpose(semitones)`, `.repeat(n)`, `.slice(start[, end])`, `.shift(beats)`, `.at(beats)`, `.lane(name, curve)`, `.scale_vel(factor)`, `.vel(v)` / `.velocity(v)`, `.map_notes(fn)`, `.flat_map_notes(fn)`, `.filter_notes(fn)`, `.with(...modifiers)`, `.span()`, `.notes()` |
+| **Pattern** | `.gate(ratio)`, `.express(record_or_named)`, `.tag(str)`, `.transpose(semitones)`, `.repeat(n[, span = beats])`, `.slice(start[, end])`, `.shift(beats)`, `.at(beats)`, `.lane(name, curve)`, `.scale_vel(factor)`, `.vel(v)` / `.velocity(v)`, `.map_notes(fn)`, `.flat_map_notes(fn)`, `.filter_notes(fn)`, `.with(...modifiers)`, `.span()`, `.notes()` |
 | **Curve** | `.value(x)`, `.at(x)`, `.integral(from, to)`, `.map(fn)` |
 | **String** | `.len()`, `.contains(text)`, `.starts_with(text)`, `.ends_with(text)`, `.split([sep])`, `.replace(from, to)`, `.trim()`, `.to_lower()`, `.to_upper()` |
 | **Device** | `.id(name)`, `.with(param = val, ...)` |
@@ -264,6 +264,14 @@ Run `mz render answer.mz -o answer.wav` and listen for the low answer each time 
   - **Articulations:** `@accent`, `@staccato` (`@stacc`), `@spiccato` (`@spicc`), `@tenuto`, `@marcato`, `@palm_mute` (`@pm`), `@pizz` (`@pizzicato`), `@slur`, `@legato`, `@fermata` (default 2x) / `@fermata(factor)`.
   - **Control & pitch:** `@glide(time)`, `@ks(key)` / `@keyswitch(key)`, `@cc(cc, val)`, `@bend(st)`.
 - **`drums { ... }` blocks:** Lanes (`kick`/`bd`/`bass_drum`, `rim`/`sidestick`/`rimshot`, `snare`/`sd`, `clap`/`handclap`, `low_tom`/`floor_tom`/`ftom`, `hat`/`hh`/`chh`/`closed_hat`/`hihat`, `mid_tom`/`tom2`, `open_hat`/`ohh`/`open_hihat`, `high_tom`/`tom1`, `crash`/`crash1`, `ride`/`ride1`, `bell`/`ride_bell`, `splash`, `cowbell`; unknown lane is `E0379`) take step symbols `x` (hit), `X` (accent), `o`/`O` (open), `g`/`G` (ghost), `.`/`-` (rest), barlines `|`, and `* N` repeats. Individual steps accept glued dynamics (`x@pp`), `@vel(...)`/`@velocity(...)`, and `@flam`. Mismatched bar counts across lanes in a group are `E0148`; duplicate lanes warn `W0313`; uneven step divisions warn `W0314`.
+
+### Fitting a rhythm to a span
+
+To put seven attacks in one beat, write `c4:q/7 c4 c4 c4 c4 c4 c4` in a score or use `note(C4, 1beats).repeat(7, span = 1beats)`. Both end at tick 960,000. Each boundary rounds from the start of the run. Rests and chords count, grace notes take no time, and drum steps divide their bar or explicit span the same way. A new bar, a new denominator or a pattern splice starts a fresh run.
+
+Ordinary `.repeat(n)` and `* n` copy the ticks you already have. A single `note(C4, 1beats / 7)` lasts 137,143 ticks, so seven literal copies last 960,001 ticks. Use literal copies for a fixed pulse and `span` when the ending must land on a particular tick.
+
+With `span`, the count must be positive. Each copy scales its note boundaries and control points to its share of the total. The result keeps those timings across meter changes. Choose a longer span if an interval would collapse to zero ticks (`E0347`).
 
 ### Lyrics & Typed Note Fields
 

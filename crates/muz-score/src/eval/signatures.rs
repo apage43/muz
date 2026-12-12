@@ -311,7 +311,7 @@ pub const PATTERN_METHODS: &[Sig] = &[
     sig!("meta", ["_fields:record"], 0, open),
     sig!("tag", ["_tag:str"], 1),
     sig!("transpose", ["semitones:num"], 1),
-    sig!("repeat", ["n:num"], 1),
+    sig!("repeat", ["n:num"], 1, named["span:num"]),
     sig!("slice", ["start:num", "end:num"], 1),
     sig!("shift", ["_offset:num"], 1),
     sig!("lane", ["name:str", "curve:curve"], 2),

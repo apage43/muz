@@ -157,6 +157,7 @@ pub enum EvalErrorKind {
         expected: &'static str,
         found: &'static str,
     },
+    Subdivision(&'static str),
     /// A modifier argument outside the range it can mean, or (for [`crate::perf_meta::ArgUnit::Whole`]) not
     /// a whole number. `unit` says how the value and bounds are shown.
     ArgumentRange {
@@ -252,7 +253,7 @@ impl EvalErrorKind {
             Self::AutomationBars { .. } => DiagCode::E0344,
             Self::PositionOutsideSection { .. } | Self::BeatOutsideBar { .. } => DiagCode::E0345,
             Self::ArgumentUnit { .. } => DiagCode::E0346,
-            Self::ArgumentRange { .. } => DiagCode::E0347,
+            Self::Subdivision(_) | Self::ArgumentRange { .. } => DiagCode::E0347,
             Self::ParameterValue { .. } => DiagCode::E0348,
             Self::UnknownNoteField { .. } => DiagCode::E0349,
             Self::AnnotationMismatch { .. } => DiagCode::E0350,
@@ -445,6 +446,7 @@ impl EvalErrorKind {
                 expected,
                 found,
             } => format!("`{callee}` expects {expected} for `{name}`, found {found}"),
+            Self::Subdivision(reason) => (*reason).to_owned(),
             Self::ArgumentRange {
                 callee,
                 name,

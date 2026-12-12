@@ -60,6 +60,34 @@ pub struct TickSpan {
     pub end: ScoreTick,
 }
 
+impl TickSpan {
+    /// Project a rational coordinate onto this span, rounding the boundary
+    /// once to the nearest tick. Positions outside the span allow pickups
+    /// and releases. Round ties toward the later tick.
+    pub fn boundary(self, numerator: i64, denominator: i64) -> Result<ScoreTick, &'static str> {
+        if denominator <= 0 || self.end <= self.start {
+            return Err("a subdivision needs a positive span and divisor");
+        }
+        let width = i128::from(self.end.0) - i128::from(self.start.0);
+        let d = i128::from(denominator);
+        let offset = (width * i128::from(numerator) + d / 2).div_euclid(d);
+        i64::try_from(i128::from(self.start.0) + offset)
+            .map(ScoreTick)
+            .map_err(|_| "score tick overflow")
+    }
+
+    /// The half-open interval between two cumulative boundaries. Adjacent
+    /// calls with a shared endpoint always meet on the same tick.
+    pub fn partition(self, first: i64, last: i64, count: i64) -> Result<Self, &'static str> {
+        let start = self.boundary(first, count)?;
+        let end = self.boundary(last, count)?;
+        if end <= start {
+            return Err("a subdivision must last at least one tick");
+        }
+        Ok(Self { start, end })
+    }
+}
+
 impl ScoreTick {
     pub const ZERO: Self = Self(0);
 
