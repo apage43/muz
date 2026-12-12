@@ -282,3 +282,66 @@ fn X_desk_a_fader_naming_a_let_from_another_file_is_refused() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn targeted_reads_ignore_archives_and_discovery_tracks_directory_changes() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    fs::write(root.join("piece.mz"), piece("one", "-4dB"))?;
+    let store = CollaborationStore::open(root)?;
+    let probe = || -> Result<_> {
+        crate::paths::SOURCE_READS.set(0);
+        let record = fader(&store, ".", "pad_trk", -4., -5.)?;
+        assert!(store.review_param(&record)?.is_none());
+        assert!(
+            store
+                .preview_changes(std::slice::from_ref(&record))?
+                .failures
+                .is_empty()
+        );
+        Ok((record.base_tree_digest, crate::paths::SOURCE_READS.get()))
+    };
+    let baseline = probe()?;
+    let archive = root.join("revisions");
+    fs::create_dir(&archive)?;
+    for n in 0..500 {
+        fs::write(archive.join(format!("v{n}.mz")), "let archived = 3\n")?;
+    }
+    assert_eq!(probe()?, baseline);
+    assert_eq!(probe()?, baseline);
+    assert_eq!(baseline.1, 3);
+    let added = root.join("extra.mz");
+    let renamed = root.join("renamed.mz");
+    fs::write(&added, "let extra = 2\n")?;
+    let second = store.base_digest(Some("."))?;
+    assert_ne!(second, baseline.0);
+    fs::rename(&added, &renamed)?;
+    assert_ne!(store.base_digest(Some("."))?, second);
+    fs::remove_file(renamed)?;
+    assert_eq!(store.base_digest(Some("."))?, baseline.0);
+    crate::paths::SOURCE_READS.set(0);
+    let _ = store.base_digest(None)?;
+    assert_eq!(crate::paths::SOURCE_READS.get(), 501);
+    Ok(())
+}
+
+#[test]
+fn explicit_parent_import_is_read_only_but_part_of_the_fence() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path().join("song");
+    fs::create_dir(&root)?;
+    let helper = dir.path().join("common.mz");
+    fs::write(&helper, "let adjustment = 1\n")?;
+    let src = piece("demo", "-4dB") + "use \"../common.mz\" as helper\n";
+    fs::write(root.join("piece.mz"), &src)?;
+    let store = CollaborationStore::open(&root)?;
+    let edit = fader(&store, "piece.mz", "pad_trk", -4., -5.)?;
+    assert!(store.review_param(&edit)?.is_none());
+    store.stage_change(&edit)?;
+    fs::write(&helper, "let adjustment = 2\n")?;
+    let error = store.apply_staged_change(&edit.ulid, 1, None).unwrap_err();
+    assert!(is_dirty(&error), "{error:#}");
+    assert_eq!(fs::read_to_string(root.join("piece.mz"))?, src);
+    assert_eq!(fs::read_to_string(helper)?, "let adjustment = 2\n");
+    Ok(())
+}

@@ -38,6 +38,17 @@ pub fn daemon_socket_path(runtime_dir: Option<&Path>) -> PathBuf {
         .join("daemon.sock")
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SOURCE_READS:std::cell::Cell<usize> =const {std::cell::Cell::new(0)};
+}
+
+fn read_source(path: &Path) -> io::Result<Vec<u8>> {
+    #[cfg(test)]
+    SOURCE_READS.set(SOURCE_READS.get() + 1);
+    fs::read(path)
+}
+
 /// Every `.mz` file under `root`, relative path and contents, sorted by path. Hidden
 /// directories (`.muzdesk`, `.git`, ...) are skipped; every other directory is part of the
 /// project, so a `.mz` file anywhere else (output folders included) is digested and can anchor
@@ -77,13 +88,13 @@ pub(crate) fn tree(root: &Path) -> io::Result<Vec<(PathBuf, Vec<u8>)>> {
     files.sort();
     files
         .into_iter()
-        .map(|p| Ok((p.strip_prefix(root).unwrap().to_owned(), fs::read(p)?)))
+        .map(|p| Ok((p.strip_prefix(root).unwrap().to_owned(), read_source(&p)?)))
         .collect()
 }
 /// The files `rels` (relative to `root`) and their contents, in the order given.
 pub(crate) fn read_files(root: &Path, rels: &[PathBuf]) -> io::Result<Vec<(PathBuf, Vec<u8>)>> {
     rels.iter()
-        .map(|rel| Ok((rel.clone(), fs::read(root.join(rel))?)))
+        .map(|rel| Ok((rel.clone(), read_source(&root.join(rel))?)))
         .collect()
 }
 pub(crate) fn digest(tree: &[(PathBuf, Vec<u8>)]) -> String {

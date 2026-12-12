@@ -78,6 +78,7 @@ fn a_spine_bus_fed_from_other_files_is_shared_whatever_file_the_record_targets()
     for target in [None, Some("bass.mz"), Some("spine.mz")] {
         let mut plain = record(root, &store, vec![param("band_bus", "gain_db", -1.0, -2.0)])?;
         plain.target_file = target.map(str::to_owned);
+        plain.base_tree_digest = store.base_digest(plain.target_file.as_deref())?;
         store.stage_change(&plain)?;
         let err = store.apply_staged_change(&plain.ulid, 1, None).unwrap_err();
         assert!(
@@ -112,6 +113,7 @@ fn a_directory_project_can_be_named_as_the_target() -> Result<()> {
     for target in ["etude", "etude/"] {
         let mut change = record(root, &store, vec![param("band_bus", "gain_db", -1.0, -2.0)])?;
         change.target_file = Some(target.into());
+        change.base_tree_digest = store.base_digest(change.target_file.as_deref())?;
         let err = store
             .stage_change(&change)
             .and_then(|()| store.apply_staged_change(&change.ulid, 1, None).map(|_| ()));
@@ -131,6 +133,7 @@ fn a_directory_project_can_be_named_as_the_target() -> Result<()> {
     }
     let mut change = record(root, &store, vec![param("bass_trk", "gain_db", -3.5, -4.0)])?;
     change.target_file = Some("etude".into());
+    change.base_tree_digest = store.base_digest(change.target_file.as_deref())?;
     store.stage_change(&change)?;
     store.apply_staged_change(&change.ulid, 1, None)?;
     assert!(fs::read_to_string(root.join("etude/bass.mz"))?.contains("@ -4dB\n"));
@@ -211,6 +214,7 @@ fn score_edits_check_origin_hashes_in_the_compile_the_record_names() -> Result<(
         let ws = muz_score::compile_target(&root.join(target)).expect("example compiles");
         let mut change = record(root, &store, vec![melody_edit(&ws)])?;
         change.target_file = Some(target.into());
+        change.base_tree_digest = store.base_digest(change.target_file.as_deref())?;
         store.stage_change(&change)?;
         store
             .apply_staged_change(&change.ulid, 1, None)
@@ -231,6 +235,7 @@ fn score_edits_check_origin_hashes_in_the_compile_the_record_names() -> Result<(
     let differ = melody_edit(&whole) != melody_edit(&alone);
     let mut change = record(root, &store, vec![melody_edit(&whole)])?;
     change.target_file = Some("lead.mz".into());
+    change.base_tree_digest = store.base_digest(change.target_file.as_deref())?;
     store.stage_change(&change)?;
     let res = store.apply_staged_change(&change.ulid, 1, None);
     if differ {

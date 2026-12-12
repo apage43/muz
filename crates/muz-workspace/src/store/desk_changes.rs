@@ -26,7 +26,8 @@ impl CollaborationStore {
     /// return their exact proposed scope so a caller can offer a choice.
     pub fn review_param(&self, change: &ChangeRecord) -> Result<Option<Box<ParamImpact>>> {
         let _lock = self.lock()?;
-        let files = tree(&self.root)?;
+        let target = self.check_target_file(change)?;
+        let files = self.source_files(target.as_deref(), false)?;
         match self.resolve(&files, change) {
             Ok(_) => Ok(None),
             Err(error) => match error.downcast_ref::<StoreError>() {
@@ -46,16 +47,25 @@ impl CollaborationStore {
     /// records still apply. Base revision and digest are not checked: a preview always
     /// runs against the tree as it is now.
     pub fn preview_changes(&self, changes: &[ChangeRecord]) -> Result<ChangePreview> {
-        let files = {
-            let _lock = self.lock()?;
-            tree(&self.root)?
-        };
+        let _lock = self.lock()?;
+        let mut snapshots = BTreeMap::new();
         // Edits so far, resolved on top of the tree as it is on disk so every record compiles
         // against the sources the earlier records produced.
         let mut edits: BTreeMap<PathBuf, String> = BTreeMap::new();
         let mut failures = Vec::new();
         for change in changes {
-            match self.resolve_over(&files, change, edits.clone()) {
+            let mut resolve = || -> Result<_> {
+                let target = self.check_target_file(change)?;
+                let snapshot = match snapshots.entry(target) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let files = self.source_files(entry.key().as_deref(), false)?;
+                        entry.insert(files)
+                    }
+                };
+                self.resolve_over(snapshot, change, edits.clone())
+            };
+            match resolve() {
                 Ok(updates) => {
                     edits = updates
                         .into_iter()

@@ -110,8 +110,8 @@ pub enum ChangeMutation {
 pub struct ChangeRecord {
     pub ulid: String,
     pub base_revision: u64,
-    /// Digest of the `.mz` files the record's `target_file` piece loads from under the
-    /// collaboration root (every `.mz` file under the root when there is no target), as
+    /// Digest of the `.mz` files the record's `target_file` piece loads, including
+    /// transitive imports (every `.mz` file under the root when there is no target), as
     /// `CollaborationStore::base_digest` computes it. Apply is refused once it differs.
     pub base_tree_digest: String,
     pub summary: String,

@@ -81,6 +81,14 @@ In **Review**, choose a pair, then press Space to play. The two slots always use
 
 **Try ABX** tests whether you can tell the pair apart. Switch between A, B and X at the same playback position. After playing X, guess its identity or use **Reveal X** to skip the guess. **New trial** draws X again. The guess stays local and leaves your preference vote alone.
 
+### Which source files matter
+
+Open Desk on the piece directory or one of its files. A targeted edit checks the files the piece loads, including explicit imports outside the directory. An imported file outside the collaboration root is read-only to that store. A part in a spine project shares the piece's revision and digest. Adding another part changes the digest. Archiving a copy under `revisions/` leaves it alone unless the piece explicitly imports the copy.
+
+The store checks membership and file contents again just before publication. A successful apply publishes the revision last. A command reading through the store lock finishes any interrupted publication before returning. An editor watching raw file renames can see one file change before the next. Use the store snapshot when you need a consistent view.
+
+`mz changes list` checks each pending record against its own target. In JSON, the top-level `tree_digest` is available with `--all` and otherwise null. Full history and project-wide rebase can read the whole collaboration tree.
+
 ### When a level is shared
 
 Suppose two tracks use `@ level` and the score says `let level = -6dB`. As you drag the first fader you hear that track move. On release Desk checks which controls would change if it edited the score. While you decide, the mix returns to its previous settings.
@@ -97,7 +105,7 @@ Desk audition, offline A/B renders and `mz apply` evaluate the same stored edit.
 
 ## 3. Bidirectional Lenses (`Iso`, `Proj`, `Opaque`)
 
-When `mz apply` (or the desk's apply action) writes a `ChangeRecord` back to `.mz` source files, the lens engine classifies every edit statically, recompiles the edited piece to verify that it compiles and produces the staged value, and commits atomically (preserving permissions/ownership/xattrs and refusing hard-linked targets):
+When `mz apply` (or the desk's apply action) writes a `ChangeRecord` back to `.mz` source files, the lens engine classifies every edit statically, recompiles the edited piece to verify that it compiles and produces the staged value, and publishes through the collaboration store. The store preserves file permissions, ownership and extended attributes. It refuses hard-linked targets.
 
 1. **`Iso` (Isomorphic CST Splice):** Direct literal token update for track/bus `gain_db`/`pan` or device parameters (inserting a named argument when omitted), preserving all comments and whitespace (`GetPut` holds). A fader or pan whose level is a plain reference to a literal (`let` or record field in the same file) is edited at that literal; any other computed expression is refused (`ParamNotLiteral`), never replaced with a literal.
    - Desk uses the control's declared unit. Raising `fx.pitch_shift(cents = 0.2st).id("tune")` from 20 to 30 cents writes `0.3st`. With `20c` it writes `30c`. If you started with `fx.pitch_shift().id("tune")`, the new argument goes inside `pitch_shift(...)`. Returning to the original value preserves the original spelling, even when the argument was omitted.

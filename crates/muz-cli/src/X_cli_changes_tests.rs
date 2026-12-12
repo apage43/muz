@@ -384,3 +384,18 @@ fn stage_reviews_the_actual_linked_controls_before_accepting_a_token() {
         src.replace("shared = -3dB", "shared = -6dB")
     );
 }
+
+#[test]
+fn unrelated_archives_do_not_mark_a_targeted_change_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("p.mz"), PIECE).unwrap();
+    stage(root, op("bass_trk", "gain_db", -8., -9.));
+    std::fs::create_dir(root.join("revisions")).unwrap();
+    std::fs::write(root.join("revisions/old.mz"), PIECE).unwrap();
+    let listing: serde_json::Value =
+        serde_json::from_str(&list(root, false, true).unwrap()).unwrap();
+    assert_eq!(listing["changes"][0]["stale"], false);
+    assert!(listing["tree_digest"].is_null());
+    assert!(!list(root, true, false).unwrap().contains("stale"));
+}

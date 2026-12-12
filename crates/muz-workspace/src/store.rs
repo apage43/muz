@@ -29,13 +29,13 @@ use std::{
 #[derive(Clone, Copy)]
 enum Fence<'a> {
     Tree(&'a str),
-    Files(&'a [PathBuf], &'a str),
+    Target(Option<&'a Path>, &'a str),
 }
 
 impl Fence<'_> {
     fn digest(&self) -> &str {
         match self {
-            Self::Tree(d) | Self::Files(_, d) => d,
+            Self::Tree(d) | Self::Target(_, d) => d,
         }
     }
 }
@@ -409,10 +409,13 @@ pub struct CollaborationStore {
     /// and the applies after it reuse every memoised analysis and lowering that still applies
     /// (DESIGN 29). Keep one store open per project to keep them warm.
     compiles: Mutex<BTreeMap<PathBuf, CompileSession>>,
+    memberships: Mutex<BTreeMap<PathBuf, membership::Membership>>,
 }
 
 mod desk_changes;
+mod membership;
 pub use desk_changes::ChangePreview;
+pub use membership::ChangeListing;
 
 fn directory(path: &Path) -> io::Result<()> {
     match fs::create_dir(path) {
@@ -694,6 +697,7 @@ impl CollaborationStore {
             root,
             desk,
             compiles: Mutex::default(),
+            memberships: Mutex::default(),
         };
         let _lock = store.lock()?;
         store.migrate_finished_changes()?;
@@ -846,6 +850,8 @@ impl CollaborationStore {
     }
     fn publish(&self, prepared: Vec<Prepared>) -> Result<()> {
         let mut dirs = BTreeSet::new();
+        #[cfg(test)]
+        publication_boundary()?;
         for file in prepared {
             let parent = file.dest.parent().unwrap().to_path_buf();
             match file.action {
@@ -881,14 +887,20 @@ impl CollaborationStore {
                 },
             }
             dirs.insert(parent);
+            #[cfg(test)]
+            publication_boundary()?;
         }
         for dir in &dirs {
             sync_dir(dir)?;
+            #[cfg(test)]
+            publication_boundary()?;
         }
         match fs::remove_file(self.desk.join("pending.json")) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             other => other?,
         }
+        #[cfg(test)]
+        publication_boundary()?;
         Ok(sync_dir(&self.desk)?)
     }
     /// Journal and publish `updates` plus `state`. With `fence`, refuses unless the sources it
@@ -908,7 +920,7 @@ impl CollaborationStore {
         if let Some(fence) = fence {
             let now = match fence {
                 Fence::Tree(_) => digest(&tree(&self.root)?),
-                Fence::Files(files, _) => digest(&read_files(&self.root, files)?),
+                Fence::Target(target, _) => digest(&self.source_files(target, true)?),
             };
             ensure!(now == fence.digest(), FenceError::DirtySourceTreeMismatch);
         }
@@ -1042,7 +1054,10 @@ impl CollaborationStore {
     /// Every change record with its lifecycle status, oldest id first.
     pub fn change_history(&self) -> Result<Vec<(ChangeStatus, ChangeRecord)>> {
         let _lock = self.lock()?;
-        let state = self.state()?;
+        self.history(&self.state()?)
+    }
+
+    fn history(&self, state: &State) -> Result<Vec<(ChangeStatus, ChangeRecord)>> {
         let mut out = Vec::new();
         for dir in CHANGE_DIRS {
             for id in self.ids_in(dir)? {
@@ -1121,45 +1136,12 @@ impl CollaborationStore {
         Ok(Some(rel.components().collect()))
     }
 
-    /// The `.mz` files of `files` (the tree under the root) that a change with `target`
-    /// depends on: those that compiling the target's piece ([`Self::project_entry`]) loads.
-    /// Sibling pieces in the same folder are not among them. Without a target, every file.
-    fn base_files(
-        &self,
-        files: &[(PathBuf, Vec<u8>)],
-        target: Option<&PathBuf>,
-    ) -> Result<Vec<(PathBuf, Vec<u8>)>> {
-        let Some(rel) = target else {
-            return Ok(files.to_vec());
-        };
-        let entry = self.project_entry(rel);
-        let loaded =
-            muz_score::target_source_files(&self.root.join(&entry)).map_err(|diagnostics| {
-                StoreError::BaseDoesNotCompile {
-                    file: entry.clone(),
-                    diagnostics,
-                }
-            })?;
-        let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        let loaded: BTreeSet<PathBuf> = loaded.iter().map(|p| canonical(p)).collect();
-        Ok(files
-            .iter()
-            .filter(|(p, _)| loaded.contains(&canonical(&self.root.join(p))))
-            .cloned()
-            .collect())
-    }
-
-    /// The `base_tree_digest` a change with `target_file` records: the digest of the `.mz`
-    /// files compiling its target's piece loads from under the root (every `.mz` file under the
-    /// root when there is no target). [`Self::apply_staged_change`] refuses the change once any
-    /// of those files, or the set of them, differs; edits to other pieces in the folder do not
-    /// make it stale.
+    /// Hash just the piece and its transitive imports. No target requests
+    /// the broad digest of the entire collaboration root.
     pub fn base_digest(&self, target_file: Option<&str>) -> Result<String> {
-        let target = self.check_target(target_file)?;
         let _lock = self.lock()?;
-        Ok(digest(
-            &self.base_files(&tree(&self.root)?, target.as_ref())?,
-        ))
+        let target = self.check_target(target_file)?;
+        Ok(digest(&self.source_files(target.as_deref(), false)?))
     }
 
     /// The compile context a mutation is resolved in.
@@ -1276,14 +1258,12 @@ impl CollaborationStore {
             return Ok(state.revision);
         }
         let (change, text) = self.staged(&state, id)?;
-        let files = tree(&self.root)?;
         let target = self.check_target_file(&change)?;
-        let base_files = self.base_files(&files, target.as_ref())?;
+        let files = self.source_files(target.as_deref(), false)?;
         ensure!(
-            digest(&base_files) == change.base_tree_digest,
+            digest(&files) == change.base_tree_digest,
             FenceError::DirtySourceTreeMismatch
         );
-        let base: Vec<PathBuf> = base_files.into_iter().map(|(p, _)| p).collect();
         ensure!(
             state.revision == change.base_revision,
             FenceError::StaleRevision {
@@ -1298,7 +1278,7 @@ impl CollaborationStore {
         self.commit(
             &state,
             updates,
-            Some(Fence::Files(&base, &change.base_tree_digest)),
+            Some(Fence::Target(target.as_deref(), &change.base_tree_digest)),
         )?;
         Ok(state.revision)
     }
@@ -1318,13 +1298,15 @@ impl CollaborationStore {
                 diagnostics,
             })?;
         for (path, src) in &ws.sources {
-            if let Ok(relative) = path.strip_prefix(&self.root) {
+            let key = membership::file_key(&self.root, path)?;
+            if let Some((_, expected)) = files.iter().find(|(file, _)| *file == key) {
                 ensure!(
-                    files
-                        .iter()
-                        .any(|(file, data)| file == relative && data == src.as_bytes()),
+                    expected == src.as_bytes(),
                     FenceError::DirtySourceTreeMismatch
                 );
+            } else {
+                // Broad records cover only the collaboration root.
+                ensure!(key.is_absolute(), FenceError::DirtySourceTreeMismatch);
             }
         }
         Ok(ws)
@@ -1440,6 +1422,9 @@ impl CollaborationStore {
             let anchor = op.node_path.split('.').next().unwrap_or("");
             let mut found = None;
             for (rel, data) in files {
+                if rel.is_absolute() {
+                    continue;
+                }
                 let src = match edits.get(rel) {
                     Some(s) => s.as_str(),
                     None => std::str::from_utf8(data).ok()?,
@@ -1513,6 +1498,9 @@ impl CollaborationStore {
                     .iter()
                     .map(|(p, _)| p)
                     .filter(|p| {
+                        if p.is_absolute() {
+                            return false;
+                        }
                         let abs = self.root.join(p);
                         ws.loaded_files
                             .iter()
@@ -1711,9 +1699,11 @@ impl CollaborationStore {
             let (mut change, text) = self.staged(&state, &id)?;
             let base = match self
                 .check_target_file(&change)
-                .and_then(|target| self.base_files(&files, target.as_ref()))
-            {
-                Ok(base) => digest(&base),
+                .and_then(|target| match target {
+                    None => Ok(digest(&files)),
+                    Some(path) => Ok(digest(&self.source_files(Some(&path), false)?)),
+                }) {
+                Ok(base) => base,
                 Err(reason) => {
                     conflicts.push((change.ulid, reason));
                     continue;
@@ -1780,3 +1770,67 @@ mod X_desk_store_scope;
 #[allow(non_snake_case)]
 #[path = "X_desk_apply_latency.rs"]
 mod X_desk_apply_latency;
+
+#[cfg(test)]
+thread_local! {
+    static INTERRUPT_AFTER: std::cell::Cell<Option<usize>> = const {std::cell::Cell::new(None)};
+}
+
+#[cfg(test)]
+fn publication_boundary() -> Result<()> {
+    if let Some(left) = INTERRUPT_AFTER.get() {
+        INTERRUPT_AFTER.set(left.checked_sub(1));
+        ensure!(left != 0, "simulated publication interruption");
+    }
+    Ok(())
+}
+
+#[test]
+fn every_journal_boundary_recovers_sources_revision_and_immutable_history() -> Result<()> {
+    let mut observed_intermediate = false;
+    for boundary in 0..20 {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let store = CollaborationStore::open(root)?;
+        let mut ops = Vec::new();
+        for id in ["first", "second"] {
+            fs::write(root.join(format!("{id}.mz")), format!("let {id} = 1\n"))?;
+            ops.push(ChangeMutation::Param(ParamOverrideOp {
+                scope: None,
+                node_path: id.into(),
+                param_id: id.into(),
+                param: muz_types::ParamIdx(0),
+                from_value: 1.,
+                to_value: 2.,
+            }));
+        }
+        let edit = ChangeRecord::new(generate_ulid(), 0, store.base_digest(None)?, "both", ops);
+        store.stage_change(&edit)?;
+        INTERRUPT_AFTER.set(Some(boundary));
+        let result = store.apply_staged_change(&edit.ulid, 1, None);
+        INTERRUPT_AFTER.set(None);
+        let done = result.is_ok();
+        if let Err(e) = result {
+            assert!(e.to_string().contains("simulated publication"), "{e:#}");
+        }
+        // A reader outside the lock can see one rename before the other.
+        let changed = |id: &str| {
+            fs::read_to_string(root.join(format!("{id}.mz")))
+                .unwrap()
+                .contains("= 2")
+        };
+        observed_intermediate |= changed("first") != changed("second");
+        let reader = CollaborationStore::open(root)?;
+        assert_eq!(reader.revision()?, 1);
+        assert!(changed("first") && changed("second"));
+        assert_eq!(reader.load_change(&edit.ulid)?, edit);
+        assert_eq!(reader.change_status(&edit.ulid)?, ChangeStatus::Applied);
+        assert!(reader.list_pending_changes()?.is_empty());
+        assert!(!root.join(".muzdesk/pending.json").exists());
+        if done {
+            assert!(observed_intermediate);
+            return Ok(());
+        }
+    }
+    panic!("no successful publication after testing every boundary")
+}

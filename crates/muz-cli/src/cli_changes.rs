@@ -10,7 +10,7 @@
 use crate::cli_daemon::{self, DaemonFlags};
 use anyhow::Result;
 use clap::Subcommand;
-use muz_proto::{ChangeMutation, ChangeRecord};
+use muz_proto::ChangeMutation;
 use muz_workspace::{
     CollaborationStore, DaemonChoice, client::Fenced, compute_mz_tree_digest, store::ChangeStatus,
 };
@@ -85,24 +85,11 @@ fn mutation_text(mutation: &ChangeMutation) -> String {
     }
 }
 
-/// Whether a staged record was staged against another tree or revision than the current one.
-fn stale(record: &ChangeRecord, digest: &str, revision: u64) -> bool {
-    record.base_tree_digest != digest || record.base_revision != revision
-}
-
 pub(crate) fn list(root: &Path, all: bool, json: bool) -> Result<String> {
     let store = CollaborationStore::open(root)?;
-    let revision = store.revision()?;
-    let digest = compute_mz_tree_digest(root)?;
-    let records: Vec<(ChangeStatus, ChangeRecord)> = if all {
-        store.change_history()?
-    } else {
-        store
-            .list_changes()?
-            .into_iter()
-            .map(|r| (ChangeStatus::Staged, r))
-            .collect()
-    };
+    let listing = store.change_listing(all, json)?;
+    let records = listing.records;
+    let revision = listing.revision;
     if json {
         let entries: Vec<serde_json::Value> = records
             .iter()
@@ -110,8 +97,7 @@ pub(crate) fn list(root: &Path, all: bool, json: bool) -> Result<String> {
                 serde_json::json!({
                     "ulid": record.ulid,
                     "status": status,
-                    "stale": *status == ChangeStatus::Staged
-                        && stale(record, &digest, revision),
+                    "stale": listing.stale_ids.contains(&record.ulid),
                     "summary": record.summary,
                     "target_file": record.target_file,
                     "base_revision": record.base_revision,
@@ -122,7 +108,7 @@ pub(crate) fn list(root: &Path, all: bool, json: bool) -> Result<String> {
             .collect();
         return Ok(serde_json::to_string_pretty(&serde_json::json!({
             "revision": revision,
-            "tree_digest": digest,
+            "tree_digest": listing.tree_digest,
             "changes": entries,
         }))?);
     }
@@ -141,7 +127,7 @@ pub(crate) fn list(root: &Path, all: bool, json: bool) -> Result<String> {
     let mut stale_count = 0;
     for (status, record) in &records {
         let mut state = status_word(status);
-        if *status == ChangeStatus::Staged && stale(record, &digest, revision) {
+        if listing.stale_ids.contains(&record.ulid) {
             stale_count += 1;
             state.push_str(", stale");
         }

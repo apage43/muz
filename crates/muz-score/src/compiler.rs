@@ -615,6 +615,14 @@ fn load_file_recursive(
             return;
         }
     };
+    // A seed without the import keyword cannot add dependencies. Its
+    // syntax is still checked during analysis. Imported modules need a
+    // free-variable scan even without a use, for their neighboring spine.
+    if !is_imported && !src.contains("use") {
+        loaded_files.push(path.to_path_buf());
+        sources.insert(path.to_path_buf(), src);
+        return;
+    }
     let parsed = costs.parse_source(&path.to_string_lossy(), &src);
     let importer_dir = path
         .parent()
