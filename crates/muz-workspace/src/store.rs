@@ -5,6 +5,7 @@
 //! * `notes/`, `requests/`, `answers/` — immutable `<ulid>.toml` records.
 //! * `changes/<ulid>.toml` — staged changes; `changes/applied/`, `changes/superseded/` and
 //!   `changes/discarded/` hold the same immutable record once it leaves the staged state.
+//! * `operations/` — immutable receipts for fenced commands, keyed by client and operation.
 //! * `state.toml` — revision counter and the applied / superseded / discarded sets.
 //! * `pending.json` — redo journal of an in-flight commit; `tmp/` — temporary files.
 
@@ -87,7 +88,10 @@ pub fn generate_ulid() -> String {
         (last.0 + 1, random_80())
     };
     *last = (ms, rand);
-    let mut n = ((ms as u128) << 80) | rand;
+    encode_id(((ms as u128) << 80) | rand)
+}
+
+fn encode_id(mut n: u128) -> String {
     let mut text = [0; 26];
     for b in text.iter_mut().rev() {
         *b = ALPHABET[(n & 31) as usize];
@@ -414,6 +418,7 @@ pub struct CollaborationStore {
 
 mod desk_changes;
 mod membership;
+pub(crate) mod operations;
 pub use desk_changes::ChangePreview;
 pub use membership::ChangeListing;
 
@@ -662,9 +667,10 @@ fn record_rel(dir: &str, id: &str) -> PathBuf {
 
 fn is_record_path(rel: &Path) -> bool {
     rel.parent().is_some_and(|p| {
-        CHANGE_DIRS
-            .iter()
-            .any(|d| p == Path::new(".muzdesk").join(d))
+        p == Path::new(".muzdesk/operations")
+            || CHANGE_DIRS
+                .iter()
+                .any(|d| p == Path::new(".muzdesk").join(d))
     }) && rel.extension().is_some_and(|e| e == "toml")
         && rel.file_stem().and_then(|s| s.to_str()).is_some_and(valid)
 }
@@ -687,7 +693,7 @@ impl CollaborationStore {
         let root = root.canonicalize()?;
         let desk = root.join(".muzdesk");
         directory(&desk)?;
-        for kind in ["notes", "requests", "answers", "tmp"]
+        for kind in ["notes", "requests", "answers", "tmp", "operations"]
             .into_iter()
             .chain(CHANGE_DIRS)
         {
@@ -788,6 +794,7 @@ impl CollaborationStore {
             let parent = dest.parent().unwrap();
             ensure!(parent.canonicalize()? == parent, "store.path");
             if update.remove {
+                ensure!(!rel.starts_with(".muzdesk/operations"), "store.path");
                 prepared.push(Prepared {
                     action: Action::Remove,
                     dest,
@@ -1039,12 +1046,17 @@ impl CollaborationStore {
     /// contents is [`StoreError::RecordExists`] — use [`Self::replace_staged_change`].
     pub fn stage_change(&self, record: &ChangeRecord) -> Result<()> {
         let _lock = self.lock()?;
+        self.validate_stage(&self.state()?, record)?;
+        self.write_immutable("changes", &record.ulid, &toml::to_string(record)?)
+    }
+
+    fn validate_stage(&self, state: &State, record: &ChangeRecord) -> Result<()> {
         check_id(&record.ulid)?;
-        if let Some(status) = self.state()?.status(&record.ulid) {
+        if let Some(status) = state.status(&record.ulid) {
             return Err(self.not_staged_error(&record.ulid, status).into());
         }
         self.check_target_file(record)?;
-        self.write_immutable("changes", &record.ulid, &toml::to_string(record)?)
+        Ok(())
     }
     /// Staged changes (not applied, superseded or discarded), oldest id first.
     pub fn list_changes(&self) -> Result<Vec<ChangeRecord>> {
@@ -1252,9 +1264,14 @@ impl CollaborationStore {
             return Err(FenceError::ActiveAgentLease { holder_client_id }.into());
         }
         let _lock = self.lock()?;
-        let mut state = self.state()?;
+        self.apply_locked(id, self.state()?, Vec::new())
+    }
+    fn apply_locked(&self, id: &str, mut state: State, mut updates: Vec<Update>) -> Result<u64> {
         check_id(id)?;
         if state.applied.contains(id) {
+            if !updates.is_empty() {
+                self.commit(&state, updates, None)?;
+            }
             return Ok(state.revision);
         }
         let (change, text) = self.staged(&state, id)?;
@@ -1271,7 +1288,7 @@ impl CollaborationStore {
                 received: change.base_revision
             }
         );
-        let mut updates = self.resolve(&files, &change)?;
+        updates.extend(self.resolve(&files, &change)?);
         Self::retire(&mut updates, id, text, &ChangeStatus::Applied);
         state.applied.insert(id.to_owned());
         state.revision += 1;
@@ -1685,15 +1702,23 @@ impl CollaborationStore {
         new_tree_digest: &str,
     ) -> Result<(Vec<String>, Vec<(String, anyhow::Error)>)> {
         let _lock = self.lock()?;
+        self.rebase_locked(new_tree_digest, self.state()?, Vec::new())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn rebase_locked(
+        &self,
+        new_tree_digest: &str,
+        mut state: State,
+        mut updates: Vec<Update>,
+    ) -> Result<(Vec<String>, Vec<(String, anyhow::Error)>)> {
         let files = tree(&self.root)?;
         ensure!(
             digest(&files) == new_tree_digest,
             FenceError::DirtySourceTreeMismatch
         );
-        let mut state = self.state()?;
         let mut rebased = Vec::new();
         let mut conflicts = Vec::new();
-        let mut updates = Vec::new();
         for id in self.ids_in("changes")? {
             if state.status(&id).is_some() {
                 continue;
@@ -1775,7 +1800,7 @@ mod X_desk_apply_latency;
 
 #[cfg(test)]
 thread_local! {
-    static INTERRUPT_AFTER: std::cell::Cell<Option<usize>> = const {std::cell::Cell::new(None)};
+    pub(crate) static INTERRUPT_AFTER: std::cell::Cell<Option<usize>> = const {std::cell::Cell::new(None)};
 }
 
 #[cfg(test)]

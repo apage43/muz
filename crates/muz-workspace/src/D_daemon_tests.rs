@@ -1,4 +1,5 @@
 //! Daemon state machine, telemetry ownership and worker reporting.
+use crate::store::ChangeStatus;
 use crate::{
     daemon::{ConnectionId, DaemonServer, DaemonState, LeaseKind},
     shm::{TelemetryRead, TelemetryShmReader, TelemetryShmWriter, publish_idle_if_unowned},
@@ -700,4 +701,167 @@ fn shutdown_waits_for_jobs_unless_forced_and_force_cancels_them() -> Result<()> 
     eventually(|| Ok(!socket.exists()))?;
     assert!(desk.ping().is_err());
     Ok(())
+}
+
+fn restarted(root: &Path) -> Result<(DaemonState, FencedCommand)> {
+    let mut daemon = DaemonState::open(root)?;
+    let lease_epoch = epoch(daemon.handle(A, DaemonRequest::AcquireEditLease { client_id: 1 })?);
+    let fence = FencedCommand {
+        client_id: 1,
+        lease_epoch,
+        op_id: 1,
+        expected_revision: daemon.revision(),
+    };
+    Ok((daemon, fence))
+}
+
+fn gain_change(root: &Path) -> Result<ChangeRecord> {
+    let mut proposal = change(root, 0)?;
+    proposal
+        .mutations
+        .push(ChangeMutation::Param(ParamOverrideOp {
+            scope: None,
+            node_path: "level".into(),
+            param_id: "level".into(),
+            param: muz_types::ParamIdx(0),
+            from_value: 1.,
+            to_value: 2.,
+        }));
+    Ok(proposal)
+}
+
+#[test]
+fn receipts_survive_restarts_without_replaying_acknowledged_or_discarded_edits() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let path = root.join("level.mz");
+    fs::write(&path, "let level = 1\n")?;
+    let edit = gain_change(root)?;
+    let (mut daemon, fence) = restarted(root)?;
+    let stage_edit = DaemonRequest::StageChange {
+        fence,
+        change: edit.clone(),
+    };
+    let duplicate = DaemonResponse::FenceOutcome(FenceVerdict::IdempotentDuplicateIgnored);
+    assert_eq!(daemon.handle(A, stage_edit.clone())?, ACCEPTED);
+    drop(daemon);
+
+    let (mut daemon, renewed) = restarted(root)?;
+    assert_eq!(daemon.handle(A, stage_edit.clone())?, duplicate);
+    let other = gain_change(root)?;
+    assert_eq!(
+        code(daemon.handle(A, stage(1, renewed.lease_epoch, 1, &other))),
+        "fence.op_id_reused"
+    );
+    let apply = |fence| DaemonRequest::ApplyChange {
+        fence: FencedCommand { op_id: 2, ..fence },
+        change_ulid: edit.ulid.clone(),
+    };
+    assert_eq!(
+        code(daemon.handle(A, apply(fence))),
+        "fence.stale_lease_epoch"
+    );
+    assert_eq!(daemon.handle(A, apply(renewed))?, ACCEPTED);
+    drop(daemon);
+
+    let (mut daemon, latest) = restarted(root)?;
+    assert_eq!(daemon.handle(A, apply(latest))?, duplicate);
+    assert_eq!(daemon.handle(A, stage_edit)?, duplicate);
+    assert_eq!(daemon.revision(), 1);
+    assert_eq!(fs::read_to_string(&path)?, "let level = 2\n");
+
+    let pending = change(root, 1)?;
+    let request = stage(1, latest.lease_epoch, 3, &pending);
+    // The caller never received a response. An offline discard must win over any retry.
+    daemon.handle(A, request.clone())?;
+    drop(daemon);
+    let offline = CollaborationStore::open(root)?;
+    offline.discard_staged_change(&pending.ulid)?;
+    let (mut daemon, _) = restarted(root)?;
+    assert_eq!(daemon.handle(A, request)?, duplicate);
+    assert!(offline.list_changes()?.is_empty());
+    assert_eq!(
+        offline.change_status(&pending.ulid)?,
+        ChangeStatus::Discarded
+    );
+    Ok(())
+}
+
+#[test]
+fn independent_sessions_racing_the_same_operation_publish_once() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let proposal = change(root, 0)?;
+    let sync = std::sync::Barrier::new(2);
+    let run = || -> Result<DaemonResponse> {
+        let (mut daemon, f) = restarted(root)?;
+        sync.wait();
+        daemon.handle(A, stage(1, f.lease_epoch, f.op_id, &proposal))
+    };
+    let outcomes = std::thread::scope(|s| {
+        let first = s.spawn(run);
+        let second = run();
+        Ok::<_, anyhow::Error>([first.join().unwrap()?, second?])
+    })?;
+    assert!(outcomes.contains(&ACCEPTED));
+    assert!(outcomes.contains(&DaemonResponse::FenceOutcome(
+        FenceVerdict::IdempotentDuplicateIgnored
+    )));
+    assert_eq!(
+        CollaborationStore::open(root)?.list_changes()?,
+        vec![proposal]
+    );
+    Ok(())
+}
+
+#[test]
+fn interrupted_rebase_recovers_exactly_one_successor_even_after_an_offline_edit() -> Result<()> {
+    for boundary in 0..20 {
+        let dir = tempdir()?;
+        let root = dir.path();
+        let path = root.join("level.mz");
+        fs::write(&path, "let level = 1\n")?;
+        let store = CollaborationStore::open(root)?;
+        let original = gain_change(root)?;
+        store.stage_change(&original)?;
+        fs::write(&path, "// moved\nlet level = 1\n")?;
+        let digest = compute_mz_tree_digest(root)?;
+        let (mut daemon, fence) = restarted(root)?;
+        let request = DaemonRequest::RebaseChanges {
+            fence,
+            new_tree_digest: digest.clone(),
+        };
+        crate::store::INTERRUPT_AFTER.set(Some(boundary));
+        let attempt = daemon.handle(A, request.clone());
+        crate::store::INTERRUPT_AFTER.set(None);
+        drop(daemon);
+        if let Err(err) = &attempt {
+            assert!(err.to_string().contains("simulated publication"), "{err:#}");
+        }
+        let (mut daemon, _) = restarted(root)?;
+        let edits = store.list_changes()?;
+        assert_eq!(edits.len(), 1);
+        let id = &edits[0].ulid;
+        assert_ne!(id, &original.ulid);
+        assert_eq!(
+            store.change_status(&original.ulid)?,
+            ChangeStatus::Superseded { by: id.clone() }
+        );
+        assert_eq!(store.load_change(&original.ulid)?, original);
+        assert_eq!(edits[0].base_tree_digest, digest);
+        let offline = gain_change(root)?;
+        store.stage_change(&offline)?;
+        assert_eq!(
+            daemon.handle(A, request)?,
+            DaemonResponse::FenceOutcome(FenceVerdict::IdempotentDuplicateIgnored)
+        );
+        assert_eq!(store.list_changes()?.len(), 2);
+        assert_eq!(store.apply_staged_change(id, 1, None)?, 1);
+        assert_eq!(fs::read_to_string(&path)?, "// moved\nlet level = 2\n");
+        if attempt.is_ok() {
+            assert!(boundary >= 4);
+            return Ok(());
+        }
+    }
+    panic!("rebase did not finish")
 }
