@@ -294,6 +294,74 @@ fn W_desk_a_refused_answer_is_reported_and_keeps_the_comment() {
 }
 
 #[test]
+fn W_desk_vocal_progress_counts_only_singers_and_ignores_cancelled_work() {
+    use crate::state::{BgCompletion, BgJobKind};
+    use crate::vocals::{DeskVocalTrack, VocalProgress};
+    let mut st = DeskState::demo_session(true);
+    let phrase = st
+        .vocals
+        .tracks
+        .iter()
+        .flat_map(|t| &t.phrases)
+        .next()
+        .unwrap()
+        .clone();
+    let singer = |id: &str, n| DeskVocalTrack {
+        track_id: id.into(),
+        has_external_backend: true,
+        phrases: vec![phrase.clone(); n],
+        ..Default::default()
+    };
+    st.vocals.tracks = vec![
+        singer("alto", 4),
+        DeskVocalTrack {
+            has_external_backend: false,
+            ..singer("lyrics", 3)
+        },
+        singer("tenor", 5),
+    ];
+    let tx = st.services.bg_jobs.sender();
+    let start = |st: &mut DeskState| {
+        let stamp = st.register_bg_job(BgJobKind::Vocals, String::new()).stamp;
+        st.vocal_progress = Some(VocalProgress::new(&st.vocals));
+        stamp
+    };
+    let job = start(&mut st);
+    tx.send(BgCompletion::VocalProgress {
+        job: job.clone(),
+        track: "tenor".into(),
+        done: 2,
+    })
+    .unwrap();
+    assert!(st.poll_background_jobs());
+    let progress = st.vocal_progress.as_mut().unwrap();
+    assert_eq!((progress.ready, progress.total), (6, 9));
+    progress.elapsed = 65;
+    assert_eq!(progress.detail(), "Track 2/2 · 2/5 phrases · tenor · 1:05");
+    st.cancel_bg_job(job.job_id);
+    assert!(st.vocal_progress.is_none());
+    assert_eq!(st.last_status, "Vocal synthesis cancelled");
+
+    let replacement = start(&mut st);
+    tx.send(BgCompletion::VocalProgress {
+        job,
+        track: "tenor".into(),
+        done: 5,
+    })
+    .unwrap();
+    st.poll_background_jobs();
+    assert_eq!(st.vocal_progress.as_ref().unwrap().ready, 0);
+    tx.send(BgCompletion::VocalsSynthesized {
+        job: replacement,
+        result: Err("worker failed".into()),
+    })
+    .unwrap();
+    st.poll_background_jobs();
+    assert!(st.vocal_progress.is_none());
+    assert!(st.last_status.contains("worker failed"));
+}
+
+#[test]
 fn W_desk_synthesized_vocals_are_prepared_off_the_ui_thread_for_the_source_they_came_from() {
     use crate::state::{BgCompletion, BgJobKind, SynthesizedVocals};
     use crate::vocals::DeskVocals;
@@ -311,7 +379,7 @@ fn W_desk_synthesized_vocals_are_prepared_off_the_ui_thread_for_the_source_they_
     };
 
     // The source has not changed since synthesis started: the desk takes what the thread read.
-    st.synthesizing_vocals = true;
+    st.vocal_progress = Some(crate::vocals::VocalProgress::new(&st.vocals));
     let job = st.register_bg_job(BgJobKind::Vocals, String::new()).stamp;
     let generation = job.source_generation;
     let done = prepared("read on the synthesis thread", &st.document.workspace);
@@ -322,7 +390,7 @@ fn W_desk_synthesized_vocals_are_prepared_off_the_ui_thread_for_the_source_they_
     })
     .unwrap();
     st.poll_background_jobs();
-    assert!(!st.synthesizing_vocals);
+    assert!(st.vocal_progress.is_none());
     assert_eq!(st.vocals.backend_label, "read on the synthesis thread");
     assert_eq!(st.last_status, "Synthesized 1 vocal track(s)");
 

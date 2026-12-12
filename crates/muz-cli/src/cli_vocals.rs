@@ -137,6 +137,7 @@ pub fn run_vocals(
             &policy,
             CANONICAL_VOCAL_SAMPLE_RATE,
             total_frames,
+            None,
         )
         .map_err(render_error)?;
         emit_render_warnings(&warnings);

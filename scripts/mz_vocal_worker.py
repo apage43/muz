@@ -53,6 +53,10 @@ Supports both `muz2` wire protocols over stdin -> stdout:
    stdout:
      {"ok": true, "protocol": 3, "rendered": ["..."]}
 
+With report_progress, the worker flushes a line after each phrase WAV is ready:
+     {"protocol": 3, "phrase_done": "..."}
+Only the final response reports whether the batch succeeded.
+
 With return_alignment, the response also includes an alignments object
 keyed by phrase ID. Each entry records model_sha256, prompt_sha256, control,
 fallback and notes (see muz_proto::VocalAlignment). Times are in microseconds
@@ -1454,6 +1458,12 @@ def _run_soulx_locked(
     active_prompt_key: Optional[Tuple[str, str, str]] = None
     active_prompt: Optional[Dict[str, Any]] = None
     rendered: List[str] = []
+
+    def finish_phrase(phrase_id: str) -> None:
+        rendered.append(phrase_id)
+        if req.get("report_progress"):
+            respond({"phrase_done": phrase_id})
+
     model_digest = None
     prompt_digest = None
     if alignments is not None:
@@ -1497,7 +1507,7 @@ def _run_soulx_locked(
                 if out_dir:
                     os.makedirs(out_dir, exist_ok=True)
                 _write_wav(p["output_path"], np.zeros(n_samp, dtype=np.float32), out_sr)
-                rendered.append(phrase_id)
+                finish_phrase(phrase_id)
                 continue
 
             defaults: set[int] = set()
@@ -1689,7 +1699,7 @@ def _run_soulx_locked(
             tmp_path = p["output_path"] + ".tmp.wav"
             _write_wav(tmp_path, wav_out, out_sr)
             os.replace(tmp_path, p["output_path"])
-            rendered.append(phrase_id)
+            finish_phrase(phrase_id)
 
             if alignments is not None:
                 alignments[phrase_id] = {

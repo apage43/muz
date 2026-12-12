@@ -277,6 +277,7 @@ pub fn synthesize_workspace_vocals_offline(
     plan: &muz_perform::PerformancePlan<'_>,
     fresh: bool,
     cancel: &AtomicBool,
+    mut progress: impl FnMut(&str, usize),
 ) -> Result<usize> {
     let ws = plan.workspace();
     let topo = plan.topology();
@@ -319,6 +320,7 @@ pub fn synthesize_workspace_vocals_offline(
             fallback: VocalFallback::Error,
             ..Default::default()
         };
+        progress(&tr.track_id, 0);
         let (_, warnings) = synthesize_vocal_part(
             part_id,
             Some(&ws.source.root_dir),
@@ -327,6 +329,7 @@ pub fn synthesize_workspace_vocals_offline(
             &policy,
             CANONICAL_VOCAL_SAMPLE_RATE,
             total_frames,
+            Some(&mut |done| progress(&tr.track_id, done)),
         )
         .map_err(render_error)?;
         report_warnings(&warnings);

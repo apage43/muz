@@ -541,7 +541,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
     };
 
     let missing_vocals = s.vocals.missing_phrases();
-    let has_vocal_chip = s.synthesizing_vocals || missing_vocals > 0;
+    let has_vocal_chip = s.vocal_progress.is_some() || missing_vocals > 0;
     let has_update_chip = s.document.pending_workspace.is_some();
     let has_abx_chip = s.abx.compare_active;
     let has_qwerty_chip = s.qwerty_armed && !s.shell.keys_open && vw >= 1060.0;
@@ -903,26 +903,63 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
         );
     }
 
-    if has_vocal_chip {
-        let lbl = if s.synthesizing_vocals {
-            if compact_chips {
-                "♪…".to_owned()
-            } else {
-                "♪ Synthesizing…".to_owned()
-            }
+    if let Some(progress) = &s.vocal_progress {
+        let count = format!("{}/{}", progress.ready, progress.total);
+        let clock = progress.clock();
+        let label = if progress.total == 0 {
+            format!("♪ {clock}")
+        } else if narrow {
+            format!("{}%", progress.ready * 100 / progress.total)
         } else if compact_chips {
+            format!("♪ {count}")
+        } else {
+            format!("♪ {count} · {clock}")
+        };
+        let width = if narrow {
+            34.0
+        } else if compact_chips {
+            62.0
+        } else {
+            111.0
+        };
+        let fill = width * progress.ready as f32 / progress.total.max(1) as f32;
+        let tip = format!(
+            "{}\n{} phrases overall · {}",
+            progress.detail(),
+            count,
+            s.vocals.backend_label
+        );
+        center_group = center_group.child(
+            col()
+                .key("top-vocal-synth")
+                .h(28.0)
+                .px(5.0)
+                .gap(2.0)
+                .center()
+                .radius(5.0)
+                .fill(theme::warn_fill())
+                .border(1.0, theme::warn())
+                .help(tip)
+                .child(meta_bold(label, theme::text()))
+                .child(
+                    row()
+                        .w(width)
+                        .h(3.0)
+                        .radius(1.5)
+                        .fill(theme::well())
+                        .child(el().w(fill).h(3.0).radius(1.5).fill(theme::warn())),
+                ),
+        );
+    } else if missing_vocals > 0 {
+        let lbl = if compact_chips {
             format!("♪ {missing_vocals}")
         } else {
             format!("♪ Synthesize {missing_vocals}")
         };
-        let tip = if s.synthesizing_vocals {
-            format!("Synthesizing vocal phrases via {}…", s.vocals.backend_label)
-        } else {
-            format!(
-                "Synthesize {missing_vocals} uncached vocal phrase(s) via {}",
-                s.vocals.backend_label
-            )
-        };
+        let tip = format!(
+            "Synthesize {missing_vocals} uncached vocal phrase(s) via {}",
+            s.vocals.backend_label
+        );
         center_group = center_group.child(
             compact_button("top-vocal-synth", lbl, tip)
                 .h(28.0)
@@ -1191,6 +1228,28 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                     .min_w(0.0)
                     .truncate()
                     .help_when_truncated(progress),
+            )
+    } else if let Some(progress) = &s.vocal_progress
+        && s.active_bg_job()
+            .is_some_and(|job| job.kind == BgJobKind::Vocals)
+    {
+        let detail = progress.detail();
+        row()
+            .grow(1.0)
+            .min_w(0.0)
+            .items_center()
+            .gap(8.0)
+            .clip_rounded(0.0)
+            .child(dot(6.0, theme::warn()))
+            .child(
+                meta_text(&detail, theme::text())
+                    .min_w(0.0)
+                    .truncate()
+                    .help_when_truncated(&detail),
+            )
+            .child(
+                link("status-cancel-job", "Cancel", "Cancel vocal synthesis")
+                    .on_press(|st: &mut DeskState| st.cancel_bg_job_of_kind(&BgJobKind::Vocals)),
             )
     } else if let Some(stamp) = s.active_bounce_stamp() {
         let detail = format!(

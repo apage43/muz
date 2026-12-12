@@ -344,6 +344,9 @@ pub(crate) fn combine_digest(a: u64, b: u64) -> u64 {
 
 /// Synthesizes one part's vocal requests and mixes them to `total_frames`
 /// at `sample_rate`, following `policy`.
+/// The optional observer receives the cumulative number of completed phrases
+/// across the part's voice requests, including cache hits.
+#[allow(clippy::too_many_arguments)]
 pub fn synthesize_vocal_part(
     part_id: &str,
     piece_root: Option<&Path>,
@@ -352,6 +355,7 @@ pub fn synthesize_vocal_part(
     policy: &VocalPolicy,
     sample_rate: u32,
     total_frames: u64,
+    mut progress: Option<&mut dyn FnMut(usize)>,
 ) -> Result<(VocalRenderOutput, Vec<RenderWarning>), RenderError> {
     let mut warnings = Vec::new();
     let mut outputs = Vec::with_capacity(requests.len());
@@ -360,6 +364,7 @@ pub fn synthesize_vocal_part(
         part: part_id.to_owned(),
         error,
     };
+    let mut completed = 0;
     for req in requests {
         if policy.fallback == VocalFallback::ForceBuiltin {
             outputs.push(synthesize_vocals_builtin(req, None, policy.fresh).map_err(vocal_error)?);
@@ -370,8 +375,23 @@ pub fn synthesize_vocal_part(
         } else {
             VocalFallbackPolicy::Error
         };
-        let outcome = synthesize_vocals_for_piece(req, piece_root, None, policy.fresh, allow)
-            .map_err(vocal_error)?;
+        let outcome = if let Some(report) = progress.as_mut() {
+            let previous = completed;
+            muz_plugins::vocal_runner::synthesize_vocals_for_piece_monitored(
+                req,
+                piece_root,
+                None,
+                policy.fresh,
+                allow,
+                &mut |done, _| {
+                    completed = previous + done;
+                    report(completed);
+                },
+            )
+        } else {
+            synthesize_vocals_for_piece(req, piece_root, None, policy.fresh, allow)
+        }
+        .map_err(vocal_error)?;
         if let Some(failure) = outcome.backend_failure {
             if !warnings
                 .iter()
@@ -682,6 +702,7 @@ impl PreparedRender {
                         &options.vocals,
                         CANONICAL_VOCAL_SAMPLE_RATE,
                         vocal_total_frames,
+                        None,
                     )?;
                     warnings.extend(vocal_warnings);
                     for (index, phrase) in output.phrases.iter().enumerate() {

@@ -654,6 +654,7 @@ fn batching_workers_receive_the_soulx_form_once() {
 
     let sent = sent(dir.path(), 1);
     assert_eq!(sent["protocol"], WORKER_PROTOCOL_VERSION);
+    assert!(sent.get("report_progress").is_none());
     // An unnamed command is named after its program.
     assert_eq!(sent["backend"], "sh");
     assert_eq!(sent["sample_rate"], RATE);
@@ -734,6 +735,65 @@ fn repeated_phrases_share_one_render() {
     assert_eq!(sent(dir.path(), 1)["phrases"].as_array().unwrap().len(), 1);
     placed_at(&output.left, 33_600);
     placed_at(&output.left, 134_400);
+}
+
+#[test]
+fn progress_counts_cached_and_repeated_phrases_without_rendering_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = VocalCache::new(dir.path().join("cache"), 16 << 20).unwrap();
+    let backend = mock_backend(dir.path(), BATCHED);
+    let mut chorus = request(
+        "chorus",
+        vec![
+            note(1.0, 1.4, 60.0, &["AA"]),
+            note(3.1, 3.5, 60.0, &["AA"]),
+            note(5.0, 5.4, 61.0, &["AA"]),
+        ],
+    );
+    chorus.total_frames = u64::from(RATE) * 6;
+    let run = |req: &VocalSynthRequest, fresh| {
+        let mut counts = Vec::new();
+        let mut report = |n, total| counts.push((n, total));
+        let mut progress = PhraseProgress {
+            report: Some(&mut report),
+            ..Default::default()
+        };
+        synthesize_with_progress(req, &cache, &backend, None, fresh, &mut progress).unwrap();
+        counts
+    };
+    // Workers that emit no notices still advance on validated results.
+    assert_eq!(run(&chorus, false), [(0, 3), (2, 3), (3, 3)]);
+    assert_eq!(sent(dir.path(), 1)["report_progress"], true);
+    assert_eq!(run(&chorus, false), [(3, 3)]);
+    assert_eq!(calls(dir.path()), 1);
+    chorus.notes[2].pitch_midi = 64.0;
+    assert_eq!(run(&chorus, false), [(2, 3), (3, 3)]);
+    assert_eq!(run(&chorus, true), [(0, 3), (2, 3), (3, 3)]);
+}
+
+#[test]
+fn worker_progress_before_failure_does_not_claim_batch_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = VocalCache::new(dir.path().join("cache"), 16 << 20).unwrap();
+    let backend = mock_backend(
+        dir.path(),
+        r#"line=$(cat)
+echo '{"protocol":3,"phrase_done":"unknown"}'
+printf '%s' "$line" | grep -o '"id":"[^"]*"' | cut -d'"' -f4 |
+while read -r id; do
+    printf '{"protocol":3,"phrase_done":"%s"}\n' "$id" "$id"
+done
+echo '{"protocol":3,"ok":false,"error":"failed"}'"#,
+    );
+    let mut counts = Vec::new();
+    let mut report = |n, total| counts.push((n, total));
+    let mut progress = PhraseProgress {
+        report: Some(&mut report),
+        ..Default::default()
+    };
+    let result = synthesize_with_progress(&song(), &cache, &backend, None, false, &mut progress);
+    assert!(matches!(result, Err(VocalError::Backend { .. })));
+    assert_eq!(counts, [(0, 2), (1, 2)]);
 }
 
 #[test]

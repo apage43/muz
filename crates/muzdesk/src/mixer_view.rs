@@ -3157,8 +3157,12 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
         .or_else(|| s.vocals.track_by_node(st.node_id));
     if let Some(vt) = vocal_tr {
         let missing = vt.missing_count();
-        let status_pill = if s.synthesizing_vocals {
-            tag("Synthesizing…", theme::warn_fill(), theme::warn())
+        let status_pill = if let Some(progress) = &s.vocal_progress {
+            tag(
+                format!("{} / {}", progress.ready, progress.total),
+                theme::warn_fill(),
+                theme::warn(),
+            )
         } else if missing > 0 {
             tag(
                 format!("{missing} pending"),
@@ -3197,7 +3201,7 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
 
         if vt.has_external_backend || missing > 0 {
             let fresh = missing == 0;
-            let btn_lbl = if s.synthesizing_vocals {
+            let btn_lbl = if s.vocal_progress.is_some() {
                 "Synthesizing…"
             } else if missing > 0 {
                 "Synthesize uncached"
@@ -3209,7 +3213,12 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
                     .w_full()
                     .justify_between()
                     .items_center()
-                    .child(meta_text(vt.status_summary(), theme::faint()))
+                    .child(meta_text(
+                        s.vocal_progress
+                            .as_ref()
+                            .map_or_else(|| vt.status_summary(), |p| p.clock()),
+                        theme::faint(),
+                    ))
                     .child(
                         compact_button(
                             format!("insp-vocal-synth-{si}"),

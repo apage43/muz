@@ -3145,7 +3145,12 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             muz_types::ByteSpan { start: 0, end: 5 },
             "unexpected token",
         ));
-        base.synthesizing_vocals = true;
+        let mut vocals = crate::vocals::VocalProgress::new(&base.vocals);
+        vocals.total = 327;
+        vocals.ready = 198;
+        vocals.elapsed = 742;
+        base.vocal_progress = Some(vocals);
+        base.register_bg_job(state::BgJobKind::Vocals, String::new());
         base.document.pending_workspace = Some(Box::new(state::PreparedSource::prepare(
             base.document.workspace.clone(),
         )));
@@ -3182,6 +3187,8 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             let elems = rt.elements();
 
             for key in [
+                "top-vocal-synth",
+                "status-cancel-job",
                 "toggle-mix",
                 "toggle-flow",
                 "toggle-sketch",

@@ -12,6 +12,10 @@
 //! * `{"ok": true, "protocol": 3, "rendered": [id, ...]}`, having written each
 //!   listed phrase to its `output_path`.
 //!
+//! When asked for `report_progress`, a worker may first flush one line per
+//! completed output: `{"protocol": 3, "phrase_done": id}`. These notices
+//! are advisory. Only the final response authorizes loading the audio.
+//!
 //! A response whose `protocol` is missing or differs from
 //! [`WORKER_PROTOCOL_VERSION`] is a [`VocalError::ProtocolMismatch`].
 //!
@@ -1713,20 +1717,32 @@ struct WorkerResponse {
     protocol: Option<u32>,
 }
 
-/// First line of `stdout` that parses as a response; log lines are skipped.
-fn read_response(mut stdout: impl BufRead) -> Option<WorkerResponse> {
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WorkerMessage {
+    Response(WorkerResponse),
+    Progress { protocol: u32, phrase_done: String },
+}
+
+/// Forward progress until the first response, skipping log lines.
+fn read_response(mut stdout: impl BufRead, tx: mpsc::SyncSender<WorkerMessage>) {
     let mut line = Vec::new();
     loop {
         line.clear();
-        let n = (&mut stdout)
+        let Ok(n) = (&mut stdout)
             .take(MAX_RESPONSE_LINE)
             .read_until(b'\n', &mut line)
-            .ok()?;
+        else {
+            break;
+        };
         if n == 0 {
-            return None;
+            break;
         }
-        if let Ok(response) = serde_json::from_slice(&line) {
-            return Some(response);
+        if let Ok(message) = serde_json::from_slice(&line) {
+            let last = matches!(message, WorkerMessage::Response(_));
+            if tx.send(message).is_err() || last {
+                break;
+            }
         }
     }
 }
@@ -1749,6 +1765,7 @@ fn call_backend(
     extra_env: &[(OsString, OsString)],
     timeout: Duration,
     mut line: Vec<u8>,
+    progress: &mut PhraseProgress<'_>,
 ) -> Result<(WorkerResponse, Reaper), VocalError> {
     line.push(b'\n');
     let mut cmd = Command::new(program);
@@ -1775,26 +1792,40 @@ fn call_backend(
         // A backend may answer without reading everything.
         let _ = stdin.write_all(&line);
     });
-    let (response_tx, response_rx) = mpsc::channel();
+    let (response_tx, response_rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let mut stdout = BufReader::new(stdout);
-        let _ = response_tx.send(read_response(&mut stdout));
+        read_response(&mut stdout, response_tx);
         let _ = io::copy(&mut stdout, &mut io::sink());
     });
     let (stderr_tx, stderr_rx) = mpsc::channel();
     thread::spawn(move || {
         let _ = stderr_tx.send(keep_tail(stderr));
     });
-    match response_rx.recv_timeout(timeout) {
-        Ok(Some(response)) => Ok((response, child)),
-        Ok(None) | Err(RecvTimeoutError::Disconnected) => {
-            let status = child.wait_until(deadline.min(Instant::now() + EXIT_GRACE));
-            let stderr = stderr_rx
-                .recv_timeout(Duration::from_millis(500))
-                .unwrap_or_default();
-            Err(VocalError::NoResponse { status, stderr })
+    loop {
+        // A stream of notices must never extend the batch deadline.
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(VocalError::Timeout)?;
+        match response_rx.recv_timeout(remaining) {
+            Ok(WorkerMessage::Response(response)) => return Ok((response, child)),
+            Ok(WorkerMessage::Progress {
+                protocol,
+                phrase_done,
+            }) => {
+                if protocol == WORKER_PROTOCOL_VERSION {
+                    progress.record(&phrase_done);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let status = child.wait_until(deadline.min(Instant::now() + EXIT_GRACE));
+                let stderr = stderr_rx
+                    .recv_timeout(Duration::from_millis(500))
+                    .unwrap_or_default();
+                return Err(VocalError::NoResponse { status, stderr });
+            }
+            Err(RecvTimeoutError::Timeout) => return Err(VocalError::Timeout),
         }
-        Err(RecvTimeoutError::Timeout) => Err(VocalError::Timeout),
     }
 }
 
@@ -1881,6 +1912,41 @@ fn load_phrase(
     Ok(PhraseTake { audio, alignment })
 }
 
+/// One worker output can satisfy several occurrences of a repeated phrase.
+/// Removing its key also deduplicates notices and validated batch results.
+#[derive(Default)]
+struct PhraseProgress<'a> {
+    report: Option<&'a mut dyn FnMut(usize, usize)>,
+    pending: BTreeMap<String, usize>,
+    total: usize,
+    ready: usize,
+}
+
+impl PhraseProgress<'_> {
+    fn start(&mut self, ready: usize, total: usize) {
+        self.total = total;
+        self.ready = ready;
+        if let Some(report) = &mut self.report {
+            report(ready, total);
+        }
+    }
+
+    fn record(&mut self, id: &str) {
+        if let Some(n) = self.pending.remove(id)
+            && self.ready + n < self.total
+        {
+            self.start(self.ready + n, self.total);
+        }
+    }
+
+    // Reserve the final count for a successful, validated result.
+    fn finish(&mut self) {
+        if self.ready < self.total {
+            self.start(self.total, self.total);
+        }
+    }
+}
+
 /// Runs the backend until every job has audio. Each finished phrase is cached
 /// at once, so a later failure does not discard it.
 fn run_jobs(
@@ -1888,6 +1954,7 @@ fn run_jobs(
     cache: &VocalCache,
     mut jobs: Vec<Job<'_>>,
     done: &mut BTreeMap<String, PhraseTake>,
+    progress: &mut PhraseProgress<'_>,
 ) -> Result<(), VocalError> {
     loop {
         let pending: Vec<_> = jobs
@@ -1898,7 +1965,8 @@ fn run_jobs(
                 output_path: &job.output_path,
             })
             .collect();
-        let Some(payload) = phrases::payload(&pending, command.name) else {
+        let Some(payload) = phrases::payload(&pending, command.name, progress.report.is_some())
+        else {
             return Ok(());
         };
         let line = serde_json::to_vec(&payload).map_err(io::Error::from)?;
@@ -1913,6 +1981,7 @@ fn run_jobs(
             &command.extra_env,
             timeout,
             line,
+            progress,
         )?;
         let WorkerResponse {
             mut response,
@@ -1955,6 +2024,7 @@ fn run_jobs(
                         response.alignments.remove(&job.request.request_digest),
                     ) {
                         Ok(audio) => {
+                            progress.record(&job.request.request_digest);
                             done.insert(job.request.request_digest.clone(), audio);
                         }
                         Err(error) => result = Err(error),
@@ -1986,6 +2056,7 @@ fn run_jobs(
                     )
                 })
                 .map(|audio| {
+                    progress.record(&job.request.request_digest);
                     done.insert(job.request.request_digest.clone(), audio);
                 })
         };
@@ -2084,6 +2155,24 @@ pub fn synthesize_vocals_with_piece(
     piece_root: Option<&Path>,
     fresh: bool,
 ) -> Result<VocalRenderOutput, VocalError> {
+    synthesize_with_progress(
+        request,
+        cache,
+        backend,
+        piece_root,
+        fresh,
+        &mut PhraseProgress::default(),
+    )
+}
+
+fn synthesize_with_progress(
+    request: &VocalSynthRequest,
+    cache: &VocalCache,
+    backend: &VocalBackend,
+    piece_root: Option<&Path>,
+    fresh: bool,
+    progress: &mut PhraseProgress<'_>,
+) -> Result<VocalRenderOutput, VocalError> {
     validate(request)?;
     let VocalBackend::Command {
         program,
@@ -2093,7 +2182,10 @@ pub fn synthesize_vocals_with_piece(
         ..
     } = backend
     else {
-        return render_builtin(request, cache, fresh);
+        progress.start(0, 1);
+        let output = render_builtin(request, cache, fresh)?;
+        progress.finish();
+        return Ok(output);
     };
     let identity = backend.identity(&request.voice_id, piece_root)?;
     let frames = request.total_frames as usize;
@@ -2116,15 +2208,21 @@ pub fn synthesize_vocals_with_piece(
             cache_hit: audio.contains_key(&p.request.request_digest),
         })
         .collect();
-    let all_cached = renders.iter().all(|r| r.cache_hit);
+    let cached_count = renders.iter().filter(|r| r.cache_hit).count();
+    let all_cached = cached_count == renders.len();
+    progress.start(cached_count, renders.len());
 
     let staging = Staging::new(cache.root())?;
     let mut jobs: Vec<Job<'_>> = Vec::new();
     for (index, phrase) in phrases.iter().enumerate() {
         let digest = &phrase.request.request_digest;
         // Repeated phrases share one render.
-        if !audio.contains_key(digest) && !jobs.iter().any(|j| j.request.request_digest == *digest)
-        {
+        if audio.contains_key(digest) {
+            continue;
+        }
+        let repeats = progress.pending.entry(digest.clone()).or_default();
+        *repeats += 1;
+        if *repeats == 1 {
             jobs.push(Job {
                 index,
                 request: &phrase.request,
@@ -2139,7 +2237,8 @@ pub fn synthesize_vocals_with_piece(
         extra_env: worker_env_for_piece(cache, piece_root),
         timeout: *timeout,
     };
-    run_jobs(&command, cache, jobs, &mut audio)?;
+    run_jobs(&command, cache, jobs, &mut audio, progress)?;
+    progress.finish();
     for render in &mut renders {
         render.alignment = audio
             .get(&render.digest)
@@ -2334,12 +2433,45 @@ pub fn synthesize_vocals_for_piece(
     fresh: bool,
     policy: VocalFallbackPolicy,
 ) -> Result<VocalSynthOutcome, VocalError> {
+    let (cache, resolution) = piece_backend(piece_root, cache_dir)?;
+    synthesize_vocals_resolved_with_policy(request, &cache, resolution, piece_root, fresh, policy)
+}
+
+/// Like [`synthesize_vocals_for_piece`], reporting (finished, total) on the
+/// caller thread. The initial count includes cache hits. Each occurrence
+/// counts once. The built-in voice renders the entire request as one unit.
+pub fn synthesize_vocals_for_piece_monitored(
+    request: &VocalSynthRequest,
+    piece_root: Option<&Path>,
+    cache_dir: Option<&Path>,
+    fresh: bool,
+    policy: VocalFallbackPolicy,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<VocalSynthOutcome, VocalError> {
+    let (cache, resolution) = piece_backend(piece_root, cache_dir)?;
+    synthesize_resolved(
+        request,
+        &cache,
+        resolution,
+        piece_root,
+        fresh,
+        policy,
+        PhraseProgress {
+            report: Some(progress),
+            ..Default::default()
+        },
+    )
+}
+
+fn piece_backend(
+    piece_root: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> Result<(VocalCache, VocalBackendResolution), VocalError> {
     let cache = match cache_dir {
         Some(root) => VocalCache::new(root, default_vocal_cache_max_bytes())?,
         None => VocalCache::open_default_configured()?,
     };
-    let resolution = VocalBackend::try_resolve_for_piece(piece_root)?;
-    synthesize_vocals_resolved_with_policy(request, &cache, resolution, piece_root, fresh, policy)
+    Ok((cache, VocalBackend::try_resolve_for_piece(piece_root)?))
 }
 
 /// [`synthesize_vocals_for_piece`] with an explicit cache and resolution.
@@ -2351,7 +2483,34 @@ pub fn synthesize_vocals_resolved_with_policy(
     fresh: bool,
     policy: VocalFallbackPolicy,
 ) -> Result<VocalSynthOutcome, VocalError> {
-    match synthesize_vocals_with_piece(request, cache, &resolution.backend, piece_root, fresh) {
+    synthesize_resolved(
+        request,
+        cache,
+        resolution,
+        piece_root,
+        fresh,
+        policy,
+        PhraseProgress::default(),
+    )
+}
+
+fn synthesize_resolved(
+    request: &VocalSynthRequest,
+    cache: &VocalCache,
+    resolution: VocalBackendResolution,
+    piece_root: Option<&Path>,
+    fresh: bool,
+    policy: VocalFallbackPolicy,
+    mut progress: PhraseProgress<'_>,
+) -> Result<VocalSynthOutcome, VocalError> {
+    match synthesize_with_progress(
+        request,
+        cache,
+        &resolution.backend,
+        piece_root,
+        fresh,
+        &mut progress,
+    ) {
         Ok(output) => Ok(VocalSynthOutcome {
             output,
             resolution,
@@ -2359,6 +2518,7 @@ pub fn synthesize_vocals_resolved_with_policy(
         }),
         Err(error) if error.is_backend_failure() && policy.allows_builtin() => {
             let output = render_builtin(request, cache, fresh)?;
+            progress.finish();
             Ok(VocalSynthOutcome {
                 output,
                 resolution,

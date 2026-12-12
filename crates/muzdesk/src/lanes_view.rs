@@ -1700,7 +1700,7 @@ fn track_lane_rows(
 
     let vocal_pill = s.vocals.track_by_index(ti).map(|vt| {
         let missing = vt.missing_count();
-        let needs_synth = missing > 0 || s.synthesizing_vocals;
+        let needs_synth = missing > 0 || s.vocal_progress.is_some();
         let badge_fg = if needs_synth {
             theme::warn()
         } else {
@@ -1711,7 +1711,9 @@ fn track_lane_rows(
         } else {
             theme::well()
         };
-        let tip = if missing > 0 {
+        let tip = if let Some(progress) = &s.vocal_progress {
+            progress.detail()
+        } else if missing > 0 {
             format!(
                 "Vocal · {} ({}, {}) — {}\nClick to synthesize uncached phrases",
                 vt.voice,

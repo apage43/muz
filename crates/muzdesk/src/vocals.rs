@@ -129,6 +129,90 @@ impl DeskVocalTrack {
     }
 }
 
+/// A job-local snapshot. The external worker counts phrase occurrences,
+/// including cache hits, in the same order as the compiled vocal tracks.
+#[derive(Clone, Debug)]
+pub struct VocalProgress {
+    started: std::time::Instant,
+    pub elapsed: u64,
+    pub ready: usize,
+    pub total: usize,
+    pub track: usize,
+    pub tracks: usize,
+    pub name: String,
+    pub track_ready: usize,
+    pub track_total: usize,
+}
+
+impl VocalProgress {
+    pub fn new(vocals: &DeskVocals) -> Self {
+        let external = vocals.tracks.iter().filter(|t| t.has_external_backend);
+        Self {
+            started: std::time::Instant::now(),
+            elapsed: 0,
+            ready: 0,
+            total: external.clone().map(|t| t.phrases.len()).sum(),
+            track: 0,
+            tracks: external.count(),
+            name: String::new(),
+            track_ready: 0,
+            track_total: 0,
+        }
+    }
+
+    pub fn update(&mut self, vocals: &DeskVocals, track: &str, done: usize) {
+        let mut before = 0;
+        for (index, tr) in vocals
+            .tracks
+            .iter()
+            .filter(|t| t.has_external_backend)
+            .enumerate()
+        {
+            if tr.track_id == track {
+                self.track = index + 1;
+                self.name.clone_from(&tr.track_id);
+                self.track_total = tr.phrases.len();
+                self.track_ready = done.min(self.track_total);
+                self.ready = before + self.track_ready;
+                return;
+            }
+            before += tr.phrases.len();
+        }
+    }
+
+    pub fn tick(&mut self) -> bool {
+        let elapsed = self.started.elapsed().as_secs();
+        std::mem::replace(&mut self.elapsed, elapsed) != elapsed
+    }
+
+    pub fn clock(&self) -> String {
+        format!("{}:{:02}", self.elapsed / 60, self.elapsed % 60)
+    }
+
+    pub fn detail(&self) -> String {
+        if self.track == 0 {
+            return format!("Preparing vocals · {}", self.clock());
+        }
+        if self.ready == self.total {
+            return format!(
+                "Finishing vocals · {}/{} phrases · {}",
+                self.ready,
+                self.total,
+                self.clock()
+            );
+        }
+        format!(
+            "Track {}/{} · {}/{} phrases · {} · {}",
+            self.track,
+            self.tracks,
+            self.track_ready,
+            self.track_total,
+            self.name,
+            self.clock()
+        )
+    }
+}
+
 /// Piece-wide vocal track & lyric index kept in `DeskState`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DeskVocals {
@@ -600,6 +684,25 @@ track vocal = lead_vox -> vocal.synth() -> master
         .unwrap();
         assert_eq!(preview.source, muz_plugins::VocalSource::ExternalBackend);
         assert!(preview.cache_hit);
+
+        // The same job path used by Desk counts a hit without a second render.
+        let plan = muz_perform::PerformancePlan::new(&ws, &ws.topology);
+        let mut progress = VocalProgress::new(&after);
+        let mut updates = Vec::new();
+        let count = crate::engine::synthesize_workspace_vocals_offline(
+            &plan,
+            false,
+            &std::sync::atomic::AtomicBool::new(false),
+            |track, done| {
+                progress.update(&after, track, done);
+                updates.push(progress.ready);
+            },
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(updates, [0, after.total_phrases()]);
+        assert_eq!(progress.ready, progress.total);
+        assert_eq!(progress.tracks, 1);
     }
 
     #[test]

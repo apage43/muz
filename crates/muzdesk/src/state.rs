@@ -60,7 +60,7 @@ use crate::noodle::NoodleBuffer;
 use crate::player::{BounceClip, MatchedPair};
 use crate::rt_sched::RealtimeScheduling;
 use crate::theme;
-use crate::vocals::{DeskVocals, extract_vocals};
+use crate::vocals::{DeskVocals, VocalProgress, extract_vocals};
 use crate::watcher::{LibraryWatcher, WatchEvent, WorkspaceWatcher};
 use muz_kb::{KeyboardEvent, KeyboardState, MidiInputOptions};
 use muz_proto::{
@@ -479,6 +479,11 @@ pub enum BgCompletion {
         seq: u64,
         path: PathBuf,
         result: Result<Box<CompiledPiece>, Vec<Diagnostic>>,
+    },
+    VocalProgress {
+        job: BgJobStamp,
+        track: String,
+        done: usize,
     },
     VocalsSynthesized {
         job: BgJobStamp,
@@ -1622,8 +1627,8 @@ pub struct DeskState {
     pub drum_tracks: Vec<bool>,
     /// Piece-wide vocal tracks, inline syllable labels, breath-delimited phrases, and cache state.
     pub vocals: DeskVocals,
-    /// True while a background vocal synthesis job is running.
-    pub synthesizing_vocals: bool,
+    /// Present only for the current synthesis job.
+    pub vocal_progress: Option<VocalProgress>,
     pending_vocal_audio: Option<Box<CompiledWorkspace>>,
     pub node_cpu_pct: BTreeMap<NodeId, f32>,
     pub measured_cpu_pct: BTreeMap<NodeId, f32>,
@@ -1998,7 +2003,7 @@ impl DeskState {
             track_pitch_ranges,
             drum_tracks,
             vocals,
-            synthesizing_vocals: false,
+            vocal_progress: None,
             pending_vocal_audio: None,
             node_cpu_pct: BTreeMap::new(),
             measured_cpu_pct: BTreeMap::new(),
@@ -3387,6 +3392,17 @@ impl DeskState {
                 BgCompletion::AuditionEvaluated { key, result } => {
                     self.install_audition(key, result);
                 }
+                BgCompletion::VocalProgress { job, track, done } => {
+                    if self
+                        .active_bg_job_of_kind(&BgJobKind::Vocals)
+                        .is_some_and(|j| j.stamp == job)
+                        && job.target == self.document.compile_target_path
+                        && job.source_generation == self.document.source_generation
+                        && let Some(progress) = &mut self.vocal_progress
+                    {
+                        progress.update(&self.vocals, &track, done);
+                    }
+                }
                 BgCompletion::VocalsSynthesized { job, result } => {
                     let Some(entry) = self.finish_bg_job(&job) else {
                         continue;
@@ -3445,7 +3461,7 @@ impl DeskState {
     /// Synthesize uncached (or all, when `fresh == true`) vocal tracks in the background,
     /// then refresh phrase cache status and hot-reload the audio engine.
     pub fn synthesize_vocals(&mut self, fresh: bool) {
-        if self.synthesizing_vocals {
+        if self.vocal_progress.is_some() {
             return;
         }
         if !self.vocals.has_vocals() {
@@ -3460,14 +3476,28 @@ impl DeskState {
         let ws = self.document.workspace.clone();
         let topology = self.document.topology.clone();
         let job = self.register_bg_job(BgJobKind::Vocals, "Synthesizing vocals".into());
-        self.synthesizing_vocals = true;
+        self.vocal_progress = Some(VocalProgress::new(&self.vocals));
+        let tx = self.services.bg_jobs.sender();
         self.spawn_bg_job(
             job,
             "mz-desk-vocals",
             move |entry| {
                 let plan = muz_perform::PerformancePlan::new(&ws, &topology);
-                let count = synthesize_workspace_vocals_offline(&plan, fresh, &entry.cancel)
-                    .map_err(|e| e.to_string())?;
+                let count = synthesize_workspace_vocals_offline(
+                    &plan,
+                    fresh,
+                    &entry.cancel,
+                    |track, done| {
+                        if !entry.cancel.load(Ordering::Relaxed) {
+                            let _ = tx.send(BgCompletion::VocalProgress {
+                                job: entry.stamp.clone(),
+                                track: track.to_owned(),
+                                done,
+                            });
+                        }
+                    },
+                )
+                .map_err(|e| e.to_string())?;
                 Ok(SynthesizedVocals {
                     count,
                     vocals: extract_vocals(&plan),
@@ -5473,7 +5503,7 @@ impl DeskState {
 
     fn clear_bg_job_activity(&mut self, kind: &BgJobKind) {
         if matches!(kind, BgJobKind::Vocals) {
-            self.synthesizing_vocals = false;
+            self.vocal_progress = None;
         }
     }
 
@@ -5488,6 +5518,7 @@ impl DeskState {
             job.cancel.store(true, Ordering::Relaxed);
             self.clear_bg_job_activity(&job.kind);
             match job.kind {
+                BgJobKind::Vocals => self.set_status("Vocal synthesis cancelled"),
                 BgJobKind::Abx => self.abx.phase = TrialPhase::Idle,
                 BgJobKind::Freeze(track) => {
                     self.freeze_states.insert(track, FreezeStatus::Live);
@@ -7019,8 +7050,8 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
     if s.is_piece_loading() {
         tx.wake_after(Duration::from_millis(40));
     }
-    if s.synthesizing_vocals {
-        tx.wake_after(Duration::from_millis(80));
+    if let Some(progress) = &mut s.vocal_progress {
+        structural_change |= progress.tick();
     }
 
     if !s.bg_jobs.is_empty() {

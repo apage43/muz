@@ -253,6 +253,8 @@ pub(crate) struct WorkerPayload<'a> {
     request: &'a VocalSynthRequest,
     protocol: u32,
     return_alignment: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    report_progress: bool,
     backend: &'a str,
     phrases: Vec<WorkerPhrase<'a>>,
 }
@@ -351,7 +353,11 @@ pub(crate) struct Pending<'a> {
 }
 
 /// `None` when nothing is pending.
-pub(crate) fn payload<'a>(pending: &[Pending<'a>], backend: &'a str) -> Option<WorkerPayload<'a>> {
+pub(crate) fn payload<'a>(
+    pending: &[Pending<'a>],
+    backend: &'a str,
+    report_progress: bool,
+) -> Option<WorkerPayload<'a>> {
     let phrases = pending
         .iter()
         .map(|p| {
@@ -382,6 +388,7 @@ pub(crate) fn payload<'a>(pending: &[Pending<'a>], backend: &'a str) -> Option<W
         request: pending.first()?.request,
         protocol: WORKER_PROTOCOL_VERSION,
         return_alignment: true,
+        report_progress,
         backend,
         phrases,
     })

@@ -541,6 +541,7 @@ class TestProtocolV2AndVramHygiene(unittest.TestCase):
                 "protocol": 2,
                 "backend": "soulx",
                 "sample_rate": 24000,
+                "report_progress": True,
                 "phrases": [
                     _make_phrase("p0", "voice_a", 0),
                     _make_phrase("p1", "voice_b", 1),
@@ -551,10 +552,15 @@ class TestProtocolV2AndVramHygiene(unittest.TestCase):
             with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_cfg)}, clear=False):
                 os.environ.pop("MZ_VOCAL_CONFIG", None)
                 with _FakeSoulXEnv(root, cuda_available=True) as env:
-                    with mock.patch.object(worker.gc, "collect") as mock_gc:
+                    progress = io.StringIO()
+                    with mock.patch.object(worker.gc, "collect") as mock_gc, contextlib.redirect_stdout(progress):
                         rendered = worker._run_soulx_locked(req)
 
             self.assertEqual(rendered, ["p0", "p1", "p2"])
+            self.assertEqual(
+                [json.loads(line) for line in progress.getvalue().splitlines()],
+                [{"protocol": worker.PROTOCOL_VERSION, "phrase_done": pid} for pid in rendered],
+            )
             # Only 2 prompt encodings (voice_a, then voice_b reused for p2).
             self.assertEqual(len(env.dp_prompt_calls), 2)
             self.assertEqual(env.dp_prompt_calls[0][1], str(wav_a))
