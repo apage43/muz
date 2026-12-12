@@ -2009,9 +2009,12 @@ fn a_glide_turns_the_bow_where_its_technique_begins_a_new_one() {
             cents(found, hz).abs() < 10.0 && clarity > 0.9,
             "{name}: {found} Hz, clarity {clarity}"
         );
+        let difference = (level - note).abs();
+        let limit = 2.0;
         assert!(
-            (level - note).abs() < 2.0,
-            "{name}: {level:.1} dBFS against {note:.1}"
+            difference < limit,
+            "{name}: {level:.3} vs held {note:.3} dBFS, difference {difference:.3} dB, required < {limit} dB, margin {:+.3} dB",
+            limit - difference
         );
         // The note dips where a bow stands still to turn, and only there.
         if reverses {

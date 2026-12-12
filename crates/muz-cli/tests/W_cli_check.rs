@@ -45,11 +45,22 @@ fn each_warning_is_printed_once() {
     );
     assert!(run.stdout.contains("has no `sampler.zones` instrument"));
 
+    assert!(run.stdout.find("unverified").unwrap() < run.stdout.find("W0301").unwrap());
+
     // `--json` carries them as rows and leaves stderr alone.
     let json = p.mz(&["check", "--json", "twice.mz"]);
     assert!(json.ok);
     assert_eq!(count(&json.stderr, "W0301"), 0, "{}", json.stderr);
     assert_eq!(count(&json.stdout, "\"compile.W0301\""), 1);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&json.stdout).unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["gate_id"] == "compile.W0301" && r["status"] == "Warned")
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r["gate_id"] == "sample.overrun" && r["status"] == "Unverified")
+    );
 }
 
 #[test]

@@ -786,7 +786,13 @@ pub enum PerformWarning {
     },
     /// Multiple `vibrato` modifiers targeted the same note(s), which produces
     /// interleaved pitch-bend streams.
-    StackedVibrato { tone_id: DefId, count: usize },
+    StackedVibrato {
+        tone_id: DefId,
+        count: usize,
+        /// Scope and item of the preceding vibrato on these tones.
+        previous: Option<(usize, usize)>,
+        section: Option<String>,
+    },
     /// Two simultaneous notes of the same pitch with different durations had to stay
     /// voiced independently (e.g. distinct articulation or tie dependency), so a
     /// pitch-keyed backend may cut off the longer sustain on the shorter note-off.
@@ -1930,6 +1936,49 @@ fn is_vibrato_modifier(m: &PerformModifier) -> bool {
     }
 }
 
+type VibratoHistory = BTreeMap<DefId, Option<(usize, usize)>>;
+
+/// Keep different inherited modifiers and different sections separate even
+/// when a single outer clause acts on every note in a part.
+fn record_vibrato(
+    tones: &[PerformedTone],
+    scope: Option<usize>,
+    item: usize,
+    clock: &PartClock<'_>,
+    history: &mut VibratoHistory,
+    outcome: &mut PerformanceOutcome,
+) {
+    let mut overlaps = BTreeMap::new();
+    for tone in tones {
+        if let Some(previous) = history.insert(tone.tone_id, scope.map(|s| (s, item))) {
+            let section = clock
+                .spine
+                .section_at(tone.tick_span.start)
+                .map(|s| s.id.as_str());
+            let entry = overlaps
+                .entry((previous, section))
+                .or_insert((tone.tone_id, 0));
+            entry.1 += 1;
+        }
+    }
+    for ((previous, section), (tone_id, count)) in overlaps {
+        let warning = PerformWarning::StackedVibrato {
+            tone_id,
+            count,
+            previous,
+            section: section.map(str::to_owned),
+        };
+        outcome.warnings.push(match scope {
+            Some(scope) => PerformWarning::InClause {
+                scope,
+                modifier: Some(item),
+                warning: Box::new(warning),
+            },
+            None => warning,
+        });
+    }
+}
+
 /// Executes a slice of modifiers in written order, supporting per-modifier [`PerformModifier::Filtered`]
 /// note-class exemptions/inclusions and tracking overlapping `vibrato` targets across clauses.
 #[allow(clippy::too_many_arguments)]
@@ -1942,7 +1991,7 @@ fn execute_modifier_slice(
     clock: &PartClock<'_>,
     outcome: &mut PerformanceOutcome,
     string_targeted: bool,
-    vibrato_tones: &mut std::collections::BTreeSet<DefId>,
+    vibrato_tones: &mut VibratoHistory,
 ) -> Result<(), (Option<usize>, PerformError)> {
     let has_filtered = modifiers
         .iter()
@@ -1950,30 +1999,7 @@ fn execute_modifier_slice(
     if !has_filtered {
         for (idx, m) in modifiers.iter().enumerate() {
             if is_vibrato_modifier(m) && !tones.is_empty() {
-                let mut first_overlap = None;
-                let mut overlap_count = 0usize;
-                for t in tones.iter() {
-                    if !vibrato_tones.insert(t.tone_id) {
-                        if first_overlap.is_none() {
-                            first_overlap = Some(t.tone_id);
-                        }
-                        overlap_count += 1;
-                    }
-                }
-                if let Some(tone_id) = first_overlap {
-                    let w = PerformWarning::StackedVibrato {
-                        tone_id,
-                        count: overlap_count,
-                    };
-                    outcome.warnings.push(match scope {
-                        Some(s) => PerformWarning::InClause {
-                            scope: s,
-                            modifier: Some(idx),
-                            warning: Box::new(w),
-                        },
-                        None => w,
-                    });
-                }
+                record_vibrato(tones, scope, idx, clock, vibrato_tones, outcome);
             }
         }
         let program = lower_modifiers_located(modifiers, ordinal_base, string_targeted)?;
@@ -2012,7 +2038,7 @@ fn execute_single_modifier(
     clock: &PartClock<'_>,
     outcome: &mut PerformanceOutcome,
     string_targeted: bool,
-    vibrato_tones: &mut std::collections::BTreeSet<DefId>,
+    vibrato_tones: &mut VibratoHistory,
 ) -> Result<(), (Option<usize>, PerformError)> {
     if let PerformModifier::Filtered {
         modifier,
@@ -2045,30 +2071,7 @@ fn execute_single_modifier(
         return Ok(());
     }
     if matches!(m, PerformModifier::Vibrato { .. }) && !tones.is_empty() {
-        let mut first_overlap = None;
-        let mut overlap_count = 0usize;
-        for t in tones.iter() {
-            if !vibrato_tones.insert(t.tone_id) {
-                if first_overlap.is_none() {
-                    first_overlap = Some(t.tone_id);
-                }
-                overlap_count += 1;
-            }
-        }
-        if let Some(tone_id) = first_overlap {
-            let w = PerformWarning::StackedVibrato {
-                tone_id,
-                count: overlap_count,
-            };
-            outcome.warnings.push(match scope {
-                Some(s) => PerformWarning::InClause {
-                    scope: s,
-                    modifier: Some(mod_index),
-                    warning: Box::new(w),
-                },
-                None => w,
-            });
-        }
+        record_vibrato(tones, scope, mod_index, clock, vibrato_tones, outcome);
     }
     let mut program = lower_modifiers_located(std::slice::from_ref(m), ordinal, string_targeted)
         .map_err(|(_, e)| (Some(mod_index), e))?;
@@ -2090,7 +2093,7 @@ pub fn apply_part_performance_with(
 ) -> Result<PerformanceOutcome, PerformError> {
     let clock = PartClock::new(spine, part_id);
     let mut outcome = PerformanceOutcome::default();
-    let mut vibrato_tones: std::collections::BTreeSet<DefId> = std::collections::BTreeSet::new();
+    let mut vibrato_tones = VibratoHistory::new();
 
     // Tones no scope has taken yet, and the tones each scope has produced so far (in scope
     // order). A nested scope's output goes on to its parent, with the parent's own tones.

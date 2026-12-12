@@ -1,7 +1,7 @@
 use super::*;
 use muz_gates::{AcousticCheckInput, GateUnit, StaticCheckInput, metric_unit};
 use muz_render::Selection;
-use muz_types::{GateBound, GateMetric, GateRule, GateScope, GateSeverity};
+use muz_types::{GateBound, GateMetric, GateRule, GateScope, GateSeverity, GateStatus};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeskGatesReport {
@@ -9,6 +9,7 @@ pub struct DeskGatesReport {
     pub passed: usize,
     pub failed: usize,
     pub warnings: usize,
+    pub unverified: usize,
     pub metrics: Vec<DeskGateMetric>,
 }
 
@@ -17,8 +18,7 @@ pub struct DeskGateMetric {
     pub id: String,
     pub target: String,
     pub section: Option<String>,
-    pub passed: bool,
-    pub is_warning: bool,
+    pub status: GateStatus,
     pub measured: String,
     pub threshold: String,
     pub track_id: Option<String>,
@@ -56,9 +56,14 @@ fn gate_bound(rule: &GateRule) -> Option<&GateBound> {
 fn gates_report(
     ws: &CompiledWorkspace,
     topology: &SessionTopology,
-    metrics: Vec<GateMetric>,
+    mut metrics: Vec<GateMetric>,
     generation: u64,
 ) -> DeskGatesReport {
+    metrics.sort_by_key(GateMetric::status);
+    let unverified = metrics
+        .iter()
+        .filter(|m| m.status() == GateStatus::Unverified)
+        .count();
     let passed = metrics
         .iter()
         .filter(|m| m.severity == GateSeverity::Pass)
@@ -69,7 +74,7 @@ fn gates_report(
         .count();
     let warnings = metrics
         .iter()
-        .filter(|m| m.severity == GateSeverity::Warn)
+        .filter(|m| m.status() == GateStatus::Warned)
         .count();
     let metrics = metrics
         .into_iter()
@@ -129,12 +134,15 @@ fn gates_report(
                     .unwrap_or_default(),
             };
             DeskGateMetric {
+                status: metric.status(),
                 id: muz_gates::metric_label(&metric).into_owned(),
                 target: metric.target,
                 section: metric.section,
-                passed: matches!(metric.severity, GateSeverity::Pass | GateSeverity::Info),
-                is_warning: metric.severity == GateSeverity::Warn,
-                measured: gate_value(metric.value, unit),
+                measured: if matches!(metric.detail, Some(muz_types::GateDetail::Unevaluated(_))) {
+                    "—".into()
+                } else {
+                    gate_value(metric.value, unit)
+                },
                 threshold,
                 track_id,
                 source_file: location
@@ -150,6 +158,7 @@ fn gates_report(
         passed,
         failed,
         warnings,
+        unverified,
         metrics,
     }
 }
@@ -272,7 +281,7 @@ fn daemon_non_finite_error_becomes_a_failed_gate_row() {
     assert_eq!(report.failed, 1);
     assert_eq!(report.metrics[0].id, "render.non_finite");
     assert_eq!(report.metrics[0].section.as_deref(), Some("a#1"));
-    assert!(!report.metrics[0].passed);
+    assert_eq!(report.metrics[0].status, GateStatus::Failed);
 }
 
 impl DeskState {
@@ -315,4 +324,32 @@ impl DeskState {
             |job, result| BgCompletion::GatesDone { job, result },
         );
     }
+}
+
+#[test]
+fn missing_input_does_not_read_as_a_measured_zero_or_a_pass() {
+    let ws = muz_score::compile_source_str("probe.mz", "piece probe\nform a:1\n").unwrap();
+    let mut missing = GateMetric::new("stem_null", "master", 0.0, GateSeverity::Warn);
+    missing.detail = Some(muz_types::GateDetail::Unevaluated(
+        muz_types::GateUnevaluated::NoReference,
+    ));
+    let measured = GateMetric::new("level", "master", 0.0, GateSeverity::Info);
+    let report = gates_report(
+        &ws,
+        &ensure_renderable_topology(&ws),
+        vec![measured, missing],
+        1,
+    );
+    assert_eq!(
+        (
+            report.unverified,
+            report.failed,
+            report.passed,
+            report.warnings
+        ),
+        (1, 0, 0, 0)
+    );
+    assert_eq!(report.metrics[0].status, GateStatus::Unverified);
+    assert_eq!(report.metrics[0].measured, "—");
+    assert_eq!(report.metrics[1].status, GateStatus::Measured);
 }

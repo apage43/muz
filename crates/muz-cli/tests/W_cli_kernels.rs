@@ -41,6 +41,7 @@ fn a_missing_external_asset_is_a_warning_at_the_instrument() {
         .find(|r| r["gate_id"] == "compile.W0350")
         .expect(&json.stdout);
     assert_eq!(row["severity"], "Warn");
+    assert_eq!(row["status"], "Unverified");
 }
 
 #[test]

@@ -424,19 +424,19 @@ fn measure_and_print(
         .iter()
         .zip(&gates.outcomes)
     {
-        let bound = match check.bound {
-            GateBound::Ceiling { max, .. } => format!("<= {max}"),
-            GateBound::Floor { min, .. } => format!(">= {min}"),
-            GateBound::Window { min, max } => format!("{min} .. {max}"),
-        };
+        let bound = check.bound;
+        let margin = bound.margin(outcome.metric.value);
         let verdict = if outcome.metric.severity == GateSeverity::Fail {
             "FAIL"
         } else {
             "pass"
         };
         scorecard += &format!(
-            "  {:?}  {:<42} {:>10.3}   {:<12} {verdict}\n",
-            outcome.layer, outcome.metric.gate_id, outcome.metric.value, bound
+            "  {:?}  {:<42} {:>10.3}   {:<12} margin {margin:+.3} {verdict}\n",
+            outcome.layer,
+            outcome.metric.gate_id,
+            outcome.metric.value,
+            bound.to_string()
         );
     }
     println!("{scorecard}");
@@ -444,92 +444,119 @@ fn measure_and_print(
 }
 
 fn assert_beats_legacy(name: &str, m: &StringTruthReport, legacy: FrozenLegacyBaseline) {
-    assert!(
-        m.harmonics.centroid_hz > legacy.centroid_hz * 1.8,
-        "{name} centroid {:.1} Hz must decisively beat legacy {:.1} Hz",
+    // Report all missed limits from this capture, including the stricter
+    // derived limits used to compare the current voice with the old one.
+    let above = |min| GateBound::Floor {
+        min,
+        inclusive: false,
+    };
+    let below = |max| GateBound::Ceiling {
+        max,
+        inclusive: false,
+    };
+    let mut misses = Vec::new();
+    let mut check = |label: &str, value: f64, bound: GateBound, legacy: Option<f64>| {
+        if !bound.admits(value) {
+            let reference = legacy
+                .map(|v| format!(", legacy {v:.3}"))
+                .unwrap_or_default();
+            misses.push(format!(
+                "{name} {label} = {value:.3}, required {bound:.3}, margin {:+.3}{reference}",
+                bound.margin(value)
+            ));
+        }
+    };
+    check(
+        "centroid (Hz)",
         m.harmonics.centroid_hz,
-        legacy.centroid_hz
+        above(legacy.centroid_hz * 1.8),
+        Some(legacy.centroid_hz),
     );
-    assert!(
-        m.harmonics.h1_dominance_db < legacy.h1_dominance_db - 4.0,
-        "{name} H1 dominance {:.1} dB must beat legacy {:.1} dB",
+    check(
+        "H1 dominance (dB)",
         m.harmonics.h1_dominance_db,
-        legacy.h1_dominance_db
+        below(legacy.h1_dominance_db - 4.0),
+        Some(legacy.h1_dominance_db),
     );
-    assert!(
-        m.onset.dead_time_ms < legacy.onset_dead_time_ms * 0.5,
-        "{name} onset dead time {:.1} ms must beat legacy {:.1} ms",
+    check(
+        "onset dead time (ms)",
         m.onset.dead_time_ms,
-        legacy.onset_dead_time_ms
+        below(legacy.onset_dead_time_ms * 0.5),
+        Some(legacy.onset_dead_time_ms),
     );
-    assert!(
-        m.accent.attack_peak_vs_sustain_db > legacy.accent_peak_vs_sustain_db + 5.0,
-        "{name} marcato accent {:.1} dB must beat legacy {:.1} dB",
+    check(
+        "marcato accent (dB)",
         m.accent.attack_peak_vs_sustain_db,
-        legacy.accent_peak_vs_sustain_db
+        above(legacy.accent_peak_vs_sustain_db + 5.0),
+        Some(legacy.accent_peak_vs_sustain_db),
     );
-    assert!(
-        m.slur.pitch_settle_ms < legacy.slur_pitch_settle_ms * 0.4,
-        "{name} slur settle {:.1} ms must beat legacy {:.1} ms",
+    check(
+        "slur settle (ms)",
         m.slur.pitch_settle_ms,
-        legacy.slur_pitch_settle_ms
+        below(legacy.slur_pitch_settle_ms * 0.4),
+        Some(legacy.slur_pitch_settle_ms),
     );
-    assert!(
-        m.slur.intermediate_pitch_ms < legacy.slur_intermediate_pitch_ms * 0.4,
-        "{name} slur intermediate pitch {:.1} ms must beat legacy {:.1} ms",
+    check(
+        "slur intermediate pitch (ms)",
         m.slur.intermediate_pitch_ms,
-        legacy.slur_intermediate_pitch_ms
+        below(legacy.slur_intermediate_pitch_ms * 0.4),
+        Some(legacy.slur_intermediate_pitch_ms),
     );
-    assert!(
-        m.vibrato.mean_swing_db > legacy.vibrato_mean_swing_db + 1.5,
-        "{name} vibrato shimmer {:.2} dB must beat legacy {:.2} dB",
+    check(
+        "vibrato shimmer (dB)",
         m.vibrato.mean_swing_db,
-        legacy.vibrato_mean_swing_db
+        above(legacy.vibrato_mean_swing_db + 1.5),
+        Some(legacy.vibrato_mean_swing_db),
     );
-    assert!(
-        m.vibrato.am_depth_sd_db > legacy.vibrato_am_depth_sd_db + 1.0,
-        "{name} vibrato AM diversity {:.2} dB must beat legacy {:.2} dB",
+    check(
+        "vibrato AM diversity (dB)",
         m.vibrato.am_depth_sd_db,
-        legacy.vibrato_am_depth_sd_db
+        above(legacy.vibrato_am_depth_sd_db + 1.0),
+        Some(legacy.vibrato_am_depth_sd_db),
     );
-    assert!(
-        m.sympathetic.contrast_db > legacy.sympathetic_contrast_db + 4.0,
-        "{name} sympathetic contrast {:.2} dB must beat legacy {:.2} dB",
+    check(
+        "sympathetic contrast (dB)",
         m.sympathetic.contrast_db,
-        legacy.sympathetic_contrast_db
+        above(legacy.sympathetic_contrast_db + 4.0),
+        Some(legacy.sympathetic_contrast_db),
     );
-    assert!(
-        m.width.high_correlation < legacy.width_high_correlation - 0.05,
-        "{name} stereo width corr {:.4} must beat legacy mono {:.4}",
+    check(
+        "stereo width correlation",
         m.width.high_correlation,
-        legacy.width_high_correlation
+        below(legacy.width_high_correlation - 0.05),
+        Some(legacy.width_high_correlation),
     );
-    assert!(
-        m.bow_force.centroid_ratio > legacy.bow_force_centroid_ratio + 0.25,
-        "{name} bow force brightness ratio {:.2} must beat legacy {:.2}",
+    check(
+        "bow force brightness ratio",
         m.bow_force.centroid_ratio,
-        legacy.bow_force_centroid_ratio
+        above(legacy.bow_force_centroid_ratio + 0.25),
+        Some(legacy.bow_force_centroid_ratio),
     );
-    assert!(
-        m.ponticello.f0.clarity > legacy.ponticello_clarity + 0.5
-            && m.ponticello.level_dbfs > legacy.ponticello_level_dbfs + 5.0,
-        "{name} sul ponticello (clarity {:.3}, {:.1} dBFS) must beat legacy hiss ({:.3}, {:.1} dBFS)",
+    check(
+        "ponticello clarity",
         m.ponticello.f0.clarity,
+        above(legacy.ponticello_clarity + 0.5),
+        Some(legacy.ponticello_clarity),
+    );
+    check(
+        "ponticello level (dBFS)",
         m.ponticello.level_dbfs,
-        legacy.ponticello_clarity,
-        legacy.ponticello_level_dbfs
+        above(legacy.ponticello_level_dbfs + 5.0),
+        Some(legacy.ponticello_level_dbfs),
     );
-    assert!(
-        m.alias.inharmonic_floor_db <= -70.0,
-        "{name} alias floor {:.1} dBc must pass <= -70 dBc solo-grade V0 ceiling",
+    check(
+        "alias floor (dBc)",
         m.alias.inharmonic_floor_db,
+        GateBound::at_most(-70.0),
+        None,
     );
-    assert!(
-        m.alias.inharmonic_floor_db < legacy.alias_inharmonic_floor_db - 6.0,
-        "{name} alias floor {:.1} dB must beat legacy {:.1} dB",
+    check(
+        "alias floor (dBc)",
         m.alias.inharmonic_floor_db,
-        legacy.alias_inharmonic_floor_db
+        below(legacy.alias_inharmonic_floor_db - 6.0),
+        Some(legacy.alias_inharmonic_floor_db),
     );
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
 #[test]

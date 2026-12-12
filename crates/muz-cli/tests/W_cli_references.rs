@@ -34,7 +34,7 @@ fn a_reference_is_compared_and_a_missing_one_says_how_to_give_it() {
     assert!(row("master").starts_with("| PASS |"), "{}", run.stdout);
     // No reference for the track: a warning naming the flag, with no value.
     assert!(
-        row("lead_trk").starts_with("| WARN | lead_trk | stem_null | - |"),
+        row("lead_trk").starts_with("| UNVERIFIED | lead_trk | stem_null | - |"),
         "{}",
         run.stdout
     );

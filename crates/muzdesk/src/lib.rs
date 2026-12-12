@@ -3009,6 +3009,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             passed: 2,
             failed: 1,
             warnings: 0,
+            unverified: 0,
             metrics: vec![],
         });
         base.suggest_bounce_prompt = true;
@@ -4098,13 +4099,13 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             passed: 1,
             failed: 1,
             warnings: 1,
+            unverified: 0,
             metrics: vec![
                 state::DeskGateMetric {
                     id: "range".into(),
                     target: "lead".into(),
                     section: None,
-                    passed: true,
-                    is_warning: false,
+                    status: muz_types::GateStatus::Passed,
                     measured: "C4..G5".into(),
                     threshold: "C3..C6".into(),
                     track_id: Some("lead".into()),
@@ -4115,8 +4116,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
                     id: "true_peak".into(),
                     target: "master".into(),
                     section: Some("chorus#1".into()),
-                    passed: false,
-                    is_warning: false,
+                    status: muz_types::GateStatus::Failed,
                     measured: "+0.8 dBTP".into(),
                     threshold: "< 0.0 dBTP".into(),
                     track_id: None,
@@ -4127,8 +4127,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
                     id: "lufs".into(),
                     target: "master".into(),
                     section: None,
-                    passed: false,
-                    is_warning: true,
+                    status: muz_types::GateStatus::Warned,
                     measured: "-11.4 LUFS".into(),
                     threshold: "-15.0 .. -13.0 LUFS".into(),
                     track_id: None,

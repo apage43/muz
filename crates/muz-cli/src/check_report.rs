@@ -9,7 +9,7 @@ use muz_gates::{GateUnit, StereoSignal, metric_unit};
 use muz_score::CheckAssertionResult;
 use muz_types::{
     CANONICAL_PPQ, Diagnostic, DiagnosticSeverity, GateAnalysis, GateBound, GateCompareOp,
-    GateDetail, GateMetric, GateRule, GateSeverity, GateUnevaluated, SessionTopology,
+    GateDetail, GateMetric, GateRule, GateSeverity, GateStatus, GateUnevaluated, SessionTopology,
     SourceLocation,
 };
 use std::collections::BTreeMap;
@@ -330,6 +330,9 @@ pub(crate) fn metric_report(m: &GateMetric, bounds: &RuleBounds) -> String {
         }
     };
     let mut out = format!("{level}[check:{}]: {head}", m.gate_id);
+    if m.status() == GateStatus::Unverified {
+        out.push_str(" (unverified)");
+    }
     if let Some(loc) = &m.location {
         out.push('\n');
         out.push_str(render_location(&loc.file, loc.span).trim_end());
@@ -355,12 +358,15 @@ pub(crate) fn metrics_table(
     );
     table.push_str("| Status | Target | Check | Value | Delta | Threshold |\n");
     table.push_str("| --- | --- | --- | --- | --- | --- |\n");
-    for m in metrics {
-        let badge = match m.severity {
-            GateSeverity::Pass => "PASS",
-            GateSeverity::Info => "INFO",
-            GateSeverity::Warn => "WARN",
-            GateSeverity::Fail => "FAIL",
+    let mut ordered: Vec<_> = metrics.iter().collect();
+    ordered.sort_by_key(|m| m.status());
+    for &m in &ordered {
+        let badge = match m.status() {
+            GateStatus::Passed => "PASS",
+            GateStatus::Measured => "MEASURED",
+            GateStatus::Warned => "WARN",
+            GateStatus::Unverified => "UNVERIFIED",
+            GateStatus::Failed => "FAIL",
         };
         let unit = metric_unit(m);
         let delta = m
@@ -381,7 +387,7 @@ pub(crate) fn metrics_table(
         ));
     }
     // Then why each warning or failure that carries a reason happened.
-    for m in metrics.iter().filter(|m| {
+    for m in ordered.into_iter().filter(|m| {
         matches!(m.severity, GateSeverity::Warn | GateSeverity::Fail) && m.detail.is_some()
     }) {
         table.push_str(&metric_report(m, bounds));
@@ -390,39 +396,90 @@ pub(crate) fn metrics_table(
     table.trim_end().to_owned()
 }
 
-/// Diagnostics as `--json` rows: gate `compile.<code>`, target
-/// `<file>:<line>`, failing for errors and warning otherwise. They are not
-/// part of saved baselines.
-pub(crate) fn diagnostic_metrics(diags: &[Diagnostic]) -> Vec<GateMetric> {
-    diags
-        .iter()
-        .map(|d| {
-            let (line, _, _) = source_location(&d.file, d.span.start as usize);
-            let file = Path::new(&d.file)
-                .file_name()
-                .map_or_else(|| d.file.clone(), |n| n.to_string_lossy().into_owned());
-            let severity = if d.severity == DiagnosticSeverity::Error {
-                GateSeverity::Fail
-            } else {
-                GateSeverity::Warn
-            };
-            GateMetric {
-                gate_id: format!("compile.{}", d.code),
-                target: format!("{file}:{line}"),
-                section: None,
-                value: 1.0,
-                baseline_delta: None,
-                analysis: None,
-                threshold: Some(0.0),
-                severity,
-                location: Some(SourceLocation {
-                    file: d.file.clone(),
-                    span: d.span,
-                }),
-                detail: None,
+/// Collapse only identical source pairs in the same part and section.
+/// The first event supplies the excerpt and the example note count.
+pub(crate) fn group_performance(events: &[muz_perform::PerformanceEvent]) -> Vec<Diagnostic> {
+    let mut groups = std::collections::HashMap::new();
+    let mut rendered = Vec::new();
+    for event in events {
+        let mut d = event.diagnostic.clone();
+        if let Some(previous) = &event.previous_modifier {
+            let key = (
+                &event.part,
+                &event.section,
+                previous,
+                &event.diagnostic.file,
+                d.span,
+            );
+            let (index, count) = groups.entry(key).or_insert((rendered.len(), 0usize));
+            *count += 1;
+            if *index < rendered.len() {
+                continue;
             }
-        })
-        .collect()
+            if let Some(section) = &event.section {
+                d.message.push_str(&format!(" in section `{section}`"));
+            }
+            let (line, col, _) = source_location(&previous.file, previous.span.start as usize);
+            d.message.push_str(&format!(
+                ". Previous modifier at {}:{line}:{col}",
+                previous.file
+            ));
+        }
+        rendered.push(d);
+    }
+    for (index, count) in groups.into_values() {
+        if count > 1 {
+            rendered[index].message = format!(
+                "{count} occurrences. First example: {}",
+                rendered[index].message
+            );
+        }
+    }
+    rendered
+}
+
+/// Diagnostics are report rows only. Keep one row per event with its original
+/// span, even when the text report shows one representative for a group.
+pub(crate) fn diagnostic_metric(d: &Diagnostic) -> GateMetric {
+    let (line, _, _) = source_location(&d.file, d.span.start as usize);
+    let file = Path::new(&d.file)
+        .file_name()
+        .map_or_else(|| d.file.clone(), |n| n.to_string_lossy().into_owned());
+    let severity = if d.severity == DiagnosticSeverity::Error {
+        GateSeverity::Fail
+    } else {
+        GateSeverity::Warn
+    };
+    let mut metric = GateMetric::new(
+        format!("compile.{}", d.code),
+        format!("{file}:{line}"),
+        1.0,
+        severity,
+    );
+    metric.threshold = Some(0.0);
+    metric.location = Some(SourceLocation {
+        file: d.file.clone(),
+        span: d.span,
+    });
+    metric.detail = Some(GateDetail::Diagnostic {
+        message: d.message.clone(),
+        part: None,
+        previous_modifier: None,
+        affected_notes: None,
+    });
+    metric
+}
+
+pub(crate) fn performance_metric(event: muz_perform::PerformanceEvent) -> GateMetric {
+    let mut row = diagnostic_metric(&event.diagnostic);
+    row.section = event.section;
+    row.detail = Some(GateDetail::Diagnostic {
+        message: event.diagnostic.message,
+        part: Some(event.part),
+        previous_modifier: event.previous_modifier,
+        affected_notes: event.affected_notes,
+    });
+    row
 }
 
 mod decode;
@@ -454,6 +511,7 @@ pub(crate) struct MetricRow<'a> {
     analysis: Option<&'a GateAnalysis>,
     threshold: Option<JsonNumber>,
     severity: GateSeverity,
+    status: GateStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     location: Option<&'a SourceLocation>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -484,6 +542,7 @@ impl<'a> From<&'a GateMetric> for MetricRow<'a> {
             analysis: analysis.as_ref(),
             threshold: threshold.map(JsonNumber),
             severity: *severity,
+            status: m.status(),
             location: location.as_ref(),
             detail: detail.as_ref(),
         }
@@ -583,6 +642,43 @@ fn read_wav_stereo(path: &Path, sample_rate: u32) -> Result<StereoSignal> {
 #[allow(non_snake_case)]
 mod W_cli_check_tests {
     use super::*;
+
+    #[test]
+    fn group_only_repeated_pairs_in_the_same_source_part_and_section() {
+        let ws = muz_score::compile_source_str(
+            "v.mz",
+            r#"
+piece example
+form a:1 b:1
+part lead : Poly with vibrato(rate = 5Hz, depth = 20c), vibrato(rate = 6Hz, depth = 30c)
+part lead in a : Poly { score { | c4:w | } }
+part lead in b : Poly { score { | d4:w | } }
+"#,
+        )
+        .unwrap();
+        let mut events = muz_perform::performance_events(&ws);
+        assert_eq!(events.len(), 2);
+        let repeated = || muz_perform::performance_events(&ws).remove(0);
+        events.push(repeated());
+        let mut part = repeated();
+        part.part = "other".into();
+        events.push(part);
+        let mut other = repeated();
+        other.previous_modifier.as_mut().unwrap().span.start += 1;
+        events.push(other);
+        let mut source = repeated();
+        source.diagnostic.file = "other.mz".into();
+        events.push(source);
+        let shown = group_performance(&events);
+        assert_eq!(shown.len(), 5);
+        assert!(shown[0].message.contains("2 occurrences"));
+        assert!(shown[0].message.contains("a#1"));
+        assert!(shown[1].message.contains("b#1"));
+        let rows: Vec<_> = events.into_iter().map(performance_metric).collect();
+        let text = metrics_json_string(&rows).unwrap();
+        assert_eq!(metrics_from_json(&text).unwrap(), rows);
+        assert_eq!(text.matches("compile.W0370").count(), 6);
+    }
 
     #[test]
     fn non_finite_numbers_survive_a_json_round_trip() {

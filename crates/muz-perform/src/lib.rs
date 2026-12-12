@@ -332,6 +332,22 @@ fn past_end(tones: &[PerformedTone], spine: &FormSpine) -> Option<PerformWarning
 /// warning about one note otherwise points at the part name of the declaration that wrote
 /// it. Anything with no source position points at the target file with an empty span.
 pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_types::Diagnostic> {
+    performance_events(ws)
+        .into_iter()
+        .map(|e| e.diagnostic)
+        .collect()
+}
+
+/// An individual diagnostic with its musical context, before display grouping.
+pub struct PerformanceEvent {
+    pub diagnostic: muz_types::Diagnostic,
+    pub part: String,
+    pub section: Option<String>,
+    pub previous_modifier: Option<muz_types::SourceLocation>,
+    pub affected_notes: Option<usize>,
+}
+
+pub fn performance_events(ws: &muz_score::CompiledWorkspace) -> Vec<PerformanceEvent> {
     use muz_types::{ByteSpan, DiagCode, Diagnostic, DiagnosticSeverity};
     let target = ws.target_path.display().to_string();
     let diagnostic = |code: DiagCode,
@@ -339,12 +355,18 @@ pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_typ
                       (file, span): (String, ByteSpan),
                       part_id: &str,
                       message: String| {
-        Diagnostic {
-            code: code.to_owned(),
-            severity,
-            file,
-            span,
-            message: format!("part `{part_id}`: {message}"),
+        PerformanceEvent {
+            part: part_id.to_owned(),
+            section: None,
+            previous_modifier: None,
+            affected_notes: None,
+            diagnostic: Diagnostic {
+                code: code.to_owned(),
+                severity,
+                file,
+                span,
+                message: format!("part `{part_id}`: {message}"),
+            },
         }
     };
     let mut out = Vec::new();
@@ -375,13 +397,31 @@ pub fn performance_diagnostics(ws: &muz_score::CompiledWorkspace) -> Vec<muz_typ
                     let at = perf
                         .and_then(|p| warning_source(w, p))
                         .unwrap_or_else(|| (target.clone(), ByteSpan::default()));
-                    diagnostic(
+                    let mut event = diagnostic(
                         w.code(),
                         DiagnosticSeverity::Warning,
                         at,
                         part_id,
                         w.to_string(),
-                    )
+                    );
+                    if let PerformWarning::StackedVibrato {
+                        section,
+                        previous,
+                        count,
+                        ..
+                    } = w.cause()
+                    {
+                        event.section = section.clone();
+                        event.affected_notes = Some(*count);
+                        event.previous_modifier = previous.and_then(|(scope, item)| {
+                            let clause = perf?.scopes.get(scope)?;
+                            Some(muz_types::SourceLocation {
+                                file: clause.file.clone(),
+                                span: *clause.item_spans.get(item)?,
+                            })
+                        });
+                    }
+                    event
                 })),
                 Err(e) => {
                     let at = perf

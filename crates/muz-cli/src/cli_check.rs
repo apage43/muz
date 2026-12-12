@@ -20,7 +20,9 @@ use muz_render::{
     VocalFallback, VocalPolicy, acoustic_bus_targets, ensure_renderable_topology,
 };
 use muz_score::CompiledWorkspace;
-use muz_types::{Diagnostic, DiagnosticSeverity, GateMetric, GateSeverity, SessionTopology};
+use muz_types::{
+    Diagnostic, DiagnosticSeverity, GateMetric, GateSeverity, GateStatus, SessionTopology,
+};
 use muz_workspace::{DaemonChoice, DaemonMode, Session};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -119,24 +121,25 @@ pub fn run_check(path: &Path) -> Result<String> {
 /// Runs `mz check` on `path`: the report, and whether a check failed.
 pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(String, bool)> {
     let run_audio = opts.runs_audio();
-    // Warnings are printed once: in the report (or as `--json` rows) for a
-    // static check, on stderr beside an acoustic report table.
-    let warnings_to_stderr = run_audio && !opts.json;
     let mut daemon = attach_check_daemon(opts, path, run_audio)?;
-    let ws = compile_workspace(path, warnings_to_stderr)?;
-    let perform_warnings = performance_warnings(&ws, warnings_to_stderr)?;
-    let mut compile_warnings: Vec<Diagnostic> = ws
-        .warnings
-        .iter()
-        .cloned()
-        .chain(perform_warnings)
-        .collect();
+    let ws = compile_workspace(path, false)?;
+    let events = performance_warnings(&ws)?;
+    let mut compile_warnings = ws.warnings.clone();
+    if !opts.json {
+        compile_warnings.extend(check_report::group_performance(&events));
+    }
     let topo = ensure_renderable_topology(&ws);
     let mut metrics = static_check_metrics(&ws, &topo)?;
     let references = check_report::load_references(&opts.references, &topo, DEFAULT_SAMPLE_RATE)?;
 
     if !run_audio {
+        if opts.json {
+            metrics.extend(events.into_iter().map(check_report::performance_metric));
+        }
         return static_report(&ws, &topo, metrics, &mut compile_warnings, opts.json);
+    }
+    if !opts.json && !compile_warnings.is_empty() {
+        eprintln!("{}", render_diagnostics(&compile_warnings));
     }
 
     let (topo, section) =
@@ -147,7 +150,8 @@ pub fn run_check_with_options(path: &Path, opts: &CheckOptions<'_>) -> Result<(S
     }
     let failed = comparison.is_err() || metrics.iter().any(|m| m.severity == GateSeverity::Fail);
     if opts.json {
-        metrics.extend(check_report::diagnostic_metrics(&compile_warnings));
+        metrics.extend(compile_warnings.iter().map(check_report::diagnostic_metric));
+        metrics.extend(events.into_iter().map(check_report::performance_metric));
         return Ok((check_report::metrics_json_string(&metrics)?, failed));
     }
     let bounds = check_report::RuleBounds::of(&topo);
@@ -171,21 +175,14 @@ fn attach_check_daemon(
     }
 }
 
-/// What performing the parts refuses or changes unasked is reported like a
-/// compile diagnostic: errors stop the check, warnings join the report (and
-/// are printed now when `warnings_to_stderr`).
-fn performance_warnings(
-    ws: &CompiledWorkspace,
-    warnings_to_stderr: bool,
-) -> Result<Vec<Diagnostic>> {
-    let (errors, warnings): (Vec<Diagnostic>, Vec<Diagnostic>) =
-        muz_perform::performance_diagnostics(ws)
-            .into_iter()
-            .partition(|d| d.severity == DiagnosticSeverity::Error);
-    if warnings_to_stderr && !warnings.is_empty() {
-        eprintln!("{}", render_diagnostics(&warnings));
-    }
+/// Performance errors stop the check. Keep the original warning events until
+/// the caller has chosen text or JSON.
+fn performance_warnings(ws: &CompiledWorkspace) -> Result<Vec<muz_perform::PerformanceEvent>> {
+    let (errors, warnings): (Vec<_>, Vec<_>) = muz_perform::performance_events(ws)
+        .into_iter()
+        .partition(|e| e.diagnostic.severity == DiagnosticSeverity::Error);
     if !errors.is_empty() {
+        let errors: Vec<_> = errors.into_iter().map(|e| e.diagnostic).collect();
         eprintln!("{}", render_diagnostics(&errors));
         return Err(compile_failed(format!(
             "performance failed with {} diagnostic(s)",
@@ -215,26 +212,36 @@ fn static_report(
     let failed =
         !kernel_errors.is_empty() || metrics.iter().any(|m| m.severity == GateSeverity::Fail);
     if json {
-        metrics.extend(check_report::diagnostic_metrics(compile_warnings));
-        metrics.extend(check_report::diagnostic_metrics(&kernel_errors));
+        metrics.extend(
+            compile_warnings
+                .iter()
+                .chain(&kernel_errors)
+                .map(check_report::diagnostic_metric),
+        );
         return Ok((check_report::metrics_json_string(&metrics)?, failed));
     }
     let mut lines = Vec::new();
-    let diagnostics: Vec<Diagnostic> = compile_warnings
-        .iter()
-        .chain(&kernel_errors)
-        .cloned()
-        .collect();
-    if !diagnostics.is_empty() {
-        lines.push(render_diagnostics(&diagnostics));
-    }
-    // Warnings first, then failures, each once.
     let bounds = check_report::RuleBounds::of(topo);
-    for severity in [GateSeverity::Warn, GateSeverity::Fail] {
+    let (missing, warnings): (Vec<_>, Vec<_>) = compile_warnings
+        .drain(..)
+        .partition(|d| d.code == crate::cli_kernels::MISSING_ASSET_CODE);
+    for (status, mut diagnostics) in [
+        (GateStatus::Failed, kernel_errors),
+        (GateStatus::Unverified, missing),
+        (GateStatus::Warned, warnings),
+    ] {
+        if !diagnostics.is_empty() {
+            if status == GateStatus::Unverified {
+                for d in &mut diagnostics {
+                    d.message.push_str(" (unverified)");
+                }
+            }
+            lines.push(render_diagnostics(&diagnostics));
+        }
         lines.extend(
             metrics
                 .iter()
-                .filter(|m| m.severity == severity)
+                .filter(|m| m.status() == status)
                 .map(|m| check_report::metric_report(m, &bounds)),
         );
     }

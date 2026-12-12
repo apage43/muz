@@ -106,16 +106,14 @@ fn gates_evaluate_score_and_audio_and_drop_an_old_generation() {
     let peak = report
         .metrics
         .iter()
-        .find(|row| row.id == "true_peak")
+        .find(|row| row.id == "true_peak" && row.section.is_none())
         .unwrap();
     assert!(peak.measured.ends_with(" dBTP"));
     assert_eq!(peak.source_line, Some(22));
-    assert!(
-        report
-            .metrics
-            .iter()
-            .any(|metric| metric.section.as_deref() == Some("main#1") && !metric.passed)
-    );
+    let failure = &report.metrics[0];
+    assert_eq!(failure.status, muz_types::GateStatus::Failed);
+    assert_eq!(failure.section.as_deref(), Some("main#1"));
+    assert_eq!(failure.source_line, Some(23));
     let range = report.metrics.iter().find(|row| row.id == "range").unwrap();
     assert_eq!(range.track_id.as_deref(), Some("lead"));
 

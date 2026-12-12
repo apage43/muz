@@ -115,10 +115,11 @@ pub(crate) fn render_error(error: RenderError) -> anyhow::Error {
 /// changes unasked: a note clamped at the start, a stolen voice, notes that
 /// start after the render ends. Performance errors fail the render itself.
 pub(crate) fn emit_performance_warnings(ws: &CompiledWorkspace) {
-    let warnings: Vec<_> = muz_perform::performance_diagnostics(ws)
+    let events: Vec<_> = muz_perform::performance_events(ws)
         .into_iter()
-        .filter(|d| d.severity == DiagnosticSeverity::Warning)
+        .filter(|e| e.diagnostic.severity == DiagnosticSeverity::Warning)
         .collect();
+    let warnings = crate::check_report::group_performance(&events);
     if !warnings.is_empty() {
         eprintln!("{}", render_diagnostics(&warnings));
     }

@@ -1120,6 +1120,12 @@ mod schema {
             comparison: Option<GateComparison>,
         },
         Unevaluated(GateUnevaluated),
+        Diagnostic {
+            message: String,
+            part: Option<String>,
+            previous_modifier: Option<SourceLocation>,
+            affected_notes: Option<usize>,
+        },
         /// The first offending notes of a static rule, in score order.
         Notes(Vec<GateNote>),
     }
@@ -1161,7 +1167,33 @@ mod schema {
         pub detail: Option<GateDetail>,
     }
 
+    /// Report order. Severity controls the exit code, while this distinguishes
+    /// a check that lacked inputs from one that ran and raised a warning.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+    pub enum GateStatus {
+        Failed,
+        Unverified,
+        Warned,
+        Passed,
+        Measured,
+    }
+
     impl GateMetric {
+        pub fn status(&self) -> GateStatus {
+            match self.severity {
+                GateSeverity::Fail => GateStatus::Failed,
+                GateSeverity::Warn
+                    if matches!(self.detail, Some(GateDetail::Unevaluated(_)))
+                        || self.gate_id == "compile.W0350" =>
+                {
+                    GateStatus::Unverified
+                }
+                GateSeverity::Warn => GateStatus::Warned,
+                GateSeverity::Pass => GateStatus::Passed,
+                GateSeverity::Info => GateStatus::Measured,
+            }
+        }
+
         /// A metric with no section, baseline delta, threshold, location or detail.
         pub fn new(
             gate_id: impl Into<String>,
@@ -1552,6 +1584,26 @@ mod schema {
         Ceiling { max: f64, inclusive: bool },
         Floor { min: f64, inclusive: bool },
         Window { min: f64, max: f64 },
+    }
+
+    impl std::fmt::Display for GateBound {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Ceiling { max, inclusive } => {
+                    f.write_str(if *inclusive { "<= " } else { "< " })?;
+                    max.fmt(f)
+                }
+                Self::Floor { min, inclusive } => {
+                    f.write_str(if *inclusive { ">= " } else { "> " })?;
+                    min.fmt(f)
+                }
+                Self::Window { min, max } => {
+                    min.fmt(f)?;
+                    f.write_str(" .. ")?;
+                    max.fmt(f)
+                }
+            }
+        }
     }
 
     impl GateBound {

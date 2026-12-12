@@ -1412,8 +1412,22 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                 theme::bad(),
                 theme::bad_fill(),
                 format!(
-                    "{} passed, {} failed, {} warnings — click to inspect gates",
-                    report.passed, report.failed, report.warnings
+                    "{} passed, {} failed, {} unverified, {} warnings — click to inspect gates",
+                    report.passed, report.failed, report.unverified, report.warnings
+                ),
+            )
+        } else if report.unverified > 0 {
+            (
+                if narrow {
+                    format!("Gates ?{}", report.unverified)
+                } else {
+                    format!("Gates: {} unverified", report.unverified)
+                },
+                theme::warn(),
+                theme::warn_fill(),
+                format!(
+                    "{} checks lack inputs. Click to inspect gates",
+                    report.unverified
                 ),
             )
         } else if report.warnings > 0 {
@@ -1966,6 +1980,13 @@ fn diagnostics_popover(s: &DeskState, l: &DeskLayout) -> El {
                             theme::bad(),
                         )
                     }))
+                    .children((report.unverified > 0).then(|| {
+                        tag(
+                            format!("{} unverified", report.unverified),
+                            theme::warn_fill(),
+                            theme::warn(),
+                        )
+                    }))
                     .children((report.warnings > 0).then(|| {
                         tag(
                             format!("{} warnings", report.warnings),
@@ -2023,12 +2044,29 @@ fn diagnostics_popover(s: &DeskState, l: &DeskLayout) -> El {
                 }
                 Some(report) => {
                     for (mi, metric) in report.metrics.iter().enumerate() {
-                        let (badge_lbl, badge_bg, badge_fg, border_col) = if metric.passed {
-                            ("Pass", theme::ok_fill(), theme::ok(), theme::line())
-                        } else if metric.is_warning {
-                            ("Warn", theme::warn_fill(), theme::warn(), theme::warn())
-                        } else {
-                            ("Fail", theme::bad_fill(), theme::bad(), theme::bad())
+                        use muz_types::GateStatus;
+                        let (badge_lbl, badge_bg, badge_fg, border_col) = match metric.status {
+                            GateStatus::Passed => {
+                                ("Pass", theme::ok_fill(), theme::ok(), theme::line())
+                            }
+                            GateStatus::Warned => {
+                                ("Warn", theme::warn_fill(), theme::warn(), theme::warn())
+                            }
+                            GateStatus::Unverified => (
+                                "Unverified",
+                                theme::warn_fill(),
+                                theme::warn(),
+                                theme::warn(),
+                            ),
+                            GateStatus::Measured => (
+                                "Measured",
+                                theme::accent_fill(),
+                                theme::accent(),
+                                theme::line(),
+                            ),
+                            GateStatus::Failed => {
+                                ("Fail", theme::bad_fill(), theme::bad(), theme::bad())
+                            }
                         };
                         let target_lbl = match &metric.section {
                             Some(sec) => format!("{} · {}", metric.target, sec),

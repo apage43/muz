@@ -14,7 +14,7 @@ use muz_kernels::string_instrument::{
     Diagnostics, MusicalIntent, PlayerConfig, PlayerInstrument, QualityTier, StringFamily,
     Technique,
 };
-use muz_types::{GateBound, GateSeverity};
+use muz_types::GateSeverity;
 
 const SR: u32 = 48_000;
 /// The battery's renders come in blocks of this many frames.
@@ -226,19 +226,19 @@ fn score_of(target: &str, solo: &SoloString, battery: StringBattery) -> Scored {
         .iter()
         .zip(&gates.outcomes)
     {
-        let bound = match check.bound {
-            GateBound::Ceiling { max, .. } => format!("<= {max}"),
-            GateBound::Floor { min, .. } => format!(">= {min}"),
-            GateBound::Window { min, max } => format!("{min} .. {max}"),
-        };
+        let bound = check.bound;
+        let margin = bound.margin(outcome.metric.value);
         let verdict = if outcome.metric.severity == GateSeverity::Fail {
             "FAIL"
         } else {
             "pass"
         };
         scorecard += &format!(
-            "  {:?}  {:<42} {:>10.3}   {:<12} {verdict}\n",
-            outcome.layer, outcome.metric.gate_id, outcome.metric.value, bound
+            "  {:?}  {:<42} {:>10.3}   {:<12} margin {margin:+.3} {verdict}\n",
+            outcome.layer,
+            outcome.metric.gate_id,
+            outcome.metric.value,
+            bound.to_string()
         );
     }
     let m = &measured;
@@ -269,12 +269,27 @@ fn score_of(target: &str, solo: &SoloString, battery: StringBattery) -> Scored {
     Scored { gates, scorecard }
 }
 
-fn assert_solo_grade(target: &str, gates: &StringGateReport) {
-    let failed: Vec<String> = gates
-        .failed()
+fn misses(gates: &StringGateReport) -> Vec<String> {
+    StringGateSuite::solo_grade()
+        .checks
         .iter()
-        .map(|metric| format!("{} = {:.3}", metric.gate_id, metric.value))
-        .collect();
+        .zip(&gates.outcomes)
+        .filter(|(_, outcome)| outcome.metric.severity == GateSeverity::Fail)
+        .map(|(check, outcome)| {
+            let m = &outcome.metric;
+            format!(
+                "{} = {:.3}, required {}, margin {:+.3}",
+                m.gate_id,
+                m.value,
+                check.bound,
+                check.bound.margin(m.value)
+            )
+        })
+        .collect()
+}
+
+fn assert_solo_grade(target: &str, gates: &StringGateReport) {
+    let failed = misses(gates);
     assert_eq!(gates.outcomes.len(), 27);
     assert!(
         gates.all_solo_targets_passed(),
@@ -365,18 +380,7 @@ fn drawn_instruments_stay_solo_grade(
             &solo,
             battery(family),
         );
-        let missed: Vec<String> = scored
-            .gates
-            .failed()
-            .iter()
-            .map(|m| {
-                format!(
-                    "{} = {:.3}",
-                    m.gate_id.trim_start_matches("strings."),
-                    m.value
-                )
-            })
-            .collect();
+        let missed = misses(&scored.gates);
         let count = scored.gates.outcomes.len();
         println!(
             "{family:?} instrument {instrument_seed}: {} of {count} {missed:?}",
@@ -390,8 +394,16 @@ fn drawn_instruments_stay_solo_grade(
     println!(
         "{family:?}: {sound} of {DRAWN} instruments within {NEAR_MISSES} checks of all 27, {flawless} pass all, {first} of the first {FIRST}"
     );
-    assert!(sound >= mostly_sound, "{family:?}: {passed:?}");
-    assert!(first >= flawless_of_first, "{family:?}: {passed:?}");
+    assert!(
+        sound >= mostly_sound,
+        "{family:?} sound = {sound}, required >= {mostly_sound}, margin {:+}. Scores {passed:?}",
+        sound as i32 - mostly_sound as i32
+    );
+    assert!(
+        first >= flawless_of_first,
+        "{family:?} first = {first}, required >= {flawless_of_first}, margin {:+}. Scores {passed:?}",
+        first as i32 - flawless_of_first as i32
+    );
 }
 
 #[test]

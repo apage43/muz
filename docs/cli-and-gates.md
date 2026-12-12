@@ -132,7 +132,11 @@ An external vocal backend renders a track one phrase at a time at 48 kHz. A phra
 
 - **Static `mz check <path>`** compiles the piece, lowers performed tones, verifies devices/patches, and runs static rules without rendering audio. On a desktop machine, the shipped examples check well under a second.
 - **Warnings:** Compile, performance, and device warnings (`W0301` bar-length mismatch, `W0302` lyric/note count mismatch, `W0350` missing external asset or plugin, `W0351` ignored expression lane, `W0352` keyswitch selecting nothing, `W0353` unanswered keys, `W0357` notes past explicit tail, `W0358` note clamped at start, `W0359` voice stolen, etc.) print as diagnostics and do not fail a command on their own. `mz check --json` lists compile/perform/device warnings as `compile.<code>` rows.
-- **Acoustic `mz check --audio <path>`** renders the piece (or `--section <sec#k>`, always exact—never `--preview`), evaluates both static and acoustic checks, and appends master `telemetry.*` `INFO` rows.
+- **Acoustic `mz check --audio <path>`** renders the piece (or `--section <sec#k>`, always exact—never `--preview`), evaluates both static and acoustic checks, and appends master `telemetry.*` measurements.
+
+Read the report from the top. Failures come first, followed by unverified checks and warnings. An unverified check lacks an input, such as an installed sampler or a reference recording. A dash takes the place of the missing value. A measured row shows a value with no pass condition. Desk uses the same distinctions.
+
+In JSON, `status` is one of `Failed`, `Unverified`, `Warned`, `Passed` or `Measured`. The `severity` field still determines the exit code. When two vibrato modifiers overlap, the text report groups repeated occurrences by part, section and the source locations of both modifiers. It shows a count and the first example. JSON keeps every occurrence, with the earlier modifier and affected note count under `detail.Diagnostic`.
 
 ### Compare two renders
 
