@@ -177,11 +177,17 @@ fn session(size: &str, large: bool) -> Result<()> {
         println!("after {stage} short={periods} missing={missing}");
     };
     counts("reload");
+    // A slow reload can leave the old playhead inside the target beat.
+    // Wait for the worker to publish the seek before reading its progress.
+    let fence = tel.completed.load(Ordering::Acquire) + 1;
     engine.send(EngineCmd::SeekTick(tick(6)));
+    engine.send(EngineCmd::Fence(fence));
     let seek = until(|| {
-        engine.telemetry().current_tick > tick(6).0
-            && engine.telemetry().current_tick < tick(7).0
-            && !engine.is_catching_up()
+        if tel.completed.load(Ordering::Acquire) < fence {
+            return false;
+        }
+        let current = engine.telemetry().current_tick;
+        current > tick(6).0 && current < tick(7).0 && !engine.is_catching_up()
     });
     counts("seek");
     wait(1000);
