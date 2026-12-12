@@ -3896,7 +3896,7 @@ impl Evaluator {
                     let mut custom_id = None;
                     for (k, v) in named {
                         self.apply_device_kv(
-                            &d.spec,
+                            &mut d.spec,
                             &k,
                             &v,
                             &mut d.param_values,
@@ -6152,7 +6152,7 @@ impl Evaluator {
         pos: Vec<Value>,
         named: BTreeMap<String, Value>,
     ) -> Result<DeviceVal, String> {
-        let Some(spec) = self.builtins.get(type_id).cloned() else {
+        let Some(mut spec) = self.builtins.get(type_id).cloned() else {
             let candidates = self.device_candidates(type_id);
             return self.fail(EvalErrorKind::UnknownDevice {
                 type_id: type_id.to_owned(),
@@ -6212,7 +6212,7 @@ impl Evaluator {
                 Value::Record(rec) => {
                     for (k, rv) in rec.iter() {
                         self.apply_device_kv(
-                            &spec,
+                            &mut spec,
                             k,
                             rv,
                             &mut param_values,
@@ -6253,7 +6253,9 @@ impl Evaluator {
                         p
                     };
                     let (idx, written) = (p.index, p.id.clone());
-                    if let Some(f) = self.device_param(&spec, p, &written, &other)? {
+                    self.bind_time_unit(&mut spec, idx, &other);
+                    let param = spec.params.iter().find(|p| p.index == idx).unwrap();
+                    if let Some(f) = self.device_param(&spec, param, &written, &other)? {
                         set_param(&mut param_values, idx, f);
                     }
                     positional.push(idx);
@@ -6270,7 +6272,7 @@ impl Evaluator {
                 });
             }
             self.apply_device_kv(
-                &spec,
+                &mut spec,
                 &k,
                 &v,
                 &mut param_values,
@@ -6305,6 +6307,36 @@ impl Evaluator {
             kit_pads: None,
             vocal_opts: vocal_opts.filter(|o| !o.is_empty()),
         })
+    }
+
+    /// The source selects the clock for a tempo-aware slot. Keep the
+    /// catalogue immutable so two instances can choose different clocks.
+    /// The initial tempo only scales knob bounds and the reset value.
+    fn bind_time_unit(&self, spec: &mut DeviceSpec, index: ParamIdx, value: &Value) {
+        use muz_types::{ParamUnit, TimePolicy};
+        let Some(slot) = spec
+            .params
+            .iter_mut()
+            .find(|p| p.index == index && p.domain.time == TimePolicy::Tempo)
+        else {
+            return;
+        };
+        let Value::Num { dim, .. } = value else {
+            return;
+        };
+        let Some(base) = self
+            .builtins
+            .get(&spec.type_id)
+            .and_then(|s| s.params.iter().find(|p| p.index == index))
+        else {
+            return;
+        };
+        *slot = if units::canonical(*dim) == Some(ParamUnit::Ticks) {
+            base.in_beats((self.current_bpm() / 60.) as f32)
+                .expect("finite tempo and synced control")
+        } else {
+            base.clone()
+        };
     }
 
     /// The engine value of parameter `param` of `spec` set to `value` (written
@@ -6348,21 +6380,22 @@ impl Evaluator {
                 });
             }
             Value::Bool(b) if unit == units::ParamUnit::Scalar => f64::from(u8::from(*b)),
-            Value::Num { value, dim } => match param.domain.to_storage(
-                *value,
-                units::canonical(*dim),
-                Some(self.current_bpm()),
-            ) {
-                Some(native) => native,
-                None => {
-                    return self.fail(EvalErrorKind::ArgumentUnit {
-                        callee: callee.clone(),
-                        name: written.to_owned(),
-                        expected: unit.expected(),
-                        found: dim.label(),
-                    });
+            Value::Num { value, dim } => {
+                match param
+                    .domain
+                    .to_storage(*value, units::canonical(*dim), None)
+                {
+                    Some(native) => native,
+                    None => {
+                        return self.fail(EvalErrorKind::ArgumentUnit {
+                            callee: callee.clone(),
+                            name: written.to_owned(),
+                            expected: unit.expected(),
+                            found: dim.label(),
+                        });
+                    }
                 }
-            },
+            }
             other => {
                 return self.fail(EvalErrorKind::ArgumentType {
                     callee: callee.clone(),
@@ -6553,7 +6586,7 @@ impl Evaluator {
     #[allow(clippy::too_many_arguments)]
     fn apply_device_kv(
         &mut self,
-        spec: &DeviceSpec,
+        spec: &mut DeviceSpec,
         k: &str,
         v: &Value,
         param_values: &mut Vec<(ParamIdx, f32)>,
@@ -6705,6 +6738,7 @@ impl Evaluator {
             },
             other => {
                 if let Some(pidx) = resolve_param_idx(spec, other) {
+                    self.bind_time_unit(spec, pidx, v);
                     let param = spec
                         .params
                         .iter()

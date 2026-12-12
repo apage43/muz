@@ -81,3 +81,32 @@ fn a_patch_state_without_a_parameter_schema_is_refused() {
         })
     );
 }
+
+#[test]
+fn beat_bindings_survive_device_state_and_only_change_the_time_control() {
+    let ws = compile(
+        "piece timed\ntempo 137bpm\nform a:1\npart p = note(C4, 1beats)\ntrack t = p -> synth.studio() -> [fx.delay(time = 1beats), fx.stutter(slice = 0.5beats)] -> master\n",
+    );
+    let mut count = 0;
+    for dev in &ws.topology.devices {
+        if !matches!(dev.spec.type_id.as_str(), "fx.delay" | "fx.stutter") {
+            continue;
+        }
+        count += 1;
+        let state = DeviceState::from_instance(dev);
+        assert_eq!(state.param_specs.len(), 1);
+        let mut loaded = DeviceState::from_chunk(&state.to_chunk().unwrap()).unwrap();
+        let mut target = dev.clone();
+        target.spec = builtin_device_spec(&state.type_id).unwrap();
+        loaded.apply_to_instance(&mut target).unwrap();
+        assert_eq!(target.spec, dev.spec);
+        assert_eq!(loaded.host_spec(false), dev.spec);
+        assert_eq!(target.param_values, dev.param_values);
+        loaded.param_specs[0].id.push_str("_edited");
+        assert!(matches!(
+            loaded.validate(),
+            Err(DeviceStateError::BuiltinParamSpecs { .. })
+        ));
+    }
+    assert_eq!(count, 2);
+}

@@ -67,8 +67,16 @@ fn device_parameters_read_units_and_plain_numbers_in_their_native_unit() {
         8.0
     );
     assert_eq!(code("let d = fx.morph_filter(drive = 50%)"), "E0346");
-    // A tempo-synced delay time may be written in beats (120 bpm: 0.25 s).
-    assert_eq!(param("let d = fx.delay(time = 0.5beats)", "time_s"), 0.25);
+    // A tempo-synced delay stores a beat count, including after a wrapper edit.
+    assert_eq!(param("let d = fx.delay(time = 0.5beats)", "time_s"), 0.5);
+    assert_eq!(
+        param("let d = fx.delay(1beats).with(time = 500ms)", "time_s"),
+        0.5
+    );
+    assert_eq!(
+        param("let d = fx.delay(0.5s).with(time = 1beats)", "time_s"),
+        1.0
+    );
     assert_eq!(code("let d = fx.delay(time = 200Hz)"), "E0346");
 }
 

@@ -69,7 +69,8 @@ impl ParamUnit {
 pub enum TimePolicy {
     #[default]
     Absolute,
-    /// Convert score time to seconds at the tempo of the binding.
+    /// The instance chooses seconds or beats. Only a beat slot follows
+    /// the song clock. Automation and snapshots keep the chosen unit.
     Tempo,
 }
 
@@ -134,7 +135,10 @@ impl ParamDomain {
         let Some(written) = written else {
             return Some(value);
         };
-        if self.time == TimePolicy::Tempo && written.canonical() == ParamUnit::Ticks {
+        if self.time == TimePolicy::Tempo
+            && self.storage == ParamUnit::Seconds
+            && written.canonical() == ParamUnit::Ticks
+        {
             let tempo = bpm.filter(|t| t.is_finite() && *t > 0.0)?;
             return Some(written.convert_to(value, ParamUnit::Beats)? * 60.0 / tempo);
         }
@@ -150,7 +154,10 @@ impl ParamDomain {
         let Some(written) = written else {
             return Some(value);
         };
-        if self.time == TimePolicy::Tempo && written.canonical() == ParamUnit::Ticks {
+        if self.time == TimePolicy::Tempo
+            && self.storage == ParamUnit::Seconds
+            && written.canonical() == ParamUnit::Ticks
+        {
             let tempo = bpm.filter(|t| t.is_finite() && *t > 0.0)?;
             return ParamUnit::Beats.convert_to(value * tempo / 60.0, written);
         }
@@ -237,5 +244,31 @@ impl ParamLabels {
             .iter()
             .find(|(_, i)| *i == index)
             .map(|(n, _)| *n)
+    }
+}
+
+/// Convert a catalogue time control's range and reset value to the
+/// instance's beat scale. The runtime clock supplies the actual duration.
+impl crate::ParamSpec {
+    pub fn in_beats(&self, beats_per_second: f32) -> Option<Self> {
+        if self.domain.time != TimePolicy::Tempo
+            || self.domain.storage != ParamUnit::Seconds
+            || !beats_per_second.is_finite()
+            || beats_per_second <= 0.
+        {
+            return None;
+        }
+        let mut slot = self.clone();
+        slot.domain.storage = ParamUnit::Beats;
+        slot.domain.display = ParamUnit::Beats;
+        slot.default_value *= beats_per_second;
+        if let crate::ParamScale::Linear { min, max } = &mut slot.scale {
+            *min *= beats_per_second;
+            *max *= beats_per_second;
+            if !max.is_finite() || !min.is_finite() {
+                return None;
+            }
+        }
+        Some(slot)
     }
 }

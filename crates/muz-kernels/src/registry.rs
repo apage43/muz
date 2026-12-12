@@ -591,11 +591,10 @@ fn build_kernel(
                 device,
                 instance,
             ),
-            "fx.delay" => Box::new(make_unit::<StereoDelay>(
-                id,
-                sample_rate,
-                values(device, instance),
-            )),
+            "fx.delay" => Box::new(
+                make_unit::<StereoDelay>(id, sample_rate, values(device, instance))
+                    .with_timing(engine::BeatTime::bind(&instance.spec, clock)),
+            ),
             "fx.reverb" => Box::new(make_unit::<physical::Reverb>(
                 id,
                 sample_rate,
@@ -663,11 +662,17 @@ fn build_kernel(
                 let notes = k.unanswered_notes();
                 return Ok((Box::new(k), Some(notes)));
             }
-            _ => creative_fx::create(type_id, id, sample_rate, values(device, instance))
-                .ok_or_else(|| KernelError::UnknownDevice {
-                    path: instance.path.clone(),
-                    type_id: type_id.into(),
-                })?,
+            _ => creative_fx::create(
+                type_id,
+                id,
+                sample_rate,
+                values(device, instance),
+                engine::BeatTime::bind(&instance.spec, clock),
+            )
+            .ok_or_else(|| KernelError::UnknownDevice {
+                path: instance.path.clone(),
+                type_id: type_id.into(),
+            })?,
         },
         None,
     ))

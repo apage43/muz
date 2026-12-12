@@ -76,8 +76,7 @@ pub enum DeviceStateError {
     MissingParamSpec {
         index: u16,
     },
-    /// A built-in device type carries its own parameter schemas; the
-    /// catalogue's are its schema.
+    /// A built-in schema differs from the catalogue beyond a beat binding.
     BuiltinParamSpecs {
         type_id: String,
     },
@@ -154,7 +153,7 @@ pub struct DeviceState {
     pub asset_path: Option<String>,
     /// The parameter schemas (scale, automatable, default) of a device type
     /// outside the built-in catalogue, such as a patch, which `Muz2.clap`
-    /// cannot look up; empty for a built-in type.
+    /// cannot look up. A built-in carries only its beat-bound controls.
     pub param_specs: Vec<ParamSpec>,
 }
 
@@ -195,7 +194,16 @@ impl DeviceState {
             patch: instance.patch.clone(),
             asset_path: instance.asset_path.clone(),
             param_specs: if muz_types::builtin_device_spec(&instance.spec.type_id).is_some() {
-                Vec::new()
+                instance
+                    .spec
+                    .params
+                    .iter()
+                    .filter(|p| {
+                        p.domain.time == muz_types::TimePolicy::Tempo
+                            && p.domain.storage == muz_types::ParamUnit::Beats
+                    })
+                    .cloned()
+                    .collect()
             } else {
                 instance.spec.params.clone()
             },
@@ -216,6 +224,9 @@ impl DeviceState {
                 expected: instance.spec.type_id.clone(),
                 found: self.type_id.clone(),
             });
+        }
+        if muz_types::builtin_device_spec(&self.type_id).is_some() {
+            instance.spec = self.host_spec(false);
         }
         instance.param_values = self
             .params
@@ -246,8 +257,20 @@ impl DeviceState {
                 return Err(DeviceStateError::DuplicateParam { index });
             }
         }
-        if muz_types::builtin_device_spec(&self.type_id).is_some() {
-            if !self.param_specs.is_empty() {
+        if let Some(base) = muz_types::builtin_device_spec(&self.type_id) {
+            // Validate against the canonical slot, including identity, scale,
+            // default and flags. A state file cannot invent a built-in schema.
+            let mut bound = BTreeSet::new();
+            if !self.param_specs.iter().all(|p| {
+                bound.insert(p.index)
+                    && base
+                        .params
+                        .iter()
+                        .find(|s| s.index == p.index)
+                        .and_then(|slot| slot.in_beats(p.default_value / slot.default_value))
+                        .as_ref()
+                        == Some(p)
+            }) {
                 return Err(DeviceStateError::BuiltinParamSpecs {
                     type_id: self.type_id.clone(),
                 });
@@ -375,7 +398,12 @@ impl DeviceState {
     /// picking the plugin kind's category. One definition for the plugin and
     /// the exporter, which reports host automation the plugin smooths.
     pub fn host_spec(&self, instrument: bool) -> DeviceSpec {
-        if let Some(spec) = muz_types::builtin_device_spec(&self.type_id) {
+        if let Some(mut spec) = muz_types::builtin_device_spec(&self.type_id) {
+            for binding in &self.param_specs {
+                if let Some(slot) = spec.params.iter_mut().find(|s| s.index == binding.index) {
+                    *slot = binding.clone();
+                }
+            }
             return spec;
         }
         let (category, audio_in_channels) = if instrument {

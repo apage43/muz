@@ -15,6 +15,12 @@ pub(crate) fn onset_seed(pitch_midi: f64, frame: u64) -> u64 {
 
 pub(crate) trait Unit: State + Send {
     const MAGIC: u32;
+    /// Index of a duration that may be authored in beats.
+    const DURATION: Option<usize> = None;
+    /// A captured loop keeps its source length until released.
+    fn held_duration(&self, _rate: u32) -> Option<f32> {
+        None
+    }
     /// Bump when saved state or the sound it identifies changes.
     const SNAPSHOT_VERSION: u16 = 1;
     fn reset(&mut self, rate: u32);
@@ -53,7 +59,39 @@ pub(crate) trait Unit: State + Send {
     }
 }
 
+/// A prepared song uses the integrated clock. A standalone host only
+/// supplies the tempo of its current transport slice.
+pub(crate) struct BeatTime {
+    clock: Option<TempoMap>,
+}
+impl BeatTime {
+    pub(crate) fn bind(spec: &DeviceSpec, clock: Option<&TempoMap>) -> Option<Self> {
+        spec.params
+            .iter()
+            .any(|p| p.domain.time == TimePolicy::Tempo && p.domain.storage == ParamUnit::Beats)
+            .then(|| Self {
+                clock: clock.cloned(),
+            })
+    }
+
+    fn seconds(&self, t: TransportSlice, offset: usize, rate: u32, beats: f32) -> f32 {
+        if let Some(map) = &self.clock {
+            let now = Seconds((t.start_frame + offset as u64) as f64 / f64::from(rate));
+            map.lookback_seconds(now, f64::from(beats)) as f32
+        } else {
+            let delta = t.end_tick.0.saturating_sub(t.start_tick.0);
+            if delta > 0 && t.frames > 0 {
+                (f64::from(beats) * CANONICAL_PPQ as f64 * f64::from(t.frames)
+                    / (delta as f64 * f64::from(rate))) as f32
+            } else {
+                beats * 0.5
+            }
+        }
+    }
+}
+
 pub struct Engine<U> {
+    timing: Option<BeatTime>,
     id: NodeId,
     rate: u32,
     defaults: Vec<f32>,
@@ -73,6 +111,7 @@ impl<U: Unit> Engine<U> {
             })
             .collect();
         Self {
+            timing: None,
             id,
             rate,
             ramps,
@@ -81,6 +120,16 @@ impl<U: Unit> Engine<U> {
             unit,
         }
     }
+    pub(crate) fn with_timing(mut self, timing: Option<BeatTime>) -> Self {
+        self.timing = timing;
+        self
+    }
+    fn snapshot_version(&self) -> u16 {
+        // Ramps in a beat-bound kernel are measured in beats. Never
+        // restore them into a seconds slot with the same numeric index.
+        U::SNAPSHOT_VERSION | if self.timing.is_some() { 0x8000 } else { 0 }
+    }
+
     /// The same unit with one parameter slot per value of `defaults`, for units whose device
     /// (and so parameter layout) is chosen after construction.
     pub(crate) fn with_defaults(self, defaults: Vec<f32>) -> Self {
@@ -124,14 +173,14 @@ impl<U: Unit> SnapshotBlob for Engine<U> {
             });
         }
         let mut w = SnapshotWriter::new(dst);
-        w.write_header(U::MAGIC, U::SNAPSHOT_VERSION, rate)?;
+        w.write_header(U::MAGIC, self.snapshot_version(), rate)?;
         self.ramps.encode(&mut w)?;
         self.unit.encode(&mut w)?;
         Ok(w.position())
     }
     fn read_snapshot(&mut self, rate: u32, src: &[u8]) -> Result<(), SnapshotError> {
         let mut r = SnapshotReader::new(src);
-        r.read_header(U::MAGIC, U::SNAPSHOT_VERSION, rate)?;
+        r.read_header(U::MAGIC, self.snapshot_version(), rate)?;
         if src.len() < self.snapshot_byte_len() {
             return Err(SnapshotError::BufferTooSmall {
                 required_bytes: self.snapshot_byte_len(),
@@ -211,7 +260,18 @@ impl<U: Unit> AudioKernel for Engine<U> {
                     .or(audio.inputs.first())
                     .map_or(0., |x| x[i])
             });
-            let y = self.unit.tick(&self.values, self.rate as f32, input);
+            let y = if let (Some(index), Some(timing)) = (U::DURATION, self.timing.as_ref()) {
+                let beats = self.values[index];
+                self.values[index] = self
+                    .unit
+                    .held_duration(self.rate)
+                    .unwrap_or_else(|| timing.seconds(t, i, self.rate, beats));
+                let y = self.unit.tick(&self.values, self.rate as f32, input);
+                self.values[index] = beats;
+                y
+            } else {
+                self.unit.tick(&self.values, self.rate as f32, input)
+            };
             for (ch, out) in audio.outputs.iter_mut().enumerate() {
                 out[i] = y[ch % 2];
             }

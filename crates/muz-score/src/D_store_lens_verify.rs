@@ -475,8 +475,8 @@ fn duration_ratio_and_level_inputs_preserve_their_chosen_units() {
         (
             "fx.delay(time = 0.5beats)",
             "time_s",
-            0.25,
-            0.375,
+            0.5,
+            0.75,
             "0.5beats",
             "0.75beats",
         ),

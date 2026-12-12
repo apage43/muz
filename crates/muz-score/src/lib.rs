@@ -2287,7 +2287,7 @@ let x = section("nonexistent")
     }
 
     #[test]
-    fn beat_synced_delay_and_stutter_convert_via_tempo_preserving_raw_seconds() {
+    fn delay_and_stutter_keep_the_authored_clock_through_automation() {
         let src_120 = r#"
 piece beat_sync_120
 tempo 120bpm
@@ -2298,7 +2298,7 @@ track t = p -> synth.studio() -> [
   fx("fx.delay",   { id: "dly_beat", time: 0.5beats, feedback: 0.3, mix: 0.4 }),
   fx("fx.delay",   { id: "dly_sec",  time: 0.35s,    feedback: 0.2, mix: 0.2 }),
   fx("fx.delay",   { id: "dly_ms",   time: 250ms,    feedback: 0.2, mix: 0.2 }),
-  fx("fx.stutter", { id: "stut_beat", slice: 1/4beats, active: 1.0 }),
+  fx("fx.stutter", { id: "stut_beat", slice: 0.25beats, active: 1.0 }),
   fx("fx.stutter", { id: "stut_sec",  slice: 0.2s,     active: 1.0 })
 ] -> master @ 0dB
 automate t.dly_beat.time_s in main [bars 1..2]: 0.5beats -> 0.25beats smooth
@@ -2317,11 +2317,25 @@ automate t.dly_beat.time_s in main [bars 1..2]: 0.5beats -> 0.25beats smooth
                 .unwrap()
                 .1
         };
-        // At 120bpm, 1 beat = 0.5s: 0.5beats -> 0.25s, 1/4beats -> 0.125s
-        assert!((get_param("t.dly_beat", ParamIdx(0)) - 0.25).abs() < 1e-5);
+        for dev in &ws.topology.devices {
+            if let Some(slot) = dev
+                .spec
+                .params
+                .iter()
+                .find(|p| p.domain.time == muz_types::TimePolicy::Tempo)
+            {
+                let expected = if dev.path.ends_with("_beat") {
+                    muz_types::ParamUnit::Beats
+                } else {
+                    muz_types::ParamUnit::Seconds
+                };
+                assert_eq!(slot.domain.storage, expected);
+            }
+        }
+        assert!((get_param("t.dly_beat", ParamIdx(0)) - 0.5).abs() < 1e-5);
         assert!((get_param("t.dly_sec", ParamIdx(0)) - 0.35).abs() < 1e-5);
         assert!((get_param("t.dly_ms", ParamIdx(0)) - 0.25).abs() < 1e-5);
-        assert!((get_param("t.stut_beat", ParamIdx(1)) - 0.125).abs() < 1e-5);
+        assert!((get_param("t.stut_beat", ParamIdx(1)) - 0.25).abs() < 1e-5);
         assert!((get_param("t.stut_sec", ParamIdx(1)) - 0.20).abs() < 1e-5);
 
         let dly_auto = ws
@@ -2330,10 +2344,10 @@ automate t.dly_beat.time_s in main [bars 1..2]: 0.5beats -> 0.25beats smooth
             .iter()
             .find(|a| a.node_path == "t.dly_beat.time_s")
             .expect("beat-synced delay automation must exist");
-        assert!((dly_auto.from_value - 0.25).abs() < 1e-5);
-        assert!((dly_auto.to_value - 0.125).abs() < 1e-5);
+        assert!((dly_auto.from_value - 0.5).abs() < 1e-5);
+        assert!((dly_auto.to_value - 0.25).abs() < 1e-5);
 
-        // Verify non-120bpm tempo (e.g. 128bpm: 0.75beats -> 0.75 * 60 / 128 = 0.3515625s)
+        // Tempo changes leave beat values alone.
         let src_128 = r#"
 piece beat_sync_128
 tempo 128bpm
@@ -2345,7 +2359,7 @@ track t = p -> synth.studio() -> [dly] -> master
 "#;
         let ws128 = compile_source_str("beat_sync_128.mz", src_128)
             .expect("beat-synced delay at 128bpm must compile");
-        let t_s = ws128
+        let beats = ws128
             .topology
             .devices
             .iter()
@@ -2356,7 +2370,7 @@ track t = p -> synth.studio() -> [dly] -> master
             .find(|&&(p, _)| p == ParamIdx(0))
             .unwrap()
             .1;
-        assert!((t_s - (0.75 * 60.0 / 128.0) as f32).abs() < 1e-5);
+        assert_eq!(beats, 0.75);
     }
 
     #[test]

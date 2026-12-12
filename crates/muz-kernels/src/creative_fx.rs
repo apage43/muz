@@ -1399,18 +1399,29 @@ payload!(
     ghost
 );
 // The magic changed when the inactive path stopped buffering varispeed live audio.
-effect!(Stutter, 0x53545535, s, rate, {
-    s.line.reset(frames(16100., rate) + 16);
-    s.frozen.resize(s.line.capacity(), FrozenFrame::default());
-    s.frozen.fill(FrozenFrame::default());
-    s.epoch = 0;
-    s.holding = false;
-    s.anchor = 0.;
-    s.initial_loop_len = 0.;
-    s.phase = 0.;
-    s.speed = 1.;
-    s.ghost = StutterGhost::default();
-});
+effect!(
+    Stutter,
+    0x53545535,
+    s,
+    rate,
+    {
+        s.line.reset(frames(16100., rate) + 16);
+        s.frozen.resize(s.line.capacity(), FrozenFrame::default());
+        s.frozen.fill(FrozenFrame::default());
+        s.epoch = 0;
+        s.holding = false;
+        s.anchor = 0.;
+        s.initial_loop_len = 0.;
+        s.phase = 0.;
+        s.speed = 1.;
+        s.ghost = StutterGhost::default();
+    },
+    const DURATION: Option<usize> = Some(fx_stutter::SLICE_S);,
+    fn held_duration(&self, rate: u32) -> Option<f32> {
+        self.holding
+            .then(|| (self.initial_loop_len / f64::from(rate)) as f32)
+    }
+);
 
 fn stop_fade(speed: f64) -> f32 {
     (speed.abs() / 0.02).min(1.) as f32
@@ -1634,6 +1645,7 @@ pub(crate) fn create(
     id: NodeId,
     rate: u32,
     params: Vec<f32>,
+    timing: Option<crate::engine::BeatTime>,
 ) -> Option<Box<dyn AudioKernel>> {
     macro_rules! boxed {
         ($ty:ty) => {
@@ -1691,7 +1703,7 @@ pub(crate) fn create(
         "fx.transient" => boxed!(Transient),
         "fx.morph_filter" => boxed!(MorphFilter),
         "fx.freq_shift" => boxed!(FrequencyShift),
-        "fx.stutter" => boxed!(Stutter),
+        "fx.stutter" => Box::new(make_unit::<Stutter>(id, rate, params).with_timing(timing)),
         "fx.gate" => boxed!(Gate),
         _ => return None,
     })

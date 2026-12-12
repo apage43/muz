@@ -1268,24 +1268,12 @@ pub(crate) fn build_session_topology(
             }
         };
 
-        let is_beat_synced_time_param = (dev.spec.type_id == "fx.delay" && pidx == ParamIdx(0))
-            || (dev.spec.type_id == "fx.stutter" && pidx == ParamIdx(1));
-        let bpm_for_sync = eval.current_bpm();
-
         match &auto.body {
             AutomateBody::Ramp { from, to, shape } => {
                 // An endpoint that fails to evaluate, or is not a number, is an
                 // error: a ramp never falls back to a default level.
                 let mut eval_endpoint = |expr: &Expr, eval: &mut Evaluator| -> Option<f32> {
                     let kind = match eval.eval_in_module(mk, expr, &BTreeMap::new()) {
-                        Ok(Value::Num {
-                            value,
-                            dim: DimHint::Ticks,
-                        }) if is_beat_synced_time_param => {
-                            return Some(
-                                ((value / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32,
-                            );
-                        }
                         // Read in the parameter's unit, like a device argument.
                         Ok(v @ (Value::Num { .. } | Value::Str(_) | Value::Bool(_))) => {
                             match eval.automation_value(&dev.spec, param, param_name, alias, &v) {
@@ -1412,9 +1400,7 @@ pub(crate) fn build_session_topology(
                     } else {
                         (x * CANONICAL_PPQ as f64).round() as i64
                     };
-                    let value = if is_beat_synced_time_param && c.y_dim == DimHint::Ticks {
-                        Ok(((y / CANONICAL_PPQ as f64) * 60.0 / bpm_for_sync) as f32)
-                    } else {
+                    let value = {
                         let v = Value::Num {
                             value: y,
                             dim: c.y_dim,

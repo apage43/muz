@@ -399,6 +399,7 @@ pub(crate) struct StereoDelay {
 }
 payload!(StereoDelay, line, filtered);
 impl Unit for StereoDelay {
+    const DURATION: Option<usize> = Some(fx_delay::TIME_S);
     const MAGIC: u32 = 0x444c5933;
     fn reset(&mut self, rate: u32) {
         self.line.reset(rate as usize * 2 + 3);
