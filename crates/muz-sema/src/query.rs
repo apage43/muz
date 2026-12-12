@@ -4,7 +4,9 @@
 use crate::hash::{
     Fingerprint, combine_hashes, item_fingerprint, item_identity, module_def_id, structural_def_id,
 };
-use crate::patch::{CompiledPatch, compile_patch, expr_dotted_name};
+use crate::patch::{
+    CompiledPatch, PatchExternData, SignalHelpers, compile_patch_with_extern, expr_dotted_name,
+};
 use crate::types::{DimType, EffectSet, normalize_unit_value};
 use muz_syntax::*;
 use muz_types::DiagCode;
@@ -435,10 +437,15 @@ impl QueryDb {
         }
 
         for (item, (def_id, fp, kind, name)) in parsed.file.items.iter().zip(item_meta) {
+            let helpers = match item {
+                Item::Patch(patch) => SignalHelpers::for_patch(&parsed.file.items, patch),
+                _ => SignalHelpers::default(),
+            };
             let key = DeclKey {
                 def_id,
                 semantic_hash: fp.semantic_hash,
-                reads: reads_hash(&fp.reads, &asset_names, &bindings, &fn_effects),
+                reads: reads_hash(&fp.reads, &asset_names, &bindings, &fn_effects)
+                    ^ helpers.fingerprint(),
             };
             let item_span = item.span();
             let replayed = old_memo
@@ -467,6 +474,7 @@ impl QueryDb {
                         &asset_names,
                         &bindings,
                         &fn_effects,
+                        helpers,
                     );
                     if let Some(entry) = MemoDecl::new(&fresh, item_span, fp.layout) {
                         memo.insert(key, entry);
@@ -544,6 +552,7 @@ fn evaluate_item(
     asset_names: &BTreeSet<String>,
     bindings: &BTreeMap<String, (f64, DimType, EffectSet)>,
     fn_effects: &BTreeMap<String, EffectSet>,
+    helpers: SignalHelpers,
 ) -> DeclAnalysis {
     let mut diagnostics = Vec::new();
     let mut dim_type = None;
@@ -649,7 +658,17 @@ fn evaluate_item(
                 .iter()
                 .map(|(k, &(v, d, _))| (k.clone(), (v, d)))
                 .collect();
-            let compiled = compile_patch(file, pd, asset_names, &global_consts, &mut diagnostics);
+            let compiled = compile_patch_with_extern(
+                file,
+                pd,
+                asset_names,
+                &global_consts,
+                &PatchExternData {
+                    helpers,
+                    ..Default::default()
+                },
+                &mut diagnostics,
+            );
             patch = Some(compiled);
             dim_type = Some(DimType::Device);
         }

@@ -1362,3 +1362,51 @@ fn non_finite_bow_friction_is_an_invalid_program() {
         }
     }
 }
+
+#[test]
+fn spectral_helpers_preserve_lexical_state_and_jit_snapshots() {
+    let source = r#"
+fn bell(x) = exp(-0.5 * x * x)
+patch partials() : Instrument {
+  node fundamental = osc.sine(note.freq)
+  node second = osc.sine(note.freq * 2.0)
+  node low = bell(note.velocity) * fundamental
+  node high = bell(note.velocity + 0.5) * second
+  out stereo(low + high)
+}
+"#;
+    let program = |src: &str| {
+        let a = muz_sema::QueryDb::check_source_once("partials.mz", src);
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+        a.patches["partials"].program.clone()
+    };
+    let inlined = program(source);
+    let written = program(
+        &source
+            .replace(
+                "bell(note.velocity)",
+                "exp(-0.5 * note.velocity * note.velocity)",
+            )
+            .replace(
+                "bell(note.velocity + 0.5)",
+                "exp(-0.5 * (note.velocity + 0.5) * (note.velocity + 0.5))",
+            ),
+    );
+    let slots = |p: &PatchProgram| {
+        p.ops
+            .iter()
+            .filter_map(|op| match op {
+                PatchOp::OscSine { state_slot, .. } => Some(*state_slot),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(slots(&inlined).len(), 2);
+    assert_eq!(slots(&inlined), slots(&written));
+    assert_eq!(inlined.state_f32_slots, written.state_f32_slots);
+    assert!(inlined.ops.len() < written.ops.len());
+    drive(&Case {
+        name: "partials".into(),
+        program: inlined,
+    });
+}

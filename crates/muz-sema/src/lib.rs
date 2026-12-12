@@ -13,7 +13,7 @@ pub use hash::{
 };
 pub use patch::{
     ArgDim, ArgRange, CompiledPatch, ComputedTable, MAX_DELAY_READ_S, PatchError, PatchErrorKind,
-    PatchExternData, PatchInstance, PatchInstanceValue, PatchTableValue, RangeHint,
+    PatchExternData, PatchInstance, PatchInstanceValue, PatchTableValue, RangeHint, SignalHelpers,
     automated_compile_time_param_error, compile_patch, compile_patch_instance,
     compile_patch_with_extern, computed_tables, expr_dotted_name, referenced_roots, table_lets,
 };

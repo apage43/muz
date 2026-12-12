@@ -19,6 +19,7 @@ pub struct PatchSource {
     /// Module key (source file) the patch is declared in.
     pub module: String,
     pub decl: PatchDecl,
+    pub helpers: muz_sema::SignalHelpers,
     /// Asset names declared in that module.
     pub asset_names: BTreeSet<String>,
 }
@@ -173,6 +174,7 @@ impl Evaluator {
         let roots = referenced_roots(decl);
         let (consts, mut extern_data) =
             extract_patch_extern_data(self.modules.get(&source.module), &roots);
+        extern_data.helpers = source.helpers.clone();
         extern_data.complete = true;
 
         let computed = computed_tables(decl);

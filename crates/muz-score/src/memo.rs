@@ -228,6 +228,7 @@ fn patch_reads_hash(
         }
         0xFFu8.hash(&mut h);
     }
+    extern_data.helpers.fingerprint().hash(&mut h);
     extern_data.complete.hash(&mut h);
     for ((start, end), table) in &extern_data.computed_tables {
         (start.wrapping_sub(span.start), end.wrapping_sub(span.start)).hash(&mut h);

@@ -470,3 +470,47 @@ fn a_preview_keeps_unmodified_buffers_and_the_original_route_assumptions() {
     assert_eq!(preview.topology.tracks[0].send_gain_db, -4.);
     assert!(session.compile_target(&entry).is_err());
 }
+
+#[test]
+fn a_transitive_signal_helper_edit_refreshes_patch_instances_and_definition_spans() {
+    let src = "piece probe\nform a:1\nfn twice(x) = x * 2.0\nfn overtone(x) = twice(x)\npatch bright() : Instrument {\n  node tone = osc.sine(overtone(note.freq))\n  out stereo(tone)\n}\npart lead in a { score { | c4:w | } }\ntrack instrument = lead -> bright() -> master\n";
+    let mut session = CompileSession::new();
+    let original = session.compile_source_str("probe.mz", src).unwrap();
+    let base = &original.patches["bright"].program;
+    for input in [
+        src.replace("2.0", "3.0"),
+        src.replace("twice(x) =", "twice(x)  ="),
+        src.replace("patch bright", "\npatch bright"),
+    ] {
+        let warm = session.compile_source_str("probe.mz", &input).unwrap();
+        let cold = compile_source_str("probe.mz", &input).unwrap();
+        assert_eq!(format!("{warm:?}"), format!("{cold:?}"));
+        let patch = &warm.patches["bright"];
+        let (&idx, definition) = patch
+            .helper_spans
+            .iter()
+            .find(|(i, _)| matches!(patch.program.ops[**i as usize], muz_types::PatchOp::Mul(..)))
+            .unwrap();
+        let call = patch.op_span(idx).unwrap();
+        assert_eq!(
+            &input[call.start as usize..call.end as usize],
+            "overtone(note.freq)"
+        );
+        assert_eq!(
+            &input[definition.start as usize..definition.end as usize],
+            if input.contains("3.0") {
+                "x * 3.0"
+            } else {
+                "x * 2.0"
+            }
+        );
+        assert_eq!(base == &patch.program, !input.contains("3.0"));
+        let device = warm
+            .topology
+            .devices
+            .iter()
+            .find_map(|d| d.patch.as_ref())
+            .unwrap();
+        assert_eq!(device, &patch.program);
+    }
+}

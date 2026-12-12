@@ -188,3 +188,62 @@ fn W_patch_computed_table_reading_a_signal_is_E0248() {
     let cts = muz_sema::computed_tables(&decl);
     assert_eq!(cts[0].signals.len(), 1);
 }
+
+#[test]
+fn signal_helpers_reject_state_recursion_dynamic_code_and_captures_at_both_sites() {
+    for (body, needle) in [
+        ("osc.saw(x)", "stateful"),
+        ("helper(x)", "recursive"),
+        ("if x > 0 { x } else { 0 }", "fixed arithmetic"),
+        ("x * gain", "explicitly"),
+        ("x(x)", "named local"),
+    ] {
+        let src = format!(
+            "fn helper(x) = {body}\npatch voice(gain: Float = 0.5) : Instrument {{\n  node a = helper(note.freq)\n  out stereo(a)\n}}\n"
+        );
+        let errors = diags(&src);
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.message.contains(needle)
+                    && d.span.start < src.find("patch").unwrap() as u32),
+            "{body}: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.span.start == src.find("helper(note").unwrap() as u32),
+            "{body}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn repeated_signal_expansion_is_bounded_even_without_recursion() {
+    let mut src = String::from("fn scale0(x) = x + 1\n");
+    for n in 1..14 {
+        let prev = n - 1;
+        src.push_str(&format!(
+            "fn scale{n}(x) = scale{prev}(x) + scale{prev}(x)\n"
+        ));
+    }
+    src.push_str("patch voice() : Instrument { out stereo(scale13(note.velocity)) }\n");
+    let errors = diags(&src);
+    assert!(
+        errors.iter().any(|d| d.message.contains("4096")),
+        "{errors:?}"
+    );
+    assert!(errors.len() < 32);
+}
+
+#[test]
+fn signal_helper_type_errors_name_the_parameter_and_call() {
+    let errors = diags(
+        "fn twice(x: Freq) = x * 2\npatch voice() : Instrument { out stereo(twice(10ms)) }\n",
+    );
+    assert!(
+        errors.iter().any(|d| d.message.contains("expects")),
+        "{errors:?}"
+    );
+    assert!(errors.iter().any(|d| d.message.contains("declared here")));
+}

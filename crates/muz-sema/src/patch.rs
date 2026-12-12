@@ -43,7 +43,9 @@
 //! complete compile ([`PatchExternData::complete`]) reports any that it was not given or
 //! that is not a valid table of its kind (E0203, E0247), never substituting a default.
 
+mod helpers;
 use crate::types::{DimType, normalize_unit_value};
+pub use helpers::SignalHelpers;
 use muz_syntax::*;
 use muz_types::DiagCode;
 use muz_types::{
@@ -67,6 +69,9 @@ pub struct CompiledPatch {
     /// For each instruction of `program.ops`, the span of the expression it was lowered
     /// from (a parameter's name for its `Param` instruction).
     pub op_spans: Vec<ByteSpan>,
+    /// For an inlined instruction, its expression in the defining function.
+    /// The corresponding op_span identifies the outermost call in this patch.
+    pub helper_spans: BTreeMap<u16, ByteSpan>,
 }
 
 /// The longest delay a `delay.read` may declare (`max_s`), in seconds; a larger value is
@@ -119,6 +124,7 @@ impl CompiledPatch {
 /// patches that reference module-level `let`/`fn`-computed shape tables, wavetables, or zones.
 #[derive(Clone, Debug, Default)]
 pub struct PatchExternData {
+    pub helpers: SignalHelpers,
     /// Module tables by name (`name` or `alias.name`, also `alias.record.field`).
     pub shape_tables: BTreeMap<String, Vec<[f32; 2]>>,
     pub wavetables: BTreeMap<String, Vec<Vec<f32>>>,
@@ -604,6 +610,7 @@ fn compile_impl(
         diagnostics,
         ops: Vec::new(),
         op_spans: Vec::new(),
+        expansion: helpers::Expansion::default(),
         cur_span: patch.span,
         state_f32_slots: 0,
         delay_line_slots: 0,
@@ -941,6 +948,7 @@ fn compile_impl(
         file: file.to_owned(),
         span: patch.span,
         op_spans,
+        helper_spans: lowerer.expansion.definitions,
     }
 }
 
@@ -1707,6 +1715,7 @@ impl ConstVal {
 }
 
 struct PatchLowerer<'a> {
+    expansion: helpers::Expansion,
     file: &'a str,
     asset_names: &'a BTreeSet<String>,
     global_consts: &'a BTreeMap<String, (f64, DimType)>,
@@ -1766,7 +1775,12 @@ impl<'a> PatchLowerer<'a> {
     fn push_op(&mut self, op: PatchOp) -> u16 {
         let idx = self.ops.len() as u16;
         self.ops.push(op);
-        self.op_spans.push(self.cur_span);
+        if let Some(call) = self.expansion.caller() {
+            self.op_spans.push(call);
+            self.expansion.definitions.insert(idx, self.cur_span);
+        } else {
+            self.op_spans.push(self.cur_span);
+        }
         idx
     }
 
@@ -2005,6 +2019,11 @@ impl<'a> PatchLowerer<'a> {
 
     fn const_ident(&self, name: &str, span: ByteSpan) -> Result<ConstVal, PatchError> {
         let err = |kind: PatchErrorKind| PatchError { kind, span };
+        if self.expansion.caller().is_some() {
+            return Err(err(PatchErrorKind::NotConstant {
+                what: format!("signal helper argument {name}"),
+            }));
+        }
         if let Some(&(v, d)) = self.param_values.get(name) {
             let mut c = ConstVal::leaf(v, d);
             c.params.insert(name.to_owned());
@@ -2514,6 +2533,9 @@ impl<'a> PatchLowerer<'a> {
     }
 
     fn lower_expr_here(&mut self, expr: &Expr, ctx: StateContext) -> (u16, DimType) {
+        if let Some(value) = self.helper_expr(expr) {
+            return value;
+        }
         match &expr.kind {
             ExprKind::Number { value, unit, .. } => {
                 let norm = normalize_unit_value(*value, *unit);
@@ -2835,6 +2857,9 @@ impl<'a> PatchLowerer<'a> {
                 return (self.push_op(PatchOp::Const(0.0)), DimType::Any);
             }
             None => {
+                if let Some(value) = self.inline_helper(path, args, span, ctx) {
+                    return value;
+                }
                 let label = if path.is_empty() { "<expr>" } else { path };
                 self.report(
                     PatchErrorKind::UnknownCall {

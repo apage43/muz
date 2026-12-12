@@ -2510,6 +2510,7 @@ fn evaluate_modules(
                         source: Some(Rc::new(PatchSource {
                             module: mod_key.clone(),
                             decl: pd.clone(),
+                            helpers: muz_sema::SignalHelpers::for_patch(&analysis.ast.items, pd),
                             asset_names: mod_asset_names.clone(),
                         })),
                     },
@@ -2617,6 +2618,7 @@ fn evaluate_modules(
             Rc::new(PatchSource {
                 module: mod_key.clone(),
                 decl: pd.clone(),
+                helpers: muz_sema::SignalHelpers::for_patch(&analysis.ast.items, pd),
                 asset_names: mod_asset_names.clone(),
             })
         };

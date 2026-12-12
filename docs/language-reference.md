@@ -271,6 +271,28 @@ patch warm_reed(cutoff: Freq = 2.1kHz) : Instrument {
 }
 ```
 
+### Reusing signal math
+
+A local function can shape several partials with the same formula. Here the second harmonic gets brighter as the player's velocity approaches 1. Both oscillators keep their own state.
+
+```mz
+fn bell(x) = exp(-0.5 * x * x)
+
+patch partials() : Instrument {
+  node fundamental = osc.sine(note.freq)
+  node second = osc.sine(note.freq * 2.0)
+  node low = bell(note.velocity) * fundamental
+  node high = bell((1.0 - note.velocity) * 3.0) * second
+  out stereo((low + high) * env.adsr(5ms, 90ms, 50%, 200ms) * 0.25)
+}
+```
+
+Define the helper in the patch's module with one arithmetic expression. Pass each input explicitly, in parameter order. The compiler evaluates each argument once and inlines the math. A helper can call other local helpers and pure math operators such as `exp`, `abs`, `pow` and `clamp`. Keep oscillators, filters, delays and envelopes in patch nodes. Pass their output into the helper.
+
+The signal path rejects recursion, branching, dynamic calls, captures, defaults and named helper arguments. Expansion is limited to 16 nested calls and 4,096 expression visits per patch. Functions that build tables before playback still run in the score evaluator.
+
+### Patch operators and state
+
 - **Stateful operator placement:** Stateful operators (`osc`, `osc.*`, `noise.*`, `filter.*`, `waveguide.*`, `env.*`, `wavetable`, `shape`, `bow_junction`, `resonator`, `slew`, `hold`, `zone_reader`, `delay.read`, `delay.write`) may appear anywhere inside the right-hand side of a `node` or inside the `out` expression (including inline and nested). They are forbidden in `let` bindings and bare statements (`E0210`), except bare `delay.write(...)`. `delay.read(...)` must be the entire right-hand side of a `node` and must be written by exactly one `delay.write` (`E0238`-`E0240`).
 - **Parameter ranges & compile-time slots:**
   - Patch parameter defaults and call-site values are checked against their declared type domain (`E0347`): `Ratio` `0..1`, `Freq` and `Time` `>= 0`, `Db` and untyped unbounded (the nominal knob scale is not a hard limit).
