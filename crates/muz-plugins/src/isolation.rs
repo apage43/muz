@@ -16,7 +16,7 @@
 
 use crate::host::{
     ActivationConfig, MainThreadHost, ParamMapping, ParamSlot, PluginError, PluginHandle,
-    resolve_param_key,
+    RenderMode, resolve_param_key,
 };
 use muz_rt::{AudioBlock, AudioKernel, ProcessStatus, SnapshotBlob, SnapshotError};
 use muz_types::{
@@ -237,6 +237,7 @@ enum Request {
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Loaded {
+        render_mode: Option<RenderMode>,
         spec: Box<DeviceSpec>,
         slots: Vec<WireSlot>,
         latency_frames: u32,
@@ -334,6 +335,7 @@ pub struct IsolatedPluginKernel {
     node_id: NodeId,
     input_digest: u64,
     latency_frames: u32,
+    render_mode: Option<RenderMode>,
     sample_rate: u32,
     spec: DeviceSpec,
     slots: Vec<ParamSlot>,
@@ -401,6 +403,7 @@ impl IsolatedPluginKernel {
             node_id,
             input_digest,
             latency_frames: 0,
+            render_mode: None,
             sample_rate: config.sample_rate,
             spec: DeviceSpec {
                 type_id: String::new(),
@@ -434,12 +437,14 @@ impl IsolatedPluginKernel {
         match kernel.round_trip(&request, &[], DEFAULT_LOAD_TIMEOUT) {
             Ok((
                 Reply::Loaded {
+                    render_mode,
                     spec,
                     slots,
                     latency_frames,
                 },
                 _,
             )) => {
+                kernel.render_mode = render_mode;
                 kernel.spec = *spec;
                 kernel.slots = slots.into_iter().map(ParamSlot::from).collect();
                 kernel.latency_frames = latency_frames;
@@ -449,6 +454,11 @@ impl IsolatedPluginKernel {
             Ok(_) => Err(kernel.protocol_failure("unexpected reply to load request")),
             Err(error) => Err(error),
         }
+    }
+
+    /// Mode the child actually negotiated during activation.
+    pub fn render_mode(&self) -> Option<RenderMode> {
+        self.render_mode
     }
 
     /// Sets the longest wait for one block (default [`DEFAULT_BLOCK_TIMEOUT`]).
@@ -778,9 +788,10 @@ pub fn serve_plugin_host(
         let kernel = host.activate(handle, config, node_id, input_digest)?;
         let spec = host.spec(handle)?;
         let slots = host.param_slots(handle)?;
-        Ok((handle, kernel, spec, slots))
+        let mode = host.render_mode(handle)?;
+        Ok((handle, kernel, spec, slots, mode))
     });
-    let (handle, mut kernel, spec, slots) = match loaded {
+    let (handle, mut kernel, spec, slots, render_mode) = match loaded {
         Ok(loaded) => loaded,
         Err(error) => {
             let detail = format!("{error:?}");
@@ -790,6 +801,7 @@ pub fn serve_plugin_host(
     reply(
         &mut output,
         &Reply::Loaded {
+            render_mode,
             spec: Box::new(spec),
             slots: slots.iter().map(WireSlot::from).collect(),
             latency_frames: kernel.latency_frames(),

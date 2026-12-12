@@ -77,15 +77,6 @@ pub(crate) fn vocal_fallback(allow: bool) -> VocalFallback {
     }
 }
 
-/// `mz plugin-host`: this executable, hosting one external plugin out of
-/// process for an offline render. Never another `mz` found on `PATH`: when
-/// this executable's path cannot be read, the render fails.
-pub(crate) fn plugin_host_command() -> std::io::Result<std::process::Command> {
-    let mut command = std::process::Command::new(std::env::current_exe()?);
-    command.arg("plugin-host");
-    Ok(command)
-}
-
 /// How many vocal parts a render sang with the built-in voice because the
 /// external backend failed (`--allow-vocal-fallback`), from the codes of its
 /// warnings.
@@ -151,7 +142,7 @@ pub(crate) fn prepare_render(
         audition,
         // Without a daemon, each plugin runs in its own `mz plugin-host`
         // process, so a crashing plugin fails the render instead of `mz`.
-        plugin_hosting: PluginHosting::Isolated(plugin_host_command),
+        plugin_hosting: PluginHosting::isolated_mz(),
         ..Default::default()
     };
     let ws = plan.workspace();

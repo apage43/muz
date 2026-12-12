@@ -11,6 +11,9 @@
 //! silent and open no window.
 #![allow(non_snake_case)]
 
+#[path = "W_attach_desk/offline.rs"]
+mod offline;
+
 use anyhow::{Context, Result, bail, ensure};
 use muz_render::{PrepareOptions, PreparedRender, RenderRequest, VocalFallback, VocalPolicy};
 use muz_workspace::{
@@ -30,6 +33,7 @@ use std::{
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("plugin-host") => return offline::plugin_host(),
         Some("--W-attach-worker") => return worker(),
         Some("--W-attach-daemon") => {
             if let Err(e) = serve(Path::new(&args[1]), Path::new(&args[2])) {
@@ -43,6 +47,11 @@ fn main() {
     let filter = args.iter().find(|a| !a.starts_with('-'));
     type Test = (&'static str, fn() -> Result<()>);
     let tests: &[Test] = &[
+        (
+            "W_attach_desk_offline_detached_and_unsaved",
+            offline::detached_and_unsaved,
+        ),
+        ("W_attach_desk_offline_failed_host", offline::failed_host),
         (
             "W_attach_desk_starts_the_daemon_and_renders_the_saved_piece_there",
             desk_starts_the_daemon_and_renders_the_saved_piece_there,
@@ -488,7 +497,7 @@ fn desk_reports_a_daemon_it_cannot_use() -> Result<()> {
     ensure!(st.services.daemon.is_none());
     ensure!(
         st.last_status
-            .starts_with("Plugins render in the desk process: error[E0541]"),
+            .starts_with("Daemon unavailable. Offline plugins use separate hosts. error[E0541]"),
         "{}",
         st.last_status
     );

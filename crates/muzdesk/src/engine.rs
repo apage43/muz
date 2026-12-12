@@ -354,6 +354,20 @@ fn report_warnings(warnings: &[RenderWarning]) -> Vec<String> {
         .collect()
 }
 
+/// All local offline jobs, including unsaved edits and CPU sampling, keep
+/// their graph here but host each external module in a supervised child.
+pub(crate) fn offline_options(sample_rate: u32) -> PrepareOptions {
+    PrepareOptions {
+        plugin_hosting: muz_render::PluginHosting::isolated_mz(),
+        sample_rate,
+        vocals: VocalPolicy {
+            fallback: VocalFallback::AllowBuiltin,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 /// Prepares `ws` for an offline desk render (A/B clips, freeze, Render & Play, CPU
 /// profile) through the shared render pipeline: the same topology, performed events,
 /// vocals and plugins as `mz render`. These are auditions, so a failing external
@@ -361,14 +375,7 @@ fn report_warnings(warnings: &[RenderWarning]) -> Vec<String> {
 /// it ([`RenderWarning::VocalBackendFailed`]); `mz render` and the desk's explicit
 /// vocal synthesis keep failing instead.
 fn prepare_offline(ws: &CompiledWorkspace, sample_rate: u32) -> Result<PreparedRender> {
-    let options = PrepareOptions {
-        sample_rate,
-        vocals: VocalPolicy {
-            fallback: VocalFallback::AllowBuiltin,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let options = offline_options(sample_rate);
     let prepared = PreparedRender::prepare(ws, ensure_renderable_topology(ws), &options)
         .map_err(render_error)?;
     report_warnings(&prepared.warnings);
@@ -458,14 +465,7 @@ pub(crate) fn render_desk_audio(
     topology
         .automations
         .retain(|lane| !mix.params.contains_key(&(lane.target_node, lane.param)));
-    let options = PrepareOptions {
-        sample_rate,
-        vocals: VocalPolicy {
-            fallback: VocalFallback::AllowBuiltin,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let options = offline_options(sample_rate);
     let mut prepared = PreparedRender::prepare(ws, topology, &options)?;
     let mut request = request.clone();
     if matches!(origin, RenderOrigin::Modified) {
@@ -646,6 +646,11 @@ pub(crate) fn measure_piece_cpu_monitored(
                 ENGINE_BLOCK_FRAMES,
             )
             .map_err(|e| anyhow::anyhow!("CPU profile render failed: {e:?}"))?;
+        // Profiling drives the executor directly and bypasses render's
+        // monitor. A silent block from a failed host is not a valid sample.
+        if let Some(error) = prepared.plugin_failure() {
+            return Err(render_error(error));
+        }
         for &(nid, us) in prepared.executor.node_micros() {
             *totals.entry(nid).or_insert(0.0) += us as f64;
         }

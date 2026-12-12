@@ -66,6 +66,9 @@ struct StubController {
 }
 
 impl PluginController for StubController {
+    fn render_mode(&self) -> Option<RenderMode> {
+        Some(RenderMode::RealtimeRequired)
+    }
     fn spec(&self) -> &DeviceSpec {
         &self.spec
     }
@@ -225,6 +228,7 @@ fn an_isolated_plugin_renders_like_a_hosted_one() {
     let mut kernel = spawn("ok").unwrap();
     assert_eq!(kernel.latency_frames(), LATENCY);
     assert_eq!(kernel.node_id(), NodeId(3));
+    assert_eq!(kernel.render_mode(), Some(RenderMode::RealtimeRequired));
     assert_eq!(
         kernel.horizon(),
         RenderHorizon::OpaqueCachedStem { input_digest: 11 }

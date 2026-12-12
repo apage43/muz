@@ -1,6 +1,6 @@
 use super::*;
 use muz_gates::{GateUnit, StaticCheckInput, metric_unit};
-use muz_render::{PrepareOptions, PreparedRender, VocalFallback, VocalPolicy};
+use muz_render::PreparedRender;
 use muz_types::{GateBound, GateMetric, GateRule, GateScope, GateSeverity, GateStatus};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,14 +207,7 @@ fn measure_acoustic_gates(
         ) {
             result.map(|r| r.metrics)
         } else {
-            let options = PrepareOptions {
-                sample_rate: rate,
-                vocals: VocalPolicy {
-                    fallback: VocalFallback::AllowBuiltin,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
+            let options = crate::engine::offline_options(rate);
             PreparedRender::prepare(ws, topology.clone(), &options)
                 .and_then(|mut prepared| {
                     muz_workspace::analysis::measure(

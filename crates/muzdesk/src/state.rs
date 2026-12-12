@@ -96,7 +96,7 @@ pub struct DeskLaunchOptions {
     /// check-render and check-engine runs.
     pub midi_input: Option<MidiInputOptions>,
     /// An interactive desk attaches to the project's `mz-daemon`, starting one when none
-    /// runs; `false` (`--no-daemon`) keeps plugin renders in the desk process.
+    /// runs. Detached jobs isolate plugins in separate hosts.
     pub daemon: bool,
 }
 
@@ -5950,7 +5950,7 @@ impl DeskState {
 
     /// Stops the daemon on the desk's socket, whatever build it is and whatever it is doing
     /// (running jobs are cancelled), then starts a new one for the open project and attaches
-    /// to it, on a background thread. Applies and renders run in the desk until it is back.
+    /// to it, on a background thread. Offline jobs keep plugin isolation during restart.
     pub fn restart_daemon(&mut self) {
         if !self.can_restart_daemon() || self.services.daemon_restarting {
             return;

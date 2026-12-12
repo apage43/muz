@@ -31,7 +31,7 @@ pub(crate) struct DeskCmd {
     /// whose name contains SOURCE
     #[arg(long, value_name = "SOURCE", num_args = 0..=1, default_missing_value = "")]
     midi_in: Option<String>,
-    /// Run plugin renders in the desk process instead of the project's `mz-daemon`
+    /// Skip the project daemon and use separate plugin hosts for offline renders
     #[arg(long)]
     no_daemon: bool,
 }

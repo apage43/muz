@@ -13,6 +13,21 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use std::time::Duration;
+
+thread_local! {
+    static NEXT_HOST_TIMEOUT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Limit the next isolated host's block wait on this test thread only.
+pub fn limit_next_host(timeout: Duration) {
+    NEXT_HOST_TIMEOUT.with(|t| t.set(Some(timeout)));
+}
+
+pub(crate) fn take_host_timeout() -> Option<Duration> {
+    NEXT_HOST_TIMEOUT.with(std::cell::Cell::take)
+}
+
 /// Shared state of one registered fake plugin.
 #[derive(Debug, Default)]
 pub struct FakePlugin {
@@ -25,6 +40,7 @@ pub struct FakePlugin {
     /// when it differs from the one it reports at activation.
     running_latency: Option<u32>,
     announced: AtomicBool,
+    after_settle: Mutex<Option<fn()>>,
 }
 
 static REGISTRY: Mutex<BTreeMap<String, Arc<FakePlugin>>> = Mutex::new(BTreeMap::new());
@@ -95,6 +111,11 @@ impl FakePlugin {
     /// reactivated does.
     pub fn refuse_activation(&self) {
         self.refuse_activation.store(true, Ordering::Release);
+    }
+
+    /// Run a fault injection after the first block used to settle latency.
+    pub fn after_settle(&self, inject: fn()) {
+        *self.after_settle.lock().unwrap() = Some(inject);
     }
 
     /// Makes the plugin abort the whole process the next time it processes
@@ -169,6 +190,8 @@ impl PluginController for FakeController {
                 lines: [delay_line(delay), delay_line(delay)],
                 attached: self.attached.clone(),
                 crash: self.plugin.crash.clone(),
+                settled: false,
+                after_settle: *self.plugin.after_settle.lock().unwrap(),
                 announce: self.plugin.running_latency.map(|_| self.plugin.clone()),
             }),
             latency_frames: reported,
@@ -211,6 +234,8 @@ fn delay_line(delay: usize) -> VecDeque<f32> {
 /// Delays each input channel by `delay` frames.
 struct DelayProcessor {
     delay: usize,
+    settled: bool,
+    after_settle: Option<fn()>,
     lines: [VecDeque<f32>; 2],
     attached: Arc<AtomicBool>,
     crash: Arc<AtomicBool>,
@@ -227,6 +252,12 @@ impl PluginProcessor for DelayProcessor {
     }
 
     fn process(&mut self, block: PluginBlock<'_, '_>) {
+        if self.settled
+            && let Some(inject) = self.after_settle.take()
+        {
+            inject();
+        }
+        self.settled = true;
         if self.crash.load(Ordering::Acquire) {
             std::process::abort();
         }

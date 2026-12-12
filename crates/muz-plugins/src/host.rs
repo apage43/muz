@@ -584,7 +584,7 @@ pub fn inspect_plugin_params(alias_or_path: &str) -> Result<Vec<PluginParamSumma
 // ============================================================================
 
 /// Render mode applied through CLAP `clap.render`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RenderMode {
     Realtime,
     Offline,

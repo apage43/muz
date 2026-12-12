@@ -9,7 +9,7 @@
 //!   reads the worker's progress from the job's shm region.
 //!
 //! A desk without a daemon (none could be started, or the socket's daemon serves another
-//! project) keeps working in-process and says so in its status line.
+//! project) still runs external plugins in child processes for offline renders.
 //!
 //! The desk keeps one [`CompileSession`] per piece ([`SharedCompileSession`]), shared by its
 //! file watcher and its store worker, so a recompile after an edit reuses what the edit did not
@@ -175,7 +175,7 @@ pub fn restart_daemon_link(root: &Path, config: &DaemonLinkConfig) -> Result<Dae
 /// The status line when the desk could not attach.
 pub fn unattached_text(error: &AttachError) -> String {
     format!(
-        "Plugins render in the desk process: error[{}]: {error}",
+        "Daemon unavailable. Offline plugins use separate hosts. error[{}]: {error}",
         error.code()
     )
 }
@@ -195,7 +195,8 @@ pub fn is_saved_piece(ws: &CompiledWorkspace) -> bool {
 /// `cancel` stops the worker.
 ///
 /// `None` when the daemon cannot render it: the desk has no daemon, or `ws` is not the saved
-/// piece (pending edits evaluated in memory). The caller renders in-process then.
+/// piece (pending edits evaluated in memory). The caller runs the offline graph
+/// locally with a separate child for each external plugin.
 pub fn daemon_render(
     link: Option<&DaemonLink>,
     ws: &CompiledWorkspace,

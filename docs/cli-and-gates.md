@@ -90,7 +90,7 @@ Diagnostics print as `error[CODE]: message` or `warning[CODE]: message`, followe
 - `--no-daemon` forces in-process execution (`E0542` if an in-process `apply` would bypass a running daemon's edit lease).
 - **Incompatible-build fallback:** Without `--daemon`, `mz render`, `mz stems`, `mz check --audio`, and external `mz devices inspect` run in-process with a warning when the daemon on the socket speaks another wire protocol (from an older or newer build), instead of failing; passing `--daemon` still fails with `E0545`. `mz apply` and `mz changes rebase` still fail with `E0545` on a protocol mismatch because editing around a daemon would bypass its edit lease.
 - Static `mz check` and built-in `mz devices inspect` never contact a daemon unless `--daemon` is passed.
-- `mz desk` attaches on start and spawns `mz-daemon` if none is running (locating `$MZ_DAEMON`, then `mz-daemon` next to the `mz` executable, then on `PATH`); `mz desk --no-daemon` keeps offline plugin renders in the desk process.
+- `mz desk` attaches on start and spawns `mz-daemon` if none is running (locating `$MZ_DAEMON`, then `mz-daemon` next to the `mz` executable, then on `PATH`). With `mz desk --no-daemon`, the desk runs offline graphs locally and hosts external plugins in child processes.
 - Daemon attach diagnostics use codes `E0540`–`E0549` (including `E0544` when worker sources differ from the client, `E0545` for daemon/worker failures, `E0546` for capture read failures, `E0548`/`E0549` when starting the daemon fails).
 
 ### Managing `mz-daemon` (`mz daemon`)
@@ -102,7 +102,8 @@ Diagnostics print as `error[CODE]: message` or `warning[CODE]: message`, followe
 ### Plugin Crash Isolation & No Substitution
 
 - **Offline renders are isolated:** Offline `mz render`, `mz stems`, `mz check --audio`, and `mz dawproject --stems` host external CLAP/VST3 plugins out-of-process in a child `mz plugin-host` process (an internal hidden subcommand of the same `mz` binary). A crashing plugin fails the command with `E0532` (exit `4`) instead of taking `mz` down. When attached to `mz-daemon`, those commands and `mz devices inspect` run inside supervised daemon workers (reporting `E0545` / `worker.crashed` with the worker's stderr tail).
-- **Live desk playback limitation:** `mz desk`'s live real-time playback engine hosts external plugins inside the desk process, so a plugin crash during live playback can take the desk down. The desk's offline renders of saved source (Freeze, Render & Play, and the A side of A/B) run in the daemon.
+- **Desk offline renders** use supervised daemon workers for eligible saved source. For local renders, including unsaved edits and CPU profiles, each external plugin runs in its own `mz plugin-host` process. If a host crashes or times out, the job fails.
+- **Live desk playback limitation:** `mz desk`'s live real-time playback engine hosts external plugins inside the desk process, so a plugin crash during live playback can take the desk down.
 - **No plugin substitution:** External plugins are never silently replaced by a built-in synth. A missing or uninstalled external plugin raises warning `W0350` at static `mz check` and fails with `E0532` at render time.
 
 ---

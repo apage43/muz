@@ -91,6 +91,18 @@ pub enum PluginHosting {
     Isolated(PluginHostCommand),
 }
 
+impl PluginHosting {
+    /// Serve offline plugins in children of this exact `mz` executable.
+    /// Fail the job if this host cannot start.
+    pub fn isolated_mz() -> Self {
+        Self::Isolated(|| {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command.arg("plugin-host");
+            Ok(command)
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PrepareOptions {
     pub sample_rate: u32,
@@ -573,6 +585,10 @@ impl PreparedRender {
             if resolved.is_external_plugin() {
                 if let Some(mut kernel) = isolated.remove(&dev.node_id) {
                     kernel.set_meter_map(&topology.spine);
+                    #[cfg(any(test, feature = "testing"))]
+                    if let Some(timeout) = crate::testing::take_host_timeout() {
+                        kernel.set_block_timeout(timeout);
+                    }
                     // Its host process reports the latency with the block.
                     settle_latency(&mut kernel, rate);
                     let health = kernel.health();
@@ -580,7 +596,7 @@ impl PreparedRender {
                         .check()
                         .map_err(|e| plugin_error(dev, PluginFailure::Isolated(e)))?;
                     plugin_health.push((dev.node_id, health));
-                    plugin_modes.push((dev.node_id, None));
+                    plugin_modes.push((dev.node_id, kernel.render_mode()));
                     kernels.insert(dev.node_id, Box::new(kernel));
                     continue;
                 }
@@ -833,7 +849,7 @@ impl PreparedRender {
 
     /// The first plugin hosted out of process that has failed, as the
     /// render's error.
-    pub(crate) fn plugin_failure(&self) -> Option<RenderError> {
+    pub fn plugin_failure(&self) -> Option<RenderError> {
         self.plugin_health.iter().find_map(|(node, health)| {
             let failure = health.failure()?;
             Some(RenderError::Plugin {
