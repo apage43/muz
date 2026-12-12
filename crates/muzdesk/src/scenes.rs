@@ -25,7 +25,7 @@ pub const SCENES: &[(&str, Scene)] = &[
 
 pub fn apply_scene(state: &mut DeskState, name: &str) -> bool {
     if let Some((_, f)) = SCENES.iter().find(|(n, _)| *n == name) {
-        state.project_root = None;
+        state.document.project_root = None;
         // The scene's worker runs inline without a project, so nothing reaches the store.
         state.rebuild_desk_worker(false);
         f(state);
@@ -58,12 +58,13 @@ pub fn scene_default(s: &mut DeskState) {
     s.shell.library_tab = crate::state::LibraryTab::Pieces;
     s.sketch_view.track_picker_open = false;
     if let Some(sec) = s
+        .document
         .topology
         .spine
         .sections
         .iter()
         .find(|sec| sec.id.starts_with("chorus") || sec.id.starts_with("drop"))
-        .or_else(|| s.topology.spine.sections.first())
+        .or_else(|| s.document.topology.spine.sections.first())
         .cloned()
     {
         s.seek_to_tick(ScoreTick(sec.span.start.0 + CANONICAL_PPQ * 2));
@@ -84,7 +85,7 @@ pub fn scene_playing_meters(s: &mut DeskState) {
     apply_active_meters(s);
     s.set_status(format!(
         "Playing {} at {}",
-        s.topology.piece_name,
+        s.document.topology.piece_name,
         s.playhead_bar_beat()
     ));
 }
@@ -140,6 +141,13 @@ pub fn scene_review_abx(s: &mut DeskState) {
     scene_default(s);
     s.shell.rail = Some(Rail::Review);
     s.shell.review_tab = ReviewTab::ToAnswer;
+    if !s.strips.is_empty() && !s.strips[0].params.is_empty() {
+        // A scene is a picture: its demo edit stays in memory and is never staged into
+        // the project's collaboration store.
+        let project_root = s.document.project_root.take();
+        s.set_strip_param_norm(0, 0, 0.72, true);
+        s.document.project_root = project_root;
+    }
     s.abx.compare_active = true;
     s.abx.scene_pair();
     s.abx.lufs_a = Some(-11.4);
@@ -147,13 +155,6 @@ pub fn scene_review_abx(s: &mut DeskState) {
     s.abx.reseed_trials(SCENE_ABX_TRIAL_SEED);
     s.switch_abx(AbxSide::X);
     s.toggle_abx_reveal();
-    if !s.strips.is_empty() && !s.strips[0].params.is_empty() {
-        // A scene is a picture: its demo edit stays in memory and is never staged into
-        // the project's collaboration store.
-        let project_root = s.project_root.take();
-        s.set_strip_param_norm(0, 0, 0.72, true);
-        s.project_root = project_root;
-    }
 }
 
 /// Piece-first full-stage vertical Source viewer (entry file selected, std/packs collapsed).
@@ -196,7 +197,7 @@ fn seed_demo_cpu_and_freeze(s: &mut DeskState) {
             s.node_cpu_pct.insert(first_nid, base_cpu);
         }
     }
-    if let Some(tr) = s.topology.tracks.get(2) {
+    if let Some(tr) = s.document.topology.tracks.get(2) {
         s.freeze_states
             .insert(tr.track_id.clone(), FreezeStatus::Frozen);
     }
@@ -206,7 +207,7 @@ fn seed_demo_collab_if_empty(s: &mut DeskState) {
     if s.notes.is_empty() {
         s.notes.push(NoteRecord {
             ulid: "01JDESKSCENE00000000000001".into(),
-            base_revision: s.revision,
+            base_revision: s.document.revision,
             section: s.active_section().map(|sec| sec.id.clone()),
             span: s.active_section().map(|sec| sec.span),
             part_id: Some(s.selected_track_name().to_owned()),
@@ -219,7 +220,7 @@ fn seed_demo_collab_if_empty(s: &mut DeskState) {
         s.requests.push(RequestRecord {
             blind: false,
             ulid: "01JDESKSCENE00000000000002".into(),
-            base_revision: s.revision,
+            base_revision: s.document.revision,
             prompt: "Chorus rhythm crunch vs clean headroom?".into(),
             candidates: vec![
                 RequestCandidate {

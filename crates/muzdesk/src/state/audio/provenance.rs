@@ -182,7 +182,7 @@ pub(super) fn provenance_index(plan: &muz_perform::PerformancePlan<'_>) -> Vec<T
 
 impl DeskState {
     pub fn active_source_locations(&self, tick: ScoreTick) -> Vec<ActiveSourceLocation> {
-        let now = self.topology.spine.ticks_to_seconds(tick).0;
+        let now = self.document.topology.spine.ticks_to_seconds(tick).0;
         let audible = self.track_audibilities();
         let bounce = self
             .audio_backend
@@ -190,7 +190,7 @@ impl DeskState {
             .as_ref()
             .filter(|_| !self.abx.compare_active);
         let mut locations = Vec::new();
-        for (index, track) in self.topology.tracks.iter().enumerate() {
+        for (index, track) in self.document.topology.tracks.iter().enumerate() {
             let hears_track = bounce.map_or_else(
                 || audible.get(index).copied().unwrap_or(true) && !self.is_track_score_muted(index),
                 |bounce| bounce.audible_tracks.contains(&track.track_id),

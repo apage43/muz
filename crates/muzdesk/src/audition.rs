@@ -150,14 +150,16 @@ fn same_value(a: f32, b: f32) -> bool {
 
 impl DeskState {
     pub fn audible_workspace(&self) -> &CompiledWorkspace {
-        self.audition
+        self.edits
+            .audition
             .playing_source
             .as_ref()
-            .map_or(&self.workspace, |source| &*source.workspace)
+            .map_or(&self.document.workspace, |source| &*source.workspace)
     }
 
     pub(crate) fn audition_source_key(&self) -> Option<&str> {
-        self.audition
+        self.edits
+            .audition
             .playing_source
             .as_ref()
             .map(|source| source.key.as_str())
@@ -165,15 +167,15 @@ impl DeskState {
 
     /// Topology of the graph the engine plays, which live mix overrides are relative to.
     pub fn mix_reference_topology(&self) -> &SessionTopology {
-        match &self.audition.playing {
-            AuditionGraph::Source => &self.topology,
+        match &self.edits.audition.playing {
+            AuditionGraph::Source => &self.document.topology,
             AuditionGraph::Edits(topo) => topo,
         }
     }
 
     /// Why the pending record `ulid` does not sound as staged, if it does not.
     pub fn audition_failure(&self, ulid: &str) -> Option<&str> {
-        self.audition.failures.get(ulid).map(String::as_str)
+        self.edits.audition.failures.get(ulid).map(String::as_str)
     }
 
     /// Bring the engine's graph in line with the source and the pending records: nothing to
@@ -182,43 +184,54 @@ impl DeskState {
     pub fn sync_audition(&mut self) {
         if self.loading_seq.is_some()
             || self.desk_worker_busy()
-            || self.audition.pending_loads.len() >= MAX_PENDING_LOADS
+            || self.edits.audition.pending_loads.len() >= MAX_PENDING_LOADS
         {
             return;
         }
         let key = AuditionKey {
-            source_generation: self.source_generation,
-            ulids: self.changes.iter().map(|c| c.record.ulid.clone()).collect(),
+            source_generation: self.document.source_generation,
+            ulids: self
+                .edits
+                .changes
+                .iter()
+                .map(|c| c.record.ulid.clone())
+                .collect(),
         };
-        if self.audition.requested.as_ref() == Some(&key) {
+        if self.edits.audition.requested.as_ref() == Some(&key) {
             return;
         }
         self.clear_audition_banner();
-        self.audition.requested = Some(key.clone());
+        self.edits.audition.requested = Some(key.clone());
         if key.ulids.is_empty() {
-            self.audition.failures.clear();
-            self.audition.error = None;
+            self.edits.audition.failures.clear();
+            self.edits.audition.error = None;
             let latest_graph = self
+                .edits
                 .audition
                 .pending_loads
                 .last_key_value()
-                .map_or(&self.audition.playing, |(_, load)| &load.graph);
+                .map_or(&self.edits.audition.playing, |(_, load)| &load.graph);
             let on_source = matches!(latest_graph, AuditionGraph::Source);
             if !on_source {
-                self.load_audition_graph(self.workspace.clone(), AuditionGraph::Source);
+                self.load_audition_graph(self.document.workspace.clone(), AuditionGraph::Source);
             }
             return;
         }
-        if self.audition.in_flight.is_none() {
+        if self.edits.audition.in_flight.is_none() {
             self.spawn_audition(key);
         }
     }
 
     fn spawn_audition(&mut self, key: AuditionKey) {
-        self.audition.in_flight = Some(key.clone());
-        let source = self.workspace.clone();
-        let records: Vec<ChangeRecord> = self.changes.iter().map(|c| c.record.clone()).collect();
-        let root = self.project_root.clone();
+        self.edits.audition.in_flight = Some(key.clone());
+        let source = self.document.workspace.clone();
+        let records: Vec<ChangeRecord> = self
+            .edits
+            .changes
+            .iter()
+            .map(|c| c.record.clone())
+            .collect();
+        let root = self.document.project_root.clone();
         let tx = self.services.bg_jobs.sender();
         let waker = self.services.waker.0.clone();
         let spawned = std::thread::Builder::new()
@@ -231,7 +244,7 @@ impl DeskState {
                 }
             });
         if let Err(e) = spawned {
-            self.audition.in_flight = None;
+            self.edits.audition.in_flight = None;
             self.set_audition_banner(format!("Could not evaluate pending edits: {e}"));
         }
     }
@@ -242,51 +255,52 @@ impl DeskState {
         key: AuditionKey,
         result: Result<Box<ChangeEvaluation>, String>,
     ) {
-        self.audition.in_flight = None;
+        self.edits.audition.in_flight = None;
         if self.loading_seq.is_some()
             || self.desk_worker_busy()
-            || key.source_generation != self.source_generation
-            || self.audition.pending_loads.len() >= MAX_PENDING_LOADS
+            || key.source_generation != self.document.source_generation
+            || self.edits.audition.pending_loads.len() >= MAX_PENDING_LOADS
         {
-            self.audition.requested = None;
+            self.edits.audition.requested = None;
             self.sync_audition();
             return;
         }
-        if self.audition.requested.as_ref() != Some(&key) {
-            if let Some(next) = self.audition.requested.clone()
+        if self.edits.audition.requested.as_ref() != Some(&key) {
+            if let Some(next) = self.edits.audition.requested.clone()
                 && !next.ulids.is_empty()
             {
                 self.spawn_audition(next);
             }
             return;
         }
-        self.audition.failures.clear();
+        self.edits.audition.failures.clear();
         let (ws, graph) = match result {
             Ok(eval) => {
-                self.audition.error = None;
-                self.audition.failures = eval.failures.into_iter().collect();
+                self.edits.audition.error = None;
+                self.edits.audition.failures = eval.failures.into_iter().collect();
                 let topo = ensure_renderable_topology(&eval.workspace);
                 (eval.workspace, AuditionGraph::Edits(Box::new(topo)))
             }
             Err(e) => {
-                self.audition.error = Some(e);
-                (self.workspace.clone(), AuditionGraph::Source)
+                self.edits.audition.error = Some(e);
+                (self.document.workspace.clone(), AuditionGraph::Source)
             }
         };
         self.load_audition_graph(ws, graph);
-        if let Some(e) = &self.audition.error {
+        if let Some(e) = &self.edits.audition.error {
             self.set_audition_banner(format!(
                 "Pending edits do not compile, playing the source: {e}"
             ));
-        } else if let Some((ulid, why)) = self.audition.failures.iter().next() {
+        } else if let Some((ulid, why)) = self.edits.audition.failures.iter().next() {
             let summary = self
+                .edits
                 .changes
                 .iter()
                 .find(|c| &c.record.ulid == ulid)
                 .map_or(ulid.as_str(), |c| c.record.summary.as_str());
             self.set_audition_banner(format!(
                 "{} pending edit(s) do not sound as staged; {summary}: {why}",
-                self.audition.failures.len()
+                self.edits.audition.failures.len()
             ));
         }
     }
@@ -296,12 +310,12 @@ impl DeskState {
         let previous = self.error_banner.clone();
         self.set_error(message);
         if let Some(shown) = self.error_banner.clone() {
-            self.audition.banner = Some((shown, previous));
+            self.edits.audition.banner = Some((shown, previous));
         }
     }
 
     pub(crate) fn clear_audition_banner(&mut self) {
-        if let Some((banner, previous)) = self.audition.banner.take()
+        if let Some((banner, previous)) = self.edits.audition.banner.take()
             && self.error_banner.as_ref() == Some(&banner)
         {
             self.error_banner = previous;
@@ -315,6 +329,7 @@ impl DeskState {
         let evaluated = build_strips_from_topology(engine_topo);
         let mut mix_changed = false;
         let ops: Vec<(String, muz_proto::ParamOverrideOp)> = self
+            .edits
             .changes
             .iter()
             .flat_map(|c| {
@@ -339,10 +354,10 @@ impl DeskState {
             let Some(value) = value else {
                 continue;
             };
-            let applied =
-                self.audition.error.is_none() && !self.audition.failures.contains_key(&ulid);
+            let applied = self.edits.audition.error.is_none()
+                && !self.edits.audition.failures.contains_key(&ulid);
             if applied && !same_value(value, op.to_value) {
-                self.audition.failures.insert(
+                self.edits.audition.failures.insert(
                     ulid.clone(),
                     format!("evaluates to {value:.3}, staged {:.3}", op.to_value),
                 );
@@ -384,7 +399,7 @@ impl DeskState {
     /// swapped it in (at once when no engine runs).
     fn load_audition_graph(&mut self, ws: CompiledWorkspace, graph: AuditionGraph) {
         let topology = match &graph {
-            AuditionGraph::Source => self.topology.clone(),
+            AuditionGraph::Source => self.document.topology.clone(),
             AuditionGraph::Edits(topology) => (**topology).clone(),
         };
         let audition_source = matches!(graph, AuditionGraph::Edits(_)).then(|| AuditionSource {
@@ -395,7 +410,7 @@ impl DeskState {
             Some(eng) => {
                 let mix = crate::mix::compute_live_mix_state(&topology, &self.strips);
                 let seq = eng.load_workspace_with_mix(Box::new(ws), SwapMode::Gapless, Some(mix));
-                self.audition.pending_loads.insert(
+                self.edits.audition.pending_loads.insert(
                     seq,
                     PendingAuditionLoad {
                         graph,
@@ -404,7 +419,7 @@ impl DeskState {
                 );
             }
             None => {
-                self.audition.pending_loads.clear();
+                self.edits.audition.pending_loads.clear();
                 self.install_audible_graph(graph, audition_source);
             }
         }
@@ -413,8 +428,8 @@ impl DeskState {
     fn install_audible_graph(&mut self, graph: AuditionGraph, source: Option<AuditionSource>) {
         let changed =
             self.audition_source_key() != source.as_ref().map(|source| source.key.as_str());
-        self.audition.playing = graph;
-        self.audition.playing_source = source;
+        self.edits.audition.playing = graph;
+        self.edits.audition.playing_source = source;
         let topology = self.mix_reference_topology().clone();
         self.reconcile_controls_with(&topology);
         if changed {
@@ -429,14 +444,14 @@ impl DeskState {
         let Some(engine) = &self.services.engine else {
             return false;
         };
-        if !self.audition.has_pending_loads() {
+        if !self.edits.audition.has_pending_loads() {
             return false;
         }
         let latest = engine.latest_load_seq();
         let pending = engine.is_load_pending();
         let failed = engine.failed_load_seq();
         let completed = engine.loaded_seq();
-        let loads = &mut self.audition.pending_loads;
+        let loads = &mut self.edits.audition.pending_loads;
         let before = loads.len();
         let installed = loads.remove(&completed);
         // A superseded request may already have passed the engine's swap fence.

@@ -370,7 +370,7 @@ fn channel_strip_card(
     accent: Color,
     _compact: bool,
 ) -> El {
-    let generation = s.source_generation;
+    let generation = s.document.source_generation;
     let gain_target = ControlEdit::new(generation, Control::Gain(idx));
     let pan_target = ControlEdit::new(generation, Control::Pan(idx));
     let h = metrics.strip_card_h;
@@ -436,7 +436,7 @@ fn channel_strip_card(
             )
         })
         .on_double_press(move |st: &mut DeskState| {
-            if st.source_generation == generation {
+            if st.document.source_generation == generation {
                 st.set_strip_gain_db(idx, default_gain, true);
             }
         })
@@ -514,7 +514,7 @@ fn channel_strip_card(
             )
         })
         .on_double_press(move |st: &mut DeskState| {
-            if st.source_generation == generation {
+            if st.document.source_generation == generation {
                 st.set_strip_pan(idx, default_pan, true);
             }
         })
@@ -910,8 +910,8 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     // Hash all mutable row inputs so M/S toggles, selection, Freeze transitions, CPU updates,
     // source edits, and resizes ALWAYS repaint mounted virtual rows immediately.
     let mut ver_hasher = DefaultHasher::new();
-    s.source_generation.hash(&mut ver_hasher);
-    s.revision.hash(&mut ver_hasher);
+    s.document.source_generation.hash(&mut ver_hasher);
+    s.document.revision.hash(&mut ver_hasher);
     row_count.hash(&mut ver_hasher);
     sort_ver.hash(&mut ver_hasher);
     s.selection.device.hash(&mut ver_hasher);
@@ -1366,7 +1366,8 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
 
     let sidechain_count_for = |node_ids: &[NodeId]| -> usize {
         let set: BTreeSet<NodeId> = node_ids.iter().copied().collect();
-        s.topology
+        s.document
+            .topology
             .edges
             .iter()
             .filter(|e| e.is_sidechain && set.contains(&e.to))
@@ -1380,7 +1381,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
     match &s.shell.flow_drill {
         FlowDrill::Piece => {
             let groups = s.bus_groups();
-            let show_grouped = s.topology.tracks.len() > 16 || groups.len() > 4;
+            let show_grouped = s.document.topology.tracks.len() > 16 || groups.len() > 4;
 
             // Compute topological depth from `master` for each non-master bus so multi-hop
             // hierarchies (`kick_bus -> drums_bus -> master`) place cleanly in left-to-right tiers.
@@ -1598,7 +1599,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
             }
 
             // 3. Explicit track aux sends (`TrackBinding::extra_sends`)
-            for (ti, tr) in s.topology.tracks.iter().enumerate() {
+            for (ti, tr) in s.document.topology.tracks.iter().enumerate() {
                 if let Some(&from_idx) = track_node_by_idx.get(&ti) {
                     for send in &tr.extra_sends {
                         if let Some(&to_idx) = bus_node_by_id.get(&send.bus_id)
@@ -1621,7 +1622,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
             let mut bus_node_by_id: BTreeMap<String, usize> = BTreeMap::new();
 
             // Column 0: tracks & child sub-buses feeding `bus_id`
-            for (ti, tr) in s.topology.tracks.iter().enumerate() {
+            for (ti, tr) in s.document.topology.tracks.iter().enumerate() {
                 if tr.output_bus == *bus_id
                     && let Some(st) = s.strips.get(ti)
                 {
@@ -1694,7 +1695,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
             if let Some(self_st) = self_bus_strip {
                 let self_nodes: BTreeSet<NodeId> = self_st.chain_nodes.iter().copied().collect();
                 let mut added_sc_strips: BTreeSet<usize> = BTreeSet::new();
-                for edge in &s.topology.edges {
+                for edge in &s.document.topology.edges {
                     if edge.is_sidechain
                         && self_nodes.contains(&edge.to)
                         && let Some((si, src_st)) = s
@@ -1731,7 +1732,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
             // Include any Aux send target buses referenced by tracks in this bus (in Col 1 below Bus)
             let mut aux_targets: Vec<String> = Vec::new();
             for &ti in track_node_by_idx.keys() {
-                if let Some(tr) = s.topology.tracks.get(ti) {
+                if let Some(tr) = s.document.topology.tracks.get(ti) {
                     for send in &tr.extra_sends {
                         if send.bus_id != *bus_id && !aux_targets.contains(&send.bus_id) {
                             aux_targets.push(send.bus_id.clone());
@@ -1802,7 +1803,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
             if let Some(bus_idx) = self_bus_idx {
                 for (&ti, &from_idx) in &track_node_by_idx {
                     raw_edges.push((from_idx, bus_idx, FlowEdgeKind::Main));
-                    if let Some(tr) = s.topology.tracks.get(ti) {
+                    if let Some(tr) = s.document.topology.tracks.get(ti) {
                         for send in &tr.extra_sends {
                             if let Some(&to_idx) = bus_node_by_id.get(&send.bus_id)
                                 && from_idx != to_idx
@@ -1831,7 +1832,12 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
             if let Some(st) = s.strips.get(*ti) {
                 let mut prev_idx: Option<usize> = None;
                 for (di, &nid) in st.chain_nodes.iter().enumerate() {
-                    let dev = s.topology.devices.iter().find(|d| d.node_id == nid);
+                    let dev = s
+                        .document
+                        .topology
+                        .devices
+                        .iter()
+                        .find(|d| d.node_id == nid);
                     let title = dev
                         .map(|d| d.spec.type_id.clone())
                         .unwrap_or_else(|| "device".into());
@@ -1898,7 +1904,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
                         raw_edges.push((p, out_idx, FlowEdgeKind::Main));
                     }
                 }
-                if let Some(tr) = s.topology.tracks.get(*ti) {
+                if let Some(tr) = s.document.topology.tracks.get(*ti) {
                     for (ai, send) in tr.extra_sends.iter().enumerate() {
                         if let Some(aux_bus) =
                             s.strips.iter().find(|b| b.is_bus && b.id == send.bus_id)
@@ -2296,7 +2302,7 @@ fn add_topology_aux_and_sidechain_edges(
             node_owner.entry(nid).or_insert(idx);
         }
     }
-    for edge in &s.topology.edges {
+    for edge in &s.document.topology.edges {
         let Some(&u) = node_owner.get(&edge.from) else {
             continue;
         };
@@ -2429,7 +2435,7 @@ fn flow_graph_view(s: &DeskState, w: f32, h: f32, _compact: bool) -> El {
     let mut crumbs = row().items_center().gap(6.0).child(
         link(
             "fg-crumb-piece",
-            &s.topology.piece_name,
+            &s.document.topology.piece_name,
             "Return to top-level piece bus overview",
         )
         .on_press(|st: &mut DeskState| st.shell.flow_drill = FlowDrill::Piece),
@@ -2442,7 +2448,7 @@ fn flow_graph_view(s: &DeskState, w: f32, h: f32, _compact: bool) -> El {
                 .child(body_bold(theme::humanize_bus_name(bus_id), theme::text()));
         }
         FlowDrill::Track(ti) => {
-            if let Some(tr) = s.topology.tracks.get(*ti) {
+            if let Some(tr) = s.document.topology.tracks.get(*ti) {
                 let bid = tr.output_bus.clone();
                 crumbs = crumbs
                     .child(meta_text("›", theme::faint()))
@@ -2504,7 +2510,7 @@ fn flow_graph_view(s: &DeskState, w: f32, h: f32, _compact: bool) -> El {
                                 st.shell.flow_drill = FlowDrill::Track(st.selection.track);
                             }
                             FlowDrill::Track(ti) => {
-                                if let Some(tr) = st.topology.tracks.get(*ti) {
+                                if let Some(tr) = st.document.topology.tracks.get(*ti) {
                                     st.shell.flow_drill = FlowDrill::Bus(tr.output_bus.clone());
                                 } else {
                                     st.shell.flow_drill = FlowDrill::Piece;
@@ -3329,7 +3335,7 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
                     p,
                     slider_w,
                     is_auto,
-                    s.source_generation,
+                    s.document.source_generation,
                 ));
             }
 
@@ -3364,7 +3370,7 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
                             p,
                             slider_w,
                             is_auto,
-                            s.source_generation,
+                            s.document.source_generation,
                         ));
                     }
                 }
@@ -3434,7 +3440,7 @@ fn inspector_param_slider(
             )
         })
         .on_double_press(move |state: &mut DeskState| {
-            if state.source_generation == generation {
+            if state.document.source_generation == generation {
                 state.set_strip_param_norm(si, pi, def_n, true);
             }
         })

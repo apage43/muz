@@ -460,7 +460,7 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
                         s.shell.flow_drill = FlowDrill::Track(s.selection.track);
                     }
                     FlowDrill::Track(ti) => {
-                        if let Some(tr) = s.topology.tracks.get(*ti) {
+                        if let Some(tr) = s.document.topology.tracks.get(*ti) {
                             s.shell.flow_drill = FlowDrill::Bus(tr.output_bus.clone());
                         } else {
                             s.shell.flow_drill = FlowDrill::Piece;

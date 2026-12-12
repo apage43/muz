@@ -190,8 +190,8 @@ fn frozen_track_persists_validates_and_goes_stale_after_source_change() {
 
 fn master(desk: &DeskState, freeze: bool) -> Vec<f32> {
     let mut prep = PreparedRender::prepare(
-        &desk.workspace,
-        desk.topology.clone(),
+        &desk.document.workspace,
+        desk.document.topology.clone(),
         &PrepareOptions::default(),
     )
     .unwrap();
@@ -201,7 +201,7 @@ fn master(desk: &DeskState, freeze: bool) -> Vec<f32> {
                 .set_frozen_input(id, input.pcm, input.captured);
         }
     }
-    let mix = compute_live_mix_state(&desk.topology, &desk.strips);
+    let mix = compute_live_mix_state(&desk.document.topology, &desk.strips);
     prep.executor.set_render_mix(mix.overrides, mix.muted_edges);
     prep.render(&RenderRequest {
         scope: RenderScope::Span {
@@ -346,18 +346,18 @@ fn auditioned_score_edits_feed_bounce_and_freeze() {
     desk.stage_sketch_override().unwrap();
     desk.sync_audition();
     let until = Instant::now() + Duration::from_secs(5);
-    while desk.audition.is_settling() {
+    while desk.edits.audition.is_settling() {
         desk.poll_background_jobs();
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_ne!(
         desk.audible_workspace().source.files,
-        desk.workspace.source.files
+        desk.document.workspace.source.files
     );
     assert_eq!(
         desk.audible_workspace().source.root_dir,
-        desk.workspace.source.root_dir
+        desk.document.workspace.source.root_dir
     );
     wait_for_job(&mut desk, BgJobKind::Freeze("lead".into()));
     assert_eq!(desk.freeze_status_for("lead"), FreezeStatus::OutOfDate);
@@ -455,7 +455,7 @@ fn a_failed_sketch_write_leaves_the_draft_dirty_across_switches() {
     std::fs::write(piece.dir.path().join(".muzdesk"), "").unwrap();
     desk.stage_sketch_override().unwrap();
     assert!(desk.is_sketch_dirty());
-    assert!(desk.changes.is_empty());
+    assert!(desk.edits.changes.is_empty());
     assert!(
         desk.error_banner
             .as_deref()
@@ -490,9 +490,15 @@ fn an_engine_load_failure_keeps_the_previous_target_and_frozen_mix() {
     desk.set_strip_gain_db(strip(&desk, "lead"), -13.0, false);
     desk.play();
     desk.open_piece_path(&broken);
-    assert_eq!(desk.compile_target_path.as_ref(), Some(&piece.target));
+    assert_eq!(
+        desk.document.compile_target_path.as_ref(),
+        Some(&piece.target)
+    );
     wait_for_piece(&mut desk);
-    assert_eq!(desk.compile_target_path.as_ref(), Some(&piece.target));
+    assert_eq!(
+        desk.document.compile_target_path.as_ref(),
+        Some(&piece.target)
+    );
     assert_eq!(engine.loaded_seq(), installed_seq);
     assert_eq!(desk.strips[strip(&desk, "lead")].gain_db, -13.0);
     assert!(Arc::ptr_eq(&desk.frozen_strips["lead"].input.pcm, &pcm));
@@ -516,7 +522,7 @@ fn sketch_stage_acknowledges_only_the_submitted_edit_version() {
     assert!(desk.is_sketch_dirty());
     desk.sketch.set_velocity(id, 0.5).unwrap();
     assert!(desk.wait_for_desk_worker(Duration::from_secs(5)));
-    assert_eq!(desk.changes.len(), 1);
+    assert_eq!(desk.edits.changes.len(), 1);
     assert!(desk.is_sketch_dirty());
     assert_eq!(
         desk.sketch_drafts.values().next().unwrap().notes,
@@ -541,6 +547,7 @@ fn undo_sketch_before_stage_reply(fail_write: bool) {
     let baseline = desk.sketch.notes.clone();
     let lead = desk.selection.track;
     let pad = desk
+        .document
         .topology
         .tracks
         .iter()
@@ -556,14 +563,14 @@ fn undo_sketch_before_stage_reply(fail_write: bool) {
     assert!(desk.wait_for_desk_worker(Duration::from_secs(5)));
     assert!(desk.pending_stage_drafts.is_empty());
     if fail_write {
-        assert!(desk.changes.is_empty());
+        assert!(desk.edits.changes.is_empty());
         assert!(
             desk.error_banner
                 .as_deref()
                 .is_some_and(|message| message.contains("Save edit failed"))
         );
     } else {
-        assert_eq!(desk.changes[0].record.ulid, staged);
+        assert_eq!(desk.edits.changes[0].record.ulid, staged);
     }
 
     desk.sketch_pick_track(pad);
@@ -588,6 +595,7 @@ fn bus_freeze_rejects_outside_taps_without_changing_the_route() {
     let piece = Piece::new(PIECE);
     let mut desk = piece.open();
     let track = desk
+        .document
         .topology
         .tracks
         .iter()
@@ -596,6 +604,7 @@ fn bus_freeze_rejects_outside_taps_without_changing_the_route() {
     let pre_fader = track.instrument_node.unwrap();
     let post_fader = *track.insert_nodes.last().unwrap();
     let master = desk
+        .document
         .topology
         .buses
         .iter()
@@ -627,9 +636,9 @@ fn bus_freeze_rejects_outside_taps_without_changing_the_route() {
             gain_db: -12.0,
             is_sidechain,
         };
-        desk.topology.edges.push(edge.clone());
+        desk.document.topology.edges.push(edge.clone());
         assert_eq!(desk.start_freeze(target.clone()), Err(expected));
-        assert_eq!(desk.topology.edges.pop(), Some(edge));
+        assert_eq!(desk.document.topology.edges.pop(), Some(edge));
         assert!(desk.bg_jobs.is_empty());
     }
 }
@@ -783,16 +792,16 @@ fn focus_and_refresh_never_redirect_a_pressed_control() {
     let mut desk = piece.open();
     let lead = strip(&desk, "lead");
     let pad = strip(&desk, "pad");
-    let pressed = ControlEdit::new(desk.source_generation, Control::Gain(lead));
+    let pressed = ControlEdit::new(desk.document.source_generation, Control::Gain(lead));
     assert!(pressed.accepts(&mut desk, Phase::Down));
     desk.sketch_pick_track(pad);
     assert_eq!(desk.review.note_scope_track, Some(pad));
-    let unrelated = ControlEdit::new(desk.source_generation, Control::Gain(pad));
+    let unrelated = ControlEdit::new(desk.document.source_generation, Control::Gain(pad));
     assert!(!unrelated.accepts(&mut desk, Phase::Move));
     assert!(pressed.accepts(&mut desk, Phase::Up));
     assert!(pressed.accepts(&mut desk, Phase::Down));
     desk.drill_into(FlowDrill::Track(pad));
-    let instrument = desk.topology.tracks[pad].instrument_node.unwrap();
+    let instrument = desk.document.topology.tracks[pad].instrument_node.unwrap();
     desk.open_inspector_for_node(instrument);
     let span = desk.span_for_bars(2, 2);
     desk.set_bar_selection(Some(span));
@@ -809,16 +818,16 @@ fn focus_and_refresh_never_redirect_a_pressed_control() {
     assert_eq!(desk.selection.track, new_pad);
     assert_eq!(
         desk.selection.device,
-        desk.topology.tracks[new_pad].instrument_node
+        desk.document.topology.tracks[new_pad].instrument_node
     );
     assert_eq!(desk.shell.flow_drill, FlowDrill::Track(new_pad));
     assert_eq!(desk.review.note_scope_track, Some(new_pad));
     assert_eq!(desk.review.note_scope_bars, Some(span));
     assert_eq!(desk.sketch.part_id, "pad");
     assert!(!pressed.accepts(&mut desk, Phase::Up));
-    let rebound = ControlEdit::new(desk.source_generation, Control::Gain(lead));
+    let rebound = ControlEdit::new(desk.document.source_generation, Control::Gain(lead));
     assert!(!rebound.accepts(&mut desk, Phase::Up));
-    assert!(desk.changes.is_empty());
+    assert!(desk.edits.changes.is_empty());
     desk.shutdown();
 }
 

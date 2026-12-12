@@ -52,7 +52,7 @@ impl Selection {
 
 impl DeskState {
     fn focus_track(&mut self, track: usize) -> bool {
-        if track >= self.topology.tracks.len() || self.selection.track == track {
+        if track >= self.document.topology.tracks.len() || self.selection.track == track {
             return false;
         }
         self.selection.track = track;
@@ -77,7 +77,7 @@ impl DeskState {
     /// The Sketch picker explicitly switches away from the current draft.
     pub fn sketch_pick_track(&mut self, track: usize) {
         self.sketch_view.track_picker_open = false;
-        self.focus_track(track.min(self.topology.tracks.len().saturating_sub(1)));
+        self.focus_track(track.min(self.document.topology.tracks.len().saturating_sub(1)));
         self.reload_sketch_for_target(false);
         self.sync_keyboard_to_playhead();
     }
@@ -133,7 +133,7 @@ impl ControlEdit {
         }
     }
     pub(crate) fn accepts(self, desk: &mut DeskState, phase: rune::Phase) -> bool {
-        if self.generation != desk.source_generation {
+        if self.generation != desk.document.source_generation {
             return false;
         }
         match phase {

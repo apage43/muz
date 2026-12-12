@@ -114,7 +114,7 @@ pub fn compact_song_map_bar(s: &DeskState, w: f32, h: f32) -> El {
         .clip_rounded(6.0)
         .cursor(Cursor::Default);
 
-    for (idx, sec) in s.topology.spine.sections.iter().enumerate() {
+    for (idx, sec) in s.document.topology.spine.sections.iter().enumerate() {
         let x0 = geom.tick_to_x(sec.span.start);
         let x1 = geom.tick_to_x(sec.span.end);
         if x1 < 0.0 || x0 > inner_w {
@@ -340,7 +340,7 @@ fn arrangement_header(
         "{} bars · {} · {} tracks",
         s.total_bars(),
         s.total_duration_label(),
-        s.topology.tracks.len()
+        s.document.topology.tracks.len()
     );
     let mut header_left = row()
         .items_center()
@@ -454,8 +454,10 @@ fn arrangement_header(
                         st.collapsed_buses.insert(bid.clone());
                     }
                 }
-                st.bus_collapse_memory
-                    .insert(st.compile_target_path.clone(), st.collapsed_buses.clone());
+                st.bus_collapse_memory.insert(
+                    st.document.compile_target_path.clone(),
+                    st.collapsed_buses.clone(),
+                );
             }),
         );
     }
@@ -607,8 +609,13 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
         .on_drag(move |st: &mut DeskState, d: &mut Drag, tx: &mut Tx| {
             let ov = st.overview_geometry_for(timeline_w);
             let snap = !tx.mods().alt;
-            let snap_tick =
-                |t: ScoreTick| -> ScoreTick { if snap { st.bars.nearest_boundary(t) } else { t } };
+            let snap_tick = |t: ScoreTick| -> ScoreTick {
+                if snap {
+                    st.document.bars.nearest_boundary(t)
+                } else {
+                    t
+                }
+            };
             match d.phase {
                 Phase::Down => {
                     let t = ov.x_to_tick(d.x);
@@ -628,7 +635,7 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
             }
         });
 
-    for (idx, sec) in s.topology.spine.sections.iter().enumerate() {
+    for (idx, sec) in s.document.topology.spine.sections.iter().enumerate() {
         let x0 = overview_geom.tick_to_x(sec.span.start);
         let x1 = overview_geom.tick_to_x(sec.span.end);
         if x1 < 0.0 || x0 > timeline_w {
@@ -672,7 +679,11 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                     let ov = st.overview_geometry_for(timeline_w);
                     let snap = !tx.mods().alt;
                     let snap_tick = |t: ScoreTick| -> ScoreTick {
-                        if snap { st.bars.nearest_boundary(t) } else { t }
+                        if snap {
+                            st.document.bars.nearest_boundary(t)
+                        } else {
+                            t
+                        }
                     };
                     match d.phase {
                         Phase::Down => {}
@@ -807,7 +818,7 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
                                     } else {
-                                        st.bars.nearest_boundary(ScoreTick(raw))
+                                        st.document.bars.nearest_boundary(ScoreTick(raw))
                                     };
                                     if snapped < cur.end {
                                         st.set_loop_span(Some(TickSpan {
@@ -860,7 +871,7 @@ fn song_map_row(s: &DeskState, f: &ArrangementFrame) -> El {
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
                                     } else {
-                                        st.bars.nearest_boundary(ScoreTick(raw))
+                                        st.document.bars.nearest_boundary(ScoreTick(raw))
                                     };
                                     if snapped > cur.start {
                                         st.set_loop_span(Some(TickSpan {
@@ -911,7 +922,7 @@ fn harmony_row(s: &DeskState, f: &ArrangementFrame) -> El {
     } = *f;
 
     let mut all_chords: Vec<(ScoreTick, ScoreTick, &str)> = Vec::new();
-    for sec in &s.topology.spine.sections {
+    for sec in &s.document.topology.spine.sections {
         for (i, (tick, ch)) in sec.harmony.iter().enumerate() {
             let end = sec
                 .harmony
@@ -1401,7 +1412,7 @@ fn track_lane_rows(
 
     let group_color = theme::bus_hue(group.color_idx);
     let group_dim = theme::bus_hue_dim(group.color_idx);
-    let Some(tr) = s.topology.tracks.get(ti) else {
+    let Some(tr) = s.document.topology.tracks.get(ti) else {
         return lanes_col;
     };
 
@@ -1759,7 +1770,7 @@ fn aux_automation_rows(
             .filter(|g| g.bus_id != "master")
             .map(|g| g.bus_id.as_str())
             .collect();
-        for (bi, bus) in s.topology.buses.iter().enumerate() {
+        for (bi, bus) in s.document.topology.buses.iter().enumerate() {
             if shown_buses.contains(bus.bus_id.as_str()) {
                 continue;
             }
@@ -1949,7 +1960,7 @@ fn lane_timeline_body(
                             if tx.mods().alt {
                                 t
                             } else {
-                                st.bars.nearest_boundary(t)
+                                st.document.bars.nearest_boundary(t)
                             }
                         };
                         let (a, b) = (snap(raw0), snap(raw1));
@@ -2006,7 +2017,7 @@ fn lane_timeline_body(
         }
     }
 
-    for entry in s.bars.entries() {
+    for entry in s.document.bars.entries() {
         let x = geom.tick_to_x(entry.bar.start);
         if x > timeline_w {
             break;
@@ -2163,7 +2174,8 @@ fn lane_timeline_body(
         if let Some(sp) = note.span
             && note.part_id.as_deref().is_some_and(|p| {
                 track_indices.iter().any(|&ti| {
-                    s.topology
+                    s.document
+                        .topology
                         .tracks
                         .get(ti)
                         .is_some_and(|t| t.part_id.as_deref() == Some(p) || t.track_id == p)
@@ -2223,7 +2235,7 @@ fn lane_timeline_body(
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
                                     } else {
-                                        st.bars.nearest_boundary(ScoreTick(raw))
+                                        st.document.bars.nearest_boundary(ScoreTick(raw))
                                     };
                                     if snapped.0 < cur_end {
                                         st.sketch_set_span_from_bracket(TickSpan {
@@ -2274,7 +2286,7 @@ fn lane_timeline_body(
                                     let snapped = if tx.mods().alt {
                                         ScoreTick(raw)
                                     } else {
-                                        st.bars.nearest_boundary(ScoreTick(raw))
+                                        st.document.bars.nearest_boundary(ScoreTick(raw))
                                     };
                                     if snapped.0 > cur_start {
                                         st.sketch_set_span_from_bracket(TickSpan {
@@ -2384,7 +2396,7 @@ fn expanded_folder_divider_body(
     }
 
     // Section rules
-    for sec in &s.topology.spine.sections {
+    for sec in &s.document.topology.spine.sections {
         let x = geom.tick_to_x(sec.span.start);
         if x >= 0.0 && x <= timeline_w {
             div = div.child(
@@ -2957,7 +2969,7 @@ fn automation_sublane_row(
         .clip_rounded(4.0);
 
     // Section vertical rules aligned with parent lanes
-    for sec in &s.topology.spine.sections {
+    for sec in &s.document.topology.spine.sections {
         let x = geom.tick_to_x(sec.span.start);
         if x >= 0.0 && x <= timeline_w {
             sub_body = sub_body.child(el().size(1.0, h).fill(theme::line()).absolute(x, 0.0));

@@ -373,6 +373,7 @@ impl DeskState {
                 .as_deref()
                 .ok_or_else(|| format!("Candidate {id} has no audio file attached"))?;
             let full = self
+                .document
                 .project_root
                 .as_deref()
                 .unwrap_or(Path::new("."))
@@ -438,7 +439,7 @@ impl DeskState {
     /// compiling the FULL piece (NEVER `sources[0]`, NEVER substituting A as B on failure!).
     pub fn prepare_live_vs_staged_abx(&mut self) {
         self.discard_trial();
-        if self.changes.is_empty() {
+        if self.edits.changes.is_empty() {
             let reason = "No pending edits to compare against current source".to_owned();
             self.abx.disabled_reason = Some(reason.clone());
             self.set_status(reason);
@@ -450,10 +451,15 @@ impl DeskState {
             .or(self.loop_span)
             .or_else(|| self.active_section().map(|s| s.span))
             .unwrap_or(self.sketch.span);
-        let offset_secs = self.topology.spine.ticks_to_seconds(span.start).0;
-        let ws_a = self.workspace.clone();
-        let changes: Vec<ChangeRecord> = self.changes.iter().map(|c| c.record.clone()).collect();
-        let project_root = self.project_root.clone();
+        let offset_secs = self.document.topology.spine.ticks_to_seconds(span.start).0;
+        let ws_a = self.document.workspace.clone();
+        let changes: Vec<ChangeRecord> = self
+            .edits
+            .changes
+            .iter()
+            .map(|c| c.record.clone())
+            .collect();
+        let project_root = self.document.project_root.clone();
         let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
         let daemon = self.services.daemon.clone();
         let job = self.register_bg_job(BgJobKind::Abx, "Rendering A/B comparison".into());

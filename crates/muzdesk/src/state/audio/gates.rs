@@ -287,7 +287,7 @@ fn daemon_non_finite_error_becomes_a_failed_gate_row() {
 impl DeskState {
     pub fn run_gates(&mut self) {
         let job = self.register_bg_job(BgJobKind::Gates, "Gates".into());
-        let ws = self.workspace.clone();
+        let ws = self.document.workspace.clone();
         let rate = self.audio_sample_rate();
         let daemon = self.services.daemon.clone();
         self.spawn_bg_job(

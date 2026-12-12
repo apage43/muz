@@ -875,10 +875,10 @@ fn audition_returns_to_source_after_an_overlapping_load(poll_while_pending: bool
     let (mut desk, _) = h.connect_desk(&ws);
     desk.set_strip_gain_db(0, -12.0, true);
     let key = AuditionKey {
-        source_generation: desk.source_generation,
-        ulids: vec![desk.changes[0].record.ulid.clone()],
+        source_generation: desk.document.source_generation,
+        ulids: vec![desk.edits.changes[0].record.ulid.clone()],
     };
-    desk.audition.requested = Some(key.clone());
+    desk.edits.audition.requested = Some(key.clone());
     desk.install_audition(
         key,
         Ok(Box::new(ChangeEvaluation {
@@ -893,25 +893,25 @@ fn audition_returns_to_source_after_an_overlapping_load(poll_while_pending: bool
     assert_eq!(desk.audible_workspace().source.files, ws.source.files);
 
     desk.revert_change_card(0);
-    assert!(desk.changes.is_empty());
+    assert!(desk.edits.changes.is_empty());
     desk.sync_audition();
     let source_seq = h.worker.requested_load_seq.load(Ordering::Acquire);
     assert!(source_seq > edit_seq);
     if poll_while_pending {
         assert!(desk.poll_audition_load());
         assert_eq!(desk.audible_workspace().source.files, edited.source.files);
-        assert!(desk.audition.has_pending_loads());
+        assert!(desk.edits.audition.has_pending_loads());
     }
 
     let mut failed = prepared(&h, &ws, source_seq);
     failed.executor = None;
     h.worker.swap_prepared(Box::new(failed));
     assert!(desk.poll_audition_load());
-    assert!(!desk.audition.has_pending_loads());
+    assert!(!desk.edits.audition.has_pending_loads());
     assert_eq!(desk.audible_workspace().source.files, edited.source.files);
     assert_eq!(h.worker.telemetry.loaded_seq(), edit_seq);
 
-    desk.audition.requested = None;
+    desk.edits.audition.requested = None;
     desk.sync_audition();
     let retry_seq = h.worker.requested_load_seq.load(Ordering::Acquire);
     h.worker
@@ -1049,7 +1049,7 @@ fn play_bounce_across_refreshed_audition(load_after_audition: bool) {
     h.drain_commands(&commands);
 
     desk.set_strip_gain_db(0, -12.0, true);
-    let staged = desk.changes[0].record.ulid.clone();
+    let staged = desk.edits.changes[0].record.ulid.clone();
     desk.apply_workspace_hot(updated.clone(), false, false, String::new());
     let refresh_seq = desk.loading_seq.unwrap();
 
@@ -1084,7 +1084,7 @@ fn play_bounce_across_refreshed_audition(load_after_audition: bool) {
     let frame_before_audition = h.worker.current_frame;
     h.worker.swap_prepared(Box::new(prepared(&h, &edited, seq)));
     assert!(desk.poll_audition_load());
-    assert_eq!(desk.workspace.source.files, updated.source.files);
+    assert_eq!(desk.document.workspace.source.files, updated.source.files);
     assert_eq!(desk.audible_workspace().source.files, edited.source.files);
     assert_ne!(edited.source.files, updated.source.files);
     assert!(desk.audition_failure(&staged).is_none());

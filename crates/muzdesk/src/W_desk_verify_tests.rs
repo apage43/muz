@@ -71,8 +71,8 @@ fn apply_pad_fader_elsewhere(dir: &Path, piece: &Path) {
     let mut other = DeskState::load_project_dir(piece, true);
     let si = strip(&other, "pad_trk");
     other.set_strip_gain_db(si, -2.0, true);
-    assert_eq!(other.changes.len(), 1, "{:?}", other.error_banner);
-    let ulid = other.changes[0].record.ulid.clone();
+    assert_eq!(other.edits.changes.len(), 1, "{:?}", other.error_banner);
+    let ulid = other.edits.changes[0].record.ulid.clone();
     CollaborationStore::open(dir)
         .unwrap()
         .apply_staged_change(&ulid, 0, None)
@@ -111,8 +111,8 @@ fn W_desk_an_untouched_fader_follows_an_apply_made_elsewhere() {
     // A move staged now goes from the applied value.
     st.set_strip_gain_db(pad, -4.0, true);
     assert!(st.wait_for_desk_worker(WAIT));
-    assert_eq!(st.changes.len(), 1, "{:?}", st.error_banner);
-    let (from, to) = param(&st.changes[0].record);
+    assert_eq!(st.edits.changes.len(), 1, "{:?}", st.error_banner);
+    let (from, to) = param(&st.edits.changes[0].record);
     assert!((from + 2.0).abs() < 1e-3 && (to + 4.0).abs() < 1e-3);
 }
 
@@ -128,7 +128,7 @@ fn W_desk_without_auto_follow_an_untouched_fader_follows_once_the_update_loads()
     st.apply_collab_snapshot(load_collab_snapshot(tmp.path()).unwrap());
     assert!(st.wait_for_desk_worker(WAIT));
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
-    assert!(st.pending_workspace.is_some());
+    assert!(st.document.pending_workspace.is_some());
     assert!((st.strips[pad].default_gain_db + 2.0).abs() < 1e-3);
     assert!(
         (st.strips[pad].gain_db + 6.0).abs() < 1e-3,
@@ -151,21 +151,21 @@ fn W_desk_pressing_apply_twice_while_it_runs_applies_once() {
     let pad = strip(&st, "pad_trk");
     st.set_strip_gain_db(pad, -4.0, true);
     assert!(st.wait_for_desk_worker(WAIT));
-    assert_eq!(st.changes.len(), 1);
+    assert_eq!(st.edits.changes.len(), 1);
     // The card stays until the worker answers; a second press must not apply it again.
     st.apply_change_card(0).unwrap();
     let _ = st.apply_change_card(0);
     st.apply_all_mix_changes();
     assert!(st.wait_for_desk_worker(WAIT));
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
-    assert!(st.changes.is_empty());
-    assert_eq!(st.revision, 1);
+    assert!(st.edits.changes.is_empty());
+    assert_eq!(st.document.revision, 1);
 }
 
 #[test]
 fn W_desk_back_to_back_applies_without_a_project_folder_keep_both_edits() {
     let mut st = DeskState::demo_session(true);
-    assert!(st.project_root.is_none());
+    assert!(st.document.project_root.is_none());
     st.rebuild_desk_worker(true);
     let knobs: Vec<(usize, usize)> = (0..st.strips.len())
         .flat_map(|si| (0..st.strips[si].params.len()).map(move |pi| (si, pi)))
@@ -178,13 +178,13 @@ fn W_desk_back_to_back_applies_without_a_project_folder_keep_both_edits() {
         wanted.push(st.strips[si].params[pi].value);
     }
     assert!(st.wait_for_desk_worker(WAIT));
-    assert_eq!(st.changes.len(), 2, "{:?}", st.error_banner);
+    assert_eq!(st.edits.changes.len(), 2, "{:?}", st.error_banner);
     // Apply both cards without waiting in between, as two quick clicks would.
     st.apply_change_card(0).unwrap();
     st.apply_change_card(1).unwrap();
     assert!(st.wait_for_desk_worker(WAIT));
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
-    assert!(st.changes.is_empty());
+    assert!(st.edits.changes.is_empty());
     for (&(si, pi), value) in knobs.iter().zip(wanted) {
         let p = &st.strips[si].params[pi];
         assert!(
@@ -206,8 +206,8 @@ fn W_desk_a_fader_move_after_a_hand_edit_is_staged_from_the_edited_value_and_app
     std::fs::write(&piece, PIECE.replace("band @ -6.0dB", "band @ -5.0dB")).unwrap();
     st.set_strip_gain_db(pad, -1.0, true);
     assert!(st.wait_for_desk_worker(WAIT));
-    assert_eq!(st.changes.len(), 1, "{:?}", st.error_banner);
-    let (from, _) = param(&st.changes[0].record);
+    assert_eq!(st.edits.changes.len(), 1, "{:?}", st.error_banner);
+    let (from, _) = param(&st.edits.changes[0].record);
     assert!((from + 5.0).abs() < 1e-3, "staged from {from}");
     assert!(
         (st.strips[pad].gain_db + 1.0).abs() < 1e-3,
@@ -314,7 +314,7 @@ fn W_desk_synthesized_vocals_are_prepared_off_the_ui_thread_for_the_source_they_
     st.synthesizing_vocals = true;
     let job = st.register_bg_job(BgJobKind::Vocals, String::new()).stamp;
     let generation = job.source_generation;
-    let done = prepared("read on the synthesis thread", &st.workspace);
+    let done = prepared("read on the synthesis thread", &st.document.workspace);
     let tx = st.services.bg_jobs.sender();
     tx.send(BgCompletion::VocalsSynthesized {
         job: job.clone(),
@@ -328,9 +328,14 @@ fn W_desk_synthesized_vocals_are_prepared_off_the_ui_thread_for_the_source_they_
 
     // The source was reloaded meanwhile: the earlier source's result is not installed.
     let job = st.register_bg_job(BgJobKind::Vocals, String::new()).stamp;
-    let done = prepared("for an earlier source", &st.workspace);
-    st.apply_workspace_hot(st.workspace.clone(), false, false, "reloaded".into());
-    assert_ne!(st.source_generation, generation);
+    let done = prepared("for an earlier source", &st.document.workspace);
+    st.apply_workspace_hot(
+        st.document.workspace.clone(),
+        false,
+        false,
+        "reloaded".into(),
+    );
+    assert_ne!(st.document.source_generation, generation);
     tx.send(BgCompletion::VocalsSynthesized {
         job,
         result: Ok(done),

@@ -6,6 +6,8 @@
 
 mod audio;
 mod comparison;
+mod document;
+pub use document::{DeskDocument, PendingEdits};
 mod selection;
 use crate::audio_cache::CachedAudio;
 pub(crate) use audio::OfflineMix;
@@ -1534,21 +1536,12 @@ pub struct SketchDraftKey {
 /// Complete live state backing `mz desk`.
 #[derive(Clone, Debug)]
 pub struct DeskState {
-    pub bars: muz_types::BarMap,
-    pub workspace: CompiledWorkspace,
-    pub topology: SessionTopology,
-    pub project_root: Option<PathBuf>,
-    pub compile_target_path: Option<PathBuf>,
+    pub edits: PendingEdits,
+    pub document: DeskDocument,
     pub primary_library_root: Option<PathBuf>,
     pub telemetry: ShmTelemetrySnapshot,
     pub viewport: (f32, f32),
     pub silent: bool,
-    pub revision: u64,
-    /// Bumped whenever the source workspace is replaced, so audition evaluations of an older
-    /// source are recognised as stale.
-    pub source_generation: u64,
-    /// Live audition of the pending records (see [`crate::audition`]).
-    pub audition: LiveAudition,
     pub playing: bool,
     pub looping: bool,
     pub loop_span: Option<TickSpan>,
@@ -1604,8 +1597,6 @@ pub struct DeskState {
     pub notes: Vec<NoteRecord>,
     pub requests: Vec<RequestRecord>,
     pub answers: Vec<AnswerRecord>,
-    pub changes: Vec<ChangeCard>,
-    pub(crate) scope_reviews: std::collections::VecDeque<crate::desk_worker::ScopeReview>,
 
     // Strips, clips, performed contours, drum flags, per-node CPU, Freeze, Render & Play
     pub strips: Vec<StripInfo>,
@@ -1667,7 +1658,6 @@ pub struct DeskState {
     library_watcher: Option<LibraryWatcher>,
     scan_on_start: bool,
     awaiting_library_target: bool,
-    active_spine: Option<PathBuf>,
     switch_origin: Option<SwitchOrigin>,
     fast_null_sink: bool,
 
@@ -1677,8 +1667,6 @@ pub struct DeskState {
     /// Seeks resume sample-identical to playing from the start, at the cost of checkpoints
     /// saved while playing; off, a seek pre-rolls a few seconds with held notes chased.
     pub perfect_seek: bool,
-    /// A recompiled source waiting for the user to switch to it (auto-follow off).
-    pub pending_workspace: Option<Box<PreparedSource>>,
     /// Fader and pan source values as they were before a refresh (an apply elsewhere, a source
     /// change before staging) moved them, until the next source is installed: a fader still
     /// at its earlier source value is untouched and follows the installed source.
@@ -1949,14 +1937,18 @@ impl DeskState {
         ));
 
         let mut st = Self {
-            workspace: ws,
-            bars: topo.spine.bar_map(None),
-            topology: topo,
-            revision: if project_root.is_some() { 0 } else { 1 },
-            source_generation: 0,
-            audition: LiveAudition::default(),
-            project_root,
-            compile_target_path,
+            edits: Default::default(),
+            document: DeskDocument {
+                workspace: ws,
+                compile_target_path,
+                revision: if project_root.is_some() { 0 } else { 1 },
+                source_generation: 0,
+                bars: topo.spine.bar_map(None),
+                topology: topo,
+                active_spine,
+                pending_workspace: None,
+                project_root,
+            },
             primary_library_root: None,
             telemetry,
             viewport: (1680.0, 980.0),
@@ -1996,8 +1988,6 @@ impl DeskState {
             notes: Vec::new(),
             requests: Vec::new(),
             answers: Vec::new(),
-            changes: Vec::new(),
-            scope_reviews: Default::default(),
             strips,
             timeline_clips,
             timeline_clips_by_track,
@@ -2050,13 +2040,11 @@ impl DeskState {
             library_watcher: None,
             scan_on_start: false,
             awaiting_library_target: false,
-            active_spine,
             switch_origin: None,
             fast_null_sink: false,
             library,
             auto_follow: true,
             perfect_seek: false,
-            pending_workspace: None,
             source_values_before_refresh: SourceValues::new(),
             live,
             collab_store_error: None,
@@ -2169,7 +2157,7 @@ impl DeskState {
         }
         if self.services.engine.is_none() {
             match EngineHandle::start(
-                self.workspace.clone(),
+                self.document.workspace.clone(),
                 self.playhead_tick(),
                 self.silent,
                 fast_null_sink,
@@ -2187,7 +2175,7 @@ impl DeskState {
                     if handle.is_load_pending() {
                         self.loading_seq = Some(handle.latest_load_seq());
                         self.engine_loading_piece =
-                            Some(self.target_label(self.compile_target_path.as_deref()));
+                            Some(self.target_label(self.document.compile_target_path.as_deref()));
                     }
                     let rate = handle.sample_rate();
                     if rate != self.telemetry.sample_rate {
@@ -2219,17 +2207,18 @@ impl DeskState {
         // desk worker to share.
         self.services.compile_session = new_compile_session();
         self.start_daemon_attach();
-        if let Some(root) = &self.project_root
+        if let Some(root) = &self.document.project_root
             && root.is_dir()
         {
             let target = self
+                .document
                 .compile_target_path
                 .clone()
                 .unwrap_or_else(|| root.clone());
             if let Ok(w) = WorkspaceWatcher::start_with_session(
                 root.clone(),
                 target,
-                self.workspace.source.files.clone(),
+                self.document.workspace.source.files.clone(),
                 waker.clone(),
                 self.services.compile_session.clone(),
             ) {
@@ -2248,11 +2237,11 @@ impl DeskState {
     /// worker that are still on their way are ignored.
     pub fn rebuild_desk_worker(&mut self, threaded: bool) {
         let core = DeskWorkerCore::new(
-            self.project_root.clone(),
-            self.compile_target_path.clone(),
+            self.document.project_root.clone(),
+            self.document.compile_target_path.clone(),
             self.services.collab_scanner.clone(),
             Some(SourceStamp {
-                files: self.workspace.source.files.clone(),
+                files: self.document.workspace.source.files.clone(),
                 values: source_values_of(&self.strips),
             }),
         )
@@ -2277,8 +2266,8 @@ impl DeskState {
             Err(e) => {
                 // Without a thread the desk still works, only with these on the UI thread.
                 let core = DeskWorkerCore::new(
-                    self.project_root.clone(),
-                    self.compile_target_path.clone(),
+                    self.document.project_root.clone(),
+                    self.document.compile_target_path.clone(),
                     self.services.collab_scanner.clone(),
                     None,
                 )
@@ -2384,14 +2373,20 @@ impl DeskState {
         }
     }
 
+    fn invalidate_staged_comparison(&mut self) {
+        if self.abx.staged() {
+            self.discard_trial();
+        }
+    }
+
     fn ingest_desk_reply(&mut self, reply: DeskReply) {
         match reply {
             DeskReply::Review(review) => {
                 self.undo_gesture(&review.record);
-                self.scope_reviews.retain(|r| {
+                self.edits.scope_reviews.retain(|r| {
                     single_param_control(&r.record) != single_param_control(&review.record)
                 });
-                self.scope_reviews.push_back(*review);
+                self.edits.scope_reviews.push_back(*review);
             }
             DeskReply::Refused { record, error } => {
                 self.undo_gesture(&record);
@@ -2404,24 +2399,16 @@ impl DeskState {
             } => {
                 self.acknowledge_sketch_stage(&record);
                 if let Some(rev) = revision {
-                    self.revision = rev;
+                    self.document.revision = self.document.revision.max(rev);
                 }
                 let summary = record.summary.clone();
                 let record_for_mix = record.clone();
                 let card = ChangeCard::from_record(*record);
                 let control = single_param_control(&card.record);
-                let existing = self.changes.iter().position(|c| {
-                    replaced.as_deref() == Some(c.record.ulid.as_str())
-                        || (control.is_some() && single_param_control(&c.record) == control)
-                });
-                match existing {
-                    Some(idx) => {
-                        let prior = self.changes[idx].record.clone();
-                        self.restore_controls_to_source(&prior);
-                        self.changes[idx] = card;
-                    }
-                    None => self.changes.push(card),
+                if let Some(prior) = self.edits.stage(card, replaced.as_deref()) {
+                    self.restore_controls_to_source(&prior.record);
                 }
+                self.invalidate_staged_comparison();
                 if control.is_some() {
                     self.show_record_values(&record_for_mix, false);
                 }
@@ -2432,15 +2419,10 @@ impl DeskState {
                 });
             }
             DeskReply::Withdrawn { ulids, reset } => {
-                // A reset leaves the control with no pending record, whichever record the
-                // card held (it may have been rebased elsewhere into the one withdrawn).
-                let gone = |c: &ChangeCard| {
-                    ulids.contains(&c.record.ulid)
-                        || (reset.is_some() && single_param_control(&c.record) == reset)
-                };
-                let removed: Vec<ChangeCard> =
-                    self.changes.iter().filter(|c| gone(c)).cloned().collect();
-                self.changes.retain(|c| !gone(c));
+                let removed = self.edits.withdraw(&ulids, reset.as_ref());
+                if !removed.is_empty() {
+                    self.invalidate_staged_comparison();
+                }
                 match reset {
                     Some((node_path, param_id)) => {
                         for card in &removed {
@@ -2490,7 +2472,7 @@ impl DeskState {
                     RefreshCause::AppliedElsewhere => {
                         format!(
                             "Source updated by an apply elsewhere (Revision {})",
-                            self.revision
+                            self.document.revision
                         )
                     }
                     RefreshCause::ChangedBeforeStaging => "Source changed on disk".to_owned(),
@@ -2499,7 +2481,7 @@ impl DeskState {
                 if self.auto_follow {
                     self.install_prepared_source(*source, false, false, why);
                 } else {
-                    self.pending_workspace = Some(source);
+                    self.document.pending_workspace = Some(source);
                     self.set_status(format!("{why} · click Update to load"));
                 }
             }
@@ -2536,15 +2518,9 @@ impl DeskState {
     }
 
     fn ingest_apply_outcome(&mut self, out: crate::desk_worker::ApplyOutcome) {
-        if let Some(rev) = out.applied.last().map(|(_, _, rev)| *rev)
-            && !out.in_memory
-        {
-            self.revision = rev;
-        }
-        if out.in_memory {
-            self.revision += out.applied.len() as u64;
-            self.changes
-                .retain(|c| !out.applied.iter().any(|(u, _, _)| *u == c.record.ulid));
+        if !out.applied.is_empty() {
+            self.document.applied(&mut self.edits, &out);
+            self.invalidate_staged_comparison();
         }
         if let Some(snap) = out.snapshot {
             self.apply_collab_snapshot(snap);
@@ -2556,7 +2532,11 @@ impl DeskState {
         let status = match (out.batch, out.applied.as_slice()) {
             (true, applied) => format!("Applied {} mix edit(s) to source", applied.len()),
             (false, [(_, summary, rev)]) => {
-                let rev = if out.in_memory { self.revision } else { *rev };
+                let rev = if out.in_memory {
+                    self.document.revision
+                } else {
+                    *rev
+                };
                 let mut status = format!("Applied {summary} (Revision {rev})");
                 if out.conflicts > 0 {
                     status.push_str(&format!(" · {} conflict(s)", out.conflicts));
@@ -2630,6 +2610,7 @@ impl DeskState {
     fn undo_gesture(&mut self, record: &ChangeRecord) {
         self.restore_controls_to_source(record);
         if let Some(held) = self
+            .edits
             .changes
             .iter()
             .find(|c| single_param_control(&c.record) == single_param_control(record))
@@ -2746,26 +2727,12 @@ impl DeskState {
         match snap.store {
             Ok(view) => {
                 self.collab_store_error = None;
-                if self.revision != view.revision {
-                    // Our own applies set the revision before their snapshot arrives, so a
-                    // revision ahead of ours is an apply made elsewhere: the source values
-                    // the desk shows (and stages moves from) may be stale.
-                    applied_elsewhere = view.revision > self.revision;
-                    self.revision = view.revision;
-                    changed = true;
+                let delta = self.document.reconcile(&mut self.edits, view);
+                applied_elsewhere = delta.applied_elsewhere;
+                if delta.pending_changed || delta.applied_elsewhere {
+                    self.invalidate_staged_comparison();
                 }
-                let new_changes: Vec<ChangeCard> = view
-                    .pending_changes
-                    .into_iter()
-                    .map(ChangeCard::from_record)
-                    .collect();
-                if self.changes != new_changes {
-                    if self.abx.staged() {
-                        self.discard_trial();
-                    }
-                    self.changes = new_changes;
-                    changed = true;
-                }
+                changed |= delta.applied_elsewhere || delta.pending_changed;
             }
             Err(err) => {
                 if self.collab_store_error.as_ref() != Some(&err) {
@@ -2816,7 +2783,7 @@ impl DeskState {
             self.answers = snap.answers;
             changed = true;
         }
-        if applied_elsewhere && self.project_root.is_some() {
+        if applied_elsewhere && self.document.project_root.is_some() {
             self.send_desk_command(
                 DeskCommand::RefreshSource {
                     cause: RefreshCause::AppliedElsewhere,
@@ -2869,7 +2836,7 @@ impl DeskState {
             &self.library.entries,
             None,
             path,
-            &self.topology.piece_name,
+            &self.document.topology.piece_name,
         )
         .0
     }
@@ -2914,10 +2881,11 @@ impl DeskState {
         self.awaiting_library_target = false;
         self.library.cursor_moved_during_switch = false;
         let same_spine = self
+            .document
             .active_spine
             .as_ref()
             .is_some_and(|spine| target_spine(path).as_ref() == Some(spine));
-        let same_project = same_piece_root(self.compile_target_path.as_deref(), path);
+        let same_project = same_piece_root(self.document.compile_target_path.as_deref(), path);
         // Revision bar maps are checked after compile. The active graph can continue
         // playing while that check is in flight.
         self.is_compatible_switch = same_spine || same_project;
@@ -3040,7 +3008,7 @@ impl DeskState {
         {
             self.error_banner = previous;
         }
-        if let Some(path) = &self.compile_target_path {
+        if let Some(path) = &self.document.compile_target_path {
             self.failed_library_targets.remove(path);
         }
     }
@@ -3053,7 +3021,7 @@ impl DeskState {
             });
             return;
         }
-        let switching_piece = self.compile_target_path.as_deref() != Some(path);
+        let switching_piece = self.document.compile_target_path.as_deref() != Some(path);
         let keep_position = self.can_keep_switch_position(path, &piece.source);
         self.is_compatible_switch = keep_position;
         if !keep_position && self.playing {
@@ -3077,9 +3045,10 @@ impl DeskState {
     }
 
     fn can_keep_switch_position(&self, path: &Path, source: &PreparedSource) -> bool {
-        let shared_spine = source.local_spine.is_some() && self.active_spine == source.local_spine;
-        (shared_spine || same_piece_root(self.compile_target_path.as_deref(), path))
-            && compatible_bars(&self.topology.spine, &source.topology.spine)
+        let shared_spine =
+            source.local_spine.is_some() && self.document.active_spine == source.local_spine;
+        (shared_spine || same_piece_root(self.document.compile_target_path.as_deref(), path))
+            && compatible_bars(&self.document.topology.spine, &source.topology.spine)
     }
 
     fn finish_open_piece(&mut self, path: &Path, piece: CompiledPiece, reset_playhead: bool) {
@@ -3088,7 +3057,7 @@ impl DeskState {
             collaboration,
         } = piece;
         let status = format!("Loaded {}", source.topology.piece_name);
-        let old_target = self.compile_target_path.clone();
+        let old_target = self.document.compile_target_path.clone();
         let switching_piece = old_target.as_deref() != Some(path);
         if switching_piece {
             if let Some(eng) = &self.services.engine
@@ -3117,17 +3086,16 @@ impl DeskState {
             self.notes.clear();
             self.requests.clear();
             self.answers.clear();
-            self.changes.clear();
-            self.scope_reviews.clear();
+            self.edits = PendingEdits::default();
             self.collab_store_error = None;
             self.collab_unreadable.clear();
-            self.revision = 0;
+            self.document.revision = 0;
         }
         if reset_playhead {
             self.switch_origin = None;
         }
-        self.project_root = Some(source.workspace.source.root_dir.clone());
-        self.compile_target_path = Some(path.to_path_buf());
+        self.document.project_root = Some(source.workspace.source.root_dir.clone());
+        self.document.compile_target_path = Some(path.to_path_buf());
         self.library.activate(path);
         self.loading_piece_label = None;
         self.commit_prepared_source(source, reset_playhead, switching_piece, status);
@@ -3219,8 +3187,8 @@ impl DeskState {
                 self.commit_prepared_source(*source, reset_playhead, switching_piece, status);
             }
             None => {
-                self.audition.use_written_source();
-                self.audition.requested = None;
+                self.edits.audition.use_written_source();
+                self.edits.audition.requested = None;
                 engine.send(EngineCmd::SetFrozenInputs(self.frozen_input_slots()));
                 if let Some(label) = label
                     && self.loading_piece_label.is_none()
@@ -3444,11 +3412,11 @@ impl DeskState {
             }
         }
         if self.loading_seq.is_none()
-            && !self.audition.has_pending_loads()
+            && !self.edits.audition.has_pending_loads()
             && let (Some(engine), Some(workspace)) =
                 (&self.services.engine, self.pending_vocal_audio.take())
         {
-            let mix = compute_live_mix_state(&self.topology, &self.strips);
+            let mix = compute_live_mix_state(&self.document.topology, &self.strips);
             self.loading_seq = Some(engine.load_workspace_with_frozen(
                 workspace,
                 SwapMode::Gapless,
@@ -3475,8 +3443,8 @@ impl DeskState {
         } else {
             "Synthesizing vocals…"
         });
-        let ws = self.workspace.clone();
-        let topology = self.topology.clone();
+        let ws = self.document.workspace.clone();
+        let topology = self.document.topology.clone();
         let job = self.register_bg_job(BgJobKind::Vocals, "Synthesizing vocals".into());
         self.synthesizing_vocals = true;
         self.spawn_bg_job(
@@ -3587,6 +3555,7 @@ impl DeskState {
             // its source value) across same-piece reloads; an untouched fader or pan follows
             // the new source value. A knob with a pending edit keeps the staged value.
             let pending: BTreeSet<ControlKey> = self
+                .edits
                 .changes
                 .iter()
                 .flat_map(|c| {
@@ -3692,7 +3661,7 @@ impl DeskState {
         // The worker stages moves from the source the desk shows.
         self.send_desk_command(DeskCommand::SourceShown(Box::new(stamp)), None);
         self.selection.rebind(
-            &self.topology,
+            &self.document.topology,
             &topo,
             keep_context,
             &mut self.shell.flow_drill,
@@ -3700,11 +3669,8 @@ impl DeskState {
         self.active_control = None;
         self.hovered_flow_node = None;
         self.inspector_expanded_all.clear();
-        self.workspace = ws;
-        self.active_spine = local_spine;
-        self.bars = topo.spine.bar_map(None);
-        self.topology = topo;
-        for (track, strip) in self.topology.tracks.iter_mut().zip(&new_strips) {
+        self.document.install(ws, topo, local_spine);
+        for (track, strip) in self.document.topology.tracks.iter_mut().zip(&new_strips) {
             track.solo = strip.solo;
         }
         if !switching_piece {
@@ -3727,11 +3693,10 @@ impl DeskState {
         if self.abx.key().is_some() {
             self.discard_trial();
         }
-        self.source_generation = self.source_generation.wrapping_add(1);
         // The engine is sent this source below; pending records are evaluated against it
         // again by `sync_audition` at the end.
-        self.audition.use_written_source();
-        self.audition.requested = None;
+        self.edits.audition.use_written_source();
+        self.edits.audition.requested = None;
         self.strips = new_strips;
         self.drum_tracks = new_drum_tracks;
         self.vocals = new_vocals;
@@ -3743,7 +3708,6 @@ impl DeskState {
         self.track_pitch_ranges = new_pitch_ranges;
         self.automation_lanes = new_auto_lanes;
         self.live.ensure_strip_count(self.strips.len());
-        self.pending_workspace = None;
 
         if switching_piece {
             if reset_playhead {
@@ -3758,24 +3722,28 @@ impl DeskState {
             self.node_cpu_pct.clear();
             self.measured_cpu_pct.clear();
             self.freeze_states = self
+                .document
                 .topology
                 .tracks
                 .iter()
                 .map(|t| (t.track_id.clone(), FreezeStatus::Live))
                 .collect();
             self.shell.source_file_path = pick_default_source_path(
-                &self.workspace,
-                self.project_root.as_deref(),
-                self.compile_target_path.as_deref(),
+                &self.document.workspace,
+                self.document.project_root.as_deref(),
+                self.document.compile_target_path.as_deref(),
             );
             self.shell.source_focus_line = None;
-            if let Some(mem) = self.bus_collapse_memory.get(&self.compile_target_path) {
+            if let Some(mem) = self
+                .bus_collapse_memory
+                .get(&self.document.compile_target_path)
+            {
                 self.collapsed_buses = mem.clone();
             } else {
                 self.collapsed_buses.clear();
-                if self.topology.tracks.len() > 12 {
+                if self.document.topology.tracks.len() > 12 {
                     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-                    for tr in &self.topology.tracks {
+                    for tr in &self.document.topology.tracks {
                         *counts.entry(tr.output_bus.as_str()).or_default() += 1;
                     }
                     for (bus_id, cnt) in counts {
@@ -3787,7 +3755,7 @@ impl DeskState {
             }
             self.lane_heights = self
                 .lane_heights_memory
-                .get(&self.compile_target_path)
+                .get(&self.document.compile_target_path)
                 .cloned()
                 .unwrap_or_default();
             self.sketch_view.camera = ArrangementCamera::default();
@@ -3806,17 +3774,17 @@ impl DeskState {
                 .shell
                 .source_file_path
                 .as_ref()
-                .is_none_or(|p| !self.workspace.source.files.contains_key(p))
+                .is_none_or(|p| !self.document.workspace.source.files.contains_key(p))
             {
                 self.shell.source_file_path = pick_default_source_path(
-                    &self.workspace,
-                    self.project_root.as_deref(),
-                    self.compile_target_path.as_deref(),
+                    &self.document.workspace,
+                    self.document.project_root.as_deref(),
+                    self.document.compile_target_path.as_deref(),
                 );
             }
         }
 
-        let secs = self.topology.spine.ticks_to_seconds(prev_tick).0;
+        let secs = self.document.topology.spine.ticks_to_seconds(prev_tick).0;
         self.telemetry.current_tick = prev_tick.0;
         self.telemetry.current_frame = (secs * f64::from(self.audio_sample_rate()))
             .round()
@@ -3829,7 +3797,7 @@ impl DeskState {
         } else if !self.is_sketch_dirty() {
             self.reload_sketch_for_target(false);
         } else {
-            self.sketch.spine = self.topology.spine.clone();
+            self.sketch.spine = self.document.topology.spine.clone();
             self.sync_sketch_draft();
             self.sketch_view.pinned_notice = Some(format!(
                 "Source updated — keeping your unsaved draft on bars {}",
@@ -3850,7 +3818,7 @@ impl DeskState {
     }
 
     pub fn apply_pending_workspace(&mut self) {
-        if let Some(src) = self.pending_workspace.take() {
+        if let Some(src) = self.document.pending_workspace.take() {
             self.install_prepared_source(
                 *src,
                 false,
@@ -3901,7 +3869,7 @@ impl DeskState {
         self.update_follow_playhead();
         self.set_status(format!(
             "Playing {} at {}",
-            self.topology.piece_name,
+            self.document.topology.piece_name,
             self.playhead_bar_beat()
         ));
     }
@@ -3949,7 +3917,7 @@ impl DeskState {
         if let Some(origin) = &mut self.switch_origin {
             origin.tick = clamped;
         }
-        let secs = self.topology.spine.ticks_to_seconds(clamped).0;
+        let secs = self.document.topology.spine.ticks_to_seconds(clamped).0;
         self.telemetry.current_tick = clamped.0;
         self.telemetry.current_frame = (secs * f64::from(self.audio_sample_rate()))
             .round()
@@ -3964,7 +3932,7 @@ impl DeskState {
     }
 
     pub fn skip_to_first_sound(&mut self) {
-        let t = first_sounding_tick(&self.workspace);
+        let t = first_sounding_tick(&self.document.workspace);
         self.seek_to_tick(t);
         self.set_status(format!(
             "Skipped to first sound ({})",
@@ -3973,11 +3941,11 @@ impl DeskState {
     }
 
     pub fn first_sound_tick(&self) -> ScoreTick {
-        first_sounding_tick(&self.workspace)
+        first_sounding_tick(&self.document.workspace)
     }
 
     pub fn seek_to_section(&mut self, sec_idx: usize) {
-        if let Some(sec) = self.topology.spine.sections.get(sec_idx).cloned() {
+        if let Some(sec) = self.document.topology.spine.sections.get(sec_idx).cloned() {
             self.seek_to_tick(sec.span.start);
             self.on_selection_or_playhead_changed();
             self.set_status(format!("Section {}", self.humanized_section_name(&sec.id)));
@@ -3985,7 +3953,7 @@ impl DeskState {
     }
 
     pub fn loop_section(&mut self, sec_idx: usize) {
-        if let Some(sec) = self.topology.spine.sections.get(sec_idx).cloned() {
+        if let Some(sec) = self.document.topology.spine.sections.get(sec_idx).cloned() {
             self.looping = true;
             self.set_loop_span(Some(sec.span));
             self.seek_to_tick(sec.span.start);
@@ -4061,14 +4029,15 @@ impl DeskState {
     }
 
     pub fn jump_section(&mut self, delta: isize) {
-        let len = self.topology.spine.sections.len();
+        let len = self.document.topology.spine.sections.len();
         if len == 0 {
             return;
         }
         let cur_idx = self
             .active_section()
             .and_then(|a| {
-                self.topology
+                self.document
+                    .topology
                     .spine
                     .sections
                     .iter()
@@ -4081,14 +4050,18 @@ impl DeskState {
 
     pub fn step_bars(&mut self, delta_bars: i64) {
         let tick = self.playhead_tick();
-        let current = self.bars.number_at(tick);
+        let current = self.document.bars.number_at(tick);
         let next = i64::from(current).saturating_add(delta_bars);
-        let target = if next < i64::from(self.bars.first_number()) {
+        let target = if next < i64::from(self.document.bars.first_number()) {
             ScoreTick::ZERO
-        } else if next > i64::from(self.bars.last_number()) {
+        } else if next > i64::from(self.document.bars.last_number()) {
             self.total_ticks()
-        } else if let Some(dest) = self.bars.span(next as u32, next as u32) {
-            let offset = self.bars.at(tick).map_or(0, |b| tick.0 - b.bar.start.0);
+        } else if let Some(dest) = self.document.bars.span(next as u32, next as u32) {
+            let offset = self
+                .document
+                .bars
+                .at(tick)
+                .map_or(0, |b| tick.0 - b.bar.start.0);
             ScoreTick((dest.start.0 + offset).min(dest.end.0 - 1))
         } else {
             return;
@@ -4179,21 +4152,27 @@ impl DeskState {
     pub fn set_lane_height(&mut self, key: impl Into<String>, height: f32) {
         let h = height.clamp(28.0, 180.0).round();
         self.lane_heights.insert(key.into(), h);
-        self.lane_heights_memory
-            .insert(self.compile_target_path.clone(), self.lane_heights.clone());
+        self.lane_heights_memory.insert(
+            self.document.compile_target_path.clone(),
+            self.lane_heights.clone(),
+        );
     }
 
     pub fn reset_lane_height(&mut self, key: &str) {
         self.lane_heights.remove(key);
-        self.lane_heights_memory
-            .insert(self.compile_target_path.clone(), self.lane_heights.clone());
+        self.lane_heights_memory.insert(
+            self.document.compile_target_path.clone(),
+            self.lane_heights.clone(),
+        );
     }
 
     pub fn reset_all_lane_heights(&mut self) {
         if !self.lane_heights.is_empty() {
             self.lane_heights.clear();
-            self.lane_heights_memory
-                .insert(self.compile_target_path.clone(), self.lane_heights.clone());
+            self.lane_heights_memory.insert(
+                self.document.compile_target_path.clone(),
+                self.lane_heights.clone(),
+            );
         }
     }
 
@@ -4375,7 +4354,7 @@ impl DeskState {
             self.collapsed_buses.insert(bus_id.to_owned());
         }
         self.bus_collapse_memory.insert(
-            self.compile_target_path.clone(),
+            self.document.compile_target_path.clone(),
             self.collapsed_buses.clone(),
         );
     }
@@ -4443,7 +4422,7 @@ impl DeskState {
         let mut out = self.automation_lanes_for_bus(&group.bus_id);
         if collapsed {
             for &ti in &group.track_indices {
-                if let Some(tr) = self.topology.tracks.get(ti) {
+                if let Some(tr) = self.document.topology.tracks.get(ti) {
                     out.extend(self.automation_lanes_for_track(&tr.track_id));
                 }
             }
@@ -4480,9 +4459,10 @@ impl DeskState {
     /// Compute true per-track audibility matching console-grade `compute_live_mix` semantics
     /// (accounts for direct mute, parent bus chain mute, and global solo `any_solo`).
     pub fn track_audibilities(&self) -> Vec<bool> {
-        let mix = crate::mix::compute_live_mix_state(&self.topology, &self.strips);
+        let mix = crate::mix::compute_live_mix_state(&self.document.topology, &self.strips);
         let any_solo = self.strips.iter().any(|st| st.solo);
-        self.topology
+        self.document
+            .topology
             .tracks
             .iter()
             .enumerate()
@@ -4534,6 +4514,7 @@ impl DeskState {
         }
         // If tracks route straight to master, toggle all tracks in this group
         let indices: Vec<usize> = self
+            .document
             .topology
             .tracks
             .iter()
@@ -4571,6 +4552,7 @@ impl DeskState {
             return;
         }
         let indices: Vec<usize> = self
+            .document
             .topology
             .tracks
             .iter()
@@ -4584,7 +4566,7 @@ impl DeskState {
             if let Some(st) = self.strips.get_mut(i) {
                 st.solo = any_unsoloed;
             }
-            if let Some(tr) = self.topology.tracks.get_mut(i) {
+            if let Some(tr) = self.document.topology.tracks.get_mut(i) {
                 tr.solo = any_unsoloed;
             }
         }
@@ -4628,7 +4610,7 @@ impl DeskState {
 
     fn sketch_draft_key(&self, roll: &SketchRoll) -> SketchDraftKey {
         SketchDraftKey {
-            target: self.compile_target_path.clone(),
+            target: self.document.compile_target_path.clone(),
             part_id: roll.part_id.clone(),
             span: roll.span,
         }
@@ -4721,12 +4703,12 @@ impl DeskState {
         };
         let built = if force_requested_span {
             build_sketch_exact_span(
-                &self.workspace,
-                &self.topology,
+                &self.document.workspace,
+                &self.document.topology,
                 self.selection.track,
                 requested_span.unwrap_or_else(|| {
                     bar_window_around(
-                        &self.topology.spine,
+                        &self.document.topology.spine,
                         self.playhead_tick(),
                         self.sketch_view.window_bars,
                     )
@@ -4734,8 +4716,8 @@ impl DeskState {
             )
         } else {
             build_sketch_for_track(
-                &self.workspace,
-                &self.topology,
+                &self.document.workspace,
+                &self.document.topology,
                 self.selection.track,
                 requested_span,
                 self.playhead_tick(),
@@ -4765,13 +4747,14 @@ impl DeskState {
 
     /// Numbered bars include the pickup at zero when present.
     pub fn span_for_bars(&self, start_bar: u32, end_bar: u32) -> TickSpan {
-        self.bars
+        self.document
+            .bars
             .span(start_bar, end_bar)
             .unwrap_or_else(|| self.sketch_full_piece_span())
     }
 
     pub fn bars_covering(&self, span: TickSpan) -> (u32, u32) {
-        self.bars.covering(span)
+        self.document.bars.covering(span)
     }
 
     /// Keep every non-empty span, including fractional pickup bars.
@@ -4787,8 +4770,12 @@ impl DeskState {
             return;
         }
         self.sync_sketch_draft();
-        let built =
-            build_sketch_exact_span(&self.workspace, &self.topology, self.selection.track, exact);
+        let built = build_sketch_exact_span(
+            &self.document.workspace,
+            &self.document.topology,
+            self.selection.track,
+            exact,
+        );
         let key = self.sketch_draft_key(&built.roll);
         self.sketch_baseline_notes = built.roll.notes.clone();
         if let Some(saved) = self.sketch_drafts.get(&key).cloned() {
@@ -4820,13 +4807,13 @@ impl DeskState {
     pub fn sketch_nudge_start_bar(&mut self, delta: i32) {
         let (b0, b1) = self.bars_covering(self.sketch.span);
         let next_start =
-            (b0 as i32 + delta).clamp(self.bars.first_number() as i32, b1 as i32) as u32;
+            (b0 as i32 + delta).clamp(self.document.bars.first_number() as i32, b1 as i32) as u32;
         self.sketch_set_bar_range(next_start, b1);
     }
 
     /// Adjust Sketch's end bar independently by `delta` (±1 bar), keeping start bar fixed.
     pub fn sketch_nudge_end_bar(&mut self, delta: i32) {
-        let total = self.bars.last_number();
+        let total = self.document.bars.last_number();
         let (b0, b1) = self.bars_covering(self.sketch.span);
         let next_end = (b1 as i32 + delta).clamp(b0 as i32, total as i32) as u32;
         self.sketch_set_bar_range(b0, next_end);
@@ -4836,7 +4823,7 @@ impl DeskState {
     pub fn sketch_active_section_span(&self) -> TickSpan {
         self.active_section()
             .or_else(|| {
-                self.topology.spine.sections.iter().find(|s| {
+                self.document.topology.spine.sections.iter().find(|s| {
                     self.sketch.span.start >= s.span.start && self.sketch.span.start < s.span.end
                 })
             })
@@ -4856,7 +4843,14 @@ impl DeskState {
     pub fn sketch_load_active_section(&mut self) {
         let span = self.sketch_active_section_span();
         self.sketch_set_span(span);
-        if let Some(sec) = self.topology.spine.sections.iter().find(|s| s.span == span) {
+        if let Some(sec) = self
+            .document
+            .topology
+            .spine
+            .sections
+            .iter()
+            .find(|s| s.span == span)
+        {
             let name = self.humanized_section_name(&sec.id);
             self.set_status(format!(
                 "Sketch loaded {name} (bars {})",
@@ -4896,8 +4890,8 @@ impl DeskState {
 
     /// Shift the current arbitrary-length Sketch window forward or backward by its own bar length.
     pub fn sketch_step_window(&mut self, delta_windows: i64) {
-        let total = i64::from(self.bars.last_number());
-        let first = i64::from(self.bars.first_number());
+        let total = i64::from(self.document.bars.last_number());
+        let first = i64::from(self.document.bars.first_number());
         let (b0, b1) = self.bars_covering(self.sketch.span);
         let len = (b1.saturating_sub(b0) + 1).max(1) as i64;
         let max_start = (total - len + 1).max(first);
@@ -4911,7 +4905,7 @@ impl DeskState {
         let total = self.total_bars().max(1);
         let count = bars.clamp(1, total);
         let (b0, _) = self.bars_covering(self.sketch.span);
-        let end_bar = (b0 + count - 1).min(self.bars.last_number());
+        let end_bar = (b0 + count - 1).min(self.document.bars.last_number());
         self.sketch_set_bar_range(b0, end_bar);
     }
 
@@ -5147,6 +5141,7 @@ impl DeskState {
 
     pub fn sync_keyboard_to_playhead(&mut self) {
         let part_id = self
+            .document
             .topology
             .tracks
             .get(self.selection.track)
@@ -5154,7 +5149,7 @@ impl DeskState {
             .unwrap_or("lead");
         let tick = self.playhead_tick();
         self.keyboard
-            .sync_from_spine(&self.topology.spine, part_id, tick);
+            .sync_from_spine(&self.document.topology.spine, part_id, tick);
         self.last_chord_sync = self.active_chord_label();
         self.last_section_sync = self
             .active_section()
@@ -5201,7 +5196,12 @@ impl DeskState {
             let solo = st.solo;
             let id = st.id.clone();
             if !st.is_bus
-                && let Some(tr) = self.topology.tracks.iter_mut().find(|t| t.track_id == id)
+                && let Some(tr) = self
+                    .document
+                    .topology
+                    .tracks
+                    .iter_mut()
+                    .find(|t| t.track_id == id)
             {
                 tr.solo = solo;
             }
@@ -5337,6 +5337,7 @@ impl DeskState {
         formatted_to: String,
     ) {
         let held = self
+            .edits
             .changes
             .iter()
             .find(|c| {
@@ -5349,6 +5350,7 @@ impl DeskState {
         // shared by every track feeding it.
         let root_id = node_path.split('.').next().unwrap_or_default();
         let acknowledged_shared_buses = if self
+            .document
             .workspace
             .topology
             .buses
@@ -5361,7 +5363,7 @@ impl DeskState {
         };
         let record = ChangeRecord {
             ulid: generate_ulid(),
-            base_revision: self.revision,
+            base_revision: self.document.revision,
             base_tree_digest: EMBEDDED_TREE_DIGEST.into(),
             summary,
             mutations: vec![ChangeMutation::Param(ParamOverrideOp {
@@ -5379,7 +5381,7 @@ impl DeskState {
     }
 
     pub(crate) fn choose_scope(&mut self, linked: Option<bool>) {
-        let Some(review) = self.scope_reviews.pop_front() else {
+        let Some(review) = self.edits.scope_reviews.pop_front() else {
             return;
         };
         let Some(linked) = linked else { return };
@@ -5401,6 +5403,7 @@ impl DeskState {
             muz_proto::ParamScope::Local
         });
         let held = self
+            .edits
             .changes
             .iter()
             .find(|c| single_param_control(&c.record) == single_param_control(&record))
@@ -5412,9 +5415,10 @@ impl DeskState {
         self.send_desk_command(
             DeskCommand::StageParam {
                 embedded: self
+                    .document
                     .project_root
                     .is_none()
-                    .then(|| Box::new(self.workspace.clone())),
+                    .then(|| Box::new(self.document.workspace.clone())),
                 record: Box::new(record),
                 held,
             },
@@ -5423,17 +5427,19 @@ impl DeskState {
     }
 
     pub fn unsaved_mix_change_count(&self) -> usize {
-        self.changes
+        self.edits
+            .changes
             .iter()
             .filter(|c| c.lens_grade == LensKind::Iso)
             .count()
     }
 
     pub fn discard_all_mix_changes(&mut self) {
-        let mut idx = self.changes.len();
+        let mut idx = self.edits.changes.len();
         while idx > 0 {
             idx -= 1;
             if self
+                .edits
                 .changes
                 .get(idx)
                 .is_some_and(|c| c.lens_grade == LensKind::Iso)
@@ -5453,6 +5459,7 @@ impl DeskState {
     /// is recompiled once for the whole batch.
     pub fn apply_all_mix_changes(&mut self) {
         let records: Vec<ChangeRecord> = self
+            .edits
             .changes
             .iter()
             .filter(|c| c.lens_grade == LensKind::Iso)
@@ -5470,7 +5477,7 @@ impl DeskState {
         } else {
             "Applying edit…".to_owned()
         };
-        let cmd = if self.project_root.is_some() {
+        let cmd = if self.document.project_root.is_some() {
             DeskCommand::Apply {
                 records: records.into_iter().map(|r| (r.ulid, r.summary)).collect(),
                 rebase_first: batch,
@@ -5478,7 +5485,7 @@ impl DeskState {
             }
         } else {
             DeskCommand::ApplyInMemory {
-                workspace: Box::new(self.workspace.clone()),
+                workspace: Box::new(self.document.workspace.clone()),
                 records,
                 batch,
             }
@@ -5512,7 +5519,12 @@ impl DeskState {
         );
         let record = self
             .sketch
-            .to_change_record(&ulid, self.revision, EMBEDDED_TREE_DIGEST, summary.clone())
+            .to_change_record(
+                &ulid,
+                self.document.revision,
+                EMBEDDED_TREE_DIGEST,
+                summary.clone(),
+            )
             .map_err(|e| {
                 self.set_error(format!("Cannot stage sketch: {e}"));
                 e.to_string()
@@ -5533,7 +5545,7 @@ impl DeskState {
     /// Apply one card on the desk worker. The result (new revision, recompiled source, or
     /// the reason it was refused) arrives by message; `Err` only when there is no such card.
     pub fn apply_change_card(&mut self, card_idx: usize) -> Result<(), String> {
-        let Some(card) = self.changes.get(card_idx) else {
+        let Some(card) = self.edits.changes.get(card_idx) else {
             return Err("change card not found".into());
         };
         let record = card.record.clone();
@@ -5542,7 +5554,7 @@ impl DeskState {
     }
 
     pub fn rebase_all_changes(&mut self) {
-        if self.project_root.is_none() {
+        if self.document.project_root.is_none() {
             self.set_status("No project folder open for updating edits");
             return;
         }
@@ -5552,7 +5564,7 @@ impl DeskState {
     /// Discard a card's record through the store on the desk worker; its controls return to
     /// the source value when the store has withdrawn it.
     pub fn revert_change_card(&mut self, card_idx: usize) {
-        let Some(card) = self.changes.get(card_idx) else {
+        let Some(card) = self.edits.changes.get(card_idx) else {
             return;
         };
         let cmd = DeskCommand::Withdraw {
@@ -5611,8 +5623,8 @@ impl DeskState {
         let job = BgJobEntry {
             stamp: BgJobStamp {
                 job_id: self.next_bg_job_id,
-                target: self.compile_target_path.clone(),
-                source_generation: self.source_generation,
+                target: self.document.compile_target_path.clone(),
+                source_generation: self.document.source_generation,
             },
             kind,
             label,
@@ -5665,8 +5677,8 @@ impl DeskState {
         if entry.stamp != *stamp || entry.cancel.load(Ordering::Relaxed) {
             return None;
         }
-        if self.compile_target_path != stamp.target
-            || (self.source_generation != stamp.source_generation
+        if self.document.compile_target_path != stamp.target
+            || (self.document.source_generation != stamp.source_generation
                 && self.bounce_artifact_job_id() != Some(stamp.job_id))
         {
             self.cancel_bg_job(stamp.job_id);
@@ -5768,7 +5780,7 @@ impl DeskState {
     }
 
     pub fn start_measure_cpu(&mut self) {
-        let ws = self.workspace.clone();
+        let ws = self.document.workspace.clone();
         let sr = self.telemetry.sample_rate.max(DEFAULT_SAMPLE_RATE);
         let job = self.register_bg_job(BgJobKind::MeasureCpu, "Measuring CPU".into());
         self.set_status("Measuring per-track CPU…");
@@ -5829,7 +5841,7 @@ impl DeskState {
         let track = self
             .review
             .note_scope_track
-            .and_then(|ti| self.topology.tracks.get(ti))
+            .and_then(|ti| self.document.topology.tracks.get(ti))
             .map(|t| t.track_id.clone());
         match (bars, track) {
             (Some(b), Some(t)) => Some(format!("{b} · {t}")),
@@ -5849,7 +5861,8 @@ impl DeskState {
         let span = self.review.note_scope_bars;
         let section = span
             .and_then(|sp| {
-                self.topology
+                self.document
+                    .topology
                     .spine
                     .sections
                     .iter()
@@ -5860,16 +5873,21 @@ impl DeskState {
         let part_id = self
             .review
             .note_scope_track
-            .and_then(|ti| self.topology.tracks.get(ti))
+            .and_then(|ti| self.document.topology.tracks.get(ti))
             .and_then(|t| t.part_id.clone().or_else(|| Some(t.track_id.clone())));
         let record = NoteRecord {
             ulid: ulid.clone(),
-            base_revision: self.revision,
+            base_revision: self.document.revision,
             section,
             span,
             part_id,
             body,
-            attached_changes: self.changes.iter().map(|c| c.record.ulid.clone()).collect(),
+            attached_changes: self
+                .edits
+                .changes
+                .iter()
+                .map(|c| c.record.ulid.clone())
+                .collect(),
         };
         // The store write runs on the desk worker; the draft is cleared when it is saved.
         self.send_desk_command(
@@ -5883,11 +5901,18 @@ impl DeskState {
     // ---- Live Keyboard & Sketch Audition ----
 
     pub fn selected_instrument_node(&self) -> Option<NodeId> {
-        self.topology
+        self.document
+            .topology
             .tracks
             .get(self.selection.track)
             .and_then(|t| t.instrument_node)
-            .or_else(|| self.topology.tracks.first().and_then(|t| t.instrument_node))
+            .or_else(|| {
+                self.document
+                    .topology
+                    .tracks
+                    .first()
+                    .and_then(|t| t.instrument_node)
+            })
     }
 
     pub fn active_bpm(&self) -> f64 {
@@ -5901,7 +5926,8 @@ impl DeskState {
     }
 
     pub fn is_track_score_muted(&self, track_idx: usize) -> bool {
-        self.topology
+        self.document
+            .topology
             .tracks
             .get(track_idx)
             .is_some_and(|t| self.score_muted_tracks.contains(&t.track_id))
@@ -5914,6 +5940,7 @@ impl DeskState {
     pub fn sync_score_muted_nodes(&self) {
         if let Some(eng) = &self.services.engine {
             let nodes: BTreeSet<NodeId> = self
+                .document
                 .topology
                 .tracks
                 .iter()
@@ -5926,6 +5953,7 @@ impl DeskState {
 
     pub fn toggle_score_mute(&mut self, track_idx: usize) {
         let Some(track_id) = self
+            .document
             .topology
             .tracks
             .get(track_idx)
@@ -6113,7 +6141,7 @@ impl DeskState {
         let Some(config) = self.services.daemon_config.clone().filter(|c| c.attach) else {
             return;
         };
-        let Some(root) = self.project_root.clone().filter(|r| r.is_dir()) else {
+        let Some(root) = self.document.project_root.clone().filter(|r| r.is_dir()) else {
             self.services.daemon = None;
             return;
         };
@@ -6149,7 +6177,11 @@ impl DeskState {
             .daemon_config
             .as_ref()
             .is_some_and(|c| c.attach && c.spawn.is_some())
-            && self.project_root.as_ref().is_some_and(|r| r.is_dir())
+            && self
+                .document
+                .project_root
+                .as_ref()
+                .is_some_and(|r| r.is_dir())
     }
 
     /// A restart started by [`Self::restart_daemon`] has not finished yet.
@@ -6166,7 +6198,7 @@ impl DeskState {
         }
         let (Some(config), Some(root)) = (
             self.services.daemon_config.clone(),
-            self.project_root.clone(),
+            self.document.project_root.clone(),
         ) else {
             return;
         };
@@ -6199,7 +6231,7 @@ impl DeskState {
             self.use_daemon_in_worker();
             return Ok(());
         }
-        let Some(root) = self.project_root.clone() else {
+        let Some(root) = self.document.project_root.clone() else {
             return Err("no project folder is open".into());
         };
         let result = DaemonLink::attach(&root, &config).map_err(|e| unattached_text(&e));
@@ -6209,7 +6241,7 @@ impl DeskState {
     }
 
     fn finish_daemon_attach(&mut self, root: PathBuf, result: Result<DaemonLink, String>) {
-        if self.project_root.as_deref() != Some(root.as_path()) {
+        if self.document.project_root.as_deref() != Some(root.as_path()) {
             return;
         }
         match result {
@@ -6395,16 +6427,16 @@ impl DeskState {
 
     pub fn source_tree_groups(&self) -> Vec<SourceTreeGroup> {
         let entry_path = pick_default_source_path(
-            &self.workspace,
-            self.project_root.as_deref(),
-            self.compile_target_path.as_deref(),
+            &self.document.workspace,
+            self.document.project_root.as_deref(),
+            self.document.compile_target_path.as_deref(),
         );
         let mut piece_files = Vec::new();
         let mut project_modules = Vec::new();
         let mut std_files = Vec::new();
         let mut pack_files = Vec::new();
 
-        for path in self.workspace.source.files.keys() {
+        for path in self.document.workspace.source.files.keys() {
             let norm = path.to_string_lossy().replace('\\', "/");
             let file_name = path
                 .file_name()
@@ -6438,7 +6470,7 @@ impl DeskState {
                     rel_path: rel,
                     is_entry: false,
                 });
-            } else if let Some(root) = &self.project_root
+            } else if let Some(root) = &self.document.project_root
                 && let Ok(rel) = path.strip_prefix(root)
             {
                 let rel_s = rel.to_string_lossy().replace('\\', "/");
@@ -6461,7 +6493,7 @@ impl DeskState {
                     rel_path: file_name,
                     is_entry,
                 };
-                if is_entry || self.project_root.is_none() {
+                if is_entry || self.document.project_root.is_none() {
                     piece_files.push(item);
                 } else {
                     project_modules.push(item);
@@ -6511,23 +6543,27 @@ impl DeskState {
 
     pub fn active_source_entry(&self) -> Option<(&PathBuf, &std::sync::Arc<str>)> {
         if let Some(p) = &self.shell.source_file_path
-            && let Some(src) = self.workspace.source.files.get(p)
+            && let Some(src) = self.document.workspace.source.files.get(p)
         {
             return Some((p, src));
         }
         let fallback = pick_default_source_path(
-            &self.workspace,
-            self.project_root.as_deref(),
-            self.compile_target_path.as_deref(),
+            &self.document.workspace,
+            self.document.project_root.as_deref(),
+            self.document.compile_target_path.as_deref(),
         )?;
-        self.workspace.source.files.get_key_value(&fallback)
+        self.document
+            .workspace
+            .source
+            .files
+            .get_key_value(&fallback)
     }
 
     pub fn active_source_rel_path(&self) -> String {
         let Some((path, _)) = self.active_source_entry() else {
             return "piece.mz".into();
         };
-        if let Some(root) = &self.project_root
+        if let Some(root) = &self.document.project_root
             && let Ok(rel) = path.strip_prefix(root)
         {
             return rel.to_string_lossy().replace('\\', "/");
@@ -6552,27 +6588,27 @@ impl DeskState {
             return None;
         }
         let target = Path::new(file);
-        if self.workspace.source.files.contains_key(target) {
+        if self.document.workspace.source.files.contains_key(target) {
             return Some(target.to_path_buf());
         }
         if let Ok(canon) = std::fs::canonicalize(target)
-            && self.workspace.source.files.contains_key(&canon)
+            && self.document.workspace.source.files.contains_key(&canon)
         {
             return Some(canon);
         }
-        if let Some(root) = &self.project_root {
+        if let Some(root) = &self.document.project_root {
             let joined = root.join(target);
-            if self.workspace.source.files.contains_key(&joined) {
+            if self.document.workspace.source.files.contains_key(&joined) {
                 return Some(joined);
             }
             if let Ok(canon) = std::fs::canonicalize(&joined)
-                && self.workspace.source.files.contains_key(&canon)
+                && self.document.workspace.source.files.contains_key(&canon)
             {
                 return Some(canon);
             }
         }
         let norm = file.replace('\\', "/");
-        if let Some(found) = self.workspace.source.files.keys().find(|p| {
+        if let Some(found) = self.document.workspace.source.files.keys().find(|p| {
             let ps = p.to_string_lossy().replace('\\', "/");
             ps == norm || ps.ends_with(&format!("/{norm}")) || norm.ends_with(&format!("/{ps}"))
         }) {
@@ -6581,7 +6617,7 @@ impl DeskState {
         if target.is_file() {
             return Some(target.to_path_buf());
         }
-        if let Some(root) = &self.project_root {
+        if let Some(root) = &self.document.project_root {
             let joined = root.join(target);
             if joined.is_file() {
                 return Some(joined);
@@ -6598,7 +6634,7 @@ impl DeskState {
         let owned_text;
         let src: Option<&str> = match path.as_ref() {
             Some(p) => {
-                if let Some(text) = self.workspace.source.files.get(p) {
+                if let Some(text) = self.document.workspace.source.files.get(p) {
                     Some(text.as_ref())
                 } else if let Ok(text) = std::fs::read_to_string(p) {
                     owned_text = text;
@@ -6629,7 +6665,7 @@ impl DeskState {
             return format!("line {line}");
         }
         let p = Path::new(&diag.file);
-        let display = if let Some(root) = &self.project_root
+        let display = if let Some(root) = &self.document.project_root
             && let Ok(rel) = p.strip_prefix(root)
         {
             rel.to_string_lossy().replace('\\', "/")
@@ -6651,17 +6687,17 @@ impl DeskState {
         let (line_1based, _) = self.diagnostic_line_col(&diag);
         let line_0based = line_1based.saturating_sub(1);
         if let Some(path) = self.resolve_diagnostic_source_path(&diag.file) {
-            if !self.workspace.source.files.contains_key(&path)
+            if !self.document.workspace.source.files.contains_key(&path)
                 && let Ok(text) = std::fs::read_to_string(&path)
             {
-                self.workspace.set_source(path.clone(), text);
+                self.document.workspace.set_source(path.clone(), text);
                 self.cancel_bg_job_kind(&BgJobKind::Gates);
                 self.cancel_bg_job_kind(&BgJobKind::Bounce);
                 self.gates_stale = true;
                 if self.abx.key().is_some() {
                     self.discard_trial();
                 }
-                self.source_generation = self.source_generation.wrapping_add(1);
+                self.document.source_generation = self.document.source_generation.wrapping_add(1);
             }
             self.shell.source_file_path = Some(path);
         }
@@ -6694,7 +6730,7 @@ impl DeskState {
         };
         let line_1based = metric.source_line.unwrap_or(1).max(1);
         let line_0based = line_1based.saturating_sub(1);
-        let resolved = if self.workspace.source.files.contains_key(raw_file) {
+        let resolved = if self.document.workspace.source.files.contains_key(raw_file) {
             Some(raw_file.clone())
         } else {
             self.resolve_diagnostic_source_path(&raw_file.to_string_lossy())
@@ -6707,14 +6743,14 @@ impl DeskState {
             .unwrap_or("source")
             .to_owned();
         if let Some(path) = resolved {
-            if !self.workspace.source.files.contains_key(&path)
+            if !self.document.workspace.source.files.contains_key(&path)
                 && let Ok(text) = std::fs::read_to_string(&path)
             {
-                self.workspace.set_source(path.clone(), text);
+                self.document.workspace.set_source(path.clone(), text);
                 if self.abx.key().is_some() {
                     self.discard_trial();
                 }
-                self.source_generation = self.source_generation.wrapping_add(1);
+                self.document.source_generation = self.document.source_generation.wrapping_add(1);
             }
             self.shell.source_file_path = Some(path);
         }
@@ -6779,7 +6815,7 @@ impl DeskState {
             .collect();
 
         for path in &ordered_paths {
-            if let Some(src) = self.workspace.source.files.get(path) {
+            if let Some(src) = self.document.workspace.source.files.get(path) {
                 for (li, line) in src.lines().enumerate() {
                     if matches_decl(line) {
                         self.shell.source_file_path = Some(path.clone());
@@ -6991,7 +7027,7 @@ impl DeskState {
     /// `Esc` presses never unexpectedly close the Library drawer, docks, or side rails:
     /// 1. close popup/popover -> 2. disarm Keys & stop notes -> 3. clear Sketch/Arrangement selection.
     pub fn handle_escape_step(&mut self) -> bool {
-        if !self.scope_reviews.is_empty() {
+        if !self.edits.scope_reviews.is_empty() {
             self.choose_scope(None);
             return true;
         }
@@ -7042,7 +7078,8 @@ impl DeskState {
     // ---- Queries & Derived Readouts ----
 
     pub fn selected_track_name(&self) -> &str {
-        self.topology
+        self.document
+            .topology
             .tracks
             .get(self.selection.track)
             .map(|t| t.track_id.as_str())
@@ -7054,7 +7091,8 @@ impl DeskState {
     }
 
     pub fn total_ticks(&self) -> ScoreTick {
-        self.topology
+        self.document
+            .topology
             .spine
             .sections
             .last()
@@ -7063,11 +7101,12 @@ impl DeskState {
     }
 
     pub fn total_bars(&self) -> u32 {
-        self.bars.entries().len() as u32
+        self.document.bars.entries().len() as u32
     }
 
     pub fn total_duration_label(&self) -> String {
         let secs = self
+            .document
             .topology
             .spine
             .ticks_to_seconds(self.total_ticks())
@@ -7084,25 +7123,40 @@ impl DeskState {
         }
         let rate = f64::from(self.audio_sample_rate());
         let cur_secs = self.telemetry.current_frame as f64 / rate;
-        let end_secs = self.topology.spine.ticks_to_seconds(self.total_ticks()).0;
+        let end_secs = self
+            .document
+            .topology
+            .spine
+            .ticks_to_seconds(self.total_ticks())
+            .0;
         (cur_secs - end_secs).max(0.0)
     }
 
     pub fn playhead_seconds(&self) -> Seconds {
         let tail = self.ring_out_seconds();
         if tail > 0.0 {
-            Seconds(self.topology.spine.ticks_to_seconds(self.total_ticks()).0 + tail)
+            Seconds(
+                self.document
+                    .topology
+                    .spine
+                    .ticks_to_seconds(self.total_ticks())
+                    .0
+                    + tail,
+            )
         } else {
-            self.topology.spine.ticks_to_seconds(self.playhead_tick())
+            self.document
+                .topology
+                .spine
+                .ticks_to_seconds(self.playhead_tick())
         }
     }
 
     pub fn tick_to_bar_number(&self, tick: ScoreTick) -> u32 {
-        self.bars.number_at(tick)
+        self.document.bars.number_at(tick)
     }
 
     pub fn format_span_bars(&self, span: TickSpan) -> String {
-        format_bar_numbers(self.bars.covering(span))
+        format_bar_numbers(self.document.bars.covering(span))
     }
 
     pub fn playhead_bar_beat(&self) -> String {
@@ -7118,7 +7172,7 @@ impl DeskState {
     }
 
     fn format_position(&self, tick: ScoreTick, tenths: bool) -> String {
-        let Some(bar) = self.bars.at(tick) else {
+        let Some(bar) = self.document.bars.at(tick) else {
             return "End".to_owned();
         };
         let Some((beat, span)) = bar.bar.beat_at(tick) else {
@@ -7136,17 +7190,19 @@ impl DeskState {
 
     pub fn active_section(&self) -> Option<&SectionSpine> {
         let tick = self.playhead_tick();
-        self.topology
+        self.document
+            .topology
             .spine
             .sections
             .iter()
             .find(|s| tick >= s.span.start && tick < s.span.end)
-            .or_else(|| self.topology.spine.sections.last())
+            .or_else(|| self.document.topology.spine.sections.last())
     }
 
     pub fn humanized_section_name(&self, raw_id: &str) -> String {
         let base = raw_id.rsplit_once('#').map(|(b, _)| b).unwrap_or(raw_id);
         let count = self
+            .document
             .topology
             .spine
             .sections
@@ -7157,10 +7213,11 @@ impl DeskState {
     }
 
     pub fn active_meter(&self) -> Meter {
-        self.bars
+        self.document
+            .bars
             .at(self.playhead_tick())
             .map(|b| b.bar.meter)
-            .or_else(|| self.bars.entries().last().map(|b| b.bar.meter))
+            .or_else(|| self.document.bars.entries().last().map(|b| b.bar.meter))
             .unwrap_or(Meter { beats: 4, unit: 4 })
     }
 
@@ -7185,12 +7242,14 @@ impl DeskState {
 
     pub fn active_chord_label(&self) -> String {
         let part = self
+            .document
             .topology
             .tracks
             .get(self.selection.track)
             .and_then(|t| t.part_id.as_deref())
             .unwrap_or("gtr_rhythm");
-        self.topology
+        self.document
+            .topology
             .spine
             .chord_at(part, self.playhead_tick())
             .map(|c| c.symbol.clone())
@@ -7206,7 +7265,7 @@ impl DeskState {
     pub fn next_chord_with_bar(&self) -> Option<(String, u32)> {
         let cur_tick = self.playhead_tick();
         let cur_sym = self.active_chord_label();
-        for sec in &self.topology.spine.sections {
+        for sec in &self.document.topology.spine.sections {
             if sec.span.end <= cur_tick {
                 continue;
             }
@@ -7380,7 +7439,7 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
         structural_change = true;
     }
     s.sync_audition();
-    if s.audition.is_settling() {
+    if s.edits.audition.is_settling() {
         tx.wake_after(Duration::from_millis(40));
     }
 
@@ -7421,7 +7480,7 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
                     );
                 } else {
                     s.clear_compile_error();
-                    s.pending_workspace = Some(source);
+                    s.document.pending_workspace = Some(source);
                     s.set_status("Source updated · click Update to load");
                 }
                 structural_change = true;
@@ -9361,7 +9420,12 @@ mod tests {
         assert!(!b.cancel.load(Ordering::Relaxed));
         assert_eq!(desk.freeze_status_for("a"), FreezeStatus::Live);
 
-        desk.apply_workspace_hot(desk.workspace.clone(), false, false, "reload".into());
+        desk.apply_workspace_hot(
+            desk.document.workspace.clone(),
+            false,
+            false,
+            "reload".into(),
+        );
         desk.services
             .bg_jobs
             .sender()
@@ -9396,7 +9460,12 @@ mod tests {
             )],
             "compile problem".into(),
         );
-        desk.apply_workspace_hot(desk.workspace.clone(), false, false, "reload".into());
+        desk.apply_workspace_hot(
+            desk.document.workspace.clone(),
+            false,
+            false,
+            "reload".into(),
+        );
         assert!(desk.compile_diagnostics.is_empty());
         assert_eq!(desk.bg_job_errors.len(), 1);
         assert_eq!(desk.bg_job_errors[0].kind, BgJobKind::Gates);

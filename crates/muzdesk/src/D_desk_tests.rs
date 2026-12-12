@@ -43,7 +43,7 @@ fn open_mix_piece(dir: &Path) -> (DeskState, PathBuf) {
     let piece = dir.join("piece.mz");
     std::fs::write(&piece, MIX_PIECE).unwrap();
     let st = DeskState::load_project_dir(&piece, true);
-    assert_eq!(st.topology.piece_name, "desk_write_back");
+    assert_eq!(st.document.topology.piece_name, "desk_write_back");
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
     (st, piece)
 }
@@ -122,8 +122,9 @@ fn D_desk_strips_stage_canonical_fader_pan_and_device_knob_ids() {
     st.set_strip_pan(band, -0.2, true);
 
     // Device knobs: the instrument and an insert, addressed exactly as the topology names them.
-    let inst_node = st.topology.tracks[0].instrument_node.unwrap();
+    let inst_node = st.document.topology.tracks[0].instrument_node.unwrap();
     let inst = st
+        .document
         .topology
         .devices
         .iter()
@@ -170,7 +171,12 @@ fn D_desk_strips_stage_canonical_fader_pan_and_device_knob_ids() {
         "faders and pans stage `gain_db` / `pan` on the track or bus id; knobs stage the \
          DeviceSpec id on the device node path"
     );
-    assert!(st.changes.iter().all(|c| c.lens_grade == LensKind::Iso));
+    assert!(
+        st.edits
+            .changes
+            .iter()
+            .all(|c| c.lens_grade == LensKind::Iso)
+    );
 
     // Every knob on offer addresses a device written in the source, on a track or a bus.
     // The compiler's fader stages (`<track>.out`, `<bus>`, `<bus>.in`, `master`) offer no
@@ -195,7 +201,7 @@ fn D_desk_strips_stage_canonical_fader_pan_and_device_knob_ids() {
     // shared bus (which the bus strip acknowledges), and the DeviceSpec knobs.
     st.apply_all_mix_changes();
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
-    assert!(st.changes.is_empty());
+    assert!(st.edits.changes.is_empty());
     let applied = muz_score::compile_target(&tmp.path().join("piece.mz")).unwrap();
     let track = applied
         .topology
@@ -232,16 +238,16 @@ fn D_desk_repeated_moves_supersede_and_the_last_value_is_what_applies() {
         3,
         "record files are immutable"
     );
-    assert_eq!(st.changes.len(), 1);
-    assert_eq!(st.changes[0].record, on_disk[0]);
+    assert_eq!(st.edits.changes.len(), 1);
+    assert_eq!(st.edits.changes[0].record, on_disk[0]);
 
     // The rescan keeps showing the last value, never the first.
     st.reload_collaboration_from_disk(tmp.path());
-    assert_eq!(st.changes.len(), 1);
-    assert_eq!(only_param(&st.changes[0].record).to_value, last);
+    assert_eq!(st.edits.changes.len(), 1);
+    assert_eq!(only_param(&st.edits.changes[0].record).to_value, last);
 
     st.apply_change_card(0).expect("apply");
-    assert!(st.changes.is_empty());
+    assert!(st.edits.changes.is_empty());
     assert!((knob_value(&st, "bass_trk.comp", "ratio") - last).abs() < 1e-2);
     assert_ne!(std::fs::read_to_string(&piece).unwrap(), MIX_PIECE);
 }
@@ -253,8 +259,8 @@ fn D_desk_stage_reports_store_failure_and_adds_no_card() {
     let (mut st, _) = open_mix_piece(tmp.path());
     let (si, pi) = knob(&st, "bass_trk.comp", "ratio");
     st.set_strip_param_norm(si, pi, 0.40, true);
-    assert_eq!(st.changes.len(), 1);
-    let first = st.changes[0].record.clone();
+    assert_eq!(st.edits.changes.len(), 1);
+    let first = st.edits.changes[0].record.clone();
 
     let changes_dir = tmp.path().join(".muzdesk/changes");
     std::fs::set_permissions(&changes_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -267,7 +273,8 @@ fn D_desk_stage_reports_store_failure_and_adds_no_card() {
         .expect("store failure must be reported");
     assert!(banner.contains("Save edit failed"), "{banner}");
     assert_eq!(
-        st.changes
+        st.edits
+            .changes
             .iter()
             .map(|c| c.record.clone())
             .collect::<Vec<_>>(),
@@ -298,8 +305,11 @@ fn D_desk_apply_all_applies_every_edit_and_applied_cards_never_return() {
 
     st.apply_all_mix_changes();
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
-    assert!(st.changes.is_empty(), "all three applied in one press");
-    assert_eq!(st.revision, 3);
+    assert!(
+        st.edits.changes.is_empty(),
+        "all three applied in one press"
+    );
+    assert_eq!(st.document.revision, 3);
     for (node, value) in &wanted {
         assert!(
             (knob_value(&st, node, "ratio") - value).abs() < 1e-2,
@@ -314,10 +324,10 @@ fn D_desk_apply_all_applies_every_edit_and_applied_cards_never_return() {
     assert!(change_file_count(tmp.path()) >= 3);
     assert!(pending(tmp.path()).is_empty());
     st.reload_collaboration_from_disk(tmp.path());
-    assert!(st.changes.is_empty());
+    assert!(st.edits.changes.is_empty());
     st.apply_collab_snapshot(load_collab_snapshot(tmp.path()).unwrap());
-    assert!(st.changes.is_empty());
-    assert_eq!(st.revision, 3);
+    assert!(st.edits.changes.is_empty());
+    assert_eq!(st.document.revision, 3);
 }
 
 #[test]
@@ -366,12 +376,16 @@ fn D_desk_apply_all_reports_an_unappliable_edit_and_still_applies_the_rest() {
     for (node, value) in &wanted {
         assert!((knob_value(&st, node, "ratio") - value).abs() < 1e-2);
     }
-    assert_eq!(st.changes.len(), 1, "the unappliable edit stays pending");
     assert_eq!(
-        only_param(&st.changes[0].record).node_path,
+        st.edits.changes.len(),
+        1,
+        "the unappliable edit stays pending"
+    );
+    assert_eq!(
+        only_param(&st.edits.changes[0].record).node_path,
         "bass_trk.no_such_device"
     );
-    assert_eq!(st.revision, 2);
+    assert_eq!(st.document.revision, 2);
 }
 
 // ---------------------------------------------------------------- A7: discard
@@ -386,17 +400,17 @@ fn D_desk_discard_and_reset_withdraw_through_the_store_and_delete_no_record() {
     let source_norm = st.strips[si].params[pi].normalized;
     let source_value = st.strips[si].params[pi].value;
     st.set_strip_param_norm(si, pi, 0.9, true);
-    let discarded = st.changes[0].record.ulid.clone();
+    let discarded = st.edits.changes[0].record.ulid.clone();
     st.revert_change_card(0);
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
-    assert!(st.changes.is_empty());
+    assert!(st.edits.changes.is_empty());
     assert_eq!(st.strips[si].params[pi].value, source_value);
 
     // Move a control and bring it back to its source value.
     st.set_strip_param_norm(si, pi, 0.1, true);
-    let reset = st.changes[0].record.ulid.clone();
+    let reset = st.edits.changes[0].record.ulid.clone();
     st.set_strip_param_norm(si, pi, source_norm, true);
-    assert!(st.changes.is_empty());
+    assert!(st.edits.changes.is_empty());
 
     for ulid in [&discarded, &reset] {
         assert!(
@@ -409,11 +423,14 @@ fn D_desk_discard_and_reset_withdraw_through_the_store_and_delete_no_record() {
     }
     assert!(pending(tmp.path()).is_empty());
     st.reload_collaboration_from_disk(tmp.path());
-    assert!(st.changes.is_empty(), "withdrawn records do not reappear");
+    assert!(
+        st.edits.changes.is_empty(),
+        "withdrawn records do not reappear"
+    );
 
     // An applied record can be neither withdrawn nor removed.
     st.set_strip_param_norm(si, pi, 0.6, true);
-    let applied = st.changes[0].clone();
+    let applied = st.edits.changes[0].clone();
     CollaborationStore::open(tmp.path())
         .unwrap()
         .apply_staged_change(&applied.record.ulid, 1, None)
@@ -433,7 +450,7 @@ fn D_desk_discard_and_reset_withdraw_through_the_store_and_delete_no_record() {
             .is_file()
     );
     assert!(
-        st.changes.is_empty(),
+        st.edits.changes.is_empty(),
         "the reload shows it is no longer pending"
     );
     assert_ne!(std::fs::read_to_string(&piece).unwrap(), MIX_PIECE);
@@ -446,28 +463,28 @@ fn D_desk_revision_has_one_source_the_store() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut st, _) = open_mix_piece(tmp.path());
     assert_eq!(
-        st.revision, 0,
+        st.document.revision, 0,
         "a project that has no store yet is at the store's revision 0"
     );
 
     // Following a source edit reloads audio; it is not a revision.
-    st.pending_workspace = Some(Box::new(crate::state::PreparedSource::prepare(
-        st.workspace.clone(),
+    st.document.pending_workspace = Some(Box::new(crate::state::PreparedSource::prepare(
+        st.document.workspace.clone(),
     )));
     st.apply_pending_workspace();
-    assert_eq!(st.revision, 0);
+    assert_eq!(st.document.revision, 0);
 
     let (si, pi) = knob(&st, "bass_trk.comp", "ratio");
     st.set_strip_param_norm(si, pi, 0.9, true);
     let store = CollaborationStore::open(tmp.path()).unwrap();
     assert_eq!(
-        st.changes[0].record.base_revision,
+        st.edits.changes[0].record.base_revision,
         store.revision().unwrap()
     );
 
     st.apply_change_card(0)
         .expect("apply is not refused as stale");
-    assert_eq!(st.revision, 1);
+    assert_eq!(st.document.revision, 1);
     assert_eq!(store.revision().unwrap(), 1);
 }
 
@@ -565,18 +582,18 @@ fn D_desk_poll_ingests_background_scans_without_reading_the_disk_itself() {
 
     wait_for("background scan to reach the desk state", || {
         st.ingest_collab_scans();
-        (st.changes.len() == 1 && st.notes.len() == 1).then_some(())
+        (st.edits.changes.len() == 1 && st.notes.len() == 1).then_some(())
     });
-    assert_eq!(st.changes[0].record, record);
+    assert_eq!(st.edits.changes[0].record, record);
     assert_eq!(st.notes[0], note);
 
     // Once applied elsewhere, the card goes away and stays away.
     store.apply_staged_change(&record.ulid, 0, None).unwrap();
     wait_for("applied card to disappear", || {
         st.ingest_collab_scans();
-        st.changes.is_empty().then_some(())
+        st.edits.changes.is_empty().then_some(())
     });
-    assert_eq!(st.revision, 1);
+    assert_eq!(st.document.revision, 1);
     st.shutdown();
 }
 
@@ -753,7 +770,7 @@ fn linked_gesture_previews_coalesces_and_applies_the_reviewed_mix() {
         let right = strip(&st, "pad_trk");
         st.set_strip_gain_db(left, -9., true);
         assert!(pending(tmp.path()).is_empty());
-        let review = st.scope_reviews.front().expect("scope prompt");
+        let review = st.edits.scope_reviews.front().expect("scope prompt");
         assert_eq!(review.impact.controls.len(), 2);
         assert_eq!(review.impact.source, "let level = -6dB");
         assert!(review.local_error.is_none());
@@ -762,15 +779,18 @@ fn linked_gesture_previews_coalesces_and_applies_the_reviewed_mix() {
         for gain in [-9., -12.] {
             st.set_strip_gain_db(left, gain, true);
             st.choose_scope(Some(linked));
-            assert_eq!(st.changes.len(), 1, "{:?}", st.error_banner);
+            assert_eq!(st.edits.changes.len(), 1, "{:?}", st.error_banner);
             assert_eq!(pending(tmp.path()).len(), 1);
             assert_eq!(st.strips[left].gain_db, gain);
             assert_eq!(st.strips[right].gain_db, if linked { gain } else { -6. });
         }
         let records = pending(tmp.path());
-        let bounce =
-            crate::audition::evaluate_changes(&st.workspace, &records, st.project_root.as_deref())
-                .unwrap();
+        let bounce = crate::audition::evaluate_changes(
+            &st.document.workspace,
+            &records,
+            st.document.project_root.as_deref(),
+        )
+        .unwrap();
         assert!(bounce.failures.is_empty());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), src);
         st.apply_change_card(0).unwrap();

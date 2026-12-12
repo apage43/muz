@@ -205,7 +205,7 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
     if s.shell.show_shortcuts_popup {
         root = root.child(shortcuts_overlay());
     }
-    if let Some(review) = s.scope_reviews.front() {
+    if let Some(review) = s.edits.scope_reviews.front() {
         root = root.child(scope_overlay(review));
     }
     root
@@ -376,9 +376,10 @@ fn playback_notice_chrome(s: &DeskState, stage_w: f32) -> Option<El> {
 fn piece_loading_chrome(s: &DeskState, stage_w: f32) -> Option<El> {
     let (target_name, phase_msg) = s.piece_loading_summary()?;
     let compiling_new = s.loading_piece_label.is_some();
-    let (prev_label, _) = s
-        .library
-        .target_display(s.compile_target_path.as_deref(), &s.topology.piece_name);
+    let (prev_label, _) = s.library.target_display(
+        s.document.compile_target_path.as_deref(),
+        &s.document.topology.piece_name,
+    );
 
     // Compatible gapless A/B switch: crisp non-blocking top pill, NO dimming scrim!
     if s.is_compatible_switch && s.pending_switch_target.is_some() {
@@ -429,7 +430,7 @@ fn piece_loading_chrome(s: &DeskState, stage_w: f32) -> Option<El> {
     let show_old_note = compiling_new
         && !prev_label.is_empty()
         && prev_label != target_name
-        && !s.topology.tracks.is_empty();
+        && !s.document.topology.tracks.is_empty();
     let subtitle = if show_old_note {
         format!("{phase_msg} · Previous piece ({prev_label}) is paused until ready")
     } else {
@@ -536,7 +537,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
 
     let missing_vocals = s.vocals.missing_phrases();
     let has_vocal_chip = s.synthesizing_vocals || missing_vocals > 0;
-    let has_update_chip = s.pending_workspace.is_some();
+    let has_update_chip = s.document.pending_workspace.is_some();
     let has_abx_chip = s.abx.compare_active;
     let has_qwerty_chip = s.qwerty_armed && vw >= 1060.0;
     let transient_count = usize::from(has_vocal_chip)
@@ -591,10 +592,11 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
     let loading_summary = s.piece_loading_summary();
     let is_loading_piece = loading_summary.is_some();
     let is_initial_scan =
-        !is_loading_piece && s.library_scanning && s.compile_target_path.is_none();
-    let (active_label, active_help) = s
-        .library
-        .target_display(s.compile_target_path.as_deref(), &s.topology.piece_name);
+        !is_loading_piece && s.library_scanning && s.document.compile_target_path.is_none();
+    let (active_label, active_help) = s.library.target_display(
+        s.document.compile_target_path.as_deref(),
+        &s.document.topology.piece_name,
+    );
     let piece_label = match &loading_summary {
         Some((lbl, _)) if s.loading_piece_label.is_some() => format!("Compiling {lbl}…"),
         Some((lbl, _)) => format!("Loading {lbl}…"),
@@ -1155,7 +1157,9 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                     .truncate()
                     .help_when_truncated(&msg),
             )
-    } else if s.library_scanning && (s.compile_target_path.is_none() || s.last_status.is_empty()) {
+    } else if s.library_scanning
+        && (s.document.compile_target_path.is_none() || s.last_status.is_empty())
+    {
         row()
             .grow(1.0)
             .min_w(0.0)
@@ -1183,7 +1187,7 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                     .help_when_truncated(progress),
             )
     } else if s.render_play_active {
-        let rev = s.render_play_revision.unwrap_or(s.revision);
+        let rev = s.render_play_revision.unwrap_or(s.document.revision);
         row()
             .grow(1.0)
             .min_w(0.0)
@@ -1264,11 +1268,11 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
     let rev_label = (!narrow).then(|| {
         status_label(
             None,
-            format!("Rev {}", s.revision),
+            format!("Rev {}", s.document.revision),
             theme::dim(),
             Some(format!(
                 "Current compiled revision ({}) of this piece",
-                s.revision
+                s.document.revision
             )),
         )
     });
@@ -1751,7 +1755,7 @@ fn engine_popover(s: &DeskState, l: &DeskLayout) -> El {
                         .items_center()
                         .pt(4.0)
                         .child(meta_mono(
-                            format!("Revision {}", s.revision),
+                            format!("Revision {}", s.document.revision),
                             theme::faint(),
                         ))
                         .child(meta_text(

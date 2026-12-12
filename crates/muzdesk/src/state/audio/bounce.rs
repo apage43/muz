@@ -268,7 +268,7 @@ impl DeskState {
         let topo = self.mix_reference_topology().clone();
         let mix = self.offline_mix(&topo, None);
         let mix_signature = mix.signature();
-        let revision = self.revision;
+        let revision = self.document.revision;
         let audible_tracks = topo
             .tracks
             .iter()
@@ -386,7 +386,7 @@ impl DeskState {
         };
         match result {
             Ok(output) => {
-                if self.revision != output.revision
+                if self.document.revision != output.revision
                     || rate != output.sample_rate
                     || self.playback_source_mode != PlaybackSourceMode::Bounce
                     || self.pending_switch_target.is_some()
@@ -439,9 +439,9 @@ impl DeskState {
         let playback =
             BouncePlayback::new(audio.start_frame, audio.pcm, artifact.rate, &artifact.spine);
         self.render_play_active = true;
-        self.render_play_revision = Some(self.revision);
-        self.bounce_mix_stale = record.target != self.compile_target_path
-            || record.source_generation != self.source_generation
+        self.render_play_revision = Some(self.document.revision);
+        self.bounce_mix_stale = record.target != self.document.compile_target_path
+            || record.source_generation != self.document.source_generation
             || artifact.workspace_key != self.audible_workspace_key()
             || self
                 .offline_mix(self.mix_reference_topology(), None)

@@ -40,7 +40,7 @@ fn open(dir: &Path) -> (DeskState, PathBuf) {
     let piece = dir.join("piece.mz");
     std::fs::write(&piece, PIECE).unwrap();
     let st = DeskState::load_project_dir(&piece, true);
-    assert_eq!(st.topology.piece_name, "desk_verify");
+    assert_eq!(st.document.topology.piece_name, "desk_verify");
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
     (st, piece)
 }
@@ -135,7 +135,7 @@ fn D_desk_moving_a_control_whose_card_went_stale_stages_the_move() {
     let (mut st, _) = open(tmp.path());
     let (si, pi) = knob(&st, "band.comp", "ratio");
     st.set_strip_param_norm(si, pi, 0.8, true);
-    let first = st.changes[0].record.clone();
+    let first = st.edits.changes[0].record.clone();
 
     // Applied elsewhere; the desk has not rescanned yet.
     CollaborationStore::open(tmp.path())
@@ -149,8 +149,8 @@ fn D_desk_moving_a_control_whose_card_went_stale_stages_the_move() {
     assert_eq!(on_disk.len(), 1, "{on_disk:?}");
     assert!((to_value(&on_disk[0]) - staged).abs() < 1e-6);
     assert_eq!(on_disk[0].base_revision, 1);
-    assert_eq!(st.changes.len(), 1);
-    assert_eq!(st.changes[0].record, on_disk[0]);
+    assert_eq!(st.edits.changes.len(), 1);
+    assert_eq!(st.edits.changes[0].record, on_disk[0]);
 
     // The apply elsewhere changed the source value. The desk stages the move from the value
     // the source has now (not the one it last compiled), so the store applies it.
@@ -172,7 +172,7 @@ fn D_desk_moving_a_control_whose_card_went_stale_stages_the_move() {
     let (mut st, _) = open(tmp.path());
     let (si, pi) = knob(&st, "band.comp", "ratio");
     st.set_strip_param_norm(si, pi, 0.8, true);
-    let held = st.changes[0].record.clone();
+    let held = st.edits.changes[0].record.clone();
     std::fs::write(
         tmp.path().join("piece.mz"),
         std::fs::read_to_string(tmp.path().join("piece.mz")).unwrap() + "// note\n",
@@ -226,7 +226,7 @@ fn D_desk_discarding_or_resetting_a_card_rebased_elsewhere_withdraws_the_rebased
     st.set_strip_param_norm(si, pi, source_norm, true);
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
     assert!(pending(tmp.path()).is_empty(), "back at the source value");
-    assert!(st.changes.is_empty());
+    assert!(st.edits.changes.is_empty());
 }
 
 #[test]
@@ -245,7 +245,7 @@ fn D_desk_apply_all_after_an_outside_source_edit_applies_every_edit() {
 
     st.apply_all_mix_changes();
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
-    assert!(st.changes.is_empty());
+    assert!(st.edits.changes.is_empty());
     for (node, value) in &wanted {
         assert!(
             (knob_value(&st, node, "ratio") - value).abs() < 1e-2,

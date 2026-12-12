@@ -226,8 +226,8 @@ impl DeskState {
 
     pub(super) fn freeze_path(&self, strip: &str) -> Option<PathBuf> {
         Some(audio_cache::freeze_manifest(
-            self.project_root.as_deref()?,
-            self.compile_target_path.as_deref()?,
+            self.document.project_root.as_deref()?,
+            self.document.compile_target_path.as_deref()?,
             strip,
         ))
     }

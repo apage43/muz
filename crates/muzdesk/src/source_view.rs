@@ -659,8 +659,8 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
     let ver = source_view_version(
         active_path.as_deref(),
         lines_count,
-        s.revision,
-        s.source_generation,
+        s.document.revision,
+        s.document.source_generation,
         content_w,
         focus_line,
         playback_line,
@@ -679,7 +679,7 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
             move |st: &DeskState, row_i| {
                 let line = active_path
                     .as_ref()
-                    .and_then(|p| st.workspace.source.files.get(p))
+                    .and_then(|p| st.document.workspace.source.files.get(p))
                     .and_then(|src| src.lines().nth(row_i))
                     .unwrap_or("");
                 let line_1based = row_i + 1;

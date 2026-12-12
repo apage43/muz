@@ -459,23 +459,23 @@ part lead_part in chorus : Poly {
         let mut st = DeskState::load_project_dir(&spine_path, true);
 
         // Inject synthetic std/ and packs/ entries into workspace.source.files to prove piece-first ordering
-        st.workspace.set_source(
+        st.document.workspace.set_source(
             Path::new("/packs/a_pack_first.mz").to_path_buf(),
             "// sample pack\n".into(),
         );
-        st.workspace.set_source(
+        st.document.workspace.set_source(
             Path::new("/std/a_std_first.mz").to_path_buf(),
             "// standard library\n".into(),
         );
         st.shell.source_file_path = state::pick_default_source_path(
-            &st.workspace,
-            st.project_root.as_deref(),
-            st.compile_target_path.as_deref(),
+            &st.document.workspace,
+            st.document.project_root.as_deref(),
+            st.document.compile_target_path.as_deref(),
         );
 
-        assert_eq!(st.topology.tracks.len(), 25, "25 tracks compiled");
+        assert_eq!(st.document.topology.tracks.len(), 25, "25 tracks compiled");
         assert_eq!(
-            st.topology.buses.len(),
+            st.document.topology.buses.len(),
             12,
             "12 buses compiled (11 sub + master)"
         );
@@ -525,6 +525,7 @@ part lead_part in chorus : Poly {
         // 3. Sketch truthfulness:
         // (a) Late-entry track silent in bars 1–8 auto-locates sounding bars >= 9 with inline notice!
         let late_idx = st
+            .document
             .topology
             .tracks
             .iter()
@@ -559,6 +560,7 @@ part lead_part in chorus : Poly {
         assert_eq!(st.sketch.notes.len(), orig_count + 1);
         assert!(st.is_sketch_dirty());
         let bass_idx = st
+            .document
             .topology
             .tracks
             .iter()
@@ -606,8 +608,8 @@ part lead_part in chorus : Poly {
             "3 drags on same control must leave 1 pending record"
         );
         st.reload_collaboration_from_disk(tmp.path());
-        assert_eq!(st.changes.len(), 1, "rescan must keep 1 change card");
-        assert_eq!(st.changes[0].record, pending[0]);
+        assert_eq!(st.edits.changes.len(), 1, "rescan must keep 1 change card");
+        assert_eq!(st.edits.changes[0].record, pending[0]);
         match &pending[0].mutations[..] {
             [muz_proto::ChangeMutation::Param(op)] => assert_eq!(op.to_value, last_value),
             other => panic!("expected one param mutation, got {other:?}"),
@@ -850,7 +852,7 @@ part lead_part in chorus : Poly {
     #[test]
     fn desk_state_compiles_real_default_piece_and_transitions_cleanly() {
         let mut state = DeskState::demo_session(true);
-        assert_eq!(state.topology.piece_name, "centrifuge");
+        assert_eq!(state.document.topology.piece_name, "centrifuge");
         assert!(
             !state.timeline_clips.is_empty(),
             "real PartScore clips populated"
@@ -942,7 +944,7 @@ part lead_part in chorus : Poly {
         assert_eq!(st.notes[0].span, Some(custom_span));
 
         // Stage a param override (pick a normalized value guaranteed to differ from default)
-        let prev_changes = st.changes.len();
+        let prev_changes = st.edits.changes.len();
         let strip_idx = st
             .strips
             .iter()
@@ -955,8 +957,8 @@ part lead_part in chorus : Poly {
             0.75
         };
         st.set_strip_param_norm(strip_idx, 0, next_norm, true);
-        assert_eq!(st.changes.len(), prev_changes + 1);
-        assert_eq!(st.changes[0].lens_grade, muz_types::LensKind::Iso);
+        assert_eq!(st.edits.changes.len(), prev_changes + 1);
+        assert_eq!(st.edits.changes[0].lens_grade, muz_types::LensKind::Iso);
 
         // Noodle capture into sketch
         let prev_notes = st.sketch.notes.len();
@@ -980,8 +982,8 @@ part lead_part in chorus : Poly {
             .position(|s| s.is_bus && s.id == "band_bus")
             .expect("band_bus strip");
         st.toggle_mute(bus_idx);
-        let ov = mix::compute_live_mix_state(&st.topology, &st.strips).overrides;
-        for tr in &st.topology.tracks {
+        let ov = mix::compute_live_mix_state(&st.document.topology, &st.strips).overrides;
+        for tr in &st.document.topology.tracks {
             if tr.output_bus == "band_bus" {
                 let out_node = tr
                     .insert_nodes
@@ -1174,7 +1176,7 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
             Some(tmp.path()),
         );
 
-        assert_eq!(st.topology.piece_name, "newer_track");
+        assert_eq!(st.document.topology.piece_name, "newer_track");
         assert!(st.library.drawer_open);
         assert_eq!(
             st.library.primary_root_label.as_deref(),
@@ -1260,7 +1262,7 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         assert!(st.strips[0].mute && st.looping && st.camera.zoom > 1.5);
 
         st.open_piece_path_sync(&b);
-        assert_eq!(st.topology.piece_name, "piece_b");
+        assert_eq!(st.document.topology.piece_name, "piece_b");
         assert!(!st.strips[0].mute, "mute must reset on piece switch");
         assert!(!st.strips[0].solo, "solo must reset on piece switch");
         assert!(!st.looping, "loop must reset to OFF on piece switch");
@@ -1404,6 +1406,7 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
     fn drum_detection_stratifies_bands_and_dense_melodic_lanes_never_truncate() {
         let mut st = DeskState::demo_session(true);
         let kit_idx = st
+            .document
             .topology
             .tracks
             .iter()
@@ -1411,6 +1414,7 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
             .expect("centrifuge kit track");
         assert!(st.is_drum_track(kit_idx), "kit track detected as drums");
         let gtr_idx = st
+            .document
             .topology
             .tracks
             .iter()
@@ -1574,7 +1578,7 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
         .unwrap();
 
         let mut st = DeskState::load_project_dir(&a, true);
-        assert_eq!(st.topology.piece_name, "piece_async_a");
+        assert_eq!(st.document.topology.piece_name, "piece_async_a");
 
         // Trigger async piece open — must return immediately (< 25ms) without freezing UI thread!
         let t0 = std::time::Instant::now();
@@ -1595,7 +1599,7 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(st.loading_piece_label.is_none());
-        assert_eq!(st.topology.piece_name, "piece_async_b");
+        assert_eq!(st.document.topology.piece_name, "piece_async_b");
 
         // Opening a broken file must keep the previous working piece live and show error banner!
         st.open_piece_path(&broken);
@@ -1605,7 +1609,7 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(
-            st.topology.piece_name, "piece_async_b",
+            st.document.topology.piece_name, "piece_async_b",
             "compile failure must keep previous working piece live"
         );
         assert!(
@@ -1638,10 +1642,10 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
             st.sketch_set_bar_range(number, number);
             assert_eq!(st.sketch.span, span);
             assert_eq!(
-                st.bars.nearest_boundary(ScoreTick(span.end.0 - 1)),
+                st.document.bars.nearest_boundary(ScoreTick(span.end.0 - 1)),
                 span.end
             );
-            let entry = st.bars.at(span.start).unwrap();
+            let entry = st.document.bars.at(span.start).unwrap();
             for (i, beat) in entry.bar.beats().enumerate() {
                 for tick in [beat.start, ScoreTick(beat.end.0 - 1)] {
                     assert_eq!(
@@ -1681,6 +1685,7 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
 
         // Pick a track with notes throughout the piece
         let bass_idx = st
+            .document
             .topology
             .tracks
             .iter()
@@ -1732,8 +1737,8 @@ track lead = lead_part -> synth.studio() -> master @ -2.0dB
     #[test]
     fn per_lane_height_overrides_resize_individually_and_global_zoom_unifies() {
         let mut st = DeskState::demo_session(true);
-        let t0 = st.topology.tracks[0].track_id.clone();
-        let t1 = st.topology.tracks[1].track_id.clone();
+        let t0 = st.document.topology.tracks[0].track_id.clone();
+        let t1 = st.document.topology.tracks[1].track_id.clone();
         let def_h = st.lane_track_height();
 
         assert_eq!(st.lane_height_for(&t0, def_h), def_h);
@@ -2102,13 +2107,14 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         let spine_path = build_25_track_12_bus_fixture(tmp.path());
         let mut st = DeskState::load_project_dir(&spine_path, true);
         let patch_path = tmp.path().join("patches.mz");
-        st.workspace.set_source(
+        st.document.workspace.set_source(
             patch_path.clone(),
             "// custom patches\npatch warm_cello {\n  osc(220Hz)\n}\n".into(),
         );
-        st.workspace
+        st.document
+            .workspace
             .set_source(Path::new("/std/fx.mz").to_path_buf(), "// std\n".into());
-        st.workspace.set_source(
+        st.document.workspace.set_source(
             Path::new("/packs/kit.mz").to_path_buf(),
             "// packs\n".into(),
         );
@@ -2121,7 +2127,7 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
             Some(spine_path.as_path())
         );
         let bass_line = st.shell.source_focus_line.expect("bass_sub focus line");
-        let spine_src = st.workspace.source.files[&spine_path].clone();
+        let spine_src = st.document.workspace.source.files[&spine_path].clone();
         assert!(
             spine_src
                 .lines()
@@ -2207,7 +2213,8 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
         let mut deep_src = "// filler\n".repeat(deep_line);
         deep_src.push_str("patch deep_pad {\n  osc(110Hz)\n}\n");
         deep_src.push_str(&"// tail\n".repeat(200));
-        st.workspace
+        st.document
+            .workspace
             .set_source(tmp.path().join("deep.mz"), deep_src);
 
         let mut rt = Runtime::new(st, view::desk_view, (1680.0, 980.0), Env::new(true, 1.0));
@@ -2246,13 +2253,15 @@ track pedal = pedal_part -> synth.studio() -> master @ -2.0dB
 
         // A second link into the same file, far above, scrolls back up to it.
         let early_line = 120usize;
-        let mut src = rt.state.workspace.source.files[&tmp.path().join("deep.mz")].to_string();
+        let mut src =
+            rt.state.document.workspace.source.files[&tmp.path().join("deep.mz")].to_string();
         src.replace_range(
             src.match_indices('\n').nth(early_line - 1).unwrap().0 + 1
                 ..src.match_indices('\n').nth(early_line).unwrap().0,
             "patch early_pad {}",
         );
         rt.state
+            .document
             .workspace
             .set_source(tmp.path().join("deep.mz"), src);
         rt.update(|s, tx| s.jump_to_source_for_id("early_pad", tx));
@@ -2741,7 +2750,7 @@ track lead = lead -> synth.studio() -> master
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(st.topology.piece_name, "async_startup_piece");
+        assert_eq!(st.document.topology.piece_name, "async_startup_piece");
         assert!(st.loading_piece_label.is_none());
         assert!(
             st.services.engine.is_some(),
@@ -2838,7 +2847,7 @@ track lead = lead -> synth.studio() -> master
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(rt.state.topology.piece_name, "beta_song");
+        assert_eq!(rt.state.document.topology.piece_name, "beta_song");
         assert!(
             rt.state.playing,
             "queued play_when_ready must auto-start playback once the new piece is ready"
@@ -3028,14 +3037,14 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         //    Library + Review (A/B/X active) + Mix (unsaved edits) + Keys (captured replay notes)
         //    + vocal lyrics + compile diagnostics + pending update!
         let mut base = DeskState::demo_session(true);
-        scenes::apply_scene(&mut base, "review-abx");
-        base.library.drawer_open = true;
-        base.shell.dock = Some(Dock::Mix);
-        base.shell.keys_open = true;
         // Stage an unsaved mix edit so inline Save/Reset actions appear in Mix header
         if !base.strips.is_empty() {
             base.set_strip_gain_db(0, -4.5, false);
         }
+        scenes::apply_scene(&mut base, "review-abx");
+        base.library.drawer_open = true;
+        base.shell.dock = Some(Dock::Mix);
+        base.shell.keys_open = true;
         // Populate captured replay notes in Keys so replay controls & Send to Sketch are active
         let nid = base
             .strips
@@ -3057,12 +3066,12 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             "unexpected token",
         ));
         base.synthesizing_vocals = true;
-        base.pending_workspace = Some(Box::new(state::PreparedSource::prepare(
-            base.workspace.clone(),
+        base.document.pending_workspace = Some(Box::new(state::PreparedSource::prepare(
+            base.document.workspace.clone(),
         )));
         base.playback_source_mode = state::PlaybackSourceMode::Bounce;
         base.gates_report = Some(state::DeskGatesReport {
-            source_generation: base.source_generation,
+            source_generation: base.document.source_generation,
             passed: 2,
             failed: 1,
             warnings: 0,
@@ -3071,7 +3080,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         });
         base.suggest_bounce_prompt = true;
 
-        base.topology.piece_name = "extended_orchestral_chamber_sketch_revision_12".into();
+        base.document.topology.piece_name = "extended_orchestral_chamber_sketch_revision_12".into();
 
         for &(vw, vh) in &[
             (800.0f32, 600.0f32),
@@ -3278,7 +3287,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             .active_source_entry()
             .map(|(p, _)| p.clone())
             .expect("active source file");
-        let original = rt.state.workspace.source.files[&active_path].clone();
+        let original = rt.state.document.workspace.source.files[&active_path].clone();
         let line_count = original.lines().count();
         rt.invalidate();
         rt.frame(0.016);
@@ -3292,8 +3301,8 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             line_count,
             "test requires same line count"
         );
-        rt.state.workspace.set_source(active_path, edited);
-        rt.state.source_generation = rt.state.source_generation.wrapping_add(1);
+        rt.state.document.workspace.set_source(active_path, edited);
+        rt.state.document.source_generation = rt.state.document.source_generation.wrapping_add(1);
         rt.invalidate();
         rt.frame(0.016);
 
@@ -3420,7 +3429,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             .active_source_entry()
             .map(|(p, _)| p.clone())
             .expect("active source path");
-        let src_text = st.workspace.source.files[&active_path].clone();
+        let src_text = st.document.workspace.source.files[&active_path].clone();
         // Find byte offset of line 3 (0-based line 2)
         let line3_offset = src_text
             .match_indices('\n')
@@ -3760,7 +3769,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
     fn phase3_arrangement_audibility_songmap_zorder_sketch_alignment_and_i64_drag() {
         // 1. Indirect mute dimming (parent bus mute + other-track solo)
         let mut st = DeskState::demo_session(true);
-        assert!(st.topology.tracks.len() >= 2);
+        assert!(st.document.topology.tracks.len() >= 2);
         assert!(st.is_track_audible(0));
         assert!(st.is_track_audible(1));
 
@@ -3821,6 +3830,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         if let Some(bus_idx) = st.strips.iter().position(|s| s.is_bus && s.id != "master") {
             let bus_id = st.strips[bus_idx].id.clone();
             if let Some(child_ti) = st
+                .document
                 .topology
                 .tracks
                 .iter()
@@ -3970,7 +3980,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         let bar_64_tick = ScoreTick(bar_ticks * 63 + 123_457); // odd tick past bar 64!
         let end_tick = ScoreTick(bar_ticks * 80);
         // Stretch section end so bar 64 is inside the piece
-        if let Some(last) = long_st.topology.spine.sections.last_mut() {
+        if let Some(last) = long_st.document.topology.spine.sections.last_mut() {
             last.span.end = end_tick;
         }
         long_st.looping = true;
@@ -4152,7 +4162,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             .map(|(p, _)| p.clone())
             .expect("entry source file");
         st.gates_report = Some(state::DeskGatesReport {
-            source_generation: st.source_generation,
+            source_generation: st.document.source_generation,
             passed: 1,
             failed: 1,
             warnings: 1,
@@ -4249,9 +4259,9 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         st.bounce_history = vec![
             state::BounceRecord {
                 id: 101,
-                target: st.compile_target_path.clone(),
+                target: st.document.compile_target_path.clone(),
                 scope: state::BounceScope::WholePiece,
-                source_generation: st.source_generation,
+                source_generation: st.document.source_generation,
                 status: state::BounceStatus::Ready(std::path::PathBuf::from(
                     "/tmp/cached_piece.toml",
                 )),
@@ -4261,12 +4271,12 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             },
             state::BounceRecord {
                 id: 102,
-                target: st.compile_target_path.clone(),
+                target: st.document.compile_target_path.clone(),
                 scope: state::BounceScope::Loop(TickSpan {
                     start: ScoreTick::ZERO,
                     end: ScoreTick(CANONICAL_PPQ * 4),
                 }),
-                source_generation: st.source_generation,
+                source_generation: st.document.source_generation,
                 status: state::BounceStatus::Failed("render cancelled".into()),
                 duration_secs: 0.0,
                 cached_hit: false,
@@ -4274,9 +4284,9 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             },
             state::BounceRecord {
                 id: 103,
-                target: st.compile_target_path.clone(),
+                target: st.document.compile_target_path.clone(),
                 scope: state::BounceScope::WholePiece,
-                source_generation: st.source_generation,
+                source_generation: st.document.source_generation,
                 status: state::BounceStatus::Stale,
                 duration_secs: 18.5,
                 cached_hit: false,
@@ -4691,7 +4701,7 @@ track lead = lead -> synth.studio() -> master @ -6dB
             harmony: Vec::new(),
             meter_changes: Vec::new(),
         };
-        st.topology.spine.sections = vec![
+        st.document.topology.spine.sections = vec![
             make_sec("pickup", 0, half_beat),
             make_sec("main", half_beat, total - half_beat),
             make_sec("coda", total - half_beat, total),
@@ -4930,9 +4940,9 @@ track lead = lead -> synth.studio() -> master @ -6dB
             0,
             state::BounceRecord {
                 id: 9999,
-                target: rt.state.compile_target_path.clone(),
+                target: rt.state.document.compile_target_path.clone(),
                 scope: state::BounceScope::WholePiece,
-                source_generation: rt.state.source_generation,
+                source_generation: rt.state.document.source_generation,
                 status: state::BounceStatus::Rendering(0.0),
                 duration_secs: 0.0,
                 cached_hit: false,

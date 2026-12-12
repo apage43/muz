@@ -35,8 +35,8 @@ pub fn collab_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     } else {
         "Notes".into()
     };
-    let edits_tab_lbl = if !s.changes.is_empty() {
-        format!("Edits ({})", s.changes.len())
+    let edits_tab_lbl = if !s.edits.changes.is_empty() {
+        format!("Edits ({})", s.edits.changes.len())
     } else {
         "Edits".into()
     };
@@ -751,6 +751,7 @@ fn notes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                                     st.seek_to_tick(span.start);
                                 } else if let Some(sec_id) = &note_sec
                                     && let Some(si) = st
+                                        .document
                                         .topology
                                         .spine
                                         .sections
@@ -798,7 +799,7 @@ fn changes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                 .gap(6.0)
                 .child(
                     body_bold(
-                        format!("Pending edits ({})", s.changes.len()),
+                        format!("Pending edits ({})", s.edits.changes.len()),
                         theme::text(),
                     )
                     .min_w(0.0)
@@ -808,7 +809,7 @@ fn changes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                     row()
                         .gap(5.0)
                         .items_center()
-                        .children((!s.changes.is_empty()).then(|| {
+                        .children((!s.edits.changes.is_empty()).then(|| {
                             compact_button(
                                 "changes-compare-btn",
                                 "Compare",
@@ -833,14 +834,14 @@ fn changes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                 ),
         );
 
-    if s.changes.is_empty() {
+    if s.edits.changes.is_empty() {
         c = c.child(body_text(
             "Adjust a fader, pan, device parameter, or attach a sketch draft to stage an edit.",
             theme::faint(),
         ));
     }
 
-    for (ci, ch) in s.changes.iter().enumerate() {
+    for (ci, ch) in s.edits.changes.iter().enumerate() {
         let (lbg, lfg, llbl) = theme::lens_colors(ch.lens_grade);
         let audition_failure = s
             .audition_failure(&ch.record.ulid)
@@ -954,7 +955,7 @@ fn source_preview_card(s: &DeskState, inner_w: f32) -> El {
                 .justify_between()
                 .child(body_bold("Source changes", theme::text()))
                 .child(meta_text(
-                    format!("Revision {}", s.revision),
+                    format!("Revision {}", s.document.revision),
                     theme::faint(),
                 )),
         )
@@ -982,7 +983,7 @@ fn source_preview_card(s: &DeskState, inner_w: f32) -> El {
                     )
                     .h(24.0)
                     .on_press(|st: &mut DeskState| {
-                        if st.changes.is_empty() {
+                        if st.edits.changes.is_empty() {
                             let _ = st.stage_and_apply_sketch_override();
                         } else {
                             let _ = st.apply_change_card(0);

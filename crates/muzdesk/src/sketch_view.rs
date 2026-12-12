@@ -164,8 +164,8 @@ fn sketch_header(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
 fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
     let inner_w = f.inner_w;
     let (start_bar, end_bar) = s.bars_covering(s.sketch.span);
-    let first = s.bars.first_number();
-    let last = s.bars.last_number();
+    let first = s.document.bars.first_number();
+    let last = s.document.bars.last_number();
     let track_name = s.selected_track_name();
     let summary_text = sketch_summary(s);
     let base_grid_w = f.base_grid_w;
@@ -847,10 +847,15 @@ fn sketch_ruler(s: &DeskState, f: &SketchFrame, r: &RollLayout) -> El {
     let tick_to_x = |t: ScoreTick| r.tick_to_x(t);
 
     let mut window_chords: Vec<(ScoreTick, String)> = Vec::new();
-    if let Some(first_ch) = s.topology.spine.chord_at(&s.sketch.part_id, span_start) {
+    if let Some(first_ch) = s
+        .document
+        .topology
+        .spine
+        .chord_at(&s.sketch.part_id, span_start)
+    {
         window_chords.push((span_start, first_ch.symbol.clone()));
     }
-    for sec in &s.topology.spine.sections {
+    for sec in &s.document.topology.spine.sections {
         if sec.span.end <= span_start || sec.span.start >= span_end {
             continue;
         }
@@ -880,7 +885,7 @@ fn sketch_ruler(s: &DeskState, f: &SketchFrame, r: &RollLayout) -> El {
 
     // Range controls use conductor numbers. Draw the part's meter on the roll below.
     let mut last_label = -100.0;
-    for entry in s.bars.entries() {
+    for entry in s.document.bars.entries() {
         if entry.bar.start < span_start {
             continue;
         }
@@ -1762,11 +1767,11 @@ pub fn sketch_track_picker_overlay(s: &DeskState) -> Option<El> {
         return None;
     }
     let mut list = col().w(232.0).gap(2.0);
-    for (ti, tr) in s.topology.tracks.iter().enumerate() {
+    for (ti, tr) in s.document.topology.tracks.iter().enumerate() {
         let note_count = tr
             .part_id
             .as_deref()
-            .and_then(|pid| s.workspace.parts.get(pid))
+            .and_then(|pid| s.document.workspace.parts.get(pid))
             .map(|p| p.score.events.len())
             .unwrap_or(0);
         let is_sel = ti == s.selection.track;

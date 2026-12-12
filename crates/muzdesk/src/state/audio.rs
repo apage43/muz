@@ -165,7 +165,7 @@ impl DeskState {
         let active = self.active_bounce_record_id();
         let loading = self.loading_bounce_record_id();
         for record in &mut self.bounce_history {
-            if record.target == self.compile_target_path
+            if record.target == self.document.compile_target_path
                 && Some(record.id) != active
                 && Some(record.id) != loading
             {

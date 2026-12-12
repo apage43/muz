@@ -975,8 +975,8 @@ use "ancestor_helper"
                 .any(|row| row.path == target && row.health == EntryHealth::Playable)
         );
         let mut state = DeskState::load_project_dir(&target, true);
-        assert_eq!(state.compile_target_path.as_ref(), Some(&target));
-        assert!(state.workspace.parts.contains_key("tone"));
+        assert_eq!(state.document.compile_target_path.as_ref(), Some(&target));
+        assert!(state.document.workspace.parts.contains_key("tone"));
         state.shutdown();
     }
 
@@ -1162,8 +1162,8 @@ use "ancestor_helper"
         st.start_runtime(None, false);
         wait_for_load(&mut st);
         assert!(st.library.drawer_open);
-        assert!([&a, &b].contains(&st.compile_target_path.as_ref().unwrap()));
-        let first = st.compile_target_path.clone();
+        assert!([&a, &b].contains(&st.document.compile_target_path.as_ref().unwrap()));
+        let first = st.document.compile_target_path.clone();
         let new_file = temp.path().join("later/solo.mz");
         write(&new_file, &format!("{SPINE}{PART}{TRACK}"));
         st.library.open_picker();
@@ -1175,7 +1175,7 @@ use "ancestor_helper"
             st.poll_background_jobs();
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(st.compile_target_path, first);
+        assert_eq!(st.document.compile_target_path, first);
         assert!(st.library.drawer_open && st.library.picker.is_some());
         st.shutdown();
     }
@@ -1238,7 +1238,10 @@ use "ancestor_helper"
         rt.key(key(Key::Enter));
         rt.frame(0.048);
         wait_for_load(&mut rt.state);
-        assert_eq!(rt.state.compile_target_path.as_ref(), Some(&archive));
+        assert_eq!(
+            rt.state.document.compile_target_path.as_ref(),
+            Some(&archive)
+        );
         assert_eq!(
             rt.state.library.tree.focused_path(),
             Some(archive.as_path())
@@ -1297,8 +1300,8 @@ use "ancestor_helper"
         );
         let state = &mut rt.state;
         wait_for_load(state);
-        assert_eq!(state.compile_target_path.as_ref(), Some(&b));
-        assert!(state.workspace.parts.contains_key("tone_b"));
+        assert_eq!(state.document.compile_target_path.as_ref(), Some(&b));
+        assert!(state.document.workspace.parts.contains_key("tone_b"));
         assert_eq!(state.playhead_tick(), tick);
         let engine = state.services.engine.as_ref().unwrap();
         assert_eq!(engine.telemetry().current_tick, tick.0);
@@ -1309,8 +1312,8 @@ use "ancestor_helper"
         state.open_piece_path(&other);
         state.open_piece_path(&a);
         wait_for_load(state);
-        assert_eq!(state.compile_target_path.as_ref(), Some(&a));
-        assert!(state.workspace.parts.contains_key("tone_a"));
+        assert_eq!(state.document.compile_target_path.as_ref(), Some(&a));
+        assert!(state.document.workspace.parts.contains_key("tone_a"));
         assert!(state.playing);
         let deadline = Instant::now() + Duration::from_secs(2);
         let engine = state.services.engine.as_ref().unwrap();
@@ -1338,7 +1341,7 @@ use "ancestor_helper"
         );
         state.open_piece_path(&b);
         wait_for_load(state);
-        assert_eq!(state.compile_target_path.as_ref(), Some(&b));
+        assert_eq!(state.document.compile_target_path.as_ref(), Some(&b));
         assert_eq!(
             state
                 .services
@@ -1432,7 +1435,7 @@ use "ancestor_helper"
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(engine.loaded_seq() > seq);
-        assert_eq!(state.compile_target_path.as_ref(), Some(&b));
+        assert_eq!(state.document.compile_target_path.as_ref(), Some(&b));
         assert_eq!(state.selection.bars, Some(span));
         assert_eq!(state.selection.track, 0);
         assert_eq!(state.selection.device, flow_node);
@@ -1446,7 +1449,7 @@ use "ancestor_helper"
             assert_ne!(engine.telemetry().playing, 0);
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(state.compile_target_path.as_ref(), Some(&b));
+        assert_eq!(state.document.compile_target_path.as_ref(), Some(&b));
         assert!(state.pending_switch_target.is_none());
         assert_eq!(engine.loaded_seq(), seq);
         assert_eq!(state.failed_library_targets[&broken].len(), 2);

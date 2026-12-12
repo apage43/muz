@@ -278,7 +278,7 @@ fn desk_starts_the_daemon_and_renders_the_saved_piece_there() -> Result<()> {
     let progress = AtomicU8::new(0);
     let output = daemon_render(
         Some(&link),
-        &st.workspace,
+        &st.document.workspace,
         &RenderRequest::full(),
         48_000,
         &AtomicBool::new(false),
@@ -293,8 +293,8 @@ fn desk_starts_the_daemon_and_renders_the_saved_piece_there() -> Result<()> {
         ..Default::default()
     };
     let local = PreparedRender::prepare(
-        &st.workspace,
-        muz_render::ensure_renderable_topology(&st.workspace),
+        &st.document.workspace,
+        muz_render::ensure_renderable_topology(&st.document.workspace),
         &options,
     )?
     .render(&RenderRequest::full())?;
@@ -305,8 +305,8 @@ fn desk_starts_the_daemon_and_renders_the_saved_piece_there() -> Result<()> {
 
     // Source that is not saved (pending edits evaluated in memory) is not the daemon's to
     // render: the desk renders it itself.
-    let mut unsaved = st.workspace.clone();
-    for (path, text) in &st.workspace.source.files {
+    let mut unsaved = st.document.workspace.clone();
+    for (path, text) in &st.document.workspace.source.files {
         unsaved.set_source(path.clone(), format!("{text}\n// unsaved\n"));
     }
     ensure!(
@@ -357,7 +357,7 @@ fn desk_applies_under_the_daemon_edit_lease() -> Result<()> {
     let (si, pi) = knob(&st, "band.comp", "ratio")?;
     st.set_strip_param_norm(si, pi, 0.8, true);
     ensure!(st.wait_for_desk_worker(WAIT));
-    ensure!(st.changes.len() == 1, "{:?}", st.error_banner);
+    ensure!(st.edits.changes.len() == 1, "{:?}", st.error_banner);
 
     // While another client holds the edit lease, the desk's apply is refused, naming it.
     let mut other = Session::connect(
@@ -375,7 +375,7 @@ fn desk_applies_under_the_daemon_edit_lease() -> Result<()> {
         banner.contains("fence.active_agent_lease") && banner.contains("mz apply (pid 1)"),
         "{banner}"
     );
-    ensure!(st.changes.len() == 1, "the edit stays pending");
+    ensure!(st.edits.changes.len() == 1, "the edit stays pending");
     ensure!(fs::read_to_string(&project.piece)? == PIECE);
 
     // Once it lets go, the desk applies through the daemon and gives the lease back.
@@ -384,8 +384,12 @@ fn desk_applies_under_the_daemon_edit_lease() -> Result<()> {
     st.apply_change_card(0).map_err(anyhow::Error::msg)?;
     ensure!(st.wait_for_desk_worker(WAIT));
     ensure!(st.error_banner.is_none(), "{:?}", st.error_banner);
-    ensure!(st.changes.is_empty());
-    ensure!(st.revision == 1, "revision {}", st.revision);
+    ensure!(st.edits.changes.is_empty());
+    ensure!(
+        st.document.revision == 1,
+        "revision {}",
+        st.document.revision
+    );
     ensure!(fs::read_to_string(&project.piece)? != PIECE);
     other.acquire_edit_lease()?;
     other.release_edit_lease()?;
@@ -399,7 +403,11 @@ fn desk_applies_under_the_daemon_edit_lease() -> Result<()> {
     let (si, pi) = knob(&detached, "pad_trk.comp", "ratio")?;
     detached.set_strip_param_norm(si, pi, 0.7, true);
     ensure!(detached.wait_for_desk_worker(WAIT));
-    ensure!(detached.changes.len() == 1, "{:?}", detached.error_banner);
+    ensure!(
+        detached.edits.changes.len() == 1,
+        "{:?}",
+        detached.error_banner
+    );
     detached.apply_change_card(0).map_err(anyhow::Error::msg)?;
     ensure!(detached.wait_for_desk_worker(WAIT));
     let banner = detached.error_banner.clone().context("refused")?;

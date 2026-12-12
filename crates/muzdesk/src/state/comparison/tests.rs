@@ -196,11 +196,33 @@ fn staged_comparison_owns_its_audio_without_crediting_a_request() {
     let pad = d.strips.iter().position(|s| s.id == "pad_trk").unwrap();
     d.set_strip_gain_db(pad, -12.0, true);
     assert!(d.wait_for_desk_worker(Duration::from_secs(5)));
-    assert_eq!(d.changes.len(), 1, "{:?}", d.error_banner);
+    assert_eq!(d.edits.changes.len(), 1, "{:?}", d.error_banner);
     d.prepare_live_vs_staged_abx();
     let key = finish(&mut d);
     assert_eq!(key.request, None);
     assert!((d.abx.lufs_a.unwrap() - d.abx.lufs_b.unwrap()).abs() > 1.0);
     assert!(d.observe_playback((key.generation << 3) | 3));
     assert!(d.review.heard_candidates.is_empty());
+}
+
+#[test]
+fn changing_or_discarding_pending_edits_invalidates_a_staged_pair() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut d = session(tmp.path());
+    let pad = d.strips.iter().position(|s| s.id == "pad_trk").unwrap();
+    for gain in [-12.0, -14.0] {
+        d.set_strip_gain_db(pad, gain, true);
+        assert!(d.wait_for_desk_worker(Duration::from_secs(5)));
+        assert_eq!(d.edits.changes.len(), 1);
+        assert!(d.abx.key().is_none());
+        d.prepare_live_vs_staged_abx();
+        finish(&mut d);
+        assert!(d.abx.staged());
+    }
+    d.revert_change_card(0);
+    assert!(d.wait_for_desk_worker(Duration::from_secs(5)));
+    assert!(d.abx.key().is_none());
+    assert!(!d.abx.compare_active);
+    assert!(d.edits.changes.is_empty());
+    d.shutdown();
 }

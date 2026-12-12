@@ -295,13 +295,16 @@ fn settle_audition(st: &mut DeskState) {
         st.sync_audition();
         st.poll_background_jobs();
         st.poll_audition_load();
-        let ulids: Vec<String> = st.changes.iter().map(|c| c.record.ulid.clone()).collect();
-        let current = st
-            .audition
-            .requested
-            .as_ref()
-            .is_some_and(|k| k.ulids == ulids && k.source_generation == st.source_generation);
-        if current && !st.audition.is_settling() {
+        let ulids: Vec<String> = st
+            .edits
+            .changes
+            .iter()
+            .map(|c| c.record.ulid.clone())
+            .collect();
+        let current = st.edits.audition.requested.as_ref().is_some_and(|k| {
+            k.ulids == ulids && k.source_generation == st.document.source_generation
+        });
+        if current && !st.edits.audition.is_settling() {
             return;
         }
         assert!(Instant::now() < deadline, "audition did not settle");
@@ -310,7 +313,7 @@ fn settle_audition(st: &mut DeskState) {
 }
 
 fn edits_topology(st: &DeskState) -> SessionTopology {
-    match &st.audition.playing {
+    match &st.edits.audition.playing {
         AuditionGraph::Edits(t) => (**t).clone(),
         AuditionGraph::Source => panic!("the engine plays the source, not the pending edits"),
     }
@@ -335,7 +338,7 @@ fn D_desk_live_audition_plays_the_evaluated_change_records() {
     }
     assert!(st.services.engine.is_some());
     let source_text = std::fs::read_to_string(dir.path().join("piece.mz")).unwrap();
-    assert!(matches!(st.audition.playing, AuditionGraph::Source));
+    assert!(matches!(st.edits.audition.playing, AuditionGraph::Source));
 
     // Two quick moves on one knob: the second request waits for the first evaluation,
     // which is then found stale and run again, so the last move is what plays.
@@ -351,9 +354,9 @@ fn D_desk_live_audition_plays_the_evaluated_change_records() {
     settle_audition(&mut st);
 
     assert!(
-        st.audition.failures.is_empty(),
+        st.edits.audition.failures.is_empty(),
         "{:?}",
-        st.audition.failures
+        st.edits.audition.failures
     );
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
     let topo = edits_topology(&st);
@@ -370,7 +373,8 @@ fn D_desk_live_audition_plays_the_evaluated_change_records() {
     // The node layout is the source's, so live controls keep addressing the same nodes.
     assert_eq!(
         topo.devices.iter().map(|d| d.node_id).collect::<Vec<_>>(),
-        st.topology
+        st.document
+            .topology
             .devices
             .iter()
             .map(|d| d.node_id)
@@ -395,13 +399,13 @@ fn D_desk_live_audition_plays_the_evaluated_change_records() {
     );
 
     // With nothing pending the engine goes back to the source.
-    while !st.changes.is_empty() {
+    while !st.edits.changes.is_empty() {
         st.revert_change_card(0);
         assert!(st.wait_for_desk_worker(Duration::from_secs(60)));
     }
     settle_audition(&mut st);
-    assert!(matches!(st.audition.playing, AuditionGraph::Source));
-    assert!(st.audition.failures.is_empty());
+    assert!(matches!(st.edits.audition.playing, AuditionGraph::Source));
+    assert!(st.edits.audition.failures.is_empty());
     assert!(
         st.services
             .engine
@@ -438,7 +442,7 @@ fn D_desk_live_audition_reports_an_edit_apply_cannot_write() {
     );
     store.stage_change(&record).unwrap();
     st.reload_collaboration_from_disk(root);
-    let bad = st.changes[0].record.ulid.clone();
+    let bad = st.edits.changes[0].record.ulid.clone();
     let (si, pi) = knob_idx(&st, "band.comp", "ratio");
     st.set_strip_param_norm(si, pi, 0.75, true);
     let staged_ratio = st.strips[si].params[pi].value;
@@ -448,7 +452,7 @@ fn D_desk_live_audition_reports_an_edit_apply_cannot_write() {
         .audition_failure(&bad)
         .expect("the unwritable edit is reported on its card");
     assert!(why.starts_with("store."), "{why}");
-    assert_eq!(st.audition.failures.len(), 1);
+    assert_eq!(st.edits.audition.failures.len(), 1);
     assert!(
         st.error_banner
             .as_deref()
@@ -459,7 +463,7 @@ fn D_desk_live_audition_reports_an_edit_apply_cannot_write() {
     let topo = edits_topology(&st);
     assert!((evaluated_knob(&topo, "band.comp", "ratio") - staged_ratio).abs() < 1e-2);
     assert_eq!(
-        st.changes.len(),
+        st.edits.changes.len(),
         2,
         "records stay pending for the user to decide"
     );
@@ -471,10 +475,15 @@ fn install_synthetic_evaluation(st: &mut DeskState, dir: &Path, src: &str) {
     let ws = muz_score::compile_source_str(&dir.join("piece.mz").to_string_lossy(), src)
         .expect("synthetic evaluation compiles");
     let key = AuditionKey {
-        source_generation: st.source_generation,
-        ulids: st.changes.iter().map(|c| c.record.ulid.clone()).collect(),
+        source_generation: st.document.source_generation,
+        ulids: st
+            .edits
+            .changes
+            .iter()
+            .map(|c| c.record.ulid.clone())
+            .collect(),
     };
-    st.audition.requested = Some(key.clone());
+    st.edits.audition.requested = Some(key.clone());
     st.install_audition(
         key,
         Ok(Box::new(ChangeEvaluation {
@@ -483,7 +492,7 @@ fn install_synthetic_evaluation(st: &mut DeskState, dir: &Path, src: &str) {
         })),
     );
     let deadline = Instant::now() + Duration::from_secs(60);
-    while st.audition.is_settling() {
+    while st.edits.audition.is_settling() {
         st.poll_audition_load();
         assert!(
             Instant::now() < deadline,
@@ -500,7 +509,7 @@ fn D_desk_live_audition_mix_offsets_are_relative_to_the_evaluated_graph() {
     let bass = strip_idx(&st, "bass_trk");
     st.set_strip_gain_db(bass, -4.25, true);
     let out_node = {
-        let tr = &st.topology.tracks[0];
+        let tr = &st.document.topology.tracks[0];
         tr.insert_nodes
             .last()
             .copied()
@@ -519,9 +528,9 @@ fn D_desk_live_audition_mix_offsets_are_relative_to_the_evaluated_graph() {
         &MIX_PIECE.replace("-> band @ -3.0dB", "-> band @ -4.25dB"),
     );
     assert!(
-        st.audition.failures.is_empty(),
+        st.edits.audition.failures.is_empty(),
         "{:?}",
-        st.audition.failures
+        st.edits.audition.failures
     );
     assert!((st.strips[bass].gain_db - -4.25).abs() < 1e-4);
     let after = compute_live_mix_state(st.mix_reference_topology(), &st.strips);
@@ -536,7 +545,7 @@ fn D_desk_live_audition_snaps_a_control_to_what_the_evaluation_produced() {
     let source_value = st.strips[si].params[pi].value;
     st.set_strip_param_norm(si, pi, 0.9, true);
     assert!((st.strips[si].params[pi].value - source_value).abs() > 1e-2);
-    let ulid = st.changes[0].record.ulid.clone();
+    let ulid = st.edits.changes[0].record.ulid.clone();
 
     // The evaluation left the ratio where the source has it.
     install_synthetic_evaluation(&mut st, dir.path(), MIX_PIECE);
@@ -564,27 +573,31 @@ fn D_desk_audition_and_apply_agree_on_a_track_defined_in_another_file() {
     )
     .unwrap();
     let mut st = DeskState::load_project_dir(root, true);
-    assert_eq!(st.topology.piece_name, "desk_two_files");
+    assert_eq!(st.document.topology.piece_name, "desk_two_files");
     assert!(st.error_banner.is_none(), "{:?}", st.error_banner);
 
     let (si, pi) = knob_idx(&st, "keys_trk.comp", "ratio");
     st.set_strip_param_norm(si, pi, 0.8, true);
     let staged = st.strips[si].params[pi].value;
-    let records: Vec<_> = st.changes.iter().map(|c| c.record.clone()).collect();
+    let records: Vec<_> = st.edits.changes.iter().map(|c| c.record.clone()).collect();
 
     // The shared evaluation goes through the store's anchor resolution, which finds the
     // track in keys.mz (the in-memory apply only ever edits the entry file).
-    let eval =
-        evaluate_changes(&st.workspace, &records, st.project_root.as_deref()).expect("evaluates");
+    let eval = evaluate_changes(
+        &st.document.workspace,
+        &records,
+        st.document.project_root.as_deref(),
+    )
+    .expect("evaluates");
     assert!(eval.failures.is_empty(), "{:?}", eval.failures);
     let ratio = |topo: &SessionTopology| evaluated_knob(topo, "keys_trk.comp", "ratio");
     assert!((ratio(&eval.workspace.topology) - staged).abs() < 1e-2);
 
     settle_audition(&mut st);
     assert!(
-        st.audition.failures.is_empty(),
+        st.edits.audition.failures.is_empty(),
         "{:?}",
-        st.audition.failures
+        st.edits.audition.failures
     );
     assert!((ratio(&edits_topology(&st)) - staged).abs() < 1e-2);
 
@@ -594,12 +607,12 @@ fn D_desk_audition_and_apply_agree_on_a_track_defined_in_another_file() {
     assert!((ratio(&applied.topology) - ratio(&edits_topology_or_source(&st))).abs() < 1e-3);
     assert!((ratio(&applied.topology) - staged).abs() < 1e-2);
     settle_audition(&mut st);
-    assert!(matches!(st.audition.playing, AuditionGraph::Source));
+    assert!(matches!(st.edits.audition.playing, AuditionGraph::Source));
 }
 
 fn edits_topology_or_source(st: &DeskState) -> SessionTopology {
-    match &st.audition.playing {
+    match &st.edits.audition.playing {
         AuditionGraph::Edits(t) => (**t).clone(),
-        AuditionGraph::Source => st.topology.clone(),
+        AuditionGraph::Source => st.document.topology.clone(),
     }
 }
