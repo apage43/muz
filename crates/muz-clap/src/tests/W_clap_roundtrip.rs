@@ -113,6 +113,19 @@ pub(super) fn read_entry(archive: &Path, name: &str) -> Vec<u8> {
     bytes
 }
 
+/// Model the host independently of the exporter. A host reads the preset
+/// header and passes only the remaining bytes to the CLAP state extension.
+pub(super) fn plugin_chunk(archive: &Path, device: &Element) -> Vec<u8> {
+    let path = &device.all("State").next().unwrap().attrs["path"];
+    assert!(path.ends_with(".clap-preset"));
+    let file = read_entry(archive, path);
+    assert_eq!(&file[..4], b"clap");
+    let n = u32::from_be_bytes(file[4..8].try_into().unwrap()) as usize;
+    assert_eq!(&file[8..8 + n], device.attrs["deviceID"].as_bytes());
+    assert_eq!(&file[8 + n..12 + n], b"MZDS");
+    file[8 + n..].to_vec()
+}
+
 fn compile(piece: &str) -> CompiledWorkspace {
     let mut ws = compile_source_str("roundtrip.mz", piece).unwrap();
     // `~>` glides for 35 ms unless told otherwise; an instant glide is exact.
@@ -314,7 +327,19 @@ pub(super) fn host_events(
         let Some(param) = params.iter().find(|p| p.attrs.get("id") == Some(id)) else {
             continue;
         };
+        assert_eq!(param.attrs["unit"], "normalized");
+        assert_eq!(timeline.attrs["unit"], "normalized");
         let param = ParamIdx(param.attr("parameterID"));
+        let state = muz_interchange::DeviceState::from_base64(
+            instrument.attrs["comment"]
+                .strip_prefix(muz_interchange::dawproject::STATE_COMMENT_PREFIX)
+                .unwrap(),
+        )
+        .unwrap();
+        let spec = state.host_spec(true);
+        let p = spec.params.iter().find(|p| p.index == param).unwrap();
+        let loaded = state.params.iter().find(|v| v.0 == param.0).unwrap().2;
+        let (min, max) = muz_interchange::clap_parameter_range(p, loaded);
         for point in timeline.all("RealPoint") {
             assert_eq!(point.attrs["interpolation"], "hold");
             events.push((
@@ -322,7 +347,8 @@ pub(super) fn host_events(
                 1,
                 Muz2EventKind::ParamValue {
                     param,
-                    value: point.attr("value"),
+                    // The plugin applies parameter values at native f32 precision.
+                    value: f64::from((min + (max - min) * point.attr::<f64>("value")) as f32),
                 },
             ));
         }
@@ -415,9 +441,8 @@ fn replay(
             .iter()
             .find(|d| d.attrs["name"] == format!("{track}.instrument"))
             .unwrap();
-        let state_path = &instrument.all("State").next().unwrap().attrs["path"];
         let events = host_events(&project, track, RATE);
-        let rendered = hosted(&read_entry(&archive, state_path), &events);
+        let rendered = hosted(&plugin_chunk(&archive, instrument), &events);
         let reference = native(ws, part, track);
         super::assert_null(&rendered, &reference);
         replayed.push(events);

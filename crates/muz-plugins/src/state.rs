@@ -1,6 +1,7 @@
 //! Plugin state files. Accepted encodings:
 //!
 //! * the plugin's own raw bytes (CLAP `clap.state`, VST3 component state);
+//! * DAWproject `.clap-preset` files (CLAP), verified by the file loader;
 //! * `.vstpreset` containers (VST3);
 //! * the length-prefixed `MZV3` component/controller frame written by
 //!   `save_state` for VST3;

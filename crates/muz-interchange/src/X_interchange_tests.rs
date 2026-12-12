@@ -810,6 +810,46 @@ track bass_trk = bass -> synth.studio () -> [vst3("/nonexistent/FakeFx.vst3", {}
 }
 
 #[test]
+fn identical_devices_share_a_preset_named_for_the_complete_member() {
+    use sha2::{Digest, Sha256};
+
+    let ws = compile(PERFORMED);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("shared.dawproject");
+    export_dawproject(
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
+        &DawProjectOptions::default(),
+        &out,
+    )
+    .unwrap();
+    let elements = project(&out);
+    let states: Vec<_> = elements
+        .iter()
+        .filter(|(name, _)| name == "State")
+        .map(|(_, attrs)| &attrs["path"])
+        .collect();
+    let unique: std::collections::BTreeSet<_> = states.iter().copied().collect();
+    assert!(
+        unique.len() < states.len(),
+        "three matching synths share state"
+    );
+    let zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    assert_eq!(
+        zip.file_names()
+            .filter(|path| path.starts_with("plugins/"))
+            .count(),
+        unique.len()
+    );
+    for path in unique {
+        let bytes = read_entry(&out, path);
+        assert_eq!(
+            *path,
+            format!("plugins/{:x}.clap-preset", Sha256::digest(&bytes))
+        );
+    }
+}
+
+#[test]
 fn external_plugin_state_and_native_parameters_travel() {
     let mut ws = compile(ROUTED);
     let dir = tempfile::tempdir().unwrap();
@@ -863,7 +903,44 @@ fn external_plugin_state_and_native_parameters_travel() {
         .iter()
         .find(|(n, _)| n == "State")
         .unwrap();
-    assert_eq!(read_entry(&out, &state.1["path"]), b"\x01raw-plugin-state");
+    // Independent byte fixture from the observed Bitwig preset layout.
+    let preset = b"clap\0\0\0\x10org.example.verb\x01raw-plugin-state";
+    assert_eq!(read_entry(&out, &state.1["path"]), preset);
+
+    // A preset saved by the host should travel unchanged, with one header.
+    std::fs::write(&state_file, preset).unwrap();
+    let strict = DawProjectOptions {
+        strict: true,
+        audio_stems: None,
+    };
+    let plan = muz_perform::PerformancePlan::new(&ws, &ws.topology);
+    export_dawproject(&plan, &strict, &out).unwrap();
+    assert_eq!(read_entry(&out, &state.1["path"]), preset);
+    for (bad, code) in [
+        (
+            &b"clap\0\0\0\x05other\xff"[..],
+            "device.external_state_id_mismatch",
+        ),
+        (b"clap\0\0\0\x10short", "device.external_state_malformed"),
+    ] {
+        std::fs::write(&state_file, bad).unwrap();
+        let Err(InterchangeError::StrictFidelityRejected(report)) =
+            export_dawproject(&plan, &strict, &out)
+        else {
+            panic!("bad preset passed strict export");
+        };
+        assert!(report.non_exact().iter().any(|i| i.code == code));
+        assert_eq!(read_entry(&out, &state.1["path"]), preset);
+    }
+
+    // A changed state on the same node must miss the host's old file cache.
+    std::fs::write(&state_file, b"different state").unwrap();
+    export_dawproject(&plan, &strict, &out).unwrap();
+    assert!(
+        !project(&out)
+            .iter()
+            .any(|(name, attrs)| name == "State" && attrs["path"] == state.1["path"])
+    );
 
     // A missing state file is a reported loss, not a silent default.
     std::fs::remove_file(&state_file).unwrap();
@@ -883,6 +960,30 @@ fn external_plugin_state_and_native_parameters_travel() {
             .iter()
             .any(|i| i.code == "device.external_state_unreadable")
     );
+
+    // VST3 keeps its own file format and uses the same naming rule.
+    use sha2::{Digest, Sha256};
+    let device = std::sync::Arc::make_mut(&mut ws.topology)
+        .devices
+        .iter_mut()
+        .find(|d| d.path == "verb_aux.reverb")
+        .unwrap();
+    device.spec.type_id = "vst3:example".into();
+    let vst = b"VST3opaque";
+    std::fs::write(&state_file, vst).unwrap();
+    export_dawproject(
+        &muz_perform::PerformancePlan::new(&ws, &ws.topology),
+        &strict,
+        &out,
+    )
+    .unwrap();
+    let vst_path = format!("plugins/{:x}.vstpreset", Sha256::digest(vst));
+    assert!(
+        project(&out)
+            .iter()
+            .any(|(n, a)| n == "State" && a["path"] == vst_path)
+    );
+    assert_eq!(read_entry(&out, &vst_path), vst);
 }
 
 #[test]
@@ -931,29 +1032,18 @@ fn dawproject_embeds_stems_and_multi_point_automation() {
     assert!(!read_entry(&out, "audio/keys_trk.wav").is_empty());
 
     let elements = project(&out);
-    let points: Vec<(String, String, String)> = elements
-        .iter()
-        .skip_while(|(n, a)| !(n == "Points" && a.get("unit").map(String::as_str) == Some("hertz")))
-        .skip(2)
-        .take_while(|(n, _)| n == "RealPoint")
-        .map(|(_, a)| {
-            (
-                a["time"].clone(),
-                a["value"].clone(),
-                a["interpolation"].clone(),
-            )
-        })
-        .collect();
-    let point = |t: &str, v: &str, i: &str| (t.to_owned(), v.to_owned(), i.to_owned());
-    assert_eq!(
-        points,
-        vec![
-            point("0", "400", "linear"),
-            point("1", "1600", "hold"),
-            point("2", "900", "linear"),
-            point("4", "2400", "hold"),
-        ]
-    );
+    let points = X_interchange_automation::cutoff_points(&elements);
+    let expected = [
+        ("0", 400., "linear"),
+        ("1", 1600., "hold"),
+        ("2", 900., "linear"),
+        ("4", 2400., "hold"),
+    ];
+    assert_eq!(points.len(), expected.len());
+    for ((time, value, mode), (beat, hz, interpolation)) in points.into_iter().zip(expected) {
+        assert_eq!((time, mode), (beat, interpolation));
+        assert_eq!(value.parse::<f64>().unwrap(), (hz - 20.) / 19_980.);
+    }
 }
 
 #[test]

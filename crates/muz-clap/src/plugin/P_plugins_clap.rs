@@ -13,6 +13,7 @@ thread_local! {
     static LATENCY_CHANGED: Cell<u32> = const { Cell::new(0) };
     static TAIL_CHANGED: Cell<u32> = const { Cell::new(0) };
     static RESTARTS: Cell<u32> = const { Cell::new(0) };
+    static RESCANS: Cell<(u32, clap_param_rescan_flags)> = const { Cell::new((0, 0)) };
 }
 
 struct Counting;
@@ -58,7 +59,15 @@ unsafe extern "C" fn tail_changed(_: *const clap_host) {
 unsafe extern "C" fn restart(_: *const clap_host) {
     RESTARTS.set(RESTARTS.get() + 1);
 }
+unsafe extern "C" fn rescan(_: *const clap_host, flags: clap_param_rescan_flags) {
+    RESCANS.set((RESCANS.get().0 + 1, flags));
+}
 unsafe extern "C" fn ignore(_: *const clap_host) {}
+static HOST_PARAMS: clap_host_params = clap_host_params {
+    rescan: Some(rescan),
+    clear: None,
+    request_flush: None,
+};
 static HOST_LATENCY: clap_host_latency = clap_host_latency {
     changed: Some(latency_changed),
 };
@@ -72,6 +81,8 @@ unsafe extern "C" fn host_extension(_: *const clap_host, id: *const c_char) -> *
         ptr::from_ref(&HOST_LATENCY).cast()
     } else if id == CLAP_EXT_TAIL {
         ptr::from_ref(&HOST_TAIL).cast()
+    } else if id == CLAP_EXT_PARAMS {
+        ptr::from_ref(&HOST_PARAMS).cast()
     } else {
         ptr::null()
     }
@@ -136,14 +147,37 @@ unsafe extern "C" fn read_all_at_once(
     }
 }
 
-fn load(plugin: *const clap_plugin, bytes: Vec<u8>) {
+fn try_load(plugin: *const clap_plugin, bytes: Vec<u8>) -> bool {
     let mut cursor = (bytes, 0_usize);
     let stream = clap_istream {
         ctx: ptr::from_mut(&mut cursor).cast(),
         read: Some(read_all_at_once),
     };
     // SAFETY: a main-thread call with a live stream.
-    assert!(unsafe { state_load(plugin, &stream) });
+    unsafe { state_load(plugin, &stream) }
+}
+
+fn load(plugin: *const clap_plugin, bytes: Vec<u8>) {
+    assert!(try_load(plugin, bytes));
+}
+
+fn save(plugin: *const clap_plugin) -> Vec<u8> {
+    unsafe extern "C" fn write(stream: *const clap_ostream, data: *const c_void, size: u64) -> i64 {
+        // SAFETY: the stream points at the vector below for this entire call.
+        unsafe {
+            let bytes = &mut *(*stream).ctx.cast::<Vec<u8>>();
+            bytes.extend_from_slice(std::slice::from_raw_parts(data.cast(), size as usize));
+        }
+        size as i64
+    }
+    let mut bytes = Vec::new();
+    let stream = clap_ostream {
+        ctx: ptr::from_mut(&mut bytes).cast(),
+        write: Some(write),
+    };
+    // SAFETY: a main-thread call with a live plugin and stream.
+    assert!(unsafe { state_save(plugin, &stream) });
+    bytes
 }
 
 fn get(plugin: *const clap_plugin, id: &CStr) -> u32 {
@@ -268,6 +302,83 @@ fn tails_are_measured_per_device() {
 }
 
 #[test]
+fn active_layout_load_waits_for_deactivation_and_saves_the_accepted_state() {
+    let host = host();
+    let plugin = create(&host, Muz2PluginKind::Fx);
+    activate(plugin);
+    RESTARTS.set(0);
+    RESCANS.set((0, 0));
+
+    // A value-only load takes effect immediately, including in the mirror.
+    let mut gain = DeviceState::from_chunk(&state("fx.gain")).unwrap();
+    gain.params.push((0, "gain_db".into(), -6.0));
+    load(plugin, gain.to_chunk().unwrap());
+    assert_eq!(RESTARTS.get(), 0);
+    assert_eq!(
+        RESCANS.get(),
+        (1, CLAP_PARAM_RESCAN_VALUES | CLAP_PARAM_RESCAN_TEXT)
+    );
+    assert_eq!(shared_of(plugin).value(0), Some(-6.0));
+
+    // The latest valid load wins. Its parameter zero must never be
+    // overwritten by the still-running gain's value.
+    RESCANS.set((0, 0));
+    load(plugin, state("fx.hp"));
+    let comp = state("fx.comp");
+    load(plugin, comp.clone());
+    assert!(!try_load(plugin, state("synth.studio")));
+    assert_eq!(RESTARTS.get(), 1);
+    assert_eq!(RESCANS.get(), (0, 0));
+    assert_eq!(save(plugin), comp);
+    assert_eq!(shared_of(plugin).value(0), Some(-6.0));
+    process(plugin, None);
+    shared_of(plugin).lock_audio(|audio| assert_eq!(audio.instance.spec().type_id, "fx.gain"));
+    // SAFETY: main-thread queries and lifecycle calls on a live plugin.
+    unsafe {
+        assert_eq!(params_count(plugin), 2);
+        (*plugin).stop_processing.unwrap()(plugin);
+        (*plugin).deactivate.unwrap()(plugin);
+        assert_eq!(params_count(plugin), 11);
+    }
+    assert_eq!(RESCANS.get(), (1, CLAP_PARAM_RESCAN_ALL));
+    assert_eq!(save(plugin), comp);
+    activate(plugin);
+    shared_of(plugin).lock_audio(|audio| assert_eq!(audio.instance.spec().type_id, "fx.comp"));
+    assert_eq!(RESTARTS.get(), 1);
+    destroy(plugin);
+}
+
+#[test]
+fn deferred_load_restores_the_snapshot_on_activation_but_saves_only_the_chunk() {
+    let host = host();
+    let plugin = create(&host, Muz2PluginKind::Fx);
+    load(plugin, state("fx.hp"));
+    activate(plugin);
+    let mut gain = Muz2ClapInstance::new(Muz2PluginKind::Fx, RATE).unwrap();
+    gain.process(&[], None, None, [&mut [0.0; 17], &mut [0.0; 17]]);
+    let continuation = gain.save_state_with_snapshot().unwrap();
+    load(plugin, continuation.clone());
+    assert!(!try_load(
+        plugin,
+        continuation[..continuation.len() - 1].to_vec()
+    ));
+    assert_eq!(save(plugin), gain.save_state().unwrap());
+    // SAFETY: main-thread lifecycle calls on a live plugin.
+    unsafe {
+        (*plugin).stop_processing.unwrap()(plugin);
+        (*plugin).deactivate.unwrap()(plugin);
+    }
+    activate(plugin);
+    shared_of(plugin).lock_audio(|audio| {
+        assert_eq!(
+            audio.instance.save_state_with_snapshot().unwrap(),
+            continuation
+        );
+    });
+    destroy(plugin);
+}
+
+#[test]
 fn latency_and_tail_are_reported_and_changes_announced() {
     let host = host();
     let plugin = create(&host, Muz2PluginKind::Fx);
@@ -288,22 +399,26 @@ fn latency_and_tail_are_reported_and_changes_announced() {
 
     // Loading a device with other latency while active asks for a restart;
     // the new latency is reported at the next activation.
+    process(plugin, None); // Consume the limiter's initial tail notification.
+    let old_tail = get(plugin, CLAP_EXT_TAIL);
     RESTARTS.set(0);
     TAIL_CHANGED.set(0);
     load(plugin, state("fx.reverb"));
     assert_eq!(RESTARTS.get(), 1);
     assert_eq!(get(plugin, CLAP_EXT_LATENCY), expected);
-    // The tail change is announced from the audio thread.
-    assert_eq!(TAIL_CHANGED.get(), 0);
+    // The limiter still processes this block with its original tail.
     process(plugin, None);
-    assert_eq!(TAIL_CHANGED.get(), 1);
-    assert!(get(plugin, CLAP_EXT_TAIL) > RATE / 4);
+    assert_eq!(TAIL_CHANGED.get(), 0);
+    assert_eq!(get(plugin, CLAP_EXT_TAIL), old_tail);
     // SAFETY: main-thread calls on a live plugin.
     unsafe {
         (*plugin).stop_processing.unwrap()(plugin);
         (*plugin).deactivate.unwrap()(plugin);
     }
     activate(plugin);
+    process(plugin, None);
+    assert_eq!(TAIL_CHANGED.get(), 1);
+    assert!(get(plugin, CLAP_EXT_TAIL) > RATE / 4);
     assert_eq!(LATENCY_CHANGED.get(), 2);
     assert_eq!(
         get(plugin, CLAP_EXT_LATENCY),

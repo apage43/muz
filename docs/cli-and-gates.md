@@ -294,6 +294,14 @@ DAWProject export covers the following session data.
 - `--stems` renders every track at 48 kHz (without vocal fallback) and embeds the stems as muted audio tracks inside the `.dawproject` archive.
 - Writing to a `.mid` or `.midi` path exports a Standard MIDI File (30,000 ticks per beat) with its own fidelity and outside-format report (`--stems` is refused with exit `2`).
 
+For automated Muz2 parameters, both the parameter and its points use a linear fraction of the range advertised by the CLAP instrument or effect. The preset keeps the original units. A point outside the advertised range is clipped to the nearest endpoint and reported as `automation.out_of_range` (`Approximated`).
+
+DAWproject names each CLAP or VST3 preset by the SHA-256 digest of the complete file. Identical presets share one archive member. A changed preset gets a new filename so a host that caches extracted files can distinguish successive imports.
+
+Each `ClapPlugin` in `project.xml` links to a `.clap-preset` when it carries state. The file uses the layout observed in a Bitwig export. It begins with ASCII `clap`, a four-byte big-endian length and that many UTF-8 bytes matching the XML `deviceID`. The remaining bytes are the plugin’s state. For `Muz2.clap` they start with `MZDS`. The XML comment keeps the same raw chunk in base64.
+
+An external CLAP device can use a raw state file or a matching `.clap-preset`. Export preserves an existing preset envelope exactly once. A malformed header or a conflicting device ID drops the state and blocks strict export. To inspect a preset through its plugin, use `mz devices state` with `--load`. The resulting state file contains the plugin’s raw bytes.
+
 ### Standard MIDI Import (`mz import midi`)
 
 `mz import midi <file.mid> --part <name> [--piece <path>] [--track <n>] [--channel <1..=16>] [--readable <ticks>] [-o <out.mz>]` writes one track and MIDI channel of a Standard MIDI File as a `.mz` part file bound to the target piece's form and bars:
@@ -317,6 +325,8 @@ What the test suite establishes for `Muz2.clap`:
 - Subnormal inputs flush to zero identically to the engine, and host parameter changes (in-block and flushed) glide using the same 20 ms live parameter policy as `mz desk`.
 
 These tests use a local replay harness. They do not establish compatibility with a particular DAW or external plugin.
+
+Loading a preset that changes the available controls or latency during processing requests a host restart. The running layout stays in place until deactivation. A save during that interval returns the accepted preset. Value changes within the same layout and latency can take effect immediately.
 
 #### Check an installed host
 

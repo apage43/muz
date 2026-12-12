@@ -1,21 +1,25 @@
 //! `.dawproject` bundle exporter. Native devices travel as `Muz2.clap`
-//! instances: `<State>` references the binary `DeviceState` chunk the plugin
-//! loads, and the element's `comment` carries the same chunk as base64.
+//! instances. `<State>` references a CLAP preset containing a `DeviceState`
+//! chunk. The XML comment carries the raw chunk as base64.
 
 use crate::{
     DeviceState, FidelityReport, InterchangeError, MUZ2_FX_PLUGIN_ID, MUZ2_INSTRUMENT_PLUGIN_ID,
     MUZ2_PITCH_BEND_RANGE_SEMITONES, MUZ2_RESERVED_CONTROLLERS, NATIVE_DEVICE_TYPE_IDS,
+    clap_parameter_range,
+    device_state::scale_bounds,
     muz2_tuning_is_lane,
     notes::{PartTimeline, PerformedNote, perform_part, tick_at_seconds},
     write_atomic,
 };
 use muz_perform::lower_to_gestures;
+use muz_proto::clap_preset;
 use muz_score::{ExpressCurve, expression_lane_slot};
 use muz_types::{
     AutomationSegment, CANONICAL_PPQ, DeviceCategory, DeviceExtraSpec, DeviceInstanceSpec,
-    FidelitySeverity, GestureKind, Meter, NodeId, ParamIdx, ParamScale, ScoreTick, Seconds,
-    SessionTopology, TempoCurve, live_param_gesture,
+    FidelitySeverity, GestureKind, Meter, NodeId, ParamScale, ScoreTick, Seconds, SessionTopology,
+    TempoCurve, live_param_gesture,
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Cursor, Write},
@@ -190,15 +194,14 @@ fn bool_parameter(element: &'static str, id: String, name: &str, value: bool) ->
         .attr("value", value)
 }
 
-/// `(unit, min, max)` of a device parameter scale.
-fn scale_range(scale: ParamScale) -> (&'static str, f32, f32) {
-    match scale {
-        ParamScale::Linear { min, max } => ("linear", min, max),
-        ParamScale::LogHz { min_hz, max_hz } => ("hertz", min_hz, max_hz),
-        ParamScale::Decibel { min_db, max_db } => ("decibel", min_db, max_db),
-        ParamScale::Stepped { steps } => ("linear", 0.0, f32::from(steps.saturating_sub(1))),
-        ParamScale::Boolean => ("linear", 0.0, 1.0),
+/// Plugin automation travels as a linear fraction of the CLAP range,
+/// including for parameters displayed on a logarithmic scale. Hosts may
+/// otherwise interpret native point values as fractions and clip them.
+fn normalized(value: f32, (min, max): (f64, f64)) -> f64 {
+    if min == max {
+        return 0.0;
     }
+    ((f64::from(value) - min) / (max - min)).clamp(0.0, 1.0)
 }
 
 // ----------------------------------------------------------------------------
@@ -207,7 +210,7 @@ fn scale_range(scale: ParamScale) -> (&'static str, f32, f32) {
 
 struct ParamTarget {
     xml_id: String,
-    unit: &'static str,
+    range: (f64, f64),
     value: f32,
     lane: String,
     /// `Muz2.clap` glides a host's change of the parameter (the live
@@ -239,15 +242,23 @@ struct Builder<'a> {
     devices: BTreeMap<NodeId, &'a DeviceInstanceSpec>,
     mapped_edges: Vec<bool>,
     placed: BTreeSet<NodeId>,
+    automation: BTreeMap<(NodeId, u16), Vec<&'a AutomationSegment>>,
     params: BTreeMap<(NodeId, u16), ParamTarget>,
-    /// `(zip path, DeviceState chunk)`.
-    states: Vec<(String, Vec<u8>)>,
+    /// Preset files keyed by their path in the ZIP archive.
+    states: BTreeMap<String, Vec<u8>>,
     /// Latest sounding position across every exported note.
     content_end: ScoreTick,
 }
 
 impl<'a> Builder<'a> {
     fn new(topology: &'a SessionTopology) -> Self {
+        let mut automation: BTreeMap<(NodeId, u16), Vec<&AutomationSegment>> = BTreeMap::new();
+        for a in &topology.automations {
+            automation
+                .entry((a.target_node, a.param.0))
+                .or_default()
+                .push(a);
+        }
         Self {
             topology,
             report: FidelityReport::default(),
@@ -255,8 +266,9 @@ impl<'a> Builder<'a> {
             devices: topology.devices.iter().map(|d| (d.node_id, d)).collect(),
             mapped_edges: vec![false; topology.edges.len()],
             placed: BTreeSet::new(),
+            automation,
             params: BTreeMap::new(),
-            states: Vec::new(),
+            states: BTreeMap::new(),
             content_end: topology
                 .spine
                 .sections
@@ -489,6 +501,14 @@ impl<'a> Builder<'a> {
         channels
     }
 
+    /// Hosts can reuse an extracted preset by filename across separate imports.
+    /// Hash the entire member, including the CLAP envelope, and share duplicates.
+    fn state_element(&mut self, extension: &str, bytes: Vec<u8>) -> El {
+        let path = format!("plugins/{:x}.{extension}", Sha256::digest(&bytes));
+        self.states.entry(path.clone()).or_insert(bytes);
+        El::new("State").attr("path", path)
+    }
+
     fn device_element(&mut self, node: NodeId, lane: &str) -> Result<Option<El>, InterchangeError> {
         let Some(&instance) = self.devices.get(&node) else {
             self.report
@@ -502,7 +522,7 @@ impl<'a> Builder<'a> {
             return Ok(None);
         }
         if instance.is_external_plugin() {
-            return Ok(Some(self.external_element(node, instance)));
+            return self.external_element(node, instance).map(Some);
         }
         // `Muz2.clap` builds a patch device from the program its state
         // carries, whatever the type id (proven by the full-chain stem null
@@ -535,20 +555,52 @@ impl<'a> Builder<'a> {
             DeviceCategory::Instrument | DeviceCategory::VocalSynth
         );
         let host_spec = state.host_spec(is_instrument);
-        let state_path = format!("plugins/node{}.clap-preset", node.0);
         let comment = format!("{STATE_COMMENT_PREFIX}{}", state.to_base64()?);
         let device_id = self.ids.next();
 
         let mut parameters = El::new("Parameters");
         for (index, name, value) in &state.params {
-            let (unit, min, max) = instance
-                .spec
-                .params
-                .iter()
-                .find(|p| p.index.0 == *index)
-                .map_or(("linear", *value, *value), |p| scale_range(p.scale));
             let xml_id = self.ids.next();
-            parameters.push(
+            let key = (node, *index);
+            let parameter = if self.automation.contains_key(&key)
+                && let Some(spec) = host_spec.params.iter().find(|p| p.index.0 == *index)
+            {
+                let range = clap_parameter_range(spec, *value);
+                let host_glides = matches!(
+                    live_param_gesture(Some(spec.scale), spec.index, *value, AUTOMATION_RATE),
+                    GestureKind::ParamLinearRamp { .. }
+                );
+                self.params.insert(
+                    key,
+                    ParamTarget {
+                        xml_id: xml_id.clone(),
+                        range,
+                        value: *value,
+                        lane: lane.to_owned(),
+                        host_glides,
+                    },
+                );
+                real_parameter(
+                    &xml_id,
+                    name,
+                    "normalized",
+                    normalized(*value, range),
+                    0.0,
+                    1.0,
+                )
+            } else {
+                let scale = instance
+                    .spec
+                    .params
+                    .iter()
+                    .find(|p| p.index.0 == *index)
+                    .map(|p| p.scale);
+                let (min, max) = scale.map_or((*value, *value), scale_bounds);
+                let unit = match scale {
+                    Some(ParamScale::LogHz { .. }) => "hertz",
+                    Some(ParamScale::Decibel { .. }) => "decibel",
+                    _ => "linear",
+                };
                 real_parameter(
                     &xml_id,
                     name,
@@ -557,27 +609,8 @@ impl<'a> Builder<'a> {
                     f64::from(min),
                     f64::from(max),
                 )
-                .attr("parameterID", index),
-            );
-            let scale = host_spec
-                .params
-                .iter()
-                .find(|p| p.index.0 == *index)
-                .map(|p| p.scale);
-            let host_glides = matches!(
-                live_param_gesture(scale, ParamIdx(*index), *value, AUTOMATION_RATE),
-                GestureKind::ParamLinearRamp { .. }
-            );
-            self.params.insert(
-                (node, *index),
-                ParamTarget {
-                    xml_id,
-                    unit,
-                    value: *value,
-                    lane: lane.to_owned(),
-                    host_glides,
-                },
-            );
+            };
+            parameters.push(parameter.attr("parameterID", index));
         }
 
         let (plugin_id, device_name, role) = if is_instrument {
@@ -596,14 +629,20 @@ impl<'a> Builder<'a> {
             .attr("pluginVersion", APP_VERSION)
             .child(parameters)
             .child(bool_parameter("Enabled", self.ids.next(), "On/Off", true))
-            .child(El::new("State").attr("path", &state_path));
-        self.states.push((state_path, state.to_chunk()?));
+            .child(self.state_element(
+                "clap-preset",
+                clap_preset::encode(plugin_id, &state.to_chunk()?)?,
+            ));
         Ok(Some(element))
     }
 
     /// An external CLAP/VST3 plugin by reference: plugin id (or the bundle
     /// path when no id is known), native parameter values and its saved state.
-    fn external_element(&mut self, node: NodeId, instance: &DeviceInstanceSpec) -> El {
+    fn external_element(
+        &mut self,
+        node: NodeId,
+        instance: &DeviceInstanceSpec,
+    ) -> Result<El, InterchangeError> {
         let path = instance.path.as_str();
         let non_empty =
             |s: &Option<String>| s.as_deref().filter(|s| !s.is_empty()).map(str::to_owned);
@@ -699,6 +738,29 @@ impl<'a> Builder<'a> {
             }
         }
 
+        let mut device_id = plugin_id.as_deref().unwrap_or(&reference).to_owned();
+        if !is_vst3 && let Some(bytes) = state.take() {
+            state = if bytes.starts_with(clap_preset::MAGIC) {
+                match clap_preset::decode(&bytes) {
+                    Some((id, _)) if id == device_id || (plugin_id.is_none() && path_like) => {
+                        // A bundle path alone did not identify the class.
+                        device_id = id.to_owned();
+                        Some(bytes)
+                    }
+                    Some(_) => {
+                        self.report
+                            .dropped("device.external_state_id_mismatch", path);
+                        None
+                    }
+                    None => {
+                        self.report.dropped("device.external_state_malformed", path);
+                        None
+                    }
+                }
+            } else {
+                Some(clap_preset::encode(&device_id, &bytes)?)
+            };
+        }
         let device_name = Path::new(&reference)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -720,7 +782,7 @@ impl<'a> Builder<'a> {
         let mut element = El::new(if is_vst3 { "Vst3Plugin" } else { "ClapPlugin" })
             .attr("id", self.ids.next())
             .attr("name", path)
-            .attr("deviceID", plugin_id.as_deref().unwrap_or(&reference))
+            .attr("deviceID", device_id)
             .attr("deviceName", device_name)
             .attr("deviceRole", role)
             .attr("loaded", true)
@@ -728,11 +790,9 @@ impl<'a> Builder<'a> {
             .child(bool_parameter("Enabled", self.ids.next(), "On/Off", true));
         if let Some(bytes) = state {
             let ext = if is_vst3 { "vstpreset" } else { "clap-preset" };
-            let state_path = format!("plugins/node{}.{ext}", node.0);
-            element.push(El::new("State").attr("path", &state_path));
-            self.states.push((state_path, bytes));
+            element.push(self.state_element(ext, bytes));
         }
-        element
+        Ok(element)
     }
 
     fn track_element(&mut self, spec: &ChannelSpec) -> Result<El, InterchangeError> {
@@ -1102,29 +1162,22 @@ impl<'a> Builder<'a> {
     fn automation_lanes(&mut self) -> BTreeMap<String, Vec<El>> {
         let topology = self.topology;
         let spine = &topology.spine;
-        let mut grouped: BTreeMap<(NodeId, u16), Vec<&AutomationSegment>> = BTreeMap::new();
-        for a in &topology.automations {
-            grouped
-                .entry((a.target_node, a.param.0))
-                .or_default()
-                .push(a);
-        }
         let rate = f64::from(AUTOMATION_RATE);
         let frame_of = |tick: ScoreTick| (spine.ticks_to_seconds(tick).0 * rate).round() as u64;
         let mut lanes: BTreeMap<String, Vec<El>> = BTreeMap::new();
-        for (key, mut segments) in grouped {
+        for (key, mut segments) in std::mem::take(&mut self.automation) {
             let path = segments[0].node_path.clone();
-            let Some(target) = self.params.get(&key) else {
+            let Some(ParamTarget {
+                xml_id,
+                range,
+                value: initial,
+                lane,
+                host_glides,
+            }) = self.params.remove(&key)
+            else {
                 self.report.dropped("automation.unmapped_param", &path);
                 continue;
             };
-            let (xml_id, unit, initial, lane, host_glides) = (
-                target.xml_id.clone(),
-                target.unit,
-                target.value,
-                target.lane.clone(),
-                target.host_glides,
-            );
             segments.sort_by_key(|a| a.span.start);
             let mut valid: Vec<AutomationSegment> = Vec::new();
             let mut previous_end = ScoreTick(i64::MIN);
@@ -1205,9 +1258,15 @@ impl<'a> Builder<'a> {
             {
                 self.report.approximated("automation.host_smoothed", &path);
             }
+            if breakpoints
+                .iter()
+                .any(|p| !(range.0..=range.1).contains(&f64::from(p.1)))
+            {
+                self.report.approximated("automation.out_of_range", &path);
+            }
             let mut points = El::new("Points")
                 .attr("id", self.ids.next())
-                .attr("unit", unit)
+                .attr("unit", "normalized")
                 .child(El::new("Target").attr("parameter", &xml_id));
             for (frame, value, ramps) in breakpoints {
                 let tick = exact
@@ -1216,7 +1275,7 @@ impl<'a> Builder<'a> {
                     .unwrap_or_else(|| tick_at_seconds(spine, Seconds(frame as f64 / rate)));
                 points.push(real_point(
                     beats(tick),
-                    f64::from(value),
+                    normalized(value, range),
                     if ramps { "linear" } else { "hold" },
                 ));
             }
@@ -1479,7 +1538,7 @@ fn pitch_curve(note: &PerformedNote, key: f64) -> Vec<El> {
 struct Bundle<'a> {
     metadata_xml: String,
     project_xml: String,
-    states: Vec<(String, Vec<u8>)>,
+    states: BTreeMap<String, Vec<u8>>,
     stems: Vec<(String, &'a str)>,
     report: FidelityReport,
 }

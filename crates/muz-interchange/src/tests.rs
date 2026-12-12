@@ -367,7 +367,10 @@ fn strict_dawproject_bundle_for_multi_track_piece() {
             .unwrap();
         assert_eq!(DeviceState::from_base64(inline).unwrap(), expected);
         let file = read_entry(&out, &preset["path"]);
-        assert_eq!(DeviceState::from_chunk(&file).unwrap(), expected);
+        let (preset_id, chunk) = muz_proto::clap_preset::decode(&file).unwrap();
+        assert_eq!(preset_id, plugin["deviceID"]);
+        assert_eq!(chunk, expected.to_chunk().unwrap());
+        assert_eq!(DeviceState::from_chunk(chunk).unwrap(), expected);
         let id = if device.spec.category == DeviceCategory::Instrument {
             MUZ2_INSTRUMENT_PLUGIN_ID
         } else {

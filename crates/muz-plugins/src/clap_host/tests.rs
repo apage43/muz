@@ -828,6 +828,28 @@ fn state_files_and_numeric_parameters_apply_in_order() {
     host.load_state_file(handle, &path).unwrap();
     assert_eq!(host.save_state(handle).unwrap(), state);
 
+    // A DAWproject member is a file container. The extension still receives
+    // and saves exactly the plugin's original three doubles.
+    let preset = dir.path().join("half.clap-preset");
+    std::fs::write(
+        &preset,
+        [b"clap\0\0\0\x09test.gain".as_slice(), &state].concat(),
+    )
+    .unwrap();
+    host.load_state_file(handle, &preset).unwrap();
+    assert_eq!(host.save_state(handle).unwrap(), state);
+    for invalid in [
+        &b"clap\0\0\0\x09wrong.dev"[..],
+        b"clap\0\0\0\x01\xff",
+        b"clap\0\0\0\x20short",
+    ] {
+        std::fs::write(&preset, [invalid, &state].concat()).unwrap();
+        assert_eq!(
+            host.load_state_file(handle, &preset),
+            Err(PluginError::Host(HostError::StateFailed))
+        );
+    }
+
     // A JSON envelope of the default state: 1.0, 0.0, 0.0.
     let wrapped = br#"{"state_base64":"AAAAAAAA8D8AAAAAAAAAAAAAAAAAAAAA"}"#;
     host.load_state(handle, wrapped).unwrap();

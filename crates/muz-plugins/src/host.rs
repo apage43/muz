@@ -1131,7 +1131,23 @@ impl MainThreadHost {
     ) -> Result<(), PluginError> {
         self.guard.check()?;
         let bytes = state::read_state_file(path)?;
-        Ok(self.load_state(handle, &bytes)?)
+        let mut state = bytes.as_slice();
+        if state.starts_with(muz_proto::clap_preset::MAGIC)
+            && let Some(id) = self
+                .slot(handle)?
+                .controller
+                .spec()
+                .type_id
+                .strip_prefix("clap:")
+        {
+            let (preset_id, chunk) =
+                muz_proto::clap_preset::decode(state).ok_or(HostError::StateFailed)?;
+            if preset_id != id {
+                return Err(HostError::StateFailed.into());
+            }
+            state = chunk;
+        }
+        Ok(self.load_state(handle, state)?)
     }
 
     /// Resolves a parameter key (see [`resolve_param_key`]).

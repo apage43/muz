@@ -1,5 +1,5 @@
-//! Single-source device state shared by `DAWProject` `<ClapPlugin>` state files
-//! and the `Muz2.clap` `clap_plugin_state` stream.
+//! Raw `Muz2.clap` state stream. A DAWproject preset wraps this chunk in
+//! a separate envelope with the CLAP device ID.
 //!
 //! Binary chunk layout (little-endian):
 //!
@@ -14,8 +14,8 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use muz_types::{
-    BUILTIN_DEVICES, DeviceCategory, DeviceInstanceSpec, DeviceSpec, ParamIdx, ParamSpec,
-    PatchProgram, VoiceMode,
+    BUILTIN_DEVICES, DeviceCategory, DeviceInstanceSpec, DeviceSpec, ParamIdx, ParamScale,
+    ParamSpec, PatchProgram, VoiceMode,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,6 +30,26 @@ pub const DEVICE_STATE_VERSION: u16 = 2;
 pub const MUZ2_INSTRUMENT_PLUGIN_ID: &str = "com.plausiblyreliable.muz2.instrument";
 /// Must equal `muz_clap::MUZ2_CLAP_FX_ID` (asserted by `muz-clap`).
 pub const MUZ2_FX_PLUGIN_ID: &str = "com.plausiblyreliable.muz2.fx";
+
+pub(crate) fn scale_bounds(scale: ParamScale) -> (f32, f32) {
+    match scale {
+        ParamScale::Linear { min, max } => (min, max),
+        ParamScale::LogHz { min_hz, max_hz } => (min_hz, max_hz),
+        ParamScale::Decibel { min_db, max_db } => (min_db, max_db),
+        ParamScale::Stepped { steps } => (0.0, f32::from(steps.saturating_sub(1))),
+        ParamScale::Boolean => (0.0, 1.0),
+    }
+}
+
+/// Bounds advertised by `Muz2.clap` for a loaded parameter. Include both
+/// the default and the saved value so neither is clamped on restore.
+pub fn clap_parameter_range(spec: &ParamSpec, loaded: f32) -> (f64, f64) {
+    let (min, max) = scale_bounds(spec.scale);
+    (
+        f64::from(min.min(loaded).min(spec.default_value)),
+        f64::from(max.max(loaded).max(spec.default_value)),
+    )
+}
 
 /// Device types with a native `muz-kernels` implementation: exactly the
 /// built-in catalogue in `muz-types`, in catalogue order. Derived at compile

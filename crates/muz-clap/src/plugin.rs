@@ -176,7 +176,7 @@ unsafe extern "C" fn factory_create(
             params: param_table(&instance),
             sample_rate: DEFAULT_RATE,
             active: false,
-            rescan_info: false,
+            pending: None,
             snapshot: None,
         };
         let shared = Shared {
@@ -252,9 +252,35 @@ struct Main {
     params: Vec<ParamInfo>,
     sample_rate: u32,
     active: bool,
-    rescan_info: bool,
+    /// A successful load that must wait for the host to deactivate.
+    pending: Option<Box<PreparedState>>,
     /// Snapshot loaded while inactive, applied once the sample rate is known.
     snapshot: Option<Vec<u8>>,
+}
+
+/// Prepared on the main thread, without changing the running device.
+struct PreparedState {
+    instance: Muz2ClapInstance,
+    params: Vec<ParamInfo>,
+    tail: u32,
+    snapshot: Option<Vec<u8>>,
+}
+
+impl PreparedState {
+    fn install(self, shared: &Shared, main: &mut Main) -> clap_param_rescan_flags {
+        let changed = self.params != main.params;
+        debug_assert!(!changed || !main.active);
+        main.document = self.instance.state();
+        main.params = self.params;
+        main.snapshot = self.snapshot;
+        shared.install(self.instance);
+        shared.set_tail(self.tail);
+        if changed {
+            CLAP_PARAM_RESCAN_ALL
+        } else {
+            CLAP_PARAM_RESCAN_VALUES | CLAP_PARAM_RESCAN_TEXT
+        }
+    }
 }
 
 struct Audio {
@@ -350,8 +376,13 @@ impl Shared {
             .map(|slot| f32::from_bits(slot.load(Ordering::Relaxed)))
     }
 
-    /// The installed document with live parameter values folded in.
+    /// The last accepted document with any live parameter changes folded in.
     fn current_state(&self, main: &Main) -> DeviceState {
+        // A host can save immediately after a successful load. The live
+        // parameter mirror still belongs to the previous layout in this gap.
+        if let Some(next) = &main.pending {
+            return next.instance.state();
+        }
         let mut state = main.document.clone();
         for info in &main.params {
             let Some(value) = self.value(info.index) else {
@@ -432,14 +463,10 @@ impl Shared {
         }
     }
 
-    /// Measures the latency and tail of a device about to be installed; see
-    /// [`Muz2ClapInstance::measure_tail_frames`]. Returns its latency.
-    fn measure(&self, instance: &mut Muz2ClapInstance) -> u32 {
-        let tail = instance.measure_tail_frames();
+    fn set_tail(&self, tail: u32) {
         if self.tail.swap(tail, Ordering::AcqRel) != tail {
             self.tail_changed.store(true, Ordering::Release);
         }
-        instance.latency_frames()
     }
 
     /// A host extension vtable, if the host offers it.
@@ -476,21 +503,15 @@ fn param_table(instance: &Muz2ClapInstance) -> Vec<ParamInfo> {
         .iter()
         .filter(|p| usize::from(p.index.0) < MIRRORED_PARAMS)
         .map(|p| {
-            let (min, max, stepped) = match p.scale {
-                ParamScale::Linear { min, max } => (min, max, false),
-                ParamScale::LogHz { min_hz, max_hz } => (min_hz, max_hz, false),
-                ParamScale::Decibel { min_db, max_db } => (min_db, max_db, false),
-                ParamScale::Stepped { steps } => (0.0, f32::from(steps.saturating_sub(1)), true),
-                ParamScale::Boolean => (0.0, 1.0, true),
-            };
+            let stepped = matches!(p.scale, ParamScale::Stepped { .. } | ParamScale::Boolean);
             let value = instance.param(p.index).unwrap_or(p.default_value);
+            let (min, max) = muz_interchange::clap_parameter_range(p, value);
             let mut name = [0; 64];
             copy_name(&mut name, &p.label);
             ParamInfo {
                 index: p.index.0,
-                // Widened so a host never clamps a loaded value.
-                min: f64::from(min.min(value).min(p.default_value)),
-                max: f64::from(max.max(value).max(p.default_value)),
+                min,
+                max,
                 default: f64::from(p.default_value),
                 stepped,
                 automatable: p.automatable,
@@ -560,7 +581,8 @@ unsafe extern "C" fn plugin_activate(
             return false;
         };
         // Measured before a snapshot is restored: measuring resets the device.
-        let latency = shared.measure(&mut instance);
+        shared.set_tail(instance.measure_tail_frames());
+        let latency = instance.latency_frames();
         if let Some(snapshot) = main.snapshot.take() {
             // A snapshot from another rate cannot resume; the state still stands.
             let _ = instance.restore_snapshot(&snapshot);
@@ -596,15 +618,21 @@ unsafe extern "C" fn plugin_deactivate(plugin: *const clap_plugin) {
         let Some(shared) = (unsafe { shared(plugin) }) else {
             return;
         };
-        let rescan = {
+        let flags = {
             // SAFETY: main-thread callback; the borrow ends before the host call.
             let main = unsafe { &mut *shared.main.get() };
             main.active = false;
-            std::mem::take(&mut main.rescan_info)
+            let Some(next) = main.pending.take() else {
+                return;
+            };
+            // SAFETY: deactivated. A flush before reactivation must not
+            // replay queued events addressed to the previous layout.
+            let deferred = unsafe { &mut *shared.deferred.get() };
+            deferred.events.clear();
+            deferred.reset = false;
+            next.install(shared, main)
         };
-        if rescan {
-            shared.rescan(CLAP_PARAM_RESCAN_ALL);
-        }
+        shared.rescan(flags);
     });
 }
 
@@ -1272,47 +1300,55 @@ unsafe extern "C" fn state_load(plugin: *const clap_plugin, stream: *const clap_
             // SAFETY: main-thread callback; the borrow ends before host calls.
             let main = unsafe { &mut *shared.main.get() };
             let Ok(mut instance) =
-                Muz2ClapInstance::from_state(shared.kind, state.clone(), main.sample_rate)
+                Muz2ClapInstance::from_state(shared.kind, state, main.sample_rate)
             else {
                 return false;
             };
-            let latency = shared.measure(&mut instance);
-            main.snapshot = None;
-            if let Some(section) = snapshot {
-                if !main.active {
-                    main.snapshot = Some(section.to_vec());
-                } else if let Err(error) = instance.restore_snapshot(section)
-                    && !matches!(
-                        error,
-                        crate::Muz2Error::Snapshot(
-                            muz_rt::SnapshotError::SampleRateMismatch { .. }
-                        )
-                    )
-                {
-                    return false;
-                }
+            // Tail measurement resets the candidate. Validate any active
+            // snapshot afterwards, before replacing even a pending load.
+            let tail = instance.measure_tail_frames();
+            if main.active
+                && let Some(section) = snapshot
+                && let Err(error) = instance.restore_snapshot(section)
+                && !matches!(
+                    error,
+                    crate::Muz2Error::Snapshot(muz_rt::SnapshotError::SampleRateMismatch { .. })
+                )
+            {
+                return false;
             }
             let params = param_table(&instance);
-            let layout_changed = params != main.params;
-            shared.install(instance);
-            main.document = state;
-            main.params = params;
-            let mut flags = CLAP_PARAM_RESCAN_VALUES | CLAP_PARAM_RESCAN_TEXT;
-            // A new latency is reported, and announced, at the next activation.
-            let mut restart = main.active && latency != shared.latency.load(Ordering::Acquire);
-            if layout_changed {
-                if main.active {
-                    // A full rescan is only legal while deactivated.
-                    main.rescan_info = true;
-                    restart = true;
-                } else {
-                    flags = CLAP_PARAM_RESCAN_ALL;
+            let defer = main.active
+                && (params != main.params
+                    || instance.latency_frames() != shared.latency.load(Ordering::Acquire));
+            let next = PreparedState {
+                instance,
+                params,
+                tail,
+                // Activation rebuilds the kernel at the host's chosen rate.
+                snapshot: snapshot
+                    .filter(|_| defer || !main.active)
+                    .map(<[u8]>::to_vec),
+            };
+            if defer {
+                // CLAP ext/params.h requires the old layout and processor
+                // to stay in service until deactivation. Coalesce rapid loads.
+                // SAFETY: the host outlives the plugin.
+                if unsafe { (*shared.host).request_restart }.is_none() {
+                    return false;
                 }
+                if main.pending.replace(Box::new(next)).is_some() {
+                    return true;
+                }
+                None
+            } else {
+                main.pending = None;
+                Some(next.install(shared, main))
             }
-            (flags, restart)
         };
-        shared.rescan(flags.0);
-        if flags.1 {
+        if let Some(flags) = flags {
+            shared.rescan(flags);
+        } else {
             // SAFETY: the host outlives the plugin.
             unsafe {
                 if let Some(restart) = (*shared.host).request_restart {

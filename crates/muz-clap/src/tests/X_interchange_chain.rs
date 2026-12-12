@@ -5,7 +5,9 @@
 //! summed at their exported volumes through the master chain match the
 //! rendered master.
 
-use super::W_clap_roundtrip::{Element, Stereo, clap_block, host_events, parse, read_entry};
+use super::W_clap_roundtrip::{
+    Element, Stereo, clap_block, host_events, parse, plugin_chunk, read_entry,
+};
 use crate::*;
 use muz_interchange::{DawProjectOptions, export_dawproject};
 use muz_render::{
@@ -108,10 +110,9 @@ fn host_device(
     frames: usize,
     blocks: &[usize],
 ) -> Stereo {
-    let state = &device.all("State").next().unwrap().attrs["path"];
     let mut plugin = Muz2ClapInstance::new(kind, rate).unwrap();
     plugin
-        .load_state(&read_entry(archive, state))
+        .load_state(&plugin_chunk(archive, device))
         .unwrap_or_else(|e| panic!("`{}` does not load: {e}", device.attrs["name"]));
     let mut out: Stereo = [vec![0.; frames], vec![0.; frames]];
     let mut start = 0;
