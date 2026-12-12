@@ -3,6 +3,7 @@
 
 mod declarations;
 pub use declarations::{DeclarationKind, SourceDeclaration};
+mod image;
 mod loading;
 mod membership;
 mod pipeline;

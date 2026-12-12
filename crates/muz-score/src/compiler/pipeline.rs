@@ -60,7 +60,7 @@ enum PassOutcome {
 /// Compiles on a thread with [`DEEP_EVAL_STACK_BYTES`] of stack, so `.mz`
 /// recursion may nest [`crate::eval::DEEP_CALL_LIMIT`] calls and runaway recursion ends in a
 /// diagnostic instead of overflowing the caller's stack.
-fn compile(
+pub(super) fn compile(
     input: &LoadedTarget,
     memo: &mut CompileMemo,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {

@@ -1,42 +1,36 @@
-# `mz desk` Out-of-Process Live Engine Plan
+# Moving Desk playback into a supervised engine
 
-**Status:** Tabled (not scheduled). Deferred until after the current fix programme lands and the tool has been used before deciding whether to build this.
+The control protocol and recovery tests are in place. Interactive playback still hosts plugins inside Desk. The remaining work moves those instances into a long-lived child and verifies the behavior against the current engine. Retire this plan and its index entry when the process checks pass.
 
-Per repository documentation rules, remove this file in the commit that finishes the work.
+## Ownership
 
-## Problem
+| Owner | Keeps | After an engine fault |
+|---|---|---|
+| Desk | Source buffers, unsaved edits, pending changes, selections, notes, answers and the last acknowledged playback state | Keep the document open and editable. Stop indicating playback. Identify the failed operation and plugin when known. Offer an explicit restart or a repaired program. |
+| Daemon | Client binding, transport lease, engine generation, process handle and watchdog | Fence the failed generation. Terminate and reap the child. Require a fresh connection and lease after daemon loss. |
+| Live engine | Device, output clock, transport, hardware MIDI timing, graph, plugin instances and floating editors | End the session together. A replacement starts stopped. |
+| Offline worker | One saved or unsaved render, inspection or profiling job | Return a typed failure to the requesting client. |
 
-During live playback in `mz desk`, external plugins (CLAP/VST3) run inside the desk's own process in `DeskAudioEngine` (`crates/muzdesk/src/engine.rs`, ~3,400 lines). A plugin crash or hang during playback takes down the whole desk.
+Detached Desk uses the same child protocol with a local supervisor. Neither launch policy loads external plugins into the UI or daemon. The engine owns its PCM ring and writes directly to the sink. Control messages carry score text, state and references to prepared assets. There is no audio-block IPC. A fault can interrupt all sound. Per-plugin process isolation would require a different audio transport.
 
-Offline renders are already isolated: `mz-daemon` runs them in supervised worker processes (`SupervisedWorkerPool` in `crates/muz-workspace/src/worker.rs`), turning a crashed worker into a typed `WorkerFailure` while the daemon keeps running.
+## Command and recovery contract
 
-## Scope and Isolation Levels
+[Wire types](../crates/muz-proto/src/live.rs) and [control state](../crates/muz-workspace/src/live.rs) share one ordered command stream per transport owner. A generation identifies one child lifetime. Assign it independently of the daemon's lease counter so restarting the daemon cannot reactivate old control traffic.
 
-The design follows the split between a UI process, an audio engine process, and optional per-plugin sandbox processes:
+1. Bind the connection to the client and current transport lease. Start a fresh generation. Match all three values before accepting control, acknowledgements or progress.
+2. Send one command at a time. A command names the sequence within the generation, the operation ID across retries, the document revision and the program targeted by its node addresses. The first sequence is one. An install introduces a higher program ID, including for a new audition of the same revision. Check controls against the active graph before applying them.
+3. Acknowledge an install only once the graph is active. The worker reports the installed program and the most recent program actually delivered by the sink separately. The first block of a crossfade can still contain the earlier graph. A retry of the same command gets the cached reply. Refuse gaps, conflicts, stale revisions and retired addresses.
+4. Publish progress with the current generation, the last completed sequence and an increasing serial. Use exact output frames at the original rate and the corresponding score tick at a new rate. Progress during a pending command cannot extend its deadline. Reject stale replies and progress before updating the playhead or watchdog.
+5. On timeout, death, device loss or loss of the supervisor, invalidate the generation and release its resources. Preserve the last acknowledged state and any interrupted absolute edit. Play, note gestures, editor operations and saves cannot be replayed automatically.
+6. On an explicit restart, restore the acknowledged program stopped using operation zero. Then reconcile the interrupted edit once under its original operation ID. Resume audio only on a new play request. Two successive failures without completing recovery require an explicit replacement program. Never silently bypass a failing plugin.
 
-1. **Engine out of the desk (this plan).** Run the live engine in its own process. That process opens the audio device (`cpal`) and plays to it directly, so no audio crosses a process boundary. The desk sends commands and edits and receives telemetry. If the engine process dies, the desk stays up, reports it, and can restart the engine and resume from the playhead.
-2. **Plugins out of the engine (out of scope).** Run each plugin or group of plugins in its own host process, passing every audio block through shared memory each buffer so one crashed plugin goes silent while playback continues. This is real-time-sensitive work and requires a shared-memory audio transport that neither `muz2` nor its predecessor has. Possible later step only.
+The [compiler image](../crates/muz-score/src/compiler/image.rs) carries source buffers in their captured project context, including resolved imports, sibling routes and implicit spines. The worker checks the image and compiles it in memory. It must also verify external dependencies against the program it is restoring. A path to a mutable score is insufficient. Restore loop bounds and mode, seek policy, mixer overrides, muted edges and score mutes, then live parameters for the same program.
 
-## Existing Infrastructure
+For plugin state, close the floating editor, stop transport and quiesce processing before calling the host's state API on the owning thread. Accept a capture only after the host returns the complete bytes. Record the operation and plugin fingerprint. A capture supersedes earlier live controls for that instance. Reapply newer absolute parameter moves after loading the capture. Mark opaque changes as dirty as soon as an editor can change them. A dirty instance requires explicit agreement to lose changes newer than its last capture. If no capture exists, identify the original authored state as the only available starting point.
 
-- **Telemetry:** A fixed-layout 592-byte shared-memory region at `$XDG_RUNTIME_DIR/mz/telemetry.shm` (`ShmTelemetrySnapshot` in `crates/muz-proto/src/lib.rs`, written via `muz_workspace::shm`) carries play state, sample rate, current frame and tick, short periods and missing frames, CPU load and 2 s peak load (`peak_load_permille`), skipped play-time live checkpoints (`skipped_checkpoints`, in perfect-seek mode), per-strip peak levels (64 strips), and master peaks. Today the desk publishes it while its engine runs and the daemon publishes an idle frame otherwise. With an external engine process, the engine becomes the publisher and the desk becomes a reader.
-- **Daemon protocol:** `DaemonRequest` / `DaemonResponse` (`DAEMON_PROTOCOL_VERSION`) over `$XDG_RUNTIME_DIR/mz/daemon.sock` already supports `Hello`, transport and edit leases, `Compile` through a long-lived compile session, `Render`, `StageChange` / `ApplyChange`, and `InspectPlugin`. The desk already attaches to the daemon (spawning it if needed) and compiles and applies through it.
-- **Supervised workers:** `mz-daemon` already supervises short-lived worker processes via `SupervisedWorkerPool`. The live engine is a long-lived supervised worker of the same kind.
+## Process work and verification
 
-## Work
-
-- **Live-engine worker process:** Move `DeskAudioEngine` into a long-lived worker process supervised by `mz-daemon` (not inside the daemon process itself, so a plugin crash never kills the daemon).
-- **Control protocol messages:** Extend the daemon protocol with messages for transport (`play`, `stop`, `seek`, `loop`), swapping in a newly compiled program, and live parameter moves (faders, lens drags). Unix-socket latency of a few milliseconds is acceptable for these.
-- **Telemetry handoff:** Publish `ShmTelemetrySnapshot` from the engine process and read it from `mz desk` for meters and playhead state.
-- **Hardware MIDI input:** Read hardware MIDI input (`crates/muzdesk/src/midi_input.rs`, ALSA sequencer port) directly in the engine process so live playing does not pick up jitter from a hop through the desk.
-- **Plugin state persistence:** Return plugin state from the engine process to support saving.
-- **Plugin editor windows:** Today `crates/muz-plugins/src/editor.rs` embeds plugin editors into the desk window via an X11/Wayland parent handle. When hosted in the engine process, open them as floating windows instead (cross-process embedding works on X11 but not practically on Wayland).
-- **Crash reporting and recovery:** When the engine process dies, keep the desk running, report that the engine stopped and which job or plugin was running if known, and offer a restart that resumes from the last playhead in telemetry.
-- **Silent/headless mode:** Keep the `silent == true` (`NullSink`) path used by `--check-render` and tests working with no audio device so tests can drive the engine process headless.
-
-## Done When
-
-- Killing the engine process (or running a crashing test plugin) during playback leaves `mz desk` running and reporting the failure.
-- Restarting the engine from the desk resumes playback from the last playhead.
-- Meters and playhead continue updating through shared-memory telemetry.
-- Existing headless desk checks pass.
+- Launch and supervise the worker through the daemon or the local launcher. Close inherited descriptors, enforce command and heartbeat deadlines, and stop the child on control disconnect. Retain the silent sink and headless scenes.
+- Make the worker the telemetry publisher. Include its generation in the shared region. Readers must match both ownership and generation before consuming a frame. Keep device callbacks and producer deadlines independent of control IPC.
+- Route live moves, graph swaps, MIDI, state capture and floating editors to the worker. Keep third-party code in supervised processes for offline work too, including unsaved previews and freezes.
+- Repeat the [fake-engine traces](../crates/muz-workspace/src/live/tests.rs) against real child processes. Kill and stall a synthetic plugin, close an editor, simulate a lost device, restart the daemon and shut down cleanly. Check that editing, saving and collaboration decisions survive. Compare recovered position, seeks, parameter ramps and rendered samples against the original engine. Keep physical-device and host checks separate.

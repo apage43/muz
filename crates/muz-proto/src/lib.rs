@@ -1,6 +1,7 @@
 //! Single typed protocol shared across in-process `mz` CLI execution,
 //! `$XDG_RUNTIME_DIR/mz/daemon.sock`, `mz desk`, and `.muzdesk/` ULID event files.
 
+pub mod live;
 mod recording;
 pub use recording::{CacheDecision, RecordingIdentity, RecordingReceipt, Resource};
 

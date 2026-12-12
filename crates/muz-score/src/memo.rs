@@ -942,7 +942,7 @@ impl CompileSession {
         &self.memo.query_db
     }
 
-    fn run(
+    pub(crate) fn run(
         &mut self,
         compile: impl FnOnce(&mut CompileMemo) -> Result<CompiledWorkspace, Vec<Diagnostic>>,
     ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {

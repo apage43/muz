@@ -3,6 +3,7 @@ pub mod attach;
 pub mod client;
 pub mod control;
 pub mod daemon;
+pub mod live;
 pub mod paths;
 pub mod shm;
 pub mod store;
