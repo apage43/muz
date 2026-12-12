@@ -1726,6 +1726,7 @@ fn cello_kernel(overrides: &[(usize, f32)]) -> StringInstrumentKernel {
 struct Session {
     audio: Vec<f32>,
     bow_speed: Vec<f64>,
+    contact: Vec<f64>,
     bow_force: Vec<f64>,
     string: Vec<usize>,
 }
@@ -1771,6 +1772,7 @@ impl Session {
             );
             let felt = kernel.section().player(0).telemetry();
             session.bow_speed.push(felt.bow_speed_m_s);
+            session.contact.push(felt.contact_fraction);
             session.bow_force.push(felt.bow_normal_force_n);
             session.string.push(felt.string);
             start += len;
@@ -1975,6 +1977,7 @@ fn a_glide_turns_the_bow_where_its_technique_begins_a_new_one() {
             .amplitude_dip_db
     };
     let steady_dip = dip_of(&held);
+    let mut misses = Vec::new();
     let mut report = String::new();
     for (name, session, reverses) in [
         ("held", &held, false),
@@ -1990,6 +1993,15 @@ fn a_glide_turns_the_bow_where_its_technique_begins_a_new_one() {
         let (found, clarity) = pitch(session.audio(1.3, 1.8));
         let level = db(rms(session.audio(1.3, 1.8)));
         report += &format!("{name}: bow {before:+.2} to {after:+.2} m/s, dip {dip:+.1} dB; ");
+        for time in [AT - 0.05, AT, AT + 0.05, 1.5] {
+            let block = session.block(time);
+            let level = db(rms(session.audio(time - 0.01, time + 0.01)));
+            println!(
+                "{name} at {time:.3} s: speed {:+.4} m/s, contact {:.4}, force {:.3} N, level {level:.3} dBFS",
+                session.bow_speed[block], session.contact[block], session.bow_force[block]
+            );
+        }
+        println!("{name} settled: {found:.3} Hz, clarity {clarity:.4}, level {level:.3} dBFS");
         assert!(before > 0.0, "{name}: the note began on an up-bow");
         assert_eq!(
             after < 0.0,
@@ -2011,11 +2023,12 @@ fn a_glide_turns_the_bow_where_its_technique_begins_a_new_one() {
         );
         let difference = (level - note).abs();
         let limit = 2.0;
-        assert!(
-            difference < limit,
-            "{name}: {level:.3} vs held {note:.3} dBFS, difference {difference:.3} dB, required < {limit} dB, margin {:+.3} dB",
-            limit - difference
-        );
+        if !difference.is_finite() || difference >= limit {
+            misses.push(format!(
+                "{name}: {level:.3} vs held {note:.3} dBFS, difference {difference:.3} dB, required < {limit} dB, margin {:+.3} dB",
+                limit - difference
+            ));
+        }
         // The note dips where a bow stands still to turn, and only there.
         if reverses {
             assert!(
@@ -2035,6 +2048,7 @@ fn a_glide_turns_the_bow_where_its_technique_begins_a_new_one() {
         }
     }
     println!("glide on a held A3 {report}");
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
 /// Level of the partial at `hz` in `signal`, dBFS.

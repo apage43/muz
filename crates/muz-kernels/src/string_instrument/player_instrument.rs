@@ -206,6 +206,8 @@ pub struct Telemetry {
     /// Force of the hair on the strings, N.
     pub bow_normal_force_n: f64,
     pub bow_speed_m_s: f64,
+    /// Distance of the bow from the bridge as a fraction of open string length.
+    pub contact_fraction: f64,
     /// Height of the hair over the string, m; negative while it presses.
     pub bow_height_m: f64,
     /// Force on the bridge feet along and across the bowing plane, N.
@@ -1466,6 +1468,7 @@ impl PlayerInstrument {
         Telemetry {
             bow_normal_force_n: p.normal,
             bow_speed_m_s: p.speed,
+            contact_fraction: p.beta,
             bow_height_m: -(p.stick[0] - p.stick[2]),
             bridge_force_n: p.bridge_force,
             slip_duty: p.slip_duty,
