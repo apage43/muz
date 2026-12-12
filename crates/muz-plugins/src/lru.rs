@@ -99,19 +99,35 @@ pub(crate) struct DiskLru {
     root: PathBuf,
     max_bytes: u64,
     extension: &'static str,
+    read_only: bool,
 }
 
 impl DiskLru {
     /// Opens (creating if needed) a cache and trims it to its budget.
     pub(crate) fn open(root: PathBuf, max_bytes: u64, extension: &'static str) -> io::Result<Self> {
-        fs::create_dir_all(&root)?;
-        let cache = Self {
+        let mut cache = Self {
             root,
             max_bytes,
             extension,
+            read_only: false,
         };
-        let _lock = cache.lock()?;
-        cache.evict_locked()?;
+        let init = || -> io::Result<()> {
+            fs::create_dir_all(&cache.root)?;
+            let _lock = cache.lock()?;
+            cache.evict_locked()?;
+            Ok(())
+        };
+        if let Err(err) = init() {
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) {
+                return Err(err);
+            }
+            // Even the lock may be unwritable. Readers verify the size and
+            // SHA-256 of atomically published data before serving a hit.
+            cache.read_only = true;
+        }
         Ok(cache)
     }
 
@@ -181,7 +197,7 @@ impl DiskLru {
     /// Returns a verified entry and marks it most recently used. Damaged
     /// entries are removed and reported as misses.
     pub(crate) fn get(&self, key: &str) -> io::Result<Option<Entry>> {
-        let _lock = self.lock()?;
+        let _lock = (!self.read_only).then(|| self.lock()).transpose()?;
         let Some(mut meta) = self.read_meta(key) else {
             return Ok(None);
         };
@@ -190,14 +206,18 @@ impl DiskLru {
             Ok(data) if data.len() as u64 == meta.bytes && hex_digest(&data) == meta.sha256 => data,
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {
-                self.remove_locked(key)?;
+                if !self.read_only {
+                    let _ = self.remove_locked(key);
+                }
                 return Ok(None);
             }
         };
         meta.last_access_ns = next_stamp();
         let tag = meta.tag.clone();
         // A read-only cache still serves hits.
-        let _ = self.write_atomic(&self.meta_path(key), &serde_json::to_vec(&meta)?);
+        if !self.read_only {
+            let _ = self.write_atomic(&self.meta_path(key), &serde_json::to_vec(&meta)?);
+        }
         Ok(Some(Entry {
             data,
             tag,
@@ -220,6 +240,9 @@ impl DiskLru {
         tag: &str,
         details: Option<serde_json::Value>,
     ) -> io::Result<Option<PathBuf>> {
+        if self.read_only {
+            return Ok(None);
+        }
         debug_assert!(is_key(key));
         let meta = serde_json::to_vec(&Meta {
             details,
@@ -242,13 +265,16 @@ impl DiskLru {
     }
 
     pub(crate) fn remove(&self, key: &str) -> io::Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
         let _lock = self.lock()?;
         self.remove_locked(key)
     }
 
     /// Bytes held by data and metadata files.
     pub(crate) fn total_bytes(&self) -> io::Result<u64> {
-        let _lock = self.lock()?;
+        let _lock = (!self.read_only).then(|| self.lock()).transpose()?;
         self.evict_locked()
     }
 
@@ -262,7 +288,9 @@ impl DiskLru {
             let Some(name) = name.to_str() else { continue };
             if name.starts_with(TEMP_PREFIX) {
                 // Writers hold the lock, so any temporary here was abandoned.
-                let _ = fs::remove_file(self.root.join(name));
+                if !self.read_only {
+                    let _ = fs::remove_file(self.root.join(name));
+                }
             } else if let Some(key) = name.strip_suffix(META_SUFFIX).filter(|k| is_key(k)) {
                 files.entry(key.to_owned()).or_default().1 = true;
             } else if let Some(key) = name.strip_suffix(&data_suffix).filter(|k| is_key(k)) {
@@ -279,8 +307,12 @@ impl DiskLru {
                     total = total.saturating_add(size);
                     entries.push((meta.last_access_ns, key, size));
                 }
+                None if self.read_only => (),
                 None => self.remove_locked(&key)?,
             }
+        }
+        if self.read_only {
+            return Ok(total);
         }
         entries.sort();
         for (_, key, size) in entries {
@@ -297,6 +329,33 @@ impl DiskLru {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_cache_serves_verified_entries_without_mutation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskLru::open(dir.path().into(), 4096, "bin").unwrap();
+        let key = key_digest(&[b"test"]);
+        let path = cache.put(&key, b"sound", "test").unwrap().unwrap();
+        let lock = dir.path().join(LOCK_NAME);
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let mut reader = DiskLru::open(dir.path().into(), 4096, "bin").unwrap();
+        // Root can still open a read-only file for writing.
+        if OpenOptions::new().write(true).open(lock).is_ok() {
+            reader.read_only = true;
+        }
+        assert!(reader.read_only);
+        assert!(reader.total_bytes().unwrap() > 0);
+        let meta = fs::read(cache.meta_path(&key)).unwrap();
+        assert_eq!(reader.get(&key).unwrap().unwrap().data, b"sound");
+        assert!(reader.put(&key, b"other", "test").unwrap().is_none());
+        assert_eq!(fs::read(cache.meta_path(&key)).unwrap(), meta);
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&path, b"noise").unwrap();
+        assert!(reader.get(&key).unwrap().is_none());
+        assert!(path.exists());
+    }
 
     #[test]
     fn xdg_cache_resolution() {

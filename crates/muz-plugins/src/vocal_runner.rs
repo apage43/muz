@@ -1453,7 +1453,11 @@ impl VocalCache {
     /// prompt recording, so only the request's fields count.
     fn key(request: &VocalSynthRequest) -> String {
         let body = serde_json::to_vec(request).unwrap_or_default();
-        crate::lru::key_digest(&[b"mz-vocal-builtin-2", &body])
+        crate::lru::key_digest(&[
+            b"mz-vocal-builtin-3",
+            muz_graph::identity::AUDIO_BUILD_ID.as_bytes(),
+            &body,
+        ])
     }
 
     /// A cached built-in render of the whole track by the current voice,
@@ -1531,6 +1535,16 @@ impl VocalCache {
             .ok()
             .flatten()
             .is_some_and(|e| e.tag == EXTERNAL_TAG)
+    }
+
+    /// Content of the actual cached audio, including replacements under
+    /// an unchanged phrase key. Used by offline mix caches.
+    pub fn phrase_audio_digest(&self, phrase: &VocalPhrase) -> Option<[u8; 32]> {
+        let entry = self.lru.get(&phrase.request.request_digest).ok()??;
+        (entry.tag == EXTERNAL_TAG).then(|| {
+            use sha2::Digest;
+            sha2::Sha256::digest(&entry.data).into()
+        })
     }
 
     /// Verify a cached phrase and inspect its alignment without running a

@@ -727,3 +727,24 @@ fn the_last_section_ends_on_the_full_renders_last_frame() {
     assert!(b.ends_form);
     assert_eq!(b.end_frame, 380_827);
 }
+
+#[test]
+fn unavailable_checkpoint_store_replays_exactly() {
+    let piece = piece(false);
+    let full = reference(&piece);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cache");
+    let store = CheckpointStore::open(&root, 1 << 30).unwrap();
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::write(&root, b"occupied").unwrap();
+    let (render, stems) = render_section(&mut executor(&piece), &piece, B..END, Some(&store));
+    assert_eq!(render.start, RangeStart::Beginning);
+    assert_eq!(render.checkpoints_written, 0);
+    assert!(
+        render
+            .issues
+            .iter()
+            .any(|issue| matches!(issue.kind, CheckpointIssueKind::Io(_)))
+    );
+    check_section(&render, &stems, &full, B..END, "unavailable store");
+}

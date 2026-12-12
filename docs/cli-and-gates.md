@@ -121,6 +121,19 @@ A cached stem depends on the audio build, sample rate, processing block size, up
 
 The disk stem cache has a separate allowance for building new entries. Each render can hold up to 256 MiB of raw stereo samples for cache misses, giving external plugins priority over native instruments. A missed stem that does not fit runs live in the offline graph and skips the cache write. An exact section with an uncached external plugin replays the prefix when it cannot restore state. This limit covers pending cache writes only. Cache hits, plugin state and requested outputs have separate memory costs.
 
+Disk caches have separate limits. A damaged checkpoint or stem triggers exact replay. A damaged vocal take requires fresh synthesis for that phrase under the current vocal policy. Read-only stem and phrase stores can still serve verified hits.
+
+| Cache | Default allowance | When a write fails |
+|---|---:|---|
+| Section checkpoints | 1 GiB | Continue rendering and report the problem |
+| Plugin and native string stems | 4 GiB | Use the rendered audio for this job |
+| External vocal phrases | 8 GiB | Use the synthesized take for this job |
+| Built-in vocal previews | Up to 256 MiB, separate from external phrases | Use the generated preview for this job |
+| Desk bounces | 2 GiB under `$XDG_CACHE_HOME/mz/bounces/` | Play the current bounce from memory. Render it again to recall it later |
+| Desk freezes | 2 GiB per project under `.muz-freeze/` | Leave the strip live if the freeze cannot be saved. Active freeze audio stays pinned |
+
+Desk checks the source snapshot, mix, rate, audio build, sample and plugin inputs before reusing a bounce or freeze. It also checks the configured singer and cached phrase audio. If a required external take is missing, Desk renders again. Selecting an older bounce from history plays its saved audio, subject to a checksum check.
+
 - **Exact section renders (`--section <sec#k>` or unique section name):** Output is sample-identical to the same frames of the full render. Kernel state is restored from `SnapshotBlob` checkpoints under `$XDG_CACHE_HOME/mz/checkpoints/` keyed by the prefix digest (folding in topology, device config, events, frozen stems, and SFZ/sample/IR source digests; invalidated by changes to the audio build or DSP source). When no valid checkpoint exists (or when the graph contains un-frozen external plugins), the prefix renders from frame 0 and writes checkpoints where supported. Notes struck before the section that sustain into it, reverb/delay tails, and pickups are heard. The final section includes the piece's tail.
 - **Approximate preview (`--preview`):** Explicit fast audition mode that starts cold 1 second before the section: earlier notes sounding across the boundary are re-attacked and earlier tails are missing. `--preview` requires `--section` (otherwise exit `2`), states that it is approximate in its output, and is never used by `mz check --audio`.
 - **Latency alignment:** Offline master, track stem, bus stem, and section renders trim total graph latency (plugins, inserts, instruments, lookahead limiters) from the start and extend the render end by the same amount, so stems sum to master and a beat-0 transient lands on sample 0.

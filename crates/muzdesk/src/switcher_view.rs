@@ -454,8 +454,16 @@ pub fn library_drawer(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                             .px(7.0)
                             .on_press(move |st: &mut DeskState| st.play_bounce_record(rec_id)),
                         ),
-                        BounceStatus::Stale => (
-                            tag("Stale", theme::warn_fill(), theme::warn()),
+                        BounceStatus::MemoryOnly | BounceStatus::Stale => (
+                            tag(
+                                if matches!(rec.status, BounceStatus::MemoryOnly) {
+                                    "Memory only"
+                                } else {
+                                    "Stale"
+                                },
+                                theme::warn_fill(),
+                                theme::warn(),
+                            ),
                             compact_button(
                                 format!("render-rerun-{rec_id}"),
                                 "Re-render",

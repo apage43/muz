@@ -146,3 +146,21 @@ fn container_is_bit_exact_and_compact() {
     header.extend_from_slice(&u64::MAX.to_le_bytes());
     assert!(decode(&header, 48_000, usize::MAX).is_none());
 }
+
+#[test]
+fn bit_flip_inside_an_intact_container_forces_an_exact_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = StemCache::new(dir.path(), 1 << 20).unwrap();
+    let input = key(91, 64);
+    let original = noise(64, 19);
+    assert!(cache.put(&input, &original).unwrap());
+    let path = dir.path().join(format!("{}.mzstem", input.digest()));
+    let mut damaged = std::fs::read(&path).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    std::fs::write(path, damaged).unwrap();
+    let rebuilt = cache
+        .get_or_render(&input, false, || Ok::<_, Infallible>(original.clone()))
+        .unwrap();
+    assert!(!rebuilt.cache_hit && rebuilt.stored);
+    assert_eq!(bits(&cache.get(&input).unwrap().unwrap()), bits(&original));
+}

@@ -23,6 +23,7 @@ pub enum BounceScope {
 pub enum BounceStatus {
     Rendering(f32),
     Ready(PathBuf),
+    MemoryOnly,
     Failed(String),
     Stale,
 }
@@ -326,19 +327,19 @@ impl DeskState {
                     let key = audio_cache::key(&[
                         b"bounce",
                         workspace_key.as_bytes(),
-                        &audio_cache::asset_key(&ws, &topo),
+                        &audio_cache::asset_key(&ws, &topo, rate),
                         mix_signature.as_bytes(),
                         &muz_graph::identity::audio_digest("desk-bounce", &scope),
                         &rate.to_le_bytes(),
                     ]);
-                    let dir = cache_dir
-                        .ok_or_else(|| anyhow::anyhow!("bounce cache directory unavailable"))?;
-                    let path = dir.join(format!("{key}.toml"));
-                    let cached = audio_cache::load(&path, &key, rate, start_frame, &entry.cancel);
-                    let cached_hit = cached.is_ok();
+                    let path = cache_dir.map(|dir| dir.join(format!("{key}.toml")));
+                    let cached = path.as_deref().and_then(|p| {
+                        audio_cache::load(p, &key, rate, start_frame, &entry.cancel).ok()
+                    });
+                    let cached_hit = cached.is_some();
                     let audio = match cached {
-                        Ok(audio) => audio,
-                        Err(_) => {
+                        Some(audio) => audio,
+                        None => {
                             let output = render_desk_audio(
                                 &ws,
                                 topo,
@@ -350,7 +351,7 @@ impl DeskState {
                             )?;
                             ensure!(output.start_frame == start_frame);
                             audio_cache::publish(
-                                Some(&path),
+                                path.as_deref(),
                                 &key,
                                 rate,
                                 start_frame,
@@ -407,12 +408,13 @@ impl DeskState {
                     record.status = BounceStatus::Stale;
                     return;
                 }
-                let Some(path) = output.audio.path.clone() else {
-                    record.status = BounceStatus::Stale;
-                    return;
-                };
+
                 record.duration_secs = output.audio.pcm.0.len() as f64 / f64::from(rate);
-                record.status = BounceStatus::Ready(path);
+                record.status = output
+                    .audio
+                    .path
+                    .clone()
+                    .map_or(BounceStatus::MemoryOnly, BounceStatus::Ready);
                 record.cached_hit = output.cached_hit;
                 let artifact = BounceArtifact {
                     spine,

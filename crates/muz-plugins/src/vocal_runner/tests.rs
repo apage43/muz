@@ -1539,3 +1539,27 @@ fn python_worker_explains_the_same_phrases_on_fresh_and_cached_renders() {
     );
     assert!(!serde_json::to_string(first).unwrap().contains("private"));
 }
+
+#[test]
+fn damaged_phrase_rebuilds_without_discarding_its_neighbors() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = VocalCache::new(dir.path().join("cache"), 16 << 20).unwrap();
+    let backend = mock_backend(dir.path(), NATIVE);
+    let run = || synthesize_vocals_with(&song(), &cache, &backend, false).unwrap();
+    let planned = plan(&song(), &backend).unwrap();
+    let first = run();
+    let digest = cache.phrase_audio_digest(&planned[0]).unwrap();
+    let path = cache
+        .root()
+        .join(format!("{}.wav", planned[0].request.request_digest));
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(path, bytes).unwrap();
+    assert!(cache.phrase_audio_digest(&planned[0]).is_none());
+    let repaired = run();
+    assert_eq!(calls(dir.path()), 3);
+    assert_eq!(repaired.left, first.left);
+    assert_eq!(repaired.right, first.right);
+    assert_eq!(cache.phrase_audio_digest(&planned[0]), Some(digest));
+    assert!(!repaired.phrases[0].cache_hit && repaired.phrases[1].cache_hit);
+}

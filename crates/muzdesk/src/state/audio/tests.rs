@@ -923,3 +923,25 @@ fn a_late_render_cannot_take_over_a_newer_bounce_or_move_selection() {
     assert_eq!(desk.selection, selection);
     desk.shutdown();
 }
+
+#[test]
+fn unwritable_cache_keeps_a_memory_bounce_and_refuses_persistent_freeze() {
+    let piece = Piece::new(PIECE);
+    let mut desk = piece.open();
+    std::fs::write(piece.dir.path().join("cache"), b"occupied").unwrap();
+    desk.start_bounce(BounceScope::WholePiece);
+    wait_for_job(&mut desk, BgJobKind::Bounce);
+    let record = &desk.bounce_history[0];
+    assert_eq!(record.status, BounceStatus::MemoryOnly);
+    assert_eq!(desk.active_bounce_record_id(), Some(record.id));
+    assert!(record.duration_secs > 4.0);
+
+    std::fs::write(piece.dir.path().join(".muz-freeze"), b"occupied").unwrap();
+    desk.start_freeze_track("lead".into()).unwrap();
+    wait_for_job(&mut desk, BgJobKind::Freeze("lead".into()));
+    assert!(matches!(
+        desk.freeze_status_for("lead"),
+        FreezeStatus::Failed(_)
+    ));
+    assert!(desk.frozen_strips.is_empty());
+}

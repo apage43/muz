@@ -258,7 +258,7 @@ impl DeskState {
                 let run = || -> Result<_> {
                     let key = freeze_key(
                         &workspace_key,
-                        &audio_cache::asset_key(&ws, &topo),
+                        &audio_cache::asset_key(&ws, &topo, rate),
                         &cut,
                         &mix_signature,
                         rate,
@@ -325,6 +325,10 @@ impl DeskState {
                         pcm,
                         &entry.cancel,
                     )?;
+                    anyhow::ensure!(
+                        artifact.is_none() || audio.path.is_some(),
+                        "Freeze could not be saved. Check the project directory and cache space."
+                    );
                     Ok(FreezeJobOutput {
                         audio,
                         artifact,
@@ -496,7 +500,7 @@ impl DeskState {
                 move |entry| {
                     let key = freeze_key(
                         &workspace_key,
-                        asset_key.get_or_init(|| audio_cache::asset_key(&ws, &topo)),
+                        asset_key.get_or_init(|| audio_cache::asset_key(&ws, &topo, rate)),
                         &cut,
                         &mix_signature,
                         rate,
