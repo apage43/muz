@@ -226,3 +226,21 @@ fn changing_or_discarding_pending_edits_invalidates_a_staged_pair() {
     assert!(d.edits.changes.is_empty());
     d.shutdown();
 }
+
+#[test]
+fn pair_readout_keeps_x_blind_even_when_output_lags_a_new_selection() {
+    let mut d = DeskState::demo_session(true);
+    d.abx.scene_pair();
+    d.abx.compare_active = true;
+    let g = d.abx.key().unwrap().generation;
+    d.transport.output = crate::engine::OutputSource::Trial(g, AbxSide::X);
+    assert!(d.output_summary().contains("Silent"));
+    d.silent = false;
+    let msg = d.output_summary();
+    assert_eq!(msg, format!("Last output · pair {g} · X"));
+    d.abx.scene_pair();
+    assert_eq!(d.output_summary(), msg);
+    let loaded = d.abx.pair_summary().unwrap();
+    assert!(loaded.contains("A Current source · B Pending edits"));
+    assert!(!loaded.contains(&format!("pair {g} ·")));
+}

@@ -4,6 +4,14 @@
 //! track Freeze, background Render & Play, piece-first Source tree, and honest
 //! A/B/X + `.muzdesk/{notes,requests,answers,changes}` CAS workflow.
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BounceStamp {
+    pub id: u64,
+    pub source: u64,
+    pub revision: u64,
+    pub pending: usize,
+}
+
 mod audio;
 mod comparison;
 mod document;
@@ -1622,8 +1630,6 @@ pub struct DeskState {
     pub provenance_exact: bool,
     pub provenance_version: u64,
     audio_backend: AudioBackend,
-    pub render_play_active: bool,
-    pub render_play_revision: Option<u64>,
     pub bg_jobs: BTreeMap<BgJobId, BgJobEntry>,
     pub bg_job_errors: Vec<BgJobError>,
     next_bg_job_id: BgJobId,
@@ -1998,8 +2004,6 @@ impl DeskState {
             provenance_exact: false,
             provenance_version: 0,
             audio_backend: AudioBackend::default(),
-            render_play_active: false,
-            render_play_revision: None,
             bg_jobs: BTreeMap::new(),
             bg_job_errors: Vec::new(),
             next_bg_job_id: 0,
@@ -2648,6 +2652,7 @@ impl DeskState {
         self.cancel_bg_jobs_except(None);
         let _ = self.services.midi_router.release_all();
         self.services.midi_input = None;
+        self.transport.output = crate::engine::OutputSource::Idle;
         if let Some(eng) = self.services.engine.take() {
             eng.shutdown();
         }
@@ -3061,8 +3066,6 @@ impl DeskState {
                 .insert(old_target.clone(), self.lane_heights.clone());
             self.previous_target_path = old_target;
             self.cancel_bg_jobs_except(None);
-            self.render_play_active = false;
-            self.render_play_revision = None;
             self.abx = AbxState::default();
             self.review.heard_candidates.clear();
             self.review.pending_request_choice = None;
@@ -3189,7 +3192,7 @@ impl DeskState {
         self.push_bounce_playback();
         if self.transport.playback_source_mode == PlaybackSourceMode::Bounce
             && self.transport.playing
-            && !self.render_play_active
+            && self.active_bounce_record_id().is_none()
             && self.active_bg_job_of_kind(&BgJobKind::Bounce).is_none()
         {
             self.refresh_bounce_for_mix();
@@ -7257,6 +7260,11 @@ pub fn poll(s: &mut DeskState, _t_sec: f64, tx: &mut Tx) -> bool {
             structural_change = true;
         }
         structural_change |= s.observe_playback(eng.heard());
+        let output = eng.last_output();
+        if s.transport.output != output {
+            s.transport.output = output;
+            structural_change = true;
+        }
         let seq = eng.telemetry_seq();
         let replay_prog = eng.noodle_replay_progress();
         if replay_prog != s.noodle_replay_progress {
@@ -9134,7 +9142,7 @@ mod tests {
         desk.poll_background_jobs();
         assert!(desk.bg_jobs.is_empty());
         assert!(desk.freeze_states.is_empty());
-        assert!(!desk.render_play_active);
+        assert!(desk.active_bounce_record_id().is_none());
         assert!(!desk.abx.clips_loaded());
         assert!(desk.abx.key().is_none());
         assert!(desk.measured_cpu_pct.is_empty());

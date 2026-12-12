@@ -3519,6 +3519,8 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         rt.invalidate();
         rt.frame(0.016);
         assert!(rt.presented("engine-popover").is_some());
+        assert!(rt.presented("engine-output").is_some());
+        assert!(rt.presented("engine-document").is_some());
         assert!(rt.presented("status-auto-reload").is_some());
         assert!(rt.presented("status-perfect-seek").is_some());
         assert!(rt.state.handle_escape_step());
@@ -4267,6 +4269,8 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         st.suggest_bounce_prompt = true;
         st.bounce_history = vec![
             state::BounceRecord {
+                revision: 0,
+                pending: 0,
                 id: 101,
                 target: st.document.compile_target_path.clone(),
                 scope: state::BounceScope::WholePiece,
@@ -4279,6 +4283,8 @@ track harm_vox = harm_vox -> vocal.synth() -> master
                 artifact: None,
             },
             state::BounceRecord {
+                revision: 0,
+                pending: 0,
                 id: 102,
                 target: st.document.compile_target_path.clone(),
                 scope: state::BounceScope::Loop(TickSpan {
@@ -4292,6 +4298,8 @@ track harm_vox = harm_vox -> vocal.synth() -> master
                 artifact: None,
             },
             state::BounceRecord {
+                revision: 0,
+                pending: 0,
                 id: 103,
                 target: st.document.compile_target_path.clone(),
                 scope: state::BounceScope::WholePiece,
@@ -4375,7 +4383,6 @@ track harm_vox = harm_vox -> vocal.synth() -> master
 
         // Mix-stale bounce prompt renders and Back to live switches mode cleanly
         rt.state.transport.playback_source_mode = state::PlaybackSourceMode::Bounce;
-        rt.state.render_play_active = true;
         rt.state.bounce_mix_stale = true;
         rt.invalidate();
         rt.frame(0.016);
@@ -4958,6 +4965,8 @@ track lead = lead -> synth.studio() -> master @ -6dB
         rt.state.bounce_history.insert(
             0,
             state::BounceRecord {
+                revision: 0,
+                pending: 0,
                 id: 9999,
                 target: rt.state.document.compile_target_path.clone(),
                 scope: state::BounceScope::WholePiece,

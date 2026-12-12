@@ -828,7 +828,8 @@ fn cached_bounce_swaps_at_the_current_frame_and_seeks_and_loops_on_its_tempo_map
     spine.sections[0].tempo = muz_types::TempoCurve::ConstantBpm(60.0);
     let start = u64::from(rate);
     let samples: Vec<_> = (0..rate * 2).map(|i| i as f32 / rate as f32).collect();
-    let bounce = BouncePlayback::new(start, Arc::new((samples.clone(), samples)), rate, &spine);
+    let mut bounce = BouncePlayback::new(start, Arc::new((samples.clone(), samples)), rate, &spine);
+    bounce.record_id = 18;
 
     h.worker.current_frame = start + 17;
     h.worker.playing = true;
@@ -836,7 +837,16 @@ fn cached_bounce_swaps_at_the_current_frame_and_seeks_and_loops_on_its_tempo_map
         .handle_cmd(EngineCmd::SetCachedBounce(Some(bounce)));
     assert_eq!(h.worker.current_frame, start + 17);
     h.worker.render_one_block();
-    assert_eq!(h.consumer.pop().unwrap().samples, [17.0 / rate as f32; 2]);
+    let (desk, _) = h.connect_desk(&workspace);
+    let engine = desk.services.engine.as_ref().unwrap();
+    assert_eq!(engine.last_output(), OutputSource::Idle);
+    let mut out = [0.0; 2];
+    h.worker
+        .telemetry
+        .write_device(&mut h.consumer, &mut out, 2);
+    assert_eq!(out, [17.0 / rate as f32; 2]);
+    assert_eq!(engine.last_output(), OutputSource::Bounce(18));
+    assert_eq!(engine.heard(), 0);
     while h.consumer.pop().is_ok() {}
 
     let beat_two = ScoreTick(CANONICAL_PPQ * 2);
@@ -1240,7 +1250,7 @@ fn comparison_credits_consumed_audio_and_replays_a_short_span_from_its_origin() 
         h.worker.render_one_block();
         while let Ok(frame) = h.consumer.pop() {
             frame.write_to(&mut [0.0; 2], &mut heard);
-            if frame.audition != 0 {
+            if matches!(OutputSource::decode(frame.source), OutputSource::Trial(..)) {
                 credited += 1;
             }
         }
@@ -1255,4 +1265,31 @@ fn comparison_credits_consumed_audio_and_replays_a_short_span_from_its_origin() 
         h.worker.current_frame,
         (0.375 * rate as f64).round() as u64 + ENGINE_BLOCK_FRAMES as u64
     );
+}
+
+#[test]
+fn output_follows_consumption_even_when_the_worker_changes_seek_policy_ahead_of_it() {
+    let workspace = compile("device-tags", &gain_step_piece("probe", ""));
+    let mut h = loaded(&workspace);
+    let (desk, _) = h.connect_desk(&workspace);
+    let engine = desk.services.engine.as_ref().unwrap();
+    h.worker
+        .handle_cmd(EngineCmd::SetSeekMode(SeekMode::PreRoll));
+    h.worker.handle_cmd(EngineCmd::Play);
+    h.worker.render_one_block();
+    h.worker.handle_cmd(EngineCmd::SetSeekMode(SeekMode::Exact));
+    h.worker.render_one_block();
+    let mut out = [0.; 2 * ENGINE_BLOCK_FRAMES];
+    assert_eq!(engine.last_output(), OutputSource::Idle);
+    for expected in [
+        OutputSource::Live(1, SeekMode::PreRoll),
+        OutputSource::Live(1, SeekMode::Exact),
+        OutputSource::Idle,
+    ] {
+        h.worker
+            .telemetry
+            .write_device(&mut h.consumer, &mut out, 2);
+        assert_eq!(engine.last_output(), expected);
+        assert_eq!(engine.heard(), 0);
+    }
 }

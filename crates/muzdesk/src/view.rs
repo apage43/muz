@@ -1186,8 +1186,11 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                     .truncate()
                     .help_when_truncated(progress),
             )
-    } else if s.render_play_active {
-        let rev = s.render_play_revision.unwrap_or(s.document.revision);
+    } else if let Some(stamp) = s.active_bounce_stamp() {
+        let detail = format!(
+            "#{} · source {} · rev {} · {} pending",
+            stamp.id, stamp.source, stamp.revision, stamp.pending
+        );
         row()
             .grow(1.0)
             .min_w(0.0)
@@ -1205,9 +1208,9 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
             .child(
                 meta_text(
                     if s.bounce_mix_stale {
-                        format!("Bounce out of date (Rev {rev})")
+                        format!("Bounce out of date · {detail}")
                     } else {
-                        format!("Playing cached bounce (Rev {rev})")
+                        format!("Bounce {detail}")
                     },
                     if s.bounce_mix_stale {
                         theme::warn()
@@ -1268,12 +1271,9 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
     let rev_label = (!narrow).then(|| {
         status_label(
             None,
-            format!("Rev {}", s.document.revision),
+            format!("Rev {} · {} pending", s.document.revision,s.edits.changes.len()),
             theme::dim(),
-            Some(format!(
-                "Current compiled revision ({}) of this piece",
-                s.document.revision
-            )),
+            Some(format!("Source {} · store revision {} · {} unapplied edits. Open Engine for playback details.",s.document.source_generation,s.document.revision,s.edits.changes.len())),
         )
     });
 
@@ -1349,7 +1349,8 @@ fn persistent_status_bar(s: &DeskState, l: &DeskLayout) -> El {
                     .on_press(|st: &mut DeskState| st.cancel_bg_job_of_kind(&BgJobKind::Bounce)),
                 ),
         )
-    } else if s.transport.playback_source_mode == PlaybackSourceMode::Bounce || s.render_play_active
+    } else if s.transport.playback_source_mode == PlaybackSourceMode::Bounce
+        || s.active_bounce_record_id().is_some()
     {
         Some(
             row()
@@ -1753,25 +1754,37 @@ fn engine_popover(s: &DeskState, l: &DeskLayout) -> El {
                 .child(auto_reload_row)
                 .child(perfect_seek_row)
                 .children(daemon_row)
+                .child(el().w_full().h(1.0).fill(theme::line()))
                 .child(
-                    row()
+                    meta_mono(
+                        format!(
+                            "Source {} · Rev {} · {} pending",
+                            s.document.source_generation,
+                            s.document.revision,
+                            s.edits.changes.len()
+                        ),
+                        theme::dim(),
+                    )
+                    .key("engine-document"),
+                )
+                .child(meta_text(s.output_summary(), theme::text()).key("engine-output"))
+                .children(s.abx.pair_summary().map(|msg| {
+                    meta_text(&msg, theme::dim())
+                        .key("engine-pair")
                         .w_full()
-                        .justify_between()
-                        .items_center()
-                        .pt(4.0)
-                        .child(meta_mono(
-                            format!("Revision {}", s.document.revision),
-                            theme::faint(),
-                        ))
-                        .child(meta_text(
-                            if s.silent {
-                                "Silent mode"
-                            } else {
-                                "Live audio output"
-                            },
-                            theme::faint(),
-                        )),
-                ),
+                        .truncate()
+                        .help(msg)
+                }))
+                .children(s.active_bounce_stamp().map(|stamp| {
+                    meta_text(
+                        format!(
+                            "Bounce #{} · source {} · rev {} · {} pending",
+                            stamp.id, stamp.source, stamp.revision, stamp.pending
+                        ),
+                        theme::dim(),
+                    )
+                    .key("engine-bounce")
+                })),
         )
 }
 

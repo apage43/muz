@@ -561,7 +561,7 @@ impl DeskState {
     }
 
     pub(crate) fn audio_mix_changed(&mut self) {
-        if self.render_play_active {
+        if self.active_bounce_record_id().is_some() {
             self.bounce_mix_stale = true;
         }
         if self

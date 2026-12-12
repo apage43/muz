@@ -2,6 +2,7 @@
 use super::*;
 #[derive(Clone, Debug)]
 pub struct DeskTransport {
+    pub(crate) output: crate::engine::OutputSource,
     pub playing: bool,
     pub looping: bool,
     pub loop_span: Option<TickSpan>,
@@ -18,6 +19,7 @@ pub struct DeskTransport {
 impl Default for DeskTransport {
     fn default() -> Self {
         Self {
+            output: crate::engine::OutputSource::Idle,
             playing: false,
             looping: false,
             loop_span: None,
@@ -112,7 +114,7 @@ impl DeskState {
         self.telemetry.playing = 1;
         self.refresh_provenance(std::time::Instant::now(), true);
         if self.transport.playback_source_mode == PlaybackSourceMode::Bounce
-            && !self.render_play_active
+            && self.active_bounce_record_id().is_none()
             && !self
                 .bg_jobs
                 .values()
@@ -324,6 +326,28 @@ impl DeskState {
         self.seek_to_tick(target);
         if self.transport.follow_playhead {
             self.ensure_playhead_visible(true);
+        }
+    }
+}
+
+impl DeskState {
+    pub(crate) fn output_summary(&self) -> String {
+        use crate::engine::{OutputSource, SeekMode};
+        if self.silent {
+            return "Silent mode · no device output".into();
+        }
+        match self.transport.output {
+            OutputSource::Idle => "No device frames".into(),
+            OutputSource::Live(g, mode) => format!(
+                "Last output · live {g} · {}",
+                match mode {
+                    SeekMode::PreRoll => "4 s pre-roll",
+                    SeekMode::Exact => "perfect seek",
+                }
+            ),
+            OutputSource::Bounce(id) => format!("Last output · bounce #{id}"),
+            OutputSource::Trial(g, side) => format!("Last output · pair {g} · {}", side.label()),
+            OutputSource::Crossfade => "Last output · crossfade".into(),
         }
     }
 }

@@ -741,6 +741,7 @@ fn same_frozen_input(a: Option<&FrozenInput>, b: Option<&FrozenInput>) -> bool {
 
 #[derive(Clone)]
 pub struct BouncePlayback {
+    pub(crate) record_id: u64,
     pcm: FrozenStem,
     start: u64,
     rate: u32,
@@ -761,6 +762,7 @@ impl std::fmt::Debug for BouncePlayback {
 impl BouncePlayback {
     pub fn new(start: u64, pcm: FrozenStem, rate: u32, spine: &FormSpine) -> Self {
         Self {
+            record_id: 0,
             pcm,
             start,
             rate,
@@ -1016,12 +1018,46 @@ impl RecentUnderruns {
     }
 }
 
-// Keep the trial tag with the samples all the way through the ring. Producer
-// progress alone cannot tell us whether any candidate reached the audio device.
+// One word travels with each frame. Only the device callback publishes it.
+// The three low bits distinguish the source. A/B/X retain their hearing masks.
+// X carries no information about the hidden assignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputSource {
+    Idle,
+    Live(u64, SeekMode),
+    Bounce(u64),
+    Trial(u64, AbxSide),
+    Crossfade,
+}
+impl OutputSource {
+    fn tag(self) -> u64 {
+        match self {
+            Self::Idle => 0,
+            Self::Live(g, SeekMode::PreRoll) => g << 3,
+            Self::Live(g, SeekMode::Exact) => (g << 3) | 6,
+            Self::Trial(g, side) => (g << 3) | side.playback_mask(),
+            Self::Bounce(id) => (id << 3) | 3,
+            Self::Crossfade => 5,
+        }
+    }
+    fn decode(tag: u64) -> Self {
+        let id = tag >> 3;
+        match tag & 7 {
+            0 if id != 0 => Self::Live(id, SeekMode::PreRoll),
+            6 => Self::Live(id, SeekMode::Exact),
+            1 => Self::Trial(id, AbxSide::A),
+            2 => Self::Trial(id, AbxSide::B),
+            4 => Self::Trial(id, AbxSide::X),
+            3 => Self::Bounce(id),
+            5 => Self::Crossfade,
+            _ => Self::Idle,
+        }
+    }
+}
 #[derive(Clone, Copy)]
 struct OutputFrame {
     samples: [f32; 2],
-    audition: u64,
+    source: u64,
 }
 
 impl OutputFrame {
@@ -1030,11 +1066,11 @@ impl OutputFrame {
         for (ch, slot) in frame.iter_mut().enumerate() {
             *slot = if ch == 0 { l } else { r };
         }
-        if self.audition != 0 && (l != 0.0 || (frame.len() > 1 && r != 0.0)) {
-            if *heard >> 3 != self.audition >> 3 {
+        if matches!(self.source & 7, 1 | 2 | 4) && (l != 0.0 || (frame.len() > 1 && r != 0.0)) {
+            if *heard >> 3 != self.source >> 3 {
                 *heard = 0;
             }
-            *heard |= self.audition;
+            *heard |= self.source;
         }
     }
 }
@@ -1052,6 +1088,7 @@ impl AbxSide {
 /// Shared atomic/locked telemetry published from the render worker to the UI.
 pub struct SharedTelemetry {
     heard: AtomicU64,
+    last_output: AtomicU64,
     snapshot: Mutex<ShmTelemetrySnapshot>,
     node_cpu_pct: Mutex<BTreeMap<NodeId, f32>>,
     seq: AtomicU64,
@@ -1081,10 +1118,38 @@ pub struct SharedTelemetry {
 }
 
 impl SharedTelemetry {
+    fn write_device(
+        &self,
+        consumer: &mut rtrb::Consumer<OutputFrame>,
+        out: &mut [f32],
+        channels: usize,
+    ) -> u64 {
+        let mut popped = 0u64;
+        // Only the device callback writes this value. The null sink never votes.
+        let previous = self.heard.load(Ordering::Relaxed);
+        let mut heard = previous;
+        let mut last_output = 0;
+        for frame in out.chunks_mut(channels.max(1)) {
+            if let Ok(output) = consumer.pop() {
+                popped += 1;
+                output.write_to(frame, &mut heard);
+                last_output = output.source;
+            } else {
+                frame.fill(0.0);
+            }
+        }
+        self.last_output.store(last_output, Ordering::Relaxed);
+        if previous != heard {
+            self.heard.store(heard, Ordering::Relaxed);
+        }
+        popped
+    }
+
     fn new(initial: ShmTelemetrySnapshot, output_label: String) -> Self {
         let (audio_error_tx, audio_error_rx) = mpsc::sync_channel(8);
         Self {
             heard: AtomicU64::new(0),
+            last_output: AtomicU64::new(0),
             snapshot: Mutex::new(initial),
             node_cpu_pct: Mutex::new(BTreeMap::new()),
             seq: AtomicU64::new(initial.sequence),
@@ -1615,6 +1680,10 @@ impl EngineHandle {
         self.inner.sample_rate
     }
 
+    pub(crate) fn last_output(&self) -> OutputSource {
+        OutputSource::decode(self.inner.telemetry.last_output.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn heard(&self) -> u64 {
         self.inner.telemetry.heard.load(Ordering::Relaxed)
     }
@@ -1758,21 +1827,7 @@ fn open_cpal_sink(
         move |out: &mut [f32], _| {
             let frames = out.len() / channels.max(1);
             telemetry.note_sink_callback(frames);
-            let mut popped = 0u64;
-            // Only the device callback writes this value. The null sink never votes.
-            let previous = telemetry.heard.load(Ordering::Relaxed);
-            let mut heard = previous;
-            for frame in out.chunks_mut(channels.max(1)) {
-                if let Ok(output) = consumer.pop() {
-                    popped += 1;
-                    output.write_to(frame, &mut heard);
-                } else {
-                    frame.fill(0.0);
-                }
-            }
-            if previous != heard {
-                telemetry.heard.store(heard, Ordering::Relaxed);
-            }
+            let popped = telemetry.write_device(&mut consumer, out, channels);
             if popped < frames as u64 {
                 telemetry.note_sink_shortfall();
             }
@@ -3389,13 +3444,13 @@ impl EngineWorker {
         self.vocal_playing_flag
             .store(self.playing, Ordering::Relaxed);
 
-        let mut audition = 0;
+        let mut source = OutputSource::Idle;
         let mut mixed = 0;
         let (master_l, master_r) = if self.playing
             && self.bounce_player.enabled
             && self.bounce_player.has_clips()
         {
-            audition = (self.abx_generation << 3) | self.abx_side.playback_mask();
+            source = OutputSource::Trial(self.abx_generation, self.abx_side);
             mixed = self.bounce_player.mixed_prefix();
             let (ml, mr) = self.bounce_player.render_block(
                 sample_rate,
@@ -3419,6 +3474,7 @@ impl EngineWorker {
             self.seek_position = None;
             self.strip_peaks_l.fill(0.0);
             self.strip_peaks_r.fill(0.0);
+            source = OutputSource::Bounce(bounce.record_id);
             bounce.render_block(
                 &mut self.current_frame,
                 &mut self.playing,
@@ -3428,6 +3484,7 @@ impl EngineWorker {
                 &mut self.out_r[..n],
             )
         } else if self.executor.is_some() {
+            source = OutputSource::Live(self.telemetry.loaded_generation(), self.live.mode());
             let playing = self.playing;
             if playing && self.live.position() != Some(self.current_frame) {
                 // A seek, resume or loop start: the executor first renders the score
@@ -3599,6 +3656,7 @@ impl EngineWorker {
                     old.frame += n as u64;
                     match faded {
                         Ok(_) => {
+                            mixed = old.xfade_len.saturating_sub(old.xfade_pos);
                             let mut peak_l = 0.0_f32;
                             let mut peak_r = 0.0_f32;
                             for i in 0..n {
@@ -3685,6 +3743,7 @@ impl EngineWorker {
             (0.0, 0.0)
         };
 
+        let tag = source.tag();
         // Push stereo block into SPSC ring buffer
         let mut written = 0u64;
         for i in 0..n {
@@ -3692,7 +3751,11 @@ impl EngineWorker {
                 .producer
                 .push(OutputFrame {
                     samples: [self.out_l[i], self.out_r[i]],
-                    audition: if i < mixed { 0 } else { audition },
+                    source: if i < mixed {
+                        OutputSource::Crossfade.tag()
+                    } else {
+                        tag
+                    },
                 })
                 .is_ok()
             {

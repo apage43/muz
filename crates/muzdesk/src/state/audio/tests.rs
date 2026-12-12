@@ -383,6 +383,8 @@ fn playing_an_older_bounce_uses_its_exact_pcm_and_arms_loop_records() {
     desk.start_bounce(BounceScope::WholePiece);
     wait_for_job(&mut desk, BgJobKind::Bounce);
     let older = desk.bounce_history[0].id;
+    let stamp = desk.active_bounce_stamp().unwrap();
+    desk.document.revision += 1;
     let older_pcm = desk
         .audio_backend
         .bounce
@@ -402,7 +404,9 @@ fn playing_an_older_bounce_uses_its_exact_pcm_and_arms_loop_records() {
     assert!(!desk.transport.playing);
     wait_for_job(&mut desk, BgJobKind::Bounce);
     let active = desk.audio_backend.bounce.as_ref().unwrap();
-    assert_eq!(active.record_id, older);
+    assert_eq!(desk.active_bounce_stamp(), Some(stamp));
+    assert_ne!(stamp.revision, desk.document.revision);
+    assert_eq!(active.playback.record_id, older);
     assert_eq!(active.playback.pcm(), &older_pcm);
     assert_eq!(desk.bounce_history.len(), 2);
     assert!(desk.transport.playing);
@@ -424,7 +428,12 @@ fn playing_an_older_bounce_uses_its_exact_pcm_and_arms_loop_records() {
     assert_eq!(desk.transport.loop_span, Some(span));
     assert_eq!(desk.playhead_tick(), span.start);
     assert_eq!(
-        desk.audio_backend.bounce.as_ref().unwrap().record_id,
+        desk.audio_backend
+            .bounce
+            .as_ref()
+            .unwrap()
+            .playback
+            .record_id,
         loop_id
     );
 
@@ -437,7 +446,12 @@ fn playing_an_older_bounce_uses_its_exact_pcm_and_arms_loop_records() {
     assert_eq!(desk.playhead_tick(), span.start);
     assert_eq!(desk.telemetry.current_frame, loop_start_frame);
     assert_eq!(
-        desk.audio_backend.bounce.as_ref().unwrap().record_id,
+        desk.audio_backend
+            .bounce
+            .as_ref()
+            .unwrap()
+            .playback
+            .record_id,
         loop_id
     );
     desk.shutdown();
@@ -661,12 +675,12 @@ fn bounce_over_thirty_seconds_caches_and_mix_edits_mark_it_stale() {
 
     let mut reopened = piece.open();
     reopened.set_playback_source_mode(PlaybackSourceMode::Bounce);
-    assert!(!reopened.render_play_active);
+    assert!(reopened.active_bounce_record_id().is_none());
     assert!(reopened.active_bg_job_of_kind(&BgJobKind::Bounce).is_some());
     wait_for_job(&mut reopened, BgJobKind::Bounce);
     assert!(reopened.bounce_history[0].cached_hit);
     assert_eq!(reopened.bounce_history[0].status, BounceStatus::Ready(path));
-    assert!(reopened.render_play_active);
+    assert!(reopened.active_bounce_record_id().is_some());
     assert!(!reopened.transport.playing);
     reopened.toggle_mute(strip(&reopened, "lead"));
     assert!(reopened.bounce_mix_stale);
@@ -729,7 +743,7 @@ fn late_bounce_after_piece_switch_never_takes_transport() {
         desk.transport.playback_source_mode,
         PlaybackSourceMode::Auto
     );
-    assert!(!desk.render_play_active);
+    assert!(desk.active_bounce_record_id().is_none());
     assert!(!desk.transport.playing);
     desk.shutdown();
 }

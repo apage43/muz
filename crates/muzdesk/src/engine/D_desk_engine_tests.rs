@@ -362,7 +362,7 @@ fn D_desk_sink_credits_only_nonzero_output_under_the_current_trial() {
         let mut out = [0.0; 2];
         OutputFrame {
             samples,
-            audition: (generation << 3) | side.playback_mask(),
+            source: OutputSource::Trial(generation, side).tag(),
         }
         .write_to(&mut out[..channels], &mut heard);
         heard
@@ -372,4 +372,24 @@ fn D_desk_sink_credits_only_nonzero_output_under_the_current_trial() {
     assert_eq!(emit(1, AbxSide::A, [0.0, 0.25], 2), 9);
     assert_eq!(emit(1, AbxSide::X, [0.25; 2], 2), 13);
     assert_eq!(emit(2, AbxSide::B, [0.25; 2], 2), 18);
+}
+
+#[test]
+fn D_desk_output_identity_survives_the_ring_without_granting_hearing_credit() {
+    let mut heard = 0;
+    for source in [
+        OutputSource::Idle,
+        OutputSource::Live(9, SeekMode::PreRoll),
+        OutputSource::Live(10, SeekMode::Exact),
+        OutputSource::Bounce(77),
+        OutputSource::Crossfade,
+    ] {
+        let frame = OutputFrame {
+            samples: [0.25; 2],
+            source: source.tag(),
+        };
+        frame.write_to(&mut [0.0; 2], &mut heard);
+        assert_eq!(OutputSource::decode(frame.source), source);
+        assert_eq!(heard, 0);
+    }
 }

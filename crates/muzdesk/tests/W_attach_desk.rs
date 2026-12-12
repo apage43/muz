@@ -257,7 +257,7 @@ fn desk_starts_the_daemon_and_renders_the_saved_piece_there() -> Result<()> {
     st.start_render_and_play();
     wait_for_job(&mut st)?;
     ensure!(st.error_banner.is_none(), "{:?}", st.error_banner);
-    ensure!(st.render_play_active, "{}", st.last_status);
+    ensure!(st.active_bounce_record_id().is_some(), "{}", st.last_status);
     ensure!(project.jobs() == 1, "jobs: {}", project.jobs());
 
     // So does a freeze, of one stem.
@@ -338,7 +338,7 @@ fn desk_survives_a_crashing_render_worker() -> Result<()> {
     ensure!(banner.contains("worker.crashed"), "{banner}");
     ensure!(banner.contains("SIGABRT"), "{banner}");
     ensure!(banner.contains("simulated plugin crash"), "{banner}");
-    ensure!(!st.render_play_active);
+    ensure!(st.active_bounce_record_id().is_none());
 
     // The daemon carries on: the next render works.
     fs::remove_file(project.root.join("crash.flag"))?;
@@ -346,7 +346,7 @@ fn desk_survives_a_crashing_render_worker() -> Result<()> {
     st.start_render_and_play();
     wait_for_job(&mut st)?;
     ensure!(st.error_banner.is_none(), "{:?}", st.error_banner);
-    ensure!(st.render_play_active);
+    ensure!(st.active_bounce_record_id().is_some());
     ensure!(project.jobs() == 2, "jobs: {}", project.jobs());
     Ok(())
 }

@@ -777,14 +777,14 @@ pub fn flow_dock_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .child(
                     compact_toggle(
                         "flow-render-play",
-                        if s.render_play_active {
+                        if s.active_bounce_record_id().is_some() {
                             if tight { "Live" } else { "Back to live" }
                         } else if tight {
                             "Render"
                         } else {
                             "Render & Play"
                         },
-                        s.render_play_active,
+                        s.active_bounce_record_id().is_some(),
                         "Render the piece in the background for glitch-free audition playback",
                     )
                     .px(if tight { 6.0 } else { 9.0 })

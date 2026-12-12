@@ -224,6 +224,21 @@ impl AbxState {
     pub(super) fn staged(&self) -> bool {
         self.key().is_some_and(|k| k.request.is_none())
     }
+    pub(crate) fn pair_summary(&self) -> Option<String> {
+        let key = self.key()?;
+        let state = if self.rendering() {
+            "Loading"
+        } else if self.compare_active {
+            "Active"
+        } else {
+            "Ready"
+        };
+        Some(format!(
+            "{state} pair {} · A {} · B {}",
+            key.generation, key.ids[0], key.ids[1]
+        ))
+    }
+
     pub fn heard_x(&self) -> bool {
         self.heard & AbxSide::X.playback_mask() != 0
     }

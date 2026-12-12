@@ -33,6 +33,8 @@ pub struct BounceRecord {
     pub target: Option<PathBuf>,
     pub scope: BounceScope,
     pub source_generation: u64,
+    pub revision: u64,
+    pub pending: usize,
     pub status: BounceStatus,
     pub duration_secs: f64,
     pub cached_hit: bool,
@@ -52,7 +54,7 @@ pub(crate) struct BounceArtifact {
 
 #[derive(Clone, Debug)]
 pub(super) struct ActiveBounce {
-    pub(super) record_id: u64,
+    stamp: BounceStamp,
     pub(super) playback: BouncePlayback,
     scope: BounceScope,
     pub(super) audible_tracks: BTreeSet<String>,
@@ -121,11 +123,18 @@ impl DeskState {
             .map(BounceScope::Loop)
     }
 
+    pub(crate) fn active_bounce_stamp(&self) -> Option<BounceStamp> {
+        self.audio_backend
+            .bounce
+            .as_ref()
+            .map(|active| active.stamp)
+    }
+
     pub fn active_bounce_record_id(&self) -> Option<u64> {
         self.audio_backend
             .bounce
             .as_ref()
-            .map(|active| active.record_id)
+            .map(|active| active.stamp.id)
     }
 
     pub fn loading_bounce_record_id(&self) -> Option<u64> {
@@ -155,7 +164,7 @@ impl DeskState {
         self.transport.playback_source_mode = PlaybackSourceMode::Bounce;
         self.dismiss_bounce_prompt();
         if let Some(active) = &mut self.audio_backend.bounce
-            && active.record_id == record_id
+            && active.stamp.id == record_id
         {
             active.selected_from_history = true;
             self.cancel_bg_job_kind(&BgJobKind::Bounce);
@@ -291,6 +300,8 @@ impl DeskState {
                 target: job.stamp.target.clone(),
                 scope,
                 source_generation: job.stamp.source_generation,
+                revision,
+                pending: self.edits.changes.len(),
                 status: BounceStatus::Rendering(0.0),
                 duration_secs: 0.0,
                 cached_hit: false,
@@ -437,10 +448,9 @@ impl DeskState {
         audio: CachedAudio,
         selected_from_history: bool,
     ) {
-        let playback =
+        let mut playback =
             BouncePlayback::new(audio.start_frame, audio.pcm, artifact.rate, &artifact.spine);
-        self.render_play_active = true;
-        self.render_play_revision = Some(self.document.revision);
+        playback.record_id = record.id;
         self.bounce_mix_stale = record.target != self.document.compile_target_path
             || record.source_generation != self.document.source_generation
             || artifact.workspace_key != self.audible_workspace_key()
@@ -449,7 +459,12 @@ impl DeskState {
                 .signature()
                 != artifact.mix_signature;
         self.audio_backend.bounce = Some(ActiveBounce {
-            record_id: record.id,
+            stamp: BounceStamp {
+                id: record.id,
+                source: record.source_generation,
+                revision: record.revision,
+                pending: record.pending,
+            },
             playback,
             scope: record.scope,
             audible_tracks: artifact.audible_tracks.clone(),
@@ -475,8 +490,6 @@ impl DeskState {
         {
             engine.send(EngineCmd::SetCachedBounce(None));
         }
-        self.render_play_active = false;
-        self.render_play_revision = None;
         self.bounce_mix_stale = false;
     }
 
@@ -546,7 +559,7 @@ impl DeskState {
     ) -> bool {
         if !self.transport.playing
             || !was_playing
-            || self.render_play_active
+            || self.active_bounce_record_id().is_some()
             || self.abx.compare_active
         {
             self.audio_backend.underruns_since = Some(now);
@@ -563,7 +576,7 @@ impl DeskState {
     }
 
     pub(in crate::state) fn toggle_cached_render_play(&mut self) {
-        if self.render_play_active {
+        if self.active_bounce_record_id().is_some() {
             self.return_to_live_playback();
         } else if self
             .bg_jobs
