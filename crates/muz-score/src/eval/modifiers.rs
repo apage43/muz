@@ -138,10 +138,17 @@ impl super::PatternVal {
         }
         self.notes
             .iter()
-            .map(|n| super::PatternNote {
-                source: None,
-                scope: n.scope.map(|s| s + base).or(wrap),
-                ..n.clone()
+            .map(|n| {
+                let mut nested = n.clone();
+                // Keep the original note for navigation. A composed note
+                // still reports performance errors at its placement.
+                if let Some(loc) = nested.source.take()
+                    && nested.calls.0.is_empty()
+                {
+                    nested.calls.0.push(loc);
+                }
+                nested.scope = n.scope.map(|s| s + base).or(wrap);
+                nested
             })
             .collect()
     }

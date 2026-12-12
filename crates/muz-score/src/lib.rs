@@ -21,9 +21,9 @@ mod topology;
 
 pub use binding::{BindIssue, PartRole};
 pub use compiler::{
-    CompiledPart, CompiledParts, CompiledWorkspace, LoadReport, LoadedSource, PartOrigin,
-    SourceFiles, SourceRole, SourceSnapshot, compile_source_str, compile_target,
-    resolve_source_import, target_source_files,
+    CompiledPart, CompiledParts, CompiledWorkspace, DeclarationKind, LoadReport, LoadedSource,
+    PartOrigin, SourceDeclaration, SourceFiles, SourceRole, SourceSnapshot, compile_source_str,
+    compile_target, resolve_source_import, target_source_files,
 };
 pub use lens::{
     LensEditError, LensPutResult, OverrideWindow, apply_change_to_source,
@@ -2565,6 +2565,7 @@ automate vox.synth_alias.Bright in verse [bars 1..2]: 0.2 -> 0.8 smooth
         use crate::eval::{PatternNote, PatternVal, extract_part_lyrics};
         use muz_types::CANONICAL_PPQ;
         let mk = |at: i64, lyric: &str, slur: bool, ks: Option<u8>| PatternNote {
+            calls: Default::default(),
             source: None,
             at_ticks: at * CANONICAL_PPQ,
             dur_ticks: CANONICAL_PPQ,

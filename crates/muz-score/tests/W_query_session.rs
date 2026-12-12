@@ -514,3 +514,35 @@ fn a_transitive_signal_helper_edit_refreshes_patch_instances_and_definition_span
         assert_eq!(device, &patch.program);
     }
 }
+
+#[test]
+fn W_query_session_pattern_callers_keep_the_definition_and_rebase_after_edits() {
+    let mut session = CompileSession::new();
+    for text in [
+        PIECE.to_owned(),
+        format!(
+            "// header\n{}",
+            PIECE.replace("up_oct(riff", "up_oct(  riff")
+        ),
+    ] {
+        let warm = session.compile_source_str("probe.mz", &text).unwrap();
+        let perf = &warm.parts.get("pad").unwrap().performance;
+        assert_eq!(perf.tone_calls.len(), 4);
+        for calls in perf.tone_calls.values() {
+            let snippets: Vec<_> = calls
+                .iter()
+                .map(|loc| &text[loc.span.start as usize..loc.span.end as usize])
+                .collect();
+            assert!(
+                matches!(snippets[0], "c4" | "e4" | "g4" | "c5"),
+                "{snippets:?}"
+            );
+            assert_eq!(snippets[1], "riff(1)");
+            assert!(snippets.last().unwrap().starts_with("up_oct("));
+        }
+        assert_eq!(
+            warm.parts,
+            compile_source_str("probe.mz", &text).unwrap().parts
+        );
+    }
+}

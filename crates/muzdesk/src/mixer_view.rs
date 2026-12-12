@@ -645,8 +645,20 @@ fn channel_strip_card(
                 .justify_center()
                 .gap(5.0)
                 .child(fader_bar)
-                .child(meter_l_el)
-                .child(meter_r_el),
+                .child(
+                    row()
+                        .key(format!("mix-meter-{idx}"))
+                        .gap(5.0)
+                        .cursor(Cursor::Pointer)
+                        .help("Trace the sounding notes or open the strip declaration")
+                        .on_press_tx(move |st: &mut DeskState, tx: &mut Tx| {
+                            if generation == st.document.source_generation {
+                                st.jump_to_meter(idx, tx);
+                            }
+                        })
+                        .child(meter_l_el)
+                        .child(meter_r_el),
+                ),
         )
         .child(
             col()

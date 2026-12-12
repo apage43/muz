@@ -51,6 +51,16 @@ mz desk <piece_dir> --silent --check-render /tmp/desk_check.png
 ### Live Engine, Telemetry, & Plugin Isolation Scope
 
 - **Offline vs. live plugin hosting:** On start, `mz desk` attaches to the project's `mz-daemon`, spawning one if none is running (`$MZ_DAEMON`, sibling `mz-daemon`, or `mz-daemon` on `PATH`; `--no-daemon` keeps renders in-process). Offline renders of the saved piece (`Freeze`, `Render & Play`, and the A side of A/B) run in supervised `mz-daemon` workers, so a crashing plugin ends only the worker. Renders of unsaved edits (including the B side of A/B) and the live real-time playback engine run inside the desk process: external CLAP/VST3 plugins hosted during live playback can crash the desk process (known limitation). To recover from a stuck or incompatible-build daemon without leaving the desk, the status bar's `Restart daemon` control force-stops whatever daemon listens on the socket (cancelling active daemon jobs, including other clients'), starts a fresh `mz-daemon` for the open project, and reattaches on a background thread (showing `Restarting daemon…` while in progress; offline renders fall back to in-process until reattached, and the status line updates to `Started mz-daemon (pid N); ...` or the failure on completion).
+### Find the line behind a sound
+
+Hold Ctrl (Command on macOS) and click a note in an Arrangement track. **Source** opens at the expression that wrote it. Use **Next**, **Prev** or `G` to follow the calls that returned the pattern, the modifiers applied to it, its placement or override, and the track binding. The numbers beside each step give the line and column. For a chord, step through the notes at that time.
+
+Click a Mix meter to trace the performed notes at the playhead. A rest or a bus takes you to the strip declaration. These links describe the installed score. An older bounce or an external listening candidate can differ from it. Press `G` outside a trace to open the selected track or device. Click a track declaration in Source to select it in the other views.
+
+Click a diagnostic to open its location. A diagnostic from a failed load can open a read-only preview. Opening a preview leaves the last working score, comparison and pending renders in place.
+
+### Check the playback source
+
 Open **Engine** to check what reached the output. **Source** counts score installs in this session. **Rev** counts edits applied in the collaboration store. Saving a file can advance Source without advancing Rev. **Pending** counts edits still waiting to be applied. Check Review for any that failed to audition.
 
 **Last output** follows frames consumed by the device callback. A live graph has its own generation number and seek mode. While a new graph loads or a buffered block finishes, you can still see the previous generation. A crossfade gets its own label. In silent mode Desk makes no claim about device playback.

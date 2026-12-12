@@ -18,6 +18,7 @@ mod document;
 mod transport;
 pub use document::{DeskDocument, PendingEdits};
 pub use transport::DeskTransport;
+mod navigation;
 mod selection;
 use crate::audio_cache::CachedAudio;
 pub(crate) use audio::OfflineMix;
@@ -1526,6 +1527,7 @@ pub struct ShellView {
     pub source_tab: SourceTab,
     pub source_follow_playhead: bool,
     pub source_file_path: Option<PathBuf>,
+    pub(crate) trail: navigation::SourceTrail,
     pub source_focus_line: Option<usize>,
     pub collapsed_source_groups: BTreeSet<String>,
 }
@@ -2116,6 +2118,7 @@ impl DeskState {
                 source_tab: SourceTab::Source,
                 source_follow_playhead: false,
                 source_file_path: default_source,
+                trail: Default::default(),
                 source_focus_line: None,
                 collapsed_source_groups,
             },
@@ -3657,6 +3660,8 @@ impl DeskState {
         self.active_control = None;
         self.hovered_flow_node = None;
         self.inspector_expanded_all.clear();
+        self.shell.trail = Default::default();
+        self.shell.source_focus_line = None;
         self.document.install(ws, topo, local_spine);
         for (track, strip) in self.document.topology.tracks.iter_mut().zip(&new_strips) {
             track.solo = strip.solo;
@@ -6286,6 +6291,11 @@ impl DeskState {
     }
 
     pub fn active_source_entry(&self) -> Option<(&PathBuf, &std::sync::Arc<str>)> {
+        if let Some((p, src)) = &self.shell.trail.preview
+            && self.shell.source_file_path.as_ref() == Some(p)
+        {
+            return Some((p, src));
+        }
         if let Some(p) = &self.shell.source_file_path
             && let Some(src) = self.document.workspace.source.files.get(p)
         {
@@ -6422,95 +6432,8 @@ impl DeskState {
         format!("{display}:{line}")
     }
 
-    /// Open `Stage::Source` at the file and line of `self.compile_diagnostics[diag_idx]`,
-    /// scroll to center that line, and close the Diagnostics popover.
-    pub fn jump_to_diagnostic(&mut self, diag_idx: usize, tx: &mut Tx) {
-        let Some(diag) = self.compile_diagnostics.get(diag_idx).cloned() else {
-            return;
-        };
-        let (line_1based, _) = self.diagnostic_line_col(&diag);
-        let line_0based = line_1based.saturating_sub(1);
-        if let Some(path) = self.resolve_diagnostic_source_path(&diag.file) {
-            if !self.document.workspace.source.files.contains_key(&path)
-                && let Ok(text) = std::fs::read_to_string(&path)
-            {
-                self.document.workspace.set_source(path.clone(), text);
-                self.cancel_bg_job_kind(&BgJobKind::Gates);
-                self.cancel_bg_job_kind(&BgJobKind::Bounce);
-                self.gates_stale = true;
-                if self.abx.key().is_some() {
-                    self.discard_trial();
-                }
-                self.document.source_generation = self.document.source_generation.wrapping_add(1);
-            }
-            self.shell.source_file_path = Some(path);
-        }
-        self.shell.source_focus_line = Some(line_0based);
-        self.shell.stage = Stage::Source;
-        self.shell.source_tab = SourceTab::Source;
-        self.shell.show_diagnostics_popover = false;
-        self.set_status(format!(
-            "Opened {} ({})",
-            self.diagnostic_location_label(&diag),
-            diag.code.as_str()
-        ));
-        self.sync_live_bindings();
-        crate::source_view::reveal_source_line(tx, line_0based);
-    }
-
-    /// Open `Stage::Source` at the source location of `self.gates_report.metrics[metric_idx]`,
-    /// scroll to center that line, and close the Diagnostics & Gates popover.
-    pub fn jump_to_gate_metric(&mut self, metric_idx: usize, tx: &mut Tx) {
-        let Some(metric) = self
-            .gates_report
-            .as_ref()
-            .and_then(|r| r.metrics.get(metric_idx))
-            .cloned()
-        else {
-            return;
-        };
-        let Some(raw_file) = metric.source_file.as_ref() else {
-            return;
-        };
-        let line_1based = metric.source_line.unwrap_or(1).max(1);
-        let line_0based = line_1based.saturating_sub(1);
-        let resolved = if self.document.workspace.source.files.contains_key(raw_file) {
-            Some(raw_file.clone())
-        } else {
-            self.resolve_diagnostic_source_path(&raw_file.to_string_lossy())
-        };
-        let display_name = resolved
-            .as_deref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .or_else(|| raw_file.file_name().and_then(|n| n.to_str()))
-            .unwrap_or("source")
-            .to_owned();
-        if let Some(path) = resolved {
-            if !self.document.workspace.source.files.contains_key(&path)
-                && let Ok(text) = std::fs::read_to_string(&path)
-            {
-                self.document.workspace.set_source(path.clone(), text);
-                if self.abx.key().is_some() {
-                    self.discard_trial();
-                }
-                self.document.source_generation = self.document.source_generation.wrapping_add(1);
-            }
-            self.shell.source_file_path = Some(path);
-        }
-        self.shell.source_focus_line = Some(line_0based);
-        self.shell.stage = Stage::Source;
-        self.shell.source_tab = SourceTab::Source;
-        self.shell.show_diagnostics_popover = false;
-        self.set_status(format!(
-            "Opened gate {} ({display_name}:{line_1based})",
-            metric.id
-        ));
-        self.sync_live_bindings();
-        crate::source_view::reveal_source_line(tx, line_0based);
-    }
-
     pub fn select_source_file(&mut self, path: PathBuf) {
+        self.shell.trail = Default::default();
         self.shell.source_file_path = Some(path);
         self.shell.source_focus_line = None;
     }
@@ -6523,60 +6446,6 @@ impl DeskState {
                 .collapsed_source_groups
                 .insert(group_id.to_owned());
         }
-    }
-
-    /// Jump straight to `track <id>`, `bus <id>`, `patch <id>`, or `part <id>` declaration
-    /// in Source stage (`G` or `↗ Source`), preferring piece files first and matching exact
-    /// identifier word boundaries, and scroll the code viewport to centre that line.
-    pub fn jump_to_source_for_id(&mut self, needle_id: &str, tx: &mut Tx) {
-        let matches_decl = |line: &str| -> bool {
-            let t = line.trim_start();
-            for kw in ["track", "bus", "patch", "part"] {
-                if let Some(rest) = t.strip_prefix(kw)
-                    && rest.starts_with(char::is_whitespace)
-                {
-                    let ident = rest.trim_start();
-                    if let Some(after) = ident.strip_prefix(needle_id) {
-                        let boundary = after.is_empty()
-                            || !after
-                                .chars()
-                                .next()
-                                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-                        if boundary {
-                            return true;
-                        }
-                    }
-                }
-            }
-            false
-        };
-
-        // Search piece files first (in tree order: This piece -> Project modules -> std -> packs)
-        let ordered_paths: Vec<PathBuf> = self
-            .source_tree_groups()
-            .into_iter()
-            .flat_map(|g| g.files.into_iter().map(|f| f.path))
-            .collect();
-
-        for path in &ordered_paths {
-            if let Some(src) = self.document.workspace.source.files.get(path) {
-                for (li, line) in src.lines().enumerate() {
-                    if matches_decl(line) {
-                        self.shell.source_file_path = Some(path.clone());
-                        self.shell.source_focus_line = Some(li);
-                        self.shell.stage = Stage::Source;
-                        self.shell.source_tab = SourceTab::Source;
-                        self.set_status(format!("Opened source for {needle_id} (line {})", li + 1));
-                        self.sync_live_bindings();
-                        crate::source_view::reveal_source_line(tx, li);
-                        return;
-                    }
-                }
-            }
-        }
-        self.shell.stage = Stage::Source;
-        self.shell.source_tab = SourceTab::Source;
-        self.sync_live_bindings();
     }
 
     /// Return the active sounding provenance line (when playing) or active section's

@@ -476,9 +476,24 @@ fn parse_meta_record(
     Ok(out)
 }
 
+/// Like NotationSource, call sites describe the writing, not the music.
+/// Comparing them would invalidate the meter layout of an otherwise
+/// untouched drum pattern just because it passed through a function.
+#[derive(Clone, Debug, Default)]
+pub struct CallSites(pub(crate) Vec<muz_types::SourceLocation>);
+
+impl PartialEq for CallSites {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatternNote {
     pub source: Option<muz_types::SourceLocation>,
+    /// Inner expression followed by calls returning this note. A direct
+    /// written note needs only its source until it enters a pattern call.
+    pub calls: CallSites,
     pub at_ticks: i64,
     pub dur_ticks: i64,
     pub pitch: PitchSpec,
@@ -506,6 +521,25 @@ pub struct PatternNote {
 }
 
 impl PatternNote {
+    fn record_call(&mut self, file: &str, span: ByteSpan) {
+        if self.calls.0.is_empty()
+            && let Some(source) = &self.source
+        {
+            self.calls.0.push(source.clone());
+        }
+        if self
+            .calls
+            .0
+            .last()
+            .is_none_or(|loc| loc.file != file || loc.span != span)
+        {
+            self.calls.0.push(muz_types::SourceLocation {
+                file: file.to_owned(),
+                span,
+            });
+        }
+    }
+
     /// The note's pitch as a MIDI note number. Before placement a `^n` degree
     /// note has no chord, so it is read as a step of `key`, the piece's key
     /// (C major when the piece declares none): `^3` in A minor is C.
@@ -689,6 +723,7 @@ impl PatternNote {
         key: Option<muz_types::KeySignature>,
     ) -> Result<Self, EvalErrorKind> {
         let mut out = fallback.cloned().unwrap_or(Self {
+            calls: Default::default(),
             source: None,
             at_ticks: 0,
             dur_ticks: CANONICAL_PPQ,
@@ -2521,7 +2556,12 @@ impl Evaluator {
                 if tracked {
                     self.entry_call_sites.push(expr.span);
                 }
-                let result = self.eval_call(callee, args, locals);
+                let mut result = self.eval_call(callee, args, locals);
+                if let Ok(Value::Pattern(pattern)) = &mut result {
+                    for note in &mut Rc::make_mut(pattern).notes {
+                        note.record_call(&self.current_module, expr.span);
+                    }
+                }
                 if tracked {
                     self.entry_call_sites.pop();
                 }
@@ -5248,6 +5288,7 @@ impl Evaluator {
                 let vg = self.alloc_group();
                 return Ok(Value::pattern(PatternVal {
                     notes: vec![PatternNote {
+                        calls: Default::default(),
                         source: None,
                         at_ticks: 0,
                         dur_ticks,
@@ -5301,6 +5342,7 @@ impl Evaluator {
                 let notes = pitches
                     .into_iter()
                     .map(|p| PatternNote {
+                        calls: Default::default(),
                         source: None,
                         at_ticks: 0,
                         dur_ticks,
@@ -5465,6 +5507,7 @@ impl Evaluator {
                                 tags.push(GHOST_TAG.to_owned());
                             }
                             notes.push(PatternNote {
+                                calls: Default::default(),
                                 source: None,
                                 at_ticks: cell.start.0,
                                 dur_ticks: cell.end.0 - cell.start.0,
@@ -7793,6 +7836,7 @@ impl Evaluator {
                                 if let Value::Pattern(p) = val {
                                     let base_vg = self.alloc_group();
                                     for mut n in p.notes_scoped_into(&mut scopes, None) {
+                                        n.record_call(&self.current_module, expr.span);
                                         n.at_ticks += cursor;
                                         n.voicing_group = base_vg.wrapping_add(n.voicing_group);
                                         notes.push(n);
@@ -7808,6 +7852,7 @@ impl Evaluator {
                                     let vg = self.alloc_group();
                                     for m in pitches {
                                         notes.push(PatternNote {
+                                            calls: Default::default(),
                                             source: Some(muz_types::SourceLocation {
                                                 file: self.current_module.clone(),
                                                 span: expr.span,
@@ -8067,6 +8112,11 @@ impl Evaluator {
             }));
             offset += read.span_ticks;
         }
+        // Reading the same drum steps in a new meter changes their ticks
+        // but retains their order, including flams and repeated steps.
+        for (hit, written) in notes.iter_mut().zip(&pat.notes) {
+            hit.calls.clone_from(&written.calls);
+        }
         Relayout::Relaid {
             pattern: PatternVal {
                 notes,
@@ -8179,6 +8229,7 @@ impl Evaluator {
                                     tags.push(GHOST_TAG.to_owned());
                                 }
                                 PatternNote {
+                                    calls: Default::default(),
                                     source: Some(muz_types::SourceLocation {
                                         file: file.clone(),
                                         span,
@@ -8649,6 +8700,7 @@ impl Evaluator {
         let file = self.current_module.clone();
         let note =
             |pitch: PitchSpec, at: i64, dur: i64, vg: u64, ann: &EvalNoteAnn, span| PatternNote {
+                calls: Default::default(),
                 source: Some(muz_types::SourceLocation {
                     file: file.clone(),
                     span,

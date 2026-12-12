@@ -1947,8 +1947,12 @@ fn lane_timeline_body(
             let g = st.timeline_geometry_for(0.0, timeline_w);
             match d.phase {
                 Phase::Down => {
-                    st.select_track(primary_ti);
                     let t = g.x_to_tick(d.x);
+                    if !is_group && (tx.mods().ctrl || tx.mods().cmd) {
+                        st.jump_to_tone(primary_ti, t, false, tx);
+                        return;
+                    }
+                    st.select_track(primary_ti);
                     st.seek_to_tick(t);
                 }
                 Phase::Move => {

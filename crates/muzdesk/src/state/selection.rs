@@ -55,6 +55,7 @@ impl DeskState {
         if track >= self.document.topology.tracks.len() || self.selection.track == track {
             return false;
         }
+        self.shell.trail = Default::default();
         self.selection.track = track;
         self.selection.device = None;
         if matches!(
@@ -82,7 +83,7 @@ impl DeskState {
         self.sync_keyboard_to_playhead();
     }
 
-    fn select_device(&mut self, nid: NodeId) {
+    pub(super) fn select_device(&mut self, nid: NodeId) {
         if let Some(track) = self
             .strips
             .iter()

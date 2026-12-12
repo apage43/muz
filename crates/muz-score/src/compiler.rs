@@ -1,6 +1,8 @@
 //! Spine-first workspace loader and Layer `S` (`FormSpine`, `PartScore`, `SessionTopology`) compiler
 //! backed by the pure functional `.mz` evaluator and qualified module loader.
 
+mod declarations;
+pub use declarations::{DeclarationKind, SourceDeclaration};
 mod loading;
 mod membership;
 mod pipeline;
@@ -149,6 +151,7 @@ pub struct SourceSnapshot {
     pub target_path: PathBuf,
     pub loaded_files: Vec<PathBuf>,
     pub files: SourceFiles,
+    pub declarations: BTreeMap<PathBuf, Vec<SourceDeclaration>>,
     pub membership: std::sync::Arc<LoadReport>,
     import_map: BTreeMap<(PathBuf, String), PathBuf>,
     context: LoadContext,
@@ -175,9 +178,9 @@ impl CompiledWorkspace {
     /// Replace an editor buffer without mutating any published snapshot.
     /// Call `CompileSession::compile_snapshot` to evaluate the new text.
     pub fn set_source(&mut self, path: PathBuf, text: String) {
-        std::sync::Arc::make_mut(&mut self.source)
-            .files
-            .insert(path, text.into());
+        let source = std::sync::Arc::make_mut(&mut self.source);
+        source.declarations.remove(&path);
+        source.files.insert(path, text.into());
     }
 
     /// Returns the active section-scoped voice mode & vocal synthesis options for
@@ -947,6 +950,7 @@ fn lower_part_decl(
                         ringing: rings,
                         tone_scopes,
                         tone_sources,
+                        tone_calls,
                         ..
                     } = placed;
                     let events: Vec<ScoreEvent> = events
@@ -967,6 +971,7 @@ fn lower_part_decl(
                     );
                     perf_entry.push_source(mod_key, p.name.span, &events);
                     perf_entry.tone_sources.extend(tone_sources);
+                    perf_entry.tone_calls.extend(tone_calls);
                     entry.events.extend(events);
                     perf_entry.tone_meta.extend(metas);
                     perf_entry.gestures.extend(gestures.iter().cloned());
@@ -1150,6 +1155,7 @@ fn lower_part_decl(
         );
         perf_entry.push_source(mod_key, p.name.span, &events);
         perf_entry.tone_sources.extend(lowered.perf.tone_sources);
+        perf_entry.tone_calls.extend(lowered.perf.tone_calls);
         entry.events.extend(events);
         entry.syllables.extend(
             lowered
@@ -1324,6 +1330,7 @@ fn apply_override(
     );
     perf_entry.push_source(mod_key, ov.part.span, &lowered.events);
     perf_entry.tone_sources.extend(lowered.perf.tone_sources);
+    perf_entry.tone_calls.extend(lowered.perf.tone_calls);
     entry.events.extend(lowered.events);
     perf_entry.tone_meta.extend(lowered.perf.tone_meta);
     perf_entry.gestures.extend(lowered.perf.gestures);
@@ -3704,6 +3711,7 @@ fn lower_part_body(
         events.extend(placed.events);
         perf.tone_meta.extend(placed.metas);
         perf.tone_sources.extend(placed.tone_sources);
+        perf.tone_calls.extend(placed.tone_calls);
         perf.gestures.extend(placed.gestures);
         // Each block's scopes (from spliced patterns) join the body's.
         let base = scopes.len() as u32;

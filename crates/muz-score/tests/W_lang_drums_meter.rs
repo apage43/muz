@@ -48,6 +48,9 @@ fn the_value_matches_the_same_lanes_written_in_the_part() {
         "{HEAD}part k in b {{ drums {{ | kick: x . . x . . . | * 2 }} }}\n"
     ));
     assert_eq!(hits(&value, "k"), hits(&block, "k"));
+    let perf = &value.parts["k"].performance;
+    assert_eq!(perf.tone_calls.len(), 4);
+    assert!(perf.tone_calls.values().all(|sites| sites.len() == 2));
 }
 
 #[test]

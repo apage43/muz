@@ -826,6 +826,9 @@ pub struct PartPerformanceData {
     pub sources: Vec<NoteSource>,
     #[serde(default)]
     pub tone_sources: BTreeMap<DefId, muz_types::SourceLocation>,
+    /// Expression and ordered call sites of composed patterns.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tone_calls: BTreeMap<DefId, Vec<muz_types::SourceLocation>>,
 }
 
 fn event_tones(events: &[crate::ScoreEvent]) -> BTreeSet<DefId> {

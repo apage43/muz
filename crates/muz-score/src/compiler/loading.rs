@@ -763,12 +763,20 @@ impl LoadedTarget {
         }
     }
 
-    pub(super) fn snapshot(&self, membership: LoadReport) -> SourceSnapshot {
+    pub(super) fn snapshot(
+        &self,
+        membership: LoadReport,
+        analyses: &[(PathBuf, &ModuleAnalysis)],
+    ) -> SourceSnapshot {
         SourceSnapshot {
             root_dir: self.root_dir.clone(),
             target_path: self.target_path.clone(),
             loaded_files: self.loaded_files.clone(),
             files: self.sources.clone(),
+            declarations: analyses
+                .iter()
+                .map(|(file, module)| (file.clone(), SourceDeclaration::collect(&module.ast)))
+                .collect(),
             context: self.context.clone(),
             import_map: self.import_map.clone(),
             membership: std::sync::Arc::new(membership),

@@ -31,6 +31,7 @@ pub(super) struct TrackProvenance {
 
 #[derive(Clone, Debug)]
 pub(super) struct SourceNote {
+    tone: muz_types::DefId,
     start: f64,
     end: f64,
     pub(super) location: ActiveSourceLocation,
@@ -162,6 +163,7 @@ pub(super) fn provenance_index(plan: &muz_perform::PerformancePlan<'_>) -> Vec<T
                         .or_else(|| declarations.get(&tone.tone_id).cloned())
                         .or_else(|| fallback(tone.tick_span.start))?;
                     Some(SourceNote {
+                        tone: tone.tone_id,
                         start,
                         end,
                         location,
@@ -181,6 +183,25 @@ pub(super) fn provenance_index(plan: &muz_perform::PerformancePlan<'_>) -> Vec<T
 }
 
 impl DeskState {
+    pub(in crate::state) fn sounding_tones(
+        &self,
+        index: usize,
+        tick: ScoreTick,
+    ) -> Vec<muz_types::DefId> {
+        let now = self.document.topology.spine.ticks_to_seconds(tick).0;
+        let Some(track) = self.audio_backend.source.provenance.get(index) else {
+            return Vec::new();
+        };
+        let end = track.notes.partition_point(|n| n.start <= now);
+        track.notes[..end]
+            .iter()
+            .rev()
+            .take_while(|n| n.max_end > now)
+            .filter(|n| n.end > now)
+            .map(|n| n.tone)
+            .collect()
+    }
+
     pub fn active_source_locations(&self, tick: ScoreTick) -> Vec<ActiveSourceLocation> {
         let now = self.document.topology.spine.ticks_to_seconds(tick).0;
         let audible = self.track_audibilities();

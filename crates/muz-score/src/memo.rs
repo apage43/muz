@@ -333,6 +333,16 @@ impl MemoBody {
                     }
                 }
             }
+            for loc in out.perf.tone_calls.values_mut().flatten().chain(
+                out.pattern
+                    .notes
+                    .iter_mut()
+                    .flat_map(|note| &mut note.calls.0),
+            ) {
+                if loc.file == file {
+                    rebase(&mut loc.span);
+                }
+            }
             for note in &mut out.pattern.notes {
                 if let Some(source) = &mut note.source
                     && source.file == file
@@ -539,6 +549,7 @@ impl InertWalk {
                 self.expr(rhs, flows);
             }
             ExprKind::Call { callee, args } => {
+                self.note_spans.push(e.span);
                 if flows {
                     self.inert = false;
                 }

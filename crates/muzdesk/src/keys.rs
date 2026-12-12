@@ -17,7 +17,7 @@
 use crate::library_tree::{
     LIBRARY_FILTER_KEY, LIBRARY_TREE_KEY, TreeActivate, open_library_target, row_key_for_path,
 };
-use crate::state::{AbxSide, DeskState, Dock, FlowDrill, FlowMode};
+use crate::state::{AbxSide, DeskState, Dock, FlowDrill, FlowMode, Stage};
 use muz_kb::handle_code;
 use rune::{Key, KeyEvent, PhysicalKeyCode as Code, Tx};
 
@@ -51,7 +51,7 @@ pub const SHORTCUT_ENTRIES: &[(&str, &str)] = &[
         "1 / 2..6 / K / Shift+K",
         "Listen / panels / toggle Keys (Shift+K when armed)",
     ),
-    ("G", "Jump to selected track in Source"),
+    ("G", "Go to source or next origin"),
     ("↑ / ↓ / ← / → / Enter", "Navigate focused Library tree"),
     ("Shift + drag", "Fine drag on faders, pans, and knobs"),
     (
@@ -528,8 +528,21 @@ pub fn on_key(s: &mut DeskState, e: &KeyEvent, tx: &mut Tx) -> bool {
             }
             "g" | "G" => {
                 if !repeat {
-                    let id = s.selected_track_name().to_owned();
-                    s.jump_to_source_for_id(&id, tx);
+                    if s.shell.stage == Stage::Source && s.shell.trail.multiple() {
+                        s.step_origin(1, tx);
+                    } else {
+                        let id = s
+                            .selection
+                            .device
+                            .and_then(|node| {
+                                s.strips.iter().find(|strip| {
+                                    strip.node_id == node || strip.chain_nodes.contains(&node)
+                                })
+                            })
+                            .map(|strip| strip.id.clone())
+                            .unwrap_or_else(|| s.selected_track_name().to_owned());
+                        s.jump_to_source_for_id(&id, tx);
+                    }
                 }
                 true
             }

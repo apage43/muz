@@ -356,7 +356,13 @@ pub fn source_stage_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
     let pad = 8.0_f32;
     let header_h = 30.0_f32;
     let inner_w = (w - pad * 2.0).max(160.0);
-    let body_h = (main_h - pad * 2.0 - header_h - 6.0).max(60.0);
+    let trail = s
+        .shell
+        .trail
+        .label()
+        .filter(|_| s.shell.source_tab == SourceTab::Source);
+    let trail_h = if trail.is_some() { 28.0 } else { 0.0 };
+    let body_h = (main_h - pad * 2.0 - header_h - 6.0 - trail_h).max(60.0);
     let tight = inner_w < 660.0;
 
     let active_rel = s.active_source_rel_path();
@@ -487,6 +493,30 @@ pub fn source_stage_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
         .border(1.0, theme::line())
         .clip_rounded(8.0)
         .child(header)
+        .children(trail.map(|label| {
+            use crate::widgets::link;
+            let multiple = s.shell.trail.multiple();
+            row()
+                .key("source-trail")
+                .size(inner_w, 22.0)
+                .items_center()
+                .gap(6.0)
+                .children(multiple.then(|| {
+                    link("source-prev", "‹ Prev", "Previous source location")
+                        .on_press_tx(|st: &mut DeskState, tx: &mut Tx| st.step_origin(-1, tx))
+                }))
+                .child(
+                    meta_bold(&label, theme::accent())
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .truncate()
+                        .help_when_truncated(&label),
+                )
+                .children(multiple.then(|| {
+                    link("source-next", "Next ›", "Next source location")
+                        .on_press_tx(|st: &mut DeskState, tx: &mut Tx| st.step_origin(1, tx))
+                }))
+        }))
         .child(main_content);
 
     col()
@@ -665,7 +695,7 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
         content_w,
         focus_line,
         playback_line,
-        s.provenance_version,
+        s.provenance_version ^ s.shell.trail.preview_hash(),
     );
 
     let code_view = col()
@@ -678,16 +708,16 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
             row_h,
             |_st: &DeskState, row_i| source_line_key(row_i).into(),
             move |st: &DeskState, row_i| {
-                let line = active_path
-                    .as_ref()
-                    .and_then(|p| st.document.workspace.source.files.get(p))
-                    .and_then(|src| src.lines().nth(row_i))
+                let line = st
+                    .active_source_entry()
+                    .and_then(|(_, src)| src.lines().nth(row_i))
                     .unwrap_or("");
                 let line_1based = row_i + 1;
-                let is_now_playing = active_path
-                    .as_ref()
-                    .and_then(|p| st.active_provenance_lines.get(p))
-                    .is_some_and(|lines| lines.binary_search(&line_1based).is_ok());
+                let is_now_playing = !st.shell.trail.is_preview()
+                    && active_path
+                        .as_ref()
+                        .and_then(|p| st.active_provenance_lines.get(p))
+                        .is_some_and(|lines| lines.binary_search(&line_1based).is_ok());
                 let is_focused = focus_line == Some(row_i);
                 let is_playback = playback_line == Some(row_i);
                 let bar_col = if is_now_playing {
@@ -746,7 +776,7 @@ fn source_code_viewport(s: &DeskState, w: f32, h: f32) -> El {
                     .hover(theme::hover_subtle())
                     .cursor(Cursor::Text)
                     .on_press(move |state: &mut DeskState| {
-                        state.shell.source_focus_line = Some(row_i);
+                        state.focus_source_line(row_i);
                     })
                     .child(
                         row()

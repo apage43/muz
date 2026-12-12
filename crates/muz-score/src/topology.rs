@@ -2028,6 +2028,12 @@ fn split_kit_part_by_pads(
                     .filter(|(id, _)| def_ids.contains(id))
                     .map(|(id, source)| (*id, source.clone()))
                     .collect(),
+                tone_calls: perf
+                    .tone_calls
+                    .iter()
+                    .filter(|(id, _)| def_ids.contains(id))
+                    .map(|(id, source)| (*id, source.clone()))
+                    .collect(),
             }
         });
         out.push(KitPadPart {

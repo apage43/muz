@@ -311,7 +311,7 @@ pub(super) fn publish(
         .collect();
     costs.routing += routing_start.elapsed();
     Ok(CompiledWorkspace {
-        source: std::sync::Arc::new(input.snapshot(membership)),
+        source: std::sync::Arc::new(input.snapshot(membership, &analyses)),
         device_origins,
         topology: topology.into(),
         parts,
