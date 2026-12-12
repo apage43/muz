@@ -87,6 +87,7 @@ pub enum ParamLabels {
     Family,
     Tier,
     Detector,
+    Excitation,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -173,6 +174,7 @@ impl ParamLabels {
             ("square", 1.0),
             ("sine", 2.0),
             ("triangle", 3.0),
+            ("formant", 4.0),
         ];
         const FILTER: &[(&str, f32)] = &[
             ("lowpass", 0.0),
@@ -229,6 +231,7 @@ impl ParamLabels {
             Self::Eq => EQ,
             Self::DynamicEq => &EQ[..6],
             Self::Detector => DETECT_MODE,
+            Self::Excitation => &[("burst", 0.), ("friction", 1.), ("breath", 2.)],
             Self::Drive => DRIVE,
             Self::Morph => MORPH,
         }

@@ -424,3 +424,39 @@ pub fn link(key: impl Into<String>, label: impl Into<String>, help: impl Into<St
         .child(meta_bold(label, theme::accent()))
         .child(el().w_full().h(1.0).fill(theme::accent_fill()))
 }
+
+/// A name in the arrangement, Mix or Flow. Its full accessible name survives
+/// abbreviation. A focused name opens on Return, leaving Space for transport.
+pub(crate) fn name_button(
+    el: El,
+    label: String,
+    activate: impl Fn(&mut crate::DeskState) + Clone + 'static,
+) -> El {
+    el.role("button")
+        .label(label)
+        .focusable(true)
+        .focus_ring(1.5, 0.0, theme::accent())
+        .on_press(activate.clone())
+        .on_key(
+            move |st: &mut crate::DeskState, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+                if event.mods != rune::Mods::default() {
+                    return false;
+                }
+                match &event.key {
+                    rune::Key::Enter => {
+                        if !tx.key_repeat() {
+                            activate(st);
+                        }
+                        true
+                    }
+                    rune::Key::Text(t) if t == " " => {
+                        if !tx.key_repeat() {
+                            st.toggle_play();
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            },
+        )
+}

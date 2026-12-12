@@ -1,0 +1,49 @@
+piece routing_study
+meter 4/4
+tempo 112bpm
+key C major
+form verse:2
+
+part line in verse : Poly {
+  score { | c4:q g4:q e4:h | a4:h d4:q g4:q | }
+}
+
+bus section_group_1 = [hp(35Hz)] -> master @ -6dB
+track section_1_instrument_01 = line -> synth.studio(gain_db = -12dB) -> section_group_1 @ -18dB
+track section_1_instrument_02 = line -> synth.studio(gain_db = -12dB) -> [eq()] -> section_group_1 @ -18dB
+track section_1_instrument_03 = line -> synth.studio(gain_db = -12dB) -> section_group_1 @ -18dB
+track section_1_instrument_04 = line -> synth.studio(gain_db = -12dB) -> section_group_1 @ -18dB
+track section_1_instrument_05 = line -> synth.studio(gain_db = -12dB) -> section_group_1 @ -18dB
+track section_1_instrument_06 = line -> synth.studio(gain_db = -12dB) -> section_group_1 @ -18dB
+
+bus section_group_2 = [hp(35Hz)] -> master @ -6dB
+track section_2_instrument_01 = line -> synth.studio(gain_db = -12dB) -> section_group_2 @ -18dB
+track section_2_instrument_02 = line -> synth.studio(gain_db = -12dB) -> section_group_2 @ -18dB
+track section_2_instrument_03 = line -> synth.studio(gain_db = -12dB) -> section_group_2 @ -18dB
+track section_2_instrument_04 = line -> synth.studio(gain_db = -12dB) -> section_group_2 @ -18dB
+track section_2_instrument_05 = line -> synth.studio(gain_db = -12dB) -> section_group_2 @ -18dB
+track section_2_instrument_06 = line -> synth.studio(gain_db = -12dB) -> section_group_2 @ -18dB
+
+bus section_group_3 = [hp(35Hz)] -> master @ -6dB
+track section_3_instrument_01 = line -> synth.studio(gain_db = -12dB) -> section_group_3 @ -18dB
+track section_3_instrument_02 = line -> synth.studio(gain_db = -12dB) -> section_group_3 @ -18dB
+track section_3_instrument_03 = line -> synth.studio(gain_db = -12dB) -> section_group_3 @ -18dB
+track section_3_instrument_04 = line -> synth.studio(gain_db = -12dB) -> section_group_3 @ -18dB
+track section_3_instrument_05 = line -> synth.studio(gain_db = -12dB) -> section_group_3 @ -18dB
+track section_3_instrument_06 = line -> synth.studio(gain_db = -12dB) -> section_group_3 @ -18dB
+
+bus section_group_4 = [hp(35Hz)] -> master @ -6dB
+track section_4_instrument_01 = line -> synth.studio(gain_db = -12dB) -> section_group_4 @ -18dB
+track section_4_instrument_02 = line -> synth.studio(gain_db = -12dB) -> section_group_4 @ -18dB
+track section_4_instrument_03 = line -> synth.studio(gain_db = -12dB) -> section_group_4 @ -18dB
+track section_4_instrument_04 = line -> synth.studio(gain_db = -12dB) -> section_group_4 @ -18dB
+track section_4_instrument_05 = line -> synth.studio(gain_db = -12dB) -> section_group_4 @ -18dB
+track section_4_instrument_06 = line -> synth.studio(gain_db = -12dB) -> section_group_4 @ -18dB
+
+bus section_group_5 = [hp(35Hz)] -> master @ -6dB
+track section_5_instrument_01 = line -> synth.studio(gain_db = -12dB) -> section_group_5 @ -18dB
+track section_5_instrument_02 = line -> synth.studio(gain_db = -12dB) -> section_group_5 @ -18dB
+track section_5_instrument_03 = line -> synth.studio(gain_db = -12dB) -> section_group_5 @ -18dB
+track section_5_instrument_04 = line -> synth.studio(gain_db = -12dB) -> section_group_5 @ -18dB
+track section_5_instrument_05 = line -> synth.studio(gain_db = -12dB) -> section_group_5 @ -18dB
+track section_5_instrument_06 = line -> synth.studio(gain_db = -12dB) -> section_group_5 @ -18dB

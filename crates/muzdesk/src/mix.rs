@@ -569,6 +569,7 @@ mod tests {
 
     fn strip_for(id: &str, node_id: NodeId, is_bus: bool, out: &str, pan: f32) -> StripInfo {
         StripInfo {
+            short_name: id.into(),
             id: id.into(),
             node_id,
             chain_nodes: vec![node_id],
@@ -913,6 +914,8 @@ mod readout_tests {
             ("fx.delay", "time_s", 0.5, "0.5s"),
             ("fx.delay", "mix", 0.25, "25%"),
             ("synth.studio", "waveform", 2.0, "sine"),
+            ("synth.studio", "waveform", 4.0, "formant"),
+            ("synth.waveguide", "excitation", 1.0, "friction"),
         ] {
             let (_, p) = muz_types::builtin_device(device)
                 .unwrap()

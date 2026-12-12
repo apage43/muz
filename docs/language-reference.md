@@ -440,6 +440,8 @@ check disjoint(lead_part, rest(1beats)), "lead pattern check"
 
 ### Device Constructors, Options, & External Plugins
 
+Use `synth.studio(waveform = "formant")` for the saw with a resonant vocal band. The value is also available as waveform 4. For `synth.waveguide`, the `excitation` choices are `"burst"` (0), `"friction"` (1) and `"breath"` (2). Each begins with a noise burst. The latter two continue driving the string while the note is held.
+
 - **Validation:** Built-in device parameters are validated against their `DeviceSpec` unit (`E0346`), range (`E0347`, never clamped), and enum values (`E0348`). Unknown devices are `E0340`, unknown parameters `E0341`, and using an FX as an instrument (or vice versa) is `E0351`. `fx("<type_id>", ...)` constructs any registered device by canonical ID.
 - **Beat-synced effects.** Set the clock with the initial value of `fx.delay(time = ...)` or `fx.stutter(slice = ...)`. A beat or tick duration follows the song. Seconds and milliseconds stay fixed. A bare initial number means seconds. Use the same clock for automation as for the initial value. Despite the slot names `time_s` and `slice_s`, a beat-bound knob, saved parameter and automation lane all store beats.
   - At each output sample, `fx.delay(time = 1beats)` reads the input one beat earlier on the tempo map. A change from 120 to 60 BPM takes one beat to move the echo from 500 to 1,000 ms. The moving read head bends pitch during that beat and keeps the attack on time. A delay of `500ms` always reads half a second back. The delay buffer holds up to two seconds.

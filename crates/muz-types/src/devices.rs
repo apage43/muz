@@ -348,7 +348,7 @@ catalogue! {
         GAIN_DB = "gain_db": -12., DB, native(Db);
         FEEDBACK = "feedback": 0.995, MIX, PERCENT;
         DAMPING = "damping": 0.18, MIX, PERCENT;
-        EXCITATION = "excitation": 0., stepped(3), native(Scalar);
+        EXCITATION = "excitation": 0., stepped(3), named(Excitation);
     }
     synth_string_instrument = "synth.string_instrument", Instrument, sidechain 0 {
         GAIN_DB = "gain_db": 0., DB, native(Db);

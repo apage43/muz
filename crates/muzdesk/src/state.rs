@@ -18,6 +18,7 @@ mod document;
 mod transport;
 pub use document::{DeskDocument, PendingEdits};
 pub use transport::DeskTransport;
+mod labels;
 mod navigation;
 mod selection;
 use crate::audio_cache::CachedAudio;
@@ -1030,6 +1031,7 @@ pub struct StripParamReadout {
 /// Control & telemetry summary for a mixer strip or signal-flow node.
 #[derive(Clone, Debug)]
 pub struct StripInfo {
+    pub short_name: String,
     pub id: String,
     pub node_id: NodeId,
     /// All `NodeId`s in this strip's signal chain (instrument + inserts, or bus + inserts).
@@ -7333,8 +7335,8 @@ pub(crate) fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInf
                 } else if dev.spec.type_id == "fx.gain" {
                     horizon = RenderHorizon::ExactFiniteHistory { frames: 0 };
                 }
-                let group_title = if Some(*nid) == tr.instrument_node {
-                    format!("Instrument: {}", dev.spec.type_id)
+                let stage = if Some(*nid) == tr.instrument_node {
+                    "Instrument".to_string()
                 } else {
                     let ins_idx = tr
                         .insert_nodes
@@ -7342,28 +7344,9 @@ pub(crate) fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInf
                         .position(|id| id == nid)
                         .map(|i| i + 1)
                         .unwrap_or(di);
-                    format!("Insert {ins_idx}: {}", dev.spec.type_id)
+                    format!("Insert {ins_idx}")
                 };
-                for pspec in &dev.spec.params {
-                    let explicit = dev.param_values.iter().find(|(idx, _)| *idx == pspec.index);
-                    let val = explicit.map(|(_, v)| *v).unwrap_or(pspec.default_value);
-                    params.push(StripParamReadout {
-                        domain: pspec.domain,
-                        node_id: dev.node_id,
-                        node_path: dev.path.clone(),
-                        device_group: group_title.clone(),
-                        device_index: di,
-                        explicitly_set: explicit.is_some(),
-                        param_idx: pspec.index,
-                        param_id: pspec.id.clone(),
-                        label: pspec.label.clone(),
-                        scale: pspec.scale,
-                        value: val,
-                        default_value: val,
-                        formatted: format_param_value(val, pspec.scale, pspec.domain),
-                        normalized: param_to_norm(val, pspec.scale),
-                    });
-                }
+                labels::push_controls(&mut params, dev, di, &stage);
             }
         }
 
@@ -7374,6 +7357,7 @@ pub(crate) fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInf
             .or(tr.instrument_node)
             .unwrap_or(NodeId(0));
         strips.push(StripInfo {
+            short_name: String::new(),
             id: tr.track_id.clone(),
             node_id: out_node,
             chain_nodes: node_ids,
@@ -7423,27 +7407,8 @@ pub(crate) fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInf
                     .position(|id| *id == nid)
                     .map(|i| i + 1)
                     .unwrap_or(di);
-                let group_title = format!("Insert {ins_idx}: {}", dev.spec.type_id);
-                for pspec in &dev.spec.params {
-                    let explicit = dev.param_values.iter().find(|(idx, _)| *idx == pspec.index);
-                    let val = explicit.map(|(_, v)| *v).unwrap_or(pspec.default_value);
-                    params.push(StripParamReadout {
-                        domain: pspec.domain,
-                        node_id: dev.node_id,
-                        node_path: dev.path.clone(),
-                        device_group: group_title.clone(),
-                        device_index: di,
-                        explicitly_set: explicit.is_some(),
-                        param_idx: pspec.index,
-                        param_id: pspec.id.clone(),
-                        label: pspec.label.clone(),
-                        scale: pspec.scale,
-                        value: val,
-                        default_value: val,
-                        formatted: format_param_value(val, pspec.scale, pspec.domain),
-                        normalized: param_to_norm(val, pspec.scale),
-                    });
-                }
+                let stage = format!("Insert {ins_idx}");
+                labels::push_controls(&mut params, dev, di, &stage);
             }
         }
         let tel_idx = if is_master {
@@ -7454,6 +7419,7 @@ pub(crate) fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInf
             Some(idx)
         };
         strips.push(StripInfo {
+            short_name: String::new(),
             id: bus.bus_id.clone(),
             node_id: out_node,
             chain_nodes,
@@ -7483,6 +7449,7 @@ pub(crate) fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInf
         });
     }
 
+    labels::label_strips(&mut strips);
     strips
 }
 
@@ -7733,6 +7700,7 @@ fn build_bus_groups(topo: &SessionTopology, strips: &[StripInfo]) -> Vec<BusGrou
         });
         groups[group_idx].track_indices.push(track_idx);
     }
+    labels::label_groups(&mut groups);
     groups
 }
 

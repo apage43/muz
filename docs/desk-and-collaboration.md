@@ -51,6 +51,12 @@ mz desk <piece_dir> --silent --check-render /tmp/desk_check.png
 ### Live Engine, Telemetry, & Plugin Isolation Scope
 
 - **Offline vs. live plugin hosting:** On start, `mz desk` attaches to the project's `mz-daemon`, spawning one if none is running (`$MZ_DAEMON`, sibling `mz-daemon`, or `mz-daemon` on `PATH`; `--no-daemon` keeps renders in-process). Offline renders of the saved piece (`Freeze`, `Render & Play`, and the A side of A/B) run in supervised `mz-daemon` workers, so a crashing plugin ends only the worker. Renders of unsaved edits (including the B side of A/B) and the live real-time playback engine run inside the desk process: external CLAP/VST3 plugins hosted during live playback can crash the desk process (known limitation). To recover from a stuck or incompatible-build daemon without leaving the desk, the status bar's `Restart daemon` control force-stops whatever daemon listens on the socket (cancelling active daemon jobs, including other clients'), starts a fresh `mz-daemon` for the open project, and reattaches on a background thread (showing `Restarting daemon…` while in progress; offline renders fall back to in-process until reattached, and the status line updates to `Started mz-daemon (pid N); ...` or the failure on completion).
+### Identify a channel
+
+Arrangement, Mix and Flow share short labels. For example, `section_1_instrument_02` can appear as **S1 · 02** beside **S1 · 03**. A collapsed group keeps the selected lane visible. In Mix or Flow, press Tab to focus a name and Enter to inspect it. The Inspector shows the full identifier and route for an abbreviated strip. Space still controls playback.
+
+The **Fader** level at the top of the Inspector controls the strip output. **Instrument gain** changes the signal feeding the inserts. **Insert 1 gain** belongs to the first effect, so for an EQ it can change just one band. Drag the control at the stage you want to change.
+
 ### Find the line behind a sound
 
 Hold Ctrl (Command on macOS) and click a note in an Arrangement track. **Source** opens at the expression that wrote it. Use **Next**, **Prev** or `G` to follow the calls that returned the pattern, the modifiers applied to it, its placement or override, and the track binding. The numbers beside each step give the line and column. For a chord, step through the notes at that time.

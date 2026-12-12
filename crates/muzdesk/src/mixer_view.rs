@@ -418,6 +418,7 @@ fn channel_strip_card(
     let fill_h = (eff_fader_h * fader_norm).max(4.0).min(eff_fader_h);
     let fader_bar = el()
         .key(format!("strip-fader-{idx}"))
+        .label(format!("{} fader",strip.id)).a11y_value(format!("{:+.1} dB",strip.gain_db))
         .size(20.0, eff_fader_h)
         .radius(4.0)
         .fill(theme::well())
@@ -426,12 +427,12 @@ fn channel_strip_card(
         .cursor(Cursor::ResizeRow)
         .help(if let Some(bus_id) = &captured_by {
             format!(
-                "Gain {:+.1} dB — captured by frozen bus {bus_id} (open Inspector to unfreeze & edit)",
+                "Fader {:+.1} dB — captured by frozen bus {bus_id} (open Inspector to unfreeze & edit)",
                 strip.gain_db
             )
         } else {
             format!(
-                "Gain {:+.1} dB (source {:+.1} dB) · drag vertically, Shift for fine, double-click to reset",
+                "Fader {:+.1} dB (source {:+.1} dB) · drag vertically, Shift for fine, double-click to reset",
                 strip.gain_db, default_gain
             )
         })
@@ -546,7 +547,10 @@ fn channel_strip_card(
         .child(meta_mono(&pan_str, theme::dim()));
 
     // Strip name header button -> opens headed Inspector rail (sibling, not wrapping M/S!)
-    let mut name_btn = col()
+    let mut name_btn =
+        crate::widgets::name_button(col(), format!("Inspect {}", strip.id), move |st| {
+            st.open_inspector_for_node(strip_nid)
+        })
         .key(format!("strip-name-{idx}"))
         .w(inner_w)
         .px(4.0)
@@ -564,9 +568,8 @@ fn channel_strip_card(
             "Inspect {} ({}) devices and parameters",
             strip.id, strip.device_label
         ))
-        .on_press(move |st: &mut DeskState| st.open_inspector_for_node(strip_nid))
         .child(
-            control_text(&strip.id, theme::text())
+            control_text(&strip.short_name, theme::text())
                 .min_w(0.0)
                 .truncate()
                 .help_when_truncated(&strip.id),
@@ -596,7 +599,7 @@ fn channel_strip_card(
             let out_clone = out_target.clone();
             link(
                 format!("strip-out-{idx}"),
-                format!("→ {out_target}"),
+                format!("→ {}", s.bus_label(&out_target)),
                 format!("Inspect output bus {out_target}"),
             )
             .on_press(move |st: &mut DeskState| {
@@ -1063,7 +1066,10 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 };
 
                 // Sibling controls — NEVER pressable inside pressable!
-                let name_btn = row()
+                let name_btn = crate::widgets::name_button(
+                    row(), format!("Inspect {}", strip.id),
+                    move |state| state.open_inspector_for_node(nid),
+                )
                     .key(format!("fl-name-{strip_idx}"))
                     .grow(1.0)
                     .min_w(0.0)
@@ -1076,10 +1082,10 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     .press(theme::press())
                     .cursor(Cursor::Default)
                     .help(format!("Inspect {} chain and parameters", strip.id))
-                    .on_press(move |state: &mut DeskState| state.open_inspector_for_node(nid))
+
                     .child(el().size(3.5, 18.0).radius(2.0).fill(hue))
                     .child(
-                        body_bold(&strip.id, theme::text())
+                        body_bold(&strip.short_name, theme::text())
                             .min_w(0.0)
                             .truncate()
                             .help_when_truncated(&strip.id),
@@ -1184,7 +1190,7 @@ fn flow_list_view(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                     .border(1.0, theme::line())
                     .child(name_btn)
                     .child(
-                        meta_text(&strip.output_target, theme::dim())
+                        meta_text(st.bus_label(&strip.output_target), theme::dim())
                             .w(dest_w)
                             .truncate()
                             .help_when_truncated(&strip.output_target),
@@ -1517,7 +1523,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
                         track_node_by_idx.insert(i, idx);
                         draft_nodes.push(DraftNode {
                             key: format!("fg-trk-{i}"),
-                            title: st.id.clone(),
+                            title: st.short_name.clone(),
                             subtitle: sub,
                             accent: theme::track(i),
                             col_index: 0,
@@ -1543,7 +1549,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
                 bus_node_by_id.insert(st.id.clone(), idx);
                 draft_nodes.push(DraftNode {
                     key: format!("fg-bus-{strip_i}"),
-                    title: st.id.clone(),
+                    title: st.short_name.clone(),
                     subtitle: sub,
                     accent: theme::accent(),
                     col_index: col_idx,
@@ -1644,7 +1650,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
                     track_node_by_idx.insert(ti, idx);
                     draft_nodes.push(DraftNode {
                         key: format!("fg-btrk-{ti}"),
-                        title: st.id.clone(),
+                        title: st.short_name.clone(),
                         subtitle: sub,
                         accent: theme::track(ti),
                         col_index: 0,
@@ -1665,7 +1671,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
                     bus_node_by_id.insert(st.id.clone(), idx);
                     draft_nodes.push(DraftNode {
                         key: format!("fg-bsub-{si}"),
-                        title: st.id.clone(),
+                        title: st.short_name.clone(),
                         subtitle: format!("Sub-bus · {cpu:.1}% CPU"),
                         accent: theme::accent(),
                         col_index: 0,
@@ -1686,7 +1692,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
                 bus_node_by_id.insert(st.id.clone(), idx);
                 draft_nodes.push(DraftNode {
                     key: format!("fg-bus-self-{}", st.id),
-                    title: st.id.clone(),
+                    title: st.short_name.clone(),
                     subtitle: format!("→ {} · {:+.1} dB", st.output_target, st.gain_db),
                     accent: if st.id == "master" {
                         theme::ok()
@@ -1722,7 +1728,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
                         if !already_present && added_sc_strips.insert(si) {
                             draft_nodes.push(DraftNode {
                                 key: format!("fg-sc-src-{si}"),
-                                title: src_st.id.clone(),
+                                title: src_st.short_name.clone(),
                                 subtitle: "Sidechain key source".into(),
                                 accent: theme::flow_sidechain(),
                                 col_index: 0,
@@ -1758,7 +1764,7 @@ pub fn compute_flow_graph_layout(s: &DeskState) -> FlowGraphLayout {
                     bus_node_by_id.insert(aux_st.id.clone(), idx);
                     draft_nodes.push(DraftNode {
                         key: format!("fg-aux-{}", aux_st.id),
-                        title: aux_st.id.clone(),
+                        title: aux_st.short_name.clone(),
                         subtitle: format!("Aux send · {:+.1} dB", aux_st.gain_db),
                         accent: theme::flow_aux(),
                         col_index: 1,
@@ -2777,7 +2783,7 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
         .justify_between()
         .gap(6.0)
         .child(
-            heading_text(&strip_id)
+            heading_text(&st.short_name)
                 .min_w(0.0)
                 .truncate()
                 .help_when_truncated(&strip_id),
@@ -2814,8 +2820,8 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
         .child(
             meta_text(
                 format!(
-                    "→ {} · {:+.1} dB · {}",
-                    st.output_target,
+                    "Fader {1:+.1} dB · {2} → {0}",
+                    s.bus_label(&st.output_target),
                     st.gain_db,
                     format_pan_short(st.pan)
                 ),
@@ -2835,6 +2841,17 @@ pub fn device_inspector_rail(s: &DeskState, w: f32, h: f32, compact: bool) -> El
 
     let slider_w = (inner_w - 20.0).max(120.0);
     let mut groups_col = col().w(inner_w).gap(10.0);
+    if st.short_name != st.id {
+        groups_col = groups_col.child(
+            text(format!("{} → {}", st.id, st.output_target))
+                .key("inspector-full-name")
+                .font(theme::type_meta())
+                .color(theme::text())
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
 
     // Inline banner when this upstream strip is captured by a frozen bus.
     if let Some(bus_id) = s.frozen_bus_capturing_strip(&st.id).map(str::to_owned) {
@@ -3437,6 +3454,8 @@ fn inspector_param_slider(
 
     col()
         .key(format!("flow-p-{si}-{pi}"))
+        .label(format!("{} · {}", p.device_group, p.label))
+        .a11y_value(&p.formatted)
         .w(bar_w)
         .gap(4.0)
         .cursor(Cursor::ResizeColumn)

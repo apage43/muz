@@ -160,6 +160,18 @@ fn native_units_round_trip_through_every_parameter_domain() {
                     device.type_id, param.id
                 );
             }
+            if let ParamScale::Stepped { steps } = param.scale
+                && !d.labels.choices().is_empty()
+            {
+                for step in 0..steps {
+                    assert!(
+                        d.labels.name(f32::from(step)).is_some(),
+                        "{}.{} step {step}",
+                        device.type_id,
+                        param.id
+                    );
+                }
+            }
             for &(label, idx) in d.labels.choices() {
                 let ParamScale::Stepped { steps } = param.scale else {
                     panic!("{}", param.id)

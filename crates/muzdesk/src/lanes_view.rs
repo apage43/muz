@@ -249,6 +249,8 @@ impl ArrangementFrame {
         let lane_meter_w = l.lane_meter_w;
         let group_h = if listen_mode {
             s.lane_group_height()
+        } else if s.collapsed_buses.len() >= 5 && s.lane_zoom_level == 1 {
+            34.0
         } else {
             (s.lane_group_height() * 0.82).max(34.0).round()
         };
@@ -1142,11 +1144,12 @@ fn arrangement_lanes(s: &DeskState, f: &ArrangementFrame, groups: &[crate::state
             lanes_col =
                 folder_group_rows(lanes_col, s, f, group, collapsed, &audibilities, any_solo);
         }
-        if !collapsed {
-            for &ti in &group.track_indices {
-                let is_audible = audibilities.get(ti).copied().unwrap_or(true);
-                lanes_col = track_lane_rows(lanes_col, s, f, group, is_folder, ti, is_audible);
+        for &ti in &group.track_indices {
+            if collapsed && ti != s.selection.track {
+                continue;
             }
+            let is_audible = audibilities.get(ti).copied().unwrap_or(true);
+            lanes_col = track_lane_rows(lanes_col, s, f, group, is_folder, ti, is_audible);
         }
     }
     lanes_col = aux_automation_rows(lanes_col, s, f, groups);
@@ -1467,7 +1470,10 @@ fn track_lane_rows(
 
     // Row 1: [name select button (guaranteed >= 96px at 1280px)] [score mute 24x24] [M] [S]
     // Zero nested pressables!
-    let name_btn = row()
+    let name_btn =
+        crate::widgets::name_button(row(), format!("Select {}", tr.track_id), move |st| {
+            st.select_track(ti)
+        })
         .key(format!("lane-sel-{ti}"))
         .grow(1.0)
         .min_w(0.0)
@@ -1481,7 +1487,6 @@ fn track_lane_rows(
         .press(theme::press())
         .cursor(Cursor::Default)
         .help(track_tip)
-        .on_press(move |st: &mut DeskState| st.select_track(ti))
         .on_double_press(move |st: &mut DeskState| {
             st.select_track(ti);
             st.open_sketch_on_selection();
@@ -1494,7 +1499,9 @@ fn track_lane_rows(
         )
         .child(
             body_bold(
-                &tr.track_id,
+                s.strips
+                    .get(ti)
+                    .map_or(&tr.track_id, |strip| &strip.short_name),
                 if dimmed {
                     theme::faint()
                 } else if selected {
