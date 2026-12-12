@@ -546,3 +546,50 @@ fn W_query_session_pattern_callers_keep_the_definition_and_rebase_after_edits() 
         );
     }
 }
+
+#[test]
+fn discovery_shares_syntax_but_rechecks_text_membership_and_failed_imports() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("work");
+    fs::create_dir(&root).unwrap();
+    let piece = root.join("piece.mz");
+    let helper = root.join("../motif.mz");
+    let main = "piece probe\nuse \"../motif.mz\"\nmeter 4/4\nform a:1\npart lead : Poly = motif\n";
+    let motif = "let motif = score { | c4:w | }\n";
+    fs::write(&piece, main).unwrap();
+    fs::write(&helper, motif).unwrap();
+    let mut session = CompileSession::new();
+    let check = |session: &mut CompileSession, valid| {
+        let result = session.compile_target(&piece);
+        assert_eq!(result.is_ok(), valid, "{result:?}");
+        assert_eq!(shown(&result), shown(&compile_target(&piece)));
+        shown(&result)
+    };
+    let base = check(&mut session, true);
+    assert_eq!(
+        session.last_costs().source_bytes,
+        (main.len() + motif.len()) as u64
+    );
+    assert_eq!(base, check(&mut session, true));
+    assert!(session.last_costs().parse.is_zero());
+    fs::write(&helper, motif.replace("c4", "d4")).unwrap();
+    assert_ne!(base, check(&mut session, true));
+    assert_eq!(
+        session.last_report().reparsed_files,
+        [helper.to_string_lossy()]
+    );
+    fs::write(&helper, "let motif = (\n").unwrap();
+    check(&mut session, false);
+    fs::remove_file(&helper).unwrap();
+    check(&mut session, false);
+    fs::write(&helper, motif).unwrap();
+    assert_eq!(base, check(&mut session, true));
+    fs::write(&piece, "piece probe\nmeter 4/4\nform a:1\n").unwrap();
+    check(&mut session, true);
+    assert_eq!(
+        session.last_report().dropped_files,
+        [helper.to_string_lossy()]
+    );
+    assert_eq!(session.query_db().files().count(), 1);
+}

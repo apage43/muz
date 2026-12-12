@@ -25,7 +25,9 @@ pub(crate) fn compile_target_with(
     memo: &mut CompileMemo,
 ) -> Result<CompiledWorkspace, Vec<Diagnostic>> {
     let load_start = Instant::now();
-    let input = load_target(path, &mut memo.costs)?;
+    let parsed = memo.query_db.parse_time();
+    let input = load_target(path, &mut memo.costs, &mut memo.query_db)?;
+    memo.costs.parse += memo.query_db.parse_time() - parsed;
     memo.costs.load = load_start.elapsed().saturating_sub(memo.costs.parse);
     compile(&input, memo)
 }

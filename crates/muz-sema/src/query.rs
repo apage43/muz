@@ -85,6 +85,9 @@ pub struct QueryLog {
 #[derive(Clone, Debug, Default)]
 pub struct QueryDb {
     files: BTreeMap<String, FileEntry>,
+    // Discovery can inspect a module before deciding whether it belongs
+    // to the project. Never mark such a scan as an active source.
+    scans: BTreeMap<String, (String, ParseOutput)>,
     re_evals: u64,
     log: QueryLog,
     parse_time: std::time::Duration,
@@ -278,6 +281,27 @@ impl QueryDb {
         self.re_evals
     }
 
+    fn parse_source(&mut self, file: &str, src: &str) -> ParseOutput {
+        let start = std::time::Instant::now();
+        let parsed = parse(file, src);
+        self.parse_time += start.elapsed();
+        parsed
+    }
+
+    /// Inspect syntax during discovery without changing project membership.
+    /// The next set_source for the same path and exact text consumes the
+    /// parse, including diagnostics and the lossless syntax tree.
+    pub fn scan_source(&mut self, file: &str, src: &str) -> &SourceFile {
+        if self.source(file) == Some(src) {
+            return &self.files[file].analysis.ast;
+        }
+        if self.scans.get(file).is_none_or(|(text, _)| text != src) {
+            let parsed = self.parse_source(file, src);
+            self.scans.insert(file.into(), (src.into(), parsed));
+        }
+        &self.scans[file].1.file
+    }
+
     /// Sets or updates the source text for `file` and incrementally updates its analysis.
     /// Unchanged text returns the stored analysis without parsing.
     pub fn set_source(
@@ -343,6 +367,7 @@ impl QueryDb {
     /// left the project do not stay in memory.
     pub fn start_generation(&mut self) {
         self.parse_time = std::time::Duration::ZERO;
+        self.scans.clear();
         self.generation += 1;
     }
 
@@ -350,6 +375,7 @@ impl QueryDb {
     /// their names. Does nothing when no file was set in this generation (a compile that
     /// stopped before analysis), so the memo survives a failed load.
     pub fn drop_stale_files(&mut self) -> Vec<String> {
+        self.scans.clear();
         let generation = self.generation;
         if !self.files.values().any(|e| e.generation == generation) {
             return Vec::new();
@@ -378,9 +404,10 @@ impl QueryDb {
     }
 
     fn analyze_file(&mut self, file: &str, src: &str, old: FileMemo) -> (ModuleAnalysis, FileMemo) {
-        let start = std::time::Instant::now();
-        let parsed = parse(file, src);
-        self.parse_time += start.elapsed();
+        let parsed = match self.scans.remove(file) {
+            Some((text, parsed)) if text == src => parsed,
+            _ => self.parse_source(file, src),
+        };
         let module_id = module_def_id(file);
         let FileMemo {
             decls: mut old_memo,
@@ -1250,5 +1277,41 @@ fn eval_scalar_hint(
             expr,
         } => eval_scalar_hint(expr, bindings),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn scans_are_provisional_until_exact_text_is_analyzed() {
+        let mut db = QueryDb::new();
+        db.start_generation();
+        let src = "let a = 3\n";
+        db.scan_source("a", src);
+        let elapsed = db.parse_time();
+        db.scan_source("a", src);
+        assert!(db.files().next().is_none());
+        db.set_source("a", src);
+        assert_eq!(db.parse_time(), elapsed);
+        assert!(db.scans.is_empty());
+        db.start_generation();
+        db.scan_source("a", "let a = (\n");
+        let changed = "let a = 7\n";
+        let warm = db.set_source("a", changed);
+        assert_eq!(
+            format!("{warm:?}"),
+            format!("{:?}", QueryDb::check_source_once("a", changed))
+        );
+        db.start_generation();
+        db.scan_source("b", src);
+        db.drop_stale_files();
+        assert!(db.scans.is_empty());
+        assert_eq!(db.source("a"), Some(changed));
+        db.start_generation();
+        db.scan_source("a", changed);
+        db.set_source("b", src);
+        assert_eq!(db.drop_stale_files(), ["a"]);
     }
 }

@@ -6,7 +6,12 @@ use super::*;
 /// importers), library modules included, without compiling them. Fails as `compile_target`
 /// does when a file cannot be read or an import does not resolve.
 pub fn target_source_files(path: &Path) -> Result<Vec<PathBuf>, Vec<Diagnostic>> {
-    load_target(path, &mut CompileCosts::default()).map(|loaded| loaded.loaded_files)
+    load_target(
+        path,
+        &mut CompileCosts::default(),
+        &mut muz_sema::QueryDb::new(),
+    )
+    .map(|loaded| loaded.loaded_files)
 }
 
 /// What loading a target produced: every file it reads, with their text and resolved imports.
@@ -157,18 +162,27 @@ pub(super) fn index_sibling_ast(file: &SourceFile, index: &mut SiblingIndex) {
     }
 }
 
-impl CompileCosts {
-    fn read_source(&mut self, path: &Path) -> std::io::Result<String> {
-        let src = std::fs::read_to_string(path)?;
-        self.source_bytes += src.len() as u64;
+/// One disk snapshot per discovery. Membership, import resolution and
+/// external files are checked afresh on every compile, including retries.
+struct Loader<'a> {
+    costs: &'a mut CompileCosts,
+    db: &'a mut muz_sema::QueryDb,
+    reads: SourceFiles,
+}
+
+impl Loader<'_> {
+    fn read_source(&mut self, path: &Path) -> std::io::Result<std::sync::Arc<str>> {
+        if let Some(src) = self.reads.get(path) {
+            return Ok(src.clone());
+        }
+        let src: std::sync::Arc<str> = std::fs::read_to_string(path)?.into();
+        self.costs.source_bytes += src.len() as u64;
+        self.reads.insert(path.to_owned(), src.clone());
         Ok(src)
     }
 
-    fn parse_source(&mut self, path: &str, src: &str) -> ParseOutput {
-        let start = Instant::now();
-        let out = parse(path, src);
-        self.parse += start.elapsed();
-        out
+    fn scan(&mut self, path: &Path, src: &str) -> &SourceFile {
+        self.db.scan_source(&path.to_string_lossy(), src)
     }
 }
 
@@ -176,7 +190,13 @@ impl CompileCosts {
 pub(super) fn load_target(
     path: &Path,
     costs: &mut CompileCosts,
+    db: &mut muz_sema::QueryDb,
 ) -> Result<LoadedTarget, Vec<Diagnostic>> {
+    let mut loader = Loader {
+        costs,
+        db,
+        reads: BTreeMap::new(),
+    };
     let mut diagnostics = Vec::new();
     let mut context = LoadContext::default();
     let mut active_spine_canon: Option<PathBuf> = None;
@@ -222,12 +242,10 @@ pub(super) fn load_target(
             .to_path_buf();
         let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let mut files = Vec::new();
-        let standalone = costs
+        let standalone = loader
             .read_source(path)
             .ok()
-            .map(|src| {
-                declares_own_piece_or_form(&costs.parse_source(&path.to_string_lossy(), &src).file)
-            })
+            .map(|src| declares_own_piece_or_form(loader.scan(path, &src)))
             .unwrap_or(false);
         if file_name != "spine.mz" && !standalone {
             let spine = parent.join("spine.mz");
@@ -250,7 +268,7 @@ pub(super) fn load_target(
 
     for seed in &seed_files {
         load_file_recursive(
-            costs,
+            &mut loader,
             seed,
             &root_dir,
             active_spine_canon.as_deref(),
@@ -288,10 +306,13 @@ pub(super) fn load_target(
         sibling_paths.sort();
 
         for sib in &sibling_paths {
-            let Ok(src) = costs.read_source(sib) else {
+            let Ok(src) = std::fs::read_to_string(sib) else {
                 continue;
             };
-            let parsed = costs.parse_source(&sib.to_string_lossy(), &src);
+            loader.costs.source_bytes += src.len() as u64;
+            let start = Instant::now();
+            let parsed = parse(&sib.to_string_lossy(), &src);
+            loader.costs.parse += start.elapsed();
             context.index_sibling(sib, &parsed);
         }
     }
@@ -311,7 +332,7 @@ pub(super) fn load_target(
 
 #[allow(clippy::too_many_arguments)]
 fn load_file_recursive(
-    costs: &mut CompileCosts,
+    loader: &mut Loader<'_>,
     path: &Path,
     root_dir: &Path,
     active_spine_canon: Option<&Path>,
@@ -328,7 +349,7 @@ fn load_file_recursive(
     if !visited.insert(norm.clone()) {
         return;
     }
-    let src = match costs.read_source(path) {
+    let src = match loader.read_source(path) {
         Ok(s) => s,
         Err(e) => {
             diagnostics.push(io_diag(path, format!("failed to read source file: {e}")));
@@ -340,10 +361,19 @@ fn load_file_recursive(
     // free-variable scan even without a use, for their neighboring spine.
     if !is_imported && !src.contains("use") {
         loaded_files.push(path.to_path_buf());
-        sources.insert(path.to_path_buf(), src.into());
+        sources.insert(path.to_path_buf(), src);
         return;
     }
-    let parsed = costs.parse_source(&path.to_string_lossy(), &src);
+    let parsed = loader.scan(path, &src);
+    let needs_spine_scan = is_imported && !declares_own_piece_or_form(parsed);
+    let imports: Vec<_> = parsed
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Use(u) => Some(u.clone()),
+            _ => None,
+        })
+        .collect();
     let importer_dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -353,60 +383,55 @@ fn load_file_recursive(
     let mut explicit_imports: BTreeSet<PathBuf> = BTreeSet::new();
     let mut bare_import_exports: BTreeSet<String> = BTreeSet::new();
     import_stack.push(norm.clone());
-    for item in &parsed.file.items {
-        if let Item::Use(u) = item {
-            let found = match find_source_import(u, path, importer_dir, root_dir) {
-                Ok(found) => found,
-                Err(diagnostic) => {
-                    diagnostics.push(diagnostic);
-                    continue;
-                }
-            };
-            if let Some(project_file) = &found.shadowed_by {
-                diagnostics.push(
-                    BindIssue::ShadowsStd {
-                        import: u.path.clone(),
-                        project_file: display_in_root(project_file, root_dir),
-                    }
-                    .diagnostic(&file, u.span),
-                );
-            }
-            let resolved = found.path;
-            let resolved_norm =
-                std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-            if let Some(at) = import_stack.iter().position(|p| *p == resolved_norm) {
-                let mut chain: Vec<String> = import_stack[at..]
-                    .iter()
-                    .map(|p| display_in_root(p, root_dir))
-                    .collect();
-                chain.push(display_in_root(&resolved_norm, root_dir));
-                diagnostics.push(BindIssue::ImportCycle { chain }.diagnostic(&file, u.span));
+    for u in &imports {
+        let found = match find_source_import(u, path, importer_dir, root_dir) {
+            Ok(found) => found,
+            Err(diagnostic) => {
+                diagnostics.push(diagnostic);
                 continue;
             }
-            explicit_imports.insert(resolved_norm);
-            import_map.insert((path.to_path_buf(), u.path.clone()), resolved.clone());
-            load_file_recursive(
-                costs,
-                &resolved,
-                root_dir,
-                active_spine_canon,
-                true,
-                visited,
-                import_stack,
-                loaded_files,
-                sources,
-                import_map,
-                context,
-                diagnostics,
+        };
+        if let Some(project_file) = &found.shadowed_by {
+            diagnostics.push(
+                BindIssue::ShadowsStd {
+                    import: u.path.clone(),
+                    project_file: display_in_root(project_file, root_dir),
+                }
+                .diagnostic(&file, u.span),
             );
-            if u.alias.is_none()
-                && let Some(imp_src) = sources.get(&resolved)
-            {
-                let imp_ast = costs
-                    .parse_source(&resolved.to_string_lossy(), imp_src)
-                    .file;
-                bare_import_exports.extend(top_level_value_names(&imp_ast));
-            }
+        }
+        let resolved = found.path;
+        let resolved_norm = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+        if let Some(at) = import_stack.iter().position(|p| *p == resolved_norm) {
+            let mut chain: Vec<String> = import_stack[at..]
+                .iter()
+                .map(|p| display_in_root(p, root_dir))
+                .collect();
+            chain.push(display_in_root(&resolved_norm, root_dir));
+            diagnostics.push(BindIssue::ImportCycle { chain }.diagnostic(&file, u.span));
+            continue;
+        }
+        explicit_imports.insert(resolved_norm);
+        import_map.insert((path.to_path_buf(), u.path.clone()), resolved.clone());
+        load_file_recursive(
+            loader,
+            &resolved,
+            root_dir,
+            active_spine_canon,
+            true,
+            visited,
+            import_stack,
+            loaded_files,
+            sources,
+            import_map,
+            context,
+            diagnostics,
+        );
+        if u.alias.is_none()
+            && let Some(imp_src) = sources.get(&resolved)
+        {
+            let imp_ast = loader.scan(&resolved, imp_src);
+            bare_import_exports.extend(top_level_value_names(imp_ast));
         }
     }
 
@@ -416,7 +441,7 @@ fn load_file_recursive(
     // imported file actually references names exported by that `spine.mz`.
     // Library-only helpers sitting next to a `spine.mz` stay completely
     // decoupled from it (`E0384` avoided).
-    if is_imported && !declares_own_piece_or_form(&parsed.file) {
+    if needs_spine_scan {
         let neighbor_spine = importer_dir.join("spine.mz");
         if neighbor_spine.is_file() {
             let neighbor_norm = canonical_or_self(&neighbor_spine);
@@ -428,13 +453,11 @@ fn load_file_recursive(
                 && !is_active
                 && !already_explicit
                 && !in_cycle
-                && let Ok(spine_src) = costs.read_source(&neighbor_spine)
+                && let Ok(spine_src) = loader.read_source(&neighbor_spine)
             {
-                let spine_ast = costs
-                    .parse_source(&neighbor_spine.to_string_lossy(), &spine_src)
-                    .file;
-                let spine_exports = top_level_value_names(&spine_ast);
-                let free = module_unresolved_free_vars(&parsed.file);
+                let spine_ast = loader.scan(&neighbor_spine, &spine_src);
+                let spine_exports = top_level_value_names(spine_ast);
+                let free = module_unresolved_free_vars(loader.scan(path, &src));
                 let needs_neighbor_spine = free
                     .iter()
                     .any(|n| !bare_import_exports.contains(n) && spine_exports.contains(n));
@@ -444,7 +467,7 @@ fn load_file_recursive(
                         .external_spine_for
                         .insert(norm.clone(), neighbor_norm);
                     load_file_recursive(
-                        costs,
+                        loader,
                         &neighbor_spine,
                         root_dir,
                         active_spine_canon,
@@ -464,7 +487,7 @@ fn load_file_recursive(
     import_stack.pop();
 
     loaded_files.push(path.to_path_buf());
-    sources.insert(path.to_path_buf(), src.into());
+    sources.insert(path.to_path_buf(), src);
 }
 
 /// `path` relative to the project root when it lies inside it.

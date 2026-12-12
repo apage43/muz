@@ -2259,20 +2259,20 @@ fn lower_parts(
             }
             let name = pending_parts.remove(i);
             progressed = true;
-            let reads_failed = part_decls
-                .iter()
-                .map(|(m, p)| (m, Item::Part(p.clone())))
-                .chain(
-                    override_decls
-                        .iter()
-                        .map(|(m, o)| (m, Item::Override(o.clone()))),
-                )
-                .filter(|(_, item)| match item {
-                    Item::Part(p) => p.name.name == name,
-                    Item::Override(o) => o.part.name == name,
-                    _ => false,
-                })
-                .any(|(m, item)| held_by.blocked(m, item, failed_lets, &missing_parts));
+            // A successful project has nothing to block. On the error path
+            // walk just this part's declarations, including every override.
+            let reads_failed = (!failed_lets.is_empty() || !missing_parts.is_empty())
+                && part_decls
+                    .iter()
+                    .filter(|(_, p)| p.name.name == name)
+                    .map(|(m, p)| (m, Item::Part(p.clone())))
+                    .chain(
+                        override_decls
+                            .iter()
+                            .filter(|(_, o)| o.part.name == name)
+                            .map(|(m, o)| (m, Item::Override(o.clone()))),
+                    )
+                    .any(|(m, item)| held_by.blocked(m, item, failed_lets, &missing_parts));
             if reads_failed {
                 missing_parts.insert(name);
                 continue;
