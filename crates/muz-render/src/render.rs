@@ -21,6 +21,41 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+// A miss requires an uncompressed stereo buffer until a complete stem
+// can enter the disk cache. Admit only whole buffers. Prefer opaque nodes
+// so exact section renders can still checkpoint the rest of the graph.
+const MISS_CAPTURE_BYTES: usize = 256 * 1024 * 1024;
+type StemMiss = (NodeId, StemKey, StemCacheKind);
+
+fn admit_misses(missed: &mut Vec<StemMiss>, mut available: usize) {
+    missed.sort_by_key(|(_, _, kind)| *kind == StemCacheKind::Native);
+    missed.retain(|(_, key, _)| {
+        let Some(bytes) = key.frames.checked_mul(size_of::<[f32; 2]>()) else {
+            return false;
+        };
+        let Some(left) = available.checked_sub(bytes) else {
+            return false;
+        };
+        available = left;
+        true
+    });
+}
+
+fn miss_buffers(missed: &[StemMiss]) -> BTreeMap<NodeId, StereoBuffer> {
+    missed
+        .iter()
+        .map(|(id, key, _)| {
+            (
+                *id,
+                (
+                    Vec::with_capacity(key.frames),
+                    Vec::with_capacity(key.frames),
+                ),
+            )
+        })
+        .collect()
+}
+
 /// How far before a previewed section rendering starts, in seconds.
 pub const PREVIEW_PRE_ROLL_SECONDS: f64 = 1.0;
 /// Renders restarted for latency changes before giving up.
@@ -249,10 +284,8 @@ impl PreparedRender {
 
     /// [`Self::render_monitored`], handing the requested stems, buses and
     /// nodes to `sink` while they render instead of collecting them: the
-    /// returned output's capture maps are empty and only the master is held
-    /// whole. Memory for captures stays bounded by the stretch rendered at a
-    /// time (and the stem cache's copy of an external plugin rendered for
-    /// the first time), whatever the length of the piece.
+    /// returned output's capture maps are empty. A sink that opts into
+    /// streaming the master also leaves the returned master empty.
     pub fn render_streamed(
         &mut self,
         request: &RenderRequest,
@@ -330,15 +363,15 @@ impl PreparedRender {
         let full_frames = total_piece_frames(&self.topology, rate);
         let (stem_cache, mut missed) =
             self.freeze_cached_stems(&request.stem_cache, request.fresh_stem_cache, full_frames);
+        // Other misses execute normally, as with caching disabled. An
+        // unfrozen opaque node forces exact replay from the beginning.
+        admit_misses(&mut missed, MISS_CAPTURE_BYTES);
         let has_missed_opaque = missed
             .iter()
             .any(|(_, _, kind)| *kind == StemCacheKind::Opaque);
         if partial {
             if has_missed_opaque {
-                let mut captured: BTreeMap<NodeId, StereoBuffer> = missed
-                    .iter()
-                    .map(|(id, _, _)| (*id, Default::default()))
-                    .collect();
+                let mut captured = miss_buffers(&missed);
                 self.run(
                     0..full_frames,
                     TailPolicy::None,
@@ -396,10 +429,7 @@ impl PreparedRender {
             sink: Some(sink),
             error: None,
         });
-        let mut stem_captures: BTreeMap<NodeId, StereoBuffer> = missed
-            .iter()
-            .map(|(id, _, _)| (*id, Default::default()))
-            .collect();
+        let mut stem_captures = miss_buffers(&missed);
         let rendered = self.run(
             range.clone(),
             tail,
@@ -485,7 +515,7 @@ impl PreparedRender {
         caching: &StemCaching,
         fresh: bool,
         full_frames: u64,
-    ) -> (Option<StemCache>, Vec<(NodeId, StemKey, StemCacheKind)>) {
+    ) -> (Option<StemCache>, Vec<StemMiss>) {
         self.last_stem_cache_hits.clear();
         let cacheable = self.executor.graph().cacheable_stem_nodes();
         if cacheable.is_empty() {
@@ -579,11 +609,16 @@ impl PreparedRender {
                     && !signals.values().any(|flag| flag.load(Ordering::Acquire))
                     && !health.iter().any(|(_, h)| h.failure().is_some())
             };
+            let mut master = MasterView(router);
             let mut stems = router.map(StemView);
             let mut nodes = router.map(NodeView);
             let mut request = RangeRequest::new(range.clone())
                 .tail(tail)
                 .progress(&progress);
+            // No router means a cache prepass. Its master is never consumed.
+            if router.is_none_or(|r| r.borrow().sink.as_ref().is_some_and(|s| s.streams_master())) {
+                request.master_sink = Some(&mut master);
+            }
             if let Some(router) = router {
                 router.borrow_mut().restart()?;
                 let router = router.borrow();
@@ -595,7 +630,10 @@ impl PreparedRender {
                 }
             }
             if let Some(captures) = stem_captures.as_deref_mut() {
-                captures.values_mut().for_each(|b| *b = Default::default());
+                for (left, right) in captures.values_mut() {
+                    left.clear();
+                    right.clear();
+                }
                 request = request.stem_captures(captures);
             }
             if let Some(stems) = stems.as_mut() {
@@ -702,6 +740,15 @@ impl<'s> Router<'s> {
     }
 }
 
+struct MasterView<'r, 's>(Option<&'r RefCell<Router<'s>>>);
+impl muz_graph::CaptureSink for MasterView<'_, '_> {
+    fn append(&mut self, output: &GraphOutput, left: &[f32], right: &[f32]) -> bool {
+        debug_assert_eq!(*output, GraphOutput::Master);
+        self.0
+            .is_none_or(|router| router.borrow_mut().send(Capture::Master, left, right))
+    }
+}
+
 /// The router as the executor's stem sink.
 struct StemView<'r, 's>(&'r RefCell<Router<'s>>);
 
@@ -773,5 +820,46 @@ fn open_store(dir: PathBuf, warnings: &mut Vec<RenderWarning>) -> Option<Checkpo
             });
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod miss_budget_tests {
+    use super::*;
+    #[test]
+    fn cache_fill_budget_counts_both_channels_and_keeps_opaque_misses_first() {
+        let miss = |id, frames, kind| {
+            (
+                NodeId(id),
+                StemKey {
+                    plugin_bundle_id: String::new(),
+                    input_digest: 0,
+                    sample_rate: 48000,
+                    frames,
+                },
+                kind,
+            )
+        };
+        let mut pending = vec![
+            miss(1, 24, StemCacheKind::Native),
+            miss(2, usize::MAX, StemCacheKind::Opaque),
+            miss(3, 20, StemCacheKind::Opaque),
+            miss(4, 4, StemCacheKind::Native),
+        ];
+        admit_misses(&mut pending, 192);
+        let buffers = miss_buffers(&pending);
+        assert_eq!(
+            buffers.keys().copied().collect::<Vec<_>>(),
+            [NodeId(3), NodeId(4)]
+        );
+        assert_eq!(
+            buffers
+                .values()
+                .map(|(l, r)| (l.capacity() + r.capacity()) * 4)
+                .sum::<usize>(),
+            192
+        );
+        admit_misses(&mut pending, 31);
+        assert!(pending.is_empty());
     }
 }

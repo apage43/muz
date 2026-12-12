@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 /// One captured output of a render.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Capture {
+    /// Kept master frames, when the sink opts into streaming the mix.
+    Master,
     /// A track stem, by track id.
     Stem(String),
     /// A bus output, by bus id.
@@ -23,6 +25,7 @@ pub enum Capture {
 impl std::fmt::Display for Capture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Master => f.write_str("master"),
             Self::Stem(track) => write!(f, "stem `{track}`"),
             Self::Bus(bus) => write!(f, "bus `{bus}`"),
             Self::Node(node) => write!(f, "node {}", node.0),
@@ -33,6 +36,11 @@ impl std::fmt::Display for Capture {
 /// Receives a render's captures while it renders, a stretch of at most
 /// 65 536 frames at a time, in timeline order.
 pub trait CaptureSink {
+    /// Receive the master through append, leaving RenderOutput.master empty.
+    fn streams_master(&self) -> bool {
+        false
+    }
+
     /// Discards everything received so far: the render starts over (a
     /// hosted plugin changed its latency or asked to be restarted).
     fn restart(&mut self) -> io::Result<()>;
@@ -56,6 +64,7 @@ impl CaptureSink for MemoryCaptures {
     }
     fn append(&mut self, capture: &Capture, left: &[f32], right: &[f32]) -> io::Result<()> {
         let buffer = match capture {
+            Capture::Master => return Err(io::Error::other("master is retained by the render")),
             Capture::Stem(track) => self.stems.entry(track.clone()).or_default(),
             Capture::Bus(bus) => self.buses.entry(bus.clone()).or_default(),
             Capture::Node(node) => self.nodes.entry(*node).or_default(),
@@ -336,6 +345,9 @@ fn frames_of(writer: &AudioFileWriter) -> u64 {
 }
 
 impl CaptureSink for CaptureFiles {
+    fn streams_master(&self) -> bool {
+        self.targets.contains_key(&Capture::Master)
+    }
     fn restart(&mut self) -> io::Result<()> {
         // Dropping the writers removes their temporary files.
         self.open.clear();

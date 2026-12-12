@@ -312,3 +312,45 @@ check spare: monophonic(0beats)
         && m.severity == muz_types::GateSeverity::Pass));
     assert_eq!(rows, report(all));
 }
+
+#[test]
+fn master_sink_restarts_without_publishing_cancelled_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = compile(dir.path(), ROUTED);
+    let mut prepared = prepare(&ws);
+    let request = RenderRequest::full();
+    let baseline = prepared.render(&request).unwrap();
+    let dest = dir.path().join("master.wav");
+    std::fs::write(&dest, b"previous").unwrap();
+    let mut sink = CaptureFiles::new(48000);
+    sink.target(
+        Capture::Master,
+        dest.clone(),
+        AudioFileKind::Wav(SampleFormat::Float32),
+    );
+    let cancel = |p: RenderProgress| p.frame < 100_000;
+    let run = prepared.render_streamed(&request, &mut sink, &cancel);
+    assert!(matches!(run, Err(RenderError::Cancelled)));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"previous");
+    let run = prepared
+        .render_streamed(&request, &mut sink, &|_| true)
+        .unwrap();
+    assert_eq!(run.end_frame, baseline.end_frame);
+    assert_eq!(run.tail_frames, baseline.tail_frames);
+    assert_eq!(run.master.0.capacity() + run.master.1.capacity(), 0);
+    sink.finish().unwrap();
+    assert_eq!(read_wav(&dest).1, interleave(&baseline.master));
+    let mut cancelled = CaptureFiles::new(48000);
+    cancelled.target(
+        Capture::Master,
+        dir.path().join("other.wav"),
+        AudioFileKind::Wav(SampleFormat::Float32),
+    );
+    assert!(
+        prepared
+            .render_streamed(&request, &mut cancelled, &cancel)
+            .is_err()
+    );
+    drop(cancelled);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}

@@ -92,6 +92,8 @@ impl CaptureSink for BTreeMap<NodeId, StereoBuffer> {
 pub struct RangeRequest<'a> {
     pub range: Range<u64>,
     pub tail: TailPolicy,
+    /// Stream the kept master to this sink, leaving the returned buffer empty.
+    pub master_sink: Option<&'a mut dyn CaptureSink>,
     /// Every track's stem goes here (as in the other offline entry points).
     pub stems: Option<&'a mut dyn CaptureSink>,
     /// The outputs of the sink's [`CaptureSink::nodes`] go here.
@@ -113,6 +115,7 @@ impl<'a> RangeRequest<'a> {
         Self {
             range,
             tail: TailPolicy::None,
+            master_sink: None,
             stems: None,
             node_captures: None,
             stem_captures: None,
@@ -156,7 +159,7 @@ pub enum RangeStart {
 
 #[derive(Debug)]
 pub struct RangeRender {
-    /// Master for the range followed by the kept tail.
+    /// Master for the range followed by the kept tail, empty when streamed.
     pub master: StereoBuffer,
     /// Frames of `master` (and of each stem and capture sent to the sinks)
     /// past the range end.
@@ -206,10 +209,11 @@ impl Pcm {
     }
 }
 
-/// Where a range render's output goes: the master into memory, stems and
+/// Where a range render's output goes: master to memory or a sink, stems and
 /// node captures to their sinks as each stretch is rendered.
 struct Output<'s, 'a> {
     master: StereoBuffer,
+    master_sink: Option<&'s mut (dyn CaptureSink + 'a)>,
     stems: Option<&'s mut (dyn CaptureSink + 'a)>,
     nodes: Option<&'s mut (dyn CaptureSink + 'a)>,
     stem_captures: Option<&'s mut BTreeMap<NodeId, StereoBuffer>>,
@@ -258,8 +262,6 @@ impl Output<'_, '_> {
     }
     /// Hands on frames `range` of `chunk`.
     fn extend(&mut self, chunk: &Pcm, range: Range<usize>) -> Result<(), GraphError> {
-        let (l, r) = Self::slice(&chunk.master, &range);
-        append_to(&mut self.master, l, r);
         let send = |sink: &mut dyn CaptureSink, output: GraphOutput, buffer: &StereoBuffer| {
             let (l, r) = Self::slice(buffer, &range);
             if sink.append(&output, l, r) {
@@ -268,6 +270,12 @@ impl Output<'_, '_> {
                 Err(GraphError::CaptureFailed { output })
             }
         };
+        if let Some(sink) = self.master_sink.as_deref_mut() {
+            send(sink, GraphOutput::Master, &chunk.master)?;
+        } else {
+            let (l, r) = Self::slice(&chunk.master, &range);
+            append_to(&mut self.master, l, r);
+        }
         if let (Some(sink), Some(source)) = (self.stems.as_deref_mut(), chunk.stems.as_ref()) {
             for (name, buffer) in source {
                 send(sink, GraphOutput::Stem(name.clone()), buffer)?;
@@ -461,12 +469,14 @@ impl GraphExecutor {
         let RangeRequest {
             range,
             tail,
+            master_sink,
             stems,
             node_captures,
             stem_captures,
             progress,
         } = request;
-        let capturing = stems.is_some()
+        let capturing = master_sink.is_some()
+            || stems.is_some()
             || node_captures.is_some()
             || stem_captures.as_ref().is_some_and(|m| !m.is_empty());
         let body_from = block_floor(range.start, self.block_frames).max(position);
@@ -489,14 +499,18 @@ impl GraphExecutor {
             Some(progress) if !progress(frame) => Err(GraphError::Cancelled),
             _ => Ok(()),
         };
-        // The master is held whole: sized for the range (and a fixed tail)
-        // up front rather than grown by doubling.
+        // Reserve the range only if the caller needs the entire buffer.
         let frames = (range.end - range.start).saturating_add(match tail {
             TailPolicy::Fixed { frames } => frames,
             _ => 0,
         }) as usize;
         let mut output = Output {
-            master: (Vec::with_capacity(frames), Vec::with_capacity(frames)),
+            master: if master_sink.is_some() {
+                Default::default()
+            } else {
+                (Vec::with_capacity(frames), Vec::with_capacity(frames))
+            },
+            master_sink,
             stems,
             nodes: node_captures,
             stem_captures,
