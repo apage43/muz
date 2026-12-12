@@ -886,7 +886,8 @@ impl DeskLayout {
         // Invariant: stage_h + splitter_h + dock_h + keys_gap + keys_h <= body_h
         let body_h = (vh - bar_h - status_h - pad * 2.0).max(120.0);
         let has_dock = dock.is_some() && stage == Stage::Timeline;
-        let splitter_h = if has_dock { 6.0 } else { 0.0 };
+        let sketch_keys = keys_open && dock == Some(Dock::Sketch);
+        let splitter_h = if has_dock && !sketch_keys { 6.0 } else { 0.0 };
         let keys_gap = if keys_open { gap } else { 0.0 };
 
         let keys_h = if keys_open {
@@ -909,7 +910,7 @@ impl DeskLayout {
 
         let (stage_h, dock_h) = if !has_dock {
             (avail, 0.0)
-        } else if dock_maximized {
+        } else if dock_maximized || sketch_keys {
             let map_h = 68.0_f32.min((avail * 0.28).floor());
             (map_h, (avail - map_h).max(0.0))
         } else {
@@ -4483,7 +4484,6 @@ impl DeskState {
         } else {
             let mut roll = built.roll;
             roll.grid = self.sketch.grid;
-            roll.boundary_policy = self.sketch.boundary_policy;
             self.sketch = roll;
         }
         let (b0, b1) = self.bars_covering(self.sketch.span);
@@ -4534,7 +4534,6 @@ impl DeskState {
         } else {
             let mut roll = built.roll;
             roll.grid = self.sketch.grid;
-            roll.boundary_policy = self.sketch.boundary_policy;
             self.sketch = roll;
         }
         let (b0, b1) = self.bars_covering(self.sketch.span);
@@ -8741,7 +8740,6 @@ fn build_sketch_for_track(
         SketchCoordinateSpace::Chromatic,
     );
     roll.grid = GridDivision::Sixteenth;
-    roll.boundary_policy = BoundaryPolicy::ClipIncomingSustainsAtStart;
     if let Some(first) = roll.notes.first_mut() {
         first.selected = true;
     }

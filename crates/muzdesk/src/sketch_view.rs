@@ -223,9 +223,7 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
     let score_mute_btn = compact_toggle(
         "sketch-mute-score-btn",
         if score_muted {
-            if tight { "Muted" } else { "Score muted" }
-        } else if tight {
-            "Mute"
+            "Score muted"
         } else {
             "Mute score"
         },
@@ -358,7 +356,7 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
                     .on_press(|st: &mut DeskState| st.zoom_sketch_center(1.25)),
                 ),
         )
-        .child(
+        .children((!s.shell.keys_open).then(|| {
             compact_toggle(
                 "sketch-max-btn",
                 if s.shell.dock_maximized {
@@ -373,8 +371,8 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
             .on_press(|st: &mut DeskState| {
                 st.shell.dock_maximized = !st.shell.dock_maximized;
                 st.sync_live_bindings();
-            }),
-        )
+            })
+        }))
         .child(
             close_button("sketch-close-btn", "Close Sketch")
                 .on_press(|st: &mut DeskState| st.toggle_sketch()),
@@ -416,24 +414,22 @@ fn sketch_edit_row(s: &DeskState, f: &SketchFrame) -> El {
     };
 
     let sustain_count = s.sketch.incoming_sustains.len();
-    let sustain_chip = (sustain_count > 0 && inner_w >= 540.0).then(|| {
+    let sustain_chip = (sustain_count > 0).then(|| {
         let trimmed = matches!(
             s.sketch.boundary_policy,
             BoundaryPolicy::ClipIncomingSustainsAtStart
         );
         compact_button(
             "sketch-policy-btn",
-            if inner_w < 840.0 {
-                format!("{sustain_count} held")
-            } else if trimmed {
-                format!("{sustain_count} held note(s) will be trimmed")
+            if trimmed {
+                format!("{sustain_count} trimmed")
             } else {
-                format!("{sustain_count} held note(s) protected")
+                format!("{sustain_count} protected")
             },
             if trimmed {
-                format!("{sustain_count} held note(s) will be trimmed — click to protect")
+                "Notes held into this window stop at its start. Click to protect them."
             } else {
-                format!("{sustain_count} held note(s) protected — click to trim")
+                "Held notes are protected. To attach this edit, move the start or click to trim those notes here."
             },
         )
         .px(if tight { 5.0 } else { 8.0 })

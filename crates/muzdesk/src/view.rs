@@ -64,34 +64,37 @@ pub fn desk_view(s: &DeskState, cx: &mut Cx<DeskState>) -> El {
             if let Some(dock) = s.shell.dock
                 && l.dock_h > 0.0
             {
-                // Draggable horizontal splitter between Arrangement and bottom dock
-                let avail_h = (l.stage_h + l.dock_h).max(200.0);
-                let init_ratio = s.shell.dock_ratio;
-                center_col = center_col.child(
-                    el().key("dock-splitter")
-                        .size(l.center_w, l.splitter_h)
-                        .center()
-                        .cursor(Cursor::ResizeRow)
-                        .hover(theme::wash(0.10))
-                        .help("Drag to resize panel")
-                        .on_drag(move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| {
-                            match d.phase {
-                                Phase::Down => d.data = init_ratio,
-                                Phase::Move => {
-                                    st.shell.dock_maximized = false;
-                                    let next = (d.data - d.dy / avail_h).clamp(0.30, 0.72);
-                                    st.shell.dock_ratio = next;
-                                    st.sync_live_bindings();
-                                }
-                                Phase::Up if d.cancelled() => {
-                                    st.shell.dock_ratio = d.data;
-                                    st.sync_live_bindings();
-                                }
-                                Phase::Up => {}
-                            }
-                        })
-                        .child(el().size(42.0, 2.0).radius(1.0).fill(theme::line_strong())),
-                );
+                if l.splitter_h > 0.0 {
+                    // Draggable horizontal splitter between Arrangement and bottom dock
+                    let avail_h = (l.stage_h + l.dock_h).max(200.0);
+                    let init_ratio = s.shell.dock_ratio;
+                    center_col = center_col.child(
+                        el().key("dock-splitter")
+                            .size(l.center_w, l.splitter_h)
+                            .center()
+                            .cursor(Cursor::ResizeRow)
+                            .hover(theme::wash(0.10))
+                            .help("Drag to resize panel")
+                            .on_drag(
+                                move |st: &mut DeskState, d: &mut Drag, _tx: &mut Tx| match d.phase
+                                {
+                                    Phase::Down => d.data = init_ratio,
+                                    Phase::Move => {
+                                        st.shell.dock_maximized = false;
+                                        let next = (d.data - d.dy / avail_h).clamp(0.30, 0.72);
+                                        st.shell.dock_ratio = next;
+                                        st.sync_live_bindings();
+                                    }
+                                    Phase::Up if d.cancelled() => {
+                                        st.shell.dock_ratio = d.data;
+                                        st.sync_live_bindings();
+                                    }
+                                    Phase::Up => {}
+                                },
+                            )
+                            .child(el().size(42.0, 2.0).radius(1.0).fill(theme::line_strong())),
+                    );
+                }
 
                 let dock_el = match dock {
                     Dock::Mix => mixer_dock_panel(s, l.center_w, l.dock_h, l.mixer, l.compact),
@@ -539,7 +542,7 @@ fn top_transport_bar(s: &DeskState, l: &DeskLayout) -> El {
     let has_vocal_chip = s.synthesizing_vocals || missing_vocals > 0;
     let has_update_chip = s.document.pending_workspace.is_some();
     let has_abx_chip = s.abx.compare_active;
-    let has_qwerty_chip = s.qwerty_armed && vw >= 1060.0;
+    let has_qwerty_chip = s.qwerty_armed && !s.shell.keys_open && vw >= 1060.0;
     let transient_count = usize::from(has_vocal_chip)
         + usize::from(has_update_chip)
         + usize::from(has_abx_chip)
@@ -2450,19 +2453,7 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .min_w(0.0)
                 .clip_rounded(0.0)
                 .child(body_bold(buf_summary, theme::text()).min_w(0.0).truncate())
-                .children((s.qwerty_armed && !very_tight).then(|| {
-                    tag(
-                        if tight {
-                            "Keys (Esc)"
-                        } else {
-                            "Keys armed (Esc)"
-                        },
-                        theme::accent_fill(),
-                        theme::text(),
-                    )
-                    .key("kb-hdr-qwerty-armed")
-                }))
-                .child(
+                .children((s.shell.stage != Stage::Timeline || s.shell.dock != Some(Dock::Sketch)).then(||
                     compact_toggle(
                         "kb-mute-score-btn",
                         if score_muted {
@@ -2478,8 +2469,8 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                         ),
                     )
                     .px(if tight { 5.0 } else { 7.0 })
-                    .on_press(|st: &mut DeskState| st.toggle_selected_track_score_mute()),
-                ),
+                    .on_press(|st: &mut DeskState| st.toggle_selected_track_score_mute())
+                )),
         )
         .child(
             row()

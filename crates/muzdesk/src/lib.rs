@@ -2721,10 +2721,17 @@ track lead = lead -> synth.studio() -> master
         rt.frame(0.0);
         rt.frame(0.016);
         assert!(rt.presented("kb-replay-roll").is_some());
-        assert!(rt.presented("kb-mute-score-btn").is_some());
+        assert!(rt.presented("kb-mute-score-btn").is_none());
+        assert!(rt.presented("compact-song-map-panel").is_some());
+        assert!(rt.presented("dock-splitter").is_none());
+        assert!(rt.presented("sketch-max-btn").is_none());
         assert!(rt.presented("sketch-mute-score-btn").is_some());
         assert!(rt.presented("sketch-canvas").is_some());
-        assert!(rt.presented("lane-score-mute-0").is_some());
+        assert!(rt.presented("lane-score-mute-0").is_none());
+        rt.state.toggle_sketch();
+        rt.invalidate();
+        rt.frame(0.032);
+        assert!(rt.presented("kb-mute-score-btn").is_some());
     }
 
     #[test]
@@ -2866,6 +2873,52 @@ track lead = lead -> synth.studio() -> master
     }
 
     #[test]
+    fn sketch_protects_holds_until_this_window_is_explicitly_trimmed() {
+        use muz_types::{CANONICAL_PPQ as Q, TickSpan};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("holds.mz");
+        std::fs::write(
+            &path,
+            "piece holds
+tempo 120bpm
+meter 4/4
+form main:2
+part held in main : Poly { score { | c4:w | d4:w | } }
+track held = held -> synth.studio() -> master
+",
+        )
+        .unwrap();
+        let mut st = DeskState::load_project_dir(&path, true);
+        st.shell.dock = Some(Dock::Sketch);
+        st.shell.keys_open = true;
+        st.qwerty_armed = true;
+        st.sketch_set_span(TickSpan {
+            start: ScoreTick(Q),
+            end: ScoreTick(8 * Q),
+        });
+        assert_eq!(st.sketch.incoming_sustains.len(), 1);
+        assert!(st.sketch.to_score_override_op().is_err());
+        st.viewport = (1280., 720.);
+        let mut rt = Runtime::new(st, view::desk_view, (1280., 720.), Env::new(true, 1.0));
+        rt.frame(0.);
+        rt.frame(0.016);
+        for key in [
+            "sketch-policy-btn",
+            "sketch-mute-score-btn",
+            "toggle-qwerty-keys",
+        ] {
+            assert_unclipped_control(&rt.elements(), key, 1280., 720., "combined");
+        }
+        rt.state.toggle_boundary_policy();
+        assert!(rt.state.sketch.to_score_override_op().is_ok());
+        rt.state.sketch_set_span(TickSpan {
+            start: ScoreTick(2 * Q),
+            end: ScoreTick(8 * Q),
+        });
+        assert!(rt.state.sketch.to_score_override_op().is_err());
+    }
+
+    #[test]
     fn vocal_tracks_display_lyrics_inline_top_bar_sketch_and_clickable_inspector_phrases() {
         let tmp = tempfile::tempdir().unwrap();
         let vocal_piece = tmp.path().join("vocal_parity.mz");
@@ -2941,6 +2994,24 @@ track harm_vox = harm_vox -> vocal.synth() -> master
         assert!(rt.presented("insp-vocal-card-0").is_some());
         assert!(rt.presented("insp-vocal-phrase-0-0").is_some());
         assert!(rt.presented("insp-vocal-phrase-0-1").is_some());
+
+        assert_eq!(rt.presented("lane-row-0").unwrap().0[3], 180.0);
+        assert_eq!(rt.presented("lane-row-1").unwrap().0[3], 180.0);
+        let boxes: Vec<_> = (0..8)
+            .map(|i| rt.presented(&format!("voc-syllable-0-{i}")).unwrap().0)
+            .collect();
+        for (i, [x, y, w, h]) in boxes.iter().copied().enumerate() {
+            for [a, b, c, d] in boxes.iter().copied().skip(i + 1) {
+                assert!(x + w <= a || a + c <= x || y + h <= b || b + d <= y);
+            }
+        }
+        rt.state.set_lane_height("lead_vox", 34.0);
+        rt.invalidate();
+        for _ in 0..60 {
+            rt.frame(0.016);
+        }
+        assert_eq!(rt.presented("lane-row-0").unwrap().0[3], 34.0);
+        assert_eq!(rt.presented("lane-row-1").unwrap().0[3], 180.0);
 
         // Also verify embedded `examples/centrifuge_band.mz` extracts its vocal track cleanly
         let demo = DeskState::demo_session(true);

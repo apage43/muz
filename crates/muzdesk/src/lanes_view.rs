@@ -1102,6 +1102,127 @@ fn harmony_row(s: &DeskState, f: &ArrangementFrame) -> El {
         .child(harmony_body)
 }
 
+const LYRIC_H: f32 = 16.0;
+
+struct LyricLabel<'a> {
+    x: f32,
+    y: f32,
+    width: f32,
+    text: &'a str,
+    phrase: bool,
+}
+
+/// Pack from the visible onset, never shifting an offscreen label onto its neighbors.
+/// When the syllables stop fitting, retain breath boundaries and the complete line on hover.
+fn lyric_labels(
+    vocal: &crate::vocals::DeskVocalTrack,
+    geom: TimelineGeometry,
+    height: f32,
+) -> Vec<LyricLabel<'_>> {
+    let rows = (((height - 4.0) / (LYRIC_H + 2.0)) as usize).clamp(1, 3);
+    let mut labels = Vec::new();
+    let mut ends = [-2.0; 3];
+    let mut overflow = false;
+    for syllable in &vocal.syllables {
+        let x = geom.tick_to_x(syllable.at_tick);
+        if !(0.0..geom.width).contains(&x) {
+            continue;
+        }
+        let Some(row) = ends[..rows].iter().position(|end| x >= end + 2.0) else {
+            overflow = true;
+            if !vocal.phrases.is_empty() {
+                break;
+            }
+            continue;
+        };
+        let width = (syllable.text.chars().count() as f32 * 7.0 + 10.0)
+            .clamp(18.0, 124.0)
+            .min(geom.width - x);
+        ends[row] = x + width;
+        labels.push(LyricLabel {
+            x,
+            width,
+            y: 1.0 + row as f32 * (LYRIC_H + 2.0),
+            text: &syllable.text,
+            phrase: false,
+        });
+    }
+    if vocal.phrases.is_empty() || (!overflow && !labels.is_empty()) {
+        return labels;
+    }
+    labels.clear();
+    // Stagger phrases in reading order. Each start limits the previous label in
+    // its own row, so even a dense chorus can show several opening words.
+    let mut previous = [None::<usize>; 3];
+    for ph in &vocal.phrases {
+        let x = geom.tick_to_x(ph.start_tick).max(0.0);
+        if x >= geom.width || geom.tick_to_x(ph.end_tick) <= 0.0 {
+            continue;
+        }
+        let row = labels.len() % rows;
+        if let Some(i) = previous[row] {
+            let prev = &mut labels[i];
+            let space = x - prev.x - 2.0;
+            if space < 2.0 {
+                continue;
+            }
+            prev.width = prev.width.min(space);
+        }
+        previous[row] = Some(labels.len());
+        labels.push(LyricLabel {
+            x,
+            width: (ph.sung_text.chars().count() as f32 * 7.0 + 10.0)
+                .clamp(18.0, 240.0)
+                .min(geom.width - x),
+            y: 1.0 + row as f32 * (LYRIC_H + 2.0),
+            text: &ph.sung_text,
+            phrase: true,
+        });
+    }
+    labels
+}
+
+/// Divide only unused space. A hand-sized track or folder retains its exact height.
+fn lane_expansion(
+    s: &DeskState,
+    f: &ArrangementFrame,
+    groups: &[crate::state::BusGroup],
+    available: f32,
+) -> f32 {
+    if s.show_all_automation || !s.expanded_auto_owners.is_empty() {
+        return 0.0;
+    }
+    let mut spare = available + 2.0;
+    let mut flexible = 0;
+    for group in groups {
+        let folder = group.is_collapsible_folder();
+        let collapsed = folder && s.collapsed_buses.contains(&group.bus_id);
+        if folder {
+            spare -= 2.0
+                + if collapsed {
+                    s.lane_height_for(&format!("bus:{}", group.bus_id), f.group_h)
+                } else {
+                    EXPANDED_FOLDER_H
+                };
+        }
+        for &ti in &group.track_indices {
+            if collapsed && ti != s.selection.track {
+                continue;
+            }
+            let key = &s.document.topology.tracks[ti].track_id;
+            spare -= 2.0 + s.lane_height_for(key, f.track_h);
+            if !s.lane_heights.contains_key(key) && expands_lane(s, ti) {
+                flexible += 1;
+            }
+        }
+    }
+    (spare.max(0.0) / flexible.max(1) as f32).floor()
+}
+
+fn expands_lane(s: &DeskState, ti: usize) -> bool {
+    s.selection.track == ti || s.vocals.track_by_index(ti).is_some()
+}
+
 /// The scrollable lanes: bus folder groups, track lanes and their automation sub-lanes.
 fn arrangement_lanes(s: &DeskState, f: &ArrangementFrame, groups: &[crate::state::BusGroup]) -> El {
     let ArrangementFrame {
@@ -1122,6 +1243,7 @@ fn arrangement_lanes(s: &DeskState, f: &ArrangementFrame, groups: &[crate::state
     let lanes_area_h =
         (h - header_h - sec_h - harmony_h - hscroll_h - hint_h - inner_pad * 2.0 - v_gaps)
             .max(80.0);
+    let expansion = lane_expansion(s, f, groups, lanes_area_h);
     let mut lanes_col = col()
         .key("arr-lanes-col")
         .w(content_w)
@@ -1149,7 +1271,11 @@ fn arrangement_lanes(s: &DeskState, f: &ArrangementFrame, groups: &[crate::state
                 continue;
             }
             let is_audible = audibilities.get(ti).copied().unwrap_or(true);
-            lanes_col = track_lane_rows(lanes_col, s, f, group, is_folder, ti, is_audible);
+            let mut frame = *f;
+            if expands_lane(s, ti) {
+                frame.track_h += expansion;
+            }
+            lanes_col = track_lane_rows(lanes_col, s, &frame, group, is_folder, ti, is_audible);
         }
     }
     lanes_col = aux_automation_rows(lanes_col, s, f, groups);
@@ -2064,7 +2190,7 @@ fn lane_timeline_body(
 
         // Vocal track overlays (v1 parity):
         // 1) 2px amber bottom-edge warning strip on uncached phrases
-        // 2) 2-row anti-collision inline syllable pills + dim overflow ticks
+        // 2) Syllables at reading zoom, phrase starts in an overview
         if !is_group
             && lane_h >= 24.0
             && let Some(vt) = s.vocals.track_by_index(primary_ti)
@@ -2092,90 +2218,29 @@ fn lane_timeline_body(
                 }
             }
 
-            if !vt.syllables.is_empty() {
-                const LYRIC_H: f32 = 14.0;
-                const MAX_VISIBLE_SYLLABLES: usize = 2500;
-                let note_h = (lane_h * 0.11).clamp(2.4, 5.2);
-                let pad_y = 4.0_f32;
-                let usable_h = (lane_h - note_h - pad_y * 2.0).max(2.0);
-                let (p_lo, p_hi) = s
-                    .track_pitch_ranges
-                    .get(primary_ti)
-                    .copied()
-                    .unwrap_or((48.0, 76.0));
-                let span_p = (p_hi - p_lo).max(1.0);
-                let mut row_end = [-1e9_f32; 2];
-                let mut drawn = 0usize;
-
-                for syl in &vt.syllables {
-                    if drawn >= MAX_VISIBLE_SYLLABLES {
-                        break;
-                    }
-                    let x = geom.tick_to_x(syl.at_tick);
-                    if x < -60.0 || x > timeline_w + 4.0 {
-                        continue;
-                    }
-                    let pill_w = (syl.text.chars().count() as f32 * 6.6 + 8.0).clamp(16.0, 124.0);
-                    let p_norm = ((syl.midi - p_lo) / span_p).clamp(0.0, 1.0);
-                    let note_y = pad_y + (1.0 - p_norm) * usable_h;
-
-                    let below_y = note_y + note_h + 2.0;
-                    let above_y = note_y - LYRIC_H - 2.0;
-
-                    if x >= row_end[0] + 2.0 {
-                        let y = if below_y + LYRIC_H <= lane_h - 2.0 {
-                            below_y
-                        } else {
-                            above_y.max(1.0)
-                        }
-                        .clamp(1.0, (lane_h - LYRIC_H - 1.0).max(1.0));
-                        row_end[0] = x + pill_w;
-                        drawn += 1;
-                        lane_body = lane_body.child(
-                            el().h(LYRIC_H)
-                                .px(3.0)
-                                .center()
-                                .radius(3.0)
-                                .fill(theme::shade(0.74))
-                                .border(0.5, color.alpha(if muted { 0.20 } else { 0.42 }))
-                                .absolute(x.clamp(0.0, (timeline_w - 14.0).max(0.0)), y)
-                                .child(meta_bold(
-                                    &syl.text,
-                                    if muted { theme::dim() } else { theme::text() },
-                                )),
+            for (index, label) in lyric_labels(vt, geom, lane_h).into_iter().enumerate() {
+                let kind = if label.phrase { "phrase" } else { "syllable" };
+                let mut pill = el()
+                    .key(format!("voc-{kind}-{primary_ti}-{index}"))
+                    .size(label.width, LYRIC_H)
+                    .clip_rounded(3.0)
+                    .help(label.text.to_owned())
+                    .absolute(label.x, label.y);
+                if label.width < 16.0 {
+                    pill = pill.w(label.width.min(2.0)).fill(color);
+                } else {
+                    pill = pill
+                        .px(3.0)
+                        .center()
+                        .fill(theme::shade(0.74))
+                        .border(0.5, color.alpha(if muted { 0.20 } else { 0.42 }))
+                        .child(
+                            meta_bold(label.text, if muted { theme::dim() } else { theme::text() })
+                                .min_w(0.0)
+                                .truncate(),
                         );
-                    } else if lane_h >= 34.0 && x >= row_end[1] + 2.0 {
-                        let y = if above_y >= 1.0 {
-                            above_y
-                        } else {
-                            (lane_h - LYRIC_H - 3.0).max(1.0)
-                        }
-                        .clamp(1.0, (lane_h - LYRIC_H - 1.0).max(1.0));
-                        row_end[1] = x + pill_w;
-                        drawn += 1;
-                        lane_body = lane_body.child(
-                            el().h(LYRIC_H)
-                                .px(3.0)
-                                .center()
-                                .radius(3.0)
-                                .fill(theme::shade(0.74))
-                                .border(0.5, color.alpha(if muted { 0.20 } else { 0.42 }))
-                                .absolute(x.clamp(0.0, (timeline_w - 14.0).max(0.0)), y)
-                                .child(meta_bold(
-                                    &syl.text,
-                                    if muted { theme::dim() } else { theme::text() },
-                                )),
-                        );
-                    } else {
-                        drawn += 1;
-                        lane_body = lane_body.child(
-                            el().size(2.0, 8.0).radius(1.0).fill(theme::dim()).absolute(
-                                x.clamp(0.0, (timeline_w - 2.0).max(0.0)),
-                                (lane_h - 10.0).max(2.0),
-                            ),
-                        );
-                    }
                 }
+                lane_body = lane_body.child(pill);
             }
         }
     }
@@ -3132,4 +3197,57 @@ pub fn build_automation_curve_shape(
         }
     }
     shape
+}
+
+#[cfg(test)]
+mod lyric_tests {
+    use super::*;
+
+    #[test]
+    fn overview_staggers_phrase_starts_and_bounds_every_label() {
+        let st = DeskState::demo_session(true);
+        let track = st
+            .vocals
+            .tracks
+            .iter()
+            .find(|t| !t.phrases.is_empty())
+            .unwrap();
+        let mut dense = track.clone();
+        dense.phrases.clear();
+        dense.syllables.clear();
+        for i in 0..16 {
+            let at = ScoreTick(i * CANONICAL_PPQ);
+            let mut phrase = track.phrases[0].clone();
+            phrase.start_tick = at;
+            phrase.end_tick = ScoreTick(at.0 + CANONICAL_PPQ);
+            phrase.sung_text = "another long line".into();
+            dense.phrases.push(phrase);
+            let mut sy = track.syllables[0].clone();
+            sy.at_tick = at;
+            sy.text = "another".into();
+            dense.syllables.push(sy);
+        }
+        for h in [28., 52., 180.] {
+            let labels = lyric_labels(
+                &dense,
+                TimelineGeometry {
+                    origin_x: 0.,
+                    width: 158.,
+                    total_beats: 16.,
+                    scroll_beat: 0.,
+                    px_per_beat: 10.,
+                },
+                h,
+            );
+            assert_eq!(labels.len(), 16);
+            for (i, label) in labels.iter().enumerate() {
+                assert!(label.phrase);
+                assert_eq!(label.x, i as f32 * 10.);
+                assert!(label.x + label.width <= 158. && label.y + LYRIC_H <= h);
+                for next in &labels[i + 1..] {
+                    assert!(label.x + label.width <= next.x || (label.y - next.y).abs() >= LYRIC_H);
+                }
+            }
+        }
+    }
 }
