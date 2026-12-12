@@ -243,6 +243,7 @@ impl PluginSession {
 
 /// A piece ready to render.
 pub struct PreparedRender {
+    pub(crate) device_origins: Arc<BTreeMap<NodeId, muz_score::lens::DeviceOrigin>>,
     /// Performance lowering plus schedule construction, before graph execution.
     pub performance_time: std::time::Duration,
     /// Time checking the already performed parts against their instruments.
@@ -747,6 +748,7 @@ impl PreparedRender {
             .map_err(RenderError::Graph)?;
         executor.reserve_gestures(&schedule);
         Ok(Self {
+            device_origins: ws.device_origins.clone(),
             performance_time,
             coverage_time,
             executor,

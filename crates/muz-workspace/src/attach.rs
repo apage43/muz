@@ -644,9 +644,11 @@ pub(crate) fn render_request(job: &RenderJob) -> RenderRequest {
 }
 
 pub(crate) fn job_warning(warning: &RenderWarning) -> JobWarning {
+    let d = warning.to_diagnostic();
     JobWarning {
-        code: warning.code().to_owned(),
-        message: warning.to_string(),
+        code: d.code,
+        message: d.message,
+        source: (!d.file.is_empty()).then_some((d.file, d.span)),
     }
 }
 
@@ -1077,3 +1079,23 @@ mod W_attach_tests;
 #[allow(non_snake_case)]
 #[path = "W_attach_session_tests.rs"]
 mod W_attach_session_tests;
+
+#[test]
+fn checkpoint_location_survives_the_worker_reply() {
+    let warning = RenderWarning::Checkpoint {
+        issue: muz_graph::CheckpointIssue {
+            path: PathBuf::new(),
+            kind: muz_graph::CheckpointIssueKind::NotCheckpointable {
+                node: muz_types::NodeId(7),
+            },
+        },
+        owner: Some("bus `room`, device `room.insert`".into()),
+        source: Some((
+            "mixer.mz".into(),
+            muz_types::ByteSpan { start: 40, end: 69 },
+        )),
+    };
+    let bytes = serde_json::to_vec(&job_warning(&warning)).unwrap();
+    let reply: JobWarning = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(reply.to_diagnostic(), warning.to_diagnostic());
+}

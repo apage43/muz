@@ -17,7 +17,3 @@ Record language, type-system, standard-library, or engine friction encountered w
 ---
 
 ## Active Friction Log
-
-### Checkpoint fallback warning is difficult to trace in a large routing graph
-
-An exact section render and the headless desk engine check on a multi-bus score both report `W0366` with a numeric node ID and `UnsupportedByKernel`. The section is correct after rendering from the beginning. The diagnostic gives no track, bus, device name or source span to identify which processor prevents checkpoint reuse. Including that ownership information would make it possible to isolate the unsupported device during an audition.

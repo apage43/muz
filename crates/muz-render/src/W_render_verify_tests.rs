@@ -351,3 +351,55 @@ track t = p -> broken -> [fx.gain()] -> master
         .unwrap_err();
     assert_eq!(error.code(), "E0524", "{error}");
 }
+
+#[test]
+fn checkpoint_failures_point_to_the_track_or_bus_processor() {
+    use muz_graph::{CheckpointIssue, CheckpointIssueKind};
+    let dir = tempfile::tempdir().unwrap();
+    let ws = compile(dir.path(), "routing.mz", STATEFUL_BUS);
+    let render = prepare(&ws);
+    for (id, route, written) in [
+        (
+            render
+                .topology
+                .tracks
+                .iter()
+                .find(|t| t.track_id == "pickup_trk")
+                .unwrap()
+                .insert_nodes[0],
+            "track `pickup_trk` into bus `fx_bus`",
+            "fx.drive()",
+        ),
+        (
+            render
+                .topology
+                .buses
+                .iter()
+                .find(|b| b.bus_id == "fx_bus")
+                .unwrap()
+                .insert_nodes[1],
+            "bus `fx_bus`",
+            "fx.delay()",
+        ),
+    ] {
+        let warning = render.checkpoint_warning(CheckpointIssue {
+            path: dir.path().into(),
+            kind: CheckpointIssueKind::Snapshot {
+                node: id,
+                error: muz_rt::SnapshotError::UnsupportedByKernel,
+            },
+        });
+        let diag = warning.to_diagnostic();
+        assert_eq!(diag.code, muz_types::DiagCode::W0366);
+        assert!(diag.file.ends_with("routing.mz"));
+        assert_eq!(
+            &STATEFUL_BUS[diag.span.start as usize..diag.span.end as usize],
+            written
+        );
+        assert!(
+            diag.message.contains(route) && diag.message.contains("does not support snapshots"),
+            "{diag}"
+        );
+        assert!(diag.message.contains(&render.node_path(id)));
+    }
+}

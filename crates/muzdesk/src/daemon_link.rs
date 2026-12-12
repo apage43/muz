@@ -250,7 +250,8 @@ pub(crate) fn daemon_job(
     Some(match result {
         Ok(rendered) => {
             for warning in &rendered.warnings {
-                eprintln!("{}", warning.to_diagnostic());
+                let d = warning.to_diagnostic();
+                eprintln!("{}{}", d, crate::engine::warning_location(&d));
             }
             Ok(rendered)
         }

@@ -805,17 +805,23 @@ pub enum JobExactness {
     Preview { from_frame: u64 },
 }
 
-/// A warning of the render pipeline: its code and message.
+/// A render warning, optionally anchored to a written device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobWarning {
     pub code: DiagCode,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<(String, muz_types::ByteSpan)>,
 }
 
 impl JobWarning {
-    /// The warning as a diagnostic that points at no source.
     pub fn to_diagnostic(&self) -> muz_types::Diagnostic {
-        muz_types::Diagnostic::unplaced(self.code, self.message.clone())
+        let mut d = muz_types::Diagnostic::unplaced(self.code, self.message.clone());
+        if let Some((file, span)) = &self.source {
+            d.file.clone_from(file);
+            d.span = *span;
+        }
+        d
     }
 }
 

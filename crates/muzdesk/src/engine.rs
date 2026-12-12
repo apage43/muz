@@ -330,13 +330,22 @@ fn render_error(error: RenderError) -> anyhow::Error {
     anyhow::Error::new(error).context(message)
 }
 
+pub(crate) fn warning_location(d: &muz_types::Diagnostic) -> String {
+    if d.file.is_empty() {
+        return String::new();
+    }
+    format!(" ({} bytes {}..{})", d.file, d.span.start, d.span.end)
+}
+
 /// Problems that did not stop a render, on stderr; returns their text for the desk.
 fn report_warnings(warnings: &[RenderWarning]) -> Vec<String> {
     warnings
         .iter()
         .map(|warning| {
-            eprintln!("{}", warning.to_diagnostic());
-            warning.to_string()
+            let d = warning.to_diagnostic();
+            let message = warning_location(&d);
+            eprintln!("{}{}", d, message);
+            format!("{}{message}", d.message)
         })
         .collect()
 }

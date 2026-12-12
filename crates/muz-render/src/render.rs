@@ -260,6 +260,55 @@ fn select(
 }
 
 impl PreparedRender {
+    pub(crate) fn checkpoint_warning(&self, issue: muz_graph::CheckpointIssue) -> RenderWarning {
+        use muz_graph::CheckpointIssueKind;
+        let node = match &issue.kind {
+            CheckpointIssueKind::NotCheckpointable { node }
+            | CheckpointIssueKind::Snapshot { node, .. } => *node,
+            _ => {
+                return RenderWarning::Checkpoint {
+                    issue,
+                    owner: None,
+                    source: None,
+                };
+            }
+        };
+        let owner =
+            self.topology
+                .devices
+                .iter()
+                .find(|dev| dev.node_id == node)
+                .map(|dev| {
+                    let route = if let Some(track) = self.topology.tracks.iter().find(|tr| {
+                        tr.instrument_node == Some(node) || tr.insert_nodes.contains(&node)
+                    }) {
+                        format!(
+                            "track `{}` into bus `{}`, ",
+                            track.track_id, track.output_bus
+                        )
+                    } else if let Some(bus) = self
+                        .topology
+                        .buses
+                        .iter()
+                        .find(|bus| bus.node_id == node || bus.insert_nodes.contains(&node))
+                    {
+                        format!("bus `{}`, ", bus.bus_id)
+                    } else {
+                        String::new()
+                    };
+                    format!("{route}device `{}` ({})", dev.path, dev.spec.type_id)
+                });
+        let source = self
+            .device_origins
+            .get(&node)
+            .map(|o| (o.file.to_string_lossy().into_owned(), o.constructor));
+        RenderWarning::Checkpoint {
+            issue,
+            owner,
+            source,
+        }
+    }
+
     /// Renders `request`. The executor is reset first, so one prepared
     /// render can serve several requests.
     pub fn render(&mut self, request: &RenderRequest) -> Result<RenderOutput, RenderError> {
@@ -452,7 +501,7 @@ impl PreparedRender {
                 .issues
                 .iter()
                 .cloned()
-                .map(RenderWarning::Checkpoint),
+                .map(|issue| self.checkpoint_warning(issue)),
         );
         warnings.extend(
             self.unanswered

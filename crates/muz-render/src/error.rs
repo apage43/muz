@@ -282,7 +282,11 @@ pub enum RenderWarning {
         kind: std::io::ErrorKind,
     },
     /// A checkpoint problem that did not change the audio.
-    Checkpoint(CheckpointIssue),
+    Checkpoint {
+        issue: CheckpointIssue,
+        owner: Option<String>,
+        source: Option<(String, muz_types::ByteSpan)>,
+    },
     /// A part could not be performed and is silent; only a caller that asked
     /// to keep going (live playback) gets this instead of an error.
     PartNotPerformed {
@@ -333,7 +337,7 @@ impl RenderWarning {
             Self::VocalBuiltin { .. } => DiagCode::W0363,
             Self::VocalBackendFailed { .. } => DiagCode::W0364,
             Self::AutoInstrumented { .. } => DiagCode::W0365,
-            Self::CheckpointStoreUnavailable { .. } | Self::Checkpoint(_) => DiagCode::W0366,
+            Self::CheckpointStoreUnavailable { .. } | Self::Checkpoint { .. } => DiagCode::W0366,
             Self::PartNotPerformed { .. } => DiagCode::W0367,
             Self::VocalPreviewUnavailable { .. } => DiagCode::W0368,
             Self::UnansweredNotes { .. } => DiagCode::W0369,
@@ -342,9 +346,18 @@ impl RenderWarning {
         }
     }
 
-    /// The warning as a diagnostic that points at no source.
+    /// Preserve the written constructor of the blocking processor.
     pub fn to_diagnostic(&self) -> Diagnostic {
-        Diagnostic::unplaced(self.code(), self.to_string())
+        let mut d = Diagnostic::unplaced(self.code(), self.to_string());
+        if let Self::Checkpoint {
+            source: Some((file, span)),
+            ..
+        } = self
+        {
+            d.file.clone_from(file);
+            d.span = *span;
+        }
+        d
     }
 }
 
@@ -393,7 +406,7 @@ impl std::fmt::Display for RenderWarning {
                 "checkpoint store `{}` is unavailable ({kind}); rendering section from the start",
                 dir.display()
             ),
-            Self::Checkpoint(issue) => {
+            Self::Checkpoint { issue, owner, .. } => {
                 let path = issue.path.display();
                 match &issue.kind {
                     CheckpointIssueKind::Io(kind) => {
@@ -406,16 +419,28 @@ impl std::fmt::Display for RenderWarning {
                         f,
                         "checkpoint `{path}` does not match this graph and was removed"
                     ),
-                    CheckpointIssueKind::Snapshot { node, error } => write!(
-                        f,
-                        "node {} could not checkpoint its state ({error:?}); rendered from the start",
-                        node.0
-                    ),
-                    CheckpointIssueKind::NotCheckpointable { node } => write!(
-                        f,
-                        "node {} is an external plugin and cannot be checkpointed; rendered from the start",
-                        node.0
-                    ),
+                    CheckpointIssueKind::Snapshot { node, error } => {
+                        let label = owner.as_deref().unwrap_or("processor");
+                        let reason = match error {
+                            muz_rt::SnapshotError::UnsupportedByKernel => {
+                                "the kernel does not support snapshots".into()
+                            }
+                            _ => format!("snapshot failed ({error:?})"),
+                        };
+                        write!(
+                            f,
+                            "{label} (node {}) prevented checkpoint reuse because {reason}. Exact playback replays the prefix.",
+                            node.0
+                        )
+                    }
+                    CheckpointIssueKind::NotCheckpointable { node } => {
+                        let label = owner.as_deref().unwrap_or("processor");
+                        write!(
+                            f,
+                            "{label} (node {}) cannot restore exact state. Exact playback replays the prefix.",
+                            node.0
+                        )
+                    }
                 }
             }
             Self::PartNotPerformed { part, track, error } => write!(
