@@ -1002,6 +1002,7 @@ impl ChangeCard {
 /// Live interactive parameter readout bound to a real `DeviceInstanceSpec` node & `ParamSpec`.
 #[derive(Clone, Debug)]
 pub struct StripParamReadout {
+    pub domain: muz_types::ParamDomain,
     pub node_id: NodeId,
     pub node_path: String,
     pub device_group: String,
@@ -1104,6 +1105,7 @@ pub struct AutoPoint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AutoLaneKind {
     Param {
+        domain: muz_types::ParamDomain,
         target_node: NodeId,
         param_idx: ParamIdx,
     },
@@ -1196,7 +1198,7 @@ impl AutomationLane {
                     format!("{:.0}%", (val * 100.0).clamp(0.0, 100.0))
                 }
             }
-            AutoLaneKind::Param { .. } => format_param_value(val, self.scale),
+            AutoLaneKind::Param { domain, .. } => format_param_value(val, self.scale, *domain),
         }
     }
 }
@@ -2618,7 +2620,7 @@ impl DeskState {
                         mix_changed |= p.value != p.default_value;
                         p.value = p.default_value;
                         p.normalized = param_to_norm(p.value, p.scale);
-                        p.formatted = format_param_value(p.value, p.scale);
+                        p.formatted = format_param_value(p.value, p.scale, p.domain);
                         if let Some(eng) = &self.services.engine {
                             eng.send(EngineCmd::SetDeviceParam {
                                 node_id: p.node_id,
@@ -4453,7 +4455,7 @@ impl DeskState {
                 l.kind,
                 AutoLaneKind::Param {
                     target_node,
-                    param_idx: pi,
+                    param_idx: pi,..
                 } if target_node == node_id && pi == param_idx
             )
         })
@@ -5341,7 +5343,7 @@ impl DeskState {
         let previous = p.value;
         p.normalized = clamped;
         p.value = value;
-        p.formatted = format_param_value(value, p.scale);
+        p.formatted = format_param_value(value, p.scale, p.domain);
 
         let node_id = p.node_id;
         let node_path = p.node_path.clone();
@@ -7732,6 +7734,7 @@ pub(crate) fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInf
                     let explicit = dev.param_values.iter().find(|(idx, _)| *idx == pspec.index);
                     let val = explicit.map(|(_, v)| *v).unwrap_or(pspec.default_value);
                     params.push(StripParamReadout {
+                        domain: pspec.domain,
                         node_id: dev.node_id,
                         node_path: dev.path.clone(),
                         device_group: group_title.clone(),
@@ -7743,7 +7746,7 @@ pub(crate) fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInf
                         scale: pspec.scale,
                         value: val,
                         default_value: val,
-                        formatted: format_param_value(val, pspec.scale),
+                        formatted: format_param_value(val, pspec.scale, pspec.domain),
                         normalized: param_to_norm(val, pspec.scale),
                     });
                 }
@@ -7811,6 +7814,7 @@ pub(crate) fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInf
                     let explicit = dev.param_values.iter().find(|(idx, _)| *idx == pspec.index);
                     let val = explicit.map(|(_, v)| *v).unwrap_or(pspec.default_value);
                     params.push(StripParamReadout {
+                        domain: pspec.domain,
                         node_id: dev.node_id,
                         node_path: dev.path.clone(),
                         device_group: group_title.clone(),
@@ -7822,7 +7826,7 @@ pub(crate) fn build_strips_from_topology(topo: &SessionTopology) -> Vec<StripInf
                         scale: pspec.scale,
                         value: val,
                         default_value: val,
-                        formatted: format_param_value(val, pspec.scale),
+                        formatted: format_param_value(val, pspec.scale, pspec.domain),
                         normalized: param_to_norm(val, pspec.scale),
                     });
                 }
@@ -8653,6 +8657,7 @@ pub fn build_automation_lanes(
         lanes.push(AutomationLane {
             owner,
             kind: AutoLaneKind::Param {
+                domain: pspec.map(|p| p.domain).unwrap_or_default(),
                 target_node,
                 param_idx,
             },

@@ -346,9 +346,14 @@ pub fn param_to_norm(value: f32, scale: ParamScale) -> f32 {
             }
         }
         ParamScale::LogHz { min_hz, max_hz } => {
-            let lo = min_hz.max(1.0).ln();
-            let hi = max_hz.max(min_hz + 1.0).ln();
-            let v = value.clamp(min_hz.max(1.0), max_hz.max(min_hz + 1.0)).ln();
+            let lo = min_hz.max(f32::MIN_POSITIVE).ln();
+            let hi = max_hz.max(min_hz + f32::EPSILON).ln();
+            let v = value
+                .clamp(
+                    min_hz.max(f32::MIN_POSITIVE),
+                    max_hz.max(min_hz + f32::EPSILON),
+                )
+                .ln();
             ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
         }
         ParamScale::Decibel { min_db, max_db } => {
@@ -378,8 +383,8 @@ pub fn norm_to_param(norm: f32, scale: ParamScale) -> f32 {
     match scale {
         ParamScale::Linear { min, max } => min + (max - min) * t,
         ParamScale::LogHz { min_hz, max_hz } => {
-            let lo = min_hz.max(1.0).ln();
-            let hi = max_hz.max(min_hz + 1.0).ln();
+            let lo = min_hz.max(f32::MIN_POSITIVE).ln();
+            let hi = max_hz.max(min_hz + f32::EPSILON).ln();
             (lo + (hi - lo) * t).exp()
         }
         ParamScale::Decibel { min_db, max_db } => min_db + (max_db - min_db) * t,
@@ -398,27 +403,39 @@ pub fn norm_to_param(norm: f32, scale: ParamScale) -> f32 {
 }
 
 /// Format a parameter value concisely for strip cards and inspectors.
-pub fn format_param_value(value: f32, scale: ParamScale) -> String {
+pub fn format_param_value(value: f32, scale: ParamScale, domain: muz_types::ParamDomain) -> String {
+    use muz_types::ParamUnit;
+    if let Some(label) = domain.labels.name(value) {
+        return label.to_owned();
+    }
     match scale {
-        ParamScale::LogHz { .. } => {
-            if value >= 1000.0 {
-                format!("{:.1}kHz", value / 1000.0)
-            } else {
-                format!("{:.0}Hz", value)
-            }
-        }
-        ParamScale::Decibel { .. } => format!("{value:+.1}dB"),
-        ParamScale::Linear { min, max } if (min - 0.0).abs() < 1e-4 && (max - 1.0).abs() < 1e-4 => {
-            format!("{:.0}%", value * 100.0)
-        }
-        ParamScale::Linear { .. } => format!("{value:.2}"),
-        ParamScale::Stepped { .. } => format!("{}", value.round() as i32),
-        ParamScale::Boolean => {
-            if value >= 0.5 {
-                "ON".into()
-            } else {
-                "OFF".into()
-            }
+        ParamScale::Boolean => return if value >= 0.5 { "ON" } else { "OFF" }.into(),
+        ParamScale::Stepped { .. } => return format!("{}", value.round() as i32),
+        _ => {}
+    }
+    let unit = if domain.display == ParamUnit::Hz && value >= 1000.0 {
+        ParamUnit::KHz
+    } else {
+        domain.display
+    };
+    let n = domain
+        .from_storage(f64::from(value), Some(unit), None)
+        .unwrap_or(f64::from(value));
+    match unit {
+        ParamUnit::Db => format!("{n:+.1}dB"),
+        ParamUnit::Scalar => format!("{n:.2}"),
+        _ => {
+            let places = match unit {
+                ParamUnit::Seconds | ParamUnit::KHz => 5,
+                ParamUnit::Percent => 1,
+                _ => 3,
+            };
+            let text = format!("{n:.places$}");
+            format!(
+                "{}{}",
+                text.trim_end_matches('0').trim_end_matches('.'),
+                unit.suffix()
+            )
         }
     }
 }
@@ -880,5 +897,30 @@ mod tests {
             (peak_l_b - expected_gtr).abs() < 1e-4 && (peak_r_b - expected_gtr).abs() < 1e-4,
             "soloing gtr must output dry + wet {expected_gtr:.4} (got L={peak_l_b:.4}, R={peak_r_b:.4})"
         );
+    }
+}
+
+#[cfg(test)]
+mod readout_tests {
+    use super::*;
+
+    #[test]
+    fn strip_input_round_trips_native_values_and_displays_the_declared_unit() {
+        for (device, param, value, expected) in [
+            ("fx.pitch_shift", "cents", 20.0, "20c"),
+            ("fx.pitch_shift", "semitones", 0.2, "0.2st"),
+            ("fx.comp", "attack_ms", 20.0, "20ms"),
+            ("fx.delay", "time_s", 0.5, "0.5s"),
+            ("fx.delay", "mix", 0.25, "25%"),
+            ("synth.studio", "waveform", 2.0, "sine"),
+        ] {
+            let (_, p) = muz_types::builtin_device(device)
+                .unwrap()
+                .param(param)
+                .unwrap();
+            let native = norm_to_param(param_to_norm(value, p.scale), p.scale);
+            assert!((native - value).abs() < 1e-4);
+            assert_eq!(format_param_value(native, p.scale, p.domain), expected);
+        }
     }
 }

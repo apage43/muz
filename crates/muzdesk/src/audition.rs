@@ -370,7 +370,7 @@ impl DeskState {
                         }
                         p.value = value;
                         p.normalized = crate::mix::param_to_norm(value, p.scale);
-                        p.formatted = crate::mix::format_param_value(value, p.scale);
+                        p.formatted = crate::mix::format_param_value(value, p.scale, p.domain);
                     }
                 }
             }

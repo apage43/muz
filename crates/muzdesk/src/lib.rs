@@ -2324,6 +2324,7 @@ automate lead.gain in main [bars 1..3]: -6dB -> -1dB
         if let state::AutoLaneKind::Param {
             target_node,
             param_idx,
+            ..
         } = lead_auto.kind
         {
             assert!(st.is_param_automated(target_node, param_idx));
@@ -2334,6 +2335,7 @@ automate lead.gain in main [bars 1..3]: -6dB -> -1dB
         let smooth_lane = state::AutomationLane {
             owner: state::AutoOwner::Track("lead".into()),
             kind: state::AutoLaneKind::Param {
+                domain: Default::default(),
                 target_node: muz_types::NodeId(1),
                 param_idx: muz_types::ParamIdx(0),
             },

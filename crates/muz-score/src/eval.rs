@@ -2010,7 +2010,7 @@ impl Evaluator {
         result
     }
 
-    fn tempo_start_bpm(t: &muz_types::TempoCurve) -> f64 {
+    pub(crate) fn tempo_start_bpm(t: &muz_types::TempoCurve) -> f64 {
         match t {
             muz_types::TempoCurve::ConstantBpm(b) => *b,
             muz_types::TempoCurve::LinearRamp { start_bpm, .. } => *start_bpm,

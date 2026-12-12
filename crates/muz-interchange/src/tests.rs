@@ -693,3 +693,52 @@ fn interrupted_glides_continue_from_the_reached_pitch() {
         expected.map(|(t, v, i)| (t.to_owned(), v.to_owned(), i.to_owned()))
     );
 }
+
+#[test]
+fn every_native_slot_survives_device_state_and_recovers_the_catalogue_units() {
+    for device in muz_types::BUILTIN_DEVICES {
+        let mut instance = DeviceInstanceSpec {
+            node_id: NodeId(1),
+            path: "test.instrument".into(),
+            spec: device.spec(),
+            param_values: vec![],
+            voice_mode: VoiceMode::Poly,
+            patch: None,
+            asset_path: None,
+            plugin_bundle_id: None,
+            extra: None,
+        };
+        if device.type_id == "fx.pitch_shift" {
+            instance.param_values.push((ParamIdx(1), 20.0));
+        }
+        let state = DeviceState::from_instance(&instance);
+        let loaded = DeviceState::from_chunk(&state.to_chunk().unwrap()).unwrap();
+        let hosted = loaded.host_spec(device.audio_in_channels() == 0);
+        assert_eq!(hosted.params, instance.spec.params);
+        instance.param_values.clear();
+        loaded.apply_to_instance(&mut instance).unwrap();
+        for p in &hosted.params {
+            let native = instance
+                .param_values
+                .iter()
+                .find(|(idx, _)| *idx == p.index)
+                .unwrap()
+                .1;
+            let expected = if device.type_id == "fx.pitch_shift" && p.index == ParamIdx(1) {
+                20.0
+            } else {
+                p.default_value
+            };
+            assert_eq!(native, expected);
+            let canonical = Some(p.domain.storage.canonical());
+            let v = p
+                .domain
+                .from_storage(native.into(), canonical, None)
+                .unwrap();
+            assert_eq!(
+                p.domain.to_storage(v, canonical, None).unwrap() as f32,
+                expected
+            );
+        }
+    }
+}

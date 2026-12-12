@@ -11,6 +11,7 @@
 //!   previews. The boundary policy, the control-owner guard and the `Opaque` semantic-hash
 //!   precondition are evaluated against the compiled workspace at apply time.
 
+pub(crate) mod origins;
 use crate::eval::resolve_param_idx;
 use crate::{CompiledWorkspace, PartScore, check_control_edit_scope};
 use muz_proto::{
@@ -26,6 +27,9 @@ use muz_types::{
     DiagnosticSeverity, FormSpine, LensError, LensKind, OccurrencePath, ScoreTick, SemanticHash,
     SessionTopology,
 };
+use muz_types::{ParamDomain, ParamUnit};
+use origins::written_unit;
+pub use origins::{DeviceOrigin, ParamOrigin, ParamSite};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -225,9 +229,10 @@ impl fmt::Display for LensEditError {
             Self::ParamAmbiguous { node, param, .. } => {
                 write!(f, "`{param}` is written more than once on `{node}`")
             }
-            Self::ParamNotLiteral { node, param, .. } => write!(
+            Self::ParamNotLiteral { node, param, span } => write!(
                 f,
-                "`{param}` on `{node}` is not written as a number literal; edit it by hand"
+                "`{param}` on `{node}` comes from an expression at bytes {}..{}. Edit the expression in source.",
+                span.start, span.end
             ),
             Self::ParamNotInvertible { node, param, .. } => write!(
                 f,
@@ -414,7 +419,7 @@ pub fn put_param_checked(
     topology: Option<&SessionTopology>,
     acknowledged_shared_buses: &[String],
 ) -> Result<LensPutResult, LensEditError> {
-    put_param(src, op, topology, acknowledged_shared_buses, false)
+    put_param(src, op, topology, acknowledged_shared_buses, false, None)
 }
 
 /// `readback`: compare `op.from_value` with the compiled value without first checking that the
@@ -425,6 +430,7 @@ fn put_param(
     topology: Option<&SessionTopology>,
     acknowledged_shared_buses: &[String],
     readback: bool,
+    workspace: Option<&CompiledWorkspace>,
 ) -> Result<LensPutResult, LensEditError> {
     let node = op.node_path.clone();
     let param = op.param_id.clone();
@@ -444,6 +450,12 @@ fn put_param(
         node: &node,
         param: &param,
         readback,
+        workspace,
+        tempo: topology
+            .and_then(|t| t.spine.sections.first())
+            .map_or(120.0, |sec| {
+                crate::eval::Evaluator::tempo_start_bpm(&sec.tempo)
+            }),
     };
     let splice = match item {
         Item::Track(tr) => {
@@ -545,7 +557,7 @@ fn put_param(
                     param: param.clone(),
                     span: p.span,
                 })?;
-            ctx.replace_literal(def, &op.param_id, None)?
+            ctx.replace_literal(def, None)?
         }
         Item::Let(ld) => {
             if sub.is_some() {
@@ -558,10 +570,18 @@ fn put_param(
                     candidates: vec![ld.name.name.clone(), "value".into()],
                 });
             }
-            ctx.replace_literal(&ld.value, &op.param_id, None)?
+            ctx.replace_literal(&ld.value, None)?
         }
         _ => unreachable!("find_named_item returns only tracks, buses, patches and lets"),
     };
+    if op.to_value == op.from_value {
+        return Ok(LensPutResult {
+            grade: LensKind::Iso,
+            updated_source: src.into(),
+            needs_generalize: false,
+            expected_semantic_hash: None,
+        });
+    }
     let updated_source = splice_cst_span(&parsed.cst, src, splice.span, &splice.text)
         .map_err(LensEditError::Splice)?;
     Ok(LensPutResult {
@@ -586,7 +606,14 @@ pub fn verify_param_written(
         ..op.clone()
     };
     let root = op.node_path.split('.').next().unwrap_or("").to_owned();
-    match put_param(src_after, &probe, Some(&ws_after.topology), &[root], true) {
+    match put_param(
+        src_after,
+        &probe,
+        Some(&ws_after.topology),
+        &[root],
+        true,
+        Some(ws_after),
+    ) {
         Ok(_) => Ok(()),
         Err(LensEditError::StaleFromValue { current, .. }) => {
             Err(LensEditError::WrittenValueMismatch {
@@ -829,21 +856,21 @@ impl<'a> ArgSite<'a> {
         }
     }
 
-    fn insertion(&self, id: &str, value: &str) -> Splice {
-        match self {
-            Self::Call { args, close } => match args.last() {
-                Some(last) => insert_at(last.span.end, format!(", {id} = {value}")),
-                None => insert_at(*close, format!("{id} = {value}")),
-            },
-            Self::Record { entries, close } => {
-                let last_end = entries.last().map(|e| match e {
+    fn default_site(&self) -> ParamSite {
+        let (close, last_end, record) = match self {
+            Self::Call { args, close } => (*close, args.last().map(|last| last.span.end), false),
+            Self::Record { entries, close } => (
+                *close,
+                entries.last().map(|e| match e {
                     RecordEntry::Field { span, .. } | RecordEntry::Spread { span, .. } => span.end,
-                });
-                match last_end {
-                    Some(end) => insert_at(end, format!(", {id}: {value}")),
-                    None => insert_at(*close, format!("{id}: {value}")),
-                }
-            }
+                }),
+                true,
+            ),
+        };
+        ParamSite::Default {
+            anchor: last_end.unwrap_or(close),
+            comma: last_end.is_some(),
+            record,
         }
     }
 }
@@ -861,6 +888,8 @@ fn non_invertible_key(type_id: &str, key: &str) -> bool {
 }
 
 struct ParamCtx<'a> {
+    workspace: Option<&'a CompiledWorkspace>,
+    tempo: f64,
     src: &'a str,
     /// The parsed file `src`, where a fader level written as a reference finds its literal.
     file: &'a SourceFile,
@@ -904,7 +933,7 @@ impl ParamCtx<'_> {
         let to = self.op.to_value;
         match self.op.param_id.as_str() {
             "gain_db" | "gain" => match gain {
-                Some(g) => self.replace_level(g, "gain_db", current.map(|c| c.0)),
+                Some(g) => self.replace_level(g, current.map(|c| c.0)),
                 None => {
                     self.stale(current.map_or(0.0, |c| c.0))?;
                     let pos = insert_after.ok_or_else(|| self.not_insertable(None))?;
@@ -912,7 +941,7 @@ impl ParamCtx<'_> {
                 }
             },
             "pan" => match pan {
-                Some(p) => self.replace_level(p, "pan", current.map(|c| c.1)),
+                Some(p) => self.replace_level(p, current.map(|c| c.1)),
                 None => {
                     self.stale(current.map_or(0.0, |c| c.1))?;
                     let pos = gain
@@ -936,18 +965,14 @@ impl ParamCtx<'_> {
     /// -6dB }`) is edited at that literal, so every other use of it follows. Any other computed
     /// level (`@ base - 2dB`, a call, a name declared in another file) is
     /// [`LensEditError::ParamNotLiteral`]: it is never replaced by a literal.
-    fn replace_level(
-        &self,
-        expr: &Expr,
-        spec_id: &str,
-        current: Option<f32>,
-    ) -> Result<Splice, LensEditError> {
+    fn replace_level(&self, expr: &Expr, current: Option<f32>) -> Result<Splice, LensEditError> {
         if literal_number(expr).is_some() {
-            return self.replace_literal(expr, spec_id, current);
+            return self.replace_literal(expr, current);
         }
-        let literal =
-            referenced_literal(self.file, expr).ok_or_else(|| self.not_literal(expr.span))?;
-        self.replace_literal(literal, spec_id, current)
+        let literal = referenced_value(self.file, expr)
+            .filter(|e| literal_number(e).is_some())
+            .ok_or_else(|| self.not_literal(expr.span))?;
+        self.replace_literal(literal, current)
     }
 
     fn not_insertable(&self, span: Option<ByteSpan>) -> LensEditError {
@@ -958,35 +983,54 @@ impl ParamCtx<'_> {
         }
     }
 
-    /// Replace a written number literal with `to_value`, keeping its unit. `spec_id` is the
-    /// parameter id the value is measured against (`_ms` ids hold milliseconds).
-    fn replace_literal(
+    /// Faders, standalone literals and the unbound spelling-only API.
+    fn replace_literal(&self, expr: &Expr, current: Option<f32>) -> Result<Splice, LensEditError> {
+        let (number, unit, _) = literal_number(expr).ok_or_else(|| self.not_literal(expr.span))?;
+        let storage = written_unit(unit).map_or(ParamUnit::Scalar, ParamUnit::canonical);
+        self.write_number(
+            expr.span,
+            number,
+            unit,
+            ParamDomain::native(storage),
+            current,
+            self.tempo,
+        )
+    }
+
+    fn write_number(
         &self,
-        expr: &Expr,
-        spec_id: &str,
+        span: ByteSpan,
+        number: f64,
+        unit: UnitSuffix,
+        domain: ParamDomain,
         current: Option<f32>,
+        tempo: f64,
     ) -> Result<Splice, LensEditError> {
-        let (_, unit, _) = literal_number(expr).ok_or_else(|| self.not_literal(expr.span))?;
-        let written =
-            literal_param_value(expr, spec_id).ok_or_else(|| self.not_literal(expr.span))?;
-        if let Some(current) = current.filter(|_| !self.readback) {
-            // The compiled value must be what this literal reads as; otherwise the evaluator
-            // converts or overrides it, and a value written back here would not come out as
-            // `to_value`.
-            if !close(written, current) {
-                return Err(LensEditError::ParamNotInvertible {
-                    node: self.node.to_owned(),
-                    param: self.param.to_owned(),
-                    span: expr.span,
-                });
-            }
+        let written = written_unit(unit);
+        let failure = || LensEditError::ParamNotInvertible {
+            node: self.node.into(),
+            param: self.param.into(),
+            span,
+        };
+        let native = domain
+            .to_storage(number, written, Some(tempo))
+            .ok_or_else(failure)? as f32;
+        if !self.readback && current.is_some_and(|c| !close(c, native)) {
+            return Err(failure());
         }
-        self.stale(current.unwrap_or(written))?;
-        let text = format_in_unit(self.op.to_value, unit, spec_id)
-            .ok_or_else(|| self.not_literal(expr.span))?;
+        self.stale(current.unwrap_or(native))?;
+        let scale = domain
+            .to_storage(1.0, written, Some(tempo))
+            .ok_or_else(failure)?;
+        let suffix = match unit {
+            UnitSuffix::DbTp => "dBTP",
+            UnitSuffix::Lufs => "LUFS",
+            UnitSuffix::Lu => "LU",
+            _ => written.map_or("", ParamUnit::suffix),
+        };
         Ok(Splice {
-            span: expr.span,
-            text,
+            span,
+            text: format!("{}{suffix}", format_scaled(self.op.to_value, scale)),
         })
     }
 
@@ -1055,47 +1099,60 @@ impl ParamCtx<'_> {
             .iter()
             .find(|(i, _)| *i == idx)
             .map_or(pspec.default_value, |(_, v)| *v);
-        let site = ArgSite::of(self.src, dev.expr);
-        let written = site.as_ref().map(ArgSite::written).unwrap_or_default();
-        let mut hits = written.iter().filter(|a| {
-            a.key
-                .is_some_and(|k| k == pspec.id || resolve_param_idx(spec, k) == Some(idx))
-        });
-        let hit = match (hits.next(), hits.next()) {
-            (Some(_), Some(second)) => {
-                return Err(LensEditError::ParamAmbiguous {
-                    node: self.node.to_owned(),
-                    param: self.param.to_owned(),
-                    span: second.value.span,
-                });
-            }
-            (Some(one), None) => Some(one),
-            (None, _) => written.first().filter(|a| {
-                written.len() == 1
-                    && a.key.is_none()
-                    && matches!(pspec.id.as_str(), "cutoff_hz" | "frequency_hz")
-                    && !matches!(a.value.kind, ExprKind::StringLit(_))
-            }),
+        let fallback;
+        let origin = if let Some(origin) = self.workspace.and_then(|ws| {
+            let o = ws.device_origins.get(&dev.device.node_id)?;
+            (o.binding == dev.expr.span
+                && ws.sources.get(&o.file).is_some_and(|text| text == self.src))
+            .then_some(o)
+        }) {
+            origin
+        } else {
+            fallback = origins::resolve(self.src, Path::new(""), self.file, dev, self.tempo);
+            &fallback
         };
-        match hit {
-            Some(arg) => {
-                if arg
-                    .key
-                    .is_some_and(|k| non_invertible_key(&spec.type_id, k))
-                {
-                    return Err(LensEditError::ParamNotInvertible {
-                        node: self.node.to_owned(),
-                        param: self.param.to_owned(),
-                        span: arg.value.span,
-                    });
-                }
-                self.replace_literal(arg.value, &pspec.id, Some(current))
-            }
-            None => {
+        let control = origin
+            .controls
+            .get(&idx)
+            .ok_or_else(|| self.not_insertable(Some(dev.expr.span)))?;
+        match &control.site {
+            ParamSite::Literal { span, number, unit } => self.write_number(
+                *span,
+                *number,
+                *unit,
+                control.domain,
+                Some(current),
+                origin.tempo,
+            ),
+            ParamSite::Default {
+                anchor,
+                comma,
+                record,
+            } => {
+                let prefix = if *comma { ", " } else { "" };
+                let separator = if *record { ": " } else { " = " };
                 self.stale(current)?;
-                let site = site.ok_or_else(|| self.not_insertable(Some(dev.expr.span)))?;
-                Ok(site.insertion(&pspec.id, &format_for_param_id(self.op.to_value, &pspec.id)))
+                let suffix = control.domain.storage.suffix();
+                Ok(insert_at(
+                    *anchor,
+                    format!(
+                        "{prefix}{}{separator}{}{suffix}",
+                        pspec.id,
+                        trim_float(self.op.to_value)
+                    ),
+                ))
             }
+            ParamSite::Computed(span) => Err(self.not_literal(*span)),
+            ParamSite::Converted(span) => Err(LensEditError::ParamNotInvertible {
+                node: self.node.into(),
+                param: self.param.into(),
+                span: *span,
+            }),
+            ParamSite::Ambiguous(span) => Err(LensEditError::ParamAmbiguous {
+                node: self.node.into(),
+                param: self.param.into(),
+                span: *span,
+            }),
         }
     }
 
@@ -1130,7 +1187,7 @@ impl ParamCtx<'_> {
             .iter()
             .filter(|a| a.key == Some(self.op.param_id.as_str()));
         match (hits.next(), hits.next()) {
-            (Some(one), None) => self.replace_literal(one.value, &self.op.param_id, None),
+            (Some(one), None) => self.replace_literal(one.value, None),
             (Some(_), Some(second)) => Err(LensEditError::ParamAmbiguous {
                 node: self.node.to_owned(),
                 param: self.param.to_owned(),
@@ -1163,12 +1220,12 @@ fn literal_number(expr: &Expr) -> Option<(f64, UnitSuffix, bool)> {
     }
 }
 
-/// The number literal a fader level written as a plain reference names: `name` for a top-level
-/// `let name = <literal>` of `file`, or `name.a.b` for a field reached through record literals
+/// The expression a local plain reference names: `name` for a top-level
+/// `let name = <expression>` of `file`, or `name.a.b` for a field reached through record literals
 /// (`let name = { a: { b: <literal> } }`). `None` for anything else: an expression, a name
 /// this file does not declare (or declares twice), a record with a spread, or a field written
 /// more than once.
-fn referenced_literal<'a>(file: &'a SourceFile, expr: &Expr) -> Option<&'a Expr> {
+fn referenced_value<'a>(file: &'a SourceFile, expr: &Expr) -> Option<&'a Expr> {
     let mut fields = Vec::new();
     let mut at = expr;
     let name = loop {
@@ -1205,73 +1262,12 @@ fn referenced_literal<'a>(file: &'a SourceFile, expr: &Expr) -> Option<&'a Expr>
         }
         value = found?;
     }
-    literal_number(value).map(|_| value)
-}
-
-fn unit_scale(unit: UnitSuffix) -> Option<f64> {
-    match unit {
-        UnitSuffix::KHz => Some(1000.0),
-        UnitSuffix::Millis => Some(0.001),
-        UnitSuffix::Percent | UnitSuffix::Cents => Some(0.01),
-        UnitSuffix::Ticks | UnitSuffix::Beats => None,
-        _ => Some(1.0),
-    }
-}
-
-/// The parameter value a written literal produces (mirrors `Value::to_device_param_f32`).
-fn literal_param_value(expr: &Expr, spec_id: &str) -> Option<f32> {
-    let (value, unit, _) = literal_number(expr)?;
-    let base = value * unit_scale(unit)?;
-    let ms = spec_id.ends_with("_ms") && matches!(unit, UnitSuffix::Millis | UnitSuffix::Seconds);
-    Some(if ms { base * 1000.0 } else { base } as f32)
+    Some(value)
 }
 
 /// Whether two parameter values agree to the precision the lens compares them at.
 fn close(a: f32, b: f32) -> bool {
     (a - b).abs() <= 1e-4_f32.max(1e-3 * b.abs())
-}
-
-/// Write parameter value `to` in the literal's own unit. `None` for musical-time units.
-fn format_in_unit(to: f32, unit: UnitSuffix, spec_id: &str) -> Option<String> {
-    let ms = spec_id.ends_with("_ms") && matches!(unit, UnitSuffix::Millis | UnitSuffix::Seconds);
-    let scale = unit_scale(unit)? * if ms { 1000.0 } else { 1.0 };
-    let n = format_scaled(to, scale);
-    let suffix = match unit {
-        UnitSuffix::None => "",
-        UnitSuffix::Hz => "Hz",
-        UnitSuffix::KHz => "kHz",
-        UnitSuffix::Seconds => "s",
-        UnitSuffix::Millis => "ms",
-        UnitSuffix::Db => "dB",
-        UnitSuffix::DbTp => "dBTP",
-        UnitSuffix::Lufs => "LUFS",
-        UnitSuffix::Lu => "LU",
-        UnitSuffix::Percent => "%",
-        UnitSuffix::Bpm => "bpm",
-        UnitSuffix::Semitones => "st",
-        UnitSuffix::Cents => "c",
-        UnitSuffix::Ticks | UnitSuffix::Beats => return None,
-    };
-    Some(format!("{n}{suffix}"))
-}
-
-/// Literal text for a parameter that is not written yet, in the unit its id names.
-fn format_for_param_id(to: f32, id: &str) -> String {
-    let n = trim_float(to);
-    let suffix = if id.ends_with("_hz") {
-        "Hz"
-    } else if id.ends_with("_ms") {
-        "ms"
-    } else if id.ends_with("_s") {
-        "s"
-    } else if id.ends_with("_db") {
-        "dB"
-    } else if id.ends_with("_st") {
-        "st"
-    } else {
-        ""
-    };
-    format!("{n}{suffix}")
 }
 
 fn trim_float(v: f32) -> String {
@@ -1909,9 +1905,14 @@ pub fn apply_mutation_checked(
     acknowledged_shared_buses: &[String],
 ) -> Result<LensPutResult, LensEditError> {
     match mutation {
-        ChangeMutation::Param(op) => {
-            put_param_checked(src, op, Some(&ws.topology), acknowledged_shared_buses)
-        }
+        ChangeMutation::Param(op) => put_param(
+            src,
+            op,
+            Some(&ws.topology),
+            acknowledged_shared_buses,
+            false,
+            Some(ws),
+        ),
         ChangeMutation::Score(op) => put_score_checked(src, op, ws),
     }
 }

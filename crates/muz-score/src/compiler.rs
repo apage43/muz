@@ -129,6 +129,8 @@ pub struct CompiledWorkspace {
     pub target_path: PathBuf,
     pub loaded_files: Vec<PathBuf>,
     pub topology: SessionTopology,
+    /// Per-slot origins for editable, directly bound tracks and buses.
+    pub device_origins: std::sync::Arc<BTreeMap<NodeId, crate::lens::DeviceOrigin>>,
     pub parts: BTreeMap<String, PartScore>,
     pub part_voice_modes: BTreeMap<String, VoiceMode>,
     /// Span/section-keyed voice modes and vocal synthesis options per `part_id`.
@@ -4131,11 +4133,20 @@ fn compile_pass(
         return Err(diagnostics);
     }
 
+    let device_origins = std::sync::Arc::new(crate::lens::origins::collect(
+        analyses
+            .iter()
+            .map(|(path, analysis)| (path, &analysis.ast)),
+        sources,
+        &topology,
+        eval.current_bpm(),
+    ));
     costs.routing += routing_start.elapsed();
     Ok(PassOutcome::Done(Box::new(CompiledWorkspace {
         root_dir: root_dir.to_path_buf(),
         target_path: target_path.to_path_buf(),
         loaded_files: loaded_files.to_vec(),
+        device_origins,
         topology,
         parts,
         part_voice_modes,

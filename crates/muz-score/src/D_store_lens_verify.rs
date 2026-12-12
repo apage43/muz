@@ -373,3 +373,119 @@ fn tied_and_outgoing_sustains_count_as_crossing_the_edited_bars() {
     assert!(crossing(SONG, (1, 2)).is_ok());
     assert!(crossing(SONG, (0, 1)).is_ok());
 }
+
+#[test]
+fn bound_parameter_origins_retain_wrappers_and_keep_no_op_source_bytes() {
+    for (bindings, insert, from, to, before, after) in [
+        (
+            "let shift_opts = { cents: 20c }\n",
+            "fx(\"fx.pitch_shift\", shift_opts).id(\"tune\")",
+            20.0,
+            30.0,
+            "20c",
+            "30c",
+        ),
+        (
+            "",
+            "fx.pitch_shift().id(\"tune\")",
+            0.0,
+            30.0,
+            "pitch_shift()",
+            "pitch_shift(cents = 30c)",
+        ),
+        (
+            "",
+            "fx.pitch_shift(cents = 20.00c).id(\"tune\")",
+            20.0,
+            30.0,
+            "20.00c",
+            "30c",
+        ),
+        (
+            "",
+            "fx.pitch_shift().with(cents = 20c).id(\"tune\")",
+            20.0,
+            30.0,
+            "20c",
+            "30c",
+        ),
+        (
+            "let shift = fx.pitch_shift(cents = 20c)\n",
+            "shift.id(\"tune\")",
+            20.0,
+            30.0,
+            "20c",
+            "30c",
+        ),
+        (
+            "let tune_values = { interval: 0.2st }\n",
+            "fx.pitch_shift(cents = tune_values.interval).id(\"tune\")",
+            20.0,
+            30.0,
+            "0.2st",
+            "0.3st",
+        ),
+    ] {
+        let src = format!(
+            "{HEAD}{bindings}track lead_trk = lead -> synth.studio() -> [{insert}] -> master\n"
+        );
+        let w = ws(&src);
+        let device = w
+            .topology
+            .devices
+            .iter()
+            .find(|d| d.path == "lead_trk.tune")
+            .unwrap();
+        let origin = &w.device_origins[&device.node_id];
+        assert_eq!(
+            origin.controls[&ParamIdx(1)].domain.storage,
+            muz_types::ParamUnit::Cents
+        );
+        assert!(!origin.adapters.is_empty());
+        let apply = |target| {
+            apply_mutation_checked(
+                &w,
+                &src,
+                &ChangeMutation::Param(param("lead_trk.tune", "cents", from, target)),
+                &[],
+            )
+            .unwrap()
+            .updated_source
+        };
+        assert_eq!(apply(from), src);
+        let out = apply(to);
+        assert_eq!(out, src.replace(before, after));
+        assert_eq!(compiled_param(&out, "lead_trk.tune", "cents"), to);
+    }
+}
+
+#[test]
+fn duration_ratio_and_level_inputs_preserve_their_chosen_units() {
+    for (call, id, from, to, before, after) in [
+        (
+            "comp(attack = 0.02s)",
+            "attack_ms",
+            20.,
+            30.,
+            "0.02s",
+            "0.03s",
+        ),
+        ("comp(attack = 20ms)", "attack_ms", 20., 30., "20ms", "30ms"),
+        (
+            "fx.delay(time = 0.5beats)",
+            "time_s",
+            0.25,
+            0.375,
+            "0.5beats",
+            "0.75beats",
+        ),
+        ("fx.delay(mix = 50%)", "mix", 0.5, 0.25, "50%", "25%"),
+    ] {
+        let src = format!(
+            "{HEAD}track lead_trk = lead -> synth.studio() -> [{call}.id(\"source\")] -> master\n"
+        );
+        let out = put(&src, &param("lead_trk.source", id, from, to)).unwrap();
+        assert_eq!(out, src.replace(before, after));
+        assert_eq!(compiled_param(&out, "lead_trk.source", id), to);
+    }
+}

@@ -3376,7 +3376,7 @@ fn inspector_param_slider(
     let init_n = p.normalized;
     let def_n = param_to_norm(p.default_value, p.scale);
     let dirty = (p.value - p.default_value).abs() > 1e-3;
-    let def_fmt = crate::mix::format_param_value(p.default_value, p.scale);
+    let def_fmt = crate::mix::format_param_value(p.default_value, p.scale, p.domain);
 
     col()
         .key(format!("flow-p-{si}-{pi}"))

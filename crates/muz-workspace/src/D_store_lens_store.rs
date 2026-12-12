@@ -572,3 +572,51 @@ fn answers_must_name_a_recorded_request_and_an_offered_candidate() -> Result<()>
     assert_eq!(store.list_answers()?.len(), 1);
     Ok(())
 }
+
+#[test]
+fn pitch_shift_edits_preserve_the_written_unit_and_device_id() -> Result<()> {
+    for (insert, expected) in [
+        ("fx.pitch_shift(cents = 20)", "fx.pitch_shift(cents = 30)"),
+        ("fx.pitch_shift(cents = 20c)", "fx.pitch_shift(cents = 30c)"),
+        (
+            "fx.pitch_shift(cents = 20c).id(\"tune\")",
+            "fx.pitch_shift(cents = 30c).id(\"tune\")",
+        ),
+        (
+            "fx.pitch_shift(cents = 0.2st).id(\"tune\")",
+            "fx.pitch_shift(cents = 0.3st).id(\"tune\")",
+        ),
+        (
+            "fx(\"fx.pitch_shift\", { cents: 20c }).id(\"tune\")",
+            "fx(\"fx.pitch_shift\", { cents: 30c }).id(\"tune\")",
+        ),
+    ] {
+        let temp = tempdir()?;
+        let path = temp.path().join("piece.mz");
+        let src = PIECE.replace("-> band_bus", &format!("-> [{insert}] -> band_bus"));
+        fs::write(&path, &src)?;
+        let store = CollaborationStore::open(temp.path())?;
+        let compiled = muz_score::compile_source_str("piece.mz", &src).unwrap();
+        let dev = compiled
+            .topology
+            .devices
+            .iter()
+            .find(|d| d.spec.type_id == "fx.pitch_shift")
+            .unwrap();
+        let change = record(
+            temp.path(),
+            &store,
+            vec![ChangeMutation::Param(ParamOverrideOp {
+                node_path: dev.path.clone(),
+                param: ParamIdx(1),
+                param_id: "cents".into(),
+                from_value: 20.0,
+                to_value: 30.0,
+            })],
+        )?;
+        store.stage_change(&change)?;
+        store.apply_staged_change(&change.ulid, 1, None)?;
+        assert_eq!(fs::read_to_string(&path)?, src.replace(insert, expected));
+    }
+    Ok(())
+}
