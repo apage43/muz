@@ -100,6 +100,13 @@ pub(super) fn label_groups(groups: &mut [BusGroup]) {
 }
 
 impl DeskState {
+    pub(crate) fn track_label(&self, ti: usize) -> &str {
+        self.strips
+            .get(ti)
+            .filter(|strip| !strip.is_bus)
+            .map_or("track", |strip| &strip.short_name)
+    }
+
     pub(crate) fn bus_label<'a>(&'a self, id: &'a str) -> &'a str {
         self.bus_groups()
             .iter()
@@ -246,6 +253,35 @@ fn dense_labels_survive_grouping_and_keyboard_navigation() {
             rt.frame(0.016);
             assert_eq!(rt.state.selection.track, 2);
             assert!(rt.presented("lane-name-2").is_some());
+            for button in [
+                "toggle-flow",
+                "flow-mode-Devices",
+                "toggle-sketch",
+                "toggle-keys",
+                "toggle-source",
+                "source-close-btn",
+            ] {
+                let ([x, y, w, h], _) = rt
+                    .presented(button)
+                    .unwrap_or_else(|| panic!("missing {button}"));
+                rt.pointer_down(x + w / 2., y + h / 2.);
+                rt.pointer_up(x + w / 2., y + h / 2.);
+                rt.frame(0.016);
+                assert_eq!(
+                    rt.state.selection.track, 2,
+                    "selection changed after {button}"
+                );
+            }
+            assert_eq!(rt.state.shell.flow_mode, crate::FlowMode::Devices);
+            assert_eq!(rt.state.shell.dock, Some(crate::Dock::Sketch));
+            assert!(rt.state.shell.keys_open);
+            assert_eq!(rt.state.shell.stage, crate::Stage::Timeline);
+            assert_eq!(rt.state.track_label(2), "S1 · 03");
+            crate::scenes::scene_review_abx(&mut rt.state);
+            rt.state.shell.review_tab = crate::ReviewTab::PendingEdits;
+            rt.invalidate();
+            rt.frame(0.016);
+            assert!(rt.presented("chg-scope-0-0").is_some());
         }
     }
 }

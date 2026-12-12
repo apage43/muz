@@ -820,6 +820,27 @@ fn notes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
 // 3. Pending Edits & Plain-Language Source Changes Preview
 // ============================================================================
 
+fn edit_scope(s: &DeskState, mutation: &muz_proto::ChangeMutation) -> String {
+    use muz_proto::{ChangeMutation, ParamScope};
+    match mutation {
+        ChangeMutation::Param(op) => match &op.scope {
+            Some(ParamScope::Linked(impact)) => {
+                format!("Linked · {} controls\n{impact}", impact.controls.len())
+            }
+            Some(ParamScope::Local) => format!("Local · {}.{}", op.node_path, op.param_id),
+            None => format!("Single control · {}.{}", op.node_path, op.param_id),
+        },
+        ChangeMutation::Score(op) => {
+            let (first, last) = s.bars_covering(op.span);
+            let policy = match op.boundary_policy {
+                muz_types::BoundaryPolicy::ForbidCrossingSustains => "protect held notes",
+                muz_types::BoundaryPolicy::ClipIncomingSustainsAtStart => "trim held notes",
+            };
+            format!("{} · bars {first}–{last} · {policy}", op.part_id)
+        }
+    }
+}
+
 fn changes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
     let tight_changes = inner_w < 360.0;
     let mut c = col()
@@ -882,9 +903,11 @@ fn changes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
 
     for (ci, ch) in s.edits.changes.iter().enumerate() {
         let (lbg, lfg, llbl) = theme::lens_colors(ch.lens_grade);
-        let audition_failure = s
-            .audition_failure(&ch.record.ulid)
-            .map(|why| body_text(format!("Not heard as staged: {why}"), theme::bad()));
+        let audition_failure = s.audition_failure(&ch.record.ulid).map(|why| {
+            body_text(format!("Not heard as staged: {why}"), theme::bad())
+                .wrap()
+                .w_full()
+        });
         c = c.child(
             col()
                 .key(format!("chg-{ci}"))
@@ -908,6 +931,18 @@ fn changes_section(s: &DeskState, inner_w: f32, _compact: bool) -> El {
                                 .truncate()
                                 .help_when_truncated(&ch.record.summary),
                         ),
+                )
+                .children(
+                    ch.record
+                        .mutations
+                        .iter()
+                        .enumerate()
+                        .map(|(mi, mutation)| {
+                            meta_text(edit_scope(s, mutation), theme::dim())
+                                .key(format!("chg-scope-{ci}-{mi}"))
+                                .wrap()
+                                .w_full()
+                        }),
                 )
                 .children(audition_failure)
                 .child(

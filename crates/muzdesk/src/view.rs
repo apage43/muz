@@ -2726,10 +2726,13 @@ fn keyboard_panel(s: &DeskState, w: f32, h: f32, compact: bool) -> El {
                 .items_center()
                 .gap(6.0)
                 .child(
-                    body_bold(format!("Playing: {track_name}"), theme::text())
-                        .min_w(0.0)
-                        .truncate()
-                        .help_when_truncated(format!("Playing {track_name}'s instrument")),
+                    body_bold(
+                        format!("Playing: {}", s.track_label(s.selection.track)),
+                        theme::text(),
+                    )
+                    .min_w(0.0)
+                    .truncate()
+                    .help_when_truncated(format!("Playing {track_name}'s instrument")),
                 ),
         )
         .child(

@@ -102,7 +102,7 @@ For a preference vote, use `mz request --blind` with a prompt and two or more ca
 
 In **Review**, choose a pair, then press Space to play. The two slots always use the A and B keys. For example, when comparing A with C, the B key plays C. The banner shows both assignments. Desk matches the louder recording to the quieter one. It ignores every other file. Export the same span with the same start for both files. Desk converts sample rates and checks duration but cannot detect a shifted start in two files of equal length.
 
-Read the heading above A/B/X before voting. It identifies the request by number and ID or names the comparison between current source and pending edits. A request without two attached files can still receive an answer. If an attached file is missing, restore it and retry the pair.
+Review → Edits lists the controls in a linked change, the target of a local edit or the bar range and held-note policy of a passage. Read the heading above A/B/X before voting. It identifies the request by number and ID or names the comparison between current source and pending edits. A request without two attached files can still receive an answer. If an attached file is missing, restore it and retry the pair.
 
 **Heard** means the audio output received non-silent samples from that candidate in its own slot. Loading, switching and playing X leave that mark alone. Use **Choose** and **Send answer** to vote for the stored candidate ID. Sending an unheard choice with audio available takes a second press. Blind requests show IDs in place of labels, so choose neutral IDs and a neutral prompt.
 

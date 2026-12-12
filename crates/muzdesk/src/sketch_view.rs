@@ -212,7 +212,7 @@ fn sketch_range_row(s: &DeskState, f: &SketchFrame, compact: bool) -> El {
             st.sketch_view.track_picker_open = !st.sketch_view.track_picker_open;
         })
         .child(
-            control_text(track_name, theme::text())
+            control_text(s.track_label(s.selection.track), theme::text())
                 .min_w(0.0)
                 .truncate()
                 .help_when_truncated(track_name),
@@ -1797,7 +1797,7 @@ pub fn sketch_track_picker_overlay(s: &DeskState) -> Option<El> {
                         .min_w(0.0)
                         .child(dot(6.0, theme::track(ti)))
                         .child(
-                            control_text(&tr.track_id, theme::text())
+                            control_text(s.track_label(ti), theme::text())
                                 .min_w(0.0)
                                 .truncate(),
                         ),
