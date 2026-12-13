@@ -226,7 +226,7 @@ pub(crate) fn format_bound(unit: GateUnit, bound: GateBound) -> String {
     }
 }
 
-fn unevaluated_reason(reason: GateUnevaluated) -> std::borrow::Cow<'static, str> {
+fn unevaluated_reason(gate_id: &str, reason: GateUnevaluated) -> std::borrow::Cow<'static, str> {
     let text = match reason {
         GateUnevaluated::UnknownTarget => "the target is not a part, track, bus, or `master`",
         GateUnevaluated::NoBoundPart => "the target has no part bound to it",
@@ -239,8 +239,12 @@ fn unevaluated_reason(reason: GateUnevaluated) -> std::borrow::Cow<'static, str>
         GateUnevaluated::NoReference => {
             "no reference WAV was given; pass `--reference <target>=<file.wav>`"
         }
+        GateUnevaluated::NotZoneSampler if gate_id == "zone_coverage" => {
+            "the target has no `sampler.zones` or `sampler.sfz` instrument"
+        }
         GateUnevaluated::NotZoneSampler => "the target has no `sampler.zones` instrument",
         GateUnevaluated::SampleUnreadable => "the length of a zone's sample could not be read",
+        GateUnevaluated::SfzUnreadable => "the target's SFZ program could not be read",
         GateUnevaluated::NoNotes => "the target part has no notes",
         GateUnevaluated::ReferenceLengthMismatch {
             rendered_frames,
@@ -285,18 +289,18 @@ pub(crate) fn metric_report(m: &GateMetric, bounds: &RuleBounds) -> String {
             "target `{}`{section}: {} not checked: {}",
             m.target,
             format_value(unit, m.value),
-            unevaluated_reason(*reason)
+            unevaluated_reason(&m.gate_id, *reason)
         ),
         Some(GateDetail::Unevaluated(GateUnevaluated::NotFinite)) => format!(
             "target `{}`{section}: measured {}: {}",
             m.target,
             format_value(unit, m.value),
-            unevaluated_reason(GateUnevaluated::NotFinite)
+            unevaluated_reason(&m.gate_id, GateUnevaluated::NotFinite)
         ),
         Some(GateDetail::Unevaluated(reason)) => format!(
             "target `{}`{section}: not checked: {}",
             m.target,
-            unevaluated_reason(*reason)
+            unevaluated_reason(&m.gate_id, *reason)
         ),
         detail => {
             if let Some(GateDetail::Notes(notes)) = detail {
@@ -394,6 +398,34 @@ pub(crate) fn metrics_table(
         table.push('\n');
     }
     table.trim_end().to_owned()
+}
+
+/// One-line stderr notice explaining why audio baseline deltas were omitted.
+pub(crate) fn baseline_mismatch(changes: &[muz_gates::ScopeChange]) -> String {
+    use muz_gates::ScopeChange;
+
+    if changes.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = changes
+        .iter()
+        .map(|change| match change {
+            ScopeChange::SampleRate(before, after) => format!("sample_rate {before} -> {after}"),
+            ScopeChange::StartFrame(before, after) => format!("start_frame {before} -> {after}"),
+            ScopeChange::Frames(before, after) => format!("frames {before} -> {after}"),
+            ScopeChange::Section(before, after) => format!(
+                "section {} -> {}",
+                before.as_deref().unwrap_or("full"),
+                after.as_deref().unwrap_or("full"),
+            ),
+            ScopeChange::Settings => "analysis settings changed".to_owned(),
+            ScopeChange::MissingAnalysis => "baseline lacks analysis scope".to_owned(),
+        })
+        .collect();
+    format!(
+        "note: audio baseline deltas omitted because analysis scope did not match ({})",
+        parts.join(", ")
+    )
 }
 
 /// Collapse only identical source pairs in the same part and section.

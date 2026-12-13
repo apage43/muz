@@ -721,6 +721,19 @@ fn baselines_identify_windows_rates_and_reference_audio() {
     let mut same = run(&wave);
     attach_baseline_deltas("p", &mut same, "p", &saved).unwrap();
     assert_eq!(same[0].baseline_delta, Some(0.0));
+    let mut without_scope = saved.clone();
+    without_scope[0].analysis = None;
+    assert_eq!(
+        attach_baseline_deltas("p", &mut same, "p", &without_scope).unwrap(),
+        [ScopeChange::MissingAnalysis]
+    );
+    assert!(same[0].baseline_delta.is_none());
+    without_scope[0].target = "different".into();
+    assert!(
+        attach_baseline_deltas("p", &mut same, "p", &without_scope)
+            .unwrap()
+            .is_empty()
+    );
     let mut changed = run(&other);
     for field in [0, 1, 2] {
         let mut m = same[0].clone();
@@ -732,7 +745,21 @@ fn baselines_identify_windows_rates_and_reference_audio() {
         }
         changed.push(m);
     }
-    attach_baseline_deltas("p", &mut changed, "p", &saved).unwrap();
+    let mut section = same[0].clone();
+    section.section = Some("first#1".into());
+    changed.push(section);
+    changed.push(changed[2].clone());
+    let diffs = attach_baseline_deltas("p", &mut changed, "p", &saved).unwrap();
+    assert_eq!(
+        diffs,
+        [
+            ScopeChange::Section(None, Some("first#1".into())),
+            ScopeChange::SampleRate(RATE, 44_100),
+            ScopeChange::StartFrame(0, 1),
+            ScopeChange::Frames(4800, 4801),
+            ScopeChange::Settings,
+        ]
+    );
     assert!(changed.iter().all(|m| m.baseline_delta.is_none()));
 }
 

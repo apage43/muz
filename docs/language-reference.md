@@ -479,8 +479,8 @@ Run `mz devices list` for the full parameter table and `mz devices inspect <id>`
   - `prosody([max_phrase = 5.5s])` — maximum unbroken vocal phrase duration in seconds.
   - `range(<bound Pitch>)` — performed pitch floor, ceiling, or window.
   - `monophonic([tolerance = 0beats])` — maximum simultaneous note overlap (tolerance in beats).
-  - `overrun` / `sample_overrun` — checks held notes against `sampler.zones` WAV/FLAC recording lengths (warns on other instrument types).
-  - `zone_coverage` — verifies every note is covered by a zone of its `sampler.zones` instrument.
+  - `overrun` / `sample_overrun` — checks held notes against `sampler.zones` WAV/FLAC recording lengths only (warns on other instrument types).
+  - `zone_coverage` — verifies every performed note is covered by a zone of its `sampler.zones` instrument or, when explicitly declared, by the resolved `sampler.sfz` instrument profile (including includes, options and keyswitches across key and velocity ranges as a static upper bound without dynamic gates or sample decoding). Existing `W0353` warnings are unchanged.
 - **Acoustic rules** (accept `scope = full | section | any | "section" | "section#k"`, default `any`; invalid scope or unknown section is `E0421`):
   - `lufs(<bound LUFS>)`, `lra(<bound LU|dB>)`, `true_peak(<bound dBTP|dB>)`, `crest(<bound dB>)`, `ltas(lo..hi Hz, <bound dB>)`, `ms_ratio(<bound dB>)`, `sub_mono_corr(cutoff Hz | < cutoff Hz, <bound -1..1>)`, `stem_null(<bound dB>)` (compares against a reference WAV supplied via `mz check --audio --reference <target>=<file.wav>`).
 - **Boolean assertions (`check <expr> [, <message_expr>]`):** `<expr>` must evaluate to a boolean (`E0422`), and the optional message may be any expression evaluating to a string (`E0423`). A false assertion fails `mz check` (exit 1) while allowing `mz eval` and `mz render` to run. Rule lowering errors use `E0410`-`E0423` (evaluation errors in assertions report the evaluator's own diagnostic code, or `E0401` as fallback).

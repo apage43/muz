@@ -29,7 +29,7 @@ pub mod strings;
 mod zones;
 
 pub use acoustic::{AudioMeasurements, DB_FLOOR, FrameCountMismatch, stem_null_diff_db};
-pub use baseline::{ComparisonError, attach_baseline_deltas};
+pub use baseline::{ComparisonError, ScopeChange, attach_baseline_deltas};
 pub use presentation::{GateUnit, metric_label, metric_unit};
 pub use prosody::{check_part_prosody, check_pitch_range, lookup_word_phones, word_syllables};
 pub use samples::sample_seconds;
@@ -463,8 +463,8 @@ fn assertion_metric(assertion: &CheckAssertionResult) -> GateMetric {
 /// - A declaration whose target is not a part, track, bus or `master` fails
 ///   with `target.unresolved`, whatever kinds of rule it holds.
 /// - A score rule on a target with no bound part fails with `target.unresolved`.
-/// - `overrun` and `zone_coverage` read the zones of the target's
-///   `sampler.zones` instrument; on any other instrument they report a warning.
+/// - `overrun` and `zone_coverage` read `sampler.zones` tables. Declared
+///   `zone_coverage` also checks the static region map of `sampler.sfz`.
 /// - A track whose part sends notes that no zone of its `sampler.zones`
 ///   instrument answers gets a `zone_coverage` warning without being declared.
 /// - Each assertion becomes an `assert` metric that fails when it is false.
@@ -569,15 +569,29 @@ fn evaluate_static(input: &StaticCheckInput<'_>, knows_buses: bool) -> Vec<GateM
                     let voices = allocations(performed);
                     let mut notes = Vec::new();
                     let mut samplers = 0;
-                    let mut unreadable = false;
-                    for zones in target_tracks(topology, target)
+                    let mut unreadable = None;
+                    for device in target_tracks(topology, target)
                         .into_iter()
-                        .filter_map(|t| zones::zone_sampler(topology, t))
+                        .filter_map(|t| zones::instrument(topology, t))
                     {
+                        if !overrun && device.spec.type_id == "sampler.sfz" {
+                            samplers += 1;
+                            match zones::uncovered_sfz_notes(device, input.root_dir, tones, &voices)
+                            {
+                                Some(found) => notes.extend(found),
+                                None => unreadable = Some(GateUnevaluated::SfzUnreadable),
+                            }
+                            continue;
+                        }
+                        let Some(zones) = zones::zone_sampler(device) else {
+                            continue;
+                        };
                         samplers += 1;
                         if overrun {
                             let found = zones::zone_overruns(zones, tones, &voices, &mut lengths);
-                            unreadable |= found.unreadable;
+                            if found.unreadable {
+                                unreadable = Some(GateUnevaluated::SampleUnreadable);
+                            }
                             notes.extend(found.notes);
                         } else {
                             notes.extend(zones::uncovered_notes(zones, tones, &voices));
@@ -591,14 +605,8 @@ fn evaluate_static(input: &StaticCheckInput<'_>, knows_buses: bool) -> Vec<GateM
                             GateSeverity::Warn,
                             GateUnevaluated::NotZoneSampler,
                         )
-                    } else if notes.is_empty() && unreadable {
-                        unevaluated(
-                            gate_id,
-                            target,
-                            None,
-                            GateSeverity::Warn,
-                            GateUnevaluated::SampleUnreadable,
-                        )
+                    } else if let Some(reason) = unreadable.filter(|_| notes.is_empty()) {
+                        unevaluated(gate_id, target, None, GateSeverity::Warn, reason)
                     } else {
                         note_count_metric(gate_id, target, notes, GateSeverity::Fail)
                     });
@@ -622,7 +630,7 @@ fn evaluate_static(input: &StaticCheckInput<'_>, knows_buses: bool) -> Vec<GateM
     // Undeclared zone coverage: a note no zone answers is dropped by the sampler.
     for track in &topology.tracks {
         let (Some(zones), Some(part_id)) = (
-            zones::zone_sampler(topology, track),
+            zones::instrument(topology, track).and_then(zones::zone_sampler),
             track.part_id.as_deref(),
         ) else {
             continue;

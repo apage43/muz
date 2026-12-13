@@ -951,6 +951,7 @@ fn lower_part_decl(
                         ringing: rings,
                         tone_scopes,
                         tone_sources,
+                        tone_pitch_sources,
                         tone_calls,
                         ..
                     } = placed;
@@ -972,6 +973,7 @@ fn lower_part_decl(
                     );
                     perf_entry.push_source(mod_key, p.name.span, &events);
                     perf_entry.tone_sources.extend(tone_sources);
+                    perf_entry.tone_pitch_sources.extend(tone_pitch_sources);
                     perf_entry.tone_calls.extend(tone_calls);
                     entry.events.extend(events);
                     perf_entry.tone_meta.extend(metas);
@@ -1156,6 +1158,9 @@ fn lower_part_decl(
         );
         perf_entry.push_source(mod_key, p.name.span, &events);
         perf_entry.tone_sources.extend(lowered.perf.tone_sources);
+        perf_entry
+            .tone_pitch_sources
+            .extend(lowered.perf.tone_pitch_sources);
         perf_entry.tone_calls.extend(lowered.perf.tone_calls);
         entry.events.extend(events);
         entry.syllables.extend(
@@ -1331,6 +1336,9 @@ fn apply_override(
     );
     perf_entry.push_source(mod_key, ov.part.span, &lowered.events);
     perf_entry.tone_sources.extend(lowered.perf.tone_sources);
+    perf_entry
+        .tone_pitch_sources
+        .extend(lowered.perf.tone_pitch_sources);
     perf_entry.tone_calls.extend(lowered.perf.tone_calls);
     entry.events.extend(lowered.events);
     perf_entry.tone_meta.extend(lowered.perf.tone_meta);
@@ -2607,7 +2615,7 @@ fn collect_extern_value(
     // Imported modules and records nest; a bound keeps a pathological value finite.
     const MAX_DEPTH: usize = 8;
     match v {
-        Value::Num { value, dim } => {
+        Value::Num { value, dim, .. } => {
             consts.insert(full.to_owned(), (*value, (*dim).into()));
         }
         Value::List(xs) => {
@@ -2796,6 +2804,7 @@ fn spine_length_ticks(
         Value::Num {
             value,
             dim: DimHint::Ticks | DimHint::None,
+            ..
         } if value.is_finite() => v.as_ticks(),
         _ => {
             spine_type_issue(item, "a length in beats", &v, mod_key, expr.span, issues);
@@ -3258,10 +3267,12 @@ fn build_form_spine(
             Value::Num {
                 value,
                 dim: DimHint::Seconds | DimHint::None,
+                ..
             } if value.is_finite() => Some(value.max(0.0)),
             Value::Num {
                 value,
                 dim: DimHint::Ticks,
+                ..
             } if value.is_finite() => {
                 let end_bpm = sections
                     .last()
@@ -3712,6 +3723,7 @@ fn lower_part_body(
         events.extend(placed.events);
         perf.tone_meta.extend(placed.metas);
         perf.tone_sources.extend(placed.tone_sources);
+        perf.tone_pitch_sources.extend(placed.tone_pitch_sources);
         perf.tone_calls.extend(placed.tone_calls);
         perf.gestures.extend(placed.gestures);
         // Each block's scopes (from spliced patterns) join the body's.
@@ -3952,6 +3964,7 @@ fn value_to_cents(v: &Value) -> Option<f32> {
         Value::Num {
             value,
             dim: DimHint::Semitones,
+            ..
         } => Some((value * 100.0) as f32),
         other => other.as_f64().map(|f| f as f32),
     }
@@ -4130,6 +4143,7 @@ fn tempo_spec_to_curve(
                 Some(Value::Num {
                     value,
                     dim: DimHint::Bpm | DimHint::None,
+                    ..
                 }) if value.is_finite() && value > 0.0 => TempoCurve::ConstantBpm(value),
                 Some(other) => {
                     let expected = "a tempo in bpm or a curve";

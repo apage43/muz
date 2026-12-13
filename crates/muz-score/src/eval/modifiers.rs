@@ -143,9 +143,9 @@ impl super::PatternVal {
                 // Keep the original note for navigation. A composed note
                 // still reports performance errors at its placement.
                 if let Some(loc) = nested.source.take()
-                    && nested.calls.0.is_empty()
+                    && nested.calls.sites.is_empty()
                 {
-                    nested.calls.0.push(loc);
+                    nested.calls.sites.push(loc);
                 }
                 nested.scope = n.scope.map(|s| s + base).or(wrap);
                 nested
@@ -342,7 +342,7 @@ impl Evaluator {
         value: &Value,
         arg: Arg,
     ) -> Result<f64, String> {
-        let Value::Num { value, dim } = value else {
+        let Value::Num { value, dim, .. } = value else {
             return self.fail(EvalErrorKind::ArgumentType {
                 callee: callee.to_owned(),
                 name: name.to_owned(),
@@ -838,9 +838,8 @@ impl Evaluator {
                 {
                     let (start, end, dim) = (*start, *end, *dim);
                     let lo =
-                        self.modifier_number(n, "start", &Value::Num { value: start, dim }, SCALE)?;
-                    let hi =
-                        self.modifier_number(n, "end", &Value::Num { value: end, dim }, SCALE)?;
+                        self.modifier_number(n, "start", &Value::quantity(start, dim), SCALE)?;
+                    let hi = self.modifier_number(n, "end", &Value::quantity(end, dim), SCALE)?;
                     PerformModifier::Dynamics {
                         start_scale: lo as f32,
                         end_scale: hi as f32,

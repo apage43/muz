@@ -271,6 +271,19 @@ track right = two -> synth.studio() -> master @ level, pan = 1
         150.0
     );
 
+    // Changing the duration invalidates every audio comparison, once per run.
+    assert!(!run.stderr.contains("frames"), "{}", run.all());
+    let longer = score.replace("last:1", "last:2");
+    std::fs::write(&path, format!("{longer}{rules}")).unwrap();
+    let (run, rows) = compare();
+    assert!(run.ok, "{}", run.all());
+    assert!(rows.iter().all(|row| row["baseline_delta"].is_null()));
+    assert_eq!(run.stderr.matches("frames").count(), 1, "{}", run.all());
+    for row in [&original[0], &rows[0]] {
+        let frames = row["analysis"]["frames"].as_u64().unwrap();
+        assert!(run.stderr.contains(&frames.to_string()), "{}", run.all());
+    }
+
     let reordered = "check master: sub_mono_corr(150Hz, > -1), sub_mono_corr(35Hz, > 0.99), sub_mono_corr(35Hz, > -1), sub_mono_corr(80Hz, > -1), ltas(4kHz..8kHz, < 0dB), ltas(2kHz..4kHz, < 0dB)\n";
     std::fs::write(&path, format!("{score}// moved\n{reordered}")).unwrap();
     let (run, rows) = compare();

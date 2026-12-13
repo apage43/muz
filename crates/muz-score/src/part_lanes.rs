@@ -118,10 +118,7 @@ pub(crate) fn lower_part_lanes(
                 }
                 let mut waypoints = Vec::with_capacity(lane.points.len());
                 for &(tick, value) in &lane.points {
-                    let v = Value::Num {
-                        value,
-                        dim: crate::eval::lane_dim(lane.unit),
-                    };
+                    let v = Value::quantity(value, crate::eval::lane_dim(lane.unit));
                     match eval.automation_value(&dev.spec, param, &lane.name, None, &v) {
                         Ok(y) if y.is_finite() => waypoints.push((
                             tick,

@@ -313,7 +313,9 @@ fn annotation_mismatch(name: &str, ty: Option<&TypeRef>, value: &Value) -> Optio
         ("List" | "Array" | "FxChain", v) => matches!(v, Value::List(_)),
         ("Record" | "Map", v) => matches!(v, Value::Record(_)),
         ("Fn", v) => matches!(v, Value::Closure(_) | Value::PatchRef { .. }),
-        ("Int", v) => matches!(v, Value::Num { value, dim: DimHint::None } if value.fract() == 0.0),
+        ("Int", v) => {
+            matches!(v, Value::Num { value, dim: DimHint::None, .. } if value.fract() == 0.0)
+        }
         ("Float" | "Number" | "Scalar", v) => {
             matches!(
                 v,
@@ -424,7 +426,7 @@ impl NoteMetaValue {
         match v {
             Value::Null => Ok(Self::Null),
             Value::Bool(b) => Ok(Self::Bool(*b)),
-            Value::Num { value, dim } => Ok(Self::Num {
+            Value::Num { value, dim, .. } => Ok(Self::Num {
                 value: *value,
                 dim: *dim,
             }),
@@ -452,10 +454,7 @@ impl NoteMetaValue {
         match self {
             Self::Null => Value::Null,
             Self::Bool(b) => Value::Bool(*b),
-            Self::Num { value, dim } => Value::Num {
-                value: *value,
-                dim: *dim,
-            },
+            Self::Num { value, dim } => Value::quantity(*value, *dim),
             Self::Str(s) => Value::Str(s.clone()),
             Self::List(xs) => Value::list(xs.iter().map(Self::to_value).collect()),
             Self::Record(m) => {
@@ -480,7 +479,10 @@ fn parse_meta_record(
 /// Comparing them would invalidate the meter layout of an otherwise
 /// untouched drum pattern just because it passed through a function.
 #[derive(Clone, Debug, Default)]
-pub struct CallSites(pub(crate) Vec<muz_types::SourceLocation>);
+pub struct CallSites {
+    pub(crate) sites: Vec<muz_types::SourceLocation>,
+    pub(crate) pitch_source: Option<muz_types::SourceLocation>,
+}
 
 impl PartialEq for CallSites {
     fn eq(&self, _other: &Self) -> bool {
@@ -522,18 +524,18 @@ pub struct PatternNote {
 
 impl PatternNote {
     fn record_call(&mut self, file: &str, span: ByteSpan) {
-        if self.calls.0.is_empty()
+        if self.calls.sites.is_empty()
             && let Some(source) = &self.source
         {
-            self.calls.0.push(source.clone());
+            self.calls.sites.push(source.clone());
         }
         if self
             .calls
-            .0
+            .sites
             .last()
             .is_none_or(|loc| loc.file != file || loc.span != span)
         {
-            self.calls.0.push(muz_types::SourceLocation {
+            self.calls.sites.push(muz_types::SourceLocation {
                 file: file.to_owned(),
                 span,
             });
@@ -590,38 +592,33 @@ impl PatternNote {
         let mut m = BTreeMap::new();
         m.insert(
             "at".into(),
-            Value::Num {
-                value: self.at_ticks as f64,
-                dim: DimHint::Ticks,
-            },
+            Value::quantity(self.at_ticks as f64, DimHint::Ticks),
         );
         m.insert(
             "dur".into(),
-            Value::Num {
-                value: self.dur_ticks as f64,
-                dim: DimHint::Ticks,
-            },
+            Value::quantity(self.dur_ticks as f64, DimHint::Ticks),
         );
         m.insert(
             "pitch".into(),
             Value::Num {
                 value: self.midi_in_key(key),
                 dim: DimHint::Pitch,
+                source: self
+                    .calls
+                    .pitch_source
+                    .as_ref()
+                    .or(self.source.as_ref())
+                    .cloned()
+                    .map(Rc::new),
             },
         );
         m.insert(
             "velocity".into(),
-            Value::Num {
-                value: self.velocity as f64,
-                dim: DimHint::Ratio,
-            },
+            Value::quantity(self.velocity as f64, DimHint::Ratio),
         );
         m.insert(
             "gate".into(),
-            Value::Num {
-                value: self.gate as f64,
-                dim: DimHint::Ratio,
-            },
+            Value::quantity(self.gate as f64, DimHint::Ratio),
         );
         let text = |v: &Option<String>| v.clone().map_or(Value::Null, Value::Str);
         m.insert("lyric".into(), text(&self.vocal.lyric));
@@ -646,20 +643,14 @@ impl PatternNote {
         m.insert("articulation".into(), Value::Str(self.articulation.clone()));
         m.insert(
             "glide_s".into(),
-            Value::Num {
-                value: self.glide_s,
-                dim: DimHint::Seconds,
-            },
+            Value::quantity(self.glide_s, DimHint::Seconds),
         );
         m.insert("slur".into(), Value::Bool(self.slur));
         m.insert("tie".into(), Value::Bool(self.tie));
         let mut expr_rec = BTreeMap::new();
         for (k, v) in &self.express {
             let val = match v {
-                ExpressCurve::Scalar(s) => Value::Num {
-                    value: *s as f64,
-                    dim: DimHint::None,
-                },
+                ExpressCurve::Scalar(s) => Value::quantity(*s as f64, DimHint::None),
                 ExpressCurve::Piecewise(pts) => Value::list(
                     pts.iter()
                         .map(|(t, y)| {
@@ -689,10 +680,7 @@ impl PatternNote {
         m.insert(
             "bend".into(),
             match self.bend {
-                Some(b) => Value::Num {
-                    value: b as f64,
-                    dim: DimHint::Semitones,
-                },
+                Some(b) => Value::quantity(b as f64, DimHint::Semitones),
                 None => Value::num(0.0),
             },
         );
@@ -764,7 +752,9 @@ impl PatternNote {
             };
         // A number of one of `dims` (or plain), read as is.
         let number = |field: &str, v: &Value, dims: &[DimHint], expected: &'static str| match v {
-            Value::Num { value, dim } if *dim == DimHint::None || dims.contains(dim) => Ok(*value),
+            Value::Num { value, dim, .. } if *dim == DimHint::None || dims.contains(dim) => {
+                Ok(*value)
+            }
             Value::Num { dim, .. } => Err(EvalErrorKind::ArgumentUnit {
                 callee: callee.to_owned(),
                 name: field.to_owned(),
@@ -787,6 +777,7 @@ impl PatternNote {
             }
         }
         if let Some(v) = given("pitch") {
+            out.calls.pitch_source = v.number_source();
             let midi = match v {
                 Value::Str(s) => parse_scientific_pitch(s),
                 v => Some(number(
@@ -1340,6 +1331,9 @@ pub enum Value {
     Null,
     Bool(bool),
     Num {
+        /// Carried through binding, indexing and callback arguments. Numerical
+        /// operations start a new expression, never guessing between operands.
+        source: Option<Rc<muz_types::SourceLocation>>,
         value: f64,
         dim: DimHint,
     },
@@ -1373,6 +1367,28 @@ pub enum Value {
 }
 
 impl Value {
+    // map and flat_map return patterns inside lists. Keep the invocation
+    // before seq/stack takes the patterns out. Avoid expanding shared trees
+    // of nested lists on every function return.
+    fn record_pattern_call(&mut self, file: &str, span: ByteSpan) {
+        let record = |pattern: &mut Rc<PatternVal>| {
+            for note in &mut Rc::make_mut(pattern).notes {
+                note.record_call(file, span);
+            }
+        };
+        match self {
+            Self::Pattern(pattern) => record(pattern),
+            Self::List(items) if items.iter().any(|item| matches!(item, Self::Pattern(_))) => {
+                for item in Rc::make_mut(items) {
+                    if let Self::Pattern(pattern) = item {
+                        record(pattern);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn list(v: Vec<Value>) -> Self {
         Self::List(Rc::new(v))
     }
@@ -1429,18 +1445,27 @@ impl Value {
         Self::Curve(Rc::new(c))
     }
 
-    pub fn num(value: f64) -> Self {
+    pub fn quantity(value: f64, dim: DimHint) -> Self {
         Self::Num {
             value,
-            dim: DimHint::None,
+            dim,
+            source: None,
         }
     }
 
-    pub fn ticks(t: i64) -> Self {
-        Self::Num {
-            value: t as f64,
-            dim: DimHint::Ticks,
+    fn number_source(&self) -> Option<muz_types::SourceLocation> {
+        match self {
+            Self::Num { source, .. } => source.as_deref().cloned(),
+            _ => None,
         }
+    }
+
+    pub fn num(value: f64) -> Self {
+        Self::quantity(value, DimHint::None)
+    }
+
+    pub fn ticks(t: i64) -> Self {
+        Self::quantity(t as f64, DimHint::Ticks)
     }
 
     pub fn as_f64(&self) -> Option<f64> {
@@ -1478,6 +1503,7 @@ impl Value {
             Self::Num {
                 value,
                 dim: DimHint::Ticks,
+                ..
             } => Some(value.round() as i64),
             Self::Num { value, .. } => Some((value * CANONICAL_PPQ as f64).round() as i64),
             _ => None,
@@ -1865,6 +1891,7 @@ impl Evaluator {
             Value::Num {
                 value,
                 dim: DimHint::Pitch | DimHint::None,
+                ..
             } => Ok(*value),
             Value::Str(s) if parse_scientific_pitch(s).is_some() => {
                 Ok(parse_scientific_pitch(s).expect("checked"))
@@ -2044,7 +2071,19 @@ impl Evaluator {
             });
         }
         self.depth += 1;
-        let result = self.eval_expr_inner(expr, locals);
+        let mut result = self.eval_expr_inner(expr, locals);
+        if let Ok(Value::Num {
+            source,
+            dim: DimHint::Pitch | DimHint::None,
+            ..
+        }) = &mut result
+            && source.is_none()
+        {
+            *source = Some(Rc::new(muz_types::SourceLocation {
+                file: self.current_module.clone(),
+                span: expr.span,
+            }));
+        }
         self.depth -= 1;
         if let Err(message) = &result {
             self.locate_error(message, expr.span);
@@ -2148,10 +2187,7 @@ impl Evaluator {
         m.insert("beats_per_bar".into(), Value::ticks(bt));
         m.insert(
             "bpm".into(),
-            Value::Num {
-                value: Self::tempo_start_bpm(&sec.tempo),
-                dim: DimHint::Bpm,
-            },
+            Value::quantity(Self::tempo_start_bpm(&sec.tempo), DimHint::Bpm),
         );
         Value::record(m)
     }
@@ -2350,16 +2386,13 @@ impl Evaluator {
         locals: &BTreeMap<String, Value>,
     ) -> Result<Value, String> {
         match &expr.kind {
-            ExprKind::Number { value, unit, .. } => Ok(Value::Num {
-                value: normalize_unit_value(*value, *unit),
-                dim: DimHint::from_unit(*unit),
-            }),
+            ExprKind::Number { value, unit, .. } => Ok(Value::quantity(
+                normalize_unit_value(*value, *unit),
+                DimHint::from_unit(*unit),
+            )),
             ExprKind::Bool(b) => Ok(Value::Bool(*b)),
             ExprKind::StringLit(s) => Ok(Value::Str(s.clone())),
-            ExprKind::PitchLit { midi, .. } => Ok(Value::Num {
-                value: *midi,
-                dim: DimHint::Pitch,
-            }),
+            ExprKind::PitchLit { midi, .. } => Ok(Value::quantity(*midi, DimHint::Pitch)),
             ExprKind::Ident(name) => {
                 let routing_text = |v: &Value| matches!(v, Value::Str(s) if s == name);
                 if let Some(v) = self.lookup_var(name, locals)
@@ -2367,10 +2400,7 @@ impl Evaluator {
                 {
                     Ok(v)
                 } else if let Some(midi) = parse_scientific_pitch(name) {
-                    Ok(Value::Num {
-                        value: midi,
-                        dim: DimHint::Pitch,
-                    })
+                    Ok(Value::quantity(midi, DimHint::Pitch))
                 } else if !self.text_only && self.routing_symbols.contains(name) {
                     // A declared track, bus or part id (`sidechain = vocal`,
                     // `-> master`), possibly declared later or in another file.
@@ -2410,7 +2440,7 @@ impl Evaluator {
                 match op {
                     UnaryOp::Pos => Ok(v),
                     UnaryOp::Neg => match v {
-                        Value::Num { value, dim } => Ok(Value::Num { value: -value, dim }),
+                        Value::Num { value, dim, .. } => Ok(Value::quantity(-value, dim)),
                         Value::Bool(b) => Ok(Value::num(if b { -1.0 } else { 0.0 })),
                         other => self.fail(EvalErrorKind::OperandType {
                             op: "-",
@@ -2557,10 +2587,8 @@ impl Evaluator {
                     self.entry_call_sites.push(expr.span);
                 }
                 let mut result = self.eval_call(callee, args, locals);
-                if let Ok(Value::Pattern(pattern)) = &mut result {
-                    for note in &mut Rc::make_mut(pattern).notes {
-                        note.record_call(&self.current_module, expr.span);
-                    }
+                if let Ok(value) = &mut result {
+                    value.record_pattern_call(&self.current_module, expr.span);
                 }
                 if tracked {
                     self.entry_call_sites.pop();
@@ -2645,18 +2673,12 @@ impl Evaluator {
                     Ok(Value::List(a))
                 }
                 (a, b) => match numbers(&a, &b) {
-                    Some((x, _, y, _)) => Ok(Value::Num {
-                        value: x + y,
-                        dim: result_dim,
-                    }),
+                    Some((x, _, y, _)) => Ok(Value::quantity(x + y, result_dim)),
                     None => self.fail(mismatch(&a, &b)),
                 },
             },
             BinaryOp::Sub => match numbers(&lv, &rv) {
-                Some((x, _, y, _)) => Ok(Value::Num {
-                    value: x - y,
-                    dim: result_dim,
-                }),
+                Some((x, _, y, _)) => Ok(Value::quantity(x - y, result_dim)),
                 None => self.fail(mismatch(&lv, &rv)),
             },
             BinaryOp::Mul => match (lv, rv) {
@@ -2667,10 +2689,7 @@ impl Evaluator {
                         .map(Value::pattern)
                 }
                 (a, b) => match numbers(&a, &b) {
-                    Some((x, _, y, _)) => Ok(Value::Num {
-                        value: x * y,
-                        dim: result_dim,
-                    }),
+                    Some((x, _, y, _)) => Ok(Value::quantity(x * y, result_dim)),
                     None => self.fail(mismatch(&a, &b)),
                 },
             },
@@ -2678,20 +2697,14 @@ impl Evaluator {
                 Some((_, _, y, _)) if y.abs() <= 1e-15 => {
                     self.fail(EvalErrorKind::DivisionByZero { op: "division" })
                 }
-                Some((x, _, y, _)) => Ok(Value::Num {
-                    value: x / y,
-                    dim: result_dim,
-                }),
+                Some((x, _, y, _)) => Ok(Value::quantity(x / y, result_dim)),
                 None => self.fail(mismatch(&lv, &rv)),
             },
             BinaryOp::Mod => match numbers(&lv, &rv) {
                 Some((_, _, y, _)) if y.abs() <= 1e-15 => {
                     self.fail(EvalErrorKind::DivisionByZero { op: "modulo" })
                 }
-                Some((x, _, y, _)) => Ok(Value::Num {
-                    value: x.rem_euclid(y),
-                    dim: result_dim,
-                }),
+                Some((x, _, y, _)) => Ok(Value::quantity(x.rem_euclid(y), result_dim)),
                 None => self.fail(mismatch(&lv, &rv)),
             },
             BinaryOp::Eq => Ok(Value::Bool(lv.eq_val(&rv))),
@@ -3840,18 +3853,9 @@ impl Evaluator {
                     let mut pts = Vec::with_capacity(c.points.len());
                     let mut dims = Vec::with_capacity(c.points.len());
                     for &(x, y) in &c.points {
-                        let args = vec![
-                            Value::Num {
-                                value: y,
-                                dim: c.y_dim,
-                            },
-                            Value::Num {
-                                value: x,
-                                dim: c.x_dim,
-                            },
-                        ];
+                        let args = vec![Value::quantity(y, c.y_dim), Value::quantity(x, c.x_dim)];
                         let mapped = self.invoke_callback(f.clone(), args)?;
-                        let Value::Num { value: ny, dim } = mapped else {
+                        let Value::Num { value: ny, dim, .. } = mapped else {
                             return self.fail(EvalErrorKind::ArgumentType {
                                 callee: "curve.map".to_owned(),
                                 name: "function result".to_owned(),
@@ -4020,16 +4024,8 @@ impl Evaluator {
                 let whole = Arg::Count(-1e9, 1e9);
                 let (start, end, step) = match (pos.len(), pos.first()) {
                     (1, Some(Value::Range { start, end, dim })) => {
-                        let (start, end) = (
-                            Value::Num {
-                                value: *start,
-                                dim: *dim,
-                            },
-                            Value::Num {
-                                value: *end,
-                                dim: *dim,
-                            },
-                        );
+                        let (start, end) =
+                            (Value::quantity(*start, *dim), Value::quantity(*end, *dim));
                         (
                             self.modifier_number(name, "start", &start, whole)?,
                             self.modifier_number(name, "end", &end, whole)?,
@@ -4492,7 +4488,7 @@ impl Evaluator {
             // in beats, never raw ticks.
             "int" | "float" | "num" => {
                 let magnitude = match pos.first() {
-                    Some(Value::Num { value, dim }) => written_number(*value, *dim).0,
+                    Some(Value::Num { value, dim, .. }) => written_number(*value, *dim).0,
                     other => other.and_then(Value::as_f64).unwrap_or(0.0),
                 };
                 return Ok(Value::num(if name == "int" {
@@ -4561,7 +4557,7 @@ impl Evaluator {
                         // `+ 0.0` folds `-0.0` into `0.0` so equal keys hash alike.
                         // `ScoreTick` values round to exact integer ticks so `rand(n.at)`
                         // matches `rand(ticks(n.at))` identically.
-                        Value::Num { value, dim } if value.is_finite() => {
+                        Value::Num { value, dim, .. } if value.is_finite() => {
                             let n = if *dim == DimHint::Ticks {
                                 value.round()
                             } else {
@@ -4648,14 +4644,14 @@ impl Evaluator {
                         value.max(x)
                     };
                 }
-                return Ok(Value::Num { value, dim });
+                return Ok(Value::quantity(value, dim));
             }
             "abs" => {
                 let dim = val_dim(pos.first());
-                return Ok(Value::Num {
-                    value: pos.first().and_then(Value::as_f64).unwrap_or(0.0).abs(),
+                return Ok(Value::quantity(
+                    pos.first().and_then(Value::as_f64).unwrap_or(0.0).abs(),
                     dim,
-                });
+                ));
             }
             "clamp" => {
                 let bounds = self.common_dim("clamp", val_dim(pos.get(1)), val_dim(pos.get(2)))?;
@@ -4668,10 +4664,7 @@ impl Evaluator {
                 if lo > hi || lo.is_nan() || hi.is_nan() {
                     return self.fail(EvalErrorKind::ClampBounds { lo, hi });
                 }
-                return Ok(Value::Num {
-                    value: x.clamp(lo, hi),
-                    dim,
-                });
+                return Ok(Value::quantity(x.clamp(lo, hi), dim));
             }
             "clamp_vel" => {
                 for (i, v) in pos.iter().enumerate() {
@@ -4699,10 +4692,7 @@ impl Evaluator {
                 } else {
                     DimHint::None
                 };
-                return Ok(Value::Num {
-                    value: x.clamp(lo, hi),
-                    dim,
-                });
+                return Ok(Value::quantity(x.clamp(lo, hi), dim));
             }
             "sin" => {
                 return Ok(Value::num(
@@ -4787,10 +4777,7 @@ impl Evaluator {
                     "ceil" => unit.ceil(),
                     _ => unit.round(),
                 };
-                return Ok(Value::Num {
-                    value: rounded * scale,
-                    dim,
-                });
+                return Ok(Value::quantity(rounded * scale, dim));
             }
             "mod" => {
                 let (a, b) = (pos[0].clone(), pos[1].clone());
@@ -4798,10 +4785,10 @@ impl Evaluator {
             }
             "midi_to_hz" => {
                 let m = pos.first().and_then(Value::as_pitch_midi).unwrap_or(69.0);
-                return Ok(Value::Num {
-                    value: 440.0 * 2.0_f64.powf((m - 69.0) / 12.0),
-                    dim: DimHint::Hz,
-                });
+                return Ok(Value::quantity(
+                    440.0 * 2.0_f64.powf((m - 69.0) / 12.0),
+                    DimHint::Hz,
+                ));
             }
             "hz_to_midi" => {
                 let hz = pos.first().and_then(Value::as_f64).unwrap_or(440.0);
@@ -4811,10 +4798,10 @@ impl Evaluator {
                         value: hz,
                     });
                 }
-                return Ok(Value::Num {
-                    value: 69.0 + 12.0 * (hz / 440.0).log2(),
-                    dim: DimHint::Pitch,
-                });
+                return Ok(Value::quantity(
+                    69.0 + 12.0 * (hz / 440.0).log2(),
+                    DimHint::Pitch,
+                ));
             }
             "db_to_lin" | "gain_of" => {
                 let db = pos.first().and_then(Value::as_f64).unwrap_or(0.0);
@@ -4830,10 +4817,7 @@ impl Evaluator {
                 }
                 // Silence reads as the -240 dB floor.
                 let lin = lin.max(1e-12);
-                return Ok(Value::Num {
-                    value: 20.0 * lin.log10(),
-                    dim: DimHint::Db,
-                });
+                return Ok(Value::quantity(20.0 * lin.log10(), DimHint::Db));
             }
             "detune" => {
                 let val = pos.first().cloned().unwrap_or(Value::num(0.0));
@@ -4841,6 +4825,7 @@ impl Evaluator {
                     Value::Num {
                         value,
                         dim: DimHint::Semitones,
+                        ..
                     } => value,
                     Value::Num { value, .. } => value * 0.01, // raw cents -> semitones
                     _ => 0.0,
@@ -4849,10 +4834,7 @@ impl Evaluator {
             }
             "pitch_to_midi" => {
                 let m = pos.first().and_then(Value::as_pitch_midi).unwrap_or(60.0);
-                return Ok(Value::Num {
-                    value: m,
-                    dim: DimHint::Pitch,
-                });
+                return Ok(Value::quantity(m, DimHint::Pitch));
             }
             "midi_to_pitch" => {
                 let m = pos.first().and_then(Value::as_f64).unwrap_or(60.0).round() as i32;
@@ -4893,8 +4875,12 @@ impl Evaluator {
                         let point = match it {
                             Value::List(pair) if pair.len() == 2 => match (&pair[0], &pair[1]) {
                                 (
-                                    Value::Num { value: x, dim: dx },
-                                    Value::Num { value: y, dim: dy },
+                                    Value::Num {
+                                        value: x, dim: dx, ..
+                                    },
+                                    Value::Num {
+                                        value: y, dim: dy, ..
+                                    },
                                 ) => Some((*x, *dx, *y, *dy)),
                                 _ => None,
                             },
@@ -5158,10 +5144,7 @@ impl Evaluator {
                 let mut rec = BTreeMap::new();
                 rec.insert(
                     "duration_s".into(),
-                    Value::Num {
-                        value: info.duration_s,
-                        dim: DimHint::Seconds,
-                    },
+                    Value::quantity(info.duration_s, DimHint::Seconds),
                 );
                 rec.insert("sample_rate".into(), Value::num(info.sample_rate as f64));
                 rec.insert("channels".into(), Value::num(info.channels as f64));
@@ -5196,10 +5179,7 @@ impl Evaluator {
                 return Ok(Value::list(
                     onsets
                         .into_iter()
-                        .map(|t| Value::Num {
-                            value: t,
-                            dim: DimHint::Seconds,
-                        })
+                        .map(|t| Value::quantity(t, DimHint::Seconds))
                         .collect(),
                 ));
             }
@@ -5209,7 +5189,8 @@ impl Evaluator {
         // 5. Pattern builders & predicates
         match name {
             "note" => {
-                let pitch_midi = match pos.first().or_else(|| named.get("pitch")) {
+                let pitch = pos.first().or_else(|| named.get("pitch"));
+                let pitch_midi = match pitch {
                     Some(v) => self.pitch_arg(name, "pitch", v)?,
                     None => 60.0,
                 };
@@ -5288,7 +5269,10 @@ impl Evaluator {
                 let vg = self.alloc_group();
                 return Ok(Value::pattern(PatternVal {
                     notes: vec![PatternNote {
-                        calls: Default::default(),
+                        calls: CallSites {
+                            pitch_source: pitch.and_then(Value::number_source),
+                            ..Default::default()
+                        },
                         source: None,
                         at_ticks: 0,
                         dur_ticks,
@@ -5329,11 +5313,11 @@ impl Evaluator {
                 }));
             }
             "chord" => {
-                let mut pitches: Vec<f64> = Vec::new();
+                let mut pitches = Vec::new();
                 if let Some(Value::List(xs)) = pos.first().or_else(|| named.get("pitches")) {
                     for x in xs.iter() {
                         let midi = self.pitch_arg(name, "pitches", x)?;
-                        pitches.push(midi);
+                        pitches.push((midi, x.number_source()));
                     }
                 }
                 let dur_ticks = self.duration_arg(name, &pos, &named, 1, true)?;
@@ -5341,8 +5325,11 @@ impl Evaluator {
                 let vg = self.alloc_group();
                 let notes = pitches
                     .into_iter()
-                    .map(|p| PatternNote {
-                        calls: Default::default(),
+                    .map(|(p, pitch_source)| PatternNote {
+                        calls: CallSites {
+                            pitch_source,
+                            ..Default::default()
+                        },
                         source: None,
                         at_ticks: 0,
                         dur_ticks,
@@ -5728,6 +5715,7 @@ impl Evaluator {
                     Some(Value::Num {
                         value,
                         dim: DimHint::None,
+                        ..
                     }) => *value,
                     Some(Value::Num { dim, .. }) => {
                         return self.fail(EvalErrorKind::ArgumentUnit {
@@ -5825,30 +5813,15 @@ impl Evaluator {
                     let tones: Vec<Value> = chord
                         .intervals_semitones
                         .iter()
-                        .map(|&iv| Value::Num {
-                            value: root_midi + iv as f64,
-                            dim: DimHint::Pitch,
-                        })
+                        .map(|&iv| Value::quantity(root_midi + iv as f64, DimHint::Pitch))
                         .collect();
                     let mut rec = BTreeMap::new();
                     rec.insert("at".into(), Value::ticks(tick.0));
                     rec.insert("local_at".into(), Value::ticks(tick.0 - sec.span.start.0));
                     rec.insert("dur".into(), Value::ticks(dur_ticks));
                     rec.insert("symbol".into(), Value::Str(chord.symbol.clone()));
-                    rec.insert(
-                        "root".into(),
-                        Value::Num {
-                            value: root_midi,
-                            dim: DimHint::Pitch,
-                        },
-                    );
-                    rec.insert(
-                        "bass".into(),
-                        Value::Num {
-                            value: bass_midi,
-                            dim: DimHint::Pitch,
-                        },
-                    );
+                    rec.insert("root".into(), Value::quantity(root_midi, DimHint::Pitch));
+                    rec.insert("bass".into(), Value::quantity(bass_midi, DimHint::Pitch));
                     rec.insert("tones".into(), Value::list(tones));
                     out.push(Value::record(rec));
                 }
@@ -5886,13 +5859,7 @@ impl Evaluator {
                 rec.insert("start".into(), Value::ticks(start));
                 rec.insert("end".into(), Value::ticks(end));
                 rec.insert("ramp".into(), Value::ticks(ramp.max(0)));
-                rec.insert(
-                    "floor_db".into(),
-                    Value::Num {
-                        value: floor_db,
-                        dim: DimHint::Db,
-                    },
-                );
+                rec.insert("floor_db".into(), Value::quantity(floor_db, DimHint::Db));
                 return Ok(Value::record(rec));
             }
             "json_encode" => {
@@ -6431,7 +6398,7 @@ impl Evaluator {
                 });
             }
             Value::Bool(b) if unit == units::ParamUnit::Scalar => f64::from(u8::from(*b)),
-            Value::Num { value, dim } => {
+            Value::Num { value, dim, .. } => {
                 match param
                     .domain
                     .to_storage(*value, units::canonical(*dim), None)
@@ -6504,6 +6471,7 @@ impl Evaluator {
             Value::Num {
                 value,
                 dim: DimHint::None | DimHint::Ratio,
+                ..
             } => *value,
             Value::Num { dim, .. } => {
                 return self.fail(EvalErrorKind::ArgumentUnit {
@@ -6546,7 +6514,7 @@ impl Evaluator {
     ) -> Result<Option<f64>, String> {
         match value {
             Value::Null => Ok(None),
-            Value::Num { value, dim } => match muz_types::ParamDomain::native(unit).to_storage(
+            Value::Num { value, dim, .. } => match muz_types::ParamDomain::native(unit).to_storage(
                 *value,
                 units::canonical(*dim),
                 None,
@@ -7826,11 +7794,14 @@ impl Evaluator {
                                         continue;
                                     }
                                 };
-                                let pitches: Option<Vec<f64>> = match &val {
-                                    Value::Num { value, .. } => Some(vec![*value]),
-                                    Value::List(xs) => {
-                                        xs.iter().map(Value::as_pitch_midi).collect()
+                                let pitches: Option<Vec<_>> = match &val {
+                                    Value::Num { value, .. } => {
+                                        Some(vec![(*value, val.number_source())])
                                     }
+                                    Value::List(xs) => xs
+                                        .iter()
+                                        .map(|x| Some((x.as_pitch_midi()?, x.number_source())))
+                                        .collect(),
                                     _ => None,
                                 };
                                 if let Value::Pattern(p) = val {
@@ -7850,9 +7821,12 @@ impl Evaluator {
                                 } else if let Some(pitches) = pitches {
                                     let current_dur = self.rhythm_result(durations.next(None))?;
                                     let vg = self.alloc_group();
-                                    for m in pitches {
+                                    for (m, pitch_source) in pitches {
                                         notes.push(PatternNote {
-                                            calls: Default::default(),
+                                            calls: CallSites {
+                                                pitch_source,
+                                                ..Default::default()
+                                            },
                                             source: Some(muz_types::SourceLocation {
                                                 file: self.current_module.clone(),
                                                 span: expr.span,
@@ -8548,6 +8522,7 @@ impl Evaluator {
                                     Value::Num {
                                         value,
                                         dim: DimHint::Semitones,
+                                        ..
                                     },
                                 ) if value.is_finite() => {
                                     format!("harm({}st)", value.round() as i32)
@@ -8557,6 +8532,7 @@ impl Evaluator {
                                     Value::Num {
                                         value,
                                         dim: DimHint::None,
+                                        ..
                                     },
                                 ) if value.is_finite() => {
                                     format!("harm({})", value.round() as i32)
@@ -8581,6 +8557,7 @@ impl Evaluator {
                                     Value::Num {
                                         value,
                                         dim: DimHint::Semitones,
+                                        ..
                                     },
                                 ) if value.is_finite() => {
                                     format!("{lower}({}st)", value.round() as i32)
@@ -8882,14 +8859,8 @@ fn curve_points_value(c: &CurveVal) -> Value {
             .iter()
             .map(|(x, y)| {
                 Value::list(vec![
-                    Value::Num {
-                        value: *x,
-                        dim: c.x_dim,
-                    },
-                    Value::Num {
-                        value: *y,
-                        dim: c.y_dim,
-                    },
+                    Value::quantity(*x, c.x_dim),
+                    Value::quantity(*y, c.y_dim),
                 ])
             })
             .collect(),
@@ -8964,7 +8935,7 @@ fn format_template(template: &str, args: &[Value]) -> Result<String, EvalErrorKi
                         .strip_prefix(":.")
                         .and_then(|d| d.parse::<usize>().ok())
                         .ok_or_else(|| malformed("an unsupported placeholder"))?;
-                    let Value::Num { value, dim } = *arg else {
+                    let Value::Num { value, dim, .. } = *arg else {
                         return Err(EvalErrorKind::ArgumentType {
                             callee: "format".to_owned(),
                             name: format!("placeholder {used}"),
@@ -9608,7 +9579,7 @@ fn write_value_text(v: &Value, nested: bool, out: &mut String) {
     match v {
         Value::Str(s) if nested => out.push_str(&format!("{s:?}")),
         Value::Str(s) => out.push_str(s),
-        Value::Num { value, dim } => {
+        Value::Num { value, dim, .. } => {
             let (value, unit) = written_number(*value, *dim);
             out.push_str(&number_text(value));
             out.push_str(unit);
@@ -9823,7 +9794,7 @@ pub fn value_to_json(val: &Value) -> Result<serde_json::Value, String> {
     match val {
         Value::Null => Ok(serde_json::Value::Null),
         Value::Bool(b) => Ok(serde_json::Value::Bool(*b)),
-        Value::Num { value, dim } => {
+        Value::Num { value, dim, .. } => {
             let n = if *dim == DimHint::Ticks {
                 *value / CANONICAL_PPQ as f64
             } else {

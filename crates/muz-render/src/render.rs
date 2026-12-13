@@ -450,9 +450,10 @@ impl PreparedRender {
         if partial {
             if has_missed_opaque {
                 let mut captured = miss_buffers(&missed);
+                // Preserve the full render's block boundary at the form end.
                 self.run(
-                    0..full_frames,
-                    TailPolicy::None,
+                    0..song_end_frame(&self.topology, rate),
+                    self.full_tail(),
                     SectionMode::Exact,
                     None,
                     None,
@@ -467,12 +468,16 @@ impl PreparedRender {
                 )?;
                 for (node, key, _) in std::mem::take(&mut missed) {
                     if let Some(mut stem) = captured.remove(&node) {
-                        stem.0.resize(key.frames, 0.0);
-                        stem.1.resize(key.frames, 0.0);
                         if let Some(cache) = &stem_cache {
-                            record_store(decisions.get_mut(&node), cache.put(&key, &stem));
+                            store_stem(
+                                cache,
+                                &key,
+                                decisions.get_mut(&node),
+                                &mut stem,
+                                full_frames.saturating_add(self.executor.total_latency_frames()),
+                            );
                         }
-                        self.executor.set_frozen_stem(node, Arc::new(stem));
+                        self.executor.set_cached_stem(node, Arc::new(stem));
                     }
                 }
             } else {
@@ -526,10 +531,14 @@ impl PreparedRender {
             },
         )?;
         for (node, key, _) in &missed {
-            if let (Some(cache), Some((mut l, mut r))) = (&stem_cache, stem_captures.remove(node)) {
-                l.resize(key.frames, 0.0);
-                r.resize(key.frames, 0.0);
-                record_store(decisions.get_mut(node), cache.put(key, &(l, r)));
+            if let (Some(cache), Some(mut stem)) = (&stem_cache, stem_captures.remove(node)) {
+                store_stem(
+                    cache,
+                    key,
+                    decisions.get_mut(node),
+                    &mut stem,
+                    full_frames.saturating_add(self.executor.total_latency_frames()),
+                );
             }
         }
 
@@ -662,10 +671,11 @@ impl PreparedRender {
                     }),
             };
             let digest = muz_graph::identity::audio_digest(
-                "stem-execution-v1",
+                "stem-execution-v2",
                 &(
                     input_digest,
                     self.executor.block_frames() as u64,
+                    self.executor.total_latency_frames(),
                     self.sample_rate,
                 ),
             );
@@ -673,9 +683,10 @@ impl PreparedRender {
                 plugin_bundle_id,
                 input_digest: u64::from_le_bytes(digest[..8].try_into().unwrap()),
                 sample_rate: self.sample_rate,
-                frames: full_frames as usize,
+                frames: full_frames.saturating_add(self.executor.total_latency_frames()) as usize,
             };
             let mut hit = false;
+            let mut pcm_sha256 = None;
             let lookup = match &cache {
                 _ if matches!(caching, StemCaching::Off) => "disabled",
                 _ if fresh => "fresh",
@@ -684,7 +695,8 @@ impl PreparedRender {
                     let candidate = decisions.is_some() && cache.has_candidate(&key);
                     match cache.get(&key) {
                         Ok(Some(stem)) => {
-                            self.executor.set_frozen_stem(node_id, Arc::new(stem));
+                            pcm_sha256 = decisions.is_some().then(|| stem_sha256(&stem));
+                            self.executor.set_cached_stem(node_id, Arc::new(stem));
                             self.last_stem_cache_hits.insert(node_id);
                             hit = true;
                             "hit"
@@ -706,6 +718,7 @@ impl PreparedRender {
                         }
                         .into(),
                         key: key.digest(),
+                        pcm_sha256,
                         lookup: lookup.into(),
                         action: if hit {
                             "play"
@@ -849,11 +862,30 @@ impl PreparedRender {
     }
 }
 
-fn record_store(
+fn stem_sha256(stem: &StereoBuffer) -> String {
+    let mut hash = Sha256::new();
+    crate::receipt::hash_frames(&mut hash, &stem.0, &stem.1);
+    format!("{:x}", hash.finalize())
+}
+
+fn store_stem(
+    cache: &StemCache,
+    key: &StemKey,
     decision: Option<&mut CacheDecision>,
-    result: Result<bool, muz_plugins::stem_cache::StemCacheError>,
+    stem: &mut StereoBuffer,
+    frames: u64,
 ) {
+    // A restart can change latency. Never truncate that capture to the
+    // old key or store it under the original graph's execution identity.
+    let result = if frames as usize == key.frames {
+        stem.0.resize(key.frames, 0.);
+        stem.1.resize(key.frames, 0.);
+        cache.put(key, stem)
+    } else {
+        Ok(false)
+    };
     if let Some(decision) = decision {
+        decision.pcm_sha256 = Some(stem_sha256(stem));
         decision.action.push_str(match result {
             Ok(true) => "_stored",
             Ok(false) => "_skipped",

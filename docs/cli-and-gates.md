@@ -45,6 +45,14 @@ Start with `track_performances[track]` in `mz eval --json`. Two tracks can play 
 
 Each performance pairs `tones` and `allocations` in order. An allocation gives the voice slot and whether the note continues that voice. `stolen` identifies the old and new tone, slot and time in seconds. A held note was still sounding before note-off. A release tail can also lose its slot. A null `release_tail_s` keeps a released slot busy until needed. For bowed strings, `string_plan.notes` records fingering, bow and technique by tone ID. `string_ramps` gives the control movements with start and duration in seconds.
 
+### Following a tone to source
+
+Read `score_tone_id` from each performed tone in `performed` or `target_performances`, and look up its decimal string in all three maps on `part_performance[part]` in `mz eval --json`. `score_tone_id` matches `tone_id` except for generated hits such as rolls, which point back to their originating written tone. Each entry is a `SourceLocation` with `file` and `span`.
+
+- `tone_sources[id]` points to the written note in `score` or `drums` notation.
+- `tone_calls[id]` lists locations from the innermost definition out to the outer invocation for composed patterns.
+- `tone_pitch_sources[id]` points to the pitch-producing argument or list element where known, and omits tones whose pitch source is unknown.
+
 ### Finding a beat in `mz eval --json`
 
 Use `timeline.bars` for the conductor's clock. Each entry names the section occurrence, the global `bar`, the one-based `section_bar` and the meter. A pickup is global bar 0. Each bar and every entry in its `beats` array gives `start_tick`, `end_tick`, `start_s` and `end_s` from the start of the piece. Start is inclusive and end is exclusive. At an exact boundary, select the following beat. Beats count the denominator of the meter. Three beats of 3/8 each last half a quarter note. Use the supplied seconds during tempo ramps.
@@ -119,6 +127,8 @@ Keep the WAV and its receipt together. Compare `sha256sum take.wav` with `file_s
 Compare the receipt's `identity` with `recording_identity` in `mz eval --json` for the source, imported modules, timeline and audio build. An overridden tail changes the effective timeline. A comment can change the source hash while leaving `realization_sha256` and the audio unchanged. The receipt also records the sample rate, block size, start and end frames, actual tail, overrides, external inputs, warnings and cache decisions. A missing resource fingerprint means that file could not be verified. Plugin fingerprints cover resolved settings, state and the loaded binary. They cannot describe dependencies a third-party plugin keeps private.
 
 For exact sections, `exactness.Exact.from_checkpoint` gives the resumed frame or `null` for replay from the beginning. A preview records the pre-roll origin instead. Compare stem keys to distinguish a new input from a damaged entry under an existing key. A downstream hit can make an earlier node unnecessary. A missed native stem can also run only for the requested range without writing a new entry.
+
+Optional `cache[path].pcm_sha256` appears on `native_stem` and `plugin_stem` entries when stem PCM is captured or read. It is the SHA-256 of interleaved little-endian stereo float32 samples over the whole processing stream, including latency priming, final flush and the full tail zero-padded after silence. Each stem key includes total graph latency, and same-key replay preserves those exact samples. Compare the top-level `pcm_sha256` separately for the actual master output, since fresh executions of third-party plugins can vary.
 
 ### Four-Tier `RenderHorizon`, Checkpoints, & Section Renders
 
@@ -240,7 +250,7 @@ The saved object contains the declared piece name, SHA-256 digests of the compil
 
 A delta is the current measurement minus its previous value. The piece, target, measurement, section and analysis settings must match. Audio rows record the sample rate, first frame and length of the measured window. Frequency bands and correlation cutoffs are part of the measurement. Stem null checks identify the decoded reference samples, so moving the same WAV is safe. Changing a limit can change the verdict without losing the comparison.
 
-A dash (`null` in JSON) means there is no comparable finite value. Assertions, diagnostics and unevaluated checks have no delta. Repeated checks of the same measurement may use different limits. If their values disagree, or the baseline belongs to another piece, the command fails and prints the absolute results without deltas. For older files containing only an array, rerun the original source with `--save-baseline` at a new path. Keep archived files intact.
+A dash (`null` in JSON) means there is no comparable finite value. Assertions, diagnostics and unevaluated checks have no delta. When audio deltas are omitted because the analysis scope does not match the baseline, `mz check` writes one informational message to stderr naming the differing scope fields such as `sample_rate`, `start_frame` or `frames`, even with `--json`. That notice does not change the exit status or the stdout JSON array. Repeated checks of the same measurement may use different limits. If their values disagree, or the baseline belongs to another piece, the command fails and prints the absolute results without deltas. For older files containing only an array, rerun the original source with `--save-baseline` at a new path. Keep archived files intact.
 
 ### Targets, Comparators, Units, & `scope`
 
@@ -259,8 +269,8 @@ A dash (`null` in JSON) means there is no comparable finite value. Assertions, d
 | `prosody([max_phrase =] <Time>)` | Static | Optional scalar `s`/`ms` (default `5.5s`), positional or named `max_phrase` | Embedded CMUdict syllable/slur/stress/consonant-cluster/coda alignment and maximum breath phrase duration on performed tones. |
 | `range(<bound Pitch>)` | Static | Bound (`< x`, `<= x`, `> x`, `>= x`, `lo..hi`) in pitch or MIDI | Verifies every performed note pitch stays within the declared bound (e.g. `G3..F5`). |
 | `monophonic([<Beats>])` | Static | Optional scalar in `beats`/`ticks` (default `0`) | Verifies no two simultaneous performed notes overlap by more than the tolerance, measured in performed seconds (ties continuing a note are excluded). |
-| `overrun` (alias `sample_overrun`) | Static | None | Integrates variable-speed pitch-ratio playback (across glides and ties) against `sampler.zones` WAV/FLAC lengths. Warns if the target has no `sampler.zones` instrument or an unreadable sample. |
-| `zone_coverage` | Static | None | Fails when performed notes have no matching zone in the target's `sampler.zones` instrument. Even without a declaration, `mz check` warns on uncovered notes for `sampler.zones` tracks. |
+| `overrun` (alias `sample_overrun`) | Static | None | Integrates variable-speed pitch-ratio playback (across glides and ties) against `sampler.zones` WAV/FLAC lengths only. Warns if the target has no `sampler.zones` instrument or an unreadable sample. |
+| `zone_coverage` | Static | None | Fails when performed notes have no matching zone in `sampler.zones`, or in `sampler.sfz` when explicitly declared. On `sampler.sfz`, it checks resolved key and velocity ranges statically (including includes and device options), counting keyswitch notes as covered with no dynamic checks or sample decoding, and reports `Unverified` if unreadable. Undeclared `sampler.zones` warnings and `W0353` remain unchanged. |
 | `lufs(<bound LUFS> [, scope = ...])` | Acoustic | Bound in `LUFS`; optional `scope` | ITU-R BS.1770-4 integrated loudness. |
 | `lra(<bound LU> [, scope = ...])` | Acoustic | Bound in `LU` or `dB`; optional `scope` | ITU-R BS.1770 loudness range. |
 | `true_peak(<bound dBTP> [, scope = ...])` | Acoustic | Bound in `dBTP` or `dB`; optional `scope` | 4x oversampled inter-sample true peak. |

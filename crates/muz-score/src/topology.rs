@@ -1401,10 +1401,7 @@ pub(crate) fn build_session_topology(
                         (x * CANONICAL_PPQ as f64).round() as i64
                     };
                     let value = {
-                        let v = Value::Num {
-                            value: y,
-                            dim: c.y_dim,
-                        };
+                        let v = Value::quantity(y, c.y_dim);
                         eval.automation_value(&dev.spec, param, param_name, alias, &v)
                     };
                     match value {
@@ -2028,6 +2025,12 @@ fn split_kit_part_by_pads(
                     .filter(|(id, _)| def_ids.contains(id))
                     .map(|(id, source)| (*id, source.clone()))
                     .collect(),
+                tone_pitch_sources: perf
+                    .tone_pitch_sources
+                    .iter()
+                    .filter(|(id, _)| def_ids.contains(id))
+                    .map(|(id, source)| (*id, source.clone()))
+                    .collect(),
                 tone_calls: perf
                     .tone_calls
                     .iter()
@@ -2156,6 +2159,7 @@ fn eval_fader_db(
         Ok(Value::Num {
             value,
             dim: DimHint::Db | DimHint::None,
+            ..
         }) if (value as f32).is_finite() => return value as f32,
         Ok(_) => (
             DiagCode::E0309,

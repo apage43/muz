@@ -787,6 +787,89 @@ fn notes_outside_every_sampler_zone_are_reported() {
     assert_eq!(reason(&metrics[0]), Some(GateUnevaluated::NotZoneSampler));
 }
 
+#[test]
+fn sfz_coverage_checks_performed_attacks_against_the_resolved_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut instrument = device(1, "keys_trk.instrument", "sampler.sfz", vec![]);
+    instrument.asset_path = Some("bank.sfz".into());
+    instrument.extra.as_mut().unwrap().sfz_options = Some(muz_types::SfzProgramOptions {
+        defines: BTreeMap::from([("LAST".into(), "62".into())]),
+        ..Default::default()
+    });
+    std::fs::write(
+        dir.path().join("bank.sfz"),
+        "<group> sw_last=24 hivel=101\n#include \"layers.sfz\"\n",
+    )
+    .unwrap();
+    // No sample files are installed. The controller-only region cannot fill holes.
+    let layers = dir.path().join("layers.sfz");
+    std::fs::write(
+        &layers,
+        "<region> sample=a.wav key=60\n\
+         <region> sample=b.wav key=$LAST lovel=102 hivel=127\n\
+         <region> sample=c.wav on_locc64=64 on_hicc64=127\n",
+    )
+    .unwrap();
+    let mut piece = Piece::new(
+        &[
+            (0., 1., 24.),
+            (1., 1., 60.),
+            (2., 1., 60.),
+            (3., 1., 61.),
+            (4., 1., 62.),
+            (5., 1., 63.),
+        ],
+        instrument,
+    );
+    let (tones, _) = piece.performed.get_mut("keys").unwrap();
+    tones[1].velocity = 101. / 127.;
+    // The default velocity 0.8 rounds to 102.
+    piece.topology.gates = vec![GateDecl::new("keys", vec![GateRule::ZoneCoverage])];
+    let metrics = piece.run(&[], dir.path());
+    assert_eq!(metrics.len(), 1);
+    let m = find(&metrics, "zone_coverage", "keys");
+    assert_eq!((m.severity, m.value), (GateSeverity::Fail, 3.0));
+    let Some(GateDetail::Notes(notes)) = &m.detail else {
+        panic!("{m:?}");
+    };
+    assert_eq!(
+        notes.iter().map(|n| n.pitch_midi).collect::<Vec<_>>(),
+        [60., 61., 63.]
+    );
+    assert_eq!(notes[0].tick, ScoreTick(2 * CANONICAL_PPQ));
+
+    let (tones, voices) = piece.performed.get_mut("keys").unwrap();
+    tones[2].velocity = 0.5;
+    tones[3].tie_from = Some(TieFrom {
+        prev_tone: tones[2].tone_id,
+        glide: Seconds(0.1),
+    });
+    tones[5].pitch_midi = 62.;
+    *voices = allocate_voices(tones);
+    piece.topology.gates = vec![GateDecl::new(
+        "keys_trk",
+        vec![GateRule::ZoneCoverage, GateRule::SampleOverrun],
+    )];
+    let metrics = piece.run(&[], dir.path());
+    assert_eq!(metrics[0].severity, GateSeverity::Pass, "{metrics:?}");
+    assert_eq!(reason(&metrics[1]), Some(GateUnevaluated::NotZoneSampler));
+
+    std::fs::remove_file(&layers).unwrap();
+    let metrics = piece.run(&[], dir.path());
+    assert_eq!(metrics[0].severity, GateSeverity::Warn);
+    assert_eq!(reason(&metrics[0]), Some(GateUnevaluated::SfzUnreadable));
+    for invalid in [
+        "",
+        "<region> sample=a.wav key=invalid",
+        "<region> sample=a.wav hivel=invalid",
+        "<region> sample=a.wav lokey=72 hikey=60",
+    ] {
+        std::fs::write(&layers, invalid).unwrap();
+        let metrics = piece.run(&[], dir.path());
+        assert_eq!(reason(&metrics[0]), Some(GateUnevaluated::SfzUnreadable));
+    }
+}
+
 /// K9: a false assertion is a failing metric with its location and operands.
 #[test]
 fn assertions_become_metrics_with_location_and_operands() {

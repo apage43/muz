@@ -359,7 +359,7 @@ impl Lowering {
             Sym::Num { node, dim } => (*node, *dim),
             Sym::Bool(node) => (*node, DimHint::None),
             Sym::Index(k) => (self.index_node(*k), DimHint::None),
-            Sym::Val(Value::Num { value, dim }) => (self.constant(*value), *dim),
+            Sym::Val(Value::Num { value, dim, .. }) => (self.constant(*value), *dim),
             Sym::Val(Value::Bool(b)) => (self.constant(if *b { 1.0 } else { 0.0 }), DimHint::None),
             _ => return None,
         })
@@ -879,8 +879,8 @@ impl Lowering {
         let l = self.expr(ev, lhs, env)?;
         let r = self.expr(ev, rhs, env)?;
         // `i + k`, `i - k` and `k + i` stay an index for `notes[...]`.
-        if let (Sym::Index(k), Sym::Val(Value::Num { value, dim }))
-        | (Sym::Val(Value::Num { value, dim }), Sym::Index(k)) = (&l, &r)
+        if let (Sym::Index(k), Sym::Val(Value::Num { value, dim, .. }))
+        | (Sym::Val(Value::Num { value, dim, .. }), Sym::Index(k)) = (&l, &r)
             && *dim == DimHint::None
             && value.fract() == 0.0
             && value.abs() < 1e9
@@ -1228,10 +1228,7 @@ impl Lowering {
     ) -> Option<EvalErrorKind> {
         let probe = match v {
             Sym::Val(v) => v.clone(),
-            Sym::Num { dim, .. } => Value::Num {
-                value: 0.0,
-                dim: *dim,
-            },
+            Sym::Num { dim, .. } => Value::quantity(0.0, *dim),
             Sym::Index(_) => Value::num(0.0),
             Sym::Bool(_) => Value::Bool(false),
             _ => return None,

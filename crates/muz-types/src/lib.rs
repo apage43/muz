@@ -1117,8 +1117,10 @@ mod schema {
             rendered_frames: u64,
             reference_frames: u64,
         },
-        /// The rule needs a `sampler.zones` instrument and the target has none.
+        /// The target has no sampler supported by this rule.
         NotZoneSampler,
+        /// The SFZ region map could not be read.
+        SfzUnreadable,
         /// The length of a zone's sample could not be read.
         SampleUnreadable,
         /// The target part has no notes.

@@ -9,7 +9,7 @@ use muz_score::eval::{DimHint, Value};
 
 fn num(src: &str) -> (f64, DimHint) {
     match value(src) {
-        Value::Num { value, dim } => (value, dim),
+        Value::Num { value, dim, .. } => (value, dim),
         other => panic!("`{src}` should be a number, got {other:?}"),
     }
 }

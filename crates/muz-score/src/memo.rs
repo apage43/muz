@@ -338,12 +338,19 @@ impl MemoBody {
                     }
                 }
             }
-            for loc in out.perf.tone_calls.values_mut().flatten().chain(
-                out.pattern
-                    .notes
-                    .iter_mut()
-                    .flat_map(|note| &mut note.calls.0),
-            ) {
+            for loc in out
+                .perf
+                .tone_calls
+                .values_mut()
+                .flatten()
+                .chain(out.perf.tone_pitch_sources.values_mut())
+                .chain(out.pattern.notes.iter_mut().flat_map(|note| {
+                    note.calls
+                        .sites
+                        .iter_mut()
+                        .chain(&mut note.calls.pitch_source)
+                }))
+            {
                 if loc.file == file {
                     rebase(&mut loc.span);
                 }
@@ -526,6 +533,9 @@ impl InertWalk {
 
     /// `flows`: the value of `e` is passed on to a call, a method, a field or an index.
     fn expr(&mut self, e: &Expr, flows: bool) {
+        // A nested pitch argument can become a note source, including a
+        // list element or a computed pitch inside an interpolation.
+        self.note_spans.push(e.span);
         match &e.kind {
             ExprKind::Number { .. }
             | ExprKind::Bool(_)
@@ -554,7 +564,6 @@ impl InertWalk {
                 self.expr(rhs, flows);
             }
             ExprKind::Call { callee, args } => {
-                self.note_spans.push(e.span);
                 if flows {
                     self.inert = false;
                 }
@@ -809,7 +818,9 @@ fn hash_plain_value(v: &Value, h: &mut DefaultHasher, budget: &mut usize) -> boo
     match v {
         Value::Null => 0u8.hash(h),
         Value::Bool(b) => (1u8, b).hash(h),
-        Value::Num { value, dim } => (2u8, value.to_bits(), format!("{dim:?}")).hash(h),
+        Value::Num { value, dim, source } => {
+            (2u8, value.to_bits(), format!("{dim:?}"), source).hash(h)
+        }
         Value::Range { start, end, dim } => {
             (4u8, start.to_bits(), end.to_bits(), format!("{dim:?}")).hash(h)
         }

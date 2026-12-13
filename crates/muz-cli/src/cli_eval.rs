@@ -136,14 +136,8 @@ fn curve_points(c: &CurveVal) -> Value {
             .iter()
             .map(|&(x, y)| {
                 Value::list(vec![
-                    Value::Num {
-                        value: x,
-                        dim: c.x_dim,
-                    },
-                    Value::Num {
-                        value: y,
-                        dim: c.y_dim,
-                    },
+                    Value::quantity(x, c.x_dim),
+                    Value::quantity(y, c.y_dim),
                 ])
             })
             .collect(),
@@ -175,7 +169,7 @@ fn write_value(value: &Value, out: &mut String) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Num { value, dim } => {
+        Value::Num { value, dim, .. } => {
             let (n, unit) = number_in_unit(*value, *dim);
             out.push_str(&number_text(n));
             out.push_str(unit);
@@ -204,21 +198,9 @@ fn write_value(value: &Value, out: &mut String) {
             out.push('}');
         }
         Value::Range { start, end, dim } => {
-            write_value(
-                &Value::Num {
-                    value: *start,
-                    dim: *dim,
-                },
-                out,
-            );
+            write_value(&Value::quantity(*start, *dim), out);
             out.push_str(" .. ");
-            write_value(
-                &Value::Num {
-                    value: *end,
-                    dim: *dim,
-                },
-                out,
-            );
+            write_value(&Value::quantity(*end, *dim), out);
         }
         Value::SendAt { target, gain_db } => {
             out.push_str(&format!(
@@ -251,7 +233,7 @@ pub(crate) fn value_json(value: &Value, key: Option<muz_types::KeySignature>) ->
     match value {
         Value::Null => J::Null,
         Value::Bool(b) => J::Bool(*b),
-        Value::Num { value, dim } => number_json(number_in_unit(*value, *dim).0),
+        Value::Num { value, dim, .. } => number_json(number_in_unit(*value, *dim).0),
         Value::Str(s) => J::from(s.as_str()),
         Value::List(items) => J::Array(items.iter().map(|v| value_json(v, key)).collect()),
         Value::Record(fields) | Value::Module(fields) => J::Object(
@@ -261,8 +243,8 @@ pub(crate) fn value_json(value: &Value, key: Option<muz_types::KeySignature>) ->
                 .collect(),
         ),
         Value::Range { start, end, dim } => json!({
-            "start": value_json(&Value::Num { value: *start, dim: *dim }, key),
-            "end": value_json(&Value::Num { value: *end, dim: *dim }, key),
+            "start": value_json(&Value::quantity(*start, *dim), key),
+            "end": value_json(&Value::quantity(*end, *dim), key),
         }),
         Value::SendAt { target, gain_db } => json!({
             "kind": "send",

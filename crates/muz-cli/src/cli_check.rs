@@ -388,7 +388,10 @@ fn apply_baselines(
         let saved: Baseline<serde_json::Value> = serde_json::from_str(&raw)
             .with_context(|| format!("invalid baseline `{}`. Run --save-baseline on the original score to create a new file", bp.display()))?;
         let prev = check_report::decode_rows(saved.metrics)?;
-        attach_baseline_deltas(piece, metrics, &saved.piece, &prev)?;
+        let changes = attach_baseline_deltas(piece, metrics, &saved.piece, &prev)?;
+        if !changes.is_empty() {
+            eprintln!("{}", check_report::baseline_mismatch(&changes));
+        }
     }
     if let Some(sp) = opts.save_baseline {
         use sha2::{Digest, Sha256};

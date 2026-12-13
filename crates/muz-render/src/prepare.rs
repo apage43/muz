@@ -709,6 +709,7 @@ impl PreparedRender {
                         vocal_cache.insert(
                             format!("{}#{}", dev.path, index + 1),
                             muz_proto::CacheDecision {
+                                pcm_sha256: None,
                                 kind: "vocal_phrase".into(),
                                 key: phrase.digest.clone(),
                                 lookup: if options.vocals.fresh {
@@ -732,6 +733,7 @@ impl PreparedRender {
                         vocal_cache.insert(
                             dev.path.clone(),
                             muz_proto::CacheDecision {
+                                pcm_sha256: None,
                                 kind: "builtin_vocal".into(),
                                 key: String::new(),
                                 lookup: if options.vocals.fresh {

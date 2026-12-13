@@ -31,7 +31,7 @@ fn str_val(src: &str) -> String {
 
 fn num_val(src: &str) -> (f64, DimHint) {
     match value(src) {
-        Value::Num { value, dim } => (value, dim),
+        Value::Num { value, dim, .. } => (value, dim),
         other => panic!("expected number for `{src}`, got {other:?}"),
     }
 }

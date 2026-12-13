@@ -567,13 +567,7 @@ impl SfzKernel {
         if rate < 3 {
             return Err(invalid());
         }
-        if program.regions.is_empty() {
-            let source = sfz_parse::SourceLine {
-                path: program.source.clone(),
-                ..Default::default()
-            };
-            return Err(source.error(SfzParseErrorKind::NoRegions, ""));
-        }
+        program.require_regions()?;
         let lanes = Self::program_lanes(&program);
         // Preserve first-use sample indices regardless of decoder completion order.
         let mut paths = HashMap::new();
@@ -614,20 +608,15 @@ impl SfzKernel {
                     .transpose()
             };
             let fixed = key("key")?;
-            let low = fixed.or(key("lokey")?).unwrap_or(0);
-            let high = fixed.or(key("hikey")?).unwrap_or(127);
             let root = if matches!(get("pitch_keycenter", ""), "sample" | "-1") {
                 meta.root.unwrap_or(60)
             } else {
                 key("pitch_keycenter")?.or(fixed).unwrap_or(60)
             };
-            if high < low {
-                return Err(located(format!("lokey={low} hikey={high}")));
-            }
             let index = regions.len() as u32;
             let on = Gates::compile(&op, "on_").map_err(located)?;
             if on.0.is_empty() {
-                for k in low..=high {
+                for k in source.range.lokey..=source.range.hikey {
                     if get("key", "") == "-1" || get("hikey", "") == "-1" {
                         break;
                     }
@@ -763,10 +752,7 @@ impl SfzKernel {
                 loops,
                 mode,
                 trigger,
-                velocity: (
-                    int("lovel", 0)?.min(127) as u8,
-                    int("hivel", 127)?.min(127) as u8,
-                ),
+                velocity: (source.range.lovel, source.range.hivel),
                 random: (num("lorand", 0.)?, num("hirand", 1.)?),
                 sequence: (length, position),
                 group: int("group", 0)?,

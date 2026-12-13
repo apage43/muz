@@ -33,6 +33,7 @@ pub(crate) fn take_host_timeout() -> Option<Duration> {
 #[derive(Debug, Default)]
 pub struct FakePlugin {
     latency: AtomicU32,
+    priming: AtomicU32,
     activations: AtomicU32,
     restart: Arc<AtomicBool>,
     refuse_activation: AtomicBool,
@@ -87,6 +88,11 @@ impl FakePlugin {
             .unwrap()
             .insert(bundle_id.to_owned(), plugin.clone());
         plugin
+    }
+
+    /// Set the initial delay line content for a processor with non-silent startup.
+    pub fn prime_with(&self, value: f32) {
+        self.priming.store(value.to_bits(), Ordering::Release);
     }
 
     /// Reports a new latency and asks the host for a restart, as a plugin
@@ -207,6 +213,7 @@ impl PluginController for FakeController {
         Ok(Activation {
             processor: Box::new(DelayProcessor {
                 delay,
+                priming: f32::from_bits(self.plugin.priming.load(Ordering::Acquire)),
                 lines: [delay_line(delay), delay_line(delay)],
                 attached: self.attached.clone(),
                 crash: self.plugin.crash.clone(),
@@ -299,6 +306,7 @@ fn delay_line(delay: usize) -> VecDeque<f32> {
 /// Delays each input channel by `delay` frames.
 struct DelayProcessor {
     delay: usize,
+    priming: f32,
     settled: bool,
     after_settle: Option<fn()>,
     lines: [VecDeque<f32>; 2],
@@ -312,7 +320,7 @@ impl PluginProcessor for DelayProcessor {
     fn reset(&mut self) {
         for line in &mut self.lines {
             line.clear();
-            line.resize(self.delay, 0.0);
+            line.resize(self.delay, self.priming);
         }
     }
 

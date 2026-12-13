@@ -299,7 +299,7 @@ fn span_key(span: ByteSpan) -> (u32, u32) {
 /// A cache key for a parameter value.
 fn value_key(v: &Value) -> String {
     match v {
-        Value::Num { value, dim } => format!("{:x}{dim:?}", value.to_bits()),
+        Value::Num { value, dim, .. } => format!("{:x}{dim:?}", value.to_bits()),
         Value::Bool(b) => b.to_string(),
         other => format!("<{}>", other.type_name()),
     }

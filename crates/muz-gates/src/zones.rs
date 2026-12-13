@@ -1,21 +1,25 @@
-//! Static checks of a part against the zones of its `sampler.zones` instrument:
+//! Static checks of a part against sampler zones and SFZ regions:
 //! notes no zone answers, and held notes that outlast their recording.
 
 use crate::samples::SampleLengths;
 use crate::{SampleExtent, overrunning_tones};
 use muz_perform::PerformedTone;
-use muz_types::{GateNote, SampleZoneSpec, Seconds, SessionTopology, TrackBinding};
+use muz_types::{
+    DeviceInstanceSpec, GateNote, SampleZoneSpec, Seconds, SessionTopology, TrackBinding,
+};
 
 /// How many offending notes a metric names.
 pub(crate) const MAX_DETAIL_NOTES: usize = 8;
 
-/// The zone table of `track`'s instrument when that is a `sampler.zones` device.
-pub(crate) fn zone_sampler<'a>(
+pub(crate) fn instrument<'a>(
     topology: &'a SessionTopology,
     track: &TrackBinding,
-) -> Option<&'a [SampleZoneSpec]> {
+) -> Option<&'a DeviceInstanceSpec> {
     let node = track.instrument_node?;
-    let device = topology.devices.iter().find(|d| d.node_id == node)?;
+    topology.devices.iter().find(|d| d.node_id == node)
+}
+
+pub(crate) fn zone_sampler(device: &DeviceInstanceSpec) -> Option<&[SampleZoneSpec]> {
     if device.spec.type_id != "sampler.zones" {
         return None;
     }
@@ -42,17 +46,42 @@ fn note(tone: &PerformedTone) -> GateNote {
 
 /// Notes that start a voice and that no zone answers, in score order. A note
 /// that glides on from a sounding voice keeps that voice's zone.
+fn unanswered(
+    tones: &[PerformedTone],
+    allocations: &[(u16, bool)],
+    answers: impl Fn(&PerformedTone) -> bool,
+) -> Vec<GateNote> {
+    tones
+        .iter()
+        .zip(allocations)
+        .filter(|(tone, (_, glides))| !glides && !answers(tone))
+        .map(|(tone, _)| note(tone))
+        .collect()
+}
+
 pub(crate) fn uncovered_notes(
     zones: &[SampleZoneSpec],
     tones: &[PerformedTone],
     allocations: &[(u16, bool)],
 ) -> Vec<GateNote> {
-    tones
-        .iter()
-        .zip(allocations)
-        .filter(|(tone, (_, glides))| !glides && !zones.iter().any(|z| zone_answers(z, tone)))
-        .map(|(tone, _)| note(tone))
-        .collect()
+    unanswered(tones, allocations, |tone| {
+        zones.iter().any(|z| zone_answers(z, tone))
+    })
+}
+
+/// Use the same static upper bound as the renderer's W0353 check. Articulation,
+/// controller and sequencing conditions still depend on actual playback.
+pub(crate) fn uncovered_sfz_notes(
+    device: &DeviceInstanceSpec,
+    root_dir: &std::path::Path,
+    tones: &[PerformedTone],
+    allocations: &[(u16, bool)],
+) -> Option<Vec<GateNote>> {
+    let resolved = muz_score::resolve_device_paths(device, root_dir);
+    let map = muz_kernels::instrument_profile(&resolved).ok()?.coverage?;
+    Some(unanswered(tones, allocations, |tone| {
+        map.answers(tone.pitch_midi, tone.velocity)
+    }))
 }
 
 pub(crate) struct Overruns {

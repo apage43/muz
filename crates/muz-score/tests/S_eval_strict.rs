@@ -633,14 +633,14 @@ fn arithmetic_domain_errors_are_errors_not_zero_and_not_a_panic() {
 #[test]
 fn min_and_max_keep_the_dimension_of_their_arguments() {
     match value("let probe = min(0.5beats, 0.6beats) * 0.9") {
-        Value::Num { value, dim } => {
+        Value::Num { value, dim, .. } => {
             assert_eq!(dim, DimHint::Ticks);
             assert!((value - 0.45 * 960_000.0).abs() < 1e-6);
         }
         other => panic!("{other:?}"),
     }
     assert!(
-        matches!(value("let probe = max(-6dB, -3dB, -9dB)"), Value::Num { value, dim: DimHint::Db } if value == -3.0)
+        matches!(value("let probe = max(-6dB, -3dB, -9dB)"), Value::Num { value, dim: DimHint::Db, .. } if value == -3.0)
     );
     // The helper from the friction report: the static dimension check accepts it too.
     let ws = compile(&format!(
@@ -1169,7 +1169,7 @@ fn min_max_and_clamp_reject_mixed_dimensions() {
     }
     // Same dimensions keep it; pitches and ratios are plain readings.
     assert!(
-        matches!(value("let probe = max(-12dB, -6dB)"), Value::Num { value, dim: DimHint::Db } if value == -6.0)
+        matches!(value("let probe = max(-12dB, -6dB)"), Value::Num { value, dim: DimHint::Db, .. } if value == -6.0)
     );
     assert!(matches!(
         value("let probe = clamp(3beats, 0beats, 2beats)"),

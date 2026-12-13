@@ -230,7 +230,11 @@ impl GraphCheckpoint {
 }
 #[derive(Clone)]
 enum FrozenNode {
-    Output(Arc<StereoBuffer>),
+    Output {
+        pcm: Arc<StereoBuffer>,
+        // A cached stem includes the output generated before timeline zero.
+        processing_clock: bool,
+    },
     Input {
         pcm: Arc<StereoBuffer>,
         captured: Arc<std::collections::BTreeSet<NodeId>>,
@@ -368,7 +372,7 @@ impl NodeBlock {
     fn process(&mut self, n: usize, rate: u32) {
         // Clocks are read only while profiling was requested.
         let time = self.profile.then(Instant::now);
-        if self.needs_reset && !matches!(self.frozen, Some(FrozenNode::Output(_))) {
+        if self.needs_reset && !matches!(self.frozen, Some(FrozenNode::Output { .. })) {
             self.kernel.reset(rate);
             self.needs_reset = false;
             self.silent = false;
@@ -387,7 +391,7 @@ impl NodeBlock {
         let [l, r] = &mut self.output;
         l[..n].fill(0.);
         r[..n].fill(0.);
-        if let Some(FrozenNode::Output(pcm)) = &self.frozen {
+        if let Some(FrozenNode::Output { pcm, .. }) = &self.frozen {
             self.needs_reset = true;
             self.silent = false;
             read_frozen(pcm, self.output_frame, &mut self.output, n);
@@ -456,6 +460,17 @@ impl<'a, C: TransportClock> BlockPlan<'a, C> {
         }
     }
     fn apply(&mut self, node: &mut NodeBlock, arrival: u64, finish: u64) {
+        let finish = if matches!(
+            node.frozen,
+            Some(FrozenNode::Output {
+                processing_clock: true,
+                ..
+            })
+        ) {
+            0
+        } else {
+            finish
+        };
         node.output_frame = i64::try_from(self.step)
             .unwrap_or(i64::MAX)
             .saturating_sub(i64::try_from(finish).unwrap_or(i64::MAX));
@@ -586,14 +601,28 @@ struct Slot {
     finish: u64,
     /// Present when the output is ahead of the graph's total latency.
     align: Option<Box<Tap>>,
+    /// Offline cache tap on the processing clock, before alignment.
+    cache_capture: Option<StereoBuffer>,
     offline_elapsed: std::time::Duration,
     offline_wait: std::time::Duration,
 }
 impl Slot {
-    fn advance_tap(&mut self, n: usize) {
-        if let (Some(tap), Some(node)) = (self.align.as_mut(), self.node.as_ref()) {
+    fn advance_tap(&mut self, n: usize) -> Result<(), GraphError> {
+        let node = self.node.as_ref().ok_or(GraphError::WorkerLost)?;
+        if let Some(buffer) = self.cache_capture.as_mut()
+            && let Some((at, channel)) = append(buffer, &node.output, n)
+        {
+            return Err(GraphError::NonFiniteOutput {
+                output: GraphOutput::Node(self.id),
+                frame: node.output_frame.saturating_add(at as i64).max(0) as u64,
+                channel,
+                source: Some(self.id),
+            });
+        }
+        if let Some(tap) = self.align.as_mut() {
             tap.advance(&node.output, n);
         }
+        Ok(())
     }
     /// The block last passed through `advance_tap`, delayed to the total latency.
     fn aligned(&self) -> Option<&Block> {
@@ -870,6 +899,7 @@ impl GraphExecutor {
                         arrival: 0,
                         finish: 0,
                         align: None,
+                        cache_capture: None,
                         offline_elapsed: Default::default(),
                         offline_wait: Default::default(),
                         tap: taps.contains(&id) || !consumers.contains(&id),
@@ -1164,10 +1194,21 @@ impl GraphExecutor {
     /// by timeline frame, as offline stems and node captures are: frame zero
     /// is the node's output for transport frame zero with its latency removed.
     pub fn set_frozen_stem(&mut self, id: NodeId, stem: Arc<StereoBuffer>) {
+        self.freeze_output(id, stem, false);
+    }
+    /// Replay a complete processing-clock capture, including latency priming
+    /// and the frames feeding downstream lookahead during the final flush.
+    pub fn set_cached_stem(&mut self, id: NodeId, stem: Arc<StereoBuffer>) {
+        self.freeze_output(id, stem, true);
+    }
+    fn freeze_output(&mut self, id: NodeId, pcm: Arc<StereoBuffer>, processing_clock: bool) {
         if let Some(&i) = self.indices.get(&id)
             && let Some(node) = self.slots[i].node.as_mut()
         {
-            node.frozen = Some(FrozenNode::Output(stem));
+            node.frozen = Some(FrozenNode::Output {
+                pcm,
+                processing_clock,
+            });
             self.update_frozen_routes();
         }
     }
@@ -1208,7 +1249,7 @@ impl GraphExecutor {
             self.slots[slot]
                 .node
                 .as_ref()
-                .is_some_and(|node| matches!(node.frozen, Some(FrozenNode::Output(_))))
+                .is_some_and(|node| matches!(node.frozen, Some(FrozenNode::Output { .. })))
         })
     }
 
@@ -1852,7 +1893,7 @@ impl GraphExecutor {
     ) -> Result<(), GraphError> {
         self.process_block(clock, rate, step, frames, true, events)?;
         for slot in &mut self.slots {
-            slot.advance_tap(frames);
+            slot.advance_tap(frames)?;
         }
         if self.take_latency_notices()
             && let Some(change) = self.refresh_latency()
@@ -1981,7 +2022,7 @@ impl GraphExecutor {
     pub fn reset_all(&mut self, sample_rate: u32) {
         for node in self.nodes_mut() {
             node.frames_processed = 0;
-            if matches!(node.frozen, Some(FrozenNode::Output(_))) {
+            if matches!(node.frozen, Some(FrozenNode::Output { .. })) {
                 node.needs_reset = true;
             } else {
                 node.kernel.reset(sample_rate);

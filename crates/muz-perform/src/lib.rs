@@ -200,6 +200,7 @@ fn realize(
             }),
     );
     let mut performed = PerformedPart {
+        derived_from: outcome.derived_from,
         tones,
         allocations: voices.allocations,
         stolen: voices.stolen,

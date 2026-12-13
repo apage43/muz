@@ -11,7 +11,7 @@ use muz_types::CANONICAL_PPQ;
 
 fn num(src: &str) -> (f64, DimHint) {
     match value(src) {
-        Value::Num { value, dim } => (value, dim),
+        Value::Num { value, dim, .. } => (value, dim),
         other => panic!("`{src}` should be a number, got {other:?}"),
     }
 }
@@ -140,11 +140,11 @@ fn a_curve_mixes_no_dimensions() {
     ));
     assert!(matches!(
         value("let c = curve_add(curve([[0, -3dB], [4, 0dB]]), 1dB).points[1][1]"),
-        Value::Num { value, dim: DimHint::Db } if value == 1.0
+        Value::Num { value, dim: DimHint::Db, .. } if value == 1.0
     ));
     assert!(matches!(
         value("let c = curve([[0, 1Hz]]).map(fn(y, x) => y * 2).points[0][1]"),
-        Value::Num { value, dim: DimHint::Hz } if value == 2.0
+        Value::Num { value, dim: DimHint::Hz, .. } if value == 2.0
     ));
 }
 

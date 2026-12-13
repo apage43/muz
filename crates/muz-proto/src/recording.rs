@@ -26,6 +26,9 @@ pub struct CacheDecision {
     pub key: String,
     pub lookup: String,
     pub action: String,
+    /// Complete stereo float32 processing stream, including priming and flush.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcm_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

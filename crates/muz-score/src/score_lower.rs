@@ -658,6 +658,8 @@ pub(crate) struct Placed {
     pub events: Vec<ScoreEvent>,
     pub metas: BTreeMap<DefId, TonePerformanceMeta>,
     pub tone_sources: BTreeMap<DefId, muz_types::SourceLocation>,
+    /// Originating pitch expression when supplied by a numeric or pitch argument.
+    pub tone_pitch_sources: BTreeMap<DefId, muz_types::SourceLocation>,
     /// Expression and ordered call sites of composed patterns.
     pub tone_calls: BTreeMap<DefId, Vec<muz_types::SourceLocation>>,
     /// Voicings whose tie leads nowhere: they ring on (see [`let_ring`]).
@@ -866,8 +868,11 @@ fn build_events(pl: &Placement, out: &mut Placed) {
             if let Some(source) = &n.source {
                 out.tone_sources.insert(id, source.clone());
             }
-            if !n.calls.0.is_empty() {
-                out.tone_calls.insert(id, n.calls.0.clone());
+            if let Some(loc) = &n.calls.pitch_source {
+                out.tone_pitch_sources.insert(id, loc.clone());
+            }
+            if !n.calls.sites.is_empty() {
+                out.tone_calls.insert(id, n.calls.sites.clone());
             }
             if let Some(scope) = n.scope {
                 out.tone_scopes.insert(id, scope);

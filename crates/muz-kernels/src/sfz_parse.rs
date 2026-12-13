@@ -7,14 +7,46 @@ use std::{
 use muz_types::SfzProgramOptions;
 use std::collections::{BTreeMap, HashSet};
 pub(super) type Opcodes = BTreeMap<String, String>;
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct SourceRegion {
+    pub range: crate::KeyRange,
     pub path: PathBuf,
     pub ops: Opcodes,
     pub group_id: usize,
     /// The `<region>` header (or, for directory programs, the sample file) it was read from.
     pub origin: SourceLine,
 }
+// Resolve inherited note bounds once, before either profiling or decoding.
+// A malformed value must not silently widen the static coverage map.
+fn key_range(op: &Opcodes, origin: &SourceLine) -> io::Result<crate::KeyRange> {
+    let bad = |k: &str, v: &str| origin.error(SfzParseErrorKind::BadValue, format!("{k}={v}"));
+    let pitch = |k: &str| {
+        op.get(k)
+            .filter(|v| v.as_str() != "-1")
+            .map(|v| key(v).ok_or_else(|| bad(k, v)))
+            .transpose()
+    };
+    let velocity = |k: &str, default: u32| {
+        op.get(k)
+            .map_or(Ok(default), |v| v.parse().map_err(|_| bad(k, v)))
+    };
+    let fixed = pitch("key")?;
+    let lokey = fixed.or(pitch("lokey")?).unwrap_or(0);
+    let hikey = fixed.or(pitch("hikey")?).unwrap_or(127);
+    if hikey < lokey {
+        return Err(origin.error(
+            SfzParseErrorKind::BadValue,
+            format!("lokey={lokey} hikey={hikey}"),
+        ));
+    }
+    Ok(crate::KeyRange {
+        lokey,
+        hikey,
+        lovel: velocity("lovel", 0)?.min(127) as u8,
+        hivel: velocity("hivel", 127)?.min(127) as u8,
+    })
+}
+
 /// A place in SFZ source: file (`None` for inline text), one-based line (0 when the error is
 /// not tied to a line) and the text found there.
 #[derive(Clone, Debug, Default)]
@@ -46,6 +78,18 @@ pub(super) struct Program {
     pub curves: BTreeMap<u16, Vec<f32>>,
     /// Every SFZ source file read from disk (the program and its includes).
     pub files: Vec<PathBuf>,
+}
+impl Program {
+    pub(super) fn require_regions(&self) -> io::Result<()> {
+        if self.regions.is_empty() {
+            let source = SourceLine {
+                path: self.source.clone(),
+                ..Default::default()
+            };
+            return Err(source.error(SfzParseErrorKind::NoRegions, ""));
+        }
+        Ok(())
+    }
 }
 impl Default for Program {
     fn default() -> Self {
@@ -401,6 +445,7 @@ impl Parser<'_, '_> {
                 return Err(self.error(SfzParseErrorKind::TooLarge));
             }
             self.program.regions.push(SourceRegion {
+                range: key_range(&ops, &self.header)?,
                 path,
                 ops,
                 group_id: self.group_id,
@@ -695,6 +740,12 @@ pub(super) fn directory(dir: &Path) -> io::Result<Program> {
         });
         for (i, (_, path)) in roots[start..end].iter().enumerate() {
             regions.push(SourceRegion {
+                range: crate::KeyRange {
+                    lokey: low,
+                    hikey: high,
+                    lovel: 0,
+                    hivel: 127,
+                },
                 path: path.clone(),
                 group_id: start,
                 origin: SourceLine {

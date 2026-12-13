@@ -345,7 +345,10 @@ fn a_deferred_product_keeps_its_dimension_until_the_operands_are_known() {
             format!("let result = {body}"),
             format!("fn ident(x) = x\nlet result = ident({body})"),
         ] {
-            let Value::Num { value, dim: actual } = value(&src) else {
+            let Value::Num {
+                value, dim: actual, ..
+            } = value(&src)
+            else {
                 panic!("{src}")
             };
             assert_eq!((value, actual), (expected, dim), "{src}");

@@ -183,3 +183,54 @@ fn expression_probes_use_the_same_quantity_rules_as_checked_sources() {
         assert_eq!(run.stdout.trim(), display);
     }
 }
+
+#[test]
+fn eval_tracks_mapped_pitch_arguments_through_performance() {
+    let p = Project::new();
+    let src = r#"piece origins
+meter 4/4
+tempo 120bpm
+form a:1
+fn hit(x) = note(x, 1beats)
+let pitches = [c4, c4, c4]
+part lead : Poly {
+    score { | #{seq(map(pitches, hit))} #{hit(60)} | }
+    with displace(10ms), roll(2)
+}
+track line = lead -> synth.studio() -> master
+"#;
+    p.write("origins.mz", src);
+    let run = p.mz(&["eval", "--json", "origins.mz"]);
+    assert!(run.ok, "{}", run.all());
+    let doc: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    let perf = &doc["part_performance"]["lead"];
+    let tones = doc["performed"]["lead"]["tones"].as_array().unwrap();
+    assert_eq!(tones.len(), 8);
+    let positions: Vec<_> = src
+        .match_indices("c4")
+        .map(|(i, _)| i)
+        .chain([src.find("60").unwrap()])
+        .collect();
+    let snippet = |loc: &serde_json::Value| {
+        assert!(loc["file"].as_str().unwrap().ends_with("origins.mz"));
+        let span = &loc["span"];
+        &src[span["start"].as_u64().unwrap() as usize..span["end"].as_u64().unwrap() as usize]
+    };
+    assert!(tones.iter().any(|t| t["tone_id"] != t["score_tone_id"]));
+    for (i, tone) in tones.iter().enumerate() {
+        let id = tone["score_tone_id"].as_u64().unwrap().to_string();
+        let loc = &perf["tone_pitch_sources"][&id];
+        assert_eq!(loc["span"]["start"], positions[i / 2]);
+        assert_eq!(snippet(loc), if i < 6 { "c4" } else { "60" });
+        let calls = perf["tone_calls"][&id].as_array().unwrap();
+        assert_eq!(snippet(&calls[0]), "note(x, 1beats)");
+        assert_eq!(
+            snippet(&calls[1]),
+            if i < 6 {
+                "map(pitches, hit)"
+            } else {
+                "hit(60)"
+            }
+        );
+    }
+}

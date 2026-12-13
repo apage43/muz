@@ -150,7 +150,7 @@ fn a_magnitude_of_score_time_is_a_number_of_beats() {
         ("int(3.5)", 3.0),
     ] {
         match eval("", expr) {
-            Ok(Value::Num { value, dim }) => {
+            Ok(Value::Num { value, dim, .. }) => {
                 assert_eq!(value, want, "{expr}");
                 assert_eq!(dim, muz_score::eval::DimHint::None, "{expr}");
             }

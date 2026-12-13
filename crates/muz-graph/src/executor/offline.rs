@@ -376,7 +376,7 @@ fn run_chain(
                         )));
                     }
                 }
-                slot.advance_tap(n);
+                slot.advance_tap(n).map_err(StageError::Graph)?;
                 if master_slot == Some(i) {
                     let (Some(block), Some(master)) = (slot.aligned(), master.as_mut()) else {
                         return Err(lost());

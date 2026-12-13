@@ -98,7 +98,8 @@ pub struct RangeRequest<'a> {
     pub stems: Option<&'a mut dyn CaptureSink>,
     /// The outputs of the sink's [`CaptureSink::nodes`] go here.
     pub node_captures: Option<&'a mut dyn CaptureSink>,
-    /// Optional full-tail node captures for populating the on-disk stem cache.
+    /// Full-render processing-clock buffers for the on-disk stem cache.
+    /// Includes priming and flush frames. Replay with GraphExecutor::set_cached_stem.
     /// Unlike `node_captures`, when `TailPolicy::UntilSilent` stops `master` early,
     /// these buffers continue capturing up to `max_frames` (or until all needed
     /// nodes report silence) so cached stems stay bit-exact even if a later mix
@@ -219,49 +220,19 @@ struct Output<'s, 'a> {
     master_sink: Option<&'s mut (dyn CaptureSink + 'a)>,
     stems: Option<&'s mut (dyn CaptureSink + 'a)>,
     nodes: Option<&'s mut (dyn CaptureSink + 'a)>,
-    stem_captures: Option<&'s mut BTreeMap<NodeId, StereoBuffer>>,
 }
 impl Output<'_, '_> {
     /// An empty chunk of the shape this output captures.
     fn template(&self) -> Pcm {
-        let mut node_ids: BTreeSet<NodeId> = BTreeSet::new();
-        let mut has_nodes = false;
-        if let Some(sink) = self.nodes.as_ref() {
-            has_nodes = true;
-            node_ids.extend(sink.nodes());
-        }
-        if let Some(captures) = self.stem_captures.as_ref()
-            && !captures.is_empty()
-        {
-            has_nodes = true;
-            node_ids.extend(captures.keys().copied());
-        }
         Pcm::empty_like(
             self.stems.is_some(),
-            has_nodes.then(|| node_ids.into_iter().collect()),
+            self.nodes.as_ref().map(|sink| sink.nodes()),
         )
-    }
-    fn stem_capture_ids(&self) -> Option<Vec<NodeId>> {
-        let captures = self.stem_captures.as_ref()?;
-        (!captures.is_empty()).then(|| captures.keys().copied().collect())
     }
     fn slice<'b>((l, r): &'b StereoBuffer, range: &Range<usize>) -> (&'b [f32], &'b [f32]) {
         let end = range.end.min(l.len()).min(r.len());
         let start = range.start.min(end);
         (&l[start..end], &r[start..end])
-    }
-    /// Appends only `stem_captures` for frames `range` of `chunk`.
-    fn extend_stem_captures(&mut self, chunk: &Pcm, range: Range<usize>) {
-        if let (Some(captures), Some(source)) =
-            (self.stem_captures.as_deref_mut(), chunk.nodes.as_ref())
-        {
-            for (id, dst) in captures.iter_mut() {
-                if let Some(buffer) = source.get(id) {
-                    let (l, r) = Self::slice(buffer, &range);
-                    append_to(dst, l, r);
-                }
-            }
-        }
     }
     /// Hands on frames `range` of `chunk`.
     fn extend(&mut self, chunk: &Pcm, range: Range<usize>) -> Result<(), GraphError> {
@@ -289,7 +260,6 @@ impl Output<'_, '_> {
                 send(sink, GraphOutput::Node(*id), buffer)?;
             }
         }
-        self.extend_stem_captures(chunk, range);
         Ok(())
     }
 }
@@ -490,6 +460,35 @@ impl GraphExecutor {
         &mut self,
         schedule: &GestureSchedule,
         rate: u32,
+        mut request: RangeRequest<'_>,
+        position: u64,
+        cuts: BTreeSet<u64>,
+        writer: Option<Writer<'_>>,
+    ) -> Result<RangeRender, GraphError> {
+        // Cache exactly what the next processor receives. Aligned captures
+        // discard startup audio and truncate the input to downstream lookahead.
+        let Some(captures) = request.stem_captures.take() else {
+            return self.run_range(schedule, rate, request, position, cuts, writer);
+        };
+        for (id, buffer) in captures.iter_mut() {
+            if let Some(&i) = self.indices.get(id) {
+                self.slots[i].cache_capture = Some(std::mem::take(buffer));
+            }
+        }
+        let result = self.run_range(schedule, rate, request, position, cuts, writer);
+        // Detach even on cancellation or restart.
+        for (id, buffer) in captures.iter_mut() {
+            if let Some(&i) = self.indices.get(id) {
+                *buffer = self.slots[i].cache_capture.take().unwrap();
+            }
+        }
+        result
+    }
+
+    fn run_range(
+        &mut self,
+        schedule: &GestureSchedule,
+        rate: u32,
         request: RangeRequest<'_>,
         mut position: u64,
         cuts: BTreeSet<u64>,
@@ -501,13 +500,13 @@ impl GraphExecutor {
             master_sink,
             stems,
             node_captures,
-            stem_captures,
+            stem_captures: _,
             progress,
         } = request;
         let capturing = master_sink.is_some()
             || stems.is_some()
             || node_captures.is_some()
-            || stem_captures.as_ref().is_some_and(|m| !m.is_empty());
+            || self.slots.iter().any(|s| s.cache_capture.is_some());
         let body_from = block_floor(range.start, self.block_frames).max(position);
         let progress_chunk = whole_blocks(PROGRESS_CHUNK, self.block_frames);
         let prefix_chunk = whole_blocks(PREFIX_CHUNK, self.block_frames);
@@ -542,7 +541,6 @@ impl GraphExecutor {
             master_sink,
             stems,
             nodes: node_captures,
-            stem_captures,
         };
         let template = output.template();
         // The body begins on the block containing the range start; the frames
@@ -682,9 +680,6 @@ impl GraphExecutor {
                 }
             }
             output.extend(&chunk, 0..keep)?;
-            if stop && keep < frames as usize {
-                output.extend_stem_captures(&chunk, keep..frames as usize);
-            }
             done += keep as u64;
             report(end.saturating_add(done))?;
             if stop {
@@ -694,9 +689,11 @@ impl GraphExecutor {
         // If `UntilSilent` stopped master early while full-tail stem captures were
         // requested, finish capturing those stems up to `end + limit` (stopping once
         // all needed nodes have reached `Tail::Silent` past `quiet_from`).
-        if let (Some(ids), Some((quiet_from, _, _))) = (output.stem_capture_ids(), silence) {
+        if let Some((quiet_from, _, _)) = silence
+            && self.slots.iter().any(|slot| slot.cache_capture.is_some())
+        {
             let tail_end = end.saturating_add(limit);
-            let stem_template = Pcm::empty_like(false, Some(ids));
+            let stem_template = Pcm::empty_like(false, None);
             while stream_pos < tail_end {
                 if stream_pos >= quiet_from
                     && self
@@ -707,14 +704,13 @@ impl GraphExecutor {
                     break;
                 }
                 let frames = (tail_end - stream_pos).min(TAIL_CHUNK);
-                let chunk = self.render_chunk(
+                self.render_chunk(
                     schedule,
                     rate,
                     stream_pos,
                     stream_pos + frames,
                     &stem_template,
                 )?;
-                output.extend_stem_captures(&chunk, 0..frames as usize);
                 stream_pos = stream_pos.saturating_add(frames);
             }
         }
@@ -725,7 +721,7 @@ impl GraphExecutor {
     fn checkpoint_blocker(&self) -> Option<CheckpointIssueKind> {
         self.slots.iter().find_map(|slot| {
             let node = slot.node.as_ref()?;
-            if !slot.needed || matches!(node.frozen, Some(super::FrozenNode::Output(_))) {
+            if !slot.needed || matches!(node.frozen, Some(super::FrozenNode::Output { .. })) {
                 return None;
             }
             match self.graph.nodes.get(&slot.id)?.horizon {
@@ -815,8 +811,11 @@ impl GraphExecutor {
             hash.update(latency.to_le_bytes());
             hash.update([u8::from(slot.needed)]);
             match slot.node.as_ref().and_then(|node| node.frozen.as_ref()) {
-                Some(super::FrozenNode::Output(stem)) => {
-                    hash.update([1]);
+                Some(super::FrozenNode::Output {
+                    pcm: stem,
+                    processing_clock,
+                }) => {
+                    hash.update([if *processing_clock { 3 } else { 1 }]);
                     hash.update(stem_digest(stem).to_le_bytes());
                 }
                 Some(super::FrozenNode::Input { pcm, .. }) => {

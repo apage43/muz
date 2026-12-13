@@ -986,6 +986,7 @@ pub struct PerformProgram {
 /// What performing a part's modifiers produced besides the edited tones.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PerformanceOutcome {
+    pub derived_from: BTreeMap<DefId, DefId>,
     /// Exact selection after modifier filters. Only solo bowed strings need
     /// to release earlier stops as the strum travels across the bridge.
     pub(crate) strummed: std::collections::BTreeSet<DefId>,
@@ -1495,6 +1496,13 @@ impl PerformProgram {
     ) -> Result<(), (Option<usize>, PerformError)> {
         let mut table = ToneTable::from_tones(tones);
         self.run_located(&mut table, clock, outcome, scope)?;
+        for (&id, &row) in table.tone_id.iter().zip(&table.source) {
+            let parent = tones[row as usize].tone_id;
+            if id != parent {
+                let written = outcome.derived_from.get(&parent).copied().unwrap_or(parent);
+                outcome.derived_from.insert(id, written);
+            }
+        }
         *tones = table.into_tones(tones);
         Ok(())
     }
@@ -1864,6 +1872,8 @@ pub struct TimedStringLaneRamp {
 /// per-tone MPE expression/articulation metadata, and timed CC/PitchBend/Keyswitch gestures.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PerformedPart {
+    /// Derived performance IDs mapped to the original written tone.
+    pub derived_from: BTreeMap<DefId, DefId>,
     /// Includes reuse during release tails as well as audible held-note steals.
     pub stolen: Vec<crate::StolenVoice>,
     pub string_plan: Option<crate::StringPlanReport>,

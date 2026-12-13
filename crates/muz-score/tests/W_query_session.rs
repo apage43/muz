@@ -593,3 +593,41 @@ fn discovery_shares_syntax_but_rechecks_text_membership_and_failed_imports() {
     );
     assert_eq!(session.query_db().files().count(), 1);
 }
+
+#[test]
+fn pitch_sources_follow_memoized_arguments_and_external_lists() {
+    let src = r#"piece pitch_sources
+meter 4/4
+tempo 120bpm
+form a:1
+let pitches = [e4, e4]
+part line : Poly {
+    score { | #{note(pitches[1], 1beats)} #{chord([g4, b4], 1beats)} r:h | }
+}
+"#;
+    let mut session = CompileSession::new();
+    let mut score = None;
+    for text in [
+        src.to_owned(),
+        src.replace("[g4", "[  g4"),
+        src.replace(", e4", ",   e4"),
+    ] {
+        let warm = session.compile_source_str("probe.mz", &text).unwrap();
+        let part = &warm.parts["line"];
+        assert_eq!(&part.score, score.get_or_insert_with(|| part.score.clone()));
+        assert_eq!(
+            warm.parts,
+            compile_source_str("probe.mz", &text).unwrap().parts
+        );
+        let sources = &part.performance.tone_pitch_sources;
+        assert_eq!(sources.len(), 3);
+        for token in ["e4", "g4", "b4"] {
+            let start = text.rfind(token).unwrap() as u32;
+            assert!(
+                sources
+                    .values()
+                    .any(|loc| loc.span.start == start && loc.span.end == start + 2)
+            );
+        }
+    }
+}

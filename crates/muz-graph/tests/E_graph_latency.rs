@@ -541,3 +541,38 @@ fn reset_at_another_rate_refreshes_compensation() {
     exec.reset_all(96_000);
     assert_eq!(exec.total_latency_frames(), 96);
 }
+
+#[test]
+fn cache_captures_include_audio_outside_the_aligned_output_interval() {
+    use muz_graph::RangeRequest;
+    let clicks = [0, 700, 999, 1000, 1099, 1100];
+    let (topo, mut exec) = three_tracks(&clicks, fixed(240)).build();
+    let schedule = GestureSchedule::new(&[], &topo.spine, RATE);
+    let mut aligned = BTreeMap::from([(NodeId(2), Default::default())]);
+    let mut raw = aligned.clone();
+    let output = exec
+        .render_exact(
+            &schedule,
+            RATE,
+            RangeRequest::new(0..1000)
+                .node_captures(&mut aligned)
+                .stem_captures(&mut raw),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        non_zero(&aligned[&NodeId(2)].0),
+        [(0, 1.), (700, 1.), (999, 1.)]
+    );
+    let stem = raw.remove(&NodeId(2)).unwrap();
+    assert_eq!(stem.0.len(), 1340);
+    assert_eq!(
+        non_zero(&stem.0),
+        [(240, 1.), (940, 1.), (1239, 1.), (1240, 1.), (1339, 1.)]
+    );
+    exec.set_cached_stem(NodeId(2), Arc::new(stem));
+    let replay = exec
+        .render_exact(&schedule, RATE, RangeRequest::new(0..1000), None)
+        .unwrap();
+    assert_eq!(output.master, replay.master);
+}

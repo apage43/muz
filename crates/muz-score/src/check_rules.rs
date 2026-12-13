@@ -679,7 +679,7 @@ impl RuleLowering<'_, '_> {
     fn number(&mut self, param: &Param, expr: &Expr) -> Option<(f64, DimHint)> {
         let rule = self.rule;
         match (self.eval)(expr) {
-            Ok(Value::Num { value, dim }) => Some((value, dim)),
+            Ok(Value::Num { value, dim, .. }) => Some((value, dim)),
             Ok(other) => {
                 self.error(
                     expr.span,
@@ -777,7 +777,7 @@ impl RuleLowering<'_, '_> {
                 }
             }
             _ => match (self.eval)(expr) {
-                Ok(Value::Num { value, dim }) => {
+                Ok(Value::Num { value, dim, .. }) => {
                     Shape::Scalar(self.in_unit(param, expr.span, value, dim)?)
                 }
                 Ok(Value::Range { start, end, dim }) => {
@@ -1171,7 +1171,7 @@ fn render_operand(value: &Value) -> String {
         match value {
             Value::Null => out.push_str("null"),
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Value::Num { value, dim } => {
+            Value::Num { value, dim, .. } => {
                 out.push_str(&render_number(operand_number(*value, *dim)));
                 out.push_str(match dim {
                     DimHint::Ticks => "beats",
@@ -1211,21 +1211,9 @@ fn render_operand(value: &Value) -> String {
                 out.push('}');
             }
             Value::Range { start, end, dim } => {
-                go(
-                    &Value::Num {
-                        value: *start,
-                        dim: *dim,
-                    },
-                    out,
-                );
+                go(&Value::quantity(*start, *dim), out);
                 out.push_str(" .. ");
-                go(
-                    &Value::Num {
-                        value: *end,
-                        dim: *dim,
-                    },
-                    out,
-                );
+                go(&Value::quantity(*end, *dim), out);
             }
             other => {
                 out.push('<');
@@ -1311,10 +1299,12 @@ pub fn evaluate_assertion(
             Value::Num {
                 value: a,
                 dim: a_dim,
+                ..
             },
             Value::Num {
                 value: b,
                 dim: b_dim,
+                ..
             },
         ) = (&lhs, &rhs)
         {

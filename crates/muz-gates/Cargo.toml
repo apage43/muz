@@ -9,6 +9,7 @@ publish.workspace = true
 sha2 = { workspace = true }
 ebur128 = { workspace = true }
 hound = { workspace = true }
+muz-kernels = { workspace = true }
 muz-perform = { workspace = true }
 muz-score = { workspace = true }
 muz-types = { workspace = true }
@@ -18,6 +19,5 @@ thiserror = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
-muz-kernels = { workspace = true }
 muz-rt = { workspace = true }
 serde_json = { workspace = true }

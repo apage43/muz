@@ -178,6 +178,7 @@ struct PerformedJson<'a> {
 #[derive(Serialize)]
 struct ToneJson<'a> {
     tone_id: u64,
+    score_tone_id: u64,
     voicing_id: u64,
     start_tick: i64,
     end_tick: i64,
@@ -425,13 +426,23 @@ fn performed_json(r: Realization<'_>) -> Result<PerformedJson<'_>> {
         tones: part
             .tones
             .iter()
-            .map(|t| tone_json(t, part.tone_meta.get(&t.tone_id)))
+            .map(|t| {
+                tone_json(
+                    t,
+                    part.derived_from.get(&t.tone_id).unwrap_or(&t.tone_id).0,
+                    part.tone_meta.get(&t.tone_id),
+                )
+            })
             .collect(),
         gestures,
     })
 }
 
-fn tone_json<'a>(t: &'a PerformedTone, meta: Option<&'a TonePerformanceMeta>) -> ToneJson<'a> {
+fn tone_json<'a>(
+    t: &'a PerformedTone,
+    score_tone_id: u64,
+    meta: Option<&'a TonePerformanceMeta>,
+) -> ToneJson<'a> {
     let tags: &[String] = meta.map_or(&[], |m| m.tags.as_slice());
     let articulation = meta.and_then(|m| m.articulation.as_deref());
     let slur = tags.iter().any(|tag| tag.eq_ignore_ascii_case("slur"))
@@ -444,6 +455,7 @@ fn tone_json<'a>(t: &'a PerformedTone, meta: Option<&'a TonePerformanceMeta>) ->
     };
     ToneJson {
         tone_id: t.tone_id.0,
+        score_tone_id,
         voicing_id: t.voicing_id.0,
         start_tick: t.tick_span.start.0,
         end_tick: t.tick_span.end.0,

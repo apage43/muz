@@ -389,3 +389,41 @@ fn a_part_that_cannot_be_performed_fails_unless_the_caller_skips_it() {
     assert!(output.stems["lead_trk"].0.iter().any(|s| s.abs() > 1e-3));
     assert!(output.stems["bass_trk"].0.iter().all(|s| *s == 0.0));
 }
+
+#[test]
+fn plugin_stem_replays_priming_audio_into_downstream_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = PIECE.replace(
+        "[fx.gain()]",
+        "[fx.gain(), fx.delay(time = 1beats, mix = 1, feedback = 0), fx.limiter(lookahead_ms = 5ms)]",
+    );
+    let mut ws = compile(dir.path(), &src);
+    let id = "test.render.priming";
+    with_fake_insert(&mut ws, id);
+    FakePlugin::register(id, 317).prime_with(0.00001);
+    let mut prepared =
+        PreparedRender::prepare(&ws, ensure_renderable_topology(&ws), &options(true)).unwrap();
+    let request = RenderRequest {
+        receipt: true,
+        ..RenderRequest::full().stem_cache(StemCaching::Dir(dir.path().join("stems")))
+    };
+    let cold = prepared.render(&request).unwrap();
+    // Only the processor's priming output reaches the wet delay before beat two.
+    assert!(cold.master.0[23_700..24_000].iter().any(|x| x.abs() > 1e-7));
+    let warm = prepared.render(&request).unwrap();
+    let fresh = prepared.render(&request.fresh_stem_cache(true)).unwrap();
+    let fill = cold.receipt.unwrap();
+    let hit = warm.receipt.unwrap();
+    let stored = fill
+        .cache
+        .values()
+        .find(|d| d.action == "render_stored")
+        .unwrap();
+    let played = hit.cache.values().find(|d| d.lookup == "hit").unwrap();
+    assert_eq!(stored.key, played.key);
+    assert!(stored.pcm_sha256.is_some());
+    assert_eq!(stored.pcm_sha256, played.pcm_sha256);
+    assert_eq!(fill.pcm_sha256, hit.pcm_sha256);
+    assert_eq!(fill.pcm_sha256, fresh.receipt.unwrap().pcm_sha256);
+    assert_eq!(cold.master, warm.master);
+}
