@@ -165,7 +165,7 @@ pub(super) fn measure(prepared: &mut PreparedRender, full: bool, audition: bool)
 }
 
 #[cfg(feature = "desk")]
-pub(super) fn report_desk(mut stats: muzdesk::engine::DeskBlockProfile) {
+pub(super) fn report_desk(mut stats: muzdesk::engine::DeskBlockProfile) -> anyhow::Result<()> {
     for (i, wave) in stats.waves.iter().enumerate() {
         eprintln!(
             "wave={i} elapsed_s={:.6} join_s={:.6}",
@@ -219,7 +219,7 @@ pub(super) fn report_desk(mut stats: muzdesk::engine::DeskBlockProfile) {
     let p = |pct: usize| times[(n * pct).div_ceil(100) - 1];
     let mean = times.iter().sum::<f64>() / n as f64;
     let overruns = times.iter().filter(|&&v| v > budget_ms).count();
-    println!(
+    crate::cli_output::report(format_args!(
         "blocks={n} mean_ms={mean:.6} p50_ms={:.6} p95_ms={:.6} p99_ms={:.6} max_ms={:.6} overruns={overruns} sink_underruns={} missing_frames={} warm_s={:.6} cached_blocks={}",
         p(50),
         p(95),
@@ -229,7 +229,7 @@ pub(super) fn report_desk(mut stats: muzdesk::engine::DeskBlockProfile) {
         stats.missing_frames,
         stats.warm_seconds,
         stats.cached_blocks
-    );
+    ))
 }
 
 pub(super) fn offline(executor: &GraphExecutor, topology: &SessionTopology) {

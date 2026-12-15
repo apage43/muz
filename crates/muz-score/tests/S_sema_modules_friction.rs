@@ -519,6 +519,123 @@ track t = echo -> synth.studio() -> master
 }
 
 #[test]
+fn standalone_implicit_clock_warns_once_per_provider_and_keeps_measured_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "spine.mz",
+        "piece origin\ntempo 100bpm\nform a:100\nlet pitch = c4\n",
+    );
+    write(
+        root,
+        "lead.mz",
+        "part lead : Poly = note(pitch, 400beats)\n",
+    );
+    let path = root.join("bench/probe.mz");
+    let direct = r#"use "../spine.mz" as upstream"#;
+    let indirect = r#"use "../lead.mz" as src"#;
+    for (uses, primary) in [
+        (indirect.to_owned(), indirect),
+        (format!("{indirect}\n{direct}"), direct),
+        (format!("{direct}\n{indirect}"), direct),
+    ] {
+        let text = format!(
+            "piece probe\n{uses}\npart echo : Poly = src.lead\ntrack out_line = echo -> synth.studio() -> master\n"
+        );
+        write(root, "bench/probe.mz", &text);
+        let ws = compile_target(&path).unwrap();
+        let warnings: Vec<_> = ws
+            .warnings
+            .iter()
+            .filter(|w| w.code == DiagCode::W0322)
+            .collect();
+        assert_eq!(warnings.len(), 1, "{:?}", ws.warnings);
+        let warning = warnings[0];
+        assert_eq!(Path::new(&warning.file), path);
+        assert_eq!(
+            &text[warning.span.start as usize..warning.span.end as usize],
+            primary
+        );
+        for needle in ["../spine.mz", "100 BPM", "120 BPM"] {
+            assert!(warning.message.contains(needle), "{warning:?}");
+        }
+        let spine = &ws.topology.spine;
+        let end = spine.sections.last().unwrap().span.end;
+        assert_eq!(end.0, 400 * BEAT);
+        assert_eq!(spine.ticks_to_seconds(end).0, 200.0);
+    }
+}
+
+#[test]
+fn imported_timing_only_warns_for_implicit_conflicting_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("bench/probe.mz");
+    let probe = r#"use "../clock.mz" as clock
+part lead : Poly = note(clock.pitch, 4beats)
+track line = lead -> synth.studio() -> master
+"#;
+    for (foreign, local, tempo, meter) in [
+        ("tempo 100bpm\nmeter 3/4", "piece probe", true, true),
+        ("tempo 100bpm\nmeter 3/4", "tempo 120bpm", false, true),
+        ("tempo 100bpm\nmeter 3/4", "meter 4/4", true, false),
+        (
+            "tempo 100bpm\nmeter 3/4",
+            "tempo 95bpm\nmeter 4/4",
+            false,
+            false,
+        ),
+        ("tempo 120bpm\nmeter 4/4", "piece probe", false, false),
+        ("tempo ramp(120bpm -> 120bpm)", "piece probe", false, false),
+        ("tempo ramp(120bpm -> 90bpm)", "piece probe", true, false),
+        (
+            "tempo 120bpm, a: 90bpm\nmeter 4/4, a: 3/4",
+            "piece probe",
+            true,
+            true,
+        ),
+        // With no local header the imported clock really is adopted.
+        ("tempo 100bpm", "", false, false),
+    ] {
+        write(
+            root,
+            "clock.mz",
+            &format!("{foreign}\nform a:1\nlet pitch = c4\n"),
+        );
+        write(root, "bench/probe.mz", &format!("{local}\n{probe}"));
+        let ws = compile_target(&path).unwrap();
+        let warnings: Vec<_> = ws
+            .warnings
+            .iter()
+            .filter(|w| w.code == DiagCode::W0322)
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            usize::from(tempo || meter),
+            "{foreign}, {local}: {warnings:?}"
+        );
+        if let Some(w) = warnings.first() {
+            assert_eq!(w.message.contains("120 BPM"), tempo, "{w:?}");
+            assert_eq!(w.message.contains("4/4"), meter, "{w:?}");
+        }
+        if local.is_empty() {
+            assert_eq!(
+                ws.topology.spine.sections[0].tempo,
+                muz_types::TempoCurve::ConstantBpm(100.0)
+            );
+        }
+    }
+    write(root, "bench/spine.mz", "tempo 90bpm\nform a:1\n");
+    let ws = compile_target(&path).unwrap();
+    assert_eq!(
+        ws.topology.spine.sections[0].tempo,
+        muz_types::TempoCurve::ConstantBpm(90.0)
+    );
+    assert!(!ws.warnings.iter().any(|w| w.code == DiagCode::W0322));
+}
+
+#[test]
 fn directory_compile_distinguishes_qualified_and_redundant_spine_imports() {
     let dir = tempfile::tempdir().unwrap();
     write(

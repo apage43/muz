@@ -57,8 +57,7 @@ pub(crate) fn run(cmd: StemsCmd) -> Result<()> {
         output: cmd.output.audio(),
         daemon: cmd.daemon.choice(),
     };
-    println!("{}", run_stems(&cmd.path, &args)?);
-    Ok(())
+    crate::cli_output::report(run_stems(&cmd.path, &args)?)
 }
 
 /// Audio formats `mz stems` writes.

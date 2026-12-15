@@ -31,16 +31,12 @@ pub(crate) struct VocalsCmd {
 
 /// `mz vocals`.
 pub(crate) fn run(cmd: VocalsCmd) -> Result<()> {
-    println!(
-        "{}",
-        run_vocals(
-            &cmd.path,
-            cmd.out_dir.as_deref(),
-            cmd.fresh,
-            cmd.track.as_deref()
-        )?
-    );
-    Ok(())
+    crate::cli_output::report(run_vocals(
+        &cmd.path,
+        cmd.out_dir.as_deref(),
+        cmd.fresh,
+        cmd.track.as_deref(),
+    )?)
 }
 
 pub fn run_vocals(

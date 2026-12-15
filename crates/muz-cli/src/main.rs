@@ -153,8 +153,7 @@ fn run(command: Command) -> Result<()> {
 
 /// Prints a command's report on stdout.
 fn print(report: Result<String>) -> Result<()> {
-    println!("{}", report?);
-    Ok(())
+    crate::cli_output::report(report?)
 }
 
 fn compile_or_report(path: &Path) -> Result<CompiledWorkspace> {

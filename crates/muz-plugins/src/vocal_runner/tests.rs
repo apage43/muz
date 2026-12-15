@@ -625,6 +625,61 @@ fn native_workers_render_one_phrase_per_run_and_only_when_changed() {
 }
 
 #[test]
+fn batching_preserves_written_stress_for_whole_words_and_their_slurs() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = VocalCache::new(dir.path().join("cache"), 16 << 20).unwrap();
+    let backend = mock_backend(dir.path(), BATCHED);
+    let mut req = song();
+    req.notes[1].phones = vec!["HH".into(), "AH0".into()];
+    req.notes[2].lyric = "lo2".into();
+    req.notes[2].phones = vec!["L".into(), "OW2".into()];
+    // A slur between the two syllables does not end the hyphenated word.
+    let mut hold = note(0.9, 1.0, 61., &["AH0"]);
+    hold.slur = true;
+    req.notes.push(hold);
+    let mut plain = note(2., 2.1, 60., &["AE1", "T"]);
+    plain.lyric = "at".into();
+    req.notes.push(plain);
+
+    let run = |r: &VocalSynthRequest| synthesize_vocals_with(r, &cache, &backend, false).unwrap();
+    let first = run(&req);
+    assert_eq!(first.phrases.len(), 2);
+    let batch = sent(dir.path(), 1);
+    let notes = &batch["phrases"][0]["notes"];
+    assert_eq!(notes[0]["phonemes"], "HH-AH0");
+    assert_eq!(notes[1]["phonemes"], "AH0");
+    assert_eq!(notes[2]["lyric"], "lo2");
+    assert_eq!(notes[2]["phonemes"], "L-OW2");
+    assert!(notes[3]["phonemes"].is_null());
+    assert!(batch["phrases"][1]["notes"][0]["phonemes"].is_null());
+
+    // Existing unmarked takes retain their keys. The same request rendered
+    // before scored stress reached the worker cannot serve a marked phrase.
+    let identity = backend.identity(&req.voice_id, None).unwrap();
+    let context = key_context(&req, &identity).unwrap();
+    for (index, phrase) in plan(&req, &backend).unwrap().into_iter().enumerate() {
+        let mut body = phrase.request;
+        let digest = std::mem::take(&mut body.request_digest);
+        let old = phrases::content_digest("mz-vocal-phrase-2", &body, &context);
+        assert_eq!(digest == old, index == 1);
+    }
+
+    req.notes[0].lyric = "hold0".into();
+    req.notes[0].phones = vec!["HH".into(), "OW0".into()];
+    req.notes[3].phones = vec!["OW0".into(), "L".into(), "D".into()];
+    let second = run(&req);
+    assert!(second.phrases[0].cache_hit && !second.phrases[1].cache_hit);
+    let batch = sent(dir.path(), 2);
+    assert_eq!(batch["phrases"].as_array().unwrap().len(), 1);
+    let notes = &batch["phrases"][0]["notes"];
+    assert_eq!(notes[0]["phonemes"], "HH-OW0");
+    assert_eq!(notes[1]["phonemes"], "OW0-L-D");
+    assert_eq!(notes[1]["lyric"], "~");
+    assert!(run(&req).cache_hit);
+    assert_eq!(calls(dir.path()), 2);
+}
+
+#[test]
 fn batching_workers_receive_the_soulx_form_once() {
     let dir = tempfile::tempdir().unwrap();
     let cache = VocalCache::new(dir.path().join("cache"), 16 << 20).unwrap();
@@ -1553,9 +1608,17 @@ fn python_worker_explains_the_same_phrases_on_fresh_and_cached_renders() {
     notes[1].slur = true;
     notes[2].lyric = "hello".into();
     notes[4].lyric = "zzzzz".into();
+    // A stress reversal on a word that the worker would otherwise pronounce
+    // with a different vowel, including its coda on the last note.
+    let mut marked = note(2.5, 2.75, 65., &["HH", "OW0"]);
+    marked.lyric = "hold0".into();
+    notes.push(marked);
+    let mut continuation = note(2.75, 3.0, 64., &["OW0", "L", "D"]);
+    continuation.slur = true;
+    notes.push(continuation);
     // One continuous passage longer than the worker's phrase budget.
     for i in 0..22 {
-        notes.push(note(2.5 + i as f64, 3.5 + i as f64, 60.0, &["AA1"]));
+        notes.push(note(3.0 + i as f64, 4.0 + i as f64, 60.0, &["AA1"]));
     }
     let mut req = request("fixture", notes);
     req.sample_rate = 24_000;
@@ -1574,6 +1637,10 @@ fn python_worker_explains_the_same_phrases_on_fresh_and_cached_renders() {
     assert_eq!(first.notes[3].selection, PhoneSelection::Override);
     assert_eq!(first.notes[3].phones, ["G", "OW1"]);
     assert!(first.notes[4].default_vowel);
+    assert_eq!(first.notes[5].selection, PhoneSelection::Override);
+    assert_eq!(first.notes[5].phones, ["HH", "OW0"]);
+    assert_eq!(first.notes[6].selection, PhoneSelection::Override);
+    assert_eq!(first.notes[6].phones, ["OW0", "L", "D"]);
     assert!(first.model_sha256.is_some());
     let cut = plan(&req, &backend).unwrap();
     for (p, played) in cut.iter().zip(&fresh.phrases) {

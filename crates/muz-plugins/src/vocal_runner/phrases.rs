@@ -1,7 +1,7 @@
 //! Breath-phrase planning, content digests and the worker request payload.
 
 use crate::lru::key_digest;
-use muz_proto::{VocalNoteSegment, VocalSynthRequest};
+use muz_proto::{PhoneSelection, VocalNoteSegment, VocalSynthRequest};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
@@ -119,12 +119,6 @@ fn tidy(seconds: f64) -> f64 {
     (seconds * 1e4).round() / 1e4
 }
 
-/// Whether `next` belongs to the same syllable run as `previous`: a slur or the
-/// rest of a hyphenated word.
-fn tied(previous: &VocalNoteSegment, next: &VocalNoteSegment) -> bool {
-    next.slur || previous.lyric.ends_with('-')
-}
-
 /// Divides validated notes into phrases: a new one starts after a rest of at
 /// least `phrase_gap_s`, and a phrase longer than [`MAX_PHRASE_SECONDS`] is
 /// divided at its longest rest. Slurs and the syllables of a hyphenated word are
@@ -137,8 +131,7 @@ fn group(notes: &[VocalNoteSegment], gap_s: f64) -> Vec<Vec<&VocalNoteSegment>> 
     let mut end = f64::NEG_INFINITY;
     for note in sorted {
         let joins = breaths.last().is_some_and(|phrase| {
-            phrase.last().is_some_and(|p| tied(p, note))
-                || note.onset_s - end < gap_s - GAP_TOLERANCE_S
+            note.continues_word(phrase) || note.onset_s - end < gap_s - GAP_TOLERANCE_S
         });
         if joins && let Some(phrase) = breaths.last_mut() {
             phrase.push(note);
@@ -177,7 +170,7 @@ fn cut_point(phrase: &[&VocalNoteSegment]) -> Option<usize> {
     let mut end = phrase[0].release_s;
     for i in 1..phrase.len() {
         let note = phrase[i];
-        if !tied(phrase[i - 1], note) {
+        if !note.continues_word(&phrase[..i]) {
             if !fits(end) {
                 return Some(best.map_or(i, |(at, _)| at));
             }
@@ -234,7 +227,18 @@ pub(crate) fn plan(request: &VocalSynthRequest, context: &KeyContext<'_>) -> Vec
                 seed: request.seed,
                 phrase_gap_s: request.phrase_gap_s,
             };
-            phrase.request_digest = content_digest("mz-vocal-phrase-2", &phrase, context);
+            // Previously, marked lyrics went through worker G2P despite having
+            // the same scored phones in the cache key. Retain unaffected takes.
+            let domain = if phrase
+                .notes
+                .iter()
+                .any(VocalNoteSegment::has_written_stress)
+            {
+                "mz-vocal-phrase-scored-stress"
+            } else {
+                "mz-vocal-phrase-2"
+            };
+            phrase.request_digest = content_digest(domain, &phrase, context);
             Some(VocalPhrase {
                 start_frame,
                 request: phrase,
@@ -292,21 +296,19 @@ struct WorkerNote {
     velocity: f64,
     lyric: String,
     slur: bool,
-    /// ARPAbet override, sent when the note carries no lyric.
+    /// Scored ARPAbet for stress-marked words and unworded attacks.
     phonemes: Option<String>,
     expr: serde_json::Value,
 }
 
 impl WorkerNote {
-    fn new(note: &VocalNoteSegment) -> Self {
+    fn new(note: &VocalNoteSegment, selection: PhoneSelection) -> Self {
         let written = note.lyric.trim();
-        let phones = note.phones.join("-");
-        let (lyric, phonemes) = match (written.is_empty(), note.slur) {
-            (false, true) => (written, None),
-            (true, true) => ("~", None),
-            (false, false) => (written, None),
-            (true, false) if phones.is_empty() => ("ah", None),
-            (true, false) => (phones.as_str(), Some(phones.clone())),
+        let phonemes = (selection == PhoneSelection::Override).then(|| note.phones.join("-"));
+        let lyric = match (written.is_empty(), note.slur) {
+            (false, _) => written,
+            (true, true) => "~",
+            (true, false) => phonemes.as_deref().unwrap_or("ah"),
         };
         // Decimal rounding keeps `f32` noise out of the JSON.
         let round = |v: f32| (f64::from(v) * 1000.0).round() / 1000.0;
@@ -380,7 +382,10 @@ pub(crate) fn payload<'a>(
                 pad_tail_s: PHRASE_PAD_TAIL_S,
                 duration_s: tidy(request.total_frames as f64 / f64::from(request.sample_rate)),
                 options: serde_json::Map::new(),
-                notes: request.notes.iter().map(WorkerNote::new).collect(),
+                notes: request
+                    .note_selections()
+                    .map(|(note, selection)| WorkerNote::new(note, selection))
+                    .collect(),
             }
         })
         .collect();

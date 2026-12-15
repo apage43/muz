@@ -109,16 +109,14 @@ pub(crate) struct ApplyCmd {
 pub(crate) fn run_note_cmd(cmd: NoteCmd) -> Result<()> {
     let root = resolve_collab_root(cmd.path.as_deref())?;
     let out = run_note(&root, cmd.add.as_deref(), cmd.section, cmd.part, cmd.json)?;
-    println!("{out}");
-    Ok(())
+    crate::cli_output::report(out)
 }
 
 /// `mz request`.
 pub(crate) fn run_request_cmd(cmd: RequestCmd) -> Result<()> {
     let root = resolve_collab_root(cmd.path.as_deref())?;
     let out = run_request(&root, cmd)?;
-    println!("{out}");
-    Ok(())
+    crate::cli_output::report(out)
 }
 
 /// `mz stage`.
@@ -141,16 +139,14 @@ pub(crate) fn run_stage_cmd(cmd: StageCmd) -> Result<()> {
         cmd.acknowledge_bus,
         cmd.linked.as_deref(),
     )?;
-    println!("{out}");
-    Ok(())
+    crate::cli_output::report(out)
 }
 
 /// `mz apply`: through the project's daemon when one runs.
 pub(crate) fn run_apply_cmd(cmd: ApplyCmd) -> Result<()> {
     let root = resolve_collab_root(cmd.path.as_deref())?;
     let out = cli_daemon::apply(&cmd.daemon.choice(), &root, &cmd.change_ulid)?;
-    println!("{out}");
-    Ok(())
+    crate::cli_output::report(out)
 }
 
 pub(crate) fn resolve_collab_root(path: Option<&Path>) -> Result<PathBuf> {

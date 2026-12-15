@@ -86,6 +86,8 @@ Every `mz` invocation exits with one of five status codes:
 
 Diagnostics print as `error[CODE]: message` or `warning[CODE]: message`, followed by a `--> file:line:col` location and source excerpt whenever a source span exists. Compile, performance, and device warnings never fail a command by themselves; only errors and failing check rules change the exit status.
 
+Ordinary stdout reports handle a reader closing early, such as piping `mz eval --json` into `head`, without failing on a broken pipe. Command failures still return their non-zero exit status.
+
 ---
 
 ## 3. Daemon Attach & Plugin Crash Isolation
@@ -201,6 +203,8 @@ The report omits command lines, prompt text, lyrics and local file paths. Track 
 
 An external vocal backend renders a track one phrase at a time at 48 kHz. A phrase ends at a rest of at least `phrase_gap_s` (default `0.5 s`). A phrase longer than 22 s splits at its longest rest of at least 50 ms that keeps the first half within the limit (ties break to the latest rest; without such a rest, the cut falls at the latest note that fits). Slurs and hyphenated words are never split.
 
+In batch mode, the external vocal worker respects written `0`, `1`, and `2` stress suffixes through the scored phones for the word and its slurs. Unmarked words remain on the worker's own G2P. Unsupported explicit stress fails with an error.
+
 By default `mz vocals` writes one WAV per part. If two vocal tracks play the same part, select one with `mz vocals piece.mz --track lead_double`. The file is then named `lead_double.wav`. An instrumental layer on the part has no effect on that choice. An unrouted vocal part uses the generic performance.
 
 During live playback, a filled dot in the Desk vocal inspector means cached singing. A hollow dot marks an uncached phrase that plays with a built-in preview. A dash marks a track without an external singer. The phrase tooltip names the source. When a part mixes cached singing with built-in previews, `W0363` reports the mix. A cache hit says which audio is available. It says nothing about listening approval.
@@ -224,7 +228,7 @@ Desk reads the syllables from the written score. It follows the active notes of 
 `muz-gates` evaluates declared `check <target>: ...` rules and programmatic `check <bool_expr>` assertions, returning typed `GateMetric` records (`Pass`, `Info`, `Warn`, `Fail`) with optional source `location` and typed `detail` fields in `--json` output.
 
 - **Static `mz check <path>`** compiles the piece, lowers performed tones, verifies devices/patches, and runs static rules without rendering audio. On a desktop machine, the shipped examples check well under a second.
-- **Warnings:** Compile, performance, and device warnings (`W0301` bar-length mismatch, `W0302` lyric/note count mismatch, `W0350` missing external asset or plugin, `W0351` ignored expression lane, `W0352` keyswitch selecting nothing, `W0353` unanswered keys, `W0357` notes past explicit tail, `W0358` note clamped at start, `W0359` voice stolen, etc.) print as diagnostics and do not fail a command on their own. `mz check --json` lists compile/perform/device warnings as `compile.<code>` rows.
+- **Warnings:** Compile, performance, and device warnings (`W0301` bar-length mismatch, `W0302` lyric/note count mismatch, `W0322` conflicting ignored imported spine clock, `W0350` missing external asset or plugin, `W0351` ignored expression lane, `W0352` keyswitch selecting nothing, `W0353` unanswered keys, `W0357` notes past explicit tail, `W0358` note clamped at start, `W0359` voice stolen, etc.) print as diagnostics and do not fail a command on their own. `mz check --json` lists compile/perform/device warnings as `compile.<code>` rows.
 - **Acoustic `mz check --audio <path>`** renders the piece (or `--section <sec#k>`, always exact—never `--preview`), evaluates both static and acoustic checks, and appends master `telemetry.*` measurements.
 
 Only in-scope acoustic rules request track and bus audio. A part rule follows the one track that plays it. A part on several tracks needs an explicit track target. A master-only check still renders the mix and reports all nine master measurements. It retains no track stems for analysis.

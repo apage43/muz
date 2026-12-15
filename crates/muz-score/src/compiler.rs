@@ -3045,6 +3045,9 @@ fn sample_tempo_ramp(
     TempoCurve::PiecewisePoints(pts)
 }
 
+const DEFAULT_METER: Meter = Meter { beats: 4, unit: 4 };
+const DEFAULT_BPM: f64 = 120.0;
+
 /// The piece's default tempo before it is laid over the sections.
 enum DefaultTempo {
     Curve(TempoCurve),
@@ -3071,7 +3074,7 @@ fn build_form_spine(
     eval: &mut Evaluator,
     mut issues: Option<&mut Vec<Diagnostic>>,
 ) -> FormSpine {
-    let default_meter = meter_decl.map_or(Meter { beats: 4, unit: 4 }, |(_, m)| m.default);
+    let default_meter = meter_decl.map_or(DEFAULT_METER, |(_, m)| m.default);
     let key = key_decl.map(|(_, k)| KeySignature {
         root: k.root,
         mode: k.mode,
@@ -3188,7 +3191,7 @@ fn build_form_spine(
 
     // Tempo of each section: its own override, else the piece's tempo.
     let default_tempo = match tempo_decl.map(|(mk, t)| (mk, &t.default)) {
-        None => DefaultTempo::Curve(TempoCurve::ConstantBpm(120.0)),
+        None => DefaultTempo::Curve(TempoCurve::ConstantBpm(DEFAULT_BPM)),
         Some((
             _,
             &TempoSpec::Ramp {

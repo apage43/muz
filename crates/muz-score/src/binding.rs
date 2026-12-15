@@ -14,6 +14,43 @@ pub enum PartRole {
     TrackSource,
 }
 
+/// The ignored fields of an imported clock. A value is present if it
+/// is statically fixed across every section of the imported declaration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ImportedTiming {
+    Tempo(Option<f64>),
+    Meter(Option<Meter>),
+    Both(Option<f64>, Option<Meter>),
+}
+
+impl ImportedTiming {
+    fn message(self, provider: &str) -> String {
+        let tempo = |bpm: Option<f64>| match bpm {
+            Some(bpm) => format!("{bpm} BPM"),
+            None => "varying tempo".to_owned(),
+        };
+        let meter = |signature: Option<Meter>| match signature {
+            Some(m) => format!("{}/{}", m.beats, m.unit),
+            None => "changing meter".to_owned(),
+        };
+        match self {
+            Self::Tempo(t) => format!(
+                "File uses default 120 BPM. Timing declared by `{provider}` ({tempo}) is ignored. Declare `tempo` in this file.",
+                tempo = tempo(t),
+            ),
+            Self::Meter(m) => format!(
+                "File uses default 4/4. Timing declared by `{provider}` ({meter}) is ignored. Declare `meter` in this file.",
+                meter = meter(m),
+            ),
+            Self::Both(t, m) => format!(
+                "File uses default 120 BPM and 4/4. Timing declared by `{provider}` ({tempo}, {meter}) is ignored. Declare `tempo` and `meter` in this file.",
+                tempo = tempo(t),
+                meter = meter(m),
+            ),
+        }
+    }
+}
+
 /// A binding or spine problem found while compiling, before it is rendered
 /// as a [`Diagnostic`].
 #[derive(Clone, Debug, PartialEq)]
@@ -205,6 +242,10 @@ pub enum BindIssue {
         import: String,
         alias: Option<String>,
     },
+    IgnoredImportedTiming {
+        provider: String,
+        timing: ImportedTiming,
+    },
     /// A `spine.mz` declaration shares a name with a core builtin, shadowing
     /// it in every file of the piece.
     SpineShadowsBuiltin { name: String, kind: &'static str },
@@ -270,6 +311,7 @@ impl BindIssue {
             Self::PatternBarOverfull { .. } => DiagCode::W0301,
             Self::UnreferencedSiblingFile { .. } => DiagCode::W0318,
             Self::RedundantSpineImport { .. } => DiagCode::W0319,
+            Self::IgnoredImportedTiming { .. } => DiagCode::W0322,
             Self::SpineShadowsBuiltin { .. } => DiagCode::W0320,
             Self::AmbiguousTrackGainTarget { .. } => DiagCode::W0321,
         }
@@ -533,6 +575,7 @@ impl BindIssue {
                     "redundant `use \"{import}\"`: files beside `spine.mz` already receive its declarations implicitly"
                 ),
             },
+            Self::IgnoredImportedTiming { provider, timing } => timing.message(provider),
             Self::SpineShadowsBuiltin { name, kind } => format!(
                 "`spine.mz` declares `{name}` as a {kind}, which shadows the core builtin `{name}` in every file of this piece; rename it to avoid shadowing the builtin"
             ),

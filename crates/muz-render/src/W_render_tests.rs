@@ -505,3 +505,60 @@ fn non_finite_audio_is_a_typed_render_error() {
         assert_eq!(result.is_err(), fails, "{section}");
     }
 }
+
+#[test]
+fn mute_windows_cut_a_delay_return_at_exact_samples_without_moving_its_fader() {
+    let dir = tempfile::tempdir().unwrap();
+    let tone = vec![0.5; RATE as usize * 4];
+    muz_kernels::write_wav_stereo(&dir.path().join("tone.wav"), RATE, &tone, &tone).unwrap();
+    let source = r#"piece mute_probe
+use "std/automation.mz" as auto
+meter 4/4
+tempo 120bpm
+form a:1 b:1
+tail 0s
+part held : Mono { score { | a3~:w | a3:w | } }
+track t = held -> sampler.zones([{path: "tone.wav", root: A3, lokey: C0, hikey: C8}]) -> wet
+bus wet = [fx.delay(time = 0.25beats, mix = 1, feedback = 0)] -> master
+automate wet.gain_db = curve([[0beats, -6dB], [8beats, -3dB]], "linear")
+"#;
+    let request = RenderRequest::full().buses(Selection::All);
+    let control = prepare(&compile(dir.path(), "probe.mz", source))
+        .render(&request)
+        .unwrap();
+    let muted = format!(
+        "{source}
+mute [wet] during auto.window(1beats, 2beats, ramp = 0beats, silent = true)
+mute [wet] during window(3beats, 5beats, ramp = 0.25beats, silent = true)
+mute [wet] during window(6beats, 7beats, ramp = 0beats, floor_db = -160dB)
+"
+    );
+    let mut prepared = prepare(&compile(dir.path(), "probe.mz", &muted));
+    let output = prepared.render(&request).unwrap();
+    let section = prepared
+        .render(&RenderRequest::section("b", SectionMode::Exact).checkpoints(Checkpoints::Off))
+        .unwrap();
+    assert_eq!(
+        window(&section.master, 0, 96_000),
+        window(&output.master, 96_000, 96_000)
+    );
+    let wet = &output.buses["wet"];
+    let dry = &control.buses["wet"];
+    for (actual, reference) in [(&wet.0, &dry.0), (&wet.1, &dry.1)] {
+        assert!(reference[12_000..168_001].iter().all(|x| *x > 0.01));
+        for i in 12_000..=168_000 {
+            match i {
+                24_000..48_000 | 78_000..=114_000 => {
+                    assert_eq!(actual[i].to_bits(), 0, "frame {i}")
+                }
+                72_001..78_000 | 114_001..120_000 => {
+                    assert!(actual[i] > 0. && actual[i] < reference[i], "frame {i}")
+                }
+                144_000..168_000 => {
+                    assert!((actual[i] / reference[i] - 1e-8).abs() < 1e-12, "frame {i}")
+                }
+                _ => assert_eq!(actual[i], reference[i], "frame {i}"),
+            }
+        }
+    }
+}

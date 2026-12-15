@@ -27,11 +27,13 @@ fn spans(source: &str) -> Vec<TokenSpan> {
 
 pub fn run() -> Result<()> {
     let source = io::read_to_string(io::stdin().lock())?;
-    let mut stdout = io::BufWriter::new(io::stdout().lock());
-    serde_json::to_writer(&mut stdout, &spans(&source))?;
-    writeln!(stdout)?;
-    stdout.flush()?;
-    Ok(())
+    let tokens = spans(&source);
+    crate::cli_output::write_stdout(|out| {
+        let mut stdout = io::BufWriter::new(out);
+        serde_json::to_writer(&mut stdout, &tokens)?;
+        writeln!(stdout)?;
+        stdout.flush()
+    })
 }
 
 #[cfg(test)]

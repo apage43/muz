@@ -397,3 +397,43 @@ fn patch_domains_follow_the_declared_type_even_with_misleading_names() {
         assert_eq!(param_value(&dev.param_values, p.index), v);
     }
 }
+
+#[test]
+fn mute_floors_require_supported_db_and_silence_is_explicit() {
+    let body = |windows: &str| {
+        format!("{PART}track t = p -> synth.studio() -> master\nmute [t] during {windows}\n")
+    };
+    for window in [
+        "window(1beats, 2beats, floor_db = -1000dB)",
+        "window(1beats, 2beats, floor = 1dB)",
+        "window(1beats, 2beats, 0beats, -161dB)",
+        "window(1beats, 2beats, floor_db = 0Hz)",
+        "{start: 1beats, end: 2beats, floor: -161dB}",
+        "{start: 1beats, end: 2beats, silent: 1}",
+        "[window(1beats, 2beats), {start: 3beats, end: 4beats, floor_db: 0.1dB}]",
+    ] {
+        let errors = compile_errors(&body(window));
+        assert!(
+            errors.iter().any(|d| d.code.as_str() == "E0308"),
+            "{window}: {}",
+            messages(&errors)
+        );
+    }
+    let ws = compile_ok(&body(
+        "[window(0beats, 1beats, floor_db = -160dB), window(1beats, 2beats, silent = true), window(3beats, 4beats, floor_db = 0dB)]",
+    ));
+    let lanes = &ws.topology.automations;
+    let silent = lanes
+        .iter()
+        .find(|a| a.node_path == "t.mute.gain_linear")
+        .unwrap();
+    assert_eq!(silent.waypoints.len(), 4);
+    assert_eq!(silent.waypoints[0].0.0, 0);
+    assert_eq!(silent.waypoints[3].0.0, 2 * muz_types::CANONICAL_PPQ);
+    assert!(lanes.iter().any(|a| a.node_path == "t.mute.gain_db"));
+    assert_eq!(
+        param("let d = fx.gain(gain_linear = 50%)", "gain_linear"),
+        0.5
+    );
+    assert_eq!(param("let d = fx.gain(level = -3dB)", "gain_db"), -3.0);
+}

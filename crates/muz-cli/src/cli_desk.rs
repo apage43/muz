@@ -62,10 +62,10 @@ pub(crate) fn run(cmd: DeskCmd) -> Result<()> {
         let path = opts.project_path.as_deref().map(Path::new);
         let (ws, _, _) = muzdesk::engine::compile_default_or_target(path);
         let profile = muzdesk::engine::profile_workspace(ws, profile.as_deref() == Ok("audition"))?;
-        render_profile::report_desk(profile);
+        render_profile::report_desk(profile)?;
     } else if check_engine {
         let rep = run_check_engine(&opts)?;
-        println!(
+        crate::cli_output::report(format_args!(
             "desk check-engine ok: piece=`{}` frames={} master_peak={:.3} strip_peak={:.3} loop_wrap={} noodle_peak={:.3} cas_rev={} abx={} snd_fds={}",
             rep.piece_name,
             rep.frames_advanced,
@@ -76,11 +76,11 @@ pub(crate) fn run(cmd: DeskCmd) -> Result<()> {
             rep.cas_revision_after,
             rep.abx_switched,
             rep.snd_fd_count,
-        );
+        ))?;
     } else if let Some(report) = run_desk(opts)?
         && let Some(out) = &cmd.check_render
     {
-        println!(
+        crate::cli_output::report(format_args!(
             "desk check-render ok: {}x{} scene=`{}` ({:?}, {} UI instances) -> {}",
             report.width,
             report.height,
@@ -88,7 +88,7 @@ pub(crate) fn run(cmd: DeskCmd) -> Result<()> {
             report.backend,
             report.instance_count,
             out.display()
-        );
+        ))?;
     }
     Ok(())
 }

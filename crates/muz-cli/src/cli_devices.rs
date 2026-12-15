@@ -58,8 +58,7 @@ pub(crate) fn run(action: DevicesCommand) -> Result<()> {
             out,
         } => cli_device_state::run(&alias_or_path, class.as_deref(), load.as_deref(), &out)?,
     };
-    println!("{report}");
-    Ok(())
+    crate::cli_output::report(report)
 }
 
 pub fn run_devices_list(json: bool) -> Result<String> {

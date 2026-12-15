@@ -233,11 +233,13 @@ state!(
 impl Dsp for PolarityGain {
     const MAGIC: u32 = 0x47414932;
     fn prepare(&mut self, p: &Params, _: f32) {
-        self.gain.0 = db_gain(p[fx_gain::GAIN_DB].clamp(-160., 60.))
+        self.gain.0 = db_gain(p[fx_gain::GAIN_DB])
+            * p[fx_gain::GAIN_LINEAR].clamp(0., 1.)
             * if p[fx_gain::INVERT] >= 0.5 { -1. } else { 1. };
     }
     fn sample(&mut self, _: &Params, _: f32, x: [f32; 2], _: [f32; 2]) -> [f32; 2] {
-        x.map(|v| v * self.gain.0)
+        // Canonicalize signed zero while preserving non-finite input diagnostics.
+        x.map(|v| 0. + v * self.gain.0)
     }
 }
 

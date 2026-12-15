@@ -14,6 +14,7 @@ use crate::{PartScore, PitchSpec, ScoreEvent, ToneAtom};
 use muz_sema::builtin_device_specs;
 use muz_syntax::*;
 use muz_types::DiagCode;
+use muz_types::devices::param::fx_gain;
 use muz_types::{
     AudioEdge, AutomationSegment, Bar, BusBinding, ByteSpan, CANONICAL_PPQ, DefId, DeviceCategory,
     DeviceInstanceSpec, DeviceSpec, Diagnostic, DiagnosticSeverity, FormSpine,
@@ -1546,7 +1547,11 @@ pub(crate) fn build_session_topology(
                 node_id: mute_nid,
                 path: format!("{target_name}.mute"),
                 spec: gain_spec.clone(),
-                param_values: vec![(ParamIdx(0), 0.0), (ParamIdx(1), 0.0)],
+                param_values: gain_spec
+                    .params
+                    .iter()
+                    .map(|p| (p.index, p.default_value))
+                    .collect(),
                 voice_mode: VoiceMode::Poly,
                 patch: None,
                 asset_path: None,
@@ -1567,12 +1572,16 @@ pub(crate) fn build_session_topology(
                 is_sidechain: false,
             });
 
-            let waypoints = build_mute_waypoints(&merged);
-            if let (Some(first), Some(last)) = (waypoints.first(), waypoints.last()) {
+            for (silent, index) in [(false, fx_gain::GAIN_DB), (true, fx_gain::GAIN_LINEAR)] {
+                let waypoints = build_mute_waypoints(&merged, silent);
+                let (Some(first), Some(last)) = (waypoints.first(), waypoints.last()) else {
+                    continue;
+                };
+                let param = &gain_spec.params[index];
                 automations.push(AutomationSegment {
                     target_node: mute_nid,
-                    node_path: format!("{target_name}.mute.gain_db"),
-                    param: ParamIdx(0),
+                    node_path: format!("{target_name}.mute.{}", param.id),
+                    param: param.index,
                     span: TickSpan {
                         start: first.0,
                         end: last.0,
@@ -1608,6 +1617,7 @@ struct MuteWindow {
     end_ticks: i64,
     ramp_ticks: i64,
     floor_db: f32,
+    silent: bool,
 }
 
 /// The spans an `automate` declaration covers: each occurrence of its section,
@@ -1778,7 +1788,6 @@ fn automation_diagnostic(
 
 fn parse_one_mute_window(val: &Value) -> Result<MuteWindow, String> {
     let default_ramp = (0.08 * CANONICAL_PPQ as f64).round() as i64;
-    let default_floor = -76.0_f32;
     match val {
         Value::Record(r) => {
             let start = r
@@ -1794,16 +1803,19 @@ fn parse_one_mute_window(val: &Value) -> Result<MuteWindow, String> {
                 .and_then(Value::as_ticks)
                 .unwrap_or(default_ramp)
                 .max(0);
-            let floor_db = r
-                .get("floor_db")
-                .or_else(|| r.get("floor"))
-                .and_then(Value::as_f64)
-                .unwrap_or(default_floor as f64) as f32;
+            let floor_db =
+                Value::window_floor_db(r.get("floor_db").or_else(|| r.get("floor")))? as f32;
+            let silent = match r.get("silent") {
+                Some(Value::Bool(silent)) => *silent,
+                None | Some(Value::Null) => false,
+                _ => return Err("mute window `silent` must be a boolean".into()),
+            };
             Ok(MuteWindow {
                 start_ticks: start.max(0),
                 end_ticks: end.max(start.max(0)),
                 ramp_ticks: ramp,
                 floor_db,
+                silent,
             })
         }
         Value::List(xs) if xs.len() == 2 => {
@@ -1817,7 +1829,8 @@ fn parse_one_mute_window(val: &Value) -> Result<MuteWindow, String> {
                 start_ticks: start.max(0),
                 end_ticks: end.max(start.max(0)),
                 ramp_ticks: default_ramp,
-                floor_db: default_floor,
+                floor_db: Value::DEFAULT_MUTE_FLOOR_DB as f32,
+                silent: false,
             })
         }
         other => Err(format!(
@@ -1865,6 +1878,7 @@ fn merge_mute_windows(mut windows: Vec<MuteWindow>) -> Vec<MuteWindow> {
         {
             last.end_ticks = last.end_ticks.max(w.end_ticks);
             last.floor_db = last.floor_db.min(w.floor_db);
+            last.silent |= w.silent;
             last.ramp_ticks = last.ramp_ticks.min(w.ramp_ticks);
         } else {
             merged.push(w);
@@ -1873,30 +1887,27 @@ fn merge_mute_windows(mut windows: Vec<MuteWindow>) -> Vec<MuteWindow> {
     merged
 }
 
-fn build_mute_waypoints(windows: &[MuteWindow]) -> Vec<(ScoreTick, f32, bool)> {
-    let mut pts: Vec<(ScoreTick, f32, bool)> = Vec::new();
-    if let Some(first) = windows.first()
-        && first.start_ticks > 0
-    {
-        pts.push((ScoreTick::ZERO, 0.0, true));
-    }
-    for w in windows {
-        let dur = (w.end_ticks - w.start_ticks).max(0);
-        if dur == 0 {
-            continue;
+fn build_mute_waypoints(windows: &[MuteWindow], silent: bool) -> Vec<(ScoreTick, f32, bool)> {
+    let mut pts = Vec::new();
+    let unity = if silent { 1.0 } else { 0.0 };
+    for w in windows.iter().filter(|w| w.silent == silent) {
+        // Each flag describes the segment *leaving* the point. Hold unity
+        // between windows, including before a cut with no ramp.
+        if pts.is_empty() && w.start_ticks > 0 {
+            pts.push((ScoreTick::ZERO, unity, false));
         }
-        let r = w.ramp_ticks.min(dur / 2);
+        let floor = if silent { 0.0 } else { w.floor_db };
+        let r = w.ramp_ticks.min((w.end_ticks - w.start_ticks) / 2);
         if r > 0 {
-            pts.push((ScoreTick(w.start_ticks), 0.0, true));
-            pts.push((ScoreTick(w.start_ticks + r), w.floor_db, true));
-            if w.end_ticks - r > w.start_ticks + r {
-                pts.push((ScoreTick(w.end_ticks - r), w.floor_db, true));
+            pts.push((ScoreTick(w.start_ticks), unity, true));
+            if w.start_ticks + r < w.end_ticks - r {
+                pts.push((ScoreTick(w.start_ticks + r), floor, false));
             }
-            pts.push((ScoreTick(w.end_ticks), 0.0, true));
+            pts.push((ScoreTick(w.end_ticks - r), floor, true));
         } else {
-            pts.push((ScoreTick(w.start_ticks), w.floor_db, false));
-            pts.push((ScoreTick(w.end_ticks), 0.0, false));
+            pts.push((ScoreTick(w.start_ticks), floor, false));
         }
+        pts.push((ScoreTick(w.end_ticks), unity, false));
     }
     pts
 }

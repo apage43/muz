@@ -17,11 +17,3 @@ Record language, type-system, standard-library, or engine friction encountered w
 ---
 
 ## Active Friction Log
-
-- A standalone audition file in a subdirectory imported a parent `spine.mz` by alias and used parts bound to that spine. With no local form or tempo the audition compiled silently on the default clock. For 400 beats at 100 BPM, `mz eval` reported 200 seconds instead of 240. A sibling spine in the audition directory restored the intended timing. A diagnostic when a standalone render uses implicit timing despite importing a module with a different declared clock would help catch this before listening.
-
-- Inspecting the first few events of a large performance with `mz eval --json … | head` panics on stdout when the downstream reader closes the pipe (OS error 32). Saving the complete JSON and then taking its head works. A quiet exit on a broken stdout pipe would allow ordinary interactive inspection.
-
-- A two-beat cut in a delay return needed sample-exact silence. `mute [...] during window(..., floor_db = -1000dB)` compiled without a diagnostic, but the gain stage clamps at −160 dB and the float stem retained nonzero samples throughout the cut. A final stereo FX patch multiplying both channels by an automated ratio of zero cleared the stem. An explicit zero-gain plateau with the usual mute ramps, or a diagnostic for out-of-range floors, would make the result predictable.
-
-- In a syllabic vocal part, written stress suffixes were reflected in `mz eval --json` and the prosody gate but lost in the external worker. The batched protocol sends `phonemes: null` when a lyric is present. The stock worker then strips the stress digit and looks up the word again, reversing a deliberately unstressed vowel and weakening another featured syllable. Explicit overrides in a local adapter restored the scored phones. Preserving user-specified stress through the worker boundary, or reporting the difference, would help.

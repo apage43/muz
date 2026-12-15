@@ -164,7 +164,7 @@ class _FakeSoulXEnv:
         phoneset_path.parent.mkdir(parents=True, exist_ok=True)
         phoneset = [
             "en_AA1", "en_AE1", "en_AH0", "en_AH1", "en_B", "en_D", "en_ER1",
-            "en_G", "en_HH", "en_IY1", "en_L", "en_N", "en_OW1", "en_R", "en_S", "en_T",
+            "en_G", "en_HH", "en_IY1", "en_L", "en_N", "en_OW0", "en_OW1", "en_R", "en_S", "en_T",
         ]
         phoneset_path.write_text(json.dumps(phoneset), encoding="utf-8")
 
@@ -301,6 +301,33 @@ class TestMelismaCodaShift(unittest.TestCase):
     VALID_EN = {
         "en_AA1", "en_B", "en_D", "en_ER1", "en_G", "en_HH", "en_L", "en_N", "en_OW1",
     }
+
+    def test_batched_stress_overrides_reach_the_model_alignment(self) -> None:
+        notes = [
+            {"lyric": "hel-", "phonemes": "HH-AH0"},
+            {"lyric": "lo2", "phonemes": "L-OW2"},
+            {"lyric": "hold1", "phonemes": "HH-OW1"},
+            {"lyric": "~", "phonemes": "OW1-L-D", "slur": True},
+        ]
+        for i, note in enumerate(notes):
+            note.update(start_s=i * 0.25, end_s=(i + 1) * 0.25, pitch=60)
+        with mock.patch.object(worker, "get_g2p", side_effect=AssertionError):
+            resolved = worker.resolve_phrase_phonemes(notes, self.VALID_EN | {"en_AH0", "en_OW2"})
+        entries = worker.layout_phrase(notes, resolved, 1.35, 0.35, {})
+        rows = worker.aligned_notes(notes, entries, set())
+        self.assertEqual(
+            [row["phones"] for row in rows],
+            [["HH", "AH0"], ["L", "OW2"], ["HH", "OW1"], ["OW1", "L", "D"]],
+        )
+        self.assertEqual([row["selection"] for row in rows], ["override"] * 4)
+
+    def test_an_unavailable_stress_is_not_replaced_with_primary_or_bare_vowel(self) -> None:
+        for stress in ("0", "2"):
+            with self.subTest(stress=stress), self.assertRaisesRegex(ValueError, f"OW{stress}"):
+                worker.resolve_phrase_phonemes(
+                    [{"lyric": f"go{stress}", "phonemes": f"G-OW{stress}"}],
+                    self.VALID_EN | {"en_OW"},
+                )
 
     def test_single_slur_shifts_coda_to_final_note(self) -> None:
         notes = [

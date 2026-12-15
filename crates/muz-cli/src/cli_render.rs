@@ -64,8 +64,7 @@ pub(crate) fn run(cmd: RenderCmd) -> Result<()> {
         output: cmd.output.audio(),
         daemon: cmd.daemon.choice(),
     };
-    println!("{}", run_render(&cmd.path, &args)?);
-    Ok(())
+    crate::cli_output::report(run_render(&cmd.path, &args)?)
 }
 
 /// The vocal policy `--allow-vocal-fallback` asks for.

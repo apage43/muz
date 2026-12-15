@@ -1,5 +1,6 @@
 //! Resolve declarations and project scopes before evaluation starts.
 use super::*;
+use crate::binding::ImportedTiming;
 use crate::compiler::loading::{
     declares_own_piece_or_form, has_piece_items, is_library_import, resolve_import_path,
 };
@@ -237,6 +238,43 @@ pub(super) fn analyze<'a>(
         })
         .collect();
 
+    // PieceDecls already selected the active clock. Check only defaults it
+    // left implicit. An imported part may also bring in its neighboring
+    // spine for values. Prefer a direct use of that spine when both exist.
+    if (decls.tempo.is_none() || decls.meter.is_none())
+        && let Some(i) = module_canons.iter().position(|c| *c == target_canon)
+    {
+        let mut providers = BTreeMap::new();
+        for (edge, is_library, path, span) in &module_uses[i] {
+            if *is_library {
+                continue;
+            }
+            let imported = key_index[edge.target.as_str()];
+            providers.insert(imported, (path.clone(), *span));
+            if let Some(spine) = context.external_spine_for.get(&module_canons[imported])
+                && let Some(key) = canonical_to_key.get(spine)
+            {
+                providers.entry(key_index[key.as_str()]).or_insert_with(|| {
+                    (
+                        Path::new(path)
+                            .with_file_name("spine.mz")
+                            .to_string_lossy()
+                            .into_owned(),
+                        *span,
+                    )
+                });
+            }
+        }
+        for (index, (provider, span)) in providers {
+            if let Some(timing) = ignored_timing(&decls, module_inputs[index].items) {
+                scope_warnings.push(
+                    BindIssue::IgnoredImportedTiming { provider, timing }
+                        .diagnostic(&module_keys[i], span),
+                );
+            }
+        }
+    }
+
     let mut binding_warnings = Vec::new();
     let scopes = Scopes::build(&module_inputs, &mut diagnostics, &mut binding_warnings);
     // Parts read as values anywhere: by other parts, `let`s, checks or routing.
@@ -349,4 +387,49 @@ pub(super) fn analyze<'a>(
         assets,
         membership,
     })
+}
+
+/// Compare declarations without evaluating a foreign curve or assuming its
+/// section names apply to the target. A flat ramp is still a fixed tempo.
+fn ignored_timing(decls: &PieceDecls, items: &[Item]) -> Option<ImportedTiming> {
+    fn fixed(spec: &TempoSpec) -> Option<f64> {
+        match spec {
+            TempoSpec::Constant(bpm) => Some(*bpm),
+            TempoSpec::Ramp {
+                start_bpm, end_bpm, ..
+            } if start_bpm == end_bpm => Some(*start_bpm),
+            _ => None,
+        }
+    }
+
+    let mut tempo = None;
+    let mut meter = None;
+    for item in items {
+        match item {
+            Item::Tempo(t) if decls.tempo.is_none() => {
+                let bpm = fixed(&t.default)
+                    .filter(|b| t.overrides.iter().all(|o| fixed(&o.tempo) == Some(*b)));
+                if bpm != Some(DEFAULT_BPM) {
+                    tempo = Some(bpm);
+                }
+            }
+            Item::Meter(m) if decls.meter.is_none() => {
+                let signature = m
+                    .overrides
+                    .iter()
+                    .all(|o| o.meter == m.default)
+                    .then_some(m.default);
+                if signature != Some(DEFAULT_METER) {
+                    meter = Some(signature);
+                }
+            }
+            _ => {}
+        }
+    }
+    match (tempo, meter) {
+        (Some(t), Some(m)) => Some(ImportedTiming::Both(t, m)),
+        (Some(t), None) => Some(ImportedTiming::Tempo(t)),
+        (None, Some(m)) => Some(ImportedTiming::Meter(m)),
+        (None, None) => None,
+    }
 }

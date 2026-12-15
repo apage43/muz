@@ -366,6 +366,58 @@ pub enum PhoneSelection {
     Slur,
 }
 
+impl VocalNoteSegment {
+    /// Intervening slurs still belong to the preceding lyric.
+    pub fn continues_word(&self, previous: &[impl std::borrow::Borrow<Self>]) -> bool {
+        self.slur
+            || previous
+                .iter()
+                .rev()
+                .map(std::borrow::Borrow::borrow)
+                .find(|n| !n.slur)
+                .is_some_and(|n| n.lyric.trim_end().ends_with('-'))
+    }
+
+    /// Dictionary vowels carry stress too. Only a digit in the written
+    /// syllable asks the worker to use the scored pronunciation.
+    pub fn has_written_stress(&self) -> bool {
+        self.lyric.contains(['0', '1', '2'])
+    }
+}
+
+impl VocalSynthRequest {
+    /// Select pronunciation by whole word for a time-ordered phrase. G2P
+    /// cannot reconstruct a word from isolated hyphenated fragments. Include
+    /// slurs because the performance layer has already moved their codas.
+    pub fn note_selections(&self) -> impl Iterator<Item = (&VocalNoteSegment, PhoneSelection)> {
+        let mut rest = self.notes.as_slice();
+        std::iter::from_fn(move || {
+            rest.first()?;
+            let end = (1..rest.len())
+                .find(|&i| !rest[i].continues_word(&rest[..i]))
+                .unwrap_or(rest.len());
+            let (word, remaining) = rest.split_at(end);
+            rest = remaining;
+            Some(word)
+        })
+        .flat_map(|word| {
+            let scored = word.iter().any(VocalNoteSegment::has_written_stress);
+            word.iter().map(move |note| {
+                let selection = if !note.phones.is_empty()
+                    && (scored || (!note.slur && note.lyric.trim().is_empty()))
+                {
+                    PhoneSelection::Override
+                } else if note.slur {
+                    PhoneSelection::Slur
+                } else {
+                    PhoneSelection::G2p
+                };
+                (note, selection)
+            })
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlignedVocalNote {
     pub note: usize,
@@ -391,16 +443,9 @@ impl VocalAlignment {
         }
         let mut previous = None;
         let mut end = 0;
-        for (i, (row, segment)) in self.notes.iter().zip(&request.notes).enumerate() {
-            let expected = match (
-                segment.slur,
-                segment.lyric.trim().is_empty(),
-                segment.phones.is_empty(),
-            ) {
-                (true, _, _) => PhoneSelection::Slur,
-                (false, true, false) => PhoneSelection::Override,
-                _ => PhoneSelection::G2p,
-            };
+        for (i, (row, (segment, expected))) in
+            self.notes.iter().zip(request.note_selections()).enumerate()
+        {
             if row.note != i
                 || row.selection != expected
                 || row.start_us < end

@@ -298,6 +298,7 @@ catalogue! {
     fx_gain = "fx.gain", InsertFx, sidechain 0 {
         GAIN_DB = "gain_db": 0., DB, native(Db);
         INVERT = "invert": 0., TOGGLE, native(Scalar);
+        GAIN_LINEAR = "gain_linear": 1., MIX, PERCENT;
     }
     fx_hp = "fx.hp", InsertFx, sidechain 0 {
         CUTOFF_HZ = "cutoff_hz": 1200., HZ, native(Hz);

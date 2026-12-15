@@ -25,7 +25,7 @@ pub(crate) fn run(cmd: FmtCmd) -> Result<()> {
     };
     let report = run_fmt(&targets, cmd.check)?;
     if !report.is_empty() {
-        println!("{report}");
+        crate::cli_output::report(report)?;
     }
     Ok(())
 }

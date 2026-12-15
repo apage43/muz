@@ -1,5 +1,22 @@
 use anyhow::{Context, Result, anyhow};
+use std::io::{self, Write};
 use std::path::Path;
+
+// A reader such as head can stop consuming a report. Handle that only
+// here, so a failed subprocess pipe or a command error still propagates.
+pub(crate) fn write_stdout(
+    write: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>,
+) -> Result<()> {
+    let mut out = io::stdout().lock();
+    match write(&mut out).and_then(|()| out.flush()) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map_err(Into::into),
+    }
+}
+
+pub(crate) fn report(text: impl std::fmt::Display) -> Result<()> {
+    write_stdout(|out| writeln!(out, "{text}"))
+}
 
 /// Writes `bytes` beside `out` and renames them over it, so `out` is never half written (and
 /// `--load` and `-o` may name the same file).

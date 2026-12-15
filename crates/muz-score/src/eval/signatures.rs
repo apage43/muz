@@ -194,7 +194,8 @@ pub const BUILTINS: &[Sig] = &[
     sig!(
         "window",
         ["start:num", "end:num", "ramp:num", "floor_db|floor:num"],
-        2
+        2,
+        named["silent:bool"]
     ),
     sig!("json_encode", ["value:any"], 1),
     sig!("part_lyrics", ["part|pattern:pattern"], 1),

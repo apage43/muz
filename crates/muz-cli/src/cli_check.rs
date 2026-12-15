@@ -78,7 +78,7 @@ pub(crate) fn run(cmd: CheckCmd) -> Result<()> {
         daemon: cmd.daemon.choice(),
     };
     let (report, failed) = run_check_with_options(&cmd.path, &opts)?;
-    println!("{report}");
+    crate::cli_output::report(report)?;
     if failed {
         return Err(check_failed("one or more checks failed"));
     }

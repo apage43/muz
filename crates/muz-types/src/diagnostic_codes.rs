@@ -281,6 +281,7 @@ diagnostic_codes! {
     W0319 Warning "redundant explicit spine import",
     W0320 Warning "spine declaration shadows a core builtin",
     W0321 Warning "ambiguous track gain automation target",
+    W0322 Warning "ignored imported timing",
     W0350 Warning "external asset not on this machine",
     W0351 Warning "expression lanes the instrument ignores",
     W0352 Warning "keyswitch that selects nothing",

@@ -37,7 +37,7 @@ pub(crate) struct DawprojectCmd {
 pub(crate) fn run(cmd: DawprojectCmd) -> Result<()> {
     let summary = run_dawproject(&cmd.path, &cmd.out, cmd.strict, cmd.stems, cmd.json)?;
     if !cmd.json {
-        println!("{summary}");
+        crate::cli_output::report(summary)?;
     }
     Ok(())
 }
@@ -101,14 +101,11 @@ pub fn run_dawproject(
     let blockers = report.non_exact();
     let outside = &report.outside_format;
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "format":format,"strict":strict,"exported":exported,
-                "passes_strict":report.passes_strict(),
-                "issues":report.issues,"strict_blockers":blockers,"outside_format":outside,
-            }))?
-        );
+        crate::cli_output::report(serde_json::to_string_pretty(&serde_json::json!({
+            "format":format,"strict":strict,"exported":exported,
+            "passes_strict":report.passes_strict(),
+            "issues":report.issues,"strict_blockers":blockers,"outside_format":outside,
+        }))?)?;
     } else {
         for issue in &blockers {
             eprintln!(

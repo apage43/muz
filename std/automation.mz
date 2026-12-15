@@ -2,13 +2,15 @@
 // Declarative time-window builders and curve combinators for shared blackouts,
 // drop cutouts, and composable gain/filter automation.
 
-// Construct a blackout / mute time window record usable with `mute [...] during ...`
-// or `blackout(base_curve, windows, ...)`.
-fn window(start, end, ramp = 0.08beats, floor_db = -76dB) = {
+// Construct a blackout or mute time window record usable with `mute [...] during ...`
+// or `blackout(base_curve, windows, ...)`. Set `silent = true` on a `mute` window for
+// an exact zero-gain plateau.
+fn window(start, end, ramp = 0.08beats, floor_db = -76dB, silent = false) = {
   start: start,
   end: end,
   ramp: ramp,
-  floor_db: floor_db
+  floor_db: floor_db,
+  silent: silent
 }
 
 // Normalize either a `window(...)` record or a `[start, end]` / `(start, end)` pair.
@@ -84,6 +86,7 @@ fn _dedup_times(ts) = fold(ts, [], fn(acc, t) => {
 
 // Compose one or more blackout notches onto `base_curve` (a `Curve` or constant dB),
 // taking `min(base_db, mute_db)` at every breakpoint with smooth click-free ramps.
+// Produces a finite dB curve only, with no exact-zero `silent` mode.
 fn blackout(base_curve, windows, floor_db = -76dB, ramp = 0.08beats) {
   let base_pts = if has(base_curve, "points") {
     base_curve.points

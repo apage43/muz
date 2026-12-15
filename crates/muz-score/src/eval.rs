@@ -1468,6 +1468,17 @@ impl Value {
         Self::quantity(t as f64, DimHint::Ticks)
     }
 
+    pub(crate) const DEFAULT_MUTE_FLOOR_DB: f64 = -76.;
+
+    pub(crate) fn window_floor_db(floor: Option<&Value>) -> Result<f64, String> {
+        match floor {
+            None | Some(Value::Null) => Ok(Self::DEFAULT_MUTE_FLOOR_DB),
+            Some(Value::Num { value, dim: DimHint::Db | DimHint::None, .. })
+                if (-160.0..=0.0).contains(value) => Ok(*value),
+            _ => Err("Mute window `floor_db` must be a finite dB number between `-160dB` and `0dB` inclusive. Use `silent = true` for exact zero.".into()),
+        }
+    }
+
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Self::Num { value, .. } => Some(*value),
@@ -5849,17 +5860,19 @@ impl Evaluator {
                     .or_else(|| pos.get(2))
                     .and_then(Value::as_ticks)
                     .unwrap_or((0.08 * CANONICAL_PPQ as f64).round() as i64);
-                let floor_db = named
-                    .get("floor_db")
-                    .or_else(|| named.get("floor"))
-                    .or_else(|| pos.get(3))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(-76.0);
+                let floor_db = Value::window_floor_db(
+                    named
+                        .get("floor_db")
+                        .or_else(|| named.get("floor"))
+                        .or_else(|| pos.get(3)),
+                )?;
+                let silent = named.get("silent").is_some_and(Value::as_bool);
                 let mut rec = BTreeMap::new();
                 rec.insert("start".into(), Value::ticks(start));
                 rec.insert("end".into(), Value::ticks(end));
                 rec.insert("ramp".into(), Value::ticks(ramp.max(0)));
                 rec.insert("floor_db".into(), Value::quantity(floor_db, DimHint::Db));
+                rec.insert("silent".into(), Value::Bool(silent));
                 return Ok(Value::record(rec));
             }
             "json_encode" => {

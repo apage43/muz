@@ -234,3 +234,76 @@ track line = lead -> synth.studio() -> master
         );
     }
 }
+
+#[test]
+fn closed_report_pipe_does_not_change_command_status() {
+    use std::process::Command;
+    let p = Project::new();
+    p.write("evals.mz", &failing_piece());
+    for (args, status) in [
+        (&["eval", "--json", "evals.mz"][..], 0),
+        (&["check", "--json", "evals.mz"][..], 1),
+        (&["tokens"][..], 0),
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_mz"))
+            .current_dir(p.dir.path())
+            .args(args)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(status), "{args:?} {stderr}");
+        assert!(
+            !stderr.contains("Broken pipe") && !stderr.contains("panicked"),
+            "{stderr}"
+        );
+        if status == 0 {
+            assert!(stderr.is_empty(), "{stderr}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn other_report_write_errors_still_fail() {
+    let p = Project::new();
+    p.write("evals.mz", &failing_piece());
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mz"))
+        .current_dir(p.dir.path())
+        .args(["eval", "--json", "evals.mz"])
+        .stdout(
+            std::fs::File::options()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
+}
+
+#[test]
+fn ignored_clock_warning_leaves_eval_json_readable() {
+    let p = Project::new();
+    p.write(
+        "spine.mz",
+        "piece source\ntempo 100bpm\nform a:1\nlet pitch = c4\n",
+    );
+    std::fs::create_dir(p.path("bench")).unwrap();
+    p.write(
+        "bench/probe.mz",
+        r#"piece probe
+use "../spine.mz" as upstream
+part lead : Poly = note(upstream.pitch, 4beats)
+track line = lead -> synth.studio() -> master
+"#,
+    );
+    let run = p.mz(&["eval", "--json", "bench/probe.mz"]);
+    assert!(run.ok, "{}", run.all());
+    assert_eq!(run.stderr.matches("W0322").count(), 1, "{}", run.all());
+    let doc: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(doc["piece"], "probe");
+}

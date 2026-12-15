@@ -34,8 +34,7 @@ pub(crate) fn run(cmd: EvalCmd) -> Result<()> {
         Some(expr) => run_eval_expr(&cmd.path, &expr, cmd.json)?,
         None => run_eval(&cmd.path, cmd.json)?,
     };
-    println!("{out}");
-    Ok(())
+    crate::cli_output::report(out)
 }
 
 /// Renders `diags`, reading `<eval>` spans from the expression text.

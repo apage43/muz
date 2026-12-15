@@ -272,6 +272,8 @@ def _override(text: str | Sequence[str], valid_en: set[str]) -> tuple[List[str],
         if not p:
             continue
         base = re.sub(r"[0-9]$", "", p)
+        if p[-1] in "012" and base in VOWEL_PREFIXES and f"en_{p}" not in valid_en:
+            raise ValueError(f"ARPAbet vowel '{p}' with explicit stress is unavailable in the voice phone set")
         for cand in (p, f"{p}1", base, f"{base}1"):
             if f"en_{cand}" in valid_en:
                 out.append(cand)
