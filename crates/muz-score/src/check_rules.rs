@@ -145,6 +145,7 @@ pub enum InvalidBound {
     },
     /// Zero or negative where only a positive value has meaning.
     NotPositive,
+    EmptyBand,
     Negative,
 }
 
@@ -348,6 +349,9 @@ impl CheckError {
                 }
                 InvalidBound::NotPositive => {
                     format!("check rule `{rule}`: `{arg}` must be greater than 0")
+                }
+                InvalidBound::EmptyBand => {
+                    format!("check rule `{rule}`: `{arg}` must have positive bandwidth")
                 }
                 InvalidBound::Negative => {
                     format!("check rule `{rule}`: `{arg}` must not be negative")
@@ -832,6 +836,15 @@ impl RuleLowering<'_, '_> {
                     min: -1.0,
                     max: 1.0,
                 }),
+                CheckUnit::Hz if shape.form() == ArgForm::Window => {
+                    if a < 0.0 {
+                        Some(InvalidBound::Negative)
+                    } else if a as f32 == b as f32 {
+                        Some(InvalidBound::EmptyBand)
+                    } else {
+                        None
+                    }
+                }
                 CheckUnit::Hz | CheckUnit::Seconds if a <= 0.0 => Some(InvalidBound::NotPositive),
                 CheckUnit::Beats if a < 0.0 => Some(InvalidBound::Negative),
                 _ => None,

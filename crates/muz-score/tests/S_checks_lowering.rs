@@ -436,6 +436,30 @@ fn wrong_units_are_errors() {
 }
 
 #[test]
+fn ltas_allows_dc_but_requires_positive_bandwidth() {
+    assert!(matches!(
+        rules("check master: ltas(0Hz .. 120Hz, >= -10dB)").as_slice(),
+        [GateRule::LtasBand {
+            low_hz: 0.,
+            high_hz: 120.,
+            ..
+        }]
+    ));
+    for band in [
+        "-1Hz .. 120Hz",
+        "0Hz .. 0Hz",
+        "120Hz .. 120Hz",
+        "120Hz .. 0Hz",
+    ] {
+        expect(
+            &format!("check master: ltas({band}, >= -10dB)"),
+            "E0418",
+            band,
+        );
+    }
+}
+
+#[test]
 fn bounds_that_cannot_hold_are_errors() {
     expect("check lead: range(C6..C4)", "E0418", "C6..C4");
     expect(
