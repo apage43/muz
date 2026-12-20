@@ -62,3 +62,31 @@ fn fx_delay_fractional_ping_pong_and_fx_tape_zero_hz_and_dynamic_eq_detect_mode(
     let deq_bb = r#"let d = fx("fx.dynamic_eq", { frequency_hz: 3000Hz, q: 2.0, detect_mode: "broadband" })"#;
     assert_eq!(param(deq_bb, "detect_mode"), 1.0);
 }
+
+#[test]
+fn darkblack_zones_follow_sounding_pitch_across_layers() {
+    let src = concat!(
+        include_str!("../../../packs/karoryfer.mz"),
+        "\nlet probe = darkblack_bass()\n"
+    );
+    let Value::Device(dev) = value(src) else {
+        panic!("expected sampler")
+    };
+    let zones = &dev.extra.as_ref().unwrap().zones;
+    assert_eq!(zones.len(), 40);
+    // The sample names use B1 for the low B at 30.87 Hz (MIDI 23).
+    for (i, name) in ["b1", "d2", "f2", "ab2", "b2", "d3", "f3", "ab3", "b3", "d4"]
+        .iter()
+        .enumerate()
+    {
+        let root = 23 + 3 * i as u8;
+        let prefix = format!("darkblack_{name}_");
+        let layers: Vec<_> = zones.iter().filter(|z| z.path.contains(&prefix)).collect();
+        assert_eq!(layers.len(), 4);
+        for z in layers {
+            assert_eq!(z.root_midi, f64::from(root));
+            assert_eq!(z.lokey, if i == 0 { 12 } else { root - 1 });
+            assert_eq!(z.hikey, if i == 9 { 60 } else { root + 1 });
+        }
+    }
+}
