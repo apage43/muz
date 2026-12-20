@@ -888,17 +888,22 @@ pub fn serve_plugin_host(
 pub fn serve_plugin_host_stdio(
     load: impl FnOnce(&mut MainThreadHost, &DeviceInstanceSpec) -> Result<PluginHandle, PluginError>,
 ) -> io::Result<()> {
-    use std::os::fd::FromRawFd;
-    io::stdout().flush()?;
-    // SAFETY: plain descriptor duplication; the duplicate is owned by `File`.
-    let protocol = unsafe {
-        let fd = libc::dup(libc::STDOUT_FILENO);
-        if fd < 0 || libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        std::fs::File::from_raw_fd(fd)
-    };
+    let protocol = reserve_stdout()?;
     serve_plugin_host(io::stdin().lock(), protocol, load)
+}
+
+/// Reserve the original stdout for a single-purpose process's structured output.
+/// Leave fd 1 redirected through exit, including buffered C output and destructors.
+pub fn reserve_stdout() -> io::Result<std::fs::File> {
+    use std::os::fd::AsFd;
+    let mut stdout = io::stdout().lock();
+    stdout.flush()?;
+    let output = stdout.as_fd().try_clone_to_owned()?;
+    // SAFETY: dup2 replaces fd 1 atomically. Both standard streams stay open.
+    if unsafe { libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(output.into())
 }
 
 #[cfg(test)]

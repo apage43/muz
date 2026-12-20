@@ -245,6 +245,9 @@ static FACTORY: clap_plugin_factory = clap_plugin_factory {
 };
 
 unsafe extern "C" fn entry_init(path: *const c_char) -> bool {
+    if std::env::var_os("MZ_PROBE_NOISY").is_some() {
+        println!("probe diagnostic");
+    }
     // SAFETY: CLAP supplies the canonical path of this module.
     let path = OsStr::from_bytes(unsafe { CStr::from_ptr(path) }.to_bytes());
     let Some(root) = Path::new(path).parent() else {

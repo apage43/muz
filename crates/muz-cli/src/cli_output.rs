@@ -8,7 +8,11 @@ pub(crate) fn write_stdout(
     write: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>,
 ) -> Result<()> {
     let mut out = io::stdout().lock();
-    match write(&mut out).and_then(|()| out.flush()) {
+    output_result(write(&mut out).and_then(|()| out.flush()))
+}
+
+pub(crate) fn output_result(result: io::Result<()>) -> Result<()> {
+    match result {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         result => result.map_err(Into::into),
     }

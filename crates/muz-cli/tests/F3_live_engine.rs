@@ -45,6 +45,7 @@ fn live_engine_replacement() -> Result<()> {
     }
     std::os::unix::fs::symlink(MZ, bin.path().join("mz"))?;
     let status = Command::new(bin.path().join("fixture-desk"))
+        .args(["--exact", "live_engine_replacement"])
         .current_dir(root.path())
         .env("XDG_RUNTIME_DIR", root.path().join("run"))
         .env("XDG_CONFIG_HOME", root.path().join("config"))
@@ -61,7 +62,11 @@ struct Daemon(Child);
 impl Daemon {
     fn start() -> Result<Self> {
         let exe = std::env::current_exe()?.with_file_name("fixture-daemon");
-        let mut server = Self(Command::new(exe).spawn()?);
+        let mut server = Self(
+            Command::new(exe)
+                .args(["--exact", "live_engine_replacement"])
+                .spawn()?,
+        );
         let deadline = Instant::now() + LIMIT;
         while probe(Path::new(SOCKET), LIMIT)?.is_none() {
             ensure!(server.0.try_wait()?.is_none(), "daemon exited");
@@ -239,5 +244,28 @@ fn attached_desk_survives_plugin_exit() -> Result<()> {
     assert_eq!(engine.fault(), None);
     assert_eq!(engine.telemetry().playing, 0);
     engine.shutdown();
+    Ok(())
+}
+
+#[test]
+fn inspect_json_excludes_plugin_stdout() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fixture::Plugin::build(dir.path())?;
+    let output = Command::new(MZ)
+        .current_dir(dir.path())
+        .args([
+            "devices",
+            "inspect",
+            "--no-daemon",
+            "--json",
+            "./probe.clap",
+        ])
+        .env("MZ_PROBE_NOISY", "1")
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert!(report["params"].is_array());
+    assert!(stderr.contains("probe diagnostic"));
     Ok(())
 }

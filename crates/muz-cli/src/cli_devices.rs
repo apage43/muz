@@ -6,6 +6,7 @@ use anyhow::Result;
 use muz_kernels::builtin_device_specs;
 use muz_plugins::{inspect_plugin_params, resolve_plugin};
 use muz_types::ParamScale;
+use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Debug, clap::Subcommand)]
@@ -50,7 +51,16 @@ pub(crate) fn run(action: DevicesCommand) -> Result<()> {
             alias_or_path,
             json,
             daemon,
-        } => cli_daemon::devices_inspect(&daemon.choice(), &alias_or_path, json)?,
+        } => {
+            let output = json
+                .then(muz_plugins::isolation::reserve_stdout)
+                .transpose()?;
+            let report = cli_daemon::devices_inspect(&daemon.choice(), &alias_or_path, json)?;
+            if let Some(mut output) = output {
+                return crate::cli_output::output_result(writeln!(output, "{report}"));
+            }
+            report
+        }
         DevicesCommand::State {
             alias_or_path,
             class,
