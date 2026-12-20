@@ -149,6 +149,12 @@ impl HeldNotes {
                 voice_slot,
                 param,
                 value,
+            }
+            | VoiceExpressionRamp {
+                voice_slot,
+                param,
+                target: value,
+                ..
             } => {
                 let i = self.notes[..self.count as usize]
                     .iter()
@@ -156,10 +162,20 @@ impl HeldNotes {
                 if let Some(lane) = self.notes[i].expression.get_mut(param.0 as usize) {
                     *lane = value;
                 }
-                (i + 1 == self.count as usize).then_some(VoiceExpression {
-                    voice_slot: 0,
-                    param,
-                    value,
+                (i + 1 == self.count as usize).then_some(match event {
+                    VoiceExpressionRamp {
+                        duration_frames, ..
+                    } => VoiceExpressionRamp {
+                        voice_slot: 0,
+                        param,
+                        target: value,
+                        duration_frames,
+                    },
+                    _ => VoiceExpression {
+                        voice_slot: 0,
+                        param,
+                        value,
+                    },
                 })
             }
             ControlChange { cc: 120 | 123, .. } => {

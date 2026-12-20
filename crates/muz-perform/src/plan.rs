@@ -12,8 +12,8 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-/// A performance has a score identity and a playing technique. The allocation
-/// policy is constant across this plan. Timbre and device order play no role.
+/// A performance has a score identity and a playing technique. Targets
+/// with the same fingering and voice policy share it regardless of timbre.
 #[derive(Clone, Copy)]
 pub struct Realization<'a> {
     version: &'a Version<'a>,
@@ -23,8 +23,7 @@ pub struct Realization<'a> {
 
 struct Version<'a> {
     written: &'a CompiledPart,
-    target: Option<StringPlanTarget>,
-    policy: VoicePolicy,
+    target: Option<PerformanceTarget>,
     result: OnceLock<Result<PerformedPart, PerformError>>,
 }
 
@@ -33,16 +32,25 @@ impl<'a> Realization<'a> {
         self.version.written
     }
     pub fn policy(&self) -> VoicePolicy {
-        self.version.policy
+        match self.version.target {
+            // The bore rings on between notes, but a released note no longer
+            // owns an independently sounding voice or expression lanes.
+            Some(PerformanceTarget::Woodwind) => VoicePolicy {
+                max_voices: 1,
+                release_tail: muz_types::Seconds(0.),
+            },
+            _ => VoicePolicy::default(),
+        }
     }
-    pub fn target(&self) -> Option<StringPlanTarget> {
+    pub fn target(&self) -> Option<PerformanceTarget> {
         self.version.target
     }
     pub fn name(&self) -> String {
         let part = &self.version.written.score.part_id;
         match self.version.target {
             None => format!("{part}/generic"),
-            Some(t) => {
+            Some(PerformanceTarget::Woodwind) => format!("{part}/woodwind"),
+            Some(PerformanceTarget::Strings(t)) => {
                 let family = match t.family {
                     StringFamilyId::Violin => "violin",
                     StringFamilyId::Viola => "viola",
@@ -63,8 +71,11 @@ impl<'a> Realization<'a> {
                     &self.version.written.score,
                     Some(&self.version.written.performance),
                     self.spine,
-                    self.version.target,
-                    self.version.policy,
+                    match self.version.target {
+                        Some(PerformanceTarget::Strings(t)) => Some(t),
+                        _ => None,
+                    },
+                    self.policy(),
                     self.markings,
                 )
             })
@@ -72,10 +83,15 @@ impl<'a> Realization<'a> {
     }
 }
 
-type Target = Option<StringPlanTarget>;
+/// Instrument-specific performance decisions, independent of device state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PerformanceTarget {
+    Strings(StringPlanTarget),
+    Woodwind,
+}
 
 struct PartPlan<'a> {
-    versions: BTreeMap<Target, Version<'a>>,
+    versions: BTreeMap<Option<PerformanceTarget>, Version<'a>>,
     generic_track: bool,
     markings: OnceLock<crate::string_plan::Markings>,
 }
@@ -87,7 +103,7 @@ pub struct PerformancePlan<'a> {
     workspace: &'a CompiledWorkspace,
     topology: Cow<'a, SessionTopology>,
     parts: Arc<BTreeMap<&'a str, PartPlan<'a>>>,
-    bindings: Arc<BTreeMap<String, (&'a str, Target)>>,
+    bindings: Arc<BTreeMap<String, (&'a str, Option<PerformanceTarget>)>>,
 }
 
 impl<'a> PerformancePlan<'a> {
@@ -103,7 +119,6 @@ impl<'a> PerformancePlan<'a> {
         let realization = |written, target| Version {
             written,
             target,
-            policy: VoicePolicy::default(),
             result: OnceLock::new(),
         };
         let mut parts: BTreeMap<_, _> = ws
@@ -123,7 +138,14 @@ impl<'a> PerformancePlan<'a> {
         let targets: BTreeMap<_, _> = topology
             .devices
             .iter()
-            .filter_map(|d| string_target_for_device(d).map(|target| (d.node_id, target)))
+            .filter_map(|d| {
+                let target = if d.spec.type_id == muz_types::devices::param::synth_woodwind::TYPE_ID {
+                    PerformanceTarget::Woodwind
+                } else {
+                    PerformanceTarget::Strings(string_target_for_device(d)?)
+                };
+                Some((d.node_id, target))
+            })
             .collect();
         let mut bindings = BTreeMap::new();
         for track in &topology.tracks {

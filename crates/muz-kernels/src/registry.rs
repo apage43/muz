@@ -557,6 +557,7 @@ fn build_kernel(
             }
             "synth.drums" => configured(DrumSynthKernel::new(id, sample_rate), device, instance),
             "synth.waveguide" => setup(WaveguideKernel::new(id, sample_rate), device, instance),
+            "synth.woodwind" => setup(WoodwindKernel::new(id, sample_rate), device, instance),
             "synth.string_instrument" => {
                 let vals = values(device, instance);
                 let mut k = StringInstrumentKernel::new(id, sample_rate);

@@ -45,6 +45,26 @@ fn a_sampler_release_override_cannot_be_automated() {
     assert!(messages(&errors).contains("E0244"), "{}", messages(&errors));
 }
 
+#[test]
+fn woodwind_pressure_can_move_but_the_instrument_and_seed_are_fixed() {
+    let track = format!("{PART}track t = p -> synth.woodwind(profile = \"oboe\") -> master\n");
+    for key in ["profile", "seed"] {
+        let errors = compile_errors(&format!(
+            "{track}automate t.instrument.{key} in a: 0 -> 1 linear\n"
+        ));
+        assert!(
+            errors.iter().any(|d| d.code == "E0244" && d.message.contains(key)),
+            "{}",
+            messages(&errors)
+        );
+    }
+    let ws = compile_ok(&format!(
+        "{track}automate t.instrument.breath in a: 75% -> 0% linear\n"
+    ));
+    let breath = &ws.topology.automations[0];
+    assert_eq!((breath.from_value, breath.to_value), (0.75, 0.));
+}
+
 /// Value a device declared as `decl` gives the parameter `id`, and the end
 /// value of `automate t.x.<written> in a: .. -> <to> linear` on it.
 fn declared_and_automated(decl: &str, id: &str, written: &str, to: &str) -> (f32, f32) {

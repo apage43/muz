@@ -1,5 +1,5 @@
 // Standard Library: Mixing Strips, Creative FX & Mastering Suite (`std/mix.mz`)
-// Full mixing & sound-design toolkit built on the 42 built-in devices,
+// Full mixing & sound-design toolkit built on the 43 built-in devices,
 // `rack(...)` parallel/multiband routing with LFO & envelope-follower modulation,
 // `patch : Fx` custom stereo processors, and `curve(...)` automation helpers.
 

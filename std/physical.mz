@@ -2,9 +2,8 @@
 // EXPERIMENTAL (orchestral voices only): the bowed-string, reed, flute and brass bore models
 // do not yet sound convincing. Do not use them in compositions; use sampled orchestral
 // instruments instead (`packs/sonatina.mz`, `packs/vsco2.mz`).
-// Calibrated waveguide strings, cylindrical & conical bores, flue pipes, brass
-// lip bores, modal bars & bells, ADAA nonlinearities (Bernoulli reed, jet edge,
-// lip valve, Friedlander bow), and radiation filters.
+// For persistent solo woodwinds use `std/woodwinds.mz`. The patches below expose
+// individual waveguide, radiation, and nonlinearity building blocks.
 
 let _tau = 6.283185307179586
 
@@ -88,7 +87,9 @@ patch radiation_filter(cutoff: Freq = 1.1kHz, direct_leak: Ratio = 18%) : Fx {
   out stereo(warm_l, warm_r)
 }
 
-// --- Calibrated Waveguide Bore & Nonlinear Wind Models --------------------------------
+// --- Waveguide Bore & Nonlinear Wind Models -------------------------------------------
+// Each write includes its own reflected wave. Nonzero delay feedback would add
+// a second, unfiltered copy of the returning wave (or recirculate the jet).
 
 // Cylindrical single-reed waveguide bore (clarinet family: odd harmonics, half-period tube).
 patch clarinet_bore(
@@ -109,7 +110,7 @@ patch clarinet_bore(
   node across = mouth - back * 2.0
   node flow_raw = shape(across, reed_tbl, adaa = true)
   node flow = flow_raw * (1.0 + turb_f * 0.055) * (0.8 + embouchure * 0.4)
-  delay.write(bore, back + flow, feedback = 1.0, damping = 0.0)
+  delay.write(bore, back + flow, feedback = 0.0, damping = 0.0)
   node rad = filter.one_pole_hp(bore, tone * 0.7)
   node dc = filter.one_pole_hp(rad + (back * 2.0 + flow) * 0.12, 45Hz)
   out stereo(tanh(dc * 1.15) * note.velocity)
@@ -134,8 +135,8 @@ patch conical_reed_bore(
   node tip_back = filter.one_pole_lp(tip_dl, tone * 1.6) * 0.96
   node bore_in = long_back + tip_back * 0.45
   node flow = shape(mouth - bore_in * 1.6, reed_tbl, adaa = true) * (1.0 + turb_f * 0.05)
-  delay.write(long_dl, long_back * 0.4 + tip_back * 0.6 + flow, feedback = 1.0, damping = 0.0)
-  delay.write(tip_dl, long_back * 0.65 + flow * 0.8, feedback = 1.0, damping = 0.0)
+  delay.write(long_dl, long_back * 0.4 + tip_back * 0.6 + flow, feedback = 0.0, damping = 0.0)
+  delay.write(tip_dl, long_back * 0.65 + flow * 0.8, feedback = 0.0, damping = 0.0)
   node bell = filter.one_pole_hp(long_dl, tone * 0.45)
   node dc = filter.one_pole_hp(bell + bore_in * 0.14, 55Hz)
   out stereo(tanh(dc * 1.1) * note.velocity)
@@ -157,9 +158,9 @@ patch flue_pipe(
   node bore = delay.read(period, max_s = 0.025s, interp = "allpass")
   node ref = filter.one_pole_lp(bore, tone) * 0.94
   node jet_del = delay.read(period * 0.34, max_s = 0.01s, interp = "cubic")
-  delay.write(jet_del, ref, feedback = 1.0, damping = 0.0)
+  delay.write(jet_del, ref, feedback = 0.0, damping = 0.0)
   node jet_flow = shape(jet_del * 1.15 + air_bp * breath_noise, jet_tbl, adaa = true) * pressure
-  delay.write(bore, ref * 0.82 + jet_flow * 0.32, feedback = 1.0, damping = 0.0)
+  delay.write(bore, ref * 0.82 + jet_flow * 0.32, feedback = 0.0, damping = 0.0)
   node rad = filter.one_pole_hp(bore, 380Hz)
   out stereo(tanh((rad + air_bp * breath_noise * 0.35) * 1.1) * breath_env * note.velocity)
 }
@@ -175,7 +176,7 @@ patch lip_brass_bore(brightness: Freq = 2.8kHz, lip_bite: Ratio = 45%) : Instrum
   node buzz = osc.saw(note.freq) * 0.35
   node lip_in = (breath_env * (0.5 + 0.5 * note.velocity) + buzz * lip_bite) - ref * 0.85
   node lip_out = shape(lip_in, lip_tbl, adaa = true)
-  delay.write(bore, ref * 0.75 + lip_out * 0.45, feedback = 1.0, damping = 0.0)
+  delay.write(bore, ref * 0.75 + lip_out * 0.45, feedback = 0.0, damping = 0.0)
   node bell = filter.svf_bp(bore, clamp(brightness * 0.65, 300Hz, 4kHz), q = 0.85)
   node dc = filter.one_pole_hp(bore * 0.65 + bell * 0.55, 50Hz)
   out stereo(tanh(dc * 1.2) * breath_env * note.velocity)

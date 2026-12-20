@@ -88,6 +88,7 @@ pub enum ParamLabels {
     Tier,
     Detector,
     Excitation,
+    WoodwindProfile,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -232,6 +233,13 @@ impl ParamLabels {
             Self::DynamicEq => &EQ[..6],
             Self::Detector => DETECT_MODE,
             Self::Excitation => &[("burst", 0.), ("friction", 1.), ("breath", 2.)],
+            Self::WoodwindProfile => &[
+                ("flute", 0.),
+                ("oboe", 1.),
+                ("clarinet", 2.),
+                ("bass_clarinet", 3.),
+                ("bassoon", 4.),
+            ],
             Self::Drive => DRIVE,
             Self::Morph => MORPH,
         }

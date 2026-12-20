@@ -5,7 +5,7 @@ use crate::coverage::{CoverageKind, SwitchedKeys};
 use crate::vocals::{CANONICAL_VOCAL_SAMPLE_RATE, build_vocal_synth_requests, vocal_piece_frames};
 use crate::{PluginFailure, RenderError, RenderWarning, asset_source_digest, total_piece_frames};
 use muz_graph::{AuditionCache, GraphExecutor};
-use muz_kernels::{GainKernel, UnansweredNotes, instantiate_on_timeline};
+use muz_kernels::{GainKernel, SampleZoneKernel, UnansweredNotes, instantiate_on_timeline};
 use muz_perform::{GestureSchedule, PerformancePlan};
 use muz_plugins::vocal_runner::{
     VocalFallbackPolicy, VocalRenderOutput, mix_vocal_renders, synthesize_vocals_builtin,
@@ -566,7 +566,15 @@ impl PreparedRender {
         let start = std::time::Instant::now();
         let mut schedule = GestureSchedule::new(&automations, &topology.spine, rate);
         for (&node, part) in &performed {
-            schedule.add_part(node, part);
+            let target = resolved_devs.get(&node).map(|d| d.spec.type_id.as_str());
+            let lanes = match target {
+                Some(SampleZoneKernel::DEVICE_ID) => SampleZoneKernel::RAMP_LANES,
+                Some(muz_types::devices::param::synth_woodwind::TYPE_ID) => {
+                    muz_kernels::woodwind::RAMP_LANES
+                }
+                _ => &[],
+            };
+            schedule.add_part_with_ramps(node, part, lanes);
         }
 
         performance_time += start.elapsed();

@@ -89,6 +89,29 @@ fn allocation_explains_held_voice_stealing() {
 }
 
 #[test]
+fn woodwind_steals_only_on_its_own_layer_and_preserves_slurs() {
+    let src = format!(
+        "{HEAD}part lead in a : Poly {{\n score {{ | (g4:q a4:q) [c5 e5]:h | }}\n}}\n\
+         track keys = lead -> synth.studio() -> master\n\
+         track wind = lead -> synth.woodwind(profile = \"clarinet\") -> master\n"
+    );
+    let ws = compile_source_str("layers.mz", &src).unwrap();
+    let plan = PerformancePlan::new(&ws, &ws.topology);
+    let wind = plan.track("wind").unwrap().performed().unwrap();
+    let keys = plan.track("keys").unwrap().performed().unwrap();
+    assert_eq!(
+        wind.allocations,
+        [(0, false), (0, true), (0, false), (0, false)]
+    );
+    assert_eq!(wind.stolen.len(), 1);
+    assert!(wind.stolen[0].held);
+    assert_eq!(wind.stolen[0].tone_id, wind.tones[2].tone_id);
+    assert_eq!(wind.stolen[0].by, wind.tones[3].tone_id);
+    assert!(keys.stolen.is_empty());
+    assert_ne!(keys.allocations[2].0, keys.allocations[3].0);
+}
+
+#[test]
 fn siblings_ties_and_syllables_keep_their_own_identity() {
     for (notes, modifiers, tied) in [
         ("[g3~ d4~]:h [g3 d4]:h", "", true),

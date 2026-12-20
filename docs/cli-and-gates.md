@@ -19,7 +19,7 @@ Every public subcommand and option matches `mz <command> --help`:
 | `mz dawproject <path> -o <file>` | Export a `.dawproject` session bundle—or a Standard MIDI File when `<file>` ends in `.mid`/`.midi`—with a per-item fidelity report. | `-o`/`--out <file>` (required), `--strict` (exits `1` for in-scope losses), `--json`, `--stems` (render every track and embed stems as muted audio tracks; invalid with `.mid`/`.midi`) |
 | `mz import midi <file.mid> --part <name>` | Write one track and MIDI channel of a Standard MIDI File as a `.mz` part file for a piece (prints to stdout unless `-o` is given). | `--part <name>` (required), `--readable <ticks>`, `--piece <path>` (default `.`), `--track <n>` (0-based; default: only track with notes), `--channel <1..=16>` (default: only channel with notes), `-o`/`--out <path>` (never overwrites an existing file) |
 | `mz vocals <path>` | Synthesize or warm cached vocal parts to WAV (default `<piece_root>/vocals`) via the configured JSON-stdio backend (`scripts/mz_vocal_worker.py`). | `--track <id>`, `-o`/`--out-dir <dir>`, `--fresh` |
-| `mz devices list` | List all 42 built-in devices with categories, I/O layouts, and parameter names. | `--json` |
+| `mz devices list` | List all 43 built-in devices with categories, I/O layouts, and parameter names. | `--json` |
 | `mz devices inspect <alias_or_path>` | Inspect a built-in device ID or an external CLAP/VST3 plugin alias or path. | `--json`, `--daemon`, `--no-daemon` |
 | `mz devices state <alias_or_path> -o <file>` | Load an external CLAP/VST3 plugin headlessly and write its saved state (`clap.state` or VST3 `MZV3` frame) for a project `state = "..."` file. | `-o`/`--out <file>` (required), `--class <id>`, `--load <file>` (load and re-save through the plugin) |
 | `mz daemon status` | Show the running `mz-daemon` (pid, socket, project, connected clients, active jobs, build mismatch, or rebuilt binary). | `--json` |
@@ -37,10 +37,10 @@ Every public subcommand and option matches `mz <command> --help`:
 
 ### Which performance am I hearing?
 
-Start with `track_performances[track]` in `mz eval --json`. Two tracks can play the same notes differently. A synth playing `lead` might use `lead/generic` with pitch bends. A violin playing the same part might use `lead/violin/1` with bow changes and vibrato on individual notes. If several versions are audible, `ambiguous_parts[part]` lists them in a stable order. Changing the track order leaves the selection unchanged.
+Start with `track_performances[track]` in `mz eval --json`. Tracks can play the same notes differently. A synth playing `lead` might use `lead/generic` with pitch bends. A violin might use `lead/violin/1` with bow changes and vibrato on individual notes. A clarinet uses `lead/woodwind`, with one voice and explicit slurs. If several versions are audible, `ambiguous_parts[part]` lists them in a stable order. Changing the track order leaves the selection unchanged.
 
 - `parts[part]` is the written score, including syllable spans. `part_performance[part]` gives the modifiers and source information.
-- `performed[part]` always gives the generic performance used by score rules, including on a string-only part. Its `name` identifies the version. Earlier reports selected the first instrument on the part.
+- `performed[part]` always gives the generic performance used by score rules, even if the part is only routed to strings or woodwinds. Its `name` identifies the version.
 - `target_performances[name]` gives the instrument-specific versions. Render preparation and coverage use each track's version. Diagnostics inspect each distinct audible version once. When there are several, a diagnostic names its version.
 
 Each performance pairs `tones` and `allocations` in order. An allocation gives the voice slot and whether the note continues that voice. `stolen` identifies the old and new tone, slot and time in seconds. A held note was still sounding before note-off. A release tail can also lose its slot. A null `release_tail_s` keeps a released slot busy until needed. For bowed strings, `string_plan.notes` records fingering, bow and technique by tone ID. `string_ramps` gives the control movements with start and duration in seconds.
@@ -141,7 +141,7 @@ Optional `cache[path].pcm_sha256` appears on `native_stem` and `plugin_stem` ent
 | `OpaqueCachedStem { input_digest }` | Reuses bounded LRU `MZSTEM01` stems in `$XDG_CACHE_HOME/mz/stems/` (keyed by gestures, vocal audio, plugin state, and resolved metadata/params). Offline renders set `CLAP_RENDER_OFFLINE`; `--fresh` bypasses the cache. | External CLAP/VST3 plugins |
 | `ApproximateAudition { pre_roll_frames, noise_floor_db }` | Cold start 1 s before the section | Explicit `--preview` only — never used by `mz check --audio` |
 
-The stem store holds full-piece stereo audio for external plugins and `synth.string_instrument`. Its `.mzstem` files start with `MZSTEM01`. Each channel uses constant, raw or packed bit differences in blocks of up to 4,096 frames. The metadata carries a SHA-256 checksum. Exporting stems as WAV or WavPack is independent of this store.
+The stem store holds full-piece stereo audio for external plugins, `synth.string_instrument` and `synth.woodwind`. Its `.mzstem` files start with `MZSTEM01`. Each channel uses constant, raw or packed bit differences in blocks of up to 4,096 frames. The metadata carries a SHA-256 checksum. Exporting stems as WAV or WavPack is independent of this store.
 
 `mz render --fresh` bypasses both external and built-in vocal reads and both native and plugin stem reads. New audio can still populate those caches. Exact section checkpoints remain eligible. For a reference rendered from frame zero, use a fresh full render and compare the corresponding frames.
 
@@ -158,7 +158,7 @@ Disk caches have separate limits. A damaged checkpoint or stem triggers exact re
 | Cache | Default allowance | When a write fails |
 |---|---:|---|
 | Section checkpoints | 1 GiB | Continue rendering and report the problem |
-| Plugin and native string stems | 4 GiB | Use the rendered audio for this job |
+| Plugin, native string and woodwind stems | 4 GiB | Use the rendered audio for this job |
 | External vocal phrases | 8 GiB | Use the synthesized take for this job |
 | Built-in vocal previews | Up to 256 MiB, separate from external phrases | Use the generated preview for this job |
 | Desk bounces | 2 GiB under `$XDG_CACHE_HOME/mz/bounces/` | Play the current bounce from memory. Render it again to recall it later |
@@ -301,7 +301,7 @@ Editable notes in both formats use the generic performance, including timing and
 
 DAWProject export covers the following session data.
 
-- `FormSpine`, `SessionTopology`, tracks, buses, automation, and `DeviceState` from the 42-device `BUILTIN_DEVICES` catalogue.
+- `FormSpine`, `SessionTopology`, tracks, buses, automation, and `DeviceState` from the 43-device `BUILTIN_DEVICES` catalogue.
 - Native devices and `patch` devices travel as `Muz2.clap` instances (`Exact` / `device.muz2_state`), except `patch` devices referencing external sample files (`Approximated` / `device.asset_external`) and devices carrying rack/kit/zone/IR specs (`Approximated` / `device.unhosted_spec`).
 - Track `Mute` is always written `false`; sends and bus pan come from `.mz` topology only.
 - Scheduled automation that a host delivers as smoothed parameter changes is reported as `automation.host_smoothed` (`Approximated`); automation targeting devices inside an `fx.rack` is reported as `automation.unmapped_param` (`Dropped`).
@@ -389,7 +389,7 @@ An installed `mz` binary with no source checkout still compiles pieces that impo
 | --- | --- |
 | Installed sample packs (SFZ & multi-samples) | `$XDG_DATA_HOME/mz/packs/` (`~/.local/share/mz/packs/`) |
 | User configuration (`plugins.json`, `vocals.json`, `voices.json`) | `$XDG_CONFIG_HOME/mz/` (`~/.config/mz/`) — `$MZ_PLUGIN_CONFIG` overrides `plugins.json` as the only plugin alias file read |
-| Bounded LRU plugin and native string `MZSTEM01` cache | `$XDG_CACHE_HOME/mz/stems/` (`~/.cache/mz/stems/`) |
+| Bounded LRU plugin, native string and woodwind `MZSTEM01` cache | `$XDG_CACHE_HOME/mz/stems/` (`~/.cache/mz/stems/`) |
 | Shared vocal phrase cache (`builtin/` holds built-in formant previews) | `$XDG_CACHE_HOME/mz/vocals/` (`~/.cache/mz/vocals/`; `$MZ_VOCAL_CACHE_DIR` overrides) |
 | Section-render `SnapshotBlob` checkpoints (keyed by prefix digest) | `$XDG_CACHE_HOME/mz/checkpoints/` (`~/.cache/mz/checkpoints/`) |
 | Extracted copy of embedded `std/` and `packs/*.mz` | `$XDG_CACHE_HOME/mz/library/<digest>/` |

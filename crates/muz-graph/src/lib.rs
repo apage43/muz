@@ -20,7 +20,7 @@ pub mod identity;
 /// full-piece stereo output should be memoized in the on-disk stem cache across
 /// downstream mix edits.
 pub fn is_cacheable_native_stem_type(type_id: &str) -> bool {
-    matches!(type_id, "synth.string_instrument")
+    matches!(type_id, "synth.string_instrument" | "synth.woodwind")
 }
 
 /// Classification of a node whose full-piece stereo output may be memoized in

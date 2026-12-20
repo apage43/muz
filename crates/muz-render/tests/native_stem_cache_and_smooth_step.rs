@@ -421,3 +421,40 @@ fn native_stem_identity_tracks_the_executor_grid_and_ignores_comments() {
     assert_eq!(changed.master, updated.render(&request).unwrap().master);
     assert!(updated.last_stem_cache_hits().contains(&id));
 }
+
+#[test]
+fn sampled_note_follows_short_expression_fade_through_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let sine: Vec<_> = (0..96_000)
+        .map(|i| (std::f64::consts::TAU * 173.1 * i as f64 / 48_000.).sin() as f32 * 0.5)
+        .collect();
+    muz_kernels::write_wav_stereo(&dir.path().join("tone.wav"), 48_000, &sine, &sine).unwrap();
+    let ws = compile_str(
+        dir.path(),
+        "fade.mz",
+        r#"piece fade
+tempo 125bpm
+form a:1
+part p : Poly = note(C3,3,1).gate(1).express({expression:[[0,1],[1-0.079/3,1],[1-0.047/3,0],[1,0]]})
+track t = p -> sampler.zones([{path:"tone.wav",root:C3}]) -> master
+"#,
+    );
+    let audio = prepare_ws(&ws)
+        .render(&RenderRequest::full().stem_cache(StemCaching::Off))
+        .unwrap();
+    let y = &audio.master.0;
+    let peak = |x: &[f32]| x.iter().copied().map(f32::abs).fold(0., f32::max);
+    // At 23,040 frames per beat the two knots round to these sample offsets.
+    let start = 67_300;
+    let end = 68_037;
+    let level = peak(&y[start - 500..start]);
+    assert!(level > 0.01);
+    let step = y[start - 1..72_000]
+        .windows(2)
+        .map(|p| (p[1] - p[0]).abs())
+        .fold(0., f32::max);
+    assert!(step < 0.026 * level, "step {step}, peak {level}");
+    let mid = peak(&y[start + 300..start + 440]) / level;
+    assert!((0.4..0.61).contains(&mid), "mid-fade level {mid}");
+    assert!(peak(&y[end..72_000]) < 1e-6);
+}

@@ -311,7 +311,7 @@ A `with` clause on a `part` or `override` applies only to the notes of that decl
 - **Reusable modifier lists:** A modifier list bound with `let` (or returned from a `fn`) can be passed directly to `with` or `.with(...)` to share one feel across declarations (for example `let feel = [humanize(6ms, 5%), swing(56%)]` used as `with feel` inside a `part` block or `pat.with(feel)`).
 - **User-defined modifier functions:** A pure `.mz` function passed in `with` position is lowered to the register-bytecode performance VM when its neighbor accesses are statically bounded (`E0550`-`E0555` if it exceeds step limits, reads out-of-bounds neighbors, or cannot lower).
 - **`std/perform.mz`:** Provides pattern helpers (`scale_gate`, `shift_by`, `spread`, `voice_top`, `release_notes`) and `with` preset builders (`humanize_tight`, `humanize_live`, `pocket_groove`, `groove_swing`, `strum_down`, `strum_up`, `legato_feel`, `accent_meter`) wrapping the built-in modifiers.
-- **Timing & polyphony guards:** A timing modifier pushing an onset before `0s` is clamped with `W0358` up to `50ms` and fails with `E0518` beyond `50ms`. Non-finite or `> 24h` performed times are `E0519`. Voice allocation keeps up to 16 LRU voices per part (`W0359` on steal). Note and voicing IDs are derived from structure (part, section occurrence, position, override index), so editing one part does not alter another part's humanization.
+- **Timing & polyphony guards:** A timing modifier pushing an onset before `0s` is clamped with `W0358` up to `50ms` and fails with `E0518` beyond `50ms`. Non-finite or `> 24h` performed times are `E0519`. Voice allocation keeps up to 16 LRU voices per part, or one on a `synth.woodwind` track (`W0359` if a held voice is stolen). Note and voicing IDs are derived from structure (part, section occurrence, position, override index), so editing one part does not alter another part's humanization.
 
 ### Scoped `override` & Boundary Policy
 
@@ -381,7 +381,7 @@ The signal path rejects recursion, branching, dynamic calls, captures, defaults 
 
 ---
 
-## 7. Routing, Automation, 42 Built-In Devices, & `check` Rules
+## 7. Routing, Automation, 43 Built-In Devices, & `check` Rules
 
 ```mz
 piece mix_and_checks_demo
@@ -463,13 +463,36 @@ Combine markings for different controls on one note. For example, `g4:q@up@spicc
 
 An explicit reversal such as `@up` after a down-bow starts a new bow even inside a slur. Repeating `@down` on a continuing down-bow keeps the current bow. Use `@retake` to reset it. If the slur exceeds the available bow, the player changes direction and reports `W0355`.
 
-### Canonical 42 Built-In Devices
+### Playing solo woodwinds
+
+`synth.woodwind` models one player at concert pitch. Choose `profile` by name or number: `"flute"` (0), `"oboe"` (1), `"clarinet"` (2), `"bass_clarinet"` (3) or `"bassoon"` (4). The constructors in [`std/woodwinds.mz`](../std/woodwinds.mz) select the same native instrument with individual tone and vibrato settings.
+
+```mz
+piece breath
+use "std/woodwinds.mz" as ww
+meter 4/4
+tempo 96bpm
+form a:1
+let phrase = score { | (g4:q b4:q) a4:h | }
+part line in a : MonoLegato = ww.wind_player(phrase, ww.specs.clarinet)
+track reed = line -> ww.clarinet().with(vibrato_depth = 6c) -> master
+automate reed.instrument.embouchure in a: 42% -> 58% smooth
+```
+
+The slur changes fingering on one breath. The separate A starts a new tongue stroke. A second note takes over the same air column, so give simultaneous lines separate tracks. Use `check line: monophonic` to catch overlaps. The device accepts `Mono` or `MonoLegato`, not a polyphonic override.
+
+- **Breath:** Without a `pressure` lane, velocity sets the breath level. With one, velocity still shapes the attack, but `pressure` supplies the level. A value of `0` stops the air while the key is held and lets the bore decay. `breath` scales the supply; `gain_db` trims the output. For a swell use `ww.breath_swell(pattern)`; for a fade to silence use `ww.niente(pattern)`. Both shape each note separately.
+- **Colour and attacks:** `brightness` moves the embouchure around the device’s `embouchure` setting. `tongue` sets attack strength, `air` controls breath noise and `keys` controls key noise. Adjust `warmth` and `formant` (`0Hz` uses the profile setting) for tone, or `cutoff` for output filtering.
+- **Expression:** `.express({ pressure: [[0, 0.3], [0.6, 0.8], [1, 0]] })` joins the points with sample-by-sample ramps over the note. `volume`, `pan`, `level`, `expression`, `tuning`, `vibrato` and `brightness` support the same curves. `vibrato_depth` is in cents and `vibrato_rate` in Hz. A per-note `vibrato` lane overrides depth (`0` to `1` gives `0c` to `60c`).
+- **Automation:** Set `profile` and the noise `seed` when constructing the instrument. All other device controls can be automated. Use `mz devices inspect synth.woodwind` for their ranges.
+
+### Canonical 43 Built-In Devices
 
 Run `mz devices list` for the full parameter table and `mz devices inspect <id>` for scales and defaults.
 
-> **Physical-modeling readiness:** The native bowed/plucked string family (`synth.string_instrument` and its persistent string wrappers in `std/strings.mz`) is worth trying, especially for articulations that are awkward with samples—such as continuous glides, bow changes, scoped vibrato, measured tremolo, and harmonics; audition in context and keep sampled strings (`packs/sonatina.mz`, `packs/vsco2.mz`) as an option. Other orchestral physical models (`concert_harp` in `std/strings.mz`, orchestral `synth.waveguide` / `std/physical.mz` voices, and `std/woodwinds.mz`) remain experimental; prefer sampled libraries for finished pieces.
+> **Physical-modeling readiness:** The native bowed/plucked string family (`synth.string_instrument` and its persistent string wrappers in `std/strings.mz`) is worth trying, especially for articulations that are awkward with samples—such as continuous glides, bow changes, scoped vibrato, measured tremolo, and harmonics. The native solo woodwinds, `concert_harp` in `std/strings.mz` and orchestral `synth.waveguide` / `std/physical.mz` voices remain experimental. Audition them in context and compare with sampled libraries (`packs/sonatina.mz`, `packs/vsco2.mz`).
 
-- **Instruments, Samplers, & Vocal (10):** `synth.studio` (aliases `synth`, `studio_synth`), `synth.drums` (`drums.kit`, `drum_synth`), `synth.waveguide` (`waveguide`), `synth.string_instrument` (`string_instrument`), `synth.kit` (`kit(...)`), `sampler.clean_strat`, `sampler.sfz`, `sampler.dir`, `sampler.zones`, `vocal.synth` — plus hosted `plugin(...)` / `clap(...)` / `vst3(...)`.
+- **Instruments, Samplers, & Vocal (11):** `synth.studio` (aliases `synth`, `studio_synth`), `synth.drums` (`drums.kit`, `drum_synth`), `synth.waveguide` (`waveguide`), `synth.string_instrument` (`string_instrument`), `synth.woodwind` (`woodwind`), `synth.kit` (`kit(...)`), `sampler.clean_strat`, `sampler.sfz`, `sampler.dir`, `sampler.zones`, `vocal.synth` — plus hosted `plugin(...)` / `clap(...)` / `vst3(...)`.
 - **Mix, Dynamics, & Routing (12):** `bus.stereo`, `fx.gain` (`gain`, `gain_linear` multiplier `0..1`, default `1`), `fx.hp` (`hp`, `filter.hp`), `fx.lp` (`lp`, `filter.lp`), `fx.bp` (`bp`, `filter.bp`), `fx.eq` (`eq`: `bell`/`low_shelf`/`high_shelf`/`notch`), `fx.dynamic_eq` (`dynamic_eq`, sidechain-capable), `fx.comp` (`comp`: downward + upward compression, `knee_db`, `mix`, sidechain-capable), `fx.limiter` (`limiter`: lookahead true-peak), `fx.gate` (`noise_gate`), `fx.transient` (`transient`), `fx.rack` (`rack(branches, mods = [...])`).
 - **Time, Space, Modulation, & Color (20):** `fx.delay` (`delay`), `fx.reverb` (`reverb`), `fx.stage` (`stage` — scoring-stage acoustics insert: seating coordinates `stage_x`/`stage_y` scaled by `room_size`, virtual spot / Decca tree / outrigger mic array `spot_mix`/`tree_mix`/`outrigger_mix` with distance delays and air absorption, early reflections `early_mix`, and a late hall FDN `hall_mix`/`rt60_s`/`damping`/`width`/`gain_db`; `hall_mix = 0` keeps per-track positioning, `hall_mix = 1` feeds a shared hall), `fx.convolution` (`conv`, `convolution` — file or `plate_body_ir`/`modal_ir`/`minphase_ir`), `fx.spring` (`spring`), `fx.chorus` (`chorus`, `flanger`), `fx.allpass` (`allpass`), `fx.pitch_shift` (`pitch_shift`), `fx.freq_shift` (`freq_shift`), `fx.sympathetic` (`sympathetic`), `fx.granular` (`granular`), `fx.stereo` (`stereo`), `fx.rotary` (`rotary`), `fx.amp_crunch` (`amp`, `amp.crunch`), `fx.drive` (`drive`), `fx.tape` (`tape`), `fx.bitcrusher` (`bitcrusher`), `fx.envelope_filter` (`envelope_filter`), `fx.morph_filter` (`morph_filter`), `fx.stutter` (`stutter`).
 

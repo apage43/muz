@@ -1,6 +1,6 @@
 // Single-File Physical-Modeling Chamber Example (`examples/chamber_miniature.mz`)
-// Self-contained acoustic ensemble built exclusively from stdlib lexical-node
-// waveguide, woodwind, and bowed-string patches — zero external sample assets required.
+// A waveguide guitar with native flute and bowed strings.
+// No external sample assets required.
 
 piece chamber_miniature
 
@@ -76,7 +76,7 @@ track flute_trk = flute_mel -> concert_flute(breath_level = 12%, vib_rate = 5.1H
 track str_trk = strings_bed -> chamber_ensemble(players = 4)
   -> [hp(110Hz)] -> chamber_bus @ -1.0dB
 
-bus chamber_bus = [hp(28Hz), comp(thresh = -16dB, ratio = 1.8)] -> master @ +0.5dB
+bus chamber_bus = [hp(28Hz), comp(thresh = -16dB, ratio = 1.8)] -> master @ +1.0dB
 
 automate str_trk.instrument.contact in theme#2 [bars 1..9]: 0.25 -> 0.72 smooth
 

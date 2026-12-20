@@ -6195,7 +6195,8 @@ impl Evaluator {
             .iter()
             .map(|p| (p.index, p.default_value))
             .collect();
-        let mut voice_mode = None;
+        let mut voice_mode = (type_id == muz_types::devices::param::synth_woodwind::TYPE_ID)
+            .then_some(VoiceMode::MonoLegato);
         let mut asset_path = None;
         let mut extra: Option<Box<DeviceExtraSpec>> = None;
         let mut sidechain = None;
@@ -6672,15 +6673,25 @@ impl Evaluator {
                     *custom_id = Some(s.to_owned());
                 }
             }
-            "voice_mode" => match v {
-                Value::Null => *voice_mode = None,
-                _ => match parse_voice_mode(v) {
-                    Some(mode) => *voice_mode = Some(mode),
-                    None => {
+            "voice_mode" => {
+                let solo = spec.type_id == muz_types::devices::param::synth_woodwind::TYPE_ID;
+                *voice_mode = if matches!(v, Value::Null) {
+                    solo.then_some(VoiceMode::MonoLegato)
+                } else {
+                    let Some(mode) = parse_voice_mode(v) else {
                         return self.fail(mismatch("`Poly`, `Mono`, `MonoLegato` or `PolyLegato`"));
+                    };
+                    if solo && !matches!(mode, VoiceMode::Mono | VoiceMode::MonoLegato) {
+                        return self.fail(EvalErrorKind::ParameterValue {
+                            device: spec.type_id.clone(),
+                            name: k.to_owned(),
+                            found: value_text(v),
+                            valid: vec!["Mono".into(), "MonoLegato".into()],
+                        });
                     }
-                },
-            },
+                    Some(mode)
+                };
+            }
             "sidechain" => {
                 if spec.sidechain_in_channels == 0 {
                     return Err(format!(

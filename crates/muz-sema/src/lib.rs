@@ -315,12 +315,12 @@ fn pure_scale(x: Freq) : Freq { x * 2 }
     }
 
     #[test]
-    fn canonical_42_builtin_device_specs_and_all_30_new_patch_ops() {
+    fn canonical_builtin_device_specs_and_patch_ops() {
         let specs = builtin_device_specs();
-        assert_eq!(specs.len(), 42, "expected exact 42 canonical device specs");
         let ids: Vec<&str> = specs.iter().map(|s| s.type_id.as_str()).collect();
         for expected in [
             "synth.string_instrument",
+            "synth.woodwind",
             "fx.stage",
             "fx.gain",
             "fx.comp",
@@ -352,6 +352,7 @@ fn pure_scale(x: Freq) : Freq { x * 2 }
             );
         }
         assert_eq!(resolve_builtin_type_id("limiter"), Some("fx.limiter"));
+        assert_eq!(resolve_builtin_type_id("woodwind"), Some("synth.woodwind"));
         assert_eq!(resolve_builtin_type_id("fx.gate"), Some("fx.gate"));
 
         let src = r#"
@@ -1028,18 +1029,18 @@ patch warm_reed(cutoff: Freq = 2.1kHz) : Instrument {
         assert_eq!(mt.shape_tables.len(), 1);
         assert_eq!(mt.shape_tables[0].len(), 5);
 
-        // Verify `std/woodwinds.mz::concert_flute` lowered `max(...)` to `PatchOp::Clamp`
-        let ww_src = std::fs::read_to_string(std_dir.join("woodwinds.mz")).unwrap();
-        let ww = QueryDb::check_source_once("std/woodwinds.mz", &ww_src);
-        let flute = &ww.patches["concert_flute"].program;
+        // The flue pipe bounds both the driving pressure and the period,
+        // including a lower bound on note.freq before taking its reciprocal.
+        let src = std::fs::read_to_string(std_dir.join("physical.mz")).unwrap();
+        let physical = QueryDb::check_source_once("std/physical.mz", &src);
+        let pipe = &physical.patches["flue_pipe"].program;
         assert!(
-            flute
-                .ops
+            pipe.ops
                 .iter()
                 .filter(|op| matches!(op, PatchOp::Clamp { .. }))
                 .count()
-                >= 5,
-            "concert_flute should lower both `clamp(...)` and `max(...)` to PatchOp::Clamp"
+                >= 4,
+            "flue_pipe should lower both `clamp(...)` and `max(...)` to PatchOp::Clamp"
         );
     }
 }

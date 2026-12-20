@@ -762,7 +762,7 @@ pub mod builtin;
 mod clock;
 mod gestures;
 mod plan;
-pub use plan::{PerformancePlan, Realization};
+pub use plan::{PerformancePlan, PerformanceTarget, Realization};
 pub mod program;
 pub mod string_plan;
 mod table;

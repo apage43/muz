@@ -327,27 +327,76 @@ fn W_patch_shipped_computed_tables_are_real_tables() {
     let path = dir.path().join("probe.mz");
     std::fs::write(
         &path,
-        "piece probe\nuse \"std/woodwinds.mz\" as ww\nuse \"std/synthesis.mz\" as syn\n\
+        "piece probe\nuse \"std/physical.mz\" as ph\nuse \"std/synthesis.mz\" as syn\n\
          tempo 120bpm\nmeter 4/4\nform a:1\npart q in a {\n  score { | c4:w | }\n}\n\
-         track fl = q -> ww.concert_flute() -> master\n\
+         track fl = q -> ph.flue_pipe() -> master\n\
          track wb = q -> syn.wavetable_bass() -> master\n",
     )
     .unwrap();
     let ws = compile_target(&path).unwrap_or_else(|e| panic!("{e:#?}"));
-    let identity = vec![[-1.0f32, -1.0], [1.0, 1.0]];
+    // The air-jet curve is computed from the supplied offset, not an identity table.
     let fl = program(&ws, "fl.instrument");
-    assert!(
-        fl.shape_tables.iter().all(|t| *t != identity),
-        "{:?}",
-        fl.shape_tables
-    );
-    // `cal.flute.cents` (a record table) and the jet edge table (`ph.edge_points(...)`).
-    assert!(fl.shape_tables.iter().any(|t| t.len() == 19));
-    assert!(fl.shape_tables.iter().any(|t| t.len() == 64));
+    let jet = &fl.shape_tables[0];
+    assert_eq!(jet.len(), 64);
+    assert!(jet[0][1] > jet[0][0] && jet[63][1] < jet[63][0]);
     let wb = program(&ws, "wb.instrument");
     assert_eq!(wb.wavetables.len(), 1);
     assert_eq!(
         (wb.wavetables[0].len(), wb.wavetables[0][0].len()),
         (16, 128)
     );
+}
+
+#[test]
+fn woodwind_constructors_select_native_profiles_and_convert_controls() {
+    use muz_types::devices::param::synth_woodwind as wind;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("probe.mz");
+    std::fs::write(
+        &path,
+        r#"piece probe
+use "std/woodwinds.mz" as ww
+tempo 120bpm
+meter 4/4
+form a:1
+part q in a : Mono { score { | c4:w | } }
+track fl = q -> ww.concert_flute(breath_level = 12%, vib_rate = 4.8Hz) -> master
+track ob = q -> ww.expressive_oboe(formant = 1.7kHz) -> master
+track cl = q -> ww.warm_clarinet(cutoff = 3.2kHz) -> master
+track bc = q -> ww.bass_clarinet() -> master
+track bn = q -> ww.bassoon_reed(warmth = 67%) -> master
+"#,
+    )
+    .unwrap();
+    let ws = compile_target(&path).unwrap_or_else(|e| panic!("{e:#?}"));
+    let value = |path: &str, slot: usize| {
+        let d = ws.topology.devices.iter().find(|d| d.path == path).unwrap();
+        assert_eq!(d.spec.type_id, wind::TYPE_ID);
+        assert!(d.patch.is_none());
+        d.param_values[slot].1
+    };
+    for (profile, track) in ["fl", "ob", "cl", "bc", "bn"].iter().enumerate() {
+        assert_eq!(
+            value(&format!("{track}.instrument"), wind::PROFILE),
+            profile as f32
+        );
+    }
+    assert_eq!(value("fl.instrument", wind::AIR), 0.12);
+    assert_eq!(value("fl.instrument", wind::VIBRATO_RATE), 4.8);
+    assert_eq!(value("ob.instrument", wind::FORMANT), 1700.);
+    assert_eq!(value("cl.instrument", wind::CUTOFF), 3200.);
+    assert_eq!(value("bn.instrument", wind::WARMTH), 0.67);
+}
+
+#[test]
+fn woodwind_rejects_unknown_profiles_and_polyphonic_overrides() {
+    for setting in ["profile = \"violin\"", "profile = 5", "voice_mode = Poly"] {
+        let body = format!("track w = q -> synth.woodwind({setting}) -> master\n");
+        let diagnostics = errors(&body);
+        let key = setting.split_whitespace().next().unwrap();
+        assert!(
+            diagnostics.iter().any(|d| d.message.contains(key)),
+            "{diagnostics:#?}"
+        );
+    }
 }

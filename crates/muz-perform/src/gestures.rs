@@ -343,7 +343,7 @@ pub fn lower_performed_to_gestures(
             });
         }
     };
-    emit_performed(performed, sample_rate, &mut emit);
+    emit_performed(performed, sample_rate, &[], &mut emit);
     emit_automations(automations, target_node, spine, sample_rate, emit);
     events.sort_by_key(|e| (e.sample_offset, gesture_priority(&e.kind)));
     events
@@ -352,6 +352,7 @@ pub fn lower_performed_to_gestures(
 fn emit_performed(
     performed: &PerformedPart,
     sample_rate: u32,
+    ramp_lanes: &[u16],
     mut emit: impl FnMut(u64, GestureKind),
 ) {
     emit_tones(
@@ -399,6 +400,13 @@ fn emit_performed(
                         value: target,
                         duration_frames,
                     }
+                } else if duration_frames > 0 {
+                    GestureKind::VoiceExpressionRamp {
+                        voice_slot,
+                        param,
+                        target,
+                        duration_frames,
+                    }
                 } else {
                     GestureKind::VoiceExpression {
                         voice_slot,
@@ -434,7 +442,7 @@ fn emit_performed(
             let bias = if slot == 3 { bend } else { 0.0 };
             match curve {
                 ExpressCurve::Scalar(v) => emit_lane(frame(t.onset), param, *v + bias, 0),
-                ExpressCurve::Piecewise(_) if !string_expression => {
+                ExpressCurve::Piecewise(_) if !string_expression && !ramp_lanes.contains(&slot) => {
                     let steps = ((dur_s / 0.015).ceil() as usize).clamp(2, 64);
                     for s in 0..=steps {
                         let u = s as f32 / steps as f32;
@@ -1167,8 +1175,15 @@ impl GestureSchedule {
     }
 
     pub fn add_part(&mut self, node: NodeId, part: &PerformedPart) {
+        self.add_part_with_ramps(node, part, &[]);
+    }
+
+    /// Preserve curve breakpoints on lanes the destination interpolates per sample.
+    pub fn add_part_with_ramps(&mut self, node: NodeId, part: &PerformedPart, ramp_lanes: &[u16]) {
         let list = self.events.entry(node).or_default();
-        emit_performed(part, self.rate, |frame, kind| list.push((frame, kind)));
+        emit_performed(part, self.rate, ramp_lanes, |frame, kind| {
+            list.push((frame, kind))
+        });
         list.sort_by_key(|(frame, kind)| (*frame, gesture_priority(kind)));
         let shared_bow = part.string_target.is_some_and(|t| t.players == 1);
         self.chase.insert(node, PartChase::new(list, shared_bow));

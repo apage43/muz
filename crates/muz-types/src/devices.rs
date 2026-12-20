@@ -373,6 +373,22 @@ catalogue! {
         ENSEMBLE_TIMING_MS = "ensemble_timing_ms": 12., linear(0., 50.), native(Millis);
         GLIDE_MS = "glide_ms": 0., linear(0., 500.), native(Millis);
     }
+    synth_woodwind = "synth.woodwind", Instrument, sidechain 0 {
+        GAIN_DB = "gain_db": 0., DB, native(Db);
+        PROFILE = "profile": 0., stepped(5), named(WoodwindProfile), fixed;
+        BREATH = "breath": 1., MIX, PERCENT;
+        EMBOUCHURE = "embouchure": 0.5, MIX, PERCENT;
+        TONGUE = "tongue": 0.5, MIX, PERCENT;
+        AIR = "air": 0.14, MIX, PERCENT;
+        VIBRATO_DEPTH = "vibrato_depth": 10., linear(0., 60.), native(Cents);
+        VIBRATO_RATE = "vibrato_rate": 5.2, linear(2., 9.), native(Hz);
+        SEED = "seed": 0., linear(0., 10000.), native(Scalar), fixed;
+        KEYS = "keys": 0.15, MIX, PERCENT;
+        CUTOFF = "cutoff": 20000., HZ, native(Hz);
+        // Zero uses the selected profile's own resonance.
+        FORMANT = "formant": 0., linear(0., 20000.), native(Hz);
+        WARMTH = "warmth": 0.5, MIX, PERCENT;
+    }
     fx_convolution = "fx.convolution", InsertFx, sidechain 0 {
         MIX = "mix": 1., MIX, PERCENT;
         GAIN_DB = "gain_db": 0., DB, native(Db);

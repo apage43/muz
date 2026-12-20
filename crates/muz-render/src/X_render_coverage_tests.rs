@@ -82,6 +82,35 @@ fn a_tuning_lane_the_studio_synth_ignores_is_a_warning() {
     assert_eq!(coverage(&plain), []);
 }
 
+#[test]
+fn seeking_into_a_woodwind_swell_resumes_the_pressure_and_brightness_ramps() {
+    use muz_types::{GestureKind, ParamIdx};
+    let dir = tempfile::tempdir().unwrap();
+    let ws = compile(
+        dir.path(),
+        &format!(
+            "{HEAD}let line = score {{ | g4:w | }}\n\
+             part solo in a : Mono = line.gate(100%).express({{ pressure: [[0, 1], [1, 0]], brightness: [[0, 0], [1, 1]] }})\n\
+             track wind = solo -> synth.woodwind(profile = \"oboe\") -> master\n"
+        ),
+    );
+    assert_eq!(coverage(&ws), []);
+    let p = prepare(&ws);
+    let node = p.topology.tracks[0].instrument_node.unwrap();
+    let at_half = p.schedule.initial_state_at(node, u64::from(RATE));
+    for (param, end) in [(ParamIdx(7), 0.), (ParamIdx(6), 1.)] {
+        assert!(at_half.iter().any(|e| matches!(
+            e.kind,
+            GestureKind::VoiceExpression { param: lane, value: 0.5, .. } if lane == param
+        )));
+        assert!(at_half.iter().any(|e| matches!(
+            e.kind,
+            GestureKind::VoiceExpressionRamp { param: lane, target, duration_frames, .. }
+                if lane == param && target == end && duration_frames == RATE
+        )));
+    }
+}
+
 /// Pressure, brightness and vibrato on a zone sampler (which reads none of
 /// them) are named; volume, which it reads, is not.
 #[test]

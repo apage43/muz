@@ -174,6 +174,7 @@ pub const DEVICE_ALIASES: &[(&str, &str)] = &[
     ("kit", "synth.kit"),
     ("waveguide", "synth.waveguide"),
     ("string_instrument", "synth.string_instrument"),
+    ("woodwind", "synth.woodwind"),
     ("gain", "fx.gain"),
     ("hp", "fx.hp"),
     ("filter.hp", "fx.hp"),

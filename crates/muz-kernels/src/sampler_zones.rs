@@ -227,9 +227,9 @@ state!(
         step_pitch: f32,
         step: f64,
         tuning: f32,
-        expression: f32,
-        volume: f32,
-        lane_level: f32,
+        expression: Ramp,
+        volume: Ramp,
+        lane_level: Ramp,
         pan: f32,
         sustained: bool,
         level: f32,
@@ -362,20 +362,20 @@ fn held(stage: u32) -> bool {
 }
 impl Voice {
     /// Applies one per-note expression lane; see `consumed_expression_lanes("sampler.zones")`.
-    fn set_lane(&mut self, lane: u16, value: f32) {
+    fn set_lane(&mut self, lane: u16, value: f32, frames: u32) {
         let unit = |default| if value.is_finite() { value } else { default };
         match lane {
-            0 => self.volume = unit(1.).max(0.),
+            0 => self.volume.set(unit(1.).max(0.), frames),
             1 => self.pan = unit(0.).clamp(-1., 1.),
-            2 => self.expression = unit(1.),
+            2 => self.expression.set(unit(1.), frames),
             3 => self.tuning = unit(0.),
-            4 => self.lane_level = unit(1.).max(0.),
+            4 => self.lane_level.set(unit(1.).max(0.), frames),
             _ => {}
         }
     }
     fn apply_lanes(&mut self, lanes: &[f32; 8]) {
         for (lane, &value) in lanes.iter().enumerate().take(5) {
-            self.set_lane(lane as u16, value);
+            self.set_lane(lane as u16, value, 0);
         }
     }
 }
@@ -396,6 +396,8 @@ payload!(Zones, voices, held, sustain, bend, frame, next);
 pub struct SampleZoneKernel(Engine<Zones>);
 impl SampleZoneKernel {
     pub const DEVICE_ID: &'static str = "sampler.zones";
+    /// Per-note volume, expression and level interpolate down to the sample.
+    pub const RAMP_LANES: &'static [u16] = &[0, 2, 4];
     pub fn configure(&mut self, param: ParamIdx, value: f32) {
         self.0.configure(param, value);
     }
@@ -543,6 +545,7 @@ impl SampleZoneKernel {
 impl Unit for Zones {
     // 0x5a4f4e49: per-voice volume, level and pan lanes; voice voicing for PolyLegato.
     const MAGIC: u32 = 0x5a4f4e49;
+    const SNAPSHOT_VERSION: u16 = 2;
     // `frame` is set from the transport on every block.
     const STATIC_SILENCE: bool = true;
     fn advance_silence(&mut self, audio: &AudioBlock<'_>) -> bool {
@@ -746,13 +749,25 @@ impl Unit for Zones {
                 voice_slot,
                 param,
                 value,
+            }
+            | GestureKind::VoiceExpressionRamp {
+                voice_slot,
+                param,
+                target: value,
+                ..
             } if value.is_finite() => {
+                let frames = match e {
+                    GestureKind::VoiceExpressionRamp {
+                        duration_frames, ..
+                    } => duration_frames,
+                    _ => 0,
+                };
                 for v in self
                     .voices
                     .iter_mut()
                     .filter(|v| held(v.stage) && v.slot == u32::from(voice_slot))
                 {
-                    v.set_lane(param.0, value);
+                    v.set_lane(param.0, value, frames);
                 }
             }
             _ => {}
@@ -831,7 +846,12 @@ impl Unit for Zones {
                     gain
                 }
             };
-            let gain = edge * velocity_gain * v.expression * v.volume * v.lane_level * v.level;
+            let gain = edge
+                * velocity_gain
+                * v.expression.value
+                * v.volume.value
+                * v.lane_level.value
+                * v.level;
             let pan = crate::expression_lanes::pan_gains(v.pan);
             for ch in 0..2 {
                 out[ch] += gain * pan[ch] * y[ch]
@@ -843,6 +863,9 @@ impl Unit for Zones {
             }
             v.pos += if z.spec.reverse { -v.step } else { v.step };
             v.pitch.advance();
+            v.expression.advance();
+            v.volume.advance();
+            v.lane_level.advance();
         }
         let gain = db_gain(p[sampler_zones::GAIN_DB]);
         let pan = p[sampler_zones::PAN].clamp(-1., 1.);

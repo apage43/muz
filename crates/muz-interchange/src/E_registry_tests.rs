@@ -119,6 +119,7 @@ part p in a : Poly {
 }
 
 track t = p -> synth.string_instrument() -> [fx.stage(), fx.reverb()] -> master
+track wind = p -> synth.woodwind(profile = "bass_clarinet", vibrato_depth = 12c) -> master
 "#;
     let ws = compile_source_str("catalogue_export.mz", src).expect("fixture compiles");
     let dir = tempfile::tempdir().unwrap();

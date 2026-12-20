@@ -318,6 +318,7 @@ fn kernel_constructor_defaults_equal_catalogue_defaults() {
         ("fx.amp_crunch", Box::new(AmpCrunchKernel::new(id, RATE))),
         ("bus.stereo", Box::new(StereoBusKernel::new(id, RATE))),
         ("synth.waveguide", Box::new(WaveguideKernel::new(id, RATE))),
+        ("synth.woodwind", Box::new(WoodwindKernel::new(id, RATE))),
         ("fx.reverb", Box::new(ReverbKernel::new(id, RATE))),
         ("fx.stage", Box::new(StageKernel::new(id, RATE))),
         (
