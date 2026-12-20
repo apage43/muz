@@ -2,7 +2,7 @@
 //! `mz eval FILE EXPR` reads a pitch-shaped word the file binds as a name (`let F1 = ...`)
 //! as that name, as the file itself does; an unbound one is still a pitch.
 
-use muz_score::eval::Value;
+use muz_score::eval::{DimHint, Value};
 use muz_score::eval_probe::{PROBE_FILE, compile_and_probe};
 
 const SRC: &str = "piece probe
@@ -71,12 +71,13 @@ fn X_syntax_eval_reads_a_word_the_file_does_not_bind_as_the_file_does() {
          track t = lead -> synth.studio() -> master\n",
     )
     .expect("write");
-    let describe = |expr: &str| {
-        compile_and_probe(&path, expr, |outcome| match outcome {
-            Err(diags) => format!("compile error {diags:?}"),
-            Ok(o) => format!("{:?}", o.value),
-        })
-    };
-    assert_eq!(describe("y"), describe("f1"));
-    assert_eq!(describe("F1"), describe("y"));
+    for expr in ["y", "f1", "F1"] {
+        let pitch = compile_and_probe(&path, expr, |outcome| {
+            match outcome.unwrap().value.unwrap() {
+                Value::Num { value, dim, .. } => (value, dim),
+                other => panic!("{expr}: expected a pitch, got {other:?}"),
+            }
+        });
+        assert_eq!(pitch, (29., DimHint::Pitch), "{expr}");
+    }
 }
