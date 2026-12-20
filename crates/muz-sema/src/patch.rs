@@ -2996,9 +2996,7 @@ impl<'a> PatchLowerer<'a> {
             "pow" => {
                 let (base, _) = self.sig_arg(path, sig, &b, 0, c);
                 let (exp, _) = self.sig_arg(path, sig, &b, 1, c);
-                let l2 = self.push_op(PatchOp::Log2(base));
-                let prod = self.push_op(PatchOp::Mul(l2, exp));
-                (self.push_op(PatchOp::Exp2(prod)), DimType::Signal)
+                (self.push_op(PatchOp::Pow(base, exp)), DimType::Signal)
             }
             "db_to_lin" | "gain_of" => {
                 let (db, _) = self.sig_arg(path, sig, &b, 0, c);

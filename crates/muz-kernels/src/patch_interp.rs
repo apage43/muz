@@ -29,6 +29,12 @@ pub(crate) const STRING_STRIDE: usize = LINE + STRING_HEADER;
 // A delay line holds its damping memory, then the samples.
 pub(crate) const DELAY_HEADER: usize = 1;
 
+// Keep non-real powers and overflow out of downstream filters and feedback.
+pub(crate) extern "C" fn patch_pow(base: f32, exponent: f32) -> f32 {
+    let value = base.powf(exponent);
+    if value.is_finite() { value } else { 0. }
+}
+
 pub(crate) fn string_tick(
     cursor: &mut u32,
     line: &mut [f32],
@@ -838,6 +844,7 @@ impl StepContext<'_> {
             Sub(a, b) => at(a) - at(b),
             Mul(a, b) => at(a) * at(b),
             Div(a, b) => at(a) / at(b),
+            Pow(a, b) => patch_pow(at(a), at(b)),
             AudioInL => c.input[0],
             AudioInR => c.input[1],
             TargetFreq => c.target,

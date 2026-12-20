@@ -12,7 +12,7 @@
 use crate::patch_interp::{
     Assets, BAND_SCALE, BANDS, Backend, BandSelection, DELAY_HEADER, DelayLayout, DelayWritePlan,
     LINE, Level, NodeState, PatchError, STRING_STRIDE, StepContext, Zone, detune_ratio,
-    exponential_curve_scale, footprint, needs, segment_seconds, validate,
+    exponential_curve_scale, footprint, needs, patch_pow, segment_seconds, validate,
 };
 use cranelift_codegen::{
     CodegenError,
@@ -329,6 +329,7 @@ impl Code {
                 .finish(settings::Flags::new(flags)),
         )?;
         let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+        builder.symbol("mz_pow", patch_pow as *const u8);
         builder.symbol("mz_sin_cos", math_sin_cos as *const u8);
         builder.symbol("mz_exp2_f64", math_exp2_f64 as *const u8);
         builder.symbol("mz_rem_euclid_f64", math_rem_euclid_f64 as *const u8);
@@ -356,6 +357,9 @@ impl Code {
         let mut unary64 = module.make_signature();
         unary64.params.push(AbiParam::new(F64));
         unary64.returns.push(AbiParam::new(F64));
+        let mut binary = module.make_signature();
+        binary.params.extend([F32, F32].map(AbiParam::new));
+        binary.returns.push(AbiParam::new(F32));
         let mut binary64 = module.make_signature();
         binary64.params.extend([F64, F64].map(AbiParam::new));
         binary64.returns.push(AbiParam::new(F64));
@@ -365,6 +369,7 @@ impl Code {
                 module.declare_function(name, Linkage::Import, signature),
             )
         };
+        let pow = import("mz_pow", &binary)?;
         let sin_cos = import("mz_sin_cos", &pair)?;
         let exp2_64 = import("mz_exp2_f64", &unary64)?;
         let rem_euclid_64 = import("mz_rem_euclid_f64", &binary64)?;
@@ -378,6 +383,7 @@ impl Code {
         )?;
         let mut ctx = module.make_context();
         ctx.func.signature = sig;
+        let pow = module.declare_func_in_func(pow, &mut ctx.func);
         let sin_cos = module.declare_func_in_func(sin_cos, &mut ctx.func);
         let exp2_64 = module.declare_func_in_func(exp2_64, &mut ctx.func);
         let rem_euclid_64 = module.declare_func_in_func(rem_euclid_64, &mut ctx.func);
@@ -403,6 +409,7 @@ impl Code {
             ptr,
             slots,
             math,
+            pow,
             sin_cos,
             exp2_64,
             rem_euclid_64,
@@ -550,6 +557,7 @@ struct Gen<'a> {
     ptr: Type,
     slots: &'a [usize],
     math: Vec<FuncRef>,
+    pow: FuncRef,
     sin_cos: FuncRef,
     exp2_64: FuncRef,
     rem_euclid_64: FuncRef,
@@ -2061,6 +2069,10 @@ impl Gen<'_> {
             Add(a, b) => self.add(at(a), at(b)),
             Sub(a, b) => self.sub(at(a), at(b)),
             Mul(a, b) => self.mul(at(a), at(b)),
+            Pow(a, b) => {
+                let call = self.b.ins().call(self.pow, &[at(a), at(b)]);
+                self.b.inst_results(call)[0]
+            }
             Div(a, b) => self.div(at(a), at(b)),
             Abs(a) => self.b.ins().fabs(at(a)),
             Tanh(a) => self.call(Math::Tanh, at(a)),

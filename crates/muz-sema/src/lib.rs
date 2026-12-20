@@ -810,6 +810,7 @@ patch scalar_math(x: Scalar = 2.0, db: Db = -6.0dB) : Instrument {
                     }
                     PatchOp::Exp2(x) => regs[*x as usize].clamp(-100.0, 100.0).exp2(),
                     PatchOp::Log2(x) => regs[*x as usize].max(1e-20).log2(),
+                    PatchOp::Pow(x, y) => regs[*x as usize].powf(regs[*y as usize]),
                     other => panic!("unexpected op {other:?}"),
                 };
             }

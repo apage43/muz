@@ -30,6 +30,7 @@ fn variant(op: &PatchOp) -> &'static str {
         Sub(..) => "Sub",
         Mul(..) => "Mul",
         Div(..) => "Div",
+        Pow(..) => "Pow",
         Tanh(_) => "Tanh",
         Clip { .. } => "Clip",
         OscSine { .. } => "OscSine",
@@ -75,7 +76,7 @@ fn variant(op: &PatchOp) -> &'static str {
         ZoneReader { .. } => "ZoneReader",
     }
 }
-const VARIANTS: usize = 53;
+const VARIANTS: usize = 54;
 
 struct Build {
     p: PatchProgram,
@@ -188,6 +189,7 @@ fn cases(dir: &Path) -> Vec<Case> {
         fx("sub", |b, x, y| b.op(Sub(x, y))),
         fx("mul", |b, x, y| b.op(Mul(x, y))),
         fx("div", |b, x, y| b.op(Div(x, y))),
+        fx("pow", |b, x, y| b.op(Pow(x, y))),
         fx("abs", |b, x, _| b.op(Abs(x))),
         fx("tanh", |b, x, _| b.op(Tanh(x))),
         fx("recip", |b, x, _| b.op(Recip(x))),
@@ -1285,6 +1287,32 @@ fn drive(case: &Case) {
         drive_effect(case)
     } else {
         drive_voice(case)
+    }
+}
+
+#[test]
+fn signed_patch_power_is_real_and_finite() {
+    let analysis = muz_sema::QueryDb::check_source_once(
+        "power.mz",
+        "patch power() : Fx { out stereo(pow(audio.in_l, audio.in_r)) }",
+    );
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+    let mut pair = Pair::new(&Case {
+        name: "power".into(),
+        program: analysis.patches["power"].program.clone(),
+    });
+    let input = [
+        vec![-0.5, -0.5, -0.5, -0.5, 0., 0.25],
+        vec![2., 3., 4., 0.5, -1., 0.5],
+    ];
+    let expected = [0.25, -0.125, 0.0625, 0., 0., 0.5];
+    for kernel in [&mut pair.interpreted as &mut dyn Kernel, &mut pair.compiled] {
+        let output = render(kernel, RATE, 0, &input, &[]);
+        assert_eq!(output, expected.map(f32::to_bits).repeat(2));
     }
 }
 

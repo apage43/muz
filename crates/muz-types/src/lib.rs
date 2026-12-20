@@ -1484,6 +1484,7 @@ mod schema {
             channel: u8,
             speed: u16,
         },
+        Pow(u16, u16),
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

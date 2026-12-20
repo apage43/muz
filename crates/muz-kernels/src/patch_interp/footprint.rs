@@ -149,7 +149,7 @@ pub(crate) fn footprint(op: &PatchOp, p: &PatchProgram) -> Footprint {
         KeysHeld { .. } => voice.node(true),
         NoteAge | SongBeats | SongSeconds => Footprint::of(Class::Clock, &[]),
         AudioInL | AudioInR => Footprint::of(Class::PerSample, &[]),
-        Add(a, b) | Sub(a, b) | Mul(a, b) | Div(a, b) => Footprint::pure(&[a, b]),
+        Add(a, b) | Sub(a, b) | Mul(a, b) | Div(a, b) | Pow(a, b) => Footprint::pure(&[a, b]),
         Tanh(x) | Abs(x) | Recip(x) | Exp2(x) | Log2(x) | Sqrt(x) => Footprint::pure(&[x]),
         Clip { src, min, max } => Footprint::pure(&[src]).when(min <= max),
         Clamp { src, min, max } => Footprint::pure(&[src, min, max]),
