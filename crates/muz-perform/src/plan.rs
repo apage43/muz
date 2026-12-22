@@ -139,7 +139,8 @@ impl<'a> PerformancePlan<'a> {
             .devices
             .iter()
             .filter_map(|d| {
-                let target = if d.spec.type_id == muz_types::devices::param::synth_woodwind::TYPE_ID {
+                let target = if d.spec.type_id == muz_types::devices::param::synth_woodwind::TYPE_ID
+                {
                     PerformanceTarget::Woodwind
                 } else {
                     PerformanceTarget::Strings(string_target_for_device(d)?)

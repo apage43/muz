@@ -53,7 +53,9 @@ fn woodwind_pressure_can_move_but_the_instrument_and_seed_are_fixed() {
             "{track}automate t.instrument.{key} in a: 0 -> 1 linear\n"
         ));
         assert!(
-            errors.iter().any(|d| d.code == "E0244" && d.message.contains(key)),
+            errors
+                .iter()
+                .any(|d| d.code == "E0244" && d.message.contains(key)),
             "{}",
             messages(&errors)
         );
