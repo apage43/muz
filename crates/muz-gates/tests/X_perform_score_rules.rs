@@ -110,3 +110,30 @@ fn X_perform_a_written_pitch_outside_the_range_still_fails() {
     let (range, _) = rules("| c4:q d4:q e6:q f4:q |", "gate(100%)");
     assert_eq!(range.severity, GateSeverity::Fail, "{range:?}");
 }
+
+/// A track named like a part it does not play is still the track.
+#[test]
+fn a_target_that_names_a_track_and_another_part_means_the_track() {
+    let src = format!(
+        "{HEAD}part bass in a : Poly {{ score {{ | c2:w | }} }}\n\
+         part solo in a : Poly {{ score {{ | c6:w | }} }}\n\
+         track bass = solo -> synth.studio() -> master\n\
+         track low = bass -> synth.studio() -> master\n\
+         check bass: range(C6..C6)\ncheck solo: range(C6..C6)\ncheck low: range(C2..C2)\n"
+    );
+    let ws = compile_source_str("rules.mz", &src).unwrap_or_else(|d| panic!("{d:#?}"));
+    let plan = muz_perform::PerformancePlan::new(&ws, &ws.topology);
+    let performed = performed_parts(&plan).unwrap();
+    let metrics = evaluate_static_checks(&StaticCheckInput {
+        topology: &ws.topology,
+        parts: &ws.parts,
+        performed: &performed,
+        assertions: &[],
+        root_dir: &ws.source.root_dir,
+    });
+    let ranges: Vec<_> = metrics.iter().filter(|m| m.gate_id == "range").collect();
+    assert_eq!(ranges.len(), 3);
+    for m in ranges {
+        assert_eq!(m.severity, GateSeverity::Pass, "{m:?}");
+    }
+}

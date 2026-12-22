@@ -1,10 +1,11 @@
 //! Prosodic lyrics tokenizer lowering `lyrics "..."` (with melisma `~` and bar `|`
 //! markers) into orthogonal `SyllableSpan`s (`onset_consonants`, `nucleus_vowel`, `coda_consonants`).
 
+use crate::perf_meta::TonePerformanceMeta;
 use crate::pronunciation::{stress, word_syllables};
 use crate::score_lower::BarLines;
-use crate::{ScoreEvent, SyllablePhones, SyllableSpan};
-use muz_types::{ScoreTick, TickSpan};
+use crate::{ScoreEvent, SyllablePhones, SyllableSpan, ToneAtom};
+use muz_types::{DefId, ScoreTick, TickSpan};
 use std::collections::BTreeMap;
 
 fn is_arpabet_vowel_base(phone: &str) -> bool {
@@ -270,9 +271,13 @@ fn sung(syllable: Syllable) -> Sung {
 /// A written stress digit (`a0-bout1`) overrides the dictionary stress, and
 /// explicit ARPAbet vowel tokens (`AH0`) are used as written.
 fn lyric_phones(lyrics: &str) -> Vec<Sung> {
+    token_phones(lyrics.split_whitespace())
+}
+
+fn token_phones<'a>(tokens: impl Iterator<Item = &'a str>) -> Vec<Sung> {
     let mut out = Vec::new();
     let mut word: Vec<&str> = Vec::new();
-    for token in lyrics.split_whitespace() {
+    for token in tokens {
         if matches!(token, "~" | "_" | "|") {
             continue;
         }
@@ -508,6 +513,121 @@ pub fn align_lyrics(
     (out, tally.mismatch())
 }
 
+/// The syllables written on the notes themselves (`vocals.sing(...)` or a `lyric`
+/// field), `events` in time order. A note marked `~`, or a slurred or tied note without
+/// a lyric, continues the syllable before it. Any other note without one sings none.
+pub fn note_syllables(
+    events: &[ScoreEvent],
+    meta: &BTreeMap<DefId, TonePerformanceMeta>,
+) -> Vec<SyllableSpan> {
+    let written = |tones: &[ToneAtom]| {
+        tones.iter().find_map(|t| {
+            let text = meta.get(&t.id)?.vocal.lyric.as_deref()?.trim();
+            (!text.is_empty()).then(|| text.to_owned())
+        })
+    };
+    let mut out: Vec<SyllableSpan> = Vec::new();
+    for ev in events {
+        let ScoreEvent::Voicing { at, dur, tones, .. } = ev;
+        let end = ScoreTick(at.0.saturating_add(dur.0));
+        let text = written(tones);
+        let continues = match text.as_deref() {
+            Some(text) => matches!(text, "~" | "_" | "+") || text.chars().all(|c| c == '-'),
+            None => tones.iter().any(|t| t.tie_from.is_some()),
+        };
+        if let Some(last) = out.last_mut() {
+            if continues {
+                last.span.end = last.span.end.max(end);
+                continue;
+            }
+            // An overlapping note does not sing this syllable.
+            if last.span.start < *at {
+                last.span.end = last.span.end.min(*at);
+            }
+        }
+        let Some(mut text) = text.filter(|_| !continues) else {
+            continue;
+        };
+        // `hel` then `-lo` is the word `hel-` then `lo`.
+        if text.starts_with('-') {
+            text = text.trim_start_matches('-').to_owned();
+            if let Some(last) = out.last_mut().filter(|s| !s.text.ends_with('-')) {
+                last.text.push('-');
+            }
+        }
+        out.push(SyllableSpan {
+            span: TickSpan { start: *at, end },
+            text,
+            text_at: None,
+            onset_consonants: Vec::new(),
+            nucleus_vowel: String::new(),
+            coda_consonants: Vec::new(),
+            following: Vec::new(),
+        });
+    }
+    // Pronounced together, so a word split over several notes is looked up whole.
+    let mut phones = token_phones(out.iter().map(|s| s.text.as_str())).into_iter();
+    for syllable in &mut out {
+        let parts = syllable.text.split('-').filter(|p| !p.is_empty()).count();
+        for part in 0..parts {
+            let Some(((onset, nucleus, coda), following)) = phones.next() else {
+                break;
+            };
+            if part == 0 {
+                syllable.onset_consonants = onset;
+                syllable.nucleus_vowel = nucleus;
+                syllable.coda_consonants = coda;
+            } else {
+                syllable.following.push(SyllablePhones {
+                    onset_consonants: onset,
+                    nucleus_vowel: nucleus,
+                    coda_consonants: coda,
+                });
+            }
+            syllable.following.extend(following);
+        }
+    }
+    out
+}
+
+/// Whether every tone of `ev` is a grace note.
+fn is_grace(ev: &ScoreEvent, meta: &BTreeMap<DefId, TonePerformanceMeta>) -> bool {
+    let ScoreEvent::Voicing { tones, .. } = ev;
+    !tones.is_empty()
+        && tones.iter().all(|t| {
+            meta.get(&t.id)
+                .is_some_and(|m| m.tags.iter().any(|g| g == crate::eval::GRACE_TAG))
+        })
+}
+
+/// Aligns syllables with the notes that take one. A grace note takes no syllable of its
+/// own: it sings the syllable of the note it leads into.
+pub(crate) fn around_graces<T>(
+    events: &[ScoreEvent],
+    meta: &BTreeMap<DefId, TonePerformanceMeta>,
+    align: impl FnOnce(&[ScoreEvent]) -> (Vec<SyllableSpan>, T),
+) -> (Vec<SyllableSpan>, T) {
+    let (graces, sung): (Vec<ScoreEvent>, Vec<ScoreEvent>) =
+        events.iter().cloned().partition(|e| is_grace(e, meta));
+    let (mut syllables, rest) = align(&sung);
+    for grace in &graces {
+        let ScoreEvent::Voicing { at, .. } = grace;
+        let led = sung.iter().find_map(|e| {
+            let ScoreEvent::Voicing { at: m, .. } = e;
+            (m >= at).then_some(*m)
+        });
+        if let Some(led) = led
+            && let Some(syl) = syllables
+                .iter_mut()
+                .find(|s| s.text_at.unwrap_or(s.span.start) == led)
+        {
+            syl.text_at = Some(led);
+            syl.span.start = syl.span.start.min(*at);
+        }
+    }
+    (syllables, rest)
+}
+
 /// Notes and syllables counted per bar while aligning.
 struct Tally<'a> {
     /// Bar index to `(notes, syllables)`.
@@ -567,8 +687,8 @@ impl Tally<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PitchSpec, ToneAtom};
-    use muz_types::{CANONICAL_PPQ, DefId};
+    use crate::PitchSpec;
+    use muz_types::CANONICAL_PPQ;
 
     #[test]
     fn split_syllable_phones_preserves_cmudict_stress_digits() {

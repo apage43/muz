@@ -76,3 +76,36 @@ fn tags_and_articulations_are_not_vocal_controls() {
         reqs[0].prompt_wav
     );
 }
+
+/// Words set on the notes of a pattern reach the backend as if a `lyrics` line had
+/// written them: same text, phones and melismas.
+#[test]
+fn words_sung_by_a_pattern_match_a_lyrics_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let head = "piece meta\nmeter 4/4\ntempo 120bpm\nform a:1\n\
+                use \"std/vocals.mz\" as vox\n";
+    let tail = "track t = v -> vocal.synth() -> master\n";
+    let mode = "Vocal(voice = \"alto\", mode = Melody)";
+    let sung = |src: String| -> Vec<(String, Vec<String>)> {
+        let ws = compile(dir.path(), &src);
+        let notes = requests(&ws, "v").remove(0).notes;
+        notes.into_iter().map(|n| (n.lyric, n.phones)).collect()
+    };
+    let block = sung(format!(
+        "{head}part v in a : {mode} {{\n  score {{ | c4:q d4:q e4:q f4:q | }}\n  \
+         lyrics \"wa- ter ~ ooh\"\n}}\n{tail}"
+    ));
+    let pattern = sung(format!(
+        "{head}let mel = score {{ | c4:q d4:q e4:q f4:q | }}\n\
+         part v : {mode} = vox.sing(mel, [\"wa-\", \"ter\", \"~\", \"ooh\"])\n{tail}"
+    ));
+    let spliced = sung(format!(
+        "{head}let mel = vox.sing(score {{ | c4:q d4:q e4:q f4:q | }}, \
+         [\"wa\", \"-ter\", \"~\", \"ooh\"])\n\
+         part v in a : {mode} {{\n  score {{ | #{{mel}} | }}\n}}\n{tail}"
+    ));
+    let words: Vec<&str> = block.iter().map(|(w, _)| w.as_str()).collect();
+    assert_eq!(words, ["wa-", "ter", "", "ooh"]);
+    assert_eq!(pattern, block);
+    assert_eq!(spliced, block);
+}

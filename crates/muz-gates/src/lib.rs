@@ -462,6 +462,8 @@ fn assertion_metric(assertion: &CheckAssertionResult) -> GateMetric {
 ///
 /// - A declaration whose target is not a part, track, bus or `master` fails
 ///   with `target.unresolved`, whatever kinds of rule it holds.
+/// - A target that is both a track id and a part id means the track, so its score
+///   rules judge the part that track plays.
 /// - A score rule on a target with no bound part fails with `target.unresolved`.
 /// - `overrun` and `zone_coverage` read `sampler.zones` tables. Declared
 ///   `zone_coverage` also checks the static region map of `sampler.sfz`.
@@ -485,13 +487,13 @@ fn evaluate_static(input: &StaticCheckInput<'_>, knows_buses: bool) -> Vec<GateM
     for decl in &topology.gates {
         let target = decl.target.as_str();
         let track = topology.tracks.iter().find(|t| t.track_id == target);
-        let part_id = if input.performed.contains_key(target) {
-            Some(target)
-        } else {
-            track
-                .and_then(|t| t.part_id.as_deref())
-                .filter(|part_id| input.performed.contains_key(*part_id))
-        };
+        // A track's id names the track, as it does for acoustic rules, even when a
+        // different part has the same id.
+        let part_id = match track {
+            Some(track) => track.part_id.as_deref(),
+            None => Some(target),
+        }
+        .filter(|part_id| input.performed.contains_key(*part_id));
         let static_rules = decl.rules.iter().filter(|r| r.is_static()).count();
         let known = part_id.is_some()
             || track.is_some()

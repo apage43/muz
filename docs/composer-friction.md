@@ -18,11 +18,7 @@ Record language, type-system, standard-library, or engine friction encountered w
 
 ## Active Friction Log
 
-- A pattern-form `part x : Vocal(voice = "x", mode = Melody) = v.sing(from_notes(...), ["ooh","ah","oh"])` using `std/vocals.mz` passed the static prosody and range checks, but the local release CLI's `mz vocals --fresh` protocol 3 worker request had `AH1` as the lyric on every note. Seven mixed-vowel attacks all sounded identical. The same notes in a block-form score splice with an explicit `lyrics` line yielded the correct sequence in the worker request. Regression test the worker boundary as well as pattern reflection.
-
 - In an eight-bar, twelve-track arrangement with a single offline CLAP synth and otherwise native instruments, `mz desk --check-engine` passed loop wrap and live input but reported W0366 on the synth. Exact playback must replay the prefix because the plugin kernel cannot restore a snapshot. Check whether a warm opaque stem can serve unchanged synth audio on repeated loop seeks while restoring the native mixer separately. No incorrect playback observed.
-
-- In a multi-part, multi-module composition, a `part` in one module and a `track` in another module with the same name were accepted together, but `check <track>: monophonic` passed in the isolated track module and failed on the full piece with note pitch/time from the other module's polyphonic percussion part. Renaming the track and matching `check` to a unique name fixed it. Potential target resolution ambiguity (no confirmed internal cause).
 
 - W0366 also occurred on an exact 12-bar section export of a 100-bar mixed-meter arrangement with two offline CLAP effects on separate buses. After preparing missing plugin stems through the full piece, the renderer reported no snapshot support on the first effect bus and replayed from the beginning for a section starting 25 seconds in. Check bus effects as well as instrument tracks when testing prefix reuse. Export completed correctly.
 

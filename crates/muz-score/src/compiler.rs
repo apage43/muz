@@ -28,13 +28,17 @@ use crate::eval::{
     ClosureBody, CurveInterp, DEEP_EVAL_STACK_BYTES, DimHint, Evaluator, ModifierSource,
     PatchSource, PatternNote, PatternVal, Relayout, Scope, Value, record_to_sample_zone,
 };
-use crate::lyrics::{LyricMismatch, align_lyrics, foreign_lyric_words};
+use crate::lyrics::{
+    LyricMismatch, align_lyrics, around_graces, foreign_lyric_words, note_syllables,
+};
 use crate::memo::{BodyMemo, BodySite, CompileMemo, PatchMemo};
-use crate::perf_meta::{CheckAssertionResult, ModifierError, PartPerformanceData, PerformModifier};
+use crate::perf_meta::{
+    CheckAssertionResult, ModifierError, PartPerformanceData, PerformModifier, TonePerformanceMeta,
+};
 use crate::score_lower::{
     self, BarGrid, BarLines, Placed, Placement, ScoreFrame, ScoreIssue, ScoreIssueKind,
 };
-use crate::{PartScore, ScoreEvent};
+use crate::{PartScore, ScoreEvent, SyllableSpan};
 pub use membership::{LoadReport, LoadedSource, SourceRole};
 use muz_sema::{CompiledPatch, DimType, ModuleAnalysis, PatchExternData, PatchTableValue};
 use muz_syntax::*;
@@ -975,6 +979,7 @@ fn lower_part_decl(
                     perf_entry.tone_sources.extend(tone_sources);
                     perf_entry.tone_pitch_sources.extend(tone_pitch_sources);
                     perf_entry.tone_calls.extend(tone_calls);
+                    entry.syllables.extend(syllables_on_notes(&events, &metas));
                     entry.events.extend(events);
                     perf_entry.tone_meta.extend(metas);
                     perf_entry.gestures.extend(gestures.iter().cloned());
@@ -3623,6 +3628,19 @@ impl PlacedPattern {
     }
 }
 
+/// The syllables a pattern's notes carry, for a place without a `lyrics` line.
+fn syllables_on_notes(
+    events: &[ScoreEvent],
+    meta: &BTreeMap<DefId, TonePerformanceMeta>,
+) -> Vec<SyllableSpan> {
+    if meta.values().all(|m| m.vocal.lyric.is_none()) {
+        return Vec::new();
+    }
+    let mut events = events.to_vec();
+    events.sort_by_key(|ScoreEvent::Voicing { at, .. }| *at);
+    around_graces(&events, meta, |sung| (note_syllables(sung, meta), ())).0
+}
+
 /// Lowers a part body (its `score`, `drums`, `lyrics` and `with`) into the
 /// place `section_start..section_end`. `scope` names the place for ids and
 /// `place` describes it in diagnostics.
@@ -3752,32 +3770,9 @@ fn lower_part_body(
             report(issue, mod_key, *span, diagnostics, eval);
         }
         let bars = BarLines::of_place(spine, part_id, section_start, section_end, meter);
-        // A grace note takes no syllable of its own: it sings the syllable of
-        // the note it leads into.
-        let is_grace = |ev: &ScoreEvent| {
-            let ScoreEvent::Voicing { tones, .. } = ev;
-            !tones.is_empty()
-                && tones.iter().all(|t| {
-                    perf.tone_meta
-                        .get(&t.id)
-                        .is_some_and(|m| m.tags.iter().any(|g| g == crate::eval::GRACE_TAG))
-                })
-        };
-        let sung: Vec<ScoreEvent> = events.iter().filter(|e| !is_grace(e)).cloned().collect();
-        let (mut syllables, mismatch) = align_lyrics(lyr, &sung, &bars);
-        for grace in events.iter().filter(|e| is_grace(e)) {
-            let ScoreEvent::Voicing { at, .. } = grace;
-            let led = sung.iter().find_map(|e| {
-                let ScoreEvent::Voicing { at: m, .. } = e;
-                (m >= at).then_some(*m)
-            });
-            if let Some(led) = led
-                && let Some(syl) = syllables.iter_mut().find(|s| s.span.start == led)
-            {
-                syl.text_at = Some(led);
-                syl.span.start = syl.span.start.min(*at);
-            }
-        }
+        let (syllables, mismatch) = around_graces(&events, &perf.tone_meta, |sung| {
+            align_lyrics(lyr, sung, &bars)
+        });
         if let Some(mismatch) = mismatch {
             let lowered = TickSpan {
                 start: section_start,
@@ -3787,7 +3782,7 @@ fn lower_part_body(
         }
         syllables
     } else {
-        Vec::new()
+        syllables_on_notes(&events, &perf.tone_meta)
     };
 
     // Stamp aligned `lyrics "..."` syllables onto `pat_notes` so `part_lyrics(part)` works

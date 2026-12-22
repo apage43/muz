@@ -913,7 +913,8 @@ automate vox.out.gain_db = curve([[0beats, -3.0dB], [4beats, 0.0dB]], "smooth")
     assert_eq!(tones[0]["lyric"], "hel-");
     assert_eq!(tones[0]["tags"][0], "lead");
     assert_eq!(tones[0]["slur"], false);
-    assert_eq!(tones[1]["lyric"], "-lo");
+    // `-lo` continues `hel-`, as `lyrics "hel- lo"` writes it.
+    assert_eq!(tones[1]["lyric"], "lo");
     assert_eq!(tones[2]["slur"], true);
     assert_eq!(tones[2]["lyric"], "");
     assert_eq!(tones[3]["lyric"], "now");
