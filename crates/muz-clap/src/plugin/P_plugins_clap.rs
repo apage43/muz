@@ -333,12 +333,14 @@ fn active_layout_load_waits_for_deactivation_and_saves_the_accepted_state() {
     assert_eq!(shared_of(plugin).value(0), Some(-6.0));
     process(plugin, None);
     shared_of(plugin).lock_audio(|audio| assert_eq!(audio.instance.spec().type_id, "fx.gain"));
+    let declared = |id| muz_types::builtin_device_spec(id).unwrap().params.len() as u32;
+    assert_ne!(declared("fx.gain"), declared("fx.comp"));
     // SAFETY: main-thread queries and lifecycle calls on a live plugin.
     unsafe {
-        assert_eq!(params_count(plugin), 2);
+        assert_eq!(params_count(plugin), declared("fx.gain"));
         (*plugin).stop_processing.unwrap()(plugin);
         (*plugin).deactivate.unwrap()(plugin);
-        assert_eq!(params_count(plugin), 11);
+        assert_eq!(params_count(plugin), declared("fx.comp"));
     }
     assert_eq!(RESCANS.get(), (1, CLAP_PARAM_RESCAN_ALL));
     assert_eq!(save(plugin), comp);

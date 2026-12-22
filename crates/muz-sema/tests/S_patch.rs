@@ -616,7 +616,6 @@ fn every_shipped_patch_compiles_without_diagnostics() {
     for dir in ["std", "packs", "examples"] {
         mz_files(&root.join(dir), &mut files);
     }
-    let mut patches = 0usize;
     let mut std_patches = 0usize;
     for path in files {
         let src = std::fs::read_to_string(&path).unwrap();
@@ -642,20 +641,15 @@ fn every_shipped_patch_compiles_without_diagnostics() {
                 a.patches.contains_key(name),
                 "patch `{name}` in {file} not lowered"
             );
-            patches += 1;
-            if file.contains("/std/") {
-                std_patches += 1;
-            }
+        }
+        // A declaration the parser dropped would otherwise go unchecked.
+        let declared = src.lines().filter(|l| l.starts_with("patch ")).count();
+        assert_eq!(spans.len(), declared, "patches parsed in {file}");
+        if path.starts_with(root.join("std")) {
+            std_patches += declared;
         }
     }
-    assert!(
-        std_patches >= 25,
-        "expected every std patch, found {std_patches}"
-    );
-    assert!(
-        patches >= 33,
-        "expected every shipped patch, found {patches}"
-    );
+    assert!(std_patches > 0, "no std patches were checked");
 }
 
 #[test]
