@@ -287,6 +287,22 @@ pub(super) fn analyze<'a>(
             }
         }
     }
+    let sibling = &context.sibling_index;
+    let mut routing_ids: BTreeSet<&str> = BTreeSet::from(["master"]);
+    routing_ids.extend(
+        [&sibling.tracks, &sibling.buses, &sibling.parts]
+            .into_iter()
+            .flatten()
+            .map(String::as_str),
+    );
+    for input in &module_inputs {
+        routing_ids.extend(input.items.iter().filter_map(|item| match item {
+            Item::Track(t) => Some(t.name.name.as_str()),
+            Item::Bus(b) => Some(b.name.name.as_str()),
+            Item::Part(p) => Some(p.name.name.as_str()),
+            _ => None,
+        }));
+    }
     for (i, input) in module_inputs.iter().enumerate() {
         // The implicit spine supplies its declarations, but only a use
         // declaration can bind a namespace for qualified access.
@@ -323,6 +339,10 @@ pub(super) fn analyze<'a>(
             );
             if input.is_project && !input.is_spine {
                 membership::check_imports(input, &free, &scopes, &providers, &mut diagnostics);
+            }
+            if let Item::Fn(function) = item {
+                let is_routing = |name: &str| routing_ids.contains(name);
+                scopes.check_unbound(&input.key, function, is_routing, &mut diagnostics);
             }
         }
         for (edge, _, raw_path, span) in redundant {

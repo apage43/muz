@@ -799,6 +799,7 @@ let my_sfz = sampler.sfz("piano.sfz", {{ defines: {{ sample_dir: "../Samples" }}
 let my_plug = plugin("chowtape", {{ state: "tape.state", offline: true, params: {{ p95852938: 0.45 }} }})
 
 track bass_trk = bass -> my_zones -> a.make_chain(80Hz) -> b.make_rack() -> master @ -2dB, pan = -0.1, sends = {{ aux_rev: -9dB }}
+bus aux_rev = -> master
 track lead_trk = lead -> my_sfz -> [convolution(body_ir, mix = 40%, gain_db = -1dB), my_plug] -> master @ -3dB
 track drum_trk = kit_part -> my_kit -> master @ -1dB
 

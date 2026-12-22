@@ -92,7 +92,7 @@ pub(crate) fn build_session_topology(
     };
 
     // Pre-evaluate all track/bus devices, inserts, and sends so:
-    // 1. Every aux bus referenced by track, bus, OR per-pad kit `sends:` gets a bus node.
+    // 1. Every bus an output or a track, bus or per-pad kit `sends:` names gets a node.
     // 2. Every `sidechain:` target across tracks, buses, and kit pad FX is known BEFORE
     //    deciding whether a `kit(...)` track can stay on the fast `KitKernel` path or must
     //    desugar to per-pad chains (`<track>.<pad>`).
@@ -107,8 +107,8 @@ pub(crate) fn build_session_topology(
     let mut bus_names_seen: BTreeSet<String> = BTreeSet::new();
     let mut all_sidechain_targets: BTreeSet<String> = BTreeSet::new();
 
-    // A track or bus output names `master`, a declared bus, or (in single-file
-    // checks beside `spine.mz`) a bus declared in a sibling file.
+    // A track or bus output, and every send, names `master`, a declared bus, or (in
+    // single-file checks beside `spine.mz`) a bus declared in a sibling file.
     let declared_buses: BTreeSet<&str> = bus_decls
         .iter()
         .map(|(_, b)| b.name.name.as_str())
@@ -120,14 +120,17 @@ pub(crate) fn build_session_topology(
             .iter()
             .filter_map(|(mk, b)| b.output_bus.as_ref().map(|o| (mk, o))),
     );
-    for (mk, out) in outputs {
-        if !declared_buses.contains(out.name.as_str()) {
+    let require_bus = |name: &str, mk: &str, span, diagnostics: &mut Vec<Diagnostic>| {
+        if !declared_buses.contains(name) {
             let kind = crate::eval::EvalErrorKind::UndefinedName {
-                name: out.name.clone(),
-                candidates: crate::eval::nearest_names(&out.name, declared_buses.iter().copied()),
+                name: name.to_owned(),
+                candidates: crate::eval::nearest_names(name, declared_buses.iter().copied()),
             };
-            diagnostics.push(automation_diagnostic(kind, mk, out.span));
+            diagnostics.push(automation_diagnostic(kind, mk, span));
         }
+    };
+    for (mk, out) in outputs {
+        require_bus(&out.name, mk, out.span, diagnostics);
     }
 
     for (mk, b) in bus_decls {
@@ -152,6 +155,8 @@ pub(crate) fn build_session_topology(
             .map(parse_send_routes)
             .unwrap_or_default();
         for sr in &sends {
+            let span = b.sends.as_ref().map_or(b.name.span, |e| e.span);
+            require_bus(&sr.bus_id, mk, span, diagnostics);
             bus_names_seen.insert(sr.bus_id.clone());
         }
         bus_sends_eval.push(sends);
@@ -165,6 +170,7 @@ pub(crate) fn build_session_topology(
         if let Some(ref pads) = inst_val.kit_pads {
             for pad in pads {
                 for sr in &pad.sends {
+                    require_bus(&sr.bus_id, mk, t.device.span, diagnostics);
                     bus_names_seen.insert(sr.bus_id.clone());
                 }
                 for fx_val in &pad.fx {
@@ -198,6 +204,8 @@ pub(crate) fn build_session_topology(
             .map(parse_send_routes)
             .unwrap_or_default();
         for sr in &sends {
+            let span = t.sends.as_ref().map_or(t.name.span, |e| e.span);
+            require_bus(&sr.bus_id, mk, span, diagnostics);
             bus_names_seen.insert(sr.bus_id.clone());
         }
         track_sends_eval.push(sends);
@@ -743,7 +751,7 @@ pub(crate) fn build_session_topology(
         });
     }
 
-    // Add implicit buses
+    // `master`, and the buses assumed to be declared in a sibling file.
     for bname in &bus_names_seen {
         if !explicit_buses.contains(bname) {
             buses.push(BusBinding {

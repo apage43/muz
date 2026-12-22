@@ -74,7 +74,7 @@ const MAX_REPEAT: f64 = 100_000.0;
 /// Bare words read as symbols from the syntax, by the argument position that
 /// takes them. They are never looked up as names, so a binding called `up`
 /// cannot change `strum(up 4ms)`.
-fn symbol_word_for(
+pub(crate) fn symbol_word_for(
     callee: Option<&str>,
     arg_name: Option<&str>,
     position: usize,
@@ -91,6 +91,48 @@ fn symbol_word_for(
         (Some("curve"), None) => position == 1 && is_interp,
         _ => false,
     }
+}
+
+/// True when `name` can be called without a binding: a builtin function, a
+/// device constructor or a catalogue device.
+pub(crate) fn is_builtin_function(name: &str) -> bool {
+    signatures::builtin(name).is_some()
+        || signatures::DEVICE_CONSTRUCTORS.contains(&name)
+        || resolve_builtin_type_id(name).is_some()
+        || signatures::PATTERN_FUNCTION_FORMS.contains(&name)
+}
+
+/// The value of a name every module can read without a binding.
+fn constant(name: &str) -> Option<Value> {
+    match name {
+        "pi" | "PI" => Some(Value::num(std::f64::consts::PI)),
+        "tau" | "TAU" => Some(Value::num(std::f64::consts::TAU)),
+        "null" | "none" => Some(Value::Null),
+        _ => None,
+    }
+}
+
+/// True when `name` reads as a value without a binding: a constant, a pitch, or the
+/// namespace of a device or patch operator (`fx.reverb()`).
+pub(crate) fn is_constant_name(name: &str) -> bool {
+    constant(name).is_some()
+        || parse_scientific_pitch(name).is_some()
+        || matches!(name, "tracks" | "buses")
+        || matches!(
+            name,
+            "fx" | "synth"
+                | "sampler"
+                | "vocal"
+                | "amp"
+                | "bus"
+                | "filter"
+                | "osc"
+                | "noise"
+                | "env"
+                | "note"
+                | "audio"
+                | "song"
+        )
 }
 
 /// The name a dotted path starts with: `a` in `a.b.c`.
@@ -2242,12 +2284,7 @@ impl Evaluator {
         {
             return Some(v.clone());
         }
-        match name {
-            "pi" | "PI" => Some(Value::num(std::f64::consts::PI)),
-            "tau" | "TAU" => Some(Value::num(std::f64::consts::TAU)),
-            "null" | "none" => Some(Value::Null),
-            _ => None,
-        }
+        constant(name)
     }
 
     /// True when [`Self::lookup_var`] finds `name`.
@@ -2257,7 +2294,7 @@ impl Evaluator {
                 .modules
                 .get(&*self.current_module)
                 .is_some_and(|m| m.contains_key(name))
-            || matches!(name, "pi" | "PI" | "tau" | "TAU" | "null" | "none")
+            || constant(name).is_some()
     }
 
     /// The notes of `p` as records. Checks ask for the notes of the same few parts
@@ -3123,13 +3160,8 @@ impl Evaluator {
         }
     }
 
-    /// True when `name` can be called without a binding: a builtin function, a
-    /// device constructor or a catalogue device.
     fn is_builtin_function(&self, name: &str) -> bool {
-        signatures::builtin(name).is_some()
-            || signatures::DEVICE_CONSTRUCTORS.contains(&name)
-            || resolve_builtin_type_id(name).is_some()
-            || signatures::PATTERN_FUNCTION_FORMS.contains(&name)
+        is_builtin_function(name)
     }
 
     /// Calls `func` the way builtins call their callbacks: `map` passes

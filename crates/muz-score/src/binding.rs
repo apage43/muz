@@ -668,6 +668,11 @@ pub(crate) struct FreeVars {
     pub names: BTreeMap<String, ByteSpan>,
     /// Qualified `<ident>.<field>` reads where `<ident>` is not locally bound.
     pub qualified: Vec<(String, String, ByteSpan)>,
+    /// The part of `names` looked up as values: not a called name, nor a word its
+    /// position reads as a symbol (`strum(up)`).
+    pub values: BTreeMap<String, ByteSpan>,
+    /// The part of `names` called as functions.
+    pub calls: BTreeMap<String, ByteSpan>,
     bound: Vec<String>,
 }
 
@@ -688,6 +693,7 @@ impl FreeVars {
             ExprKind::Ident(name) => {
                 if !self.bound.iter().any(|b| b == name) {
                     self.names.entry(name.clone()).or_insert(expr.span);
+                    self.values.entry(name.clone()).or_insert(expr.span);
                 }
             }
             ExprKind::Field { base, field } => {
@@ -709,9 +715,20 @@ impl FreeVars {
                 self.expr(rhs);
             }
             ExprKind::Call { callee, args } => {
-                self.expr(callee);
-                for a in args {
-                    self.expr(&a.value);
+                match &callee.kind {
+                    ExprKind::Ident(name) => {
+                        if !self.bound.iter().any(|b| b == name) {
+                            self.names.entry(name.clone()).or_insert(callee.span);
+                            self.calls.entry(name.clone()).or_insert(callee.span);
+                        }
+                    }
+                    _ => self.expr(callee),
+                }
+                let called = muz_sema::expr_dotted_name(callee);
+                for (i, a) in args.iter().enumerate() {
+                    let position = args[..i].iter().filter(|a| a.name.is_none()).count();
+                    let name = a.name.as_ref().map(|n| n.name.as_str());
+                    self.argument(called.as_deref(), name, position, &a.value);
                 }
             }
             ExprKind::List(items) => {
@@ -722,7 +739,9 @@ impl FreeVars {
             ExprKind::Record(entries) => {
                 for e in entries {
                     match e {
-                        RecordEntry::Field { value, .. } => self.expr(value),
+                        RecordEntry::Field { key, value, .. } => {
+                            self.argument(None, Some(key), 0, value)
+                        }
                         RecordEntry::Spread { expr, .. } => self.expr(expr),
                     }
                 }
@@ -750,13 +769,23 @@ impl FreeVars {
         }
     }
 
+    fn argument(&mut self, callee: Option<&str>, name: Option<&str>, at: usize, value: &Expr) {
+        match &value.kind {
+            ExprKind::Ident(word) if crate::eval::symbol_word_for(callee, name, at, word) => {
+                if !self.bound.iter().any(|b| b == word) {
+                    self.names.entry(word.clone()).or_insert(value.span);
+                }
+            }
+            _ => self.expr(value),
+        }
+    }
+
+    /// A default may read the parameters before it.
     fn params(&mut self, params: &[ParamDecl]) {
         for p in params {
             if let Some(d) = &p.default {
                 self.expr(d);
             }
-        }
-        for p in params {
             self.bound.push(p.name.name.clone());
         }
     }
@@ -1275,6 +1304,64 @@ impl Scopes {
                 .contains(field)
                 .then(|| field.clone())
         })
+    }
+
+    /// Reports names a function of `module` reads or calls that nothing binds, so a
+    /// typo shows before the function is ever called. `is_routing` tells the ids of
+    /// tracks, buses and parts, which read as their own name everywhere.
+    pub fn check_unbound(
+        &self,
+        module: &str,
+        function: &FnDecl,
+        is_routing: impl Fn(&str) -> bool,
+        issues: &mut Vec<Diagnostic>,
+    ) {
+        use crate::eval::EvalErrorKind;
+        let Some(scope) = self.modules.get(module) else {
+            return;
+        };
+        let mut free = FreeVars::default();
+        free.fn_decl(function);
+        let locals = function.params.iter().map(|p| p.name.name.as_str());
+        let bound = |name: &str| scope.names.contains_key(name) || is_routing(name);
+        let mut known: Vec<&str> = locals
+            .chain(scope.names.keys().map(String::as_str))
+            .collect();
+        let readable = known.len();
+        use crate::eval::signatures::{DEVICE_CONSTRUCTORS, PATTERN_FUNCTION_FORMS, builtin_names};
+        for builtin in builtin_names() {
+            known.push(builtin);
+        }
+        known.extend(DEVICE_CONSTRUCTORS.iter().copied());
+        known.extend(PATTERN_FUNCTION_FORMS.iter().copied());
+        let near =
+            |name: &str, pool: &[&str]| crate::eval::nearest_names(name, pool.iter().copied());
+        let values = (free.values.iter())
+            .filter(|(name, _)| !bound(name) && !crate::eval::is_constant_name(name))
+            .map(|(name, span)| {
+                let kind = EvalErrorKind::UndefinedName {
+                    name: name.clone(),
+                    candidates: near(name, &known[..readable]),
+                };
+                (kind, *span)
+            });
+        let calls = (free.calls.iter())
+            .filter(|(name, _)| !bound(name) && !crate::eval::is_builtin_function(name))
+            .map(|(name, span)| {
+                let kind = EvalErrorKind::UnknownFunction {
+                    name: name.clone(),
+                    candidates: near(name, &known),
+                };
+                (kind, *span)
+            });
+        for (kind, span) in values.chain(calls) {
+            // A name that a sibling file defines is already reported with its import.
+            if issues.iter().any(|d| d.file == module && d.span == span) {
+                continue;
+            }
+            let code = kind.code().unwrap_or(DiagCode::E0320);
+            issues.push(Diagnostic::new(code, module, span, kind.message()));
+        }
     }
 
     /// Reports uses in `module` of names that have more than one meaning.
