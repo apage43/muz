@@ -484,8 +484,9 @@ pub fn check_call(
     pos: &[Value],
     named: &BTreeMap<String, Value>,
 ) -> Result<(), EvalErrorKind> {
-    let params: Vec<Param> = sig.params.iter().map(|s| Param::parse(s)).collect();
-    let named_only: Vec<Param> = sig.named_only.iter().map(|s| Param::parse(s)).collect();
+    // Parsed where it is used: most calls pass a few positional arguments, and this
+    // runs for every builtin call.
+    let params = sig.params;
     let mistyped = |name: &str, kind: &str, v: &Value| EvalErrorKind::ArgumentType {
         callee: callee.to_owned(),
         name: name.to_owned(),
@@ -503,7 +504,7 @@ pub fn check_call(
 
     let mut given = vec![false; params.len()];
     for (i, v) in pos.iter().enumerate() {
-        match params.get(i) {
+        match params.get(i).map(|spec| Param::parse(spec)) {
             Some(p) => {
                 let absent = matches!(v, Value::Null) && i >= sig.required;
                 if !absent {
@@ -523,7 +524,12 @@ pub fn check_call(
     }
 
     for (name, v) in named {
-        if let Some(i) = params.iter().position(|p| p.accepts_name(name)) {
+        if let Some((i, p)) = params
+            .iter()
+            .map(|spec| Param::parse(spec))
+            .enumerate()
+            .find(|(_, p)| p.accepts_name(name))
+        {
             let absent = matches!(v, Value::Null) && i >= sig.required;
             if given[i] {
                 return Err(EvalErrorKind::DuplicateArgument {
@@ -533,18 +539,24 @@ pub fn check_call(
             }
             if !absent {
                 given[i] = true;
-                if !kind_matches(params[i].kind, v) {
-                    return Err(mistyped(name, params[i].kind, v));
+                if !kind_matches(p.kind, v) {
+                    return Err(mistyped(name, p.kind, v));
                 }
             }
-        } else if let Some(p) = named_only.iter().find(|p| p.accepts_name(name)) {
+        } else if let Some(p) = sig
+            .named_only
+            .iter()
+            .map(|spec| Param::parse(spec))
+            .find(|p| p.accepts_name(name))
+        {
             if !matches!(v, Value::Null) && !kind_matches(p.kind, v) {
                 return Err(mistyped(name, p.kind, v));
             }
         } else if !sig.open_named {
             let accepted = params
                 .iter()
-                .chain(named_only.iter())
+                .chain(sig.named_only)
+                .map(|spec| Param::parse(spec))
                 .filter(|p| !p.positional_only)
                 .flat_map(|p| p.names.split('|'))
                 .map(str::to_owned)
@@ -560,7 +572,7 @@ pub fn check_call(
     if let Some(i) = (0..sig.required.min(params.len())).find(|&i| !given[i]) {
         return Err(EvalErrorKind::MissingArgument {
             callee: callee.to_owned(),
-            name: params[i].canonical().to_owned(),
+            name: Param::parse(params[i]).canonical().to_owned(),
         });
     }
     Ok(())
@@ -577,7 +589,7 @@ pub fn builtin_names() -> impl Iterator<Item = &'static str> {
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod S_eval_tests {
-    use super::super::{CurveVal, Evaluator, PatternVal};
+    use super::super::{CurveVal, Evaluator, PatternVal, Scope};
     use super::*;
     use std::path::PathBuf;
 
@@ -590,7 +602,7 @@ mod S_eval_tests {
         let Some(muz_syntax::Item::Let(ld)) = parsed.file.items.first() else {
             panic!("probe source should parse to one `let`");
         };
-        let identity = eval.eval_expr(&ld.value, &BTreeMap::new()).expect("lambda");
+        let identity = eval.eval_expr(&ld.value, &Scope::new()).expect("lambda");
         // One argument of the right kind per required parameter, so the call
         // gets past the signature check and reaches the implementation.
         let sample = |kind: &str| match kind {

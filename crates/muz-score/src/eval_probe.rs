@@ -10,12 +10,12 @@
 //! in the file.
 
 use crate::compiler::{CompiledWorkspace, compile_target};
-use crate::eval::{Evaluator, Value};
+use crate::eval::{Evaluator, Scope, Value};
 use muz_syntax::Expr;
 use muz_types::DiagCode;
 use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// The file name diagnostics inside the probed expression carry. Their spans
@@ -142,7 +142,7 @@ pub(crate) fn run_pending(
             }
         };
         let result = eval
-            .eval_in_module(PROBE_FILE, &expr, &BTreeMap::new())
+            .eval_in_module(PROBE_FILE, &expr, &Scope::new())
             .map_err(|message| {
                 eval.error_diagnostic(PROBE_ERROR_CODE, PROBE_FILE, expr.span, message)
             });

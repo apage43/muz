@@ -3,12 +3,11 @@
 //! errors are typed errors with a source span, never plausible values.
 #![allow(non_snake_case)]
 
-use muz_score::eval::{ClosureBody, DimHint, EvalError, EvalErrorKind, Evaluator, Value};
+use muz_score::eval::{ClosureBody, DimHint, EvalError, EvalErrorKind, Evaluator, Scope, Value};
 use muz_score::perf_meta::PerformModifier;
 use muz_score::{CompiledWorkspace, compile_source_str, compile_target};
 use muz_syntax::Item;
 use muz_types::{Diagnostic, DiagnosticSeverity, StrumDirection};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 const HEAD: &str = "piece strict\nmeter 4/4\ntempo 120bpm\nkey C major\nform a:2\n";
@@ -20,7 +19,7 @@ fn eval_src(src: &str) -> (Result<Value, String>, Option<EvalError>) {
     let parsed = muz_syntax::parse("probe.mz", src);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let mut eval = Evaluator::new(PathBuf::from("."));
-    eval.current_module = "probe.mz".to_owned();
+    eval.current_module = "probe.mz".into();
     for item in &parsed.file.items {
         if let Item::Fn(fd) = item {
             let body = ClosureBody::Block {
@@ -40,7 +39,7 @@ fn eval_src(src: &str) -> (Result<Value, String>, Option<EvalError>) {
     let mut last = Ok(Value::Null);
     for item in &parsed.file.items {
         if let Item::Let(ld) = item {
-            last = eval.eval_expr(&ld.value, &BTreeMap::new());
+            last = eval.eval_expr(&ld.value, &Scope::new());
             match &last {
                 Ok(v) => {
                     eval.module_env_mut("probe.mz")

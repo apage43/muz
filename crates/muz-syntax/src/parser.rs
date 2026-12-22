@@ -7,6 +7,7 @@ use crate::chord::{parse_chord_spec, parse_key_mode, parse_pitch_class, spelled_
 use crate::cst::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use muz_types::DiagCode;
 use muz_types::{ByteSpan, Diagnostic, DiagnosticSeverity, Meter, VocalMode};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct ParseOutput {
@@ -5177,8 +5178,8 @@ impl<'a> Parser<'a> {
                 let span = self.finish_node();
                 Some(Expr {
                     kind: ExprKind::Lambda {
-                        params,
-                        body: Box::new(body),
+                        params: params.into(),
+                        body: Arc::new(body),
                     },
                     span,
                 })
@@ -5222,8 +5223,8 @@ impl<'a> Parser<'a> {
                 let span = self.finish_node();
                 Some(Expr {
                     kind: ExprKind::Lambda {
-                        params,
-                        body: Box::new(body),
+                        params: params.into(),
+                        body: Arc::new(body),
                     },
                     span,
                 })

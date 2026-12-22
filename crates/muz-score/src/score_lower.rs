@@ -866,13 +866,14 @@ fn build_events(pl: &Placement, out: &mut Placed) {
             });
             record.push((id, n.pitch.clone(), n.tie));
             if let Some(source) = &n.source {
-                out.tone_sources.insert(id, source.clone());
+                out.tone_sources.insert(id, source.into());
             }
             if let Some(loc) = &n.calls.pitch_source {
-                out.tone_pitch_sources.insert(id, loc.clone());
+                out.tone_pitch_sources.insert(id, loc.into());
             }
             if !n.calls.sites.is_empty() {
-                out.tone_calls.insert(id, n.calls.sites.clone());
+                out.tone_calls
+                    .insert(id, n.calls.sites.iter().map(Into::into).collect());
             }
             if let Some(scope) = n.scope {
                 out.tone_scopes.insert(id, scope);

@@ -2,7 +2,9 @@
 
 use muz_syntax::{TypeRef, UnitSuffix};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DimType {
@@ -216,13 +218,17 @@ pub const DEVICE_ALIASES: &[(&str, &str)] = &[
 
 /// Maps `.mz` surface device call names to canonical `DeviceSpec.type_id`.
 pub fn resolve_builtin_type_id(surface_name: &str) -> Option<&'static str> {
-    if let Some(device) = muz_types::builtin_device(surface_name) {
-        return Some(device.type_id);
-    }
-    DEVICE_ALIASES
-        .iter()
-        .find(|(alias, _)| *alias == surface_name)
-        .map(|&(_, type_id)| type_id)
+    static INDEX: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    INDEX
+        .get_or_init(|| {
+            DEVICE_ALIASES
+                .iter()
+                .copied()
+                .chain(muz_types::builtin_device_type_ids().map(|id| (id, id)))
+                .collect()
+        })
+        .get(surface_name)
+        .copied()
 }
 
 #[cfg(test)]

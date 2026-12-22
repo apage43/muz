@@ -1079,7 +1079,7 @@ impl<'a> ExprChecker<'a> {
             ExprKind::Lambda { params, body } => {
                 let saved = self.locals.clone();
                 let mut eff = EffectSet::PURE;
-                for p in params {
+                for p in params.iter() {
                     if let Some(ty) = &p.ty {
                         self.check_type_name(ty);
                     }

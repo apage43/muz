@@ -24,7 +24,8 @@ fn split<E: std::error::Error + Send + Sync + 'static>(
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut samples = samples.map(|s| s.map_err(io::Error::other));
-    let (mut l, mut r) = (Vec::new(), Vec::new());
+    let frames = samples.size_hint().0 / channels as usize;
+    let (mut l, mut r) = (Vec::with_capacity(frames), Vec::with_capacity(frames));
     while let Some(v) = samples.next() {
         let v = v?;
         l.push(v);
@@ -35,6 +36,18 @@ fn split<E: std::error::Error + Send + Sync + 'static>(
         });
     }
     Ok((rate, l, r))
+}
+/// [`split`] over little-endian samples of `N` bytes. One copy per format keeps the
+/// format out of the loop over the samples.
+fn split_pcm<const N: usize>(
+    rate: u32,
+    channels: u32,
+    data: &[u8],
+    convert: impl Fn([u8; N]) -> f32,
+) -> io::Result<Stereo> {
+    let samples = data.as_chunks::<N>().0.iter();
+    let samples = samples.map(|&bytes| Ok::<_, io::Error>(convert(bytes)));
+    split(rate, channels, samples)
 }
 #[derive(Default, Clone, Copy)]
 pub(crate) struct SampleMetadata {
@@ -139,19 +152,20 @@ fn decode_wav(mut input: impl Read) -> io::Result<Recording> {
             return Err(invalid());
         }
     }
-    let convert = |x: &[u8]| match (kind, width) {
-        (3, _) => f32::from_le_bytes(x.try_into().unwrap()),
-        (_, 1) => (x[0] as f32 - 128.) / 128.,
-        (_, 2) => i16::from_le_bytes(x.try_into().unwrap()) as f32 / 32768.,
-        (_, 3) => i32::from_le_bytes([0, x[0], x[1], x[2]]) as f32 / 2147483648.,
-        _ => i32::from_le_bytes(x.try_into().unwrap()) as f32 / 2147483648.,
-    };
-    let stereo = split(
-        rate,
-        channels.into(),
-        data.chunks_exact(width)
-            .map(|x| Ok::<_, io::Error>(convert(x))),
-    )?;
+    let channels_u32 = channels.into();
+    let stereo = match (kind, width) {
+        (3, _) => split_pcm(rate, channels_u32, data, f32::from_le_bytes),
+        (_, 1) => split_pcm(rate, channels_u32, data, |[x]| (x as f32 - 128.) / 128.),
+        (_, 2) => split_pcm(rate, channels_u32, data, |x| {
+            i16::from_le_bytes(x) as f32 / 32768.
+        }),
+        (_, 3) => split_pcm(rate, channels_u32, data, |[a, b, c]| {
+            i32::from_le_bytes([0, a, b, c]) as f32 / 2147483648.
+        }),
+        _ => split_pcm(rate, channels_u32, data, |x| {
+            i32::from_le_bytes(x) as f32 / 2147483648.
+        }),
+    }?;
     Ok(Recording {
         stereo,
         channels,
@@ -161,6 +175,43 @@ fn decode_wav(mut input: impl Read) -> io::Result<Recording> {
 pub(crate) fn wav(input: impl Read) -> io::Result<Stereo> {
     Ok(decode_wav(input)?.stereo)
 }
+/// Most threads used to read the files of one instrument.
+const MAX_FILE_THREADS: usize = 12;
+
+/// `read` of each of `files`, in order, on several threads: decoding is nearly all the
+/// time it takes to build a sampler, and a multisampled instrument has hundreds of files.
+pub(crate) fn map_files<T: Sync, R: Send>(files: &[T], read: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_FILE_THREADS)
+        .min(files.len());
+    if workers < 2 {
+        return files.iter().map(read).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut output = Vec::new();
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(file) = files.get(i) else { break };
+            output.push((i, read(file)));
+        }
+        output
+    };
+    let mut output = std::thread::scope(|scope| {
+        let jobs: Vec<_> = (1..workers)
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        let mut output = work();
+        for job in jobs {
+            output.extend(job.join().unwrap());
+        }
+        output
+    });
+    output.sort_unstable_by_key(|(i, _)| *i);
+    output.into_iter().map(|(_, v)| v).collect()
+}
+
 pub(crate) fn load(path: &Path) -> io::Result<Stereo> {
     Ok(decode(path)?.stereo)
 }

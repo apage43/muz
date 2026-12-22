@@ -10,7 +10,7 @@ use muz_rt::{AudioBlock, AudioKernel, ProcessStatus, SnapshotBlob, SnapshotError
 use muz_types::devices::param::sampler_zones;
 use muz_types::*;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, Weak},
@@ -192,6 +192,17 @@ fn load_cached_audio(path: &Path) -> io::Result<(f64, Arc<Frames>)> {
     let mut cache = SAMPLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     Ok(cache.insert(key, sr as f64, audio))
 }
+
+/// The file a zone names: as written when it exists, else inside the pack directory.
+fn zone_path(spec: &SampleZoneSpec) -> PathBuf {
+    let path = Path::new(&spec.path);
+    if path.is_file() {
+        path.into()
+    } else {
+        samples::resolve(path)
+    }
+}
+
 struct Zone {
     spec: SampleZoneSpec,
     audio: Arc<Frames>,
@@ -432,8 +443,15 @@ impl SampleZoneKernel {
     ) -> Result<Self, (usize, io::Error)> {
         let mut zones = vec![];
         let mut timeline = vec![];
-        let mut local_cache: HashMap<PathBuf, (f64, Arc<Frames>)> = HashMap::new();
-        for (index, (spec, pan)) in specs.into_iter().enumerate() {
+        let specs: Vec<(PathBuf, SampleZoneSpec, f32)> = specs
+            .into_iter()
+            .map(|(spec, pan)| (zone_path(&spec), spec, pan))
+            .collect();
+        let files: BTreeSet<&PathBuf> = specs.iter().map(|(path, ..)| path).collect();
+        let files: Vec<PathBuf> = files.into_iter().cloned().collect();
+        let audio = samples::map_files(&files, |path| load_cached_audio(path));
+        let mut loaded: HashMap<_, _> = files.into_iter().zip(audio).collect();
+        for (index, (path, spec, pan)) in specs.into_iter().enumerate() {
             let fail = || io::Error::from(io::ErrorKind::InvalidInput);
             if rate == 0
                 || !spec.root_midi.is_finite()
@@ -447,18 +465,11 @@ impl SampleZoneKernel {
             {
                 return Err((index, fail()));
             }
-            let path = Path::new(&spec.path);
-            let path = if path.is_file() {
-                path.into()
-            } else {
-                samples::resolve(path)
-            };
-            let (sr, mut audio): (f64, Arc<Frames>) = match local_cache.get(&path) {
-                Some(pair) => Clone::clone(pair),
-                None => {
-                    let pair = load_cached_audio(&path).map_err(|err| (index, err))?;
-                    local_cache.insert(path, pair.clone());
-                    pair
+            let (sr, mut audio): (f64, Arc<Frames>) = match &loaded[&path] {
+                Ok((sr, audio)) => (*sr, Arc::clone(audio)),
+                Err(_) => {
+                    let failed = loaded.remove(&path).and_then(Result::err);
+                    return Err((index, failed.expect("the load failed")));
                 }
             };
             let len = audio.len() as f64;

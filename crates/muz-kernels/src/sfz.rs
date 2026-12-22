@@ -41,35 +41,7 @@ fn decode_samples(
         })?;
         Ok((data.stereo, data.meta))
     };
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(12)
-        .min(paths.len());
-    if workers < 2 {
-        return paths.iter().map(&decode).collect();
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let work = || {
-        let mut output = Vec::new();
-        loop {
-            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(path) = paths.get(i) else { break };
-            output.push((i, decode(path)));
-        }
-        output
-    };
-    let mut output = std::thread::scope(|scope| {
-        let jobs: Vec<_> = (1..workers)
-            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
-            .collect();
-        let mut output = work();
-        for job in jobs {
-            output.extend(job.join().unwrap());
-        }
-        output
-    });
-    output.sort_unstable_by_key(|(i, _)| *i);
-    output.into_iter().map(|(_, v)| v).collect()
+    samples::map_files(paths, decode).into_iter().collect()
 }
 
 #[derive(PartialEq, Clone, Copy)]

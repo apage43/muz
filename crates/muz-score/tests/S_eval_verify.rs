@@ -377,7 +377,7 @@ fn with_item(prelude: &str, item: &str) -> Result<Value, (String, Option<&'stati
     let parsed = muz_syntax::parse("probe.mz", &format!("{prelude}\nlet probe = {item}\n"));
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let mut eval = muz_score::eval::Evaluator::new(std::path::PathBuf::from("."));
-    eval.current_module = "probe.mz".to_owned();
+    eval.current_module = "probe.mz".into();
     let mut expr = None;
     for it in &parsed.file.items {
         match it {

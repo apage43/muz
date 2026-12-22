@@ -290,7 +290,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     ensure!(
         args.len() == 3,
-        "session_cost <8|24|48|long> <edits|verify-edits|capture|live>"
+        "session_cost <8|24|48|long|generated> <edits|verify-edits|capture|live>"
     );
     println!("{}", run(Fixture::named(&args[1])?, &args[2])?);
     Ok(())
@@ -337,7 +337,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         fixture::sample(dir.path())?;
         let path = dir.path().join("score.mz");
-        for size in ["8", "24", "48", "long"] {
+        for size in ["8", "24", "48", "long", "generated"] {
             let f = Fixture::named(size)?;
             fs::write(&path, f.score(Edit::Base))?;
             let ws = compile(&mut CompileSession::new(), &path)?;

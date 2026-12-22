@@ -585,6 +585,23 @@ mod schema {
             self.bars_in(None)
         }
 
+        /// The number of bars in [`SectionSpine::bars`], without building the table.
+        pub fn bar_count(&self) -> usize {
+            let mut count = 0;
+            let mut cursor = self.span.start.0;
+            while cursor < self.span.end.0 {
+                let next_change = self
+                    .meter_changes
+                    .iter()
+                    .find(|(t, _)| t.0 > cursor)
+                    .map_or(self.span.end.0, |(t, _)| t.0.min(self.span.end.0));
+                let bar = self.meter_from(ScoreTick(cursor)).bar_ticks().0.max(1);
+                count += ((next_change - cursor - 1) / bar + 1) as usize;
+                cursor = next_change;
+            }
+            count
+        }
+
         /// The bar table counted in `meter` instead of the section's own meters.
         pub fn bars_in(&self, meter: Option<Meter>) -> Vec<Bar> {
             let mut out = Vec::new();
@@ -785,7 +802,7 @@ mod schema {
                 .iter()
                 .map(|s| {
                     let first = next;
-                    next += s.bars().len() as u32;
+                    next += s.bar_count() as u32;
                     first
                 })
                 .collect()
@@ -2272,6 +2289,40 @@ mod tests {
         let g3 = GestureKind::Keyswitch { key: 24 };
         let copy = (g1, g2, g3);
         assert_eq!(copy, (g1, g2, g3));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn bar_count_is_the_length_of_the_bar_table() {
+        let meter = |beats, unit| Meter { beats, unit };
+        let beat = CANONICAL_PPQ;
+        let changes: [&[(i64, Meter)]; 5] = [
+            &[],
+            &[(8, meter(3, 4))],
+            &[(8, meter(7, 8)), (15, meter(5, 4))],
+            // Off the bar line, before the start and past the end.
+            &[(5, meter(3, 4)), (6, meter(4, 4))],
+            &[(-4, meter(3, 4)), (99, meter(5, 4))],
+        ];
+        for change in changes {
+            for beats in [0, 1, 4, 7, 23, 24] {
+                let section = SectionSpine {
+                    id: "a".into(),
+                    span: TickSpan {
+                        start: ScoreTick(0),
+                        end: ScoreTick(beats * beat + beat / 3),
+                    },
+                    meter: meter(4, 4),
+                    tempo: TempoCurve::ConstantBpm(120.0),
+                    harmony: Vec::new(),
+                    meter_changes: change
+                        .iter()
+                        .map(|&(at, m)| (ScoreTick(at * beat), m))
+                        .collect(),
+                };
+                assert_eq!(section.bar_count(), section.bars().len(), "{section:?}");
+            }
+        }
     }
 
     #[cfg(feature = "alloc")]

@@ -5,6 +5,7 @@
 
 use muz_types::{ByteSpan, ChordSpec, KeyMode, Meter, PitchClass, VocalMode};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SourceFile {
@@ -829,9 +830,11 @@ pub enum ExprKind {
     List(Vec<Expr>),
     Spread(Box<Expr>),
     Record(Vec<RecordEntry>),
+    /// Shared, so that a closure made each time the expression is evaluated does not
+    /// copy the function's source.
     Lambda {
-        params: Vec<ParamDecl>,
-        body: Box<Expr>,
+        params: Arc<[ParamDecl]>,
+        body: Arc<Expr>,
     },
     Score(ScoreBlock),
     Drums(DrumsBlock),

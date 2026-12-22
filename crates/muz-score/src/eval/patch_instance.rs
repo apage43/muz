@@ -3,7 +3,7 @@
 //! `delay.read` `max_s`, ...) and the computed tables (`let t = ph.bernoulli_points(...)`),
 //! which are evaluated here and handed to `muz_sema::compile_patch_instance`.
 
-use super::{EvalErrorKind, Evaluator, Value};
+use super::{EvalErrorKind, Evaluator, Scope, Value};
 use crate::compiler::{extract_patch_extern_data, table_value_of};
 use muz_sema::{
     CompiledPatch, ComputedTable, DimType, PatchExternData, PatchInstance, PatchInstanceValue,
@@ -68,7 +68,7 @@ impl Evaluator {
             let module = self.current_module.clone();
             if let Some(p) = self.pending_error.as_mut() {
                 if p.origin.is_none() {
-                    p.origin = Some((module, span));
+                    p.origin = Some((module.to_string(), span));
                 }
                 if p.entry_span.is_none() && in_entry {
                     p.entry_span = Some(span);
@@ -98,7 +98,7 @@ impl Evaluator {
         let in_body = d.file == source.module
             && d.span.start >= source.decl.span.start
             && d.span.end <= source.decl.span.end;
-        let in_entry = d.file == self.entry_module;
+        let in_entry = *d.file == *self.entry_module;
         if let Some(p) = self.pending_error.as_mut() {
             p.origin = Some((d.file.clone(), d.span));
             // A body error is reported at the call, which the enclosing expression
@@ -143,7 +143,7 @@ impl Evaluator {
     ) -> Result<PatchCompileInputs, String> {
         let decl = &source.decl;
         let mut instance = PatchInstance::default();
-        let mut locals: BTreeMap<String, Value> = BTreeMap::new();
+        let mut locals = Scope::new();
         for p in &decl.params {
             let declared =
                 p.ty.as_ref()
@@ -162,7 +162,7 @@ impl Evaluator {
                         PatchInstanceValue {
                             value,
                             dim: declared,
-                            file: self.current_module.clone(),
+                            file: self.current_module.to_string(),
                             span: span.unwrap_or_default(),
                         },
                     );
@@ -182,18 +182,21 @@ impl Evaluator {
             // Parameters the call leaves out read their declared defaults. A default that
             // reads an earlier parameter reads that parameter's declared default, as the
             // device spec and the compile-time slots do, not this call's value.
-            let mut defaults: BTreeMap<String, Value> = BTreeMap::new();
+            let mut defaults = Scope::new();
             for p in &decl.params {
                 if let Some(def) = &p.default {
                     let v = self.eval_in_module(&source.module, def, &defaults)?;
                     defaults.insert(p.name.name.clone(), v);
                 }
             }
-            for (name, v) in defaults {
-                locals.entry(name).or_insert(v);
+            for (name, v) in defaults.visible() {
+                if !locals.contains_key(name) {
+                    locals.insert(name.to_owned(), v.clone());
+                }
             }
             let instance_key = locals
-                .iter()
+                .visible()
+                .into_iter()
                 .map(|(k, v)| format!("{k}={}", value_key(v)))
                 .collect::<Vec<_>>()
                 .join(",");
@@ -251,7 +254,7 @@ impl Evaluator {
         &mut self,
         source: &PatchSource,
         ct: &ComputedTable<'_>,
-        locals: &mut BTreeMap<String, Value>,
+        locals: &mut Scope,
     ) -> Result<(), String> {
         for name in &ct.constants {
             if locals.contains_key(name) {
@@ -270,27 +273,60 @@ impl Evaluator {
     }
 
     /// The value of the computed table `ct` of `source` for the instance whose parameter
-    /// values are `locals` (keyed by `instance_key`); evaluated once per instance values.
+    /// values are `locals` (keyed by `instance_key`). Evaluated once for each set of values
+    /// of the parameters the table reads, so instances that differ elsewhere share it.
+    /// A table that warned is evaluated once per instance: its warning names the call.
     fn computed_table_value(
         &mut self,
         source: &PatchSource,
         ct: &ComputedTable<'_>,
-        locals: &BTreeMap<String, Value>,
+        locals: &Scope,
         instance_key: &str,
     ) -> Result<Value, String> {
-        let key = (
-            source.module.clone(),
-            span_key(ct.expr.span),
-            instance_key.to_owned(),
-        );
-        if let Some(v) = self.computed_table_cache.get(&key) {
+        let read_key = ct
+            .params
+            .iter()
+            .map(|name| match locals.get(name) {
+                Some(v) => format!("{name}={}", value_key(v)),
+                None => format!("{name} unset"),
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let key = |scope, values: &str| {
+            let span = span_key(ct.expr.span);
+            (source.module.clone(), span, scope, values.to_owned())
+        };
+        let shared = key(TableScope::Shared, &read_key);
+        let instance = key(TableScope::Instance, instance_key);
+        if let Some(v) = [&shared, &instance]
+            .into_iter()
+            .find_map(|k| self.computed_table_cache.get(k))
+        {
             return Ok(v.clone());
         }
+        let warned = self.warnings.len();
         let v = self.eval_in_module(&source.module, ct.expr, locals)?;
+        let key = if self.warnings.len() == warned {
+            shared
+        } else {
+            instance
+        };
         self.computed_table_cache.insert(key, v.clone());
         Ok(v)
     }
 }
+
+/// Which patch instances a cached table value serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum TableScope {
+    /// Every instance with the same values of the parameters the table reads.
+    Shared,
+    /// Instances with the same values of every parameter.
+    Instance,
+}
+
+/// Module, call span, scope and parameter values of a computed table.
+pub(super) type TableKey = (String, (u32, u32), TableScope, String);
 
 fn span_key(span: ByteSpan) -> (u32, u32) {
     (span.start, span.end)

@@ -5,7 +5,7 @@
 //! are errors instead of a 19,200-second jitter and a 72x gate.
 
 use super::errors::EvalErrorKind;
-use super::{DimHint, Evaluator, Value};
+use super::{DimHint, Evaluator, Scope, Value};
 use crate::perf_meta::{ArgUnit, PerformModifier, SwingAnchor};
 use muz_types::{CANONICAL_PPQ, StrumDirection};
 use std::collections::BTreeMap;
@@ -234,7 +234,7 @@ impl Evaluator {
     pub(super) fn eval_with_position(
         &mut self,
         expr: &muz_syntax::ast::Expr,
-        locals: &BTreeMap<String, Value>,
+        locals: &Scope,
     ) -> Result<Value, String> {
         if is_builtin_modifier_call(expr) {
             self.builtin_modifier_first = true;
@@ -294,7 +294,7 @@ impl Evaluator {
         method: &str,
         callee: Option<&str>,
         args: &[muz_syntax::ast::CallArg],
-        locals: &BTreeMap<String, Value>,
+        locals: &Scope,
     ) -> Result<(Vec<Value>, BTreeMap<String, Value>), String> {
         if !(matches!(receiver, Value::Pattern(_)) && method == "with") {
             return self.eval_args(callee, args, locals);

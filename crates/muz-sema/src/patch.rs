@@ -4617,7 +4617,7 @@ fn walk_free_idents(expr: &Expr, bound: &mut Vec<String>, f: &mut impl FnMut(&st
         }
         ExprKind::Lambda { params, body } => {
             let mark = bound.len();
-            for p in params {
+            for p in params.iter() {
                 if let Some(d) = &p.default {
                     walk_free_idents(d, bound, f);
                 }

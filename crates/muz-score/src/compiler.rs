@@ -26,7 +26,7 @@ use crate::binding::{
 use crate::check_rules::{CheckError, CheckTargets, evaluate_assertion, lower_check_rules_decl};
 use crate::eval::{
     ClosureBody, CurveInterp, DEEP_EVAL_STACK_BYTES, DimHint, Evaluator, ModifierSource,
-    PatchSource, PatternNote, PatternVal, Relayout, Value, record_to_sample_zone,
+    PatchSource, PatternNote, PatternVal, Relayout, Scope, Value, record_to_sample_zone,
 };
 use crate::lyrics::{LyricMismatch, align_lyrics, foreign_lyric_words};
 use crate::memo::{BodyMemo, BodySite, CompileMemo, PatchMemo};
@@ -706,7 +706,7 @@ fn eval_part_boundary_ticks(
     eval: &mut Evaluator,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<i64> {
-    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
+    match eval.eval_in_module(mod_key, expr, &Scope::new()) {
         Ok(v) => match v.as_ticks() {
             Some(t) if t >= 0 => Some(t),
             _ => {
@@ -814,7 +814,7 @@ fn lower_part_decl(
     let ringing = state.ringing.entry(p.name.name.clone()).or_default();
 
     if let Some(pat_expr) = &p.pattern_expr {
-        match eval.eval_in_module(mod_key, pat_expr, &BTreeMap::new()) {
+        match eval.eval_in_module(mod_key, pat_expr, &Scope::new()) {
             Ok(Value::Pattern(pat)) => {
                 // Where the pattern is placed: the start of every section
                 // occurrence the declaration owns, or once across the form.
@@ -1697,7 +1697,7 @@ fn evaluate_modules(
 
     for (path, analysis) in analyses {
         let mod_key = path.to_string_lossy().to_string();
-        eval.current_module = mod_key.clone();
+        eval.current_module = mod_key.as_str().into();
 
         // Bind `use` imports and what the spine shares first
         bind_imports(&mut eval, scopes, &mod_key, None);
@@ -2761,7 +2761,7 @@ fn spine_eval(
     eval: &mut Evaluator,
     issues: &mut Option<&mut Vec<Diagnostic>>,
 ) -> Option<Value> {
-    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
+    match eval.eval_in_module(mod_key, expr, &Scope::new()) {
         Ok(v) => Some(v),
         Err(message) => {
             if let Some(sink) = issues {
@@ -3669,7 +3669,7 @@ fn lower_part_body(
         start: section_start,
         fallback: meter,
     };
-    let prev_module = std::mem::replace(&mut eval.current_module, mod_key.to_owned());
+    let prev_module = std::mem::replace(&mut eval.current_module, mod_key.into());
     // The score and the drums of one body are read by the same lowering as a
     // pattern value and placed side by side.
     let blocks = (body.score.iter().map(Ok)).chain(body.drums.iter().map(Err));
@@ -3677,12 +3677,12 @@ fn lower_part_body(
         let mut frame = ScoreFrame::placed(grid);
         let (read, src, kind) = match block {
             Ok(score) => (
-                eval.eval_score_block_framed(score, &BTreeMap::new(), &mut frame),
+                eval.eval_score_block_framed(score, &Scope::new(), &mut frame),
                 score.span,
                 "score",
             ),
             Err(drums) => (
-                eval.eval_drums_block_framed(drums, &BTreeMap::new(), &mut frame),
+                eval.eval_drums_block_framed(drums, &Scope::new(), &mut frame),
                 drums.span,
                 "drums",
             ),

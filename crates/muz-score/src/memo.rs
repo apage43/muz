@@ -344,20 +344,24 @@ impl MemoBody {
                 .values_mut()
                 .flatten()
                 .chain(out.perf.tone_pitch_sources.values_mut())
-                .chain(out.pattern.notes.iter_mut().flat_map(|note| {
-                    note.calls
-                        .sites
-                        .iter_mut()
-                        .chain(&mut note.calls.pitch_source)
-                }))
             {
                 if loc.file == file {
                     rebase(&mut loc.span);
                 }
             }
+            for loc in out.pattern.notes.iter_mut().flat_map(|note| {
+                note.calls
+                    .sites
+                    .iter_mut()
+                    .chain(&mut note.calls.pitch_source)
+            }) {
+                if *loc.file == *file {
+                    rebase(&mut loc.span);
+                }
+            }
             for note in &mut out.pattern.notes {
                 if let Some(source) = &mut note.source
-                    && source.file == file
+                    && *source.file == *file
                 {
                     rebase(&mut source.span);
                     if let Some(span) = &mut note.articulation_span {

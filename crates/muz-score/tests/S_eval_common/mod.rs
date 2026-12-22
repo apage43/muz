@@ -16,7 +16,7 @@ pub fn eval_src(src: &str) -> (Result<Value, String>, Option<EvalError>) {
     let parsed = muz_syntax::parse("probe.mz", src);
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let mut eval = Evaluator::new(PathBuf::from("."));
-    eval.current_module = "probe.mz".to_owned();
+    eval.current_module = "probe.mz".into();
     eval.declare_routing_symbols(&parsed.file);
     for item in &parsed.file.items {
         if let Item::Fn(fd) = item {

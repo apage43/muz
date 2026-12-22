@@ -1,5 +1,6 @@
 //! Deterministic scores. The long fixture has 48 tracks and exactly four
-//! minutes of music. The other fixtures accelerate over their last two bars.
+//! minutes of music. The other fixtures accelerate over their last two bars. The
+//! generated fixture is the 8-track one plus phrases built and checked by functions.
 use std::{fmt::Write as _, path::Path};
 
 use anyhow::{Result, ensure};
@@ -29,14 +30,57 @@ impl Edit {
 pub struct Fixture {
     pub tracks: usize,
     pub long: bool,
+    pub generated: bool,
 }
+
+/// Phrases built note by note and checked note by note, as large scores are. Evaluating
+/// these functions is nearly all the time this fixture takes to compile.
+const GENERATED: &str = r#"
+let scale = [60, 64, 67, 69, 74, 71, 65]
+let phrase_bars = 48
+fn noise(a, b, seed) {
+  let x = sin(a * 12.9898 + b * 78.233 + seed * 37.719) * 43758.5453
+  x - floor(x)
+}
+fn line(voice) = seq(map(range(phrase_bars), fn(bar) =>
+  seq(map(range(8), fn(step) => note(scale[(voice + bar + step) % len(scale)], 0.5beats)))))
+fn humanize_line(pat, seed) = from_notes(
+  map(notes(pat), fn(n) => merge(n, { velocity: 0.7 + 0.1 * noise(n.at / 1beats, n.pitch, seed) })),
+  span(pat))
+fn silent_in(pat, lo, hi) =
+  len(filter(notes(pat), fn(n) => (n.at + n.dur * n.gate) > lo && n.at < hi)) == 0
+fn in_section(pat, name) {
+  let start = at(name, 1, 1)
+  let end = start + section(name).span
+  len(filter(notes(pat), fn(n) => n.at >= start && n.at < end))
+}
+fn bump(width) = map(range(33), fn(i) => {
+  let x = i / 16.0 - 1.0
+  [x, exp(0 - x * x / width)]
+})
+patch bumped(width: Float = 0.5, level: Float = 1.0) : Instrument {
+  let t = bump(width)
+  out stereo(shape(osc.sine(note.freq), t) * level)
+}
+"#;
 
 impl Fixture {
     pub fn named(name: &str) -> Result<Self> {
-        let long = name == "long";
-        let tracks = if long { 48 } else { name.parse()? };
-        ensure!(matches!(tracks, 8 | 24 | 48), "expected 8, 24, 48 or long");
-        Ok(Self { tracks, long })
+        let (long, generated) = (name == "long", name == "generated");
+        let tracks = match name {
+            "long" => 48,
+            "generated" => 8,
+            _ => name.parse()?,
+        };
+        ensure!(
+            matches!(tracks, 8 | 24 | 48),
+            "expected 8, 24, 48, long or generated"
+        );
+        Ok(Self {
+            tracks,
+            long,
+            generated,
+        })
     }
 
     pub fn score(&self, edit: Edit) -> String {
@@ -104,6 +148,27 @@ impl Fixture {
                 "track layer_{i} = voice_{part} -> {patch} -> [fx.gain()] -> {route} @ -36dB"
             )
             .unwrap();
+        }
+        if self.generated {
+            src.push_str(GENERATED);
+            for voice in 0..6 {
+                writeln!(
+                    src,
+                    "let phrase_{voice} = humanize_line(line({voice}), {voice})"
+                )
+                .unwrap();
+                writeln!(src, "check span(phrase_{voice}) == phrase_bars * 4beats").unwrap();
+                writeln!(src, "check in_section(phrase_{voice}, \"lift\") == 16").unwrap();
+                for bar in 48..56 {
+                    writeln!(
+                        src,
+                        "check silent_in(phrase_{voice}, {}beats, {}beats)",
+                        bar * 4,
+                        (bar + 1) * 4
+                    )
+                    .unwrap();
+                }
+            }
         }
         src.push_str("check master: true_peak(< -1dBTP)\n");
         src

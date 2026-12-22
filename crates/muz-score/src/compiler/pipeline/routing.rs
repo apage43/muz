@@ -263,7 +263,7 @@ pub(super) fn publish(
             continue;
         }
         let mut eval_arg = |expr: &Expr| {
-            eval.eval_in_module(mod_key, expr, &BTreeMap::new())
+            eval.eval_in_module(mod_key, expr, &Scope::new())
                 .map_err(|err| err.to_string())
         };
         let gate = lower_check_rules_decl(

@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
-WORKLOADS = ("8", "24", "48", "long")
+WORKLOADS = ("8", "24", "48", "long", "generated")
 MODES = ("edits", "live", "capture")
 
 

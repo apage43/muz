@@ -27,9 +27,10 @@ use muz_types::{
     RackModTarget, RackSpec, SampleZoneSpec, ScoreTick, SendRoute, SfzProgramOptions, VoiceMode,
     WarpMode,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 mod errors;
 mod rhythm;
@@ -41,6 +42,8 @@ mod reference;
 pub use reference::field_reference;
 mod modifiers;
 mod patch_instance;
+mod scope;
+pub use scope::Scope;
 pub(crate) mod signatures;
 mod units;
 use units::UnitDescription;
@@ -48,8 +51,8 @@ use units::UnitDescription;
 pub use errors::{EvalError, EvalErrorKind, USER_WARNING_CODE, nearest_names};
 use modifiers::{Arg, MODIFIER_NAMES};
 pub use modifiers::{ModifierSource, PatternScope};
-use patch_instance::CallArgSpans;
 pub use patch_instance::PatchSource;
+use patch_instance::{CallArgSpans, TableKey};
 use signatures::Sig;
 
 /// Function calls and expression levels one evaluation may nest on an
@@ -87,6 +90,15 @@ fn symbol_word_for(
         (Some("curve"), Some("interp")) => is_interp,
         (Some("curve"), None) => position == 1 && is_interp,
         _ => false,
+    }
+}
+
+/// The name a dotted path starts with: `a` in `a.b.c`.
+fn expr_root_name(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Ident(name) => Some(name),
+        ExprKind::Field { base, .. } => expr_root_name(base),
+        _ => None,
     }
 }
 
@@ -480,8 +492,25 @@ fn parse_meta_record(
 /// untouched drum pattern just because it passed through a function.
 #[derive(Clone, Debug, Default)]
 pub struct CallSites {
-    pub(crate) sites: Vec<muz_types::SourceLocation>,
-    pub(crate) pitch_source: Option<muz_types::SourceLocation>,
+    pub(crate) sites: Vec<NoteSource>,
+    pub(crate) pitch_source: Option<NoteSource>,
+}
+
+/// A place in the score that a note or number came from. The file name is shared:
+/// one is recorded for every note and number evaluated.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NoteSource {
+    pub file: Arc<str>,
+    pub span: ByteSpan,
+}
+
+impl From<&NoteSource> for muz_types::SourceLocation {
+    fn from(source: &NoteSource) -> Self {
+        Self {
+            file: source.file.to_string(),
+            span: source.span,
+        }
+    }
 }
 
 impl PartialEq for CallSites {
@@ -492,7 +521,7 @@ impl PartialEq for CallSites {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatternNote {
-    pub source: Option<muz_types::SourceLocation>,
+    pub source: Option<NoteSource>,
     /// Inner expression followed by calls returning this note. A direct
     /// written note needs only its source until it enters a pattern call.
     pub calls: CallSites,
@@ -523,7 +552,7 @@ pub struct PatternNote {
 }
 
 impl PatternNote {
-    fn record_call(&mut self, file: &str, span: ByteSpan) {
+    fn record_call(&mut self, file: &Arc<str>, span: ByteSpan) {
         if self.calls.sites.is_empty()
             && let Some(source) = &self.source
         {
@@ -533,10 +562,10 @@ impl PatternNote {
             .calls
             .sites
             .last()
-            .is_none_or(|loc| loc.file != file || loc.span != span)
+            .is_none_or(|loc| loc.span != span || loc.file != *file)
         {
-            self.calls.sites.push(muz_types::SourceLocation {
-                file: file.to_owned(),
+            self.calls.sites.push(NoteSource {
+                file: file.clone(),
                 span,
             });
         }
@@ -608,8 +637,7 @@ impl PatternNote {
                     .pitch_source
                     .as_ref()
                     .or(self.source.as_ref())
-                    .cloned()
-                    .map(Rc::new),
+                    .cloned(),
             },
         );
         m.insert(
@@ -1045,7 +1073,7 @@ pub struct NotationSource(Option<Rc<Notation>>);
 
 /// A `drums { }` block with the module it is written in and the local names
 /// it was read with (its step annotations may use them: `x@vel(level)`).
-type DrumBlockRef = (Rc<DrumsBlock>, String, Rc<BTreeMap<String, Value>>);
+type DrumBlockRef = (Rc<DrumsBlock>, Arc<str>, Scope);
 
 #[derive(Debug)]
 pub struct Notation {
@@ -1309,7 +1337,7 @@ impl DeviceVal {
 
 #[derive(Clone, Debug)]
 pub enum ClosureBody {
-    Expr(Expr),
+    Expr(Arc<Expr>),
     Block {
         stmts: Vec<Stmt>,
         tail: Option<Box<Expr>>,
@@ -1318,10 +1346,10 @@ pub enum ClosureBody {
 
 #[derive(Clone, Debug)]
 pub struct ClosureVal {
-    pub params: Vec<ParamDecl>,
+    pub params: Arc<[ParamDecl]>,
     pub body: ClosureBody,
-    pub captured: BTreeMap<String, Value>,
-    pub module_key: String,
+    pub captured: Scope,
+    pub module_key: Arc<str>,
     /// The declared return type of a `fn`, checked against each result.
     pub return_ty: Option<TypeRef>,
 }
@@ -1333,7 +1361,7 @@ pub enum Value {
     Num {
         /// Carried through binding, indexing and callback arguments. Numerical
         /// operations start a new expression, never guessing between operands.
-        source: Option<Rc<muz_types::SourceLocation>>,
+        source: Option<NoteSource>,
         value: f64,
         dim: DimHint,
     },
@@ -1370,7 +1398,7 @@ impl Value {
     // map and flat_map return patterns inside lists. Keep the invocation
     // before seq/stack takes the patterns out. Avoid expanding shared trees
     // of nested lists on every function return.
-    fn record_pattern_call(&mut self, file: &str, span: ByteSpan) {
+    fn record_pattern_call(&mut self, file: &Arc<str>, span: ByteSpan) {
         let record = |pattern: &mut Rc<PatternVal>| {
             for note in &mut Rc::make_mut(pattern).notes {
                 note.record_call(file, span);
@@ -1402,10 +1430,10 @@ impl Value {
     }
 
     pub fn closure(
-        params: Vec<ParamDecl>,
+        params: Arc<[ParamDecl]>,
         body: ClosureBody,
-        captured: BTreeMap<String, Value>,
-        module_key: String,
+        captured: Scope,
+        module_key: Arc<str>,
     ) -> Self {
         Self::Closure(Rc::new(ClosureVal {
             params,
@@ -1425,10 +1453,10 @@ impl Value {
         return_ty: Option<TypeRef>,
     ) -> Self {
         Self::Closure(Rc::new(ClosureVal {
-            params,
+            params: params.into(),
             body,
-            captured: BTreeMap::new(),
-            module_key,
+            captured: Scope::new(),
+            module_key: module_key.into(),
             return_ty,
         }))
     }
@@ -1453,9 +1481,9 @@ impl Value {
         }
     }
 
-    fn number_source(&self) -> Option<muz_types::SourceLocation> {
+    fn number_source(&self) -> Option<NoteSource> {
         match self {
-            Self::Num { source, .. } => source.as_deref().cloned(),
+            Self::Num { source, .. } => source.clone(),
             _ => None,
         }
     }
@@ -1572,7 +1600,7 @@ pub struct Evaluator {
     pub root_dir: PathBuf,
     pub builtins: BTreeMap<String, DeviceSpec>,
     pub modules: BTreeMap<String, BTreeMap<String, Value>>,
-    pub current_module: String,
+    pub current_module: Arc<str>,
     pub spine: Option<FormSpine>,
     pub default_meter: Meter,
     /// Bar lengths of every meter the piece declares anywhere, in ticks.
@@ -1600,7 +1628,7 @@ pub struct Evaluator {
     text_only: bool,
     pending_error: Option<PendingError>,
     /// Module the evaluation in progress was entered from.
-    entry_module: String,
+    entry_module: Arc<str>,
     /// Spans of the calls in progress that are written in `entry_module`.
     entry_call_sites: Vec<ByteSpan>,
     /// Set by `eval_with_item` for the call it evaluates: a built-in modifier
@@ -1609,8 +1637,21 @@ pub struct Evaluator {
     /// Argument spans of the call whose arguments `eval_args` evaluated last, for
     /// patch-constructor diagnostics.
     last_call_args: Option<CallArgSpans>,
-    /// Computed patch tables by (module, call span, instance parameter values).
-    computed_table_cache: BTreeMap<(String, (u32, u32), String), Value>,
+    /// Computed patch tables; see [`Evaluator::computed_table_value`].
+    computed_table_cache: BTreeMap<TableKey, Value>,
+    /// Latest results of [`Evaluator::note_records`], oldest first.
+    note_records_cache: VecDeque<NoteRecords>,
+}
+
+/// Note lists kept by [`Evaluator::note_records`].
+const NOTE_RECORDS_KEPT: usize = 8;
+
+/// The records of one pattern's notes. The weak reference keeps the pattern's address
+/// from being reused without keeping its notes alive or making an edit copy them.
+struct NoteRecords {
+    pattern: Weak<PatternVal>,
+    key: Option<muz_types::KeySignature>,
+    records: Value,
 }
 
 impl Evaluator {
@@ -1623,7 +1664,7 @@ impl Evaluator {
             root_dir,
             builtins,
             modules: BTreeMap::new(),
-            current_module: String::new(),
+            current_module: "".into(),
             spine: None,
             default_meter: Meter { beats: 4, unit: 4 },
             declared_bar_ticks: BTreeSet::new(),
@@ -1638,12 +1679,13 @@ impl Evaluator {
             routing_symbols: BTreeSet::from(["master".to_owned()]),
             text_only: false,
             pending_error: None,
-            entry_module: String::new(),
+            entry_module: "".into(),
             entry_call_sites: Vec::new(),
             builtin_modifier_first: false,
 
             last_call_args: None,
             computed_table_cache: BTreeMap::new(),
+            note_records_cache: VecDeque::new(),
         }
     }
 
@@ -1741,7 +1783,7 @@ impl Evaluator {
         let in_entry = self.current_module == self.entry_module;
         if let Some(p) = self.pending_error.as_mut() {
             if p.origin.is_none() {
-                p.origin = Some((self.current_module.clone(), span));
+                p.origin = Some((self.current_module.to_string(), span));
             }
             if p.entry_span.is_none() && in_entry {
                 p.entry_span = Some(span);
@@ -1754,14 +1796,14 @@ impl Evaluator {
         let p = self.pending_error.take()?;
         let (file, span) = match p.origin {
             Some((file, span)) => (file, Some(span)),
-            None => (self.entry_module.clone(), None),
+            None => (self.entry_module.to_string(), None),
         };
         Some(EvalError {
             kind: p.kind,
             message: p.message,
             file,
             span,
-            entry_file: self.entry_module.clone(),
+            entry_file: self.entry_module.to_string(),
             entry_span: p.entry_span,
         })
     }
@@ -2021,8 +2063,8 @@ impl Evaluator {
     /// modifier, a list of modifiers or a record of vocal options; anything
     /// else is an error (E0353) instead of being dropped.
     pub fn eval_with_item(&mut self, module_key: &str, expr: &Expr) -> Result<Value, String> {
-        let prev = std::mem::replace(&mut self.current_module, module_key.to_owned());
-        let result = self.eval_with_position(expr, &BTreeMap::new());
+        let prev = std::mem::replace(&mut self.current_module, module_key.into());
+        let result = self.eval_with_position(expr, &Scope::new());
         self.current_module = prev;
         let value = result?;
         fn is_modifier_item(v: &Value) -> bool {
@@ -2047,9 +2089,9 @@ impl Evaluator {
         &mut self,
         module_key: &str,
         expr: &Expr,
-        locals: &BTreeMap<String, Value>,
+        locals: &Scope,
     ) -> Result<Value, String> {
-        let prev = std::mem::replace(&mut self.current_module, module_key.to_owned());
+        let prev = std::mem::replace(&mut self.current_module, module_key.into());
         let res = self.eval_expr(expr, locals);
         self.current_module = prev;
         res
@@ -2060,16 +2102,12 @@ impl Evaluator {
     /// the text of the id.
     pub fn eval_text_in_module(&mut self, module_key: &str, expr: &Expr) -> Result<Value, String> {
         let prev = std::mem::replace(&mut self.text_only, true);
-        let res = self.eval_in_module(module_key, expr, &BTreeMap::new());
+        let res = self.eval_in_module(module_key, expr, &Scope::new());
         self.text_only = prev;
         res
     }
 
-    pub fn eval_expr(
-        &mut self,
-        expr: &Expr,
-        locals: &BTreeMap<String, Value>,
-    ) -> Result<Value, String> {
+    pub fn eval_expr(&mut self, expr: &Expr, locals: &Scope) -> Result<Value, String> {
         if self.depth == 0 {
             self.pending_error = None;
             self.entry_module = self.current_module.clone();
@@ -2090,10 +2128,10 @@ impl Evaluator {
         }) = &mut result
             && source.is_none()
         {
-            *source = Some(Rc::new(muz_types::SourceLocation {
+            *source = Some(NoteSource {
                 file: self.current_module.clone(),
                 span: expr.span,
-            }));
+            });
         }
         self.depth -= 1;
         if let Err(message) = &result {
@@ -2140,29 +2178,19 @@ impl Evaluator {
         }
     }
 
-    fn resolve_section<'a>(
-        &'a self,
-        name: &str,
-    ) -> Result<(&'a FormSpine, &'a muz_types::SectionSpine, u32), String> {
+    fn resolve_section<'a>(&'a self, name: &str) -> Result<(&'a FormSpine, usize), String> {
         let spine = self
             .spine
             .as_ref()
             .ok_or_else(|| format!("cannot query section `{name}`: no FormSpine is loaded"))?;
-        let entries: Vec<(&muz_types::SectionSpine, u32)> = spine
-            .sections
-            .iter()
-            .zip(spine.section_start_bars())
-            .collect();
-        // 1. Exact ID match (`verse#2`, `drop#1`)
-        if let Some(&(sec, start_bar)) = entries.iter().find(|(s, _)| s.id == name) {
-            return Ok((spine, sec, start_bar));
-        }
-        // 2. Base name match (`drop` -> `drop#1`, `verse` -> `verse#1`)
-        if let Some(&(sec, start_bar)) = entries
-            .iter()
-            .find(|(s, _)| s.id.split('#').next() == Some(name))
-        {
-            return Ok((spine, sec, start_bar));
+        // An exact id (`verse#2`), else the first section of that name (`verse` -> `verse#1`).
+        let sections = &spine.sections;
+        if let Some(index) = sections.iter().position(|s| s.id == name).or_else(|| {
+            sections
+                .iter()
+                .position(|s| s.id.split('#').next() == Some(name))
+        }) {
+            return Ok((spine, index));
         }
         let valid: Vec<String> = spine
             .sections
@@ -2182,7 +2210,7 @@ impl Evaluator {
     ) -> Value {
         let span_ticks = (sec.span.end.0 - sec.span.start.0).max(0);
         let bt = sec.meter.bar_ticks().0.max(1);
-        let bars = sec.bars().len() as u32;
+        let bars = sec.bar_count() as u32;
         let mut m = BTreeMap::new();
         m.insert(
             "name".into(),
@@ -2203,13 +2231,13 @@ impl Evaluator {
         Value::record(m)
     }
 
-    fn lookup_var(&self, name: &str, locals: &BTreeMap<String, Value>) -> Option<Value> {
+    fn lookup_var(&self, name: &str, locals: &Scope) -> Option<Value> {
         if let Some(v) = locals.get(name) {
             return Some(v.clone());
         }
         if let Some(v) = self
             .modules
-            .get(&self.current_module)
+            .get(&*self.current_module)
             .and_then(|m| m.get(name))
         {
             return Some(v.clone());
@@ -2222,29 +2250,70 @@ impl Evaluator {
         }
     }
 
+    /// True when [`Self::lookup_var`] finds `name`.
+    fn is_bound(&self, name: &str, locals: &Scope) -> bool {
+        locals.contains_key(name)
+            || self
+                .modules
+                .get(&*self.current_module)
+                .is_some_and(|m| m.contains_key(name))
+            || matches!(name, "pi" | "PI" | "tau" | "TAU" | "null" | "none")
+    }
+
+    /// The notes of `p` as records. Checks ask for the notes of the same few parts
+    /// over and over, so the latest answers are kept while their pattern lives.
+    fn note_records(&mut self, p: &Rc<PatternVal>) -> Value {
+        let key = self.unplaced_key();
+        if let Some(hit) = self
+            .note_records_cache
+            .iter()
+            .find(|hit| hit.key == key && std::ptr::eq(hit.pattern.as_ptr(), Rc::as_ptr(p)))
+        {
+            return hit.records.clone();
+        }
+        let records = Value::list(p.notes.iter().map(|n| n.to_record_in_key(key)).collect());
+        self.note_records_cache
+            .retain(|hit| hit.pattern.strong_count() > 0);
+        if self.note_records_cache.len() == NOTE_RECORDS_KEPT {
+            self.note_records_cache.pop_front();
+        }
+        self.note_records_cache.push_back(NoteRecords {
+            pattern: Rc::downgrade(p),
+            key,
+            records: records.clone(),
+        });
+        records
+    }
+
     /// Names a misspelled identifier could have meant: locals, module bindings
     /// and routing ids.
-    fn name_candidates(&self, name: &str, locals: &BTreeMap<String, Value>) -> Vec<String> {
-        let module = self.modules.get(&self.current_module);
+    fn name_candidates(&self, name: &str, locals: &Scope) -> Vec<String> {
+        let module = self.modules.get(&*self.current_module);
         nearest_names(
             name,
             locals
-                .keys()
-                .chain(module.into_iter().flat_map(|m| m.keys()))
-                .chain(self.routing_symbols.iter())
-                .map(String::as_str)
+                .visible()
+                .into_keys()
+                .chain(
+                    module
+                        .into_iter()
+                        .flat_map(|m| m.keys())
+                        .map(String::as_str),
+                )
+                .chain(self.routing_symbols.iter().map(String::as_str))
                 .chain(["pi", "tau", "null"]),
         )
     }
 
     /// Names a misspelled function could have meant: builtins, device
     /// constructors and callable bindings.
-    fn function_candidates(&self, name: &str, locals: &BTreeMap<String, Value>) -> Vec<String> {
+    fn function_candidates(&self, name: &str, locals: &Scope) -> Vec<String> {
         let mut pool: Vec<&str> = Vec::new();
-        let module = self.modules.get(&self.current_module);
-        for (k, v) in locals.iter().chain(module.into_iter().flatten()) {
+        let module = self.modules.get(&*self.current_module);
+        let module = module.into_iter().flatten().map(|(k, v)| (k.as_str(), v));
+        for (k, v) in locals.visible().into_iter().chain(module) {
             if matches!(v, Value::Closure(_) | Value::PatchRef { .. }) {
-                pool.push(k.as_str());
+                pool.push(k);
             }
         }
         for builtin in signatures::builtin_names() {
@@ -2278,12 +2347,7 @@ impl Evaluator {
             },
             Value::Pattern(p) => match field {
                 "span" => Ok(Value::ticks(p.span_ticks)),
-                "notes" => Ok(Value::list(
-                    p.notes
-                        .iter()
-                        .map(|n| n.to_record_in_key(self.unplaced_key()))
-                        .collect(),
-                )),
+                "notes" => Ok(self.note_records(&p)),
                 _ => {
                     // A part or track id followed by a kit pad name is a routing
                     // path (`sidechain: drums.kick`), even when a `part drums`
@@ -2391,11 +2455,7 @@ impl Evaluator {
         }
     }
 
-    fn eval_expr_inner(
-        &mut self,
-        expr: &Expr,
-        locals: &BTreeMap<String, Value>,
-    ) -> Result<Value, String> {
+    fn eval_expr_inner(&mut self, expr: &Expr, locals: &Scope) -> Result<Value, String> {
         match &expr.kind {
             ExprKind::Number { value, unit, .. } => Ok(Value::quantity(
                 normalize_unit_value(*value, *unit),
@@ -2426,10 +2486,10 @@ impl Evaluator {
             }
             ExprKind::Field { base, field } => {
                 // `synth.studio` without its call parentheses is not a value.
-                if let Some(dotted) = expr_dotted_name(expr)
+                if let Some(root) = expr_root_name(base)
+                    && !self.is_bound(root, locals)
+                    && let Some(dotted) = expr_dotted_name(expr)
                     && resolve_builtin_type_id(&dotted).is_some()
-                    && let Some(root) = dotted.split('.').next()
-                    && self.lookup_var(root, locals).is_none()
                     && !self.routing_symbols.contains(root)
                 {
                     let candidates = vec![format!("{dotted}()")];
@@ -2569,7 +2629,7 @@ impl Evaluator {
             }
             ExprKind::Lambda { params, body } => Ok(Value::closure(
                 params.clone(),
-                ClosureBody::Expr((**body).clone()),
+                ClosureBody::Expr(body.clone()),
                 locals.clone(),
                 self.current_module.clone(),
             )),
@@ -2749,14 +2809,14 @@ impl Evaluator {
     /// Evaluates a top-level `let` and checks its value against its type
     /// annotation.
     pub fn eval_let(&mut self, ld: &LetDecl) -> Result<Value, String> {
-        let value = self.eval_expr(&ld.value, &BTreeMap::new())?;
+        let value = self.eval_expr(&ld.value, &Scope::new())?;
         self.check_let_annotation(ld, &value)?;
         Ok(value)
     }
 
     /// `eval_let` with `module_key` as the current module.
     pub fn eval_let_in_module(&mut self, module_key: &str, ld: &LetDecl) -> Result<Value, String> {
-        let prev = std::mem::replace(&mut self.current_module, module_key.to_owned());
+        let prev = std::mem::replace(&mut self.current_module, module_key.into());
         let res = self.eval_let(ld);
         self.current_module = prev;
         res
@@ -2793,7 +2853,7 @@ impl Evaluator {
         &mut self,
         stmts: &[Stmt],
         tail: Option<&Expr>,
-        outer: &BTreeMap<String, Value>,
+        outer: &Scope,
     ) -> Result<Value, String> {
         if stmts.is_empty() {
             return if let Some(t) = tail {
@@ -2837,11 +2897,12 @@ impl Evaluator {
         &mut self,
         callee: Option<&str>,
         args: &[CallArg],
-        locals: &BTreeMap<String, Value>,
+        locals: &Scope,
     ) -> Result<(Vec<Value>, BTreeMap<String, Value>), String> {
-        let mut pos = Vec::new();
+        let mut pos = Vec::with_capacity(args.len());
         let mut named = BTreeMap::new();
         let mut spans = CallArgSpans::default();
+        spans.pos.reserve(args.len());
         for a in args {
             if let Some(n) = &a.name {
                 spans.named.insert(n.name.clone(), (a.span, a.value.span));
@@ -2876,7 +2937,7 @@ impl Evaluator {
         &mut self,
         callee: &Expr,
         args: &[CallArg],
-        locals: &BTreeMap<String, Value>,
+        locals: &Scope,
     ) -> Result<Value, String> {
         let builtin_modifier_first = std::mem::take(&mut self.builtin_modifier_first);
         // 1. Check dotted builtin/device constructor names (`sampler.sfz`, `sampler.zones`, `fx.limiter`, `amp.crunch`, etc.)
@@ -3278,9 +3339,11 @@ impl Evaluator {
                 self.eval_block(stmts, tail.as_deref(), &call_locals)
             }
         }?;
-        let returned = format!("{callee_name}(...)");
-        if let Some(kind) = annotation_mismatch(&returned, cl.return_ty.as_ref(), &result) {
-            return self.fail(kind);
+        if cl.return_ty.is_some() {
+            let returned = format!("{callee_name}(...)");
+            if let Some(kind) = annotation_mismatch(&returned, cl.return_ty.as_ref(), &result) {
+                return self.fail(kind);
+            }
         }
         Ok(result)
     }
@@ -3753,12 +3816,7 @@ impl Evaluator {
                     Ok(Value::Pattern(p_rc))
                 }
                 "span" => Ok(Value::ticks(p_rc.span_ticks)),
-                "notes" => Ok(Value::list(
-                    p_rc.notes
-                        .iter()
-                        .map(|n| n.to_record_in_key(self.unplaced_key()))
-                        .collect(),
-                )),
+                "notes" => Ok(self.note_records(&p_rc)),
                 "in_range" | "fold_octaves" => {
                     let Some(low) = pos
                         .first()
@@ -5671,7 +5729,9 @@ impl Evaluator {
                     .or_else(|| named.get("name"))
                     .and_then(Value::as_str)
                     .ok_or_else(|| "`section(name)` requires a section name string".to_owned())?;
-                let (spine, sec, start_bar) = self.resolve_section(name)?;
+                let (spine, index) = self.resolve_section(name)?;
+                let start_bar = spine.section_start_bars()[index];
+                let sec = &spine.sections[index];
                 return Ok(Self::section_to_record(spine, sec, start_bar));
             }
             "sections" => {
@@ -5708,8 +5768,7 @@ impl Evaluator {
                         );
                     }
                 };
-                let (_, sec, _) = self.resolve_section(sec_name)?;
-                let sec = sec.clone();
+                self.resolve_section(sec_name)?;
                 // `bar` is a whole bar number, `beat` a plain (possibly
                 // fractional) beat number within that bar.
                 let bar = self.modifier_value(
@@ -5743,7 +5802,10 @@ impl Evaluator {
                 };
                 // Whole bars come from the section's bar table, so they follow
                 // its meter changes; a fraction is of the bar it lands in.
+                let (spine, index) = self.resolve_section(sec_name)?;
+                let sec = &spine.sections[index];
                 let bars = sec.bars();
+                let section_end = sec.span.end.0;
                 let whole = (bar - 1.0).floor();
                 let (bar_start, bar_len) = match bars.get(whole.max(0.0) as usize) {
                     _ if whole < 0.0 => {
@@ -5768,8 +5830,10 @@ impl Evaluator {
                     + ((beat - 1.0) * CANONICAL_PPQ as f64).round() as i64;
                 // A position before the section or past its end is a wrong
                 // bar or beat, not a position in a neighbouring section.
-                if bar < 1.0 || beat < 1.0 || tick > sec.span.end.0 {
+                if bar < 1.0 || beat < 1.0 || tick > section_end {
                     let bars = bars.len() as u32;
+                    let (spine, index) = self.resolve_section(sec_name)?;
+                    let sec = &spine.sections[index];
                     let section = sec.id.clone();
                     return self.fail(EvalErrorKind::PositionOutsideSection {
                         section,
@@ -5801,7 +5865,8 @@ impl Evaluator {
                         );
                     }
                 };
-                let (_, sec, _) = self.resolve_section(sec_name)?;
+                let (spine, index) = self.resolve_section(sec_name)?;
+                let sec = &spine.sections[index];
                 let octave = named
                     .get("octave")
                     .or_else(|| pos.get(1))
@@ -5907,12 +5972,7 @@ impl Evaluator {
             }
             "notes" => {
                 if let Some(Value::Pattern(p)) = pos.first() {
-                    return Ok(Value::list(
-                        p.notes
-                            .iter()
-                            .map(|n| n.to_record_in_key(self.unplaced_key()))
-                            .collect(),
-                    ));
+                    return Ok(self.note_records(p));
                 }
                 return Ok(Value::list(Vec::new()));
             }
@@ -6145,7 +6205,7 @@ impl Evaluator {
             )));
         }
 
-        let candidates = self.function_candidates(name, &BTreeMap::new());
+        let candidates = self.function_candidates(name, &Scope::new());
         self.fail(EvalErrorKind::UnknownFunction {
             name: name.to_owned(),
             candidates,
@@ -6168,7 +6228,7 @@ impl Evaluator {
         let warning = Diagnostic {
             code: USER_WARNING_CODE.to_owned(),
             severity: DiagnosticSeverity::Warning,
-            file: self.entry_module.clone(),
+            file: self.entry_module.to_string(),
             span,
             message,
         };
@@ -7644,7 +7704,7 @@ impl Evaluator {
     pub fn eval_score_block(
         &mut self,
         score: &ScoreBlock,
-        locals: &BTreeMap<String, Value>,
+        locals: &Scope,
     ) -> Result<Value, String> {
         let mut frame = ScoreFrame::value();
         let mut pat = self.eval_score_block_framed(score, locals, &mut frame)?;
@@ -7658,7 +7718,7 @@ impl Evaluator {
     pub fn eval_score_block_framed(
         &mut self,
         score: &ScoreBlock,
-        locals: &BTreeMap<String, Value>,
+        locals: &Scope,
         frame: &mut ScoreFrame,
     ) -> Result<PatternVal, String> {
         let mut cursor: i64 = 0;
@@ -7851,7 +7911,7 @@ impl Evaluator {
                                                 pitch_source,
                                                 ..Default::default()
                                             },
-                                            source: Some(muz_types::SourceLocation {
+                                            source: Some(NoteSource {
                                                 file: self.current_module.clone(),
                                                 span: expr.span,
                                             }),
@@ -7968,14 +8028,14 @@ impl Evaluator {
     pub fn eval_drums_block(
         &mut self,
         drums: &DrumsBlock,
-        locals: &BTreeMap<String, Value>,
+        locals: &Scope,
     ) -> Result<PatternVal, String> {
         let mut frame = ScoreFrame::value();
         let mut pat = self.eval_drums_block_framed(drums, locals, &mut frame)?;
         let blocks = vec![(
             Rc::new(drums.clone()),
             self.current_module.clone(),
-            Rc::new(locals.clone()),
+            locals.clone(),
         )];
         pat.notation = NotationSource::drums(blocks, std::mem::take(&mut frame.bars), &pat);
         Ok(pat)
@@ -8135,7 +8195,7 @@ impl Evaluator {
     pub fn eval_drums_block_framed(
         &mut self,
         drums: &DrumsBlock,
-        locals: &BTreeMap<String, Value>,
+        locals: &Scope,
         frame: &mut ScoreFrame,
     ) -> Result<PatternVal, String> {
         let mut cursor: i64 = 0;
@@ -8228,7 +8288,7 @@ impl Evaluator {
                                 }
                                 PatternNote {
                                     calls: Default::default(),
-                                    source: Some(muz_types::SourceLocation {
+                                    source: Some(NoteSource {
                                         file: file.clone(),
                                         span,
                                     }),
@@ -8293,7 +8353,7 @@ impl Evaluator {
         &mut self,
         anns: &[NoteAnnotation],
         mut level: f32,
-        locals: &BTreeMap<String, Value>,
+        locals: &Scope,
         frame: &mut ScoreFrame,
     ) -> Result<(f32, bool), String> {
         let mut flam = false;
@@ -8374,7 +8434,7 @@ impl Evaluator {
         &mut self,
         anns: &[NoteAnnotation],
         default_vel: f32,
-        locals: &BTreeMap<String, Value>,
+        locals: &Scope,
         frame: &mut ScoreFrame,
     ) -> Result<EvalNoteAnn, String> {
         let mut out = EvalNoteAnn {
@@ -8399,7 +8459,7 @@ impl Evaluator {
         &mut self,
         out: &mut EvalNoteAnn,
         anns: &[NoteAnnotation],
-        locals: &BTreeMap<String, Value>,
+        locals: &Scope,
         frame: &mut ScoreFrame,
     ) -> Result<(), String> {
         let wrong = |annotation: &'static str, expected: &'static str, found: &'static str| {
@@ -8632,7 +8692,7 @@ impl Evaluator {
     fn annotation_arg(
         &mut self,
         expr: &Expr,
-        locals: &BTreeMap<String, Value>,
+        locals: &Scope,
         frame: &mut ScoreFrame,
     ) -> Result<Option<Value>, String> {
         match self.eval_expr(expr, locals) {
@@ -8661,9 +8721,9 @@ impl Evaluator {
             _ => EvalError {
                 kind: EvalErrorKind::Other,
                 message,
-                file: self.current_module.clone(),
+                file: self.current_module.to_string(),
                 span: Some(span),
-                entry_file: self.current_module.clone(),
+                entry_file: self.current_module.to_string(),
                 entry_span: Some(span),
             },
         };
@@ -8702,7 +8762,7 @@ impl Evaluator {
         let note =
             |pitch: PitchSpec, at: i64, dur: i64, vg: u64, ann: &EvalNoteAnn, span| PatternNote {
                 calls: Default::default(),
-                source: Some(muz_types::SourceLocation {
+                source: Some(NoteSource {
                     file: file.clone(),
                     span,
                 }),

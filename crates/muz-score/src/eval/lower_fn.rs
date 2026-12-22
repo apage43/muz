@@ -9,7 +9,7 @@
 //! the conditions under which that branch is taken.
 
 use super::errors::EvalErrorKind;
-use super::{ClosureBody, ClosureVal, DimHint, Evaluator, Value, annotation_mismatch};
+use super::{ClosureBody, ClosureVal, DimHint, Evaluator, Scope, Value, annotation_mismatch};
 use crate::perform_fn::{
     FnBinary, FnFault, FnNode, FnReason, FnUnary, MAX_PERFORM_NODES, MAX_PERFORM_RADIUS, NoteField,
     PerformFn, PerformFnError,
@@ -170,13 +170,14 @@ fn effectful_call(body: &ClosureBody) -> Option<String> {
     }
 }
 
-fn concrete(env: &Env) -> BTreeMap<String, Value> {
-    env.iter()
-        .filter_map(|(k, s)| match s {
-            Sym::Val(v) => Some((k.clone(), v.clone())),
-            _ => None,
-        })
-        .collect()
+fn concrete(env: &Env) -> Scope {
+    let mut scope = Scope::new();
+    for (name, sym) in env {
+        if let Sym::Val(v) = sym {
+            scope.insert(name.clone(), v.clone());
+        }
+    }
+    scope
 }
 
 /// What a field of a note record reads.
@@ -1027,7 +1028,7 @@ impl Lowering {
                 }
                 let bound = match env.get(name) {
                     Some(Sym::Val(v)) => Some(v.clone()),
-                    _ => ev.lookup_var(name, &BTreeMap::new()),
+                    _ => ev.lookup_var(name, &Scope::new()),
                 };
                 (name.clone(), bound)
             }
@@ -1178,11 +1179,12 @@ impl Lowering {
     ) -> Result<Sym, String> {
         let mut env: Env = cl
             .captured
-            .iter()
-            .map(|(k, v)| (k.clone(), Sym::Val(v.clone())))
+            .visible()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), Sym::Val(v.clone())))
             .collect();
         pos.reverse();
-        for p in &cl.params {
+        for p in cl.params.iter() {
             let v = match named.remove(&p.name.name) {
                 Some(v) => v,
                 None => match pos.pop() {
@@ -1690,8 +1692,9 @@ impl Evaluator {
         }
         let mut env: Env = function
             .captured
-            .iter()
-            .map(|(k, v)| (k.clone(), Sym::Val(v.clone())))
+            .visible()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), Sym::Val(v.clone())))
             .collect();
         for (p, sym) in params.iter().zip([Sym::Note(0), Sym::Index(0), Sym::Notes]) {
             env.insert(p.name.name.clone(), sym);

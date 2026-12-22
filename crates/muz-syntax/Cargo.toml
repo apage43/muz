@@ -7,5 +7,5 @@ publish.workspace = true
 
 [dependencies]
 muz-types = { workspace = true }
-serde = { workspace = true, features = ["std"] }
+serde = { workspace = true, features = ["std", "rc"] }
 serde_json = { workspace = true }

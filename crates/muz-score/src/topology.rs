@@ -6,7 +6,7 @@
 use crate::binding::BindIssue;
 use crate::compiler::{SiblingIndex, VocalSynthOptions, bar_window};
 use crate::eval::{
-    CurveInterp, DeviceVal, DimHint, Evaluator, KitPadSourceVal, KitPadVal, Value,
+    CurveInterp, DeviceVal, DimHint, Evaluator, KitPadSourceVal, KitPadVal, Scope, Value,
     resolve_param_idx,
 };
 use crate::perf_meta::PartPerformanceData;
@@ -1029,7 +1029,7 @@ pub(crate) fn build_session_topology(
                 match &auto.body {
                     AutomateBody::Ramp { from, to, .. } => {
                         for expr in [from, to] {
-                            match eval.eval_in_module(mk, expr, &BTreeMap::new()) {
+                            match eval.eval_in_module(mk, expr, &Scope::new()) {
                                 Ok(Value::Num { value, .. }) if value.is_finite() => {}
                                 Ok(Value::Num { .. }) => {
                                     diagnostics.push(automation_diagnostic(
@@ -1062,7 +1062,7 @@ pub(crate) fn build_session_topology(
                         }
                     }
                     AutomateBody::Curve(curve_expr) => {
-                        match eval.eval_in_module(mk, curve_expr, &BTreeMap::new()) {
+                        match eval.eval_in_module(mk, curve_expr, &Scope::new()) {
                             Ok(Value::Curve(c)) if !c.points.is_empty() => {
                                 if c.points.windows(2).any(|w| w[1].0 < w[0].0) {
                                     diagnostics.push(automation_diagnostic(
@@ -1274,7 +1274,7 @@ pub(crate) fn build_session_topology(
                 // An endpoint that fails to evaluate, or is not a number, is an
                 // error: a ramp never falls back to a default level.
                 let mut eval_endpoint = |expr: &Expr, eval: &mut Evaluator| -> Option<f32> {
-                    let kind = match eval.eval_in_module(mk, expr, &BTreeMap::new()) {
+                    let kind = match eval.eval_in_module(mk, expr, &Scope::new()) {
                         // Read in the parameter's unit, like a device argument.
                         Ok(v @ (Value::Num { .. } | Value::Str(_) | Value::Bool(_))) => {
                             match eval.automation_value(&dev.spec, param, param_name, alias, &v) {
@@ -1338,7 +1338,7 @@ pub(crate) fn build_session_topology(
                 // curve without points and one that goes back in time are
                 // errors: none of them may leave the parameter silently
                 // unautomated or at zero.
-                let c = match eval.eval_in_module(mk, curve_expr, &BTreeMap::new()) {
+                let c = match eval.eval_in_module(mk, curve_expr, &Scope::new()) {
                     Ok(Value::Curve(c)) if !c.points.is_empty() => c,
                     Ok(Value::Curve(_)) => {
                         diagnostics.push(automation_diagnostic(
@@ -1469,7 +1469,7 @@ pub(crate) fn build_session_topology(
     if !mute_decls.is_empty() {
         let mut windows_by_target: BTreeMap<String, Vec<MuteWindow>> = BTreeMap::new();
         for (mk, md) in mute_decls {
-            let win_val = match eval.eval_in_module(mk, &md.window, &BTreeMap::new()) {
+            let win_val = match eval.eval_in_module(mk, &md.window, &Scope::new()) {
                 Ok(v) => v,
                 Err(msg) => {
                     diagnostics.push(Diagnostic {
@@ -2088,7 +2088,7 @@ fn eval_device_value(
     eval: &mut Evaluator,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> DeviceVal {
-    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
+    match eval.eval_in_module(mod_key, expr, &Scope::new()) {
         Ok(Value::Device(d)) => Rc::unwrap_or_clone(d),
         Ok(Value::PatchRef { name, compiled, .. }) => {
             DeviceVal::from_compiled_patch(name, Rc::unwrap_or_clone(compiled))
@@ -2147,7 +2147,7 @@ fn eval_or_report(
     eval: &mut Evaluator,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<Value> {
-    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
+    match eval.eval_in_module(mod_key, expr, &Scope::new()) {
         Ok(v) => Some(v),
         Err(msg) => {
             diagnostics.push(eval.error_diagnostic(DiagCode::E0302, mod_key, expr.span, msg));
@@ -2166,7 +2166,7 @@ fn eval_fader_db(
     let Some(expr) = expr else {
         return 0.0;
     };
-    let (code, message) = match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
+    let (code, message) = match eval.eval_in_module(mod_key, expr, &Scope::new()) {
         Ok(Value::Num {
             value,
             dim: DimHint::Db | DimHint::None,
@@ -2204,7 +2204,7 @@ fn eval_fader_pan(
         return 0.0;
     };
     let pan = eval
-        .eval_in_module(mod_key, expr, &BTreeMap::new())
+        .eval_in_module(mod_key, expr, &Scope::new())
         .and_then(|v| eval.pan_value(owner, "pan", &v));
     match pan {
         Ok(pan) => pan,
@@ -2222,7 +2222,7 @@ fn eval_fx_chain_values(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<DeviceVal> {
     let mut out = Vec::new();
-    match eval.eval_in_module(mod_key, expr, &BTreeMap::new()) {
+    match eval.eval_in_module(mod_key, expr, &Scope::new()) {
         Ok(v) => {
             collect_fx_values(v, &mut out);
             for dev in &out {
