@@ -137,7 +137,6 @@ fn lyric_bars_after_a_pickup_are_the_bars_the_music_is_written_in() {
         format!("{place} = {bars} {words}\n"),
         format!("let tune = {bars}\n{place} = tune.transpose(2) {words}\n"),
         format!("let tune = {bars}\n{place} = seq([tune]) {words}\n"),
-        format!("let tune = {bars}\n{place} = tune.slice(0beats, 8beats) {words}\n"),
     ] {
         assert_eq!(sung("i:2 c:2", &body), written, "{body}");
     }
@@ -150,13 +149,16 @@ fn lyric_bars_after_a_pickup_are_the_bars_the_music_is_written_in() {
         ),
         "oh@7 la@8 li@10 home@12"
     );
+    // A slice is a span in beats, also over the whole score.
+    let form = "lyrics \"oh | la li home\"";
+    let slice = format!("let tune = {bars}\n{place} = tune.slice(0beats, 8beats) {form}\n");
+    assert_eq!(sung("i:2 c:2", &slice), written);
     // A stack keeps the bars its scores share.
     let stack = |low: &str, words: &str| {
         let body = format!("let tune = {bars}\n{place} = stack([tune, {low}]) {words}\n");
         sung("i:2 c:2", &body)
     };
     assert_eq!(stack("tune.transpose(4)", words), written);
-    let form = "lyrics \"oh | la li home\"";
     assert_eq!(stack("score { | r:w | }", form), written);
     // One tune, with and without a pickup.
     let body = format!(

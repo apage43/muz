@@ -3614,19 +3614,14 @@ impl Evaluator {
                         .cloned()
                         .filter_map(|g| shift_gesture_in_slice(g, start, end))
                         .collect();
-                    let mut out = PatternVal {
+                    Ok(Value::pattern(PatternVal {
                         notes,
                         span_ticks: len,
                         gestures,
                         modifiers: p_rc.modifiers.clone(),
                         scopes: p_rc.scopes.clone(),
                         notation: Default::default(),
-                    };
-                    // The whole of a score is still in its bars.
-                    if start == 0 && p_rc.notation.intact(&out).is_some() {
-                        out.notation = p_rc.notation.clone();
-                    }
-                    Ok(Value::pattern(out))
+                    }))
                 }
                 "lane" => self.lane_method(p_rc, &pos, &named),
                 "shift" | "at" => {

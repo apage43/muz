@@ -384,3 +384,49 @@ fn std_selftest_passes_all_assertions() {
         assert!(chk.passed, "std/selftest.mz assertion failed: {chk:?}");
     }
 }
+
+/// `ostinato`, `polyrhythm` and `canon` count in beats, so a motif written in 4/4 keeps its
+/// spacing in a 5/4 section instead of taking that section's bars.
+#[test]
+fn pattern_helpers_count_beats_in_another_meter() {
+    let onsets = |pattern: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let piece = dir.path().join("piece.mz");
+        let src = format!(
+            "piece helpers\nuse \"std/patterns.mz\" as pat\ntempo 120bpm\n\
+             meter 4/4, d#1: 5/4\nform a:3 d:4 e:4 g:2\n\
+             let four = score {{ | c5:q d5 e5 f5 | }}\n\
+             part p in d : Poly = {pattern}\n\
+             track t = p -> synth.studio() -> master\n"
+        );
+        std::fs::write(&piece, src).unwrap();
+        let ws = muz_score::compile_target(&piece).unwrap_or_else(|e| panic!("{pattern}: {e:#?}"));
+        assert!(ws.warnings.is_empty(), "{pattern}: {:#?}", ws.warnings);
+        let events = ws.parts["p"].score.events.iter();
+        let mut at: Vec<i64> = events
+            .flat_map(|muz_score::ScoreEvent::Voicing { at, tones, .. }| {
+                vec![at.0 / 960_000 - 12; tones.len()]
+            })
+            .collect();
+        at.sort_unstable();
+        at
+    };
+    let quarters: Vec<i64> = (0..20).collect();
+    let mut two = quarters.repeat(2);
+    two.sort_unstable();
+    assert_eq!(onsets("pat.ostinato(four, 20beats)"), quarters);
+    // The span may also be all of the motif.
+    let whole = "pat.ostinato(seq([four, four, four, four, four]), 20beats)";
+    assert_eq!(onsets(whole), quarters);
+    assert_eq!(
+        onsets("pat.polyrhythm([four, four.transpose(7)], 20beats)"),
+        two
+    );
+    let five = "seq([four, four, four, four, four])";
+    assert_eq!(
+        onsets(&format!(
+            "pat.canon({five}, delay = 0beats, interval_st = 7)"
+        )),
+        two
+    );
+}

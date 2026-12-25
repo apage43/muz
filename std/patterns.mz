@@ -62,9 +62,10 @@ fn euclidean(pulses, steps, pitch = 60, step = 0.25beats, rotation = 0, vel = 0.
 fn polyrhythm(patterns, total_span) = stack(map(patterns, fn(p) => ostinato(p, total_span)))
 
 // Strict or transposed canon: layers `voices` entries of `subject`, each delayed by
-// `delay` beats and transposed by `interval_st` semitones per voice.
+// `delay` beats and transposed by `interval_st` semitones per voice. The `rest` keeps the
+// voices in beats in every meter: a stack of scores alone takes the meter of its place.
 fn canon(subject, delay = 4beats, voices = 2, interval_st = 0) {
-  stack(map(range(voices), fn(i) => subject.transpose(i * interval_st).shift(i * delay)))
+  stack(concat([rest(0beats)], map(range(voices), fn(i) => subject.transpose(i * interval_st).shift(i * delay))))
 }
 
 // Retrograde: reverses note onset order within the pattern's span while preserving
