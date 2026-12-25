@@ -1368,6 +1368,61 @@ fn drive_normalizes_full_scale_and_compensates_oversampling_latency() {
     close(y[0][0], 1.2_f32.tanh() / 4_f32.tanh(), 1e-7);
 }
 
+/// Level in dB, mean and second-harmonic amplitude of a 220 Hz sine of peak
+/// `amplitude` after `fx.drive` at 24 dB.
+fn driven(mode: f32, asymmetry: f32, amplitude: f32) -> [f32; 3] {
+    let rate = 48_000;
+    let mut d = instance("fx.drive");
+    let drive = 10f32.powf(24. / 20.);
+    parameters(&mut d, &[(0, drive), (1, mode), (3, asymmetry), (6, 4.)]);
+    let mut k = instantiate_kernel(&d, rate).unwrap();
+    // The second half is whole periods, long after the DC blocker settled.
+    let n = rate as usize;
+    let phase = |i: usize| (i * 220 % n) as f32 / n as f32 * TAU;
+    let x: Vec<f32> = (0..2 * n).map(|i| amplitude * phase(i % n).sin()).collect();
+    let [y, _] = render(&mut *k, 0, &[x.clone(), x], &[]);
+    let y = &y[n..];
+    let mean =
+        |f: &dyn Fn(usize) -> f32| (0..n).map(|i| f64::from(f(i))).sum::<f64>() as f32 / n as f32;
+    let (re, im) = (
+        mean(&|i| y[i] * (2. * phase(i)).cos()),
+        mean(&|i| y[i] * (2. * phase(i)).sin()),
+    );
+    [
+        10. * mean(&|i| y[i] * y[i]).max(1e-30).log10(),
+        mean(&|i| y[i]),
+        2. * re.hypot(im),
+    ]
+}
+
+#[test]
+fn drive_asymmetry_adds_even_harmonics_and_keeps_quiet_signal() {
+    for mode in [0., 1., 2., 3., 4.] {
+        for amplitude in [0.5, 0.1, 0.03, 0.001] {
+            let [even, ..] = driven(mode, 0., amplitude);
+            for asymmetry in [-1., -0.25, 0.2, 0.25, 1.] {
+                let what = format!("mode {mode}, asymmetry {asymmetry}, amplitude {amplitude}");
+                let [level, dc, second] = driven(mode, asymmetry, amplitude);
+                assert!(dc.abs() < 1e-4, "{what}: mean {dc}");
+                if amplitude == 0.5 {
+                    assert!(second > 0.02, "{what}: second harmonic {second}");
+                    continue;
+                }
+                // The rectifier's symmetric level counts the mean that an
+                // asymmetric one blocks.
+                let loss = if asymmetry.abs() == 1. {
+                    18.
+                } else if mode == 4. {
+                    9.
+                } else {
+                    4.5
+                };
+                assert!(level > even - loss, "{what}: {even} dB became {level} dB");
+            }
+        }
+    }
+}
+
 #[test]
 fn legacy_saw_and_square_use_polyblep_at_the_wrap() {
     use PatchOp::*;

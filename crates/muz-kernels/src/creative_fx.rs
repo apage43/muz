@@ -634,7 +634,7 @@ impl Default for Drive {
 payload!(Drive, up, down, dry, tone, dc_in, dc_out);
 effect!(
     Drive,
-    0x44525633,
+    0x44525634,
     s,
     _rate,
     {
@@ -723,7 +723,9 @@ impl Drive {
     fn sample(&mut self, p: &[f32], rate: f32, x: [f32; 2]) -> [f32; 2] {
         let mode = p[fx_drive::MODE].round() as u32;
         let drive = p[fx_drive::DRIVE].clamp(0., 64.);
-        let bias = p[fx_drive::ASYMMETRY].clamp(-1., 1.) * drive;
+        // A place on the curve, not a share of the drive: the curves are
+        // steep up to 1, and a bias further out would swallow quiet signal.
+        let bias = p[fx_drive::ASYMMETRY].clamp(-1., 1.);
         let controls = [
             drive,
             p[fx_drive::MODE],
