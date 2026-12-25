@@ -1138,14 +1138,20 @@ impl StepContext<'_> {
             Exp2(x) => at(x).clamp(-100., 100.).exp2(),
             Log2(x) => at(x).max(1e-20).log2(),
             Sqrt(x) => non_negative(at(x)).sqrt(),
-            ZoneReader { channel, speed, .. } => {
+            ZoneReader {
+                first_zone,
+                zone_count,
+                channel,
+                speed,
+                ..
+            } => {
                 let state = &mut nodes[plan.slots[i]];
                 if state.data[1] == 0. {
-                    state.data[1] = assets
-                        .zones
+                    let first = first_zone as usize;
+                    state.data[1] = assets.zones[first..first + zone_count as usize]
                         .iter()
                         .position(|z| z.matches(c.pitch, vel))
-                        .map_or(-1., |j| (j + 1) as f32);
+                        .map_or(-1., |j| (first + j + 1) as f32);
                 }
                 assets
                     .zones

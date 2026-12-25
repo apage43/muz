@@ -604,11 +604,15 @@ fn zone_reader_selects_and_interpolates_stereo_and_resumes_one_shot() {
                 Const(0.5),
                 ZoneReader {
                     state_slot: 0,
+                    first_zone: 0,
+                    zone_count: 1,
                     channel: 1,
                     speed: 0,
                 },
                 ZoneReader {
                     state_slot: 1,
+                    first_zone: 0,
+                    zone_count: 1,
                     channel: 2,
                     speed: 0,
                 },

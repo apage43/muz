@@ -1496,8 +1496,12 @@ mod schema {
         Exp2(u16),
         Log2(u16),
         Sqrt(u16),
+        /// Plays the first of `sample_zones[first_zone..first_zone + zone_count]` that
+        /// covers the note, or nothing when none does.
         ZoneReader {
             state_slot: u16,
+            first_zone: u32,
+            zone_count: u32,
             channel: u8,
             speed: u16,
         },

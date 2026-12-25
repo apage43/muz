@@ -859,6 +859,8 @@ fn cases(dir: &Path) -> Vec<Case> {
             let state_slot = b.slot(1);
             b.op(ZoneReader {
                 state_slot,
+                first_zone: 0,
+                zone_count: 1,
                 channel,
                 speed,
             })

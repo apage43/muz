@@ -234,16 +234,22 @@ fn W_patch_every_zone_option_reads_natively() {
                 PatchOp::Const(speed),
                 PatchOp::ZoneReader {
                     state_slot: 0,
+                    first_zone: 0,
+                    zone_count: 5,
                     channel: 0,
                     speed: 0,
                 },
                 PatchOp::ZoneReader {
                     state_slot: 4,
+                    first_zone: 0,
+                    zone_count: 5,
                     channel: 1,
                     speed: 0,
                 },
                 PatchOp::ZoneReader {
                     state_slot: 8,
+                    first_zone: 0,
+                    zone_count: 5,
                     channel: 2,
                     speed: 0,
                 },
@@ -259,8 +265,8 @@ fn W_patch_every_zone_option_reads_natively() {
     }
 }
 
-/// Readers at one speed share a position in native code, whatever their channels and zone
-/// lists; readers at other speeds keep their own. The interpreter moves each one itself.
+/// Readers of one zone list at one speed share a position in native code, whatever their
+/// channels; other readers keep their own. The interpreter moves each one itself.
 #[test]
 fn W_patch_readers_at_several_speeds_read_natively() {
     let dir = tempfile::tempdir().unwrap();
@@ -284,4 +290,122 @@ fn W_patch_readers_at_several_speeds_read_natively() {
         assert!(a.diagnostics.is_empty(), "{:#?}", a.diagnostics);
         same("several speeds", &a.patches["v"].program);
     }
+}
+
+/// Four one-second sines: 440 Hz, 1 kHz, 1.7 kHz and 2.6 kHz.
+const TONES: [f64; 4] = [440., 1000., 1700., 2600.];
+fn tones(dir: &Path) -> Vec<String> {
+    TONES
+        .iter()
+        .map(|hz| {
+            let path = dir.join(format!("{hz}.wav"));
+            let wave = |i| (std::f64::consts::TAU * hz * f64::from(i) / f64::from(RATE)).sin();
+            let x: Vec<f32> = (0..RATE as i32).map(|i| wave(i) as f32 * 0.25).collect();
+            write_wav_stereo(&path, RATE, &x, &x).unwrap();
+            path.to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
+fn program(body: &str) -> PatchProgram {
+    let src = format!("patch v() : Instrument {{\n{body}\n}}\n");
+    let a = QueryDb::check_source_once("v.mz", &src);
+    assert!(a.diagnostics.is_empty(), "{body}\n{:#?}", a.diagnostics);
+    a.patches["v"].program.clone()
+}
+
+/// The left channel of the notes, each stealing the one voice from the note before it.
+/// Both backends must agree.
+fn steal(p: &PatchProgram, notes: &[(f64, f32)]) -> Vec<Vec<f32>> {
+    let mut interpreted = VoicePatchKernel::new(NodeId(1), RATE, p.clone()).unwrap();
+    let mut compiled = PatchJitKernel::new(NodeId(1), RATE, p.clone()).unwrap();
+    let mut played = vec![];
+    for (i, &(pitch, velocity)) in notes.iter().enumerate() {
+        let on = [note_on(0, 0, i as u64, pitch, velocity)];
+        let a = render(&mut interpreted, i * 4800, 4800, &on);
+        assert_eq!(a, render(&mut compiled, i * 4800, 4800, &on), "note {i}");
+        played.push(a[..4800].iter().map(|&x| f32::from_bits(x)).collect());
+    }
+    played
+}
+
+/// Which of `TONES` sound in `x`, each at the level it was recorded.
+fn heard(x: &[f32]) -> [bool; 4] {
+    TONES.map(|hz| {
+        let (mut re, mut im) = (0., 0.);
+        for (i, &x) in x.iter().enumerate() {
+            let (sin, cos) = (std::f64::consts::TAU * hz * i as f64 / f64::from(RATE)).sin_cos();
+            re += f64::from(x) * cos;
+            im += f64::from(x) * sin;
+        }
+        let level = 2. * f64::hypot(re, im) / x.len() as f64;
+        assert!(
+            level < 0.002 || (level - 0.25).abs() < 0.002,
+            "{hz} Hz at {level}"
+        );
+        level > 0.1
+    })
+}
+
+/// Layers whose zones cover the same notes each play their own file, with velocity splits,
+/// whatever the order and channels of their readers.
+#[test]
+fn W_patch_layers_play_their_own_zones() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = tones(dir.path());
+    let lists = format!(
+        "  let a = [{{ path: \"{}\", root_midi: 60, hivel: 89 }}, {{ path: \"{}\", root_midi: 60 }}]\n  \
+         let b = [{{ path: \"{}\", root_midi: 60, hivel: 63 }}, {{ path: \"{}\", root_midi: 60 }}]\n",
+        f[0], f[1], f[2], f[3],
+    );
+    let notes = [(60., 0.3), (60., 0.6), (60., 0.9), (60., 0.3)];
+    let expected = [
+        [true, false, true, false],
+        [true, false, false, true],
+        [false, true, false, true],
+        [true, false, true, false],
+    ];
+    for readers in [
+        "zone_reader(a) + zone_reader(b)",
+        "zone_reader(b, 1) + zone_reader(a, 1)",
+        "(zone_reader(a, 1) + zone_reader(a, 2) + zone_reader(b, 1) + zone_reader(b, 2)) * 0.5",
+        "sum(map(range(2), fn(i) => zone_reader(a) + zone_reader(b))) * 0.5",
+    ] {
+        let p = program(&format!("{lists}  out {readers}"));
+        assert_eq!(p.sample_zones.len(), 4, "{readers}");
+        let played = steal(&p, &notes);
+        assert_eq!(
+            played.iter().map(|x| heard(x)).collect::<Vec<_>>(),
+            expected,
+            "{readers}"
+        );
+        same(readers, &p);
+    }
+}
+
+/// A reader is silent on a note that its own list does not cover, so lists that split the
+/// keyboard sound as one list does: exactly the reader that covers the note.
+#[test]
+fn W_patch_readers_of_split_lists_are_silent_outside_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = tones(dir.path());
+    let low = format!("{{ path: \"{}\", root_midi: 48, hikey: 59 }}", f[0]);
+    let high = format!(
+        "{{ path: \"{}\", root_midi: 72, lokey: 60, hikey: 90 }}",
+        f[1]
+    );
+    let notes = [(48., 0.5), (72., 0.8), (50.3, 1.), (90., 0.2), (100., 0.7)];
+    let split = steal(
+        &program(&format!(
+            "  let a = [{low}]\n  let b = [{high}]\n  out zone_reader(a) + zone_reader(b)"
+        )),
+        &notes,
+    );
+    let one = steal(
+        &program(&format!("  let z = [{low}, {high}]\n  out zone_reader(z)")),
+        &notes,
+    );
+    assert_eq!(split, one);
+    assert!(one[3].iter().any(|&x| x != 0.));
+    assert!(one[4].iter().all(|&x| x == 0.));
 }

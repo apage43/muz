@@ -304,13 +304,17 @@ pub(crate) fn footprint(op: &PatchOp, p: &PatchProgram) -> Footprint {
             .node(true),
         ZoneReader {
             state_slot,
+            first_zone,
+            zone_count,
             speed,
             channel,
         } => Footprint::reads(&[speed])
             .state(state_slot, 1)
             .node(true)
             .per_sample()
-            .when(channel <= 2),
+            .when(
+                channel <= 2 && first_zone as usize + zone_count as usize <= p.sample_zones.len(),
+            ),
         WaveguideString {
             delay_slot,
             excite,

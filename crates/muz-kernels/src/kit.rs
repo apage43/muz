@@ -51,11 +51,15 @@ impl KitKernel {
                                     Const(1.),
                                     ZoneReader {
                                         state_slot: 0,
+                                        first_zone: 0,
+                                        zone_count: 1,
                                         channel: 1,
                                         speed: 0,
                                     },
                                     ZoneReader {
                                         state_slot: 1,
+                                        first_zone: 0,
+                                        zone_count: 1,
                                         channel: 2,
                                         speed: 0,
                                     },

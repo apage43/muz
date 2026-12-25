@@ -31,6 +31,7 @@ use muz_types::{PatchOp, PatchProgram};
 use std::{
     f32::consts::{PI, TAU},
     mem::{offset_of, size_of},
+    ops::Range,
     sync::{Arc, Mutex},
 };
 
@@ -551,23 +552,31 @@ impl Backend for Native {
     }
 }
 
-/// For the first sample reader at each speed, the later readers at that speed, each with
-/// its channel. Every reader picks its zone from all the program's zones by the note, so
-/// at one speed the zone and position agree on every sample.
+/// For the first sample reader of each zone list at each speed, the later readers of that
+/// list at that speed, each with its channel. A reader picks its zone from its list by the
+/// note, so the zone and position of these readers agree on every sample.
 pub(crate) fn shared_positions(p: &PatchProgram) -> Vec<Vec<(usize, u8)>> {
     let same = |a: u16, b: u16| {
         let op = |r: u16| &p.ops[usize::from(r)];
         a == b || matches!((op(a), op(b)), (PatchOp::Const(x), PatchOp::Const(y)) if x == y)
     };
     let mut sharing = vec![Vec::new(); p.ops.len()];
-    let mut leaders: Vec<(usize, u16)> = Vec::new();
+    let mut leaders: Vec<(usize, [u32; 2], u16)> = Vec::new();
     for (i, op) in p.ops.iter().enumerate() {
-        let PatchOp::ZoneReader { channel, speed, .. } = *op else {
+        let PatchOp::ZoneReader {
+            first_zone,
+            zone_count,
+            channel,
+            speed,
+            ..
+        } = *op
+        else {
             continue;
         };
-        match leaders.iter().find(|l| same(l.1, speed)) {
-            Some(&(leader, _)) => sharing[leader].push((i, channel)),
-            None => leaders.push((i, speed)),
+        let list = [first_zone, zone_count];
+        match leaders.iter().find(|l| l.1 == list && same(l.2, speed)) {
+            Some(&(leader, ..)) => sharing[leader].push((i, channel)),
+            None => leaders.push((i, list, speed)),
         }
     }
     sharing
@@ -1859,7 +1868,7 @@ impl Gen<'_> {
     // `ZoneReader` in the interpreter: the zone is chosen on the voice's first
     // sample, then read with linear interpolation by `Zone::read`. Readers that share
     // this one's position get their values and state here.
-    fn zone_reader(&mut self, i: usize, channel: u8, speed: Value) -> Value {
+    fn zone_reader(&mut self, i: usize, list: Range<usize>, channel: u8, speed: Value) -> Value {
         if let Some(value) = self.shared[i] {
             return value;
         }
@@ -1883,9 +1892,10 @@ impl Gen<'_> {
         let key = self.round_to_u8(self.pitch);
         let vel = self.scale(127., self.velocity);
         let vel = self.round_to_u8(vel);
-        let ranges: Vec<[u8; 4]> = self.assets.zones.iter().map(|z| z.ranges).collect();
+        let assets = self.assets;
         let mut x = self.k(-1.);
-        for (j, [lokey, hikey, lovel, hivel]) in ranges.into_iter().enumerate().rev() {
+        for j in list.rev() {
+            let [lokey, hikey, lovel, hivel] = assets.zones[j].ranges;
             let keys = self.within(key, lokey, hikey);
             let vels = self.within(vel, lovel, hivel);
             let hit = self.b.ins().band(keys, vels);
@@ -2523,7 +2533,16 @@ impl Gen<'_> {
                 self.store_state(state_slot, 0, next);
                 self.wavetable(i, usize::from(table_idx), u, dt, at(position))
             }
-            ZoneReader { channel, speed, .. } => self.zone_reader(i, channel, at(speed)),
+            ZoneReader {
+                first_zone,
+                zone_count,
+                channel,
+                speed,
+                ..
+            } => {
+                let first = first_zone as usize;
+                self.zone_reader(i, first..first + zone_count as usize, channel, at(speed))
+            }
         }
     }
 }

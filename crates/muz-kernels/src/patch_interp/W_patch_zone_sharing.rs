@@ -1,12 +1,14 @@
 //! What a patch's sample readers share: one decode of each file, and one position for
-//! readers at the same speed.
+//! readers of the same zone list at the same speed.
 
 use super::*;
 use crate::patch_jit::shared_positions;
 
-fn reader(channel: u8, speed: u16) -> PatchOp {
+fn reader(first_zone: u32, channel: u8, speed: u16) -> PatchOp {
     PatchOp::ZoneReader {
         state_slot: 0,
+        first_zone,
+        zone_count: 1,
         channel,
         speed,
     }
@@ -38,23 +40,26 @@ fn W_patch_zones_of_one_file_share_its_frames() {
 }
 
 #[test]
-fn W_patch_readers_share_a_position_only_at_one_speed() {
+fn W_patch_readers_share_a_position_only_in_one_list_at_one_speed() {
     let p = PatchProgram {
         ops: vec![
             PatchOp::Const(1.),
             PatchOp::Const(1.),
             PatchOp::Const(0.5),
             PatchOp::NoteVelocity,
-            reader(1, 0),
-            reader(2, 1), // Another constant of the same value.
-            reader(2, 2), // Another speed.
-            reader(0, 3), // A signal,
-            reader(1, 3), // and the same signal.
+            reader(0, 1, 0),
+            reader(0, 2, 1), // Another constant of the same value.
+            reader(0, 2, 2), // Another speed.
+            reader(0, 0, 3), // A signal,
+            reader(0, 1, 3), // and the same signal.
+            reader(1, 2, 0), // Another list,
+            reader(1, 1, 1), // and the same list.
         ],
         ..PatchProgram::default()
     };
     let shared = shared_positions(&p);
     assert_eq!(shared[4], [(5, 2)]);
     assert_eq!(shared[7], [(8, 1)]);
-    assert_eq!(shared.iter().flatten().count(), 2);
+    assert_eq!(shared[9], [(10, 1)]);
+    assert_eq!(shared.iter().flatten().count(), 3);
 }

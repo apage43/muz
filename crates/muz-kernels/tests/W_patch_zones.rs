@@ -47,6 +47,8 @@ fn patch(zones: Vec<SampleZoneSpec>) -> DeviceInstanceSpec {
             PatchOp::Const(1.),
             PatchOp::ZoneReader {
                 state_slot: 0,
+                first_zone: 0,
+                zone_count: zones.len() as u32,
                 channel: 0,
                 speed: 0,
             },

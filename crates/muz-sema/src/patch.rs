@@ -3582,14 +3582,15 @@ impl<'a> PatchLowerer<'a> {
                 )
             }
             "zone_reader" => {
-                if let Some(ze) = Self::table_expr(&b, 0) {
-                    let zones = self.extract_sample_zones(ze);
-                    // A reader plays the first zone that covers the note, so a second copy
-                    // of a list would never be played.
-                    let stored = &mut self.sample_zones;
-                    if !zones.is_empty() && !stored.windows(zones.len()).any(|w| w == zones) {
-                        stored.extend(zones);
-                    }
+                let zones = Self::table_expr(&b, 0)
+                    .map_or_else(Vec::new, |ze| self.extract_sample_zones(ze));
+                let zone_count = zones.len() as u32;
+                // Readers of equal lists read one copy.
+                let stored = &mut self.sample_zones;
+                let copy = stored.windows(zones.len().max(1)).position(|w| w == zones);
+                let first_zone = copy.unwrap_or(stored.len()) as u32;
+                if copy.is_none() {
+                    stored.extend(zones);
                 }
                 let ch = self.const_int_arg(path, sig, &b, 1, 0.0, 2.0);
                 let (speed, _) = self.sig_arg(path, sig, &b, 2, c);
@@ -3597,6 +3598,8 @@ impl<'a> PatchLowerer<'a> {
                 (
                     self.push_op(PatchOp::ZoneReader {
                         state_slot,
+                        first_zone,
+                        zone_count,
                         channel: ch as u8,
                         speed,
                     }),

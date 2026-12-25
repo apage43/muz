@@ -237,15 +237,28 @@ fn W_patch_readers_of_one_zone_list_store_it_once() {
         let path = |z: &SampleZoneSpec| z.path.clone();
         p.sample_zones.iter().map(path).collect::<Vec<_>>()
     };
+    let lists = |p: &PatchProgram| {
+        let list = |op: &PatchOp| match *op {
+            PatchOp::ZoneReader {
+                first_zone,
+                zone_count,
+                ..
+            } => Some((first_zone, zone_count)),
+            _ => None,
+        };
+        p.ops.iter().filter_map(list).collect::<Vec<_>>()
+    };
     let a = "  let a = [{ path: \"a.wav\", hikey: 59 }, { path: \"b.wav\" }]\n";
     let p = ok(&format!(
         "{a}  out sum(map(range(4), fn(i) => zone_reader(a, speed = 1 + 0.001 * i)))"
     ));
     assert_eq!(zones(&p), ["a.wav", "b.wav"]);
+    assert_eq!(lists(&p), [(0, 2); 4]);
     // Lists that differ in one field are both stored, in the order they are read.
     let p = ok(&format!(
         "{a}  let b = [{{ path: \"a.wav\", hikey: 60 }}, {{ path: \"b.wav\" }}]\n  \
          out zone_reader(a) + zone_reader(b) + zone_reader(a)"
     ));
     assert_eq!(zones(&p), ["a.wav", "b.wav", "a.wav", "b.wav"]);
+    assert_eq!(lists(&p), [(0, 2), (2, 2), (0, 2)]);
 }

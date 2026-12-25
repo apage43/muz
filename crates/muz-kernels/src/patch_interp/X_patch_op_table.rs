@@ -83,6 +83,8 @@ fn X_patch_table_classes_decide_how_an_instruction_varies() {
         },
         ZoneReader {
             state_slot: 0,
+            first_zone: 0,
+            zone_count: 0,
             channel: 0,
             speed: 0,
         },
