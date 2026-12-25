@@ -2119,29 +2119,16 @@ fn eval_device_value(
         Ok(Value::PatchRef { name, compiled, .. }) => {
             DeviceVal::from_compiled_patch(name, Rc::unwrap_or_clone(compiled))
         }
-        Err(msg) => {
-            diagnostics.push(eval.error_diagnostic(DiagCode::E0302, mod_key, expr.span, msg));
-            let spec = eval.builtins["synth.studio"].clone();
-            let param_values = spec
-                .params
-                .iter()
-                .map(|p| (p.index, p.default_value))
-                .collect();
-            DeviceVal {
-                short_name: "studio".to_owned(),
-                spec,
-                param_values,
-                voice_mode: None,
-                patch: None,
-                asset_path: None,
-                plugin_bundle_id: None,
-                extra: None,
-                sidechain: None,
-                kit_pads: None,
-                vocal_opts: None,
-            }
-        }
-        _ => {
+        failed => {
+            diagnostics.push(match failed {
+                Err(msg) => eval.error_diagnostic(DiagCode::E0302, mod_key, expr.span, msg),
+                Ok(other) => BindIssue::NotADevice {
+                    expected: "an instrument",
+                    found: crate::binding::value_kind(&other),
+                }
+                .diagnostic(mod_key, expr.span),
+            });
+            // Stands in so the rest of the routing is still checked.
             let spec = eval.builtins["synth.studio"].clone();
             let param_values = spec
                 .params
@@ -2250,7 +2237,13 @@ fn eval_fx_chain_values(
     let mut out = Vec::new();
     match eval.eval_in_module(mod_key, expr, &Scope::new()) {
         Ok(v) => {
-            collect_fx_values(v, &mut out);
+            if let Err(found) = collect_fx_values(v, &mut out) {
+                let issue = BindIssue::NotADevice {
+                    expected: "an effect",
+                    found,
+                };
+                diagnostics.push(issue.diagnostic(mod_key, expr.span));
+            }
             for dev in &out {
                 if let Err(msg) = eval.check_device_role(dev, crate::eval::DeviceRole::Effect) {
                     diagnostics.push(eval.error_diagnostic(
@@ -2269,7 +2262,9 @@ fn eval_fx_chain_values(
     out
 }
 
-fn collect_fx_values(val: Value, out: &mut Vec<DeviceVal>) {
+/// Collects the devices of an insert stage: a device, a list of them, or
+/// `null` for none. `Err` names a value that is no device.
+fn collect_fx_values(val: Value, out: &mut Vec<DeviceVal>) -> Result<(), &'static str> {
     match val {
         Value::Device(d) => out.push(Rc::unwrap_or_clone(d)),
         Value::PatchRef { name, compiled, .. } => {
@@ -2280,11 +2275,13 @@ fn collect_fx_values(val: Value, out: &mut Vec<DeviceVal>) {
         }
         Value::List(xs) => {
             for x in xs.iter() {
-                collect_fx_values(x.clone(), out);
+                collect_fx_values(x.clone(), out)?;
             }
         }
-        _ => {}
+        Value::Null => {}
+        other => return Err(crate::binding::value_kind(&other)),
     }
+    Ok(())
 }
 
 fn parse_send_routes(val: Value) -> Vec<SendRoute> {

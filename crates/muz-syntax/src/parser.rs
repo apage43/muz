@@ -2500,20 +2500,7 @@ impl<'a> Parser<'a> {
             let expr = self.parse_expr();
             self.eat_normal(SyntaxKind::Semi);
             let empty_span = expr.as_ref().map_or(name.span, |e| e.span);
-            (
-                PartBody {
-                    local_meter: None,
-                    local_harmony: None,
-                    voicing: None,
-                    score: None,
-                    drums: None,
-                    lyrics: None,
-                    lyrics_expr: None,
-                    modifiers: Vec::new(),
-                    span: empty_span,
-                },
-                expr,
-            )
+            (PartBody::empty(empty_span), expr)
         } else if self.peek_normal_kind() == Some(SyntaxKind::KwWith) {
             // Part-wide default `with` header shorthand:
             // `part gtr : Poly with humanize(5ms), gate(88%)`
@@ -4267,7 +4254,9 @@ impl<'a> Parser<'a> {
         self.expect_normal(SyntaxKind::Eq, "`=`")?;
 
         let mut stages = Vec::new();
-        if self.peek_normal_kind() != Some(SyntaxKind::Arrow)
+        // `bus x = -> master` has an output and no inserts.
+        let bare_output = self.peek_normal_kind() == Some(SyntaxKind::Arrow);
+        if !bare_output
             && self.peek_normal_kind() != Some(SyntaxKind::At)
             && let Some(expr) = self.parse_stage_expr()
         {
@@ -4284,7 +4273,7 @@ impl<'a> Parser<'a> {
 
         let mut output_bus = None;
         let mut inserts = Vec::new();
-        if stages.len() >= 2 {
+        if stages.len() >= 2 || bare_output {
             if let Some(last) = stages.pop_if(|s| matches!(s.kind, ExprKind::Ident(_)))
                 && let ExprKind::Ident(b) = last.kind
             {

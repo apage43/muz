@@ -43,7 +43,7 @@ pub(super) fn publish(
     let PieceDecls {
         piece_name,
         parts: part_decls,
-        tracks: track_decls,
+        tracks: mut track_decls,
         buses: bus_decls,
         automations: automate_decls,
         mutes: mute_decls,
@@ -58,8 +58,27 @@ pub(super) fn publish(
         mut part_section_voice_modes,
         part_order,
         missing_parts,
+        inline_sources,
         ..
     } = lowered;
+
+    // A track that plays a pattern written in place plays the part made of it.
+    let mut inline_origins = Vec::new();
+    for (mod_key, tr) in &mut track_decls {
+        if inline_sources.contains(&(mod_key.clone(), tr.name.name.clone())) {
+            let source = std::mem::replace(&mut tr.device, tr.inserts.remove(0));
+            let part = Ident {
+                name: inline_part_id(&tr.name.name),
+                span: source.span,
+            };
+            let site = SourceLocation {
+                file: mod_key.clone(),
+                span: source.span,
+            };
+            inline_origins.push((part.name.clone(), PartOrigin::Declared(vec![site])));
+            tr.part = Some(part);
+        }
+    }
 
     // Tracks and buses are named once, and a track plays a declared part.
     let errors_before_routes = diagnostics.len();
@@ -176,6 +195,7 @@ pub(super) fn publish(
     let mut origins: BTreeMap<_, _> = declarations
         .into_iter()
         .map(|(name, spans)| (name, PartOrigin::Declared(spans)))
+        .chain(inline_origins)
         .collect();
     for kit in kit_parts {
         let id = kit.part.part_id.clone();

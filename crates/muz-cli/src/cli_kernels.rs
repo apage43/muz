@@ -45,15 +45,19 @@ fn route_decls(ws: &CompiledWorkspace) -> BTreeMap<String, RouteDecl> {
         };
         for item in muz_syntax::parse(&file, src).file.items {
             let (name, decl) = match item {
-                muz_syntax::Item::Track(t) => (
-                    t.name.name,
-                    RouteDecl {
+                muz_syntax::Item::Track(t) => {
+                    let inline = (ws.topology.tracks.iter())
+                        .find(|b| b.track_id == t.name.name)
+                        .is_some_and(|b| muz_score::lens::plays_inline(&t, b));
+                    let (instrument, inserts) = t.chain(inline);
+                    let decl = RouteDecl {
                         file: file.clone(),
                         span: t.span,
-                        instrument: Some(t.device.span),
-                        inserts: t.inserts.iter().map(|e| (e.span, text(e.span))).collect(),
-                    },
-                ),
+                        instrument: Some(instrument.span),
+                        inserts: inserts.iter().map(|e| (e.span, text(e.span))).collect(),
+                    };
+                    (t.name.name, decl)
+                }
                 muz_syntax::Item::Bus(b) => (
                     b.name.name,
                     RouteDecl {

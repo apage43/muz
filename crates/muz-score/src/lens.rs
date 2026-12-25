@@ -489,12 +489,13 @@ fn put_param(
                     )?
                 }
                 Some(sub) => {
+                    let (device, inserts) = tr.chain(binding.is_some_and(|b| plays_inline(tr, b)));
                     let chain = match (topology, binding) {
                         (Some(topo), Some(b)) => Some(pair_chain(
                             topo,
                             &node,
-                            b.instrument_node.map(|n| (&tr.device, n)),
-                            &tr.inserts,
+                            b.instrument_node.map(|n| (device, n)),
+                            inserts,
                             &b.insert_nodes,
                         )?),
                         (Some(_), None) => {
@@ -502,9 +503,7 @@ fn put_param(
                         }
                         _ => None,
                     };
-                    let exprs: Vec<&Expr> = std::iter::once(&tr.device)
-                        .chain(tr.inserts.iter())
-                        .collect();
+                    let exprs: Vec<&Expr> = std::iter::once(device).chain(inserts).collect();
                     ctx.device(sub, &exprs, chain)?
                 }
             }
@@ -760,6 +759,11 @@ fn find_named_item<'a>(file: &'a SourceFile, root: &str) -> Result<&'a Item, Len
 struct ChainDevice<'a> {
     expr: &'a Expr,
     device: &'a DeviceInstanceSpec,
+}
+
+/// Whether the first stage of `track` compiled to the part it plays.
+pub fn plays_inline(track: &muz_syntax::TrackDecl, compiled: &muz_types::TrackBinding) -> bool {
+    track.part.is_none() && compiled.part_id.is_some()
 }
 
 fn pair_chain<'a>(

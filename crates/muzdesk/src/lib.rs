@@ -2365,7 +2365,7 @@ part pad_part in main : Poly {
   }
 }
 
-bus pad_bus = master @ 0.0dB
+bus pad_bus = -> master @ 0.0dB
 track lead = lead_part -> synth.studio() -> master @ -2.0dB
 track pad = pad_part -> synth.studio() -> pad_bus @ -4.0dB
 

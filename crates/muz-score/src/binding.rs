@@ -140,6 +140,12 @@ pub enum BindIssue {
     DependencyCycle { names: Vec<String> },
     /// `part x = <expr>` did not evaluate to a pattern.
     NotAPattern { part: String, found: &'static str },
+    /// A track or bus stage that is not a device, where one belongs.
+    NotADevice {
+        /// "an instrument" or "an effect".
+        expected: &'static str,
+        found: &'static str,
+    },
     /// Two tracks or two buses share a name.
     DuplicateRoute { kind: &'static str, name: String },
     /// `#{...}` inside `score` is not a pattern, pitch or list of pitches.
@@ -284,6 +290,7 @@ impl BindIssue {
             Self::PubRemoved => DiagCode::E0371,
             Self::DependencyCycle { .. } => DiagCode::E0372,
             Self::NotAPattern { .. } => DiagCode::E0373,
+            Self::NotADevice { .. } => DiagCode::E0351,
             Self::DuplicateRoute { .. } => DiagCode::E0374,
             Self::SpliceType { .. } => DiagCode::E0375,
             Self::AnnotationType { .. } => DiagCode::E0376,
@@ -462,6 +469,9 @@ impl BindIssue {
             Self::NotAPattern { part, found } => {
                 format!("part `{part}` must be a pattern, found {found}")
             }
+            Self::NotADevice { expected, found } => format!(
+                "this stage must be {expected}, found {found}; a track is `<part or pattern> -> <instrument> -> <effects> -> <bus>`, a bus `<effects> -> <bus>`"
+            ),
             Self::DuplicateRoute { kind, name } => {
                 format!("{kind} `{name}` is declared more than once")
             }

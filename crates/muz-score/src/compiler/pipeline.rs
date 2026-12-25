@@ -180,6 +180,7 @@ fn compile_pass(
     let part_start = Instant::now();
     let lowered = lower_parts(
         &decls.parts,
+        &decls.tracks,
         &decls.overrides,
         deferred_lets,
         &mut failed_lets,

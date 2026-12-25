@@ -1998,6 +1998,14 @@ struct LoweredParts {
     missing_parts: BTreeSet<String>,
     /// The end of the last written bar of any part.
     written_end: ScoreTick,
+    /// Tracks whose first stage is a pattern, by module and name. Each is
+    /// lowered as the part [`inline_part_id`] names.
+    inline_sources: BTreeSet<(String, String)>,
+}
+
+/// The id of the part a track plays when its source is written in place.
+fn inline_part_id(track: &str) -> String {
+    format!("{track}.part")
 }
 
 /// Part lowering: places every part declaration (registering part-local
@@ -2008,6 +2016,7 @@ struct LoweredParts {
 #[allow(clippy::too_many_arguments)]
 fn lower_parts(
     part_decls: &[(String, PartDecl)],
+    track_decls: &[(String, TrackDecl)],
     override_decls: &[(String, OverrideDecl)],
     mut deferred_lets: Vec<(NodeKey, LetDecl, Needs)>,
     failed_lets: &mut BTreeSet<NodeKey>,
@@ -2429,6 +2438,70 @@ fn lower_parts(
     missing_parts.extend(pending_parts);
     failed_lets.extend(deferred_lets.into_iter().map(|(key, _, _)| key));
 
+    // `track t = stack([a, b]) -> <instrument> -> <bus>`: a first stage that is a
+    // pattern is a part of its own. It keeps the voice mode its parts agree on.
+    let mut inline_sources: BTreeSet<(String, String)> = BTreeSet::new();
+    for (mod_key, tr) in track_decls {
+        if tr.part.is_some()
+            || tr.inserts.is_empty()
+            || held_by.blocked(
+                mod_key,
+                Item::Track(tr.clone()),
+                failed_lets,
+                &missing_parts,
+            )
+        {
+            continue;
+        }
+        // A failure here is reported when the routing evaluates the stage.
+        let warnings = eval.warnings.len();
+        let source = eval.eval_in_module(mod_key, &tr.device, &Scope::new());
+        eval.warnings.truncate(warnings);
+        eval.take_error();
+        if !matches!(source, Ok(Value::Pattern(_))) {
+            continue;
+        }
+        let mut free = FreeVars::default();
+        free.expr(&tr.device);
+        let needs = dep_graph.needs_of(scopes, mod_key, &free);
+        let mut kinds = needs.parts.iter().filter_map(|p| first_kind.get(p));
+        let kind = kinds
+            .next()
+            .filter(|first| kinds.all(|k| k == *first))
+            .cloned()
+            .unwrap_or(PartKind::Poly);
+        let name = Ident {
+            name: inline_part_id(&tr.name.name),
+            span: tr.name.span,
+        };
+        part_voice_modes.insert(name.name.clone(), part_kind_to_voice_mode(&kind));
+        let part = PartDecl {
+            is_pub: false,
+            name,
+            section: None,
+            boundary: PartBoundary::default(),
+            kind,
+            body: PartBody::empty(tr.device.span),
+            pattern_expr: Some(tr.device.clone()),
+            span: tr.device.span,
+        };
+        lower_part_decl(
+            &mut state,
+            mod_key,
+            &part,
+            0,
+            &spine.sections,
+            &BTreeMap::new(),
+            None,
+            open_end,
+            spine,
+            eval,
+            diagnostics,
+            body_memo,
+        );
+        inline_sources.insert((mod_key.clone(), tr.name.name.clone()));
+    }
+
     let PartLowering {
         mut parts,
         part_performance,
@@ -2482,6 +2555,7 @@ fn lower_parts(
         part_order,
         missing_parts,
         written_end,
+        inline_sources,
     }
 }
 

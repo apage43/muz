@@ -363,6 +363,23 @@ pub struct PartBody {
     pub span: ByteSpan,
 }
 
+impl PartBody {
+    /// A body without a score, for a part made of an expression.
+    pub fn empty(span: ByteSpan) -> Self {
+        PartBody {
+            local_meter: None,
+            local_harmony: None,
+            voicing: None,
+            score: None,
+            drums: None,
+            lyrics: None,
+            lyrics_expr: None,
+            modifiers: Vec::new(),
+            span,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PartDecl {
     pub is_pub: bool,
@@ -403,7 +420,10 @@ pub enum IncomingSustains {
 pub struct TrackDecl {
     pub is_pub: bool,
     pub name: Ident,
+    /// The part it plays, when the first stage is a plain name.
     pub part: Option<Ident>,
+    /// Without `part`, the first stage: the instrument, or a pattern written in
+    /// place that `inserts[0]` plays. Only evaluation tells them apart.
     pub device: Expr,
     pub inserts: Vec<Expr>,
     pub output_bus: Ident,
@@ -412,6 +432,17 @@ pub struct TrackDecl {
     pub pan: Option<Expr>,
     pub sends: Option<Expr>,
     pub span: ByteSpan,
+}
+
+impl TrackDecl {
+    /// The instrument and the inserts after it. `inline_source`: the first
+    /// stage evaluated to a pattern, so the next one is the instrument.
+    pub fn chain(&self, inline_source: bool) -> (&Expr, &[Expr]) {
+        match self.inserts.split_first() {
+            Some((instrument, inserts)) if inline_source => (instrument, inserts),
+            _ => (&self.device, &self.inserts),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

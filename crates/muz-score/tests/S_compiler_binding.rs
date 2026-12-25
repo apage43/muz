@@ -762,3 +762,106 @@ fn a_drum_lane_written_twice_in_one_group_is_a_warning() {
     assert_eq!(w.len(), 2, "{:?}", ws.warnings);
     assert!(w[0].message.contains("`kick`"));
 }
+
+/// The nodes audio passes through from the instrument of `track`, by path.
+fn path_to_master(ws: &CompiledWorkspace, track: &str) -> Vec<String> {
+    let topo = &ws.topology;
+    let binding = topo.tracks.iter().find(|t| t.track_id == track).unwrap();
+    let mut at = binding.instrument_node.expect("an instrument");
+    let mut out = Vec::new();
+    loop {
+        let dev = topo.devices.iter().find(|d| d.node_id == at).unwrap();
+        out.push(dev.path.clone());
+        match topo.edges.iter().find(|e| e.from == at) {
+            Some(edge) => at = edge.to,
+            None => return out,
+        }
+    }
+}
+
+const TWO_PARTS: &str = "piece p\nmeter 4/4\ntempo 120bpm\nform a:2\n\
+    part pa : Mono = score { | c4:w | d4:w | }\n\
+    part pb : Mono = score { | e4:w | f4:w | }\n";
+
+#[test]
+fn a_track_plays_a_pattern_written_in_place() {
+    let named = compile(&format!(
+        "{TWO_PARTS}part both : Mono = stack([pa, pb])\n\
+         track t = both -> synth.studio() -> [fx.gain().id(\"box\")] -> master\n"
+    ))
+    .expect("a named part");
+    // An external plugin passed as an effect hid the mistake: the track was silent.
+    for instrument in ["synth.studio()", "plugin(\"com.example.synth\")"] {
+        let ws = compile(&format!(
+            "{TWO_PARTS}track t = stack([pa, pb]) -> {instrument} -> [fx.gain().id(\"box\")] -> master\n"
+        ))
+        .unwrap_or_else(|d| panic!("{instrument}: {d:#?}"));
+        assert!(ws.warnings.is_empty(), "{:?}", ws.warnings);
+        let track = &ws.topology.tracks[0];
+        let part = track.part_id.as_deref().expect("the track has a part");
+        assert_eq!(notes(&ws, part), notes(&named, "both"));
+        assert_eq!(ws.parts[part].voice_mode, muz_types::VoiceMode::Mono);
+        assert_eq!(
+            path_to_master(&ws, "t"),
+            ["t.instrument", "t.box", "t.out", "master"]
+        );
+        // Desk edits write to the instrument, not to the pattern before it.
+        let node = track.instrument_node.unwrap();
+        let written = ws.device_origins[&node].binding;
+        let text = ws.source.files.values().next().unwrap();
+        assert_eq!(
+            &text[written.start as usize..written.end as usize],
+            instrument
+        );
+    }
+    // Every other pattern expression too, without `form` as well.
+    for (source, count) in [
+        ("score { | c4:w | d4:w | }", 2),
+        ("pa.with(gate(50%))", 2),
+        ("seq(pa, pb)", 4),
+        ("two(pa)", 4),
+    ] {
+        let src = format!(
+            "{TWO_PARTS}fn two(p) = p.repeat(2)\ntrack t = {source} -> synth.studio() -> master\n"
+        )
+        .replace("form a:2\n", "");
+        let ws = compile(&src).unwrap_or_else(|d| panic!("{source}: {d:#?}"));
+        assert_eq!(notes(&ws, "t.part").len(), count, "{source}");
+        assert_eq!(
+            ws.topology.spine.sections[0].bars().len(),
+            count,
+            "{source}"
+        );
+    }
+    // An instrument played live still needs no part.
+    let live = compile(&format!(
+        "{TWO_PARTS}track t = synth.studio() -> fx.gain() -> master\n"
+    ))
+    .expect("a track without a part");
+    assert_eq!(live.topology.tracks[0].part_id, None);
+}
+
+#[test]
+fn a_stage_that_is_not_a_device_is_an_error() {
+    for track in [
+        "pa -> master",
+        "stack([pa, pb]) -> master",
+        "[pa, pb] -> synth.studio() -> master",
+        "pa -> synth.studio() -> pb -> master",
+        "stack([pa, pb]) -> fx.gain() -> master",
+    ] {
+        expect_code(&format!("{TWO_PARTS}track t = {track}\n"), "E0351");
+    }
+}
+
+#[test]
+fn a_bus_with_only_an_output_reaches_it() {
+    let ws = compile(&format!(
+        "{TWO_PARTS}track t = pa -> synth.studio() -> dry\nbus dry = -> master\n"
+    ))
+    .expect("compiles");
+    assert_eq!(
+        path_to_master(&ws, "t"),
+        ["t.instrument", "t.out", "dry", "master"]
+    );
+}

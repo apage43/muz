@@ -73,11 +73,12 @@ pub(crate) fn collect<'a>(
                     let Some(b) = topology.tracks.iter().find(|b| b.track_id == t.name.name) else {
                         continue;
                     };
+                    let (device, inserts) = t.chain(plays_inline(t, b));
                     pair_chain(
                         topology,
                         &t.name.name,
-                        b.instrument_node.map(|n| (&t.device, n)),
-                        &t.inserts,
+                        b.instrument_node.map(|n| (device, n)),
+                        inserts,
                         &b.insert_nodes,
                     )
                 }
