@@ -443,6 +443,7 @@ check disjoint(lead_part, rest(1beats)), "lead pattern check"
 - **Scope, tail, & timing:** An `automate` line without `in` covers the whole form (its `[bars a..b]` counts from bar 1 after any pickup). Automation breakpoints, mute windows, and `song.beats` continue through the export tail at the final tempo. When two `automate` lines on one parameter meet at a boundary, the later ramp wins regardless of declaration order. Scheduled automation (including `step` curves) is applied exactly at its frame; live parameter moves (desk gestures, live overrides, `Muz2.clap` host events) glide over `20ms`.
 - **`fx.rack` inner automation:** `automate <track>.<name>.<param>` or `<track>.<rack>.<name>.<param>` reaches devices inside an `fx.rack`. If more than one inner device shares `<name>`, the compiler reports `E0305` (give each device an explicit `.id("...")`).
 
+- **Shared device names:** If two devices on one track, bus, `master` or kit pad have the same name, automating that name is `E0305`. Give each a unique `.id("...")`.
 ### Device Constructors, Options, & External Plugins
 
 Use `synth.studio(waveform = "formant")` for the saw with a resonant vocal band. The value is also available as waveform 4. For `synth.waveguide`, the `excitation` choices are `"burst"` (0), `"friction"` (1) and `"breath"` (2). Each begins with a noise burst. The latter two continue driving the string while the note is held.

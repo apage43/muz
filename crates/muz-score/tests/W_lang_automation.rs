@@ -134,3 +134,52 @@ fn a_rack_modulation_cannot_target_a_fixed_parameter() {
     assert!(valid.contains(&"0.0.drive".to_owned()), "{valid:?}");
     assert!(!valid.contains(&"0.0.oversample".to_owned()), "{valid:?}");
 }
+
+#[test]
+fn automating_a_name_two_devices_share_is_an_error() {
+    let kit = "part d : Drums = drums({ kick: \"x...\" })\n\
+               track k = d -> kit({ kick: { source: synth.studio(), midi_note: 36, \
+               fx: [fx.gain(), fx.gain()] } }) -> master\n";
+    for (routing, target) in [
+        (
+            format!(
+                "{PART}track t = p -> synth.studio() -> sub\n\
+                 bus sub = [fx.gain().id(\"box\"), fx.limiter().id(\"box\")] -> master\n"
+            ),
+            "sub.box.gain_db",
+        ),
+        (
+            format!(
+                "{PART}track t = p -> synth.studio() -> master\nbus master = [fx.gain(), fx.gain()]\n"
+            ),
+            "master.gain.gain_db",
+        ),
+        (
+            format!("{PART}track t = p -> synth.studio() -> [fx.gain(), fx.gain()] -> master\n"),
+            "t.gain.gain_db",
+        ),
+        (
+            format!(
+                "{PART}track t = p -> synth.studio().id(\"box\") -> [fx.gain().id(\"box\")] -> master\n"
+            ),
+            "t.box.gain_db",
+        ),
+        (kit.to_owned(), "k.kick.gain.gain_db"),
+    ] {
+        // Harmless until something names it.
+        compile_ok(&routing);
+        let errors = compile_errors(&format!("{routing}automate {target} in a: 0dB -> -6dB\n"));
+        let text = messages(&errors);
+        assert!(
+            text.contains("E0305") && text.contains("2 devices"),
+            "{text}"
+        );
+    }
+    // An insert called `out` does not take the track's own fader.
+    let ws = compile_ok(&format!(
+        "{PART}track t = p -> synth.studio() -> [fx.gain().id(\"out\")] -> master\n\
+         automate t.gain_db in a: 0dB -> -6dB\n"
+    ));
+    let fader = *ws.topology.tracks[0].insert_nodes.last().unwrap();
+    assert_eq!(ws.topology.automations[0].target_node, fader);
+}

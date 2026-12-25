@@ -879,9 +879,8 @@ pub(crate) fn build_session_topology(
                     eval.warnings.push(warn);
                 }
             }
-            devices
-                .iter()
-                .find(|d| d.path == format!("{}.out", full_path[0]))
+            let fader = track_out_nodes.get(full_path[0]);
+            devices.iter().find(|d| Some(&d.node_id) == fader)
         } else if full_path.len() == 3
             && pad_keys.contains(&node_prefix)
             && matches!(param_name, "gain" | "gain_db" | "level" | "pan")
@@ -900,9 +899,8 @@ pub(crate) fn build_session_topology(
                     eval.warnings.push(warn);
                 }
             }
-            devices
-                .iter()
-                .find(|d| d.path == format!("{node_prefix}.out"))
+            let fader = track_out_nodes.get(&node_prefix);
+            devices.iter().find(|d| Some(&d.node_id) == fader)
         } else {
             if full_path.len() == 2
                 && bus_names_seen.contains(full_path[0])
@@ -922,14 +920,34 @@ pub(crate) fn build_session_topology(
             }
             None
         };
+        // The devices that carry the written name: an insert, and the track's
+        // instrument (`<track>.<patch_or_instrument_short_name>.<param>`).
+        let instrument = track_inst_aliases.get(&node_prefix);
+        let named: Vec<&DeviceInstanceSpec> = devices
+            .iter()
+            .filter(|d| d.path == node_prefix || Some(&d.node_id) == instrument)
+            .collect();
+        if track_fader_target.is_none() && named.len() > 1 {
+            let types: Vec<String> = named
+                .iter()
+                .map(|d| format!("`{}`", d.spec.type_id))
+                .collect();
+            diagnostics.push(Diagnostic {
+                code: DiagCode::E0305,
+                severity: DiagnosticSeverity::Error,
+                file: mk.clone(),
+                span: auto_target_span,
+                message: format!(
+                    "ambiguous automation target `{}`: {} devices are named `{node_prefix}` ({}); give each a unique `.id(...)`",
+                    full_path.join("."),
+                    named.len(),
+                    types.join(", ")
+                ),
+            });
+            continue;
+        }
         let matched_dev = track_fader_target
-            .or_else(|| devices.iter().find(|d| d.path == node_prefix))
-            // `<track>.<patch_or_instrument_short_name>.<param>` -> track instrument node
-            .or_else(|| {
-                track_inst_aliases
-                    .get(&node_prefix)
-                    .and_then(|nid| devices.iter().find(|d| d.node_id == *nid))
-            })
+            .or_else(|| named.first().copied())
             // Backwards-compatible prefix-before-`_` match (e.g. `gtr.amp.gain` -> `gtr.amp_crunch`).
             .or_else(|| {
                 let under_prefix = format!("{node_prefix}_");
