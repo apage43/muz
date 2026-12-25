@@ -3469,7 +3469,12 @@ impl<'a> PatchLowerer<'a> {
             "zone_reader" => {
                 if let Some(ze) = Self::table_expr(&b, 0) {
                     let zones = self.extract_sample_zones(ze);
-                    self.sample_zones.extend(zones);
+                    // A reader plays the first zone that covers the note, so a second copy
+                    // of a list would never be played.
+                    let stored = &mut self.sample_zones;
+                    if !zones.is_empty() && !stored.windows(zones.len()).any(|w| w == zones) {
+                        stored.extend(zones);
+                    }
                 }
                 let ch = self.const_int_arg(path, sig, &b, 1, 0.0, 2.0);
                 let (speed, _) = self.sig_arg(path, sig, &b, 2, c);

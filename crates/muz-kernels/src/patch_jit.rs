@@ -76,9 +76,8 @@ pub(crate) struct Frame {
     pub(crate) waves: *const [f32; 4],
     pub(crate) rows: *const [Level; BANDS],
     pub(crate) shapes: *const f64,
-    // The sample zones and their channels.
+    // The sample zones, each with a pointer to its file's frames.
     pub(crate) zones: *const Zone,
-    pub(crate) samples: *const f32,
     pub(crate) note: [f32; 4],
     pub(crate) pitch: f32,
     pub(crate) target: f32,
@@ -423,7 +422,8 @@ impl Code {
             rows: field(&mut b, ptr, offset_of!(Frame, rows)),
             shapes: field(&mut b, ptr, offset_of!(Frame, shapes)),
             zones: field(&mut b, ptr, offset_of!(Frame, zones)),
-            samples: field(&mut b, ptr, offset_of!(Frame, samples)),
+            sharing: shared_positions(p),
+            shared: vec![None; p.ops.len()],
             assets,
             params: field(&mut b, ptr, offset_of!(Frame, params)),
             expression: field(&mut b, ptr, offset_of!(Frame, expression)),
@@ -551,6 +551,28 @@ impl Backend for Native {
     }
 }
 
+/// For the first sample reader at each speed, the later readers at that speed, each with
+/// its channel. Every reader picks its zone from all the program's zones by the note, so
+/// at one speed the zone and position agree on every sample.
+pub(crate) fn shared_positions(p: &PatchProgram) -> Vec<Vec<(usize, u8)>> {
+    let same = |a: u16, b: u16| {
+        let op = |r: u16| &p.ops[usize::from(r)];
+        a == b || matches!((op(a), op(b)), (PatchOp::Const(x), PatchOp::Const(y)) if x == y)
+    };
+    let mut sharing = vec![Vec::new(); p.ops.len()];
+    let mut leaders: Vec<(usize, u16)> = Vec::new();
+    for (i, op) in p.ops.iter().enumerate() {
+        let PatchOp::ZoneReader { channel, speed, .. } = *op else {
+            continue;
+        };
+        match leaders.iter().find(|l| same(l.1, speed)) {
+            Some(&(leader, _)) => sharing[leader].push((i, channel)),
+            None => leaders.push((i, speed)),
+        }
+    }
+    sharing
+}
+
 struct Gen<'a> {
     b: FunctionBuilder<'a>,
     mem: MemFlagsData,
@@ -571,7 +593,9 @@ struct Gen<'a> {
     rows: Value,
     shapes: Value,
     zones: Value,
-    samples: Value,
+    // The readers that follow each reader's position (`shared_positions`), and their values.
+    sharing: Vec<Vec<(usize, u8)>>,
+    shared: Vec<Option<Value>>,
     assets: &'a Assets,
     params: Value,
     expression: Value,
@@ -1833,12 +1857,19 @@ impl Gen<'_> {
     }
 
     // `ZoneReader` in the interpreter: the zone is chosen on the voice's first
-    // sample, then read with linear interpolation by `Zone::read`.
+    // sample, then read with linear interpolation by `Zone::read`. Readers that share
+    // this one's position get their values and state here.
     fn zone_reader(&mut self, i: usize, channel: u8, speed: Value) -> Value {
+        if let Some(value) = self.shared[i] {
+            return value;
+        }
+        let followers = std::mem::take(&mut self.sharing[i]);
+        let channels: Vec<u8> = std::iter::once(channel)
+            .chain(followers.iter().map(|f| f.1))
+            .collect();
         let speed = self.finite(speed);
-        let out = self.var(F32, speed);
         let zero = self.k(0.);
-        self.b.def_var(out, zero);
+        let outs: Vec<_> = channels.iter().map(|_| self.var(F32, zero)).collect();
         let done = self.b.create_block();
 
         // The zone index plus one, or -1 when no zone matches.
@@ -1963,34 +1994,44 @@ impl Gen<'_> {
         let whole = self.b.ins().trunc(pos);
         let fract = self.sub(pos, whole);
         let fract = self.b.ins().fdemote(F32, fract);
-        let read = |g: &mut Self, offset: usize| {
-            let base = g.zone_field(zone, I64, offset);
-            let element = |g: &mut Self, index: Value| {
-                let index = g.b.ins().iadd(base, index);
-                let index = if g.ptr == I64 {
-                    index
-                } else {
-                    g.b.ins().ireduce(g.ptr, index)
-                };
-                let address = g.element(g.samples, index);
-                g.b.ins().load(F32, g.mem, address, 0)
+        let frames = self.zone_field(zone, self.ptr, offset_of!(Zone, frames));
+        let address = |g: &mut Self, index: Value| {
+            let offset = g.b.ins().ishl_imm_u(index, 3);
+            let offset = if g.ptr == I64 {
+                offset
+            } else {
+                g.b.ins().ireduce(g.ptr, offset)
             };
-            let a = element(g, frame);
-            let b = element(g, next);
-            let x = g.sub(b, a);
-            let x = g.mul(x, fract);
-            g.add(a, x)
+            g.b.ins().iadd(frames, offset)
         };
-        let value = match channel {
-            1 => read(self, offset_of!(Zone, left)),
-            2 => read(self, offset_of!(Zone, right)),
-            _ => {
-                let l = read(self, offset_of!(Zone, left));
-                let r = read(self, offset_of!(Zone, right));
-                let x = self.add(l, r);
-                self.scale(0.5, x)
+        let (at, ahead) = (address(self, frame), address(self, next));
+        let mut sides = [None; 2];
+        for side in [0, 1] {
+            if channels
+                .iter()
+                .any(|&c| c == 0 || usize::from(c) == side + 1)
+            {
+                let a = self.b.ins().load(F32, self.mem, at, side as i32 * 4);
+                let b = self.b.ins().load(F32, self.mem, ahead, side as i32 * 4);
+                let x = self.sub(b, a);
+                let x = self.mul(x, fract);
+                sides[side] = Some(self.add(a, x));
             }
-        };
+        }
+        let gain = self.zone_field(zone, F32, offset_of!(Zone, gain));
+        for (&channel, &out) in channels.iter().zip(&outs) {
+            let value = match (channel, sides) {
+                (1, [Some(l), _]) => l,
+                (2, [_, Some(r)]) => r,
+                (_, [Some(l), Some(r)]) => {
+                    let x = self.add(l, r);
+                    self.scale(0.5, x)
+                }
+                _ => unreachable!("every channel asked for was read"),
+            };
+            let y = self.mul(gain, value);
+            self.b.def_var(out, y);
+        }
 
         // The playback step, in the interpreter's operation order.
         let zone_rate = f64_at(self, offset_of!(Zone, rate));
@@ -2017,13 +2058,26 @@ impl Gen<'_> {
         self.b
             .ins()
             .store(self.mem, moved, self.nodes, position_offset);
-        let gain = self.zone_field(zone, F32, offset_of!(Zone, gain));
-        let y = self.mul(gain, value);
-        self.b.def_var(out, y);
         self.b.ins().jump(done, NO_ARGS);
 
         self.b.switch_to_block(done);
-        self.b.use_var(out)
+        if !followers.is_empty() {
+            // The interpreter moves every reader itself, so each keeps its own state.
+            let position = self
+                .b
+                .ins()
+                .load(F64, self.mem, self.nodes, position_offset);
+            let state = [0, 1].map(|k| self.load_node(i, k));
+            for (&(j, _), &out) in followers.iter().zip(&outs[1..]) {
+                let offset = self.slots[j] * size_of::<NodeState>();
+                let offset = (offset + offset_of!(NodeState, position)) as i32;
+                self.b.ins().store(self.mem, position, self.nodes, offset);
+                self.store_node(j, 0, state[0]);
+                self.store_node(j, 1, state[1]);
+                self.shared[j] = Some(self.b.use_var(out));
+            }
+        }
+        self.b.use_var(outs[0])
     }
 
     // Lowers one instruction to native code. `r` holds the values of the

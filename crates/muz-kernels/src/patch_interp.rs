@@ -4,14 +4,19 @@ use crate::{
     mono::{HeldNotes, is_mono},
     patch_jit::{Arenas, Frame, JitReport, JitStage, Native},
     processor::Ramp,
+    sampler_zones::{Frames, load_cached_audio},
     state::State,
 };
 use muz_rt::{
     AudioBlock, AudioKernel, SnapshotBlob, SnapshotError, SnapshotReader, SnapshotWriter,
 };
 use muz_types::*;
-use std::f32::consts::TAU;
-use std::path::Path;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    f32::consts::TAU,
+    path::Path,
+    sync::Arc,
+};
 mod footprint;
 mod tables;
 mod tiles;
@@ -207,12 +212,26 @@ const fn invalid(op: usize) -> PatchError {
 }
 
 /// Loads every sample zone in order, so zone indices in the program stay valid.
-/// Every zone's channels are appended to `samples`.
-fn load_zones(p: &PatchProgram, samples: &mut Vec<f32>) -> Result<Vec<Zone>, PatchError> {
+/// Each file is decoded once, through the cache `sampler.zones` uses.
+fn load_zones(p: &PatchProgram) -> Result<Vec<Zone>, PatchError> {
+    let path = |spec: &SampleZoneSpec| crate::samples::resolve(Path::new(&spec.path));
+    let files: BTreeSet<_> = p.sample_zones.iter().map(path).collect();
+    let files: Vec<_> = files.into_iter().collect();
+    let loaded = crate::samples::map_files(&files, |file| load_cached_audio(file));
+    let loaded: BTreeMap<_, _> = files.iter().zip(loaded).collect();
     p.sample_zones
         .iter()
         .enumerate()
-        .map(|(i, spec)| Zone::load(spec, i as u16, samples))
+        .map(|(i, spec)| {
+            let zone = i as u16;
+            match &loaded[&path(spec)] {
+                Ok((rate, audio)) => Zone::new(spec, zone, *rate, Arc::clone(audio)),
+                Err(e) => Err(PatchError::ZoneLoad {
+                    zone,
+                    kind: e.kind(),
+                }),
+            }
+        })
         .collect()
 }
 pub(crate) fn validate(p: &PatchProgram) -> Result<(), PatchError> {
@@ -310,8 +329,6 @@ pub(crate) struct Assets {
     pub(crate) waves: Waves,
     pub(crate) shapes: Shapes,
     pub(crate) zones: Vec<Zone>,
-    // The channels of every sample zone, one after another.
-    pub(crate) samples: Vec<f32>,
 }
 // One delay-line write, performed after every instruction of a sample has run.
 #[derive(Clone, Copy)]
@@ -430,13 +447,10 @@ impl Assets {
     /// The program's tables and sample zones. A zone that cannot load is an
     /// error, never a silently missing zone.
     pub(crate) fn new(p: &PatchProgram) -> Result<Self, PatchError> {
-        let mut samples = Vec::new();
-        let zones = load_zones(p, &mut samples)?;
         Ok(Self {
             waves: Waves::new(&p.wavetables),
             shapes: Shapes::new(&p.shape_tables),
-            zones,
-            samples,
+            zones: load_zones(p)?,
         })
     }
 }
@@ -457,9 +471,8 @@ pub(crate) struct Zone {
     pub(crate) root: f64,
     // `stretch.max(0.001)`
     pub(crate) stretch: f64,
-    // Where the left and right channels begin in `Assets::samples`.
-    pub(crate) left: u64,
-    pub(crate) right: u64,
+    // The file's frames, for native code. They belong to `audio`.
+    pub(crate) frames: *const [f32; 2],
     // The last frame an interpolation reads: `end.ceil() - 1`.
     pub(crate) last: u64,
     // `lo` as a frame index.
@@ -470,20 +483,20 @@ pub(crate) struct Zone {
     pub(crate) one_shot: u32,
     // Key and velocity ranges: low key, high key, low velocity, high velocity.
     pub(crate) ranges: [u8; 4],
+    audio: Arc<Frames>,
 }
+// `frames` points into the immutable `audio` this zone keeps alive.
+unsafe impl Send for Zone {}
 impl Zone {
     // `!(end > start)` deliberately refuses a NaN bound too.
     #[allow(clippy::neg_cmp_op_on_partial_ord)]
-    fn load(spec: &SampleZoneSpec, zone: u16, samples: &mut Vec<f32>) -> Result<Self, PatchError> {
-        let (rate, left, right) =
-            crate::samples::load(&crate::samples::resolve(Path::new(&spec.path))).map_err(|e| {
-                PatchError::ZoneLoad {
-                    zone,
-                    kind: e.kind(),
-                }
-            })?;
-        let rate = f64::from(rate);
-        let limit = left.len() as f64;
+    fn new(
+        spec: &SampleZoneSpec,
+        zone: u16,
+        rate: f64,
+        audio: Arc<Frames>,
+    ) -> Result<Self, PatchError> {
+        let limit = audio.len() as f64;
         let start = (spec.offset_s * rate).clamp(0., limit);
         if start.is_nan() {
             return Err(PatchError::EmptyZone { zone });
@@ -499,10 +512,6 @@ impl Zone {
             (hi > lo).then_some((lo, hi))
         });
         let (lo, hi) = loop_range.unwrap_or((start, end));
-        let offset = samples.len() as u64;
-        let frames = left.len() as u64;
-        samples.extend(left);
-        samples.extend(right);
         Ok(Self {
             rate,
             start,
@@ -516,8 +525,7 @@ impl Zone {
             },
             root: spec.root_midi,
             stretch: spec.stretch.max(0.001),
-            left: offset,
-            right: offset + frames,
+            frames: audio.as_ptr(),
             last: end.ceil() as u64 - 1,
             lo_index: lo as u64,
             gain: crate::processor::db_gain(spec.gain_db),
@@ -525,12 +533,12 @@ impl Zone {
             reverse: u32::from(spec.reverse),
             one_shot: u32::from(spec.one_shot),
             ranges: [spec.lokey, spec.hikey, spec.lovel, spec.hivel],
+            audio,
         })
     }
     #[allow(clippy::too_many_arguments)]
     fn read(
         &self,
-        samples: &[f32],
         state: &mut NodeState,
         channel: u8,
         pitch: f32,
@@ -559,10 +567,8 @@ impl Zone {
         } else {
             (i + 1).min(self.last as usize)
         };
-        let read = |offset: u64| {
-            let data = &samples[offset as usize..];
-            data[i] + (data[next] - data[i]) * pos.fract() as f32
-        };
+        let (a, b) = (self.audio[i], self.audio[next]);
+        let read = |side: usize| a[side] + (b[side] - a[side]) * pos.fract() as f32;
         let step = self.rate / f64::from(rate)
             * f64::from(speed.clamp(0., 64.))
             * ((f64::from(pitch) - self.root) / 12.)
@@ -572,9 +578,9 @@ impl Zone {
         state.position += if self.reverse != 0 { -step } else { step };
         self.gain
             * match channel {
-                1 => read(self.left),
-                2 => read(self.right),
-                _ => 0.5 * (read(self.left) + read(self.right)),
+                1 => read(0),
+                2 => read(1),
+                _ => 0.5 * (read(0) + read(1)),
             }
     }
     fn matches(&self, pitch: f32, velocity: f32) -> bool {
@@ -778,7 +784,6 @@ impl StepContext<'_> {
             rows: self.assets.waves.rows.as_ptr(),
             shapes: self.assets.shapes.data.as_ptr(),
             zones: self.assets.zones.as_ptr(),
-            samples: self.assets.samples.as_ptr(),
             note: self.c.note,
             pitch: self.c.pitch,
             target: self.c.target,
@@ -1146,15 +1151,7 @@ impl StepContext<'_> {
                     .zones
                     .get((state.data[1] as usize).wrapping_sub(1))
                     .map_or(0., |zone| {
-                        zone.read(
-                            &assets.samples,
-                            state,
-                            channel,
-                            c.pitch,
-                            finite(at(speed)),
-                            rate,
-                            gate > 0.,
-                        )
+                        zone.read(state, channel, c.pitch, finite(at(speed)), rate, gate > 0.)
                     })
             }
             Tanh(x) => at(x).tanh(),
@@ -2159,6 +2156,9 @@ mod E_jit_footprint;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod E_jit_voice_mode;
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod W_patch_zone_sharing;
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod X_patch_op_table;

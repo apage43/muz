@@ -113,7 +113,8 @@ fn source(a: &str, b: &str) -> String {
          node sp = 1.0 + 0.6 * osc.sine(3Hz)\n  \
          node l = zone_reader(zones, channel = 0, speed = sp)\n  \
          node m = zone_reader(zones, channel = 2, speed = sp * 0.5)\n  \
-         out stereo(l, m)\n}}\n"
+         node r = zone_reader(zones, channel = 2, speed = sp)\n  \
+         out stereo(l + m, r)\n}}\n"
     )
 }
 

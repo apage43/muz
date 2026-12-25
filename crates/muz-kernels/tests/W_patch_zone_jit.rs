@@ -171,7 +171,8 @@ fn W_patch_sampler_pack_patch_reads_zones_natively() {
     let a = QueryDb::check_source_once("pack.mz", &src);
     assert!(a.diagnostics.is_empty(), "{:#?}", a.diagnostics);
     let program = &a.patches["expressive"].program;
-    assert_eq!(program.sample_zones.len(), 8);
+    // Both readers read one copy of the zone list.
+    assert_eq!(program.sample_zones.len(), 4);
     same("pack", program);
 }
 
@@ -255,5 +256,32 @@ fn W_patch_every_zone_option_reads_natively() {
             ..PatchProgram::default()
         };
         same(&format!("speed {speed}"), &p);
+    }
+}
+
+/// Readers at one speed share a position in native code, whatever their channels and zone
+/// lists; readers at other speeds keep their own. The interpreter moves each one itself.
+#[test]
+fn W_patch_readers_at_several_speeds_read_natively() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = files(dir.path());
+    for oversample in ["", "  oversample(2)\n"] {
+        let src = format!(
+            "patch v() : Instrument {{\n{oversample}  \
+             let a = [{{ path: \"{}\", root_midi: 50, hikey: 59 }}]\n  \
+             let b = [{{ path: \"{}\", root_midi: 57, offset_s: 0.01 }}]\n  \
+             node sp = 1.0 + 0.5 * osc.sine(3Hz)\n  \
+             node al = zone_reader(a, channel = 1)\n  \
+             node bl = zone_reader(b, channel = 1, speed = sp)\n  \
+             node ar = zone_reader(a, channel = 2)\n  \
+             node slow = zone_reader(a, channel = 0, speed = 0.5)\n  \
+             node br = zone_reader(b, channel = 2, speed = sp)\n  \
+             node mid = zone_reader(b, channel = 0)\n  \
+             out stereo(al + bl + slow, ar + br + mid)\n}}\n",
+            f[0], f[2],
+        );
+        let a = QueryDb::check_source_once("v.mz", &src);
+        assert!(a.diagnostics.is_empty(), "{:#?}", a.diagnostics);
+        same("several speeds", &a.patches["v"].program);
     }
 }

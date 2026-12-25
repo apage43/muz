@@ -25,7 +25,7 @@ const MAX_STRONG_CACHE_BYTES: usize = 256 * 1024 * 1024;
 const WEAK_PRUNE_INTERVAL: usize = 64;
 
 /// Decoded stereo sample frames.
-type Frames = [[f32; 2]];
+pub(crate) type Frames = [[f32; 2]];
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SampleCacheKey {
@@ -177,7 +177,7 @@ fn sample_cache_key(path: &Path) -> io::Result<SampleCacheKey> {
     })
 }
 
-fn load_cached_audio(path: &Path) -> io::Result<(f64, Arc<Frames>)> {
+pub(crate) fn load_cached_audio(path: &Path) -> io::Result<(f64, Arc<Frames>)> {
     let key = sample_cache_key(path)?;
     {
         let mut cache = SAMPLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
