@@ -345,6 +345,9 @@ state! {
         mute_grams: f64,
         mute_target: f64,
         ticks: u64,
+        // 1 while nothing vibrates and nothing sets it going: every string
+        // and the body hold exact zeros, and only the player is followed.
+        asleep: u32,
         bridge_force: [f64; 2],
         // Stochastic 4.0-12.5 kHz horsehair-on-rosin broadband air radiation state.
         air_rng: u64,
@@ -602,7 +605,10 @@ fn pace(drive: &StringDrive, rate: &StringDrive) -> u8 {
         HELD
     }
 }
-/// Energy under which a silent instrument is put to rest, J.
+/// Energy in strings and bridge under which an instrument left alone is put
+/// to rest, J. Far below hearing, because bowed strings are chaotic: raising
+/// it lets players sleep earlier, but what is then missing under a later note
+/// can turn that note into another take, louder or softer by some dB.
 const REST_ENERGY: f64 = 1e-60;
 
 impl PlayerInstrument {
@@ -764,6 +770,7 @@ impl PlayerInstrument {
             } else {
                 0.0
             },
+            asleep: 1,
             ..Performer::default()
         };
         self.apply_open_detune();
@@ -1500,7 +1507,17 @@ impl PlayerInstrument {
                 self.control();
             }
             let n = (self.interval - phase).min(total - done).min(SPAN);
-            self.render(&mut left[done..done + n], &mut right[done..done + n]);
+            let (left, right) = (&mut left[done..done + n], &mut right[done..done + n]);
+            if self.performer.asleep == 1 {
+                left.fill(0.0);
+                right.fill(0.0);
+                self.performer.ticks += n as u64;
+            } else {
+                self.render(left, right);
+                if self.performer.ticks.is_multiple_of(REST_CHECK_TICKS) {
+                    self.rest_if_silent();
+                }
+            }
             done += n;
         }
     }
@@ -1540,6 +1557,9 @@ impl PlayerInstrument {
             self.perform();
         }
         let normal = self.move_bow();
+        if self.performer.asleep == 1 && self.is_driven() {
+            self.performer.asleep = 0;
+        }
         // Detect bow touchdown or direction reversal on the fixed control grid
         // so stochastic rosin onset catch is bit-exact across all block sizes.
         {
@@ -1600,6 +1620,9 @@ impl PlayerInstrument {
             if coarse {
                 self.strings[i].retension(&self.drives[i]);
             }
+        }
+        if self.performer.asleep == 1 {
+            self.drives = self.targets;
         }
     }
 
@@ -1697,14 +1720,6 @@ impl PlayerInstrument {
                 self.silence();
                 (left[k], right[k]) = (0.0, 0.0);
                 heard = k + 1;
-            } else if ticks.is_multiple_of(REST_CHECK_TICKS) {
-                self.corpus.process_block(
-                    &self.frames[heard..=k],
-                    &mut left[heard..=k],
-                    &mut right[heard..=k],
-                );
-                heard = k + 1;
-                self.rest_if_silent();
             }
         }
         let n = left.len();
@@ -1802,21 +1817,28 @@ impl PlayerInstrument {
         self.performer.air_bite = 0.0;
     }
 
+    /// Whether something puts energy into the strings. A finger or a mute
+    /// that moves on a still string leaves it still.
+    fn is_driven(&self) -> bool {
+        self.performer.normal > 0.0
+            || (self.hands.iter()).any(|h| h.pluck_phase != 0 || h.tap_left > 0)
+    }
+
     /// A sound that has died away far below anything representable in the
-    /// output is ended exactly, before its tail reaches subnormal numbers.
+    /// output is ended exactly, before its tail reaches subnormal numbers,
+    /// and the instrument sleeps until the player next bows or plucks it.
+    /// Asked on a grid of the sample count, so that where a sound ends does
+    /// not depend on the blocks or on a restored snapshot.
     fn rest_if_silent(&mut self) {
-        let idle = self.performer.normal == 0.0
-            && self
-                .hands
-                .iter()
-                .all(|h| h.pluck_phase == 0 && h.tap_left == 0);
-        if idle
+        if !self.is_driven()
             && self.stored_energy() < REST_ENERGY
             && self.corpus.is_quiet(REST_ENERGY.sqrt())
             && self.performer.air_env < 1e-7
             && self.strings.iter().all(|s| !s.any_non_finite())
         {
             self.silence();
+            self.performer.bridge_force = [0.0; 2];
+            self.performer.asleep = 1;
         }
     }
 
@@ -2501,6 +2523,15 @@ impl PlayerInstrument {
                 self.set_attack();
             }
         }
+        // An arm at rest aims for nothing.
+        if self.performer.stroke == IDLE && self.performer.other_string == u32::MAX {
+            let p = &mut self.performer;
+            p.primary_share = 1.0;
+            p.age += 1;
+            p.force = LIFT_FORCE;
+            p.speed = 0.0;
+            return;
+        }
         let (speed_goal, mut beta_goal) = self.bow_goal();
         // True portamento shifts (> 15 ms, not 3 ms fingered slurs): lighten bow
         // weight smoothly in a sine bell and widen contact point slightly so the
@@ -3065,5 +3096,193 @@ mod tests {
 
         assert_eq!(zl_on, zl_off);
         assert_eq!(zr_on, zr_off);
+    }
+
+    fn run(p: &mut PlayerInstrument, frames: usize, block: usize) -> Vec<f32> {
+        let (mut left, mut right) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+        for (l, r) in left.chunks_mut(block).zip(right.chunks_mut(block)) {
+            p.process(l, r);
+        }
+        left.extend(right);
+        left
+    }
+
+    /// Renders `frames` frames with a player who never sleeps and whose
+    /// strings are never put to rest.
+    fn run_uncut(p: &mut PlayerInstrument, frames: usize) -> Vec<[f32; 2]> {
+        let mut out = Vec::with_capacity(frames);
+        while out.len() < frames {
+            p.performer.asleep = 0;
+            let phase = (p.performer.ticks % p.interval as u64) as usize;
+            if phase == 0 {
+                p.control();
+            }
+            let n = (p.interval - phase).min(frames - out.len());
+            let (mut l, mut r) = ([0.0f32; SPAN], [0.0f32; SPAN]);
+            p.render(&mut l[..n], &mut r[..n]);
+            out.extend(l[..n].iter().zip(&r[..n]).map(|(l, r)| [*l, *r]));
+        }
+        out
+    }
+
+    #[test]
+    fn every_family_falls_asleep_whatever_the_blocks() {
+        std::thread::scope(|scope| {
+            for family in StringFamily::ALL {
+                scope.spawn(move || {
+                    let config = PlayerConfig::new(family, QualityTier::Monitor, 48_000);
+                    let mut p = PlayerInstrument::new(config);
+                    assert_eq!(p.performer.asleep, 1, "asleep before the first note");
+                    let open = 69.0 + 12.0 * (p.strings[1].spec().f0_hz / 440.0).log2();
+                    p.pluck_note(open, Some(1), true);
+                    let mut cut_up = p.clone();
+                    let block = REST_CHECK_TICKS as usize;
+                    let mut whole = run(&mut p, block, block);
+                    assert_eq!(p.performer.asleep, 0);
+                    while p.performer.asleep == 0 {
+                        whole.extend(run(&mut p, block, block));
+                        assert!(whole.len() < 240 * 48_000, "{family:?} never slept");
+                    }
+                    whole.extend(run(&mut p, block, block));
+                    assert!(whole[whole.len() - 2 * block..].iter().all(|x| *x == 0.0));
+                    // Other blocks end the same sound at the same sample.
+                    let chunks = || whole.chunks(2 * block);
+                    let left = chunks().flat_map(|chunk| &chunk[..block]);
+                    let right = chunks().flat_map(|chunk| &chunk[block..]);
+                    let whole: Vec<f32> = left.chain(right).copied().collect();
+                    assert!(
+                        run(&mut cut_up, whole.len() / 2, 1_021) == whole,
+                        "{family:?}"
+                    );
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_sleeping_player_plays_on_like_one_never_put_to_rest() {
+        type Act = (&'static str, usize, bool, fn(&mut PlayerInstrument));
+        let acts: [Act; 13] = [
+            ("nothing yet", 5_000, true, |_| {}),
+            ("a bow just landed", 3, false, |p| {
+                p.bow_note(69.0, Some(2));
+            }),
+            ("its stroke", 14_000, false, |_| {}),
+            ("its ringing", 28 * 48_000, true, |p| p.lift_bow()),
+            ("a finger, a mute, vibrato", 9_000, true, |p| {
+                p.set_mute_grams(2.0);
+                p.damp_string(2, true);
+                p.set_intent(MusicalIntent {
+                    vibrato_depth: 20.0,
+                    ..MusicalIntent::default()
+                });
+                p.retune_active_over(74.5, 4_000);
+                let command = StringLeftHandCommand {
+                    stop_ratio: 0.8,
+                    finger_pressure: 1.0,
+                    ..StringLeftHandCommand::default()
+                };
+                p.set_left_hand(1, command);
+            }),
+            ("the bow over the string", 1_000, true, |p| {
+                p.set_raw_bow(Some(RawBowCommand {
+                    speed_m_s: 0.2,
+                    bow_point: 1.0,
+                    ..RawBowCommand::default()
+                }));
+            }),
+            ("the bow given back", 1_000, true, |p| p.set_raw_bow(None)),
+            ("a rebow of nothing", 1_000, true, |p| p.rebow()),
+            ("a stroke under that finger", 9_000, false, |p| {
+                p.bow_note(66.0, Some(1));
+            }),
+            ("a slur", 9_000, false, |p| p.slur_to(67.0, None)),
+            ("a pluck", 9_000, false, |p| p.pluck_note(71.0, None, false)),
+            ("a thrown bow", 9_000, false, |p| {
+                p.set_intent(MusicalIntent {
+                    technique: Technique::Spiccato,
+                    ..MusicalIntent::default()
+                });
+                p.bow_note(69.0, None);
+            }),
+            ("the bow on the string", 3_000, false, |p| {
+                p.set_raw_bow(Some(RawBowCommand {
+                    speed_m_s: 0.2,
+                    force_n: 0.5,
+                    bow_point: 1.0,
+                    ..RawBowCommand::default()
+                }));
+            }),
+        ];
+        let compare = |tier: QualityTier| {
+            let mut config = PlayerConfig::new(StringFamily::Violin, tier, 48_000);
+            config.player_seed = 7;
+            let mut sleeper = PlayerInstrument::new(config);
+            // Filters of the bow's noise forget at rest, so there is none.
+            sleeper.set_roughness(0.0);
+            let mut spare = sleeper.clone();
+            let mut uncut = sleeper.clone();
+            let mut state = vec![0; sleeper.snapshot_byte_len()];
+            for (what, frames, asleep, act) in acts {
+                act(&mut sleeper);
+                act(&mut uncut);
+                // Every stretch goes on from a snapshot of the last one, in
+                // a player who was doing something else.
+                let (mut slept, mut left) = (Vec::new(), frames);
+                while left > 0 {
+                    let n = left.min(1_021);
+                    let out = run(&mut sleeper, n, 37);
+                    slept.extend(out[..n].iter().zip(&out[n..]).map(|(l, r)| [*l, *r]));
+                    left -= n;
+                    sleeper.write_snapshot(48_000, &mut state).unwrap();
+                    std::mem::swap(&mut sleeper, &mut spare);
+                    sleeper.read_snapshot(48_000, &state).unwrap();
+                }
+                assert_eq!(sleeper.performer.asleep == 1, asleep, "{tier:?} {what}");
+                // Only what rings on under the limit may be missing.
+                for (i, (a, b)) in slept.iter().zip(run_uncut(&mut uncut, frames)).enumerate() {
+                    let off = (a[0] - b[0]).abs().max((a[1] - b[1]).abs());
+                    assert!(off < 1e-28, "{tier:?} {what} {i}: {off:e}");
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for tier in [QualityTier::Monitor, QualityTier::Standard] {
+                scope.spawn(move || compare(tier));
+            }
+        });
+    }
+
+    #[test]
+    fn a_finger_that_moved_in_sleep_is_in_place_when_the_bow_lands() {
+        let config = PlayerConfig::new(StringFamily::Violin, QualityTier::Monitor, 48_000);
+        let mut sleeper = PlayerInstrument::new(config);
+        let mut uncut = sleeper.clone();
+        for p in [&mut sleeper, &mut uncut] {
+            let command = StringLeftHandCommand {
+                stop_ratio: 0.1,
+                finger_pressure: 1.0,
+                ..StringLeftHandCommand::default()
+            };
+            p.set_left_hand(3, command);
+        }
+        run(&mut sleeper, 5_003, 5_003);
+        assert_eq!(sleeper.performer.asleep, 1);
+        run_uncut(&mut uncut, 5_003);
+        for p in [&mut sleeper, &mut uncut] {
+            p.rest_raw_bow(RawBowCommand {
+                speed_m_s: 0.2,
+                force_n: 1.0,
+                beta: 0.01,
+                bow_point: 0.5,
+                string_angle: 3.0,
+                ..RawBowCommand::default()
+            });
+        }
+        let out = run(&mut sleeper, 2_000, 2_000);
+        assert_eq!(sleeper.performer.asleep, 0);
+        for (i, x) in run_uncut(&mut uncut, 2_000).into_iter().enumerate() {
+            assert!([out[i], out[2_000 + i]] == x, "sample {i}");
+        }
     }
 }
