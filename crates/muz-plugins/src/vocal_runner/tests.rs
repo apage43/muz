@@ -39,6 +39,7 @@ fn request(digest: &str, notes: Vec<VocalNoteSegment>) -> VocalSynthRequest {
         steps: None,
         seed: None,
         phrase_gap_s: None,
+        depends: Vec::new(),
     }
 }
 

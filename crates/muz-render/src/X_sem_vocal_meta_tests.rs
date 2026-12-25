@@ -133,3 +133,38 @@ fn a_take_numbers_the_notes_of_one_chorus() {
     let on_notes = format!("part v in a#2 : {kind} = vox.vocal_take(mel, 2)\n");
     assert_eq!(takes(&on_notes), numbered);
 }
+
+#[test]
+fn files_a_voice_depends_on_reach_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = |depends: &str| {
+        format!(
+            "piece meta\nmeter 4/4\ntempo 120bpm\nform a:1\n\
+             part v in a : Vocal(voice = \"alto\", mode = Melody) {{\n\
+             score {{ | c4:h d4:h | }}\n  with {{ depends: {depends} }}\n}}\n\
+             track t = v -> vocal.synth() -> master\n"
+        )
+    };
+    let ws = compile(dir.path(), &src("[\"singer/alto.yaml\"]"));
+    let expected = dir.path().join("singer/alto.yaml");
+    assert_eq!(
+        requests(&ws, "v")[0].depends,
+        [expected.to_string_lossy().into_owned()]
+    );
+    // The built-in voice seeds its noise with the digest: it must not hear where the piece is.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let moved = compile(elsewhere.path(), &src("[\"singer/alto.yaml\"]"));
+    assert_eq!(
+        requests(&moved, "v")[0].request_digest,
+        requests(&ws, "v")[0].request_digest
+    );
+    let path = dir.path().join("meta.mz");
+    std::fs::write(&path, src("\"singer/alto.yaml\"")).unwrap();
+    let errors = compile_target(&path).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.code == "E0356" && d.message.contains("a list of file paths")),
+        "{errors:?}"
+    );
+}

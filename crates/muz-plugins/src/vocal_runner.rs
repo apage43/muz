@@ -21,7 +21,8 @@
 //!
 //! External renders are memoized per phrase, built-in renders per whole track,
 //! in a bounded LRU. A phrase key covers every request field except the prompt's
-//! path, the content of the prompt recording and its metadata sidecar, and the
+//! path, the content of the prompt recording and its metadata sidecar, the
+//! content of the files the voice lists in `depends`, and the
 //! [`VocalBackendIdentity`]: backend name, command, protocol version, the
 //! backend's `vocals.json` entry, the content of its `fingerprint_paths` and the
 //! voice's whole profile entry (worker-private options included). The built-in
@@ -123,8 +124,8 @@ pub enum VocalError {
         found: Option<u32>,
         backend_error: Option<String>,
     },
-    /// A file hashed into the cache keys (prompt recording, its metadata or a
-    /// configured fingerprint path) exists but could not be read.
+    /// A file hashed into the cache keys could not be read: a prompt recording
+    /// or its metadata that exists, or a `fingerprint_paths` or `depends` path.
     Fingerprint {
         path: PathBuf,
         source: io::Error,
@@ -187,6 +188,8 @@ pub enum VocalConfigProblem {
     EmptyCommand { name: String },
     /// A voice profile lacks a field every profile needs.
     VoiceMissingField { voice: String, field: &'static str },
+    /// A voice profile's `depends` is not a list of file paths.
+    VoiceDependsNotPaths { voice: String },
 }
 
 /// What a render does when the external vocal backend fails.
@@ -282,7 +285,11 @@ impl std::fmt::Display for VocalError {
                 Ok(())
             }
             Self::Fingerprint { path, source } => {
-                write!(f, "cannot read `{}`: {source}", path.display())
+                write!(
+                    f,
+                    "cannot read `{}`, which the vocal cache key covers: {source}",
+                    path.display()
+                )
             }
             Self::Config { path, problem } => {
                 let path = path.display();
@@ -318,6 +325,10 @@ impl std::fmt::Display for VocalError {
                     VocalConfigProblem::VoiceMissingField { voice, field } => write!(
                         f,
                         "voice profile `{voice}` in vocal config `{path}` is missing required field `{field}`"
+                    ),
+                    VocalConfigProblem::VoiceDependsNotPaths { voice } => write!(
+                        f,
+                        "voice profile `{voice}` in vocal config `{path}`: `depends` expects a list of file paths"
                     ),
                 }
             }
@@ -544,6 +555,15 @@ fn normalize_lexical_path(path: PathBuf) -> PathBuf {
     out
 }
 
+/// A path written in the configuration file of `cfg_dir`.
+fn resolve_config_path(raw: &str, cfg_dir: &Path, home: Option<&Path>) -> PathBuf {
+    normalize_lexical_path(cfg_dir.join(expand_tilde_str(raw, home)))
+}
+
+fn config_dir(config_path: &Path) -> &Path {
+    config_path.parent().unwrap_or_else(|| Path::new("."))
+}
+
 fn resolve_command_arg(raw: &str, cfg_dir: &Path, home: Option<&Path>) -> OsString {
     if raw == "~" || raw.starts_with("~/") {
         return normalize_lexical_path(expand_tilde_str(raw, home)).into_os_string();
@@ -625,14 +645,7 @@ fn backend_from_config_entry(
             .iter()
             .map(|raw| raw.trim())
             .filter(|raw| !raw.is_empty())
-            .map(|raw| {
-                let expanded = expand_tilde_str(raw, home);
-                if expanded.is_absolute() {
-                    normalize_lexical_path(expanded)
-                } else {
-                    normalize_lexical_path(cfg_dir.join(expanded))
-                }
-            })
+            .map(|raw| resolve_config_path(raw, cfg_dir, home))
             .collect();
         *config_entry = raw.map(serde_json::Value::to_string);
     }
@@ -697,6 +710,9 @@ pub struct ResolvedVoiceConfig {
     pub steps: Option<u32>,
     pub seed: Option<u64>,
     pub phrase_gap_s: Option<f64>,
+    /// Files whose content belongs to the voice's cache keys, resolved against
+    /// the configuration's directory.
+    pub depends: Vec<PathBuf>,
     pub config_path: PathBuf,
 }
 
@@ -805,6 +821,24 @@ fn parse_voice_config_entry(
                 .get("phrase_gap_s")
                 .and_then(|v| v.as_f64())
                 .filter(|v| v.is_finite() && *v >= 0.0);
+            let depends = match map.get("depends") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(list) => list
+                    .as_array()
+                    .and_then(|paths| {
+                        let path = |raw: &serde_json::Value| {
+                            let raw = raw.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+                            Some(resolve_config_path(raw, config_dir(config_path), home))
+                        };
+                        paths.iter().map(path).collect::<Option<Vec<_>>>()
+                    })
+                    .ok_or_else(|| VocalError::Config {
+                        path: config_path.to_path_buf(),
+                        problem: VocalConfigProblem::VoiceDependsNotPaths {
+                            voice: voice_id.to_owned(),
+                        },
+                    })?,
+            };
             Ok(Some(ResolvedVoiceConfig {
                 prompt_wav,
                 prompt_text,
@@ -813,6 +847,7 @@ fn parse_voice_config_entry(
                 steps,
                 seed,
                 phrase_gap_s,
+                depends,
                 config_path: config_path.to_path_buf(),
             }))
         }
@@ -901,7 +936,7 @@ fn resolve_voice_entry_with(
         let Some(obj) = val.as_object() else {
             continue;
         };
-        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let base_dir = config_dir(&path);
         let default_prompt_dir = obj.get("default_prompt_dir").and_then(|v| v.as_str());
         let base_dirs = voice_prompt_base_dirs(default_prompt_dir, base_dir, home.as_deref());
         let entry = obj
@@ -1258,6 +1293,7 @@ const STANDARD_PROFILE_KEYS: &[&str] = &[
     "steps",
     "seed",
     "phrase_gap_s",
+    "depends",
 ];
 
 /// The profile entry without its standard keys, as canonical JSON (object
@@ -1276,35 +1312,65 @@ fn worker_private_profile(entry: &serde_json::Value) -> String {
     serde_json::to_string(&private).unwrap_or_default()
 }
 
-/// Content digest of a fingerprinted file, memoized per process by path,
-/// size and modification time so a large model file is read once.
+/// What tells one state of a file from another without reading it. An edit can
+/// restore the size and the modification time, but not the change time.
+#[cfg(unix)]
+type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
+#[cfg(not(unix))]
+type FileStamp = (u64, std::time::SystemTime);
+
+fn file_stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        ))
+    }
+    #[cfg(not(unix))]
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+/// Content digest of a fingerprinted file. A large one, such as a model, is
+/// memoized per process by path and [`FileStamp`] so it is read once; a small
+/// one is always read, since an edit within one tick of a coarse file system
+/// clock keeps the stamp.
 fn memoized_file_digest(path: &Path) -> Result<Option<[u8; 32]>, VocalError> {
-    type Memo = std::collections::HashMap<PathBuf, (u64, std::time::SystemTime, [u8; 32])>;
+    type Memo = std::collections::HashMap<PathBuf, (FileStamp, [u8; 32])>;
     static MEMO: std::sync::Mutex<Option<Memo>> = std::sync::Mutex::new(None);
     let stamp = std::fs::metadata(path)
         .ok()
-        .and_then(|m| Some((m.len(), m.modified().ok()?)));
-    if let Some((len, modified)) = stamp
+        .filter(|m| m.len() >= 1 << 16)
+        .and_then(|m| file_stamp(&m));
+    if let Some(stamp) = stamp
         && let Ok(memo) = MEMO.lock()
-        && let Some(&(l, m, digest)) = memo.as_ref().and_then(|memo| memo.get(path))
-        && l == len
-        && m == modified
+        && let Some(&(known, digest)) = memo.as_ref().and_then(|memo| memo.get(path))
+        && known == stamp
     {
         return Ok(Some(digest));
     }
     let digest = file_digest(path)?;
-    if let (Some((len, modified)), Some(digest)) = (stamp, digest)
+    if let (Some(stamp), Some(digest)) = (stamp, digest)
         && let Ok(mut memo) = MEMO.lock()
     {
         memo.get_or_insert_with(Memo::new)
-            .insert(path.to_path_buf(), (len, modified, digest));
+            .insert(path.to_path_buf(), (stamp, digest));
     }
     Ok(digest)
 }
 
 /// Content fingerprint of a file, or of every file below a directory (by
-/// relative path, in sorted order). A missing path is an error: a configured
-/// fingerprint that hashes nothing would silently stop invalidating the cache.
+/// relative path, in sorted order) except Python's bytecode, which a worker
+/// writes as it runs. Links are followed, but each directory is read once:
+/// other routes to it count as links to the first. A missing path is an error:
+/// a configured fingerprint that hashes nothing would silently stop
+/// invalidating the cache.
 fn tree_fingerprint(root: &Path) -> Result<Vec<u8>, VocalError> {
     let unreadable = |path: &Path, source| VocalError::Fingerprint {
         path: path.to_path_buf(),
@@ -1316,30 +1382,47 @@ fn tree_fingerprint(root: &Path) -> Result<Vec<u8>, VocalError> {
             .ok_or_else(|| unreadable(root, io::Error::from(io::ErrorKind::NotFound)))?;
         return Ok(digest.to_vec());
     }
-    let mut files = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    // What each path below the root holds: a file, or a directory first read
+    // at another path.
+    let mut entries = std::collections::BTreeMap::new();
+    let mut seen = std::collections::HashMap::new();
+    // Breadth first in sorted order, so which route is the first is settled.
+    let mut queue = std::collections::VecDeque::from([PathBuf::new()]);
+    while let Some(relative) = queue.pop_front() {
+        let dir = root.join(&relative);
+        let real = std::fs::canonicalize(&dir).map_err(|e| unreadable(&dir, e))?;
+        if let Some(first) = seen.get(&real) {
+            entries.insert(relative, Some(PathBuf::clone(first)));
+            continue;
+        }
+        seen.insert(real, relative.clone());
+        let mut below = Vec::new();
         for entry in std::fs::read_dir(&dir).map_err(|e| unreadable(&dir, e))? {
             let entry = entry.map_err(|e| unreadable(&dir, e))?;
             let path = entry.path();
-            let kind = entry.file_type().map_err(|e| unreadable(&path, e))?;
-            if kind.is_dir() {
-                stack.push(path);
-            } else {
-                files.push(path);
+            let meta = std::fs::metadata(&path).map_err(|e| unreadable(&path, e))?;
+            let relative = relative.join(entry.file_name());
+            if !meta.is_dir() {
+                entries.insert(relative, None);
+            } else if entry.file_name() != "__pycache__" {
+                below.push(relative);
             }
         }
+        below.sort();
+        queue.extend(below);
     }
-    files.sort();
-    let mut fingerprint = Vec::with_capacity(files.len() * 64);
-    for path in files {
-        let relative = path.strip_prefix(root).unwrap_or(&path);
-        let digest = memoized_file_digest(&path)?
-            .ok_or_else(|| unreadable(&path, io::Error::from(io::ErrorKind::NotFound)))?;
-        fingerprint.extend_from_slice(
-            &crate::lru::key_digest(&[relative.as_os_str().as_encoded_bytes(), &digest])
-                .into_bytes(),
-        );
+    let mut fingerprint = Vec::with_capacity(entries.len() * 64);
+    for (relative, linked) in &entries {
+        let name = relative.as_os_str().as_encoded_bytes();
+        let key = if let Some(first) = linked {
+            crate::lru::key_digest(&[name, b"directory", first.as_os_str().as_encoded_bytes()])
+        } else {
+            let path = root.join(relative);
+            let digest = memoized_file_digest(&path)?
+                .ok_or_else(|| unreadable(&path, io::Error::from(io::ErrorKind::NotFound)))?;
+            crate::lru::key_digest(&[name, &digest])
+        };
+        fingerprint.extend_from_slice(key.as_bytes());
     }
     Ok(fingerprint)
 }
@@ -2096,7 +2179,7 @@ fn assemble(
 }
 
 /// What a phrase key depends on besides the phrase: `identity` and the
-/// content of the prompt files `request` names.
+/// content of the files `request` names. A missing `depends` file is an error.
 fn key_context<'a>(
     request: &VocalSynthRequest,
     identity: &'a VocalBackendIdentity,
@@ -2104,6 +2187,9 @@ fn key_context<'a>(
     Ok(KeyContext {
         backend: &identity.digest,
         prompt: phrases::prompt_fingerprint(request)?,
+        depends: (request.depends.iter())
+            .map(|path| tree_fingerprint(Path::new(path)))
+            .collect::<Result<_, _>>()?,
     })
 }
 

@@ -37,6 +37,7 @@ fn request() -> VocalSynthRequest {
         steps: None,
         seed: None,
         phrase_gap_s: None,
+        depends: Vec::new(),
     }
 }
 
@@ -351,6 +352,24 @@ fn a_fingerprinted_directory_is_keyed_by_every_file_below_it() {
     let added = identity();
     assert_ne!(added, edited, "a new file is keyed");
 
+    fs::create_dir(model.join("__pycache__")).unwrap();
+    fs::write(model.join("__pycache__/worker.pyc"), [0_u8; 4]).unwrap();
+    assert_eq!(identity(), added, "bytecode a worker leaves is not");
+
+    #[cfg(unix)]
+    {
+        let voices = dir.path().join("voices");
+        fs::create_dir(&voices).unwrap();
+        fs::write(voices.join("lead.yaml"), "warm").unwrap();
+        std::os::unix::fs::symlink(&voices, model.join("voices")).unwrap();
+        std::os::unix::fs::symlink(&model, voices.join("back")).unwrap();
+        let linked = identity();
+        assert_ne!(linked, added, "a linked directory is keyed");
+        fs::write(voices.join("lead.yaml"), "cold").unwrap();
+        assert_ne!(identity(), linked, "an edit behind a link is keyed");
+        fs::remove_file(model.join("voices")).unwrap();
+    }
+
     fs::rename(model.join("weights/b.bin"), model.join("weights/c.bin")).unwrap();
     assert_ne!(identity(), added, "a renamed file is keyed");
 }
@@ -580,4 +599,125 @@ fn a_chorus_sung_twice_is_one_phrase_unless_its_takes_differ() {
         serde_json::from_slice(&fs::read(dir.path().join("request-t.json")).unwrap()).unwrap();
     let sent = sent["phrases"].as_array().unwrap();
     assert!(sent.iter().any(|p| p["take"] == 2), "{sent:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn directories_linked_to_each_other_are_each_read_once() {
+    const N: usize = 12;
+    let dir = tempfile::tempdir().unwrap();
+    // Made in either order, in two places.
+    let build = |place: &str, order: &[usize]| {
+        let root = dir.path().join(place);
+        for i in order {
+            fs::create_dir_all(root.join(i.to_string())).unwrap();
+            fs::write(root.join(format!("{i}/voice.yaml")), i.to_string()).unwrap();
+        }
+        for i in order {
+            for j in order.iter().filter(|j| *j != i) {
+                let link = root.join(format!("{i}/to-{j}"));
+                std::os::unix::fs::symlink(format!("../{j}"), link).unwrap();
+            }
+        }
+        root
+    };
+    let up: Vec<usize> = (0..N).collect();
+    let down: Vec<usize> = (0..N).rev().collect();
+    let here = build("here", &up);
+    let there = build("over/there", &down);
+    let (sent, received) = std::sync::mpsc::channel();
+    let root = here.clone();
+    std::thread::spawn(move || sent.send(tree_fingerprint(&root).unwrap()));
+    let base = received
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the walk ends");
+    assert_eq!(tree_fingerprint(&there).unwrap(), base);
+    fs::write(here.join("7/voice.yaml"), "x").unwrap();
+    assert_ne!(tree_fingerprint(&here).unwrap(), base);
+    // The same names, linked to another directory.
+    fs::remove_file(there.join("3/to-4")).unwrap();
+    std::os::unix::fs::symlink("../5", there.join("3/to-4")).unwrap();
+    assert_ne!(tree_fingerprint(&there).unwrap(), base);
+}
+
+#[test]
+fn files_a_voice_depends_on_are_keyed_by_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = VocalCache::new(dir.path().join("cache"), 16 << 20).unwrap();
+    let singer = backend(dir.path(), "d", 16_384, OK);
+    let settings = dir.path().join("settings.yaml");
+    let moved = dir.path().join("moved.yaml");
+    fs::write(&settings, "take: 1").unwrap();
+    fs::write(&moved, "take: 1").unwrap();
+    let depending = |path: &Path| {
+        let mut r = request();
+        r.depends = vec![path.to_string_lossy().into_owned()];
+        r
+    };
+    let base = digests(&depending(&settings), &singer);
+    assert_ne!(base, digests(&request(), &singer));
+    assert_eq!(base, digests(&depending(&moved), &singer));
+
+    let sing = || synthesize_vocals_with(&depending(&settings), &cache, &singer, false);
+    sing().unwrap();
+    assert!(sing().unwrap().cache_hit);
+    // An edit that keeps the size and the modification time still counts,
+    // in a file large enough to be memoized too.
+    for size in [7, 1 << 17] {
+        fs::write(&settings, vec![b'1'; size]).unwrap();
+        sing().unwrap();
+        assert!(sing().unwrap().cache_hit);
+        let written = fs::metadata(&settings).unwrap().modified().unwrap();
+        fs::write(&settings, vec![b'2'; size]).unwrap();
+        let file = fs::File::options().write(true).open(&settings).unwrap();
+        file.set_modified(written).unwrap();
+        assert!(!sing().unwrap().cache_hit, "an edited file asks the singer");
+    }
+    assert_eq!(calls(dir.path(), "d"), 5);
+
+    fs::remove_file(&settings).unwrap();
+    let error = sing().unwrap_err();
+    assert!(
+        matches!(&error, VocalError::Fingerprint { path, .. } if *path == settings),
+        "{error:?}"
+    );
+    assert!(!error.is_backend_failure());
+}
+
+#[test]
+fn a_voice_profile_lists_what_it_depends_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let resolve = |depends: &str| {
+        fs::write(
+            dir.path().join("vocals.json"),
+            format!(
+                r#"{{ "voices": {{ "lead": {{ "prompt_wav": "a.wav", "depends": {depends} }} }} }}"#
+            ),
+        )
+        .unwrap();
+        resolve_voice_config_for_piece_with("lead", Some(dir.path()), |_| None)
+    };
+    // Relative to the configuration, like every other path in it.
+    assert_eq!(
+        resolve(r#"["singer/lead.yaml", "/opt/singer"]"#)
+            .unwrap()
+            .unwrap()
+            .depends,
+        [
+            dir.path().join("singer/lead.yaml"),
+            PathBuf::from("/opt/singer")
+        ]
+    );
+    for wrong in [r#""lead.yaml""#, "[1]", r#"[""]"#] {
+        assert!(
+            matches!(
+                resolve(wrong),
+                Err(VocalError::Config {
+                    problem: VocalConfigProblem::VoiceDependsNotPaths { .. },
+                    ..
+                })
+            ),
+            "{wrong}"
+        );
+    }
 }

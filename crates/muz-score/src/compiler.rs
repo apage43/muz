@@ -68,6 +68,8 @@ pub struct VocalSynthOptions {
     pub seed: Option<u64>,
     /// Which performance of the same words and notes this is.
     pub take: Option<u32>,
+    /// Files whose content the backend's audio depends on.
+    pub depends: Option<Vec<String>>,
     pub phrase_gap_s: Option<f64>,
     pub scoop_cents: Option<f32>,
     pub fall_cents: Option<f32>,
@@ -86,6 +88,7 @@ impl VocalSynthOptions {
             && self.steps.is_none()
             && self.seed.is_none()
             && self.take.is_none()
+            && self.depends.is_none()
             && self.phrase_gap_s.is_none()
             && self.scoop_cents.is_none()
             && self.fall_cents.is_none()
@@ -119,6 +122,9 @@ impl VocalSynthOptions {
         }
         if other.take.is_some() {
             self.take = other.take;
+        }
+        if other.depends.is_some() {
+            self.depends = other.depends.clone();
         }
         if other.phrase_gap_s.is_some() {
             self.phrase_gap_s = other.phrase_gap_s;
@@ -4118,7 +4124,7 @@ fn value_to_cents(v: &Value) -> Option<f32> {
 }
 
 /// Sets the option `key`. `Ok(false)` when there is no such option, an error naming what
-/// it takes when a `take` value would otherwise be dropped unnoticed.
+/// it takes when a `take` or `depends` value would otherwise be dropped unnoticed.
 pub(crate) fn apply_vocal_synth_kv(
     opts: &mut VocalSynthOptions,
     key: &str,
@@ -4138,6 +4144,23 @@ pub(crate) fn apply_vocal_synth_kv(
                     }
                     _ => return Err(TAKE),
                 };
+            }
+            true
+        }
+        "depends" => {
+            const DEPENDS: &str = "a list of file paths";
+            match v {
+                Value::Null => {}
+                Value::List(paths) => {
+                    let path = |p: &Value| p.as_str().map(str::trim).map(str::to_owned);
+                    let paths: Option<Vec<String>> = paths.iter().map(path).collect();
+                    opts.depends = Some(
+                        paths
+                            .filter(|paths| paths.iter().all(|p| !p.is_empty()))
+                            .ok_or(DEPENDS)?,
+                    );
+                }
+                _ => return Err(DEPENDS),
             }
             true
         }

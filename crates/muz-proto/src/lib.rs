@@ -303,6 +303,10 @@ pub struct VocalSynthRequest {
     pub seed: Option<u64>,
     #[serde(default)]
     pub phrase_gap_s: Option<f64>,
+    /// Files the voice declares its audio depends on (`depends`). Cache keys
+    /// hold their content instead of these paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

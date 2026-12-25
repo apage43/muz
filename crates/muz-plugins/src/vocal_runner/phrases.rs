@@ -89,14 +89,16 @@ pub(crate) fn prompt_fingerprint(request: &VocalSynthRequest) -> Result<Vec<u8>,
 }
 
 /// What a phrase key depends on besides the phrase's own fields: the identity
-/// of the engine that renders it and the content of the voice prompt.
+/// of the engine that renders it, the content of the voice prompt and of the
+/// files the voice depends on.
 pub(crate) struct KeyContext<'a> {
     pub(crate) backend: &'a str,
     pub(crate) prompt: Vec<u8>,
+    pub(crate) depends: Vec<Vec<u8>>,
 }
 
-/// SHA-256 over every field of `request` except the prompt's path, plus the
-/// prompt files' content and the backend identity.
+/// SHA-256 over every field of `request` except the paths it names, plus the
+/// content of those files and the backend identity.
 pub(crate) fn content_digest(
     domain: &str,
     request: &VocalSynthRequest,
@@ -106,13 +108,16 @@ pub(crate) fn content_digest(
     // It cannot fail: the type holds only strings, numbers and lists.
     let mut keyed = request.clone();
     keyed.prompt_wav = None;
+    keyed.depends.clear();
     let body = serde_json::to_vec(&keyed).unwrap_or_default();
-    key_digest(&[
+    let mut fields = vec![
         domain.as_bytes(),
         &body,
         &context.prompt,
         context.backend.as_bytes(),
-    ])
+    ];
+    fields.extend(context.depends.iter().map(Vec::as_slice));
+    key_digest(&fields)
 }
 
 /// Rounds to 0.1 ms so a phrase keeps its digest when moved within the song.
@@ -235,6 +240,7 @@ pub(crate) fn plan(request: &VocalSynthRequest, context: &KeyContext<'_>) -> Vec
                 steps: request.steps,
                 seed: request.seed,
                 phrase_gap_s: request.phrase_gap_s,
+                depends: request.depends.clone(),
             };
             // Previously, marked lyrics went through worker G2P despite having
             // the same scored phones in the cache key. Retain unaffected takes.

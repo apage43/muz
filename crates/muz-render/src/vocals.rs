@@ -102,6 +102,7 @@ struct VocalGroupKey {
     steps: Option<u32>,
     seed: Option<u64>,
     phrase_gap_bits: Option<u64>,
+    depends: Vec<String>,
 }
 
 /// Builds canonical 48 kHz vocal synthesis requests for `part_id`, returning both
@@ -155,6 +156,7 @@ pub fn build_vocal_synth_request(
             None,
             None,
             None,
+            Vec::new(),
         )
     }
 }
@@ -290,6 +292,15 @@ pub fn build_vocal_synth_requests(
         let phrase_gap_s = eff_opts
             .phrase_gap_s
             .or_else(|| voice_cfg.as_ref().and_then(|c| c.phrase_gap_s));
+        // Files named by the voice's profile and by the score both count.
+        let depends = (voice_cfg.iter().flat_map(|c| &c.depends))
+            .map(|path| path.to_string_lossy().into_owned())
+            .chain(eff_opts.depends.iter().flatten().map(|raw| {
+                let path = expand_user_path(&ws.source.root_dir, raw);
+                // A missing file is reported where it was looked for.
+                (ws.source.root_dir.join(path).to_string_lossy()).into_owned()
+            }))
+            .collect();
 
         let vibrato_rate_hz = eff_opts
             .vibrato_rate_hz
@@ -345,6 +356,7 @@ pub fn build_vocal_synth_requests(
             steps,
             seed,
             phrase_gap_bits: phrase_gap_s.map(f64::to_bits),
+            depends,
         };
         if !group_notes.contains_key(&key) {
             group_order.push(key.clone());
@@ -367,6 +379,7 @@ pub fn build_vocal_synth_requests(
             key.steps,
             key.seed,
             key.phrase_gap_bits.map(f64::from_bits),
+            key.depends,
         )?);
     }
     Ok(requests)
@@ -385,6 +398,7 @@ fn build_single_vocal_request(
     steps: Option<u32>,
     seed: Option<u64>,
     phrase_gap_s: Option<f64>,
+    depends: Vec<String>,
 ) -> Result<VocalSynthRequest> {
     let mut hasher = Sha256::new();
     hasher.update(voice_id.as_bytes());
@@ -397,6 +411,8 @@ fn build_single_vocal_request(
     hasher.update(serde_json::to_vec(&steps)?);
     hasher.update(serde_json::to_vec(&seed)?);
     hasher.update(serde_json::to_vec(&phrase_gap_s)?);
+    // Not `depends`: the built-in voice seeds its noise with this digest and reads none
+    // of those files. Phrase keys of an external backend hash their content.
     hasher.update(serde_json::to_vec(&notes)?);
     let request_digest = format!("{:x}", hasher.finalize());
 
@@ -413,5 +429,6 @@ fn build_single_vocal_request(
         steps,
         seed,
         phrase_gap_s,
+        depends,
     })
 }

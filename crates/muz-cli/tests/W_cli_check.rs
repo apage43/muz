@@ -433,4 +433,15 @@ track vox = line -> vocal.synth(prompt_wav = "private.wav", prompt_text = "confi
         report(&backend)["groups"][0]["phrases"][0]["source"],
         "uncached"
     );
+    let score = std::fs::read_to_string(p.path("sung.mz")).unwrap();
+    let score = score.replace("synth(", "synth(depends = [\"singer.yaml\"], ");
+    p.write("sung.mz", &score);
+    p.write("singer.yaml", "vibrato: 1");
+    run(&["vocals", "sung.mz"], &backend);
+    let declared = report(&backend);
+    assert_eq!(declared["model_pin"], "declared_inputs");
+    let source = |report: &serde_json::Value| report["groups"][0]["phrases"][0]["source"].clone();
+    assert_eq!(source(&declared), "cached_aligned");
+    p.write("singer.yaml", "vibrato: 2");
+    assert_eq!(source(&report(&backend)), "uncached");
 }

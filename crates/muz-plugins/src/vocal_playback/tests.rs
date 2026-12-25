@@ -166,6 +166,7 @@ fn synthesized_vocals_stream_bit_exactly() {
         steps: None,
         seed: None,
         phrase_gap_s: None,
+        depends: Vec::new(),
     };
     let output = synthesize_vocals_with(&request, &cache, &VocalBackend::Builtin, false).unwrap();
     let wav = output.audio_path.clone().unwrap();

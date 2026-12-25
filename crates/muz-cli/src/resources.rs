@@ -101,6 +101,9 @@ fn singers(plan: &PerformancePlan<'_>) -> Vec<Value> {
             rows.push(track);
             continue;
         };
+        if external && requests.iter().any(|r| !r.depends.is_empty()) {
+            track["model_pin"] = json!("declared_inputs");
+        }
         let mut groups = Vec::new();
         for req in requests {
             let mut group = json!({"sample_rate":req.sample_rate,"prompt_available":req.prompt_wav.as_deref().map(|p| Path::new(p).is_file())});

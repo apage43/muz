@@ -9213,6 +9213,7 @@ const VOCAL_SYNTH_OPTIONS: &[&str] = &[
     "steps",
     "seed",
     "take",
+    "depends",
     "phrase_gap_s",
     "scoop_cents",
     "fall_cents",
