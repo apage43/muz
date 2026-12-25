@@ -42,8 +42,17 @@
 //! signal (E0248). The hint-only first pass cannot see these tables and accepts them; a
 //! complete compile ([`PatchExternData::complete`]) reports any that it was not given or
 //! that is not a valid table of its kind (E0203, E0247), never substituting a default.
+//!
+//! # Lists
+//!
+//! `map(xs, fn(x) => ...)` repeats a part of the graph: the function is lowered once for
+//! each element, with its own operator state, and may hold `let`s, `node`s and
+//! `delay.write`s before its value. `xs` is `range(...)`, a list literal, a list `node` or
+//! `let`, or a module list of numbers. A `node` or `let` can bind a list; signals leave it
+//! through `sum(xs)` or `xs[i]` with a constant `i` (the `lists` module).
 
 mod helpers;
+mod lists;
 mod reference;
 use crate::types::{DimType, normalize_unit_value};
 pub use helpers::SignalHelpers;
@@ -132,6 +141,8 @@ pub struct PatchExternData {
     pub shape_tables: BTreeMap<String, Vec<[f32; 2]>>,
     pub wavetables: BTreeMap<String, Vec<Vec<f32>>>,
     pub sample_zones: BTreeMap<String, Vec<SampleZoneSpec>>,
+    /// Module lists of numbers, by the same names.
+    pub number_lists: BTreeMap<String, Vec<(f64, DimType)>>,
     /// Computed tables (see [`computed_tables`]) evaluated by the caller for this compile,
     /// keyed by the span (`start`, `end`) of the call.
     pub computed_tables: BTreeMap<(u32, u32), PatchTableValue>,
@@ -295,6 +306,8 @@ pub enum PatchErrorKind {
         arg: String,
         detail: String,
     },
+    /// E0230: a list, or an operand of `range`, `map`, `sum` or `xs[i]`, that has no meaning.
+    ListArgument { op: String, detail: String },
     /// E0248: a computed table reads a patch-local signal.
     TableReadsSignal { name: String },
     /// E0249: the engine refused the compiled program at this operation.
@@ -308,7 +321,7 @@ impl PatchErrorKind {
             Self::InstanceDimension { .. } => DiagCode::E0202,
             Self::UndefinedIdent { .. } => DiagCode::E0203,
             Self::UnknownCall { .. } => DiagCode::E0213,
-            Self::Unsupported { .. } => DiagCode::E0230,
+            Self::Unsupported { .. } | Self::ListArgument { .. } => DiagCode::E0230,
             Self::UnknownField { .. } => DiagCode::E0231,
             Self::UnknownArgument { .. } => DiagCode::E0232,
             Self::DuplicateArgument { .. } => DiagCode::E0233,
@@ -431,7 +444,9 @@ impl PatchErrorKind {
                 "patch `{patch}` has no parameter `{name}`{}",
                 did_you_mean(candidates)
             ),
-            Self::ConstDomain { op, detail } => format!("`{op}`: {detail}"),
+            Self::ConstDomain { op, detail } | Self::ListArgument { op, detail } => {
+                format!("`{op}`: {detail}")
+            }
             Self::ArgRange {
                 op,
                 arg,
@@ -462,7 +477,7 @@ impl PatchErrorKind {
             ),
             Self::InvalidTable { op, arg, detail } => format!("`{op}` argument `{arg}`: {detail}"),
             Self::TableReadsSignal { name } => format!(
-                "a computed table reads signal `{name}`; tables are fixed when the patch is compiled"
+                "a computed table reads `{name}`, a signal or a name local to `map`; tables are computed once, when the patch is compiled"
             ),
             Self::EngineRejected { patch, detail } => {
                 format!("the engine cannot run patch `{patch}` here: {detail}")
@@ -630,6 +645,13 @@ fn compile_impl(
         wavetables: Vec::new(),
         sample_zones: Vec::new(),
         env: BTreeMap::new(),
+        bound: Vec::new(),
+        unfolded: None,
+        lists: BTreeMap::new(),
+        map_depth: 0,
+        map_elements: 0,
+        expansion_reported: false,
+        element_delays: Vec::new(),
         param_values: BTreeMap::new(),
         compile_time_params: BTreeSet::new(),
         local_consts: BTreeMap::new(),
@@ -792,68 +814,6 @@ fn compile_impl(
     let mut out_pair: Option<(u16, u16)> = None;
     for (stmt_idx, stmt) in patch.stmts.iter().enumerate() {
         match stmt {
-            Stmt::Node(ns) => {
-                let before_delays = lowerer.delay_line_slots;
-                let (idx, dim) = lowerer.lower_expr(&ns.value, StateContext::NodeTop);
-                lowerer.bind_name(&ns.name, idx, dim);
-                lowerer.record_local_const(&ns.name.name, &ns.value);
-                if lowerer.delay_line_slots > before_delays
-                    && let Some(PatchOp::DelayRead { delay_slot, .. }) =
-                        lowerer.ops.get(idx as usize).cloned()
-                {
-                    lowerer
-                        .node_delay_refs
-                        .insert(ns.name.name.clone(), (delay_slot, idx, ns.name.span));
-                }
-            }
-            Stmt::Let(ld) => {
-                if ld.name.name == "oversample" {
-                    lowerer.set_oversample(&ld.value, ld.span);
-                }
-                if table_let_indices.contains(&stmt_idx) {
-                    if let Some(ty) = &ld.ty {
-                        let expected = DimType::from_type_ref(ty);
-                        if !DimType::List.is_compatible_with(expected) {
-                            lowerer.error(
-                                DiagCode::E0202,
-                                ld.value.span,
-                                format!(
-                                    "binding `{}` declared as `{expected}`, found `List`",
-                                    ld.name.name
-                                ),
-                            );
-                        }
-                    }
-                    if lowerer.is_bound(&ld.name.name) {
-                        lowerer.report(
-                            PatchErrorKind::DuplicateBinding {
-                                name: ld.name.name.clone(),
-                            },
-                            ld.name.span,
-                        );
-                    }
-                    lowerer
-                        .local_table_exprs
-                        .insert(ld.name.name.clone(), ld.value.clone());
-                    continue;
-                }
-                let (idx, dim) = lowerer.lower_expr(&ld.value, StateContext::PureOnly);
-                if let Some(ty) = &ld.ty {
-                    let expected = DimType::from_type_ref(ty);
-                    if !dim.is_compatible_with(expected) {
-                        lowerer.error(
-                            DiagCode::E0202,
-                            ld.value.span,
-                            format!(
-                                "binding `{}` declared as `{expected}`, found `{dim}`",
-                                ld.name.name
-                            ),
-                        );
-                    }
-                }
-                lowerer.bind_name(&ld.name, idx, dim);
-                lowerer.record_local_const(&ld.name.name, &ld.value);
-            }
             Stmt::Out(expr, span) | Stmt::Return(Some(expr), span) => {
                 let pair = lowerer.lower_out_expr(expr);
                 if out_pair.is_some() {
@@ -862,26 +822,7 @@ fn compile_impl(
                     out_pair = Some(pair);
                 }
             }
-            Stmt::Expr(e) => {
-                // Allow bare `oversample(2)` and `delay.write(...)` statements inside `patch`.
-                if let ExprKind::Call { callee, args } = &e.kind
-                    && let Some(path) = expr_dotted_name(callee)
-                {
-                    if path == "oversample" {
-                        let b = lowerer.bind(&path, &OVERSAMPLE, args, e.span);
-                        if let Some(a) = b.slots[0] {
-                            lowerer.set_oversample(&a.value, e.span);
-                        }
-                        continue;
-                    }
-                    if path == "delay.write" {
-                        lowerer.lower_expr(e, StateContext::StatefulExpr);
-                        continue;
-                    }
-                }
-                lowerer.lower_expr(e, StateContext::PureOnly);
-            }
-            Stmt::Return(None, _) => {}
+            _ => lowerer.lower_stmt(stmt, table_let_indices.contains(&stmt_idx)),
         }
     }
 
@@ -1764,6 +1705,22 @@ struct PatchLowerer<'a> {
     wavetables: Vec<Vec<Vec<f32>>>,
     sample_zones: Vec<SampleZoneSpec>,
     env: BTreeMap<String, (u16, DimType)>,
+    /// The names in `env` and `local_table_exprs`, in the order they were bound, each with
+    /// the binding that it hides until the `map` element ends.
+    bound: Vec<(String, Option<lists::Binding>)>,
+    /// The innermost expression that `map` could not fold in this element. What contains it
+    /// is not folded either.
+    unfolded: Option<ByteSpan>,
+    /// `let`/`node` bindings of a list, which are in `env` as well.
+    lists: BTreeMap<String, lists::Elements>,
+    /// How many `map` functions enclose the expression being lowered.
+    map_depth: usize,
+    /// How many elements `map` has lowered so far.
+    map_elements: usize,
+    /// Whether the limit on what `map` expands to has been reported.
+    expansion_reported: bool,
+    /// The `delay.read` nodes bound inside `map` functions, one entry per element.
+    element_delays: Vec<(String, (u16, u16, ByteSpan))>,
     /// Value each parameter has in compile-time slots (default or call-site value).
     param_values: BTreeMap<String, (f64, DimType)>,
     compile_time_params: BTreeSet<String>,
@@ -1830,7 +1787,7 @@ impl<'a> PatchLowerer<'a> {
     }
 
     /// Binds a parameter, `node` or `let` name; a name may be bound once per patch.
-    fn bind_name(&mut self, ident: &Ident, idx: u16, dim: DimType) {
+    fn bind_name(&mut self, ident: &Ident, idx: u16, mut dim: DimType) {
         if self.is_bound(&ident.name) {
             self.report(
                 PatchErrorKind::DuplicateBinding {
@@ -1838,7 +1795,12 @@ impl<'a> PatchLowerer<'a> {
                 },
                 ident.span,
             );
+            // Reads of a name bound twice are not checked against either value.
+            if self.map_depth > 0 {
+                dim = DimType::Any;
+            }
         }
+        self.log_binding(&ident.name);
         self.env.insert(ident.name.clone(), (idx, dim));
     }
 
@@ -1850,7 +1812,117 @@ impl<'a> PatchLowerer<'a> {
         }
     }
 
+    /// Lowers one statement of a patch body or of a `map` function in it. `table_only`
+    /// marks a `let` read only as a table argument.
+    fn lower_stmt(&mut self, stmt: &Stmt, table_only: bool) {
+        match stmt {
+            Stmt::Node(ns) if self.is_list(&ns.value) => {
+                let elements = self.lower_list(&ns.value, StateContext::StatefulExpr);
+                self.bind_list(&ns.name, elements);
+            }
+            Stmt::Node(ns) => {
+                let before_delays = self.delay_line_slots;
+                let (idx, dim) = self.lower_expr(&ns.value, StateContext::NodeTop);
+                self.bind_name(&ns.name, idx, dim);
+                self.record_local_const(&ns.name.name, &ns.value);
+                self.record_unseen_list(&ns.name.name, &ns.value);
+                if self.delay_line_slots > before_delays
+                    && let Some(PatchOp::DelayRead { delay_slot, .. }) =
+                        self.ops.get(idx as usize).cloned()
+                {
+                    self.node_delay_refs
+                        .insert(ns.name.name.clone(), (delay_slot, idx, ns.name.span));
+                }
+            }
+            Stmt::Let(ld) => {
+                if ld.name.name == "oversample" {
+                    self.set_oversample(&ld.value, ld.span);
+                }
+                if table_only {
+                    if let Some(ty) = &ld.ty {
+                        let expected = DimType::from_type_ref(ty);
+                        if !DimType::List.is_compatible_with(expected) {
+                            self.error(
+                                DiagCode::E0202,
+                                ld.value.span,
+                                format!(
+                                    "binding `{}` declared as `{expected}`, found `List`",
+                                    ld.name.name
+                                ),
+                            );
+                        }
+                    }
+                    if self.is_bound(&ld.name.name) {
+                        self.report(
+                            PatchErrorKind::DuplicateBinding {
+                                name: ld.name.name.clone(),
+                            },
+                            ld.name.span,
+                        );
+                    }
+                    self.log_binding(&ld.name.name);
+                    self.local_table_exprs
+                        .insert(ld.name.name.clone(), ld.value.clone());
+                    return;
+                }
+                let (idx, dim, elements) = if self.is_list(&ld.value) {
+                    let elements = self.lower_list(&ld.value, StateContext::PureOnly);
+                    (0, DimType::List, Some(elements))
+                } else {
+                    let (idx, dim) = self.lower_expr(&ld.value, StateContext::PureOnly);
+                    (idx, dim, None)
+                };
+                if let Some(ty) = &ld.ty {
+                    let expected = DimType::from_type_ref(ty);
+                    if !dim.is_compatible_with(expected) {
+                        self.error(
+                            DiagCode::E0202,
+                            ld.value.span,
+                            format!(
+                                "binding `{}` declared as `{expected}`, found `{dim}`",
+                                ld.name.name
+                            ),
+                        );
+                    }
+                }
+                if let Some(elements) = elements {
+                    self.bind_list(&ld.name, elements);
+                    return;
+                }
+                self.bind_name(&ld.name, idx, dim);
+                self.record_local_const(&ld.name.name, &ld.value);
+                self.record_unseen_list(&ld.name.name, &ld.value);
+            }
+            Stmt::Expr(e) => {
+                // Allow bare `oversample(2)` and `delay.write(...)` statements inside `patch`.
+                if let ExprKind::Call { callee, args } = &e.kind
+                    && let Some(path) = expr_dotted_name(callee)
+                {
+                    if path == "oversample" {
+                        let b = self.bind(&path, &OVERSAMPLE, args, e.span);
+                        if let Some(a) = b.slots[0] {
+                            self.set_oversample(&a.value, e.span);
+                        }
+                        return;
+                    }
+                    if path == "delay.write" {
+                        self.lower_expr(e, StateContext::StatefulExpr);
+                        return;
+                    }
+                }
+                self.lower_expr(e, StateContext::PureOnly);
+            }
+            // The caller, which knows what an output means there, handles it.
+            Stmt::Out(..) | Stmt::Return(..) => {}
+        }
+    }
+
     fn set_oversample(&mut self, expr: &Expr, span: ByteSpan) {
+        if self.map_depth > 0 {
+            let detail = "`oversample` sets the rate of the whole patch; write it outside `map`";
+            self.list_error("map", detail, span);
+            return;
+        }
         if self.oversample_span.is_some() {
             self.report(PatchErrorKind::InvalidOversample { found: None }, span);
             return;
@@ -1885,13 +1957,18 @@ impl<'a> PatchLowerer<'a> {
 
     /// Every `node <name> = delay.read(...)` must be written by exactly one `delay.write`.
     fn check_delay_pairing(&mut self) {
-        let refs: Vec<(String, u16, ByteSpan)> = self
+        let refs: Vec<(String, (u16, u16, ByteSpan))> = self
             .node_delay_refs
             .iter()
-            .map(|(n, &(slot, _, span))| (n.clone(), slot, span))
+            .map(|(n, &delay)| (n.clone(), delay))
             .collect();
-        for (name, slot, span) in refs {
+        // The same mistake in every element of a `map` is reported once.
+        let mut reported = BTreeSet::new();
+        for (name, (slot, _, span)) in refs.into_iter().chain(self.element_delays.clone()) {
             let writes = self.delay_writes.get(&slot).cloned().unwrap_or_default();
+            if writes.len() != 1 && !reported.insert((span.start, span.end)) {
+                continue;
+            }
             if writes.is_empty() {
                 self.report(PatchErrorKind::DelayNotWritten { name }, span);
             } else if writes.len() > 1 {
@@ -1920,6 +1997,17 @@ impl<'a> PatchLowerer<'a> {
     }
 
     fn const_eval(&self, expr: &Expr) -> Result<ConstVal, PatchError> {
+        self.const_eval_from(expr, &mut |operand| self.const_eval(operand))
+    }
+
+    /// Evaluates `expr` from the values `operand` gives its operands.
+    fn const_eval_from(
+        &self,
+        expr: &Expr,
+        operand: &mut dyn FnMut(&Expr) -> Result<ConstVal, PatchError>,
+    ) -> Result<ConstVal, PatchError> {
+        #[cfg(test)]
+        lists::W_patch_fold_cost::EVALUATED.set(lists::W_patch_fold_cost::EVALUATED.get() + 1);
         let err = |kind: PatchErrorKind| PatchError {
             kind,
             span: expr.span,
@@ -1959,7 +2047,7 @@ impl<'a> PatchLowerer<'a> {
                 Err(err(self.unknown_field_kind(base, field)))
             }
             ExprKind::Unary { op, expr: inner } => {
-                let mut v = self.const_eval(inner)?;
+                let mut v = operand(inner)?;
                 match op {
                     UnaryOp::Pos => {}
                     UnaryOp::Neg => v.value = -v.value,
@@ -1991,8 +2079,8 @@ impl<'a> PatchLowerer<'a> {
                         what: binary_op_label(*op).to_owned(),
                     }));
                 }
-                let l = self.const_eval(lhs)?;
-                let r = self.const_eval(rhs)?;
+                let l = operand(lhs)?;
+                let r = operand(rhs)?;
                 let dim_err = |m: String| err(PatchErrorKind::Dimension { message: m });
                 let (value, dim) = match op {
                     BinaryOp::Add => (
@@ -2038,8 +2126,9 @@ impl<'a> PatchLowerer<'a> {
             }
             ExprKind::Call { callee, args } => {
                 let path = expr_dotted_name(callee).unwrap_or_default();
-                self.const_call(&path, args, expr.span)
+                self.const_call(&path, args, expr.span, operand)
             }
+            ExprKind::Index { base, index } => self.const_index(base, index, expr.span),
             other => Err(err(PatchErrorKind::Unsupported {
                 what: expr_kind_label(other).to_owned(),
             })),
@@ -2096,6 +2185,7 @@ impl<'a> PatchLowerer<'a> {
         path: &str,
         args: &[CallArg],
         span: ByteSpan,
+        operand: &mut dyn FnMut(&Expr) -> Result<ConstVal, PatchError>,
     ) -> Result<ConstVal, PatchError> {
         let err = |kind: PatchErrorKind| PatchError { kind, span };
         let Some(sig) = op_signature(path) else {
@@ -2128,7 +2218,7 @@ impl<'a> PatchLowerer<'a> {
             .zip(sig.args.iter().map(|s| s.kind));
         let extra_kind = sig.variadic.unwrap_or(SIG_ANY);
         for (a, kind) in arg_list.chain(bound.extra.iter().map(|a| (*a, extra_kind))) {
-            let c = self.const_eval(&a.value)?;
+            let c = operand(&a.value)?;
             let want = match kind {
                 ArgKind::Signal(d) | ArgKind::Const(d) => d,
                 _ => ArgDim::AnyNumeric,
@@ -2565,6 +2655,9 @@ impl<'a> PatchLowerer<'a> {
         if let Some(value) = self.helper_expr(expr) {
             return value;
         }
+        if let Some(value) = self.folded(expr) {
+            return value;
+        }
         match &expr.kind {
             ExprKind::Number { value, unit, .. } => {
                 let norm = normalize_unit_value(*value, *unit);
@@ -2589,6 +2682,9 @@ impl<'a> PatchLowerer<'a> {
                     );
                     let idx = self.push_op(PatchOp::Const(0.0));
                     return (idx, DimType::Any);
+                }
+                if matches!(self.env.get(name), Some((_, DimType::List))) {
+                    return self.list_as_signal(&format!("list `{name}`"), expr.span);
                 }
                 if let Some(&(idx, dim)) = self.env.get(name) {
                     return (idx, dim);
@@ -2766,6 +2862,8 @@ impl<'a> PatchLowerer<'a> {
                 let path = expr_dotted_name(callee).unwrap_or_default();
                 self.lower_patch_call(&path, args, expr.span, ctx)
             }
+            ExprKind::Index { base, index } => self.lower_index(base, index),
+            ExprKind::List(_) => self.list_as_signal("a list", expr.span),
             other => {
                 self.report(
                     PatchErrorKind::Unsupported {
@@ -2776,6 +2874,16 @@ impl<'a> PatchLowerer<'a> {
                 (self.push_op(PatchOp::Const(0.0)), DimType::Any)
             }
         }
+    }
+
+    fn list_as_signal(&mut self, what: &str, span: ByteSpan) -> (u16, DimType) {
+        self.report(
+            PatchErrorKind::Unsupported {
+                what: format!("reading {what} as one signal (use `sum(xs)` or an element `xs[0]`)"),
+            },
+            span,
+        );
+        (self.push_op(PatchOp::Const(0.0)), DimType::Any)
     }
 
     /// Implements the stateful-operator placement rule from the module docs.
@@ -2835,6 +2943,13 @@ impl<'a> PatchLowerer<'a> {
             None => {
                 if let Some(value) = self.inline_helper(path, args, span, ctx) {
                     return value;
+                }
+                match path {
+                    "sum" => return self.lower_sum(args, span, ctx),
+                    "map" | "range" => {
+                        return self.list_as_signal(&format!("the list `{path}(...)`"), span);
+                    }
+                    _ => {}
                 }
                 let label = if path.is_empty() { "<expr>" } else { path };
                 self.report(
@@ -4372,6 +4487,7 @@ pub fn computed_tables(patch: &PatchDecl) -> Vec<ComputedTable<'_>> {
                 Stmt::Node(ns) => Some(ns.name.name.as_str()),
                 _ => None,
             })
+            .chain(map_locals(patch))
             .collect(),
         reads: BTreeMap::new(),
     };
@@ -4427,6 +4543,36 @@ pub fn computed_tables(patch: &PatchDecl) -> Vec<ComputedTable<'_>> {
     }
     out.extend(inline.into_iter().map(|e| scope.describe(e, None)));
     out
+}
+
+/// Names bound inside the `map` functions of `patch`. Each element has its own value, and
+/// a computed table is evaluated once for the patch.
+fn map_locals(patch: &PatchDecl) -> BTreeSet<&str> {
+    fn visit<'a>(expr: &'a Expr, names: &mut BTreeSet<&'a str>) {
+        match &expr.kind {
+            ExprKind::Lambda { params, .. } => {
+                names.extend(params.iter().map(|p| p.name.name.as_str()));
+            }
+            ExprKind::Block { stmts, .. } => names.extend(stmts.iter().filter_map(|s| match s {
+                Stmt::Let(ld) => Some(ld.name.name.as_str()),
+                Stmt::Node(ns) => Some(ns.name.name.as_str()),
+                _ => None,
+            })),
+            _ => {}
+        }
+        for_each_child(expr, &mut |child| visit(child, names));
+    }
+    let mut names = BTreeSet::new();
+    let values = patch.stmts.iter().filter_map(|s| match s {
+        Stmt::Let(ld) => Some(&ld.value),
+        Stmt::Node(ns) => Some(&ns.value),
+        Stmt::Out(e, _) | Stmt::Return(Some(e), _) | Stmt::Expr(e) => Some(e),
+        Stmt::Return(None, _) => None,
+    });
+    for e in values.chain(&patch.out_expr) {
+        visit(e, &mut names);
+    }
+    names
 }
 
 /// (parameters read, signals read) of a computed table; see [`ComputedTable`].

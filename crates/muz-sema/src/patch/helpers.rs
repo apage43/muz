@@ -50,6 +50,10 @@ impl SignalHelpers {
         helpers
     }
 
+    pub(super) fn defines(&self, name: &str) -> bool {
+        self.definitions.contains_key(name)
+    }
+
     pub fn fingerprint(&self) -> u64 {
         self.fingerprint
     }

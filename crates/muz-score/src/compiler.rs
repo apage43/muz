@@ -2747,6 +2747,13 @@ fn collect_extern_value(
             if let Some(zones) = table.zones {
                 extern_data.sample_zones.insert(full.to_owned(), zones);
             }
+            let numbers = xs.iter().map(|x| match x {
+                Value::Num { value, dim, .. } => Some((*value, (*dim).into())),
+                _ => None,
+            });
+            if let Some(numbers) = numbers.collect() {
+                extern_data.number_lists.insert(full.to_owned(), numbers);
+            }
         }
         Value::Module(sub) if depth < MAX_DEPTH => {
             collect_extern_map(full, sub, depth + 1, consts, extern_data);

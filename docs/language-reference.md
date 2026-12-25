@@ -370,6 +370,27 @@ Define the helper in the patch's module with one arithmetic expression. Pass eac
 
 The signal path rejects recursion, branching, dynamic calls, captures, defaults and named helper arguments. Expansion is limited to 16 nested calls and 4,096 expression visits per patch. Functions that build tables before playback still run in the score evaluator.
 
+### Repeating part of a patch
+
+`map` builds the same nodes for each element of a list: the bands of a filter bank, the modes of a struck body, the taps of a multitap delay. This vocoder shapes a carrier on the right input with the voice on the left.
+
+```mz
+patch vocoder(q: Scalar = 6, release: Time = 30ms) : Fx {
+  node bands = map(range(22), fn(i) {
+    let hz = 110Hz * pow(1.25, i)
+    node level = slew(abs(filter.svf_bp(audio.in_l, hz, q)), 3ms, release)
+    filter.svf_bp(audio.in_r, hz, q) * level
+  })
+  out stereo(sum(bands) * 0.1)
+}
+```
+
+The function runs when the patch is compiled, once per element, and every element has its own filters, envelopes and delays. It is one expression, or a block of `let`, `node` and `delay.write` lines that ends with the element's value. The names inside it belong to one element.
+
+- **The list** is `range(...)`, a literal such as `[1.0, 2.76, 5.4]`, a list `node` or `let` of the patch, or a module list of numbers. A `range` bound is fixed when the patch is compiled, so a patch parameter used there cannot be automated.
+- **Reading it back:** a `node` or `let` can hold a list. `sum(bands)` adds its signals, `bands[0]` picks one, and `bands[-1]` picks the last. The position is a constant, which includes the `i` of a `map`. A list on its own is not a signal (`E0230`).
+- **Limits:** a list holds at most 256 elements, and `map` can expand a patch to at most 8,192 instructions and visit at most 8,192 elements (`E0230`). An error in a later element names it. A computed table is shared by all elements and cannot read their names (`E0248`). A table literal can.
+
 ### Patch operators and state
 
 - **Stateful operator placement:** Stateful operators (`osc`, `osc.*`, `noise.*`, `filter.*`, `waveguide.*`, `env.*`, `wavetable`, `shape`, `bow_junction`, `resonator`, `slew`, `hold`, `zone_reader`, `delay.read`, `delay.write`) may appear anywhere inside the right-hand side of a `node` or inside the `out` expression (including inline and nested). They are forbidden in `let` bindings and bare statements (`E0210`), except bare `delay.write(...)`. `delay.read(...)` must be the entire right-hand side of a `node` and must be written by exactly one `delay.write` (`E0238`-`E0240`).

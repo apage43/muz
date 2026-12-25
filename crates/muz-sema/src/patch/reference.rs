@@ -96,5 +96,6 @@ pub fn signal_reference() -> String {
     for name in OP_NAMES {
         writeln!(out, "- `{}`", signature(name)).unwrap();
     }
+    out.push_str("\n### Lists\n\n`map(range(8), fn(i) => ...)` builds one signal per element, each with its own state. Read the list with `sum(xs)` or `xs[i]`.\n");
     out
 }

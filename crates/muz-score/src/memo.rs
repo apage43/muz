@@ -231,6 +231,12 @@ fn patch_reads_hash(
         for (k, v) in named(&extern_data.sample_zones, name) {
             (4u8, k, semantic_hash_of("zones", v)).hash(&mut h);
         }
+        for (k, v) in named(&extern_data.number_lists, name) {
+            (5u8, k).hash(&mut h);
+            for (x, d) in v {
+                (x.to_bits(), d).hash(&mut h);
+            }
+        }
         0xFFu8.hash(&mut h);
     }
     extern_data.helpers.fingerprint().hash(&mut h);

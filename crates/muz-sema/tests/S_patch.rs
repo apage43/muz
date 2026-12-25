@@ -79,7 +79,7 @@ fn unsupported_expressions_are_errors_not_zero() {
         ("note.age % 0.5s", "modulo `%`"),
         ("if amt > 0.25 { 1.0 } else { 0.5 }", "`if` expression"),
         ("[1.0, 2.0][0]", "indexing"),
-        ("[1.0, 2.0]", "a list literal"),
+        ("[1.0, 2.0]", "reading list `g`"),
         ("fn(x) => x", "a lambda"),
         ("\"loud\"", "a string literal"),
         ("{ a: 1 }", "a record literal"),

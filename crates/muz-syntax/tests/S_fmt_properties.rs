@@ -677,3 +677,13 @@ fn lyrics_after_a_pattern_part_round_trip() {
         &format!("{head}\n  lyrics \"wa- ter\n    ooh\"\n"),
     );
 }
+
+#[test]
+fn s_fmt_map_functions_in_a_patch_are_indented_blocks() {
+    let src = "patch bank() : Fx {\n node xs = map(range( 22 ),fn(i) {\n let hz=110Hz*pow(1.25,i)\n   node x=filter.svf_bp(audio.in_l,hz)\n x*0.5\n })\nout stereo(sum( xs ),xs [ -1 ])\n}\n";
+    let out = assert_fmt_properties("map in a patch", src);
+    assert_eq!(
+        out,
+        "patch bank() : Fx {\n  node xs = map(range(22), fn(i) {\n    let hz = 110Hz * pow(1.25, i)\n    node x = filter.svf_bp(audio.in_l, hz)\n    x * 0.5\n  })\n  out stereo(sum(xs), xs[-1])\n}\n"
+    );
+}
