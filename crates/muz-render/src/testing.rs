@@ -2,12 +2,14 @@
 //! external plugin that delays its input by the latency it reports and can
 //! change that latency and ask for a restart the way a hosted plugin does,
 //! announce its real latency only once it processes, or crash the process
-//! while rendering the way a broken plugin does.
+//! while rendering the way a broken plugin does. Played as an instrument it
+//! hums the last note struck, with a phase that depends on everything played
+//! before.
 
 use muz_plugins::{
     Activation, ActivationConfig, EditorError, EditorMode, EditorRect, EditorView, HostError,
     ParamMapping, ParamSlot, ParentWindowHandle, PluginBlock, PluginController,
-    PluginEditorSession, PluginProcessor,
+    PluginEditorSession, PluginEvent, PluginProcessor,
 };
 use muz_types::{DeviceCategory, DeviceInstanceSpec, DeviceSpec, ParamIdx, ParamScale, ParamSpec};
 use std::collections::{BTreeMap, VecDeque};
@@ -220,6 +222,8 @@ impl PluginController for FakeController {
                 settled: false,
                 after_settle: *self.plugin.after_settle.lock().unwrap(),
                 announce: self.plugin.running_latency.map(|_| self.plugin.clone()),
+                hum: None,
+                phase: 0.0,
             }),
             latency_frames: reported,
             bend_by_expression: false,
@@ -314,6 +318,9 @@ struct DelayProcessor {
     crash: Arc<AtomicBool>,
     /// The plugin to announce the running latency to, until the first block.
     announce: Option<Arc<FakePlugin>>,
+    /// The note sounding and its key.
+    hum: Option<(i32, i16)>,
+    phase: f32,
 }
 
 impl PluginProcessor for DelayProcessor {
@@ -322,6 +329,8 @@ impl PluginProcessor for DelayProcessor {
             line.clear();
             line.resize(self.delay, self.priming);
         }
+        self.hum = None;
+        self.phase = 0.0;
     }
 
     fn process(&mut self, block: PluginBlock<'_, '_>) {
@@ -338,6 +347,21 @@ impl PluginProcessor for DelayProcessor {
             plugin.announced.store(true, Ordering::Release);
             plugin.restart.store(true, Ordering::Release);
         }
+        for timed in block.events {
+            match timed.event {
+                PluginEvent::NoteOn { note, .. } => self.hum = Some((note.note_id, note.key)),
+                PluginEvent::NoteOff { note, .. }
+                    if self.hum.is_some_and(|(id, _)| id == note.note_id) =>
+                {
+                    self.hum = None;
+                }
+                _ => {}
+            }
+        }
+        let step = self.hum.map_or(0.0, |(_, key)| 0.0005 * f32::from(key));
+        let phase = self.phase;
+        let level = if self.hum.is_some() { 0.2 } else { 0.0 };
+        self.phase = (phase + step * block.frames as f32).fract();
         let audio = block.audio;
         for (channel, line) in self.lines.iter_mut().enumerate() {
             for i in block.offset..block.offset + block.frames {
@@ -347,7 +371,8 @@ impl PluginProcessor for DelayProcessor {
                     .and_then(|c| c.get(i))
                     .copied()
                     .unwrap_or(0.0);
-                line.push_back(input);
+                let tone = (phase + step * (i - block.offset) as f32).fract() - 0.5;
+                line.push_back(input + level * tone);
                 let output = line.pop_front().unwrap_or(0.0);
                 if let Some(slot) = audio.outputs.get_mut(channel).and_then(|c| c.get_mut(i)) {
                     *slot = output;

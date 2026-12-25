@@ -3551,7 +3551,7 @@ impl EngineWorker {
 
     fn apply_frozen_input(&mut self, id: NodeId) {
         self.audition_cache.invalidate(id, true);
-        self.live.invalidate();
+        self.live.frozen_changed();
         if let Some(input) = &self.frozen_inputs[id.0 as usize] {
             if let Some(exec) = &mut self.executor {
                 exec.set_frozen_input(id, input.pcm.clone(), input.captured.clone());

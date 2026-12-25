@@ -203,6 +203,7 @@ impl SnapshotJob<'_> {
 pub struct GraphCheckpoint {
     input_digests: BTreeMap<NodeId, u64>,
     rate: u32,
+    /// Every kernel that runs ([`Slot::idle`] ones are reset instead).
     states: BTreeMap<NodeId, Vec<u8>>,
     frozen: BTreeMap<NodeId, (Option<FrozenNode>, bool)>,
     delays: Vec<Delay>,
@@ -607,6 +608,16 @@ struct Slot {
     offline_wait: std::time::Duration,
 }
 impl Slot {
+    /// The kernel does not run: the node replays a frozen output, or only
+    /// feeds nodes that do. It is reset before it runs again, so it has no
+    /// state worth saving, and an external plugin could not save any.
+    fn idle(&self) -> bool {
+        !self.needed
+            || self
+                .node
+                .as_ref()
+                .is_some_and(|node| matches!(node.frozen, Some(FrozenNode::Output { .. })))
+    }
     fn advance_tap(&mut self, n: usize) -> Result<(), GraphError> {
         let node = self.node.as_ref().ok_or(GraphError::WorkerLost)?;
         if let Some(buffer) = self.cache_capture.as_mut()
@@ -1509,13 +1520,17 @@ impl GraphExecutor {
             }
         }
     }
-    /// Each kernel's snapshot size now, for [`SnapshotBuffers::prefaulted`].
+    /// The snapshot size now of each kernel a checkpoint saves, for
+    /// [`SnapshotBuffers::prefaulted`].
     pub fn snapshot_lens(&self) -> Vec<(NodeId, usize)> {
-        self.nodes()
+        self.slots
+            .iter()
+            .filter(|slot| !slot.idle())
+            .filter_map(|slot| slot.node.as_ref())
             .map(|node| (node.id, node.kernel.snapshot_byte_len()))
             .collect()
     }
-    /// Every kernel's snapshot, or the first node (in graph order) that could not write one.
+    /// The snapshot of every kernel that runs, or the first node (in graph order) that could not write one.
     /// A buffer in `recycle` is reused for the node it held, so a checkpoint taken while
     /// playing does not fault in fresh pages. Large states are written on several threads.
     fn snapshot_states(
@@ -1526,6 +1541,7 @@ impl GraphExecutor {
         let mut jobs: Vec<SnapshotJob<'_>> = self
             .slots
             .iter_mut()
+            .filter(|slot| !slot.idle())
             .filter_map(|slot| slot.node.as_deref_mut())
             .enumerate()
             .map(|(order, node)| {
@@ -1667,7 +1683,10 @@ impl GraphExecutor {
         if checkpoint.input_digests != self.graph.input_digests
             || checkpoint.edges != self.graph.edges
             || checkpoint.nodes != self.graph.nodes
-            || checkpoint.states.keys().ne(self.indices.keys())
+            || checkpoint
+                .states
+                .keys()
+                .any(|id| !self.indices.contains_key(id))
             || checkpoint.delays.len() != self.delays.len()
             || checkpoint
                 .delays
@@ -1686,6 +1705,7 @@ impl GraphExecutor {
         {
             return Err(Restore::Mismatch);
         }
+        // Only a kernel that runs now holds state to put back on a failure.
         let backup = self
             .snapshot_states(sample_rate, BTreeMap::new())
             .map_err(|(node, error)| Restore::Kernel(node, error))?;
@@ -1693,15 +1713,17 @@ impl GraphExecutor {
             let Some(node) = self.slots[i].node.as_mut() else {
                 continue;
             };
-            if let Err(err) = node
-                .kernel
-                .read_snapshot(sample_rate, &checkpoint.states[&node.id])
-            {
+            let Some(state) = checkpoint.states.get(&node.id) else {
+                continue;
+            };
+            if let Err(err) = node.kernel.read_snapshot(sample_rate, state) {
                 let failed = node.id;
                 for node in self.slots[..=i].iter_mut().filter_map(|s| s.node.as_mut()) {
-                    node.kernel
-                        .read_snapshot(sample_rate, &backup[&node.id])
-                        .map_err(|error| Restore::Kernel(node.id, error))?;
+                    if let Some(state) = backup.get(&node.id) {
+                        node.kernel
+                            .read_snapshot(sample_rate, state)
+                            .map_err(|error| Restore::Kernel(node.id, error))?;
+                    }
                 }
                 return Err(Restore::Kernel(failed, err));
             }
@@ -1713,6 +1735,7 @@ impl GraphExecutor {
             if let Some(node) = slot.node.as_mut() {
                 (node.frozen, node.needs_reset) =
                     checkpoint.frozen.get(&node.id).cloned().unwrap_or_default();
+                node.needs_reset |= !checkpoint.states.contains_key(&node.id);
                 node.silent = false;
             }
         }

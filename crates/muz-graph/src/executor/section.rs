@@ -720,8 +720,7 @@ impl GraphExecutor {
     /// A needed, un-frozen node whose state a checkpoint cannot capture.
     fn checkpoint_blocker(&self) -> Option<CheckpointIssueKind> {
         self.slots.iter().find_map(|slot| {
-            let node = slot.node.as_ref()?;
-            if !slot.needed || matches!(node.frozen, Some(super::FrozenNode::Output { .. })) {
+            if slot.idle() {
                 return None;
             }
             match self.graph.nodes.get(&slot.id)?.horizon {
@@ -961,7 +960,9 @@ impl GraphExecutor {
             if live.is_some() || reset {
                 frozen.insert(id, (live, reset));
             }
-            states.insert(id, state);
+            if !slot.idle() {
+                states.insert(id, state);
+            }
         }
         if r.len()? != self.delays.len() {
             return mismatch;

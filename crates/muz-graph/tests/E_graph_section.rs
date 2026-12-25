@@ -615,18 +615,7 @@ impl AudioKernel for Opaque {
 #[test]
 fn a_graph_with_an_opaque_plugin_renders_from_the_start() {
     let piece = piece(false);
-    let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
-    for d in &piece.topo.devices {
-        let k: Box<dyn AudioKernel> = if d.node_id == NodeId(3) {
-            Box::new(Opaque(d.node_id, 0.))
-        } else {
-            let mut k = instantiate_kernel(d, RATE).expect("kernel");
-            k.reset(RATE);
-            k
-        };
-        kernels.insert(d.node_id, k);
-    }
-    let mut exec = GraphExecutor::new(&piece.topo, kernels).unwrap();
+    let mut exec = executor_with_plugin(&piece);
     let full = exec
         .try_render_scheduled(&piece.schedule, RATE, 0, END as usize)
         .unwrap();
@@ -650,6 +639,61 @@ fn a_graph_with_an_opaque_plugin_renders_from_the_start() {
         assert_identical(&render.master, &slice(&full, B..END), "opaque plugin");
     }
     assert_eq!(store.total_bytes().unwrap(), 0);
+}
+
+/// `piece(false)` with the lead's reverb replaced by an opaque plugin.
+fn executor_with_plugin(piece: &Piece) -> GraphExecutor {
+    let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
+    for d in &piece.topo.devices {
+        let mut k: Box<dyn AudioKernel> = if d.node_id == NodeId(3) {
+            Box::new(Opaque(d.node_id, 0.))
+        } else {
+            instantiate_kernel(d, RATE).expect("kernel")
+        };
+        k.reset(RATE);
+        kernels.insert(d.node_id, k);
+    }
+    GraphExecutor::new(&piece.topo, kernels).unwrap()
+}
+
+#[test]
+fn a_frozen_plugin_leaves_the_native_graph_checkpointable() {
+    let piece = piece(false);
+    let mut captures = BTreeMap::from([(NodeId(3), StereoBuffer::default())]);
+    let full = executor_with_plugin(&piece)
+        .render_exact(
+            &piece.schedule,
+            RATE,
+            RangeRequest::new(0..END).node_captures(&mut captures),
+            None,
+        )
+        .unwrap()
+        .master;
+    let stem = std::sync::Arc::new(captures.remove(&NodeId(3)).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let store = CheckpointStore::open(dir.path(), 1 << 30).unwrap();
+    for expected in [RangeStart::Beginning, RangeStart::Checkpoint { frame: B }] {
+        let mut exec = executor_with_plugin(&piece);
+        exec.set_frozen_stem(NodeId(3), stem.clone());
+        let render = exec
+            .render_exact(
+                &piece.schedule,
+                RATE,
+                RangeRequest::new(B..END),
+                Some(&store),
+            )
+            .unwrap();
+        assert!(render.issues.is_empty(), "{:?}", render.issues);
+        assert_eq!(render.start, expected);
+        assert_identical(&render.master, &slice(&full, B..END), "warm plugin stem");
+
+        // Thawed after a restore, the plugin starts over with the others.
+        exec.clear_frozen_stem(NodeId(3));
+        let thawed = exec
+            .render_exact(&piece.schedule, RATE, RangeRequest::new(0..END), None)
+            .unwrap();
+        assert_identical(&thawed.master, &full, "thawed plugin");
+    }
 }
 
 #[test]

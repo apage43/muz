@@ -9,6 +9,7 @@ use super::*;
 use crate::testing::{FakePlugin, fake_plugin_loader};
 use muz_plugins::{IsolationError, PluginError, serve_plugin_host_stdio};
 use muz_score::{CompiledWorkspace, compile_target};
+use muz_types::NodeId;
 use std::path::Path;
 use std::process::Command;
 
@@ -423,4 +424,165 @@ fn receipt_separates_full_plugin_prepass_from_the_requested_interval() {
             .any(|d| d.lookup == "fresh")
     );
     assert_eq!(fresh.master, first.master);
+}
+
+/// Four bars at 240 bpm. `keys` plays an external synth; `glue` and `air` are
+/// buses with an external effect each, `glue`'s keyed by `kick`.
+const PLUGIN_SYNTH_AND_BUSES: &str = r#"piece plugin_buses
+meter 4/4
+tempo 240bpm
+form a:1 b:1 c:1 d:1
+tail 0.5s
+
+part chords : Mono { score { | c4:w | e4:h g4~:h | g4:h c4:h | e4:w | } }
+part line : Mono { score { | c3:q d3:q e3:q g3:q | c3:w | d3:h e3:h | c3:w | } }
+part pulse : Mono { score { | c2:q c2:q c2:q c2:q | c2:w | c2:h c2:h | c2:w | } }
+
+bus glue = [fx.comp(sidechain = kick @ -6dB), fx.reverb()] -> master
+bus air = [fx.gain(), fx.delay()] -> master
+track keys = chords -> synth.studio() -> [fx.chorus()] -> glue
+track bass = line -> synth.studio() -> air
+track kick = pulse -> synth.studio() -> master
+automate bass.instrument.cutoff = curve([[0beats, 400], [16beats, 4000]], "linear")
+"#;
+
+/// Compiles `src`, turns the `keys` synth and the first effect of each bus
+/// into fake plugins, and prepares it. Returns the plugin nodes too:
+/// the synth, `glue`'s effect and `air`'s effect.
+fn prepare_plugin_buses(dir: &Path, src: &str) -> (PreparedRender, [NodeId; 3]) {
+    const PLUGIN: &str = "test.x_render.buses";
+    let path = dir.join("plugin_buses.mz");
+    std::fs::write(&path, src).unwrap();
+    let mut ws = compile_target(&path).unwrap_or_else(|d| panic!("{d:#?}"));
+    let topology = std::sync::Arc::make_mut(&mut ws.topology);
+    let insert = |id: &str| {
+        let bus = topology.buses.iter().find(|b| b.bus_id == id).unwrap();
+        bus.insert_nodes[0]
+    };
+    let keys = topology.tracks.iter().find(|t| t.track_id == "keys");
+    let nodes = [
+        keys.unwrap().instrument_node.unwrap(),
+        insert("glue"),
+        insert("air"),
+    ];
+    FakePlugin::register(PLUGIN, 96);
+    for device in &mut topology.devices {
+        if nodes.contains(&device.node_id) {
+            device.spec.category = muz_types::DeviceCategory::ExternalPlugin;
+            device.spec.params.clear();
+            device.param_values.clear();
+            device.plugin_bundle_id = Some(PLUGIN.to_owned());
+            device.asset_path = Some(installed_module(dir).to_string_lossy().into_owned());
+        }
+    }
+    let prepared = PreparedRender::prepare(
+        &ws,
+        ensure_renderable_topology(&ws),
+        &PrepareOptions {
+            plugin_loader: Some(fake_plugin_loader),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    (prepared, nodes)
+}
+
+#[test]
+fn repeated_exact_sections_restore_native_state_around_warm_plugin_stems() {
+    let dir = tempfile::tempdir().unwrap();
+    let prepare = || prepare_plugin_buses(dir.path(), PLUGIN_SYNTH_AND_BUSES).0;
+    let full = prepare().render(&no_cache()).unwrap().master;
+    let request = |frames: std::ops::Range<u64>| {
+        RenderRequest {
+            scope: RenderScope::Span {
+                frames,
+                mode: SectionMode::Exact,
+            },
+            ..RenderRequest::full()
+        }
+        .stem_cache(StemCaching::Dir(dir.path().join("stems")))
+        .checkpoints(Checkpoints::Dir(dir.path().join("checkpoints")))
+    };
+    let (from, to) = (48_000 * 2 + 77, 48_000 * 3);
+    // The first request prepares the plugin stems; every later one, from a new
+    // preparation, starts at the checkpoint.
+    for (attempt, expected) in [None, Some(from - from % 256), Some(from - from % 256)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut prepared = prepare();
+        let section = prepared.render(&request(from..to)).unwrap();
+        assert!(
+            section.warnings.is_empty(),
+            "attempt {attempt}: {:?}",
+            section.warnings
+        );
+        assert_eq!(
+            section.exactness,
+            Exactness::Exact {
+                from_checkpoint: expected
+            },
+            "attempt {attempt}"
+        );
+        let range = from as usize..to as usize;
+        assert!(section.master.0.iter().any(|s| s.abs() > 1e-3));
+        assert_eq!(section.master.0, full.0[range.clone()], "attempt {attempt}");
+        assert_eq!(section.master.1, full.1[range], "attempt {attempt}");
+        // The same preparation can go back to rendering its plugins live.
+        assert_eq!(prepared.render(&no_cache()).unwrap().master, full);
+    }
+}
+
+#[test]
+fn plugin_bus_stems_follow_their_automation_and_sidechain_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = RenderRequest {
+        scope: RenderScope::Span {
+            frames: 48_000 * 2..48_000 * 3,
+            mode: SectionMode::Exact,
+        },
+        ..RenderRequest::full()
+    }
+    .stem_cache(StemCaching::Dir(dir.path().join("stems")))
+    .checkpoints(Checkpoints::Dir(dir.path().join("checkpoints")));
+    let render = |name: &str, src: &str| {
+        let (mut prepared, nodes) = prepare_plugin_buses(dir.path(), src);
+        let cached = prepared.render(&request).unwrap().master;
+        let hits = nodes.map(|node| prepared.last_stem_cache_hits.contains(&node));
+        let live = prepared
+            .render(&request.clone().stem_cache(StemCaching::Off))
+            .unwrap()
+            .master;
+        assert_eq!(cached, live, "{name}");
+        hits
+    };
+    let src = PLUGIN_SYNTH_AND_BUSES;
+    assert_eq!(render("cold", src), [false; 3]);
+    assert_eq!(render("warm", src), [true; 3]);
+    // [synth, bus keyed by `kick`, bus fed by the automated `bass`]
+    for (name, old, new, hits) in [
+        ("automation", "4000]]", "2000]]", [true, true, false]),
+        (
+            "sidechain level",
+            "kick @ -6dB",
+            "kick @ -9dB",
+            [true, false, true],
+        ),
+        (
+            "sidechain notes",
+            "| c2:h c2:h |",
+            "| c2:h d2:h |",
+            [true, false, true],
+        ),
+        (
+            "after the bus effect",
+            "fx.delay()",
+            "fx.delay(mix = 0.4)",
+            [true; 3],
+        ),
+    ] {
+        let edited = src.replace(old, new);
+        assert_ne!(edited, src, "{name}");
+        assert_eq!(render(name, &edited), hits, "{name}");
+    }
 }

@@ -14,7 +14,8 @@
 //! - **Exact**: the nearest in-memory checkpoint at or before the target is restored (or
 //!   the kernels reset to frame zero), so the result is sample-identical to playing from
 //!   the top. Checkpoints are also taken while playing, every [`LiveChase::interval`]. A
-//!   graph whose kernels cannot snapshot (hosted plugins) is caught up from frame zero.
+//!   graph with a running kernel that cannot snapshot (a hosted plugin on a strip that
+//!   is not frozen) is caught up from frame zero.
 //!
 //! In both modes the state at a seek target, a pause and a loop start is saved, so
 //! returning there (a loop wrap, a resume, the same cue again) restores it instead of
@@ -196,6 +197,13 @@ impl LiveChase {
         self.wanted = None;
         self.bytes = 0;
         self.exact = false;
+    }
+
+    /// A strip was frozen or thawed. Freezing can take the last kernel that cannot
+    /// snapshot out of the running graph.
+    pub fn frozen_changed(&mut self) {
+        self.invalidate();
+        self.unsupported = false;
     }
 
     /// A live block `[start, start + frames)` was rendered.

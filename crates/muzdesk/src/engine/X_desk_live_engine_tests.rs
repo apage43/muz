@@ -1282,6 +1282,67 @@ fn three_recent_live_shortfalls_raise_the_bounce_suggestion() {
     engine.shutdown();
 }
 
+/// Silent, and like a hosted plugin unable to save its state.
+struct Unsaved(NodeId);
+impl SnapshotBlob for Unsaved {
+    fn snapshot_byte_len(&self) -> usize {
+        0
+    }
+    fn write_snapshot(&self, _: u32, _: &mut [u8]) -> Result<usize, SnapshotError> {
+        Err(SnapshotError::UnsupportedByKernel)
+    }
+    fn read_snapshot(&mut self, _: u32, _: &[u8]) -> Result<(), SnapshotError> {
+        Err(SnapshotError::UnsupportedByKernel)
+    }
+}
+impl AudioKernel for Unsaved {
+    fn node_id(&self) -> NodeId {
+        self.0
+    }
+    fn horizon(&self) -> RenderHorizon {
+        RenderHorizon::OpaqueCachedStem { input_digest: 0 }
+    }
+    fn reset(&mut self, _: u32) {}
+    fn process(
+        &mut self,
+        _: TransportSlice,
+        _: &[GestureEvent],
+        _: &mut AudioBlock<'_>,
+    ) -> ProcessStatus {
+        ProcessStatus::SOUNDING
+    }
+}
+
+#[test]
+fn freezing_a_plugin_strip_lets_seeks_restore_checkpoints() {
+    let ws = compile("freeze-seek", &gain_step_piece("probe", ""));
+    let mut h = loaded(&ws);
+    h.worker.live.interval = ENGINE_BLOCK_FRAMES as u64 * 64;
+    let node = instrument_of(&h, "ta");
+    let exec = h.worker.executor.as_mut().unwrap();
+    let _ = exec.replace_kernel(node, Box::new(Unsaved(node)));
+    h.worker.handle_cmd(EngineCmd::Play);
+    take(&mut h, 40_000);
+    assert_eq!(h.worker.live.checkpoint_frames().count(), 0);
+
+    let pcm = vec![0.125; 96_000];
+    h.worker.handle_cmd(EngineCmd::SetFrozenInput(
+        *ws.topology.tracks[0].insert_nodes.last().unwrap(),
+        Some(FrozenInput {
+            pcm: Arc::new((pcm.clone(), pcm)),
+            captured: Arc::new([node].into()),
+        }),
+    ));
+    h.worker.handle_cmd(EngineCmd::SeekTick(ScoreTick(0)));
+    let continuous = take(&mut h, 60_000);
+    let tick = ScoreTick(CANONICAL_PPQ * 2);
+    h.worker.handle_cmd(EngineCmd::SeekTick(tick));
+    let at = h.worker.current_frame as usize;
+    let resumed = take(&mut h, 4_000);
+    assert!(h.worker.live.last_start > Some(0), "restored, not replayed");
+    assert_eq!(resumed[..], continuous[at..at + 4_000]);
+}
+
 #[test]
 fn installing_a_frozen_input_keeps_live_transport_advancing() {
     let workspace = compile("freeze-block", &gain_step_piece("probe", ""));
