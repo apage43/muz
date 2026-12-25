@@ -2,6 +2,7 @@ use super::provenance::provenance_index;
 use super::*;
 use crate::audio_cache::CachedAudio;
 use muz_render::RenderScope;
+use muz_render::testing::FakePlugin;
 use muz_render::{PrepareOptions, PreparedRender};
 use muz_score::{CompileSession, compile_target};
 use muz_types::AudioEdge;
@@ -746,6 +747,7 @@ fn late_bounce_after_piece_switch_never_takes_transport() {
                 cached_hit: false,
                 start_playing: true,
                 audible_tracks: Default::default(),
+                damage: None,
             }),
         })
         .unwrap();
@@ -956,4 +958,109 @@ fn unwritable_cache_keeps_a_memory_bounce_and_refuses_persistent_freeze() {
         FreezeStatus::Failed(_)
     ));
     assert!(desk.frozen_strips.is_empty());
+}
+
+/// The piece with `lead` going through a fake plugin. Its id is new each time:
+/// stems of an earlier run would be played instead of rendered.
+fn open_with_plugin(piece: &Piece) -> (DeskState, Arc<FakePlugin>) {
+    let id = format!("test.desk.{}", piece.dir.path().display());
+    let plugin = FakePlugin::register(&id, 0);
+    let mut workspace = compile_target(&piece.target).unwrap();
+    let topology = Arc::make_mut(&mut workspace.topology);
+    let lead = topology.tracks.iter().find(|t| t.track_id == "lead");
+    let insert = lead.unwrap().insert_nodes[0];
+    let device = topology.devices.iter_mut().find(|d| d.node_id == insert);
+    let device = device.unwrap();
+    device.spec.category = muz_types::DeviceCategory::ExternalPlugin;
+    device.plugin_bundle_id = Some(id);
+    let mut desk = DeskState::from_compiled_workspace(
+        workspace,
+        Some(piece.dir.path().to_path_buf()),
+        Some(piece.target.clone()),
+        true,
+        String::new(),
+    );
+    desk.audio_backend.bounce_cache_dir = Some(piece.dir.path().join("cache/mz/bounces"));
+    (desk, plugin)
+}
+
+const LEAD_ON_PLUGIN: (&str, &str) = (
+    "lead -> synth.studio() -> band",
+    "lead -> synth.studio() -> [fx.gain()] -> band",
+);
+
+/// Events a plugin lost keep a freeze from being saved only where they are heard.
+#[test]
+fn a_freeze_is_refused_only_for_losses_it_hears() {
+    let piece = Piece::new(&PIECE.replace(LEAD_ON_PLUGIN.0, LEAD_ON_PLUGIN.1));
+    let (mut desk, plugin) = open_with_plugin(&piece);
+    let mut freeze = |target: FreezeTarget| {
+        let id = target.id().to_owned();
+        plugin.lose_events(5);
+        desk.start_freeze(target).unwrap();
+        wait_for_job(&mut desk, BgJobKind::Freeze(id.clone()));
+        assert!(!plugin.losing_events(), "{id}: the losses were rendered");
+        desk.freeze_status_for(&id)
+    };
+    assert_eq!(
+        freeze(FreezeTarget::Track("pad".into())),
+        FreezeStatus::Frozen
+    );
+    for target in [
+        FreezeTarget::Track("lead".into()),
+        FreezeTarget::Bus("band".into()),
+    ] {
+        let FreezeStatus::Failed(why) = freeze(target) else {
+            panic!("a damaged freeze was saved");
+        };
+        assert!(
+            why.contains("not saved") && why.contains("`lead.gain`"),
+            "{why}"
+        );
+    }
+    assert!(!desk.freeze_path("lead").unwrap().exists());
+    assert!(!desk.frozen_strips.contains_key("lead"));
+    desk.shutdown();
+}
+
+/// A bounce with losses plays, says why it is not saved, and is rendered again.
+#[test]
+fn a_bounce_that_lost_events_is_not_saved_and_says_why() {
+    let piece = Piece::new(&PIECE.replace(LEAD_ON_PLUGIN.0, LEAD_ON_PLUGIN.1));
+    let (mut desk, plugin) = open_with_plugin(&piece);
+    for _ in 0..2 {
+        plugin.lose_events(5);
+        desk.start_bounce(BounceScope::WholePiece);
+        wait_for_job(&mut desk, BgJobKind::Bounce);
+        let record = &desk.bounce_history[0];
+        assert_eq!(record.status, BounceStatus::MemoryOnly);
+        assert!(!record.cached_hit);
+        assert_eq!(desk.active_bounce_record_id(), Some(record.id));
+        let [row] = &desk.bg_job_errors[..] else {
+            panic!("{:?}", desk.bg_job_errors);
+        };
+        assert_eq!(row.kind, BgJobKind::Bounce);
+        assert!(
+            row.message.contains("not saved") && row.message.contains("`lead.gain`"),
+            "{}",
+            row.message
+        );
+    }
+    // Muted, the track loses events that nobody hears.
+    let lead = strip(&desk, "lead");
+    desk.strips[lead].mute = true;
+    plugin.lose_events(5);
+    desk.start_bounce(BounceScope::WholePiece);
+    wait_for_job(&mut desk, BgJobKind::Bounce);
+    assert!(!plugin.losing_events());
+    let status = &desk.bounce_history[0].status;
+    assert!(matches!(status, BounceStatus::Ready(_)), "{status:?}");
+    desk.strips[lead].mute = false;
+    desk.start_bounce(BounceScope::WholePiece);
+    wait_for_job(&mut desk, BgJobKind::Bounce);
+    assert!(matches!(
+        desk.bounce_history[0].status,
+        BounceStatus::Ready(_)
+    ));
+    desk.shutdown();
 }

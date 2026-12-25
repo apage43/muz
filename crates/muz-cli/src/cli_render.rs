@@ -544,6 +544,7 @@ mod tests {
             },
             checkpoints_written: 0,
             warnings: Vec::new(),
+            lost_events: Default::default(),
         };
         let text = describe_section_render(&output, 48_000).unwrap();
         assert!(

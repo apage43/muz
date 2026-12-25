@@ -12,7 +12,7 @@ mod media;
 mod plugin_control;
 mod remote;
 mod remote_meter;
-use plugin_control::{PluginControl, service_plugins};
+use plugin_control::{PluginControl, report_lost_events, service_plugins};
 pub use remote::serve_live_engine;
 mod profile;
 #[cfg(test)]
@@ -369,6 +369,8 @@ fn report_warnings(warnings: &[RenderWarning]) -> Vec<String> {
 pub(crate) fn offline_options(sample_rate: u32) -> PrepareOptions {
     PrepareOptions {
         plugin_hosting: muz_render::PluginHosting::isolated_mz(),
+        #[cfg(test)]
+        plugin_loader: Some(muz_render::testing::fake_plugin_loader),
         sample_rate,
         vocals: VocalPolicy {
             fallback: VocalFallback::AllowBuiltin,
@@ -427,6 +429,71 @@ pub(crate) enum RenderOrigin<'a> {
     Modified,
 }
 
+pub(crate) struct DeskAudio {
+    pub output: muz_render::RenderOutput,
+    /// What plugins heard in this audio lost. Kept on disk, it would play again
+    /// without the warning, so it is not to be kept.
+    pub damage: Option<String>,
+}
+
+/// What a render's captures (its master, when it names none) are made from.
+struct CaptureRoute {
+    /// The edges that sound: not those a mute or a solo closes.
+    edges: Vec<muz_types::AudioEdge>,
+    captures: Vec<NodeId>,
+    paths: BTreeMap<NodeId, String>,
+}
+
+impl CaptureRoute {
+    fn new(topology: &SessionTopology, mix: &OfflineMix, request: &RenderRequest) -> Self {
+        let mut captures = request.nodes.clone();
+        if captures.is_empty() {
+            let master = topology.buses.iter().find(|bus| bus.bus_id == "master");
+            captures.extend(master.map(muz_render::bus_output_node));
+        }
+        let live = &mix.live;
+        let silent = |node| live.overrides.get(node).is_some_and(|mix| !mix.audible);
+        Self {
+            edges: topology
+                .edges
+                .iter()
+                .filter(|edge| {
+                    !silent(&edge.from) && !live.muted_edges.contains(&(edge.from, edge.to))
+                })
+                .cloned()
+                .collect(),
+            captures,
+            paths: topology
+                .devices
+                .iter()
+                .map(|device| (device.node_id, device.path.clone()))
+                .collect(),
+        }
+    }
+
+    /// Names the plugins whose lost events are heard in the captures.
+    fn damage(&self, lost: &BTreeMap<NodeId, u64>) -> Option<String> {
+        let heard: Vec<_> = lost
+            .iter()
+            .filter(|&(&node, _)| {
+                let reached = muz_render::downstream(&self.edges, [node]);
+                self.captures
+                    .iter()
+                    .any(|capture| reached.contains(capture))
+            })
+            .map(|(node, &count)| {
+                let device = self.paths.get(node).cloned();
+                lost_events_message(device.unwrap_or_else(|| format!("node {}", node.0)), count)
+            })
+            .collect();
+        (!heard.is_empty()).then(|| heard.join("; "))
+    }
+}
+
+pub(crate) fn lost_events_message(device: String, count: u64) -> String {
+    RenderWarning::PluginEventsDropped { device, count }.to_string()
+}
+
 pub(crate) fn render_desk_audio(
     ws: &CompiledWorkspace,
     mut topology: SessionTopology,
@@ -435,8 +502,9 @@ pub(crate) fn render_desk_audio(
     request: &RenderRequest,
     sample_rate: u32,
     job: &BgJobEntry,
-) -> Result<muz_render::RenderOutput> {
+) -> Result<DeskAudio> {
     ensure_render_running(&job.cancel)?;
+    let route = CaptureRoute::new(&topology, &mix, request);
     let origin = if mix.is_neutral() {
         origin
     } else {
@@ -453,7 +521,10 @@ pub(crate) fn render_desk_audio(
             None,
         )
     {
-        return output.map(|r| r.output);
+        return output.map(|r| DeskAudio {
+            damage: route.damage(&r.output.lost_events),
+            output: r.output,
+        });
     }
     for track in &mut topology.tracks {
         if mix.score_muted.contains(&track.track_id) {
@@ -486,7 +557,13 @@ pub(crate) fn render_desk_audio(
             .checkpoints(muz_render::Checkpoints::Off)
             .stem_cache(muz_render::StemCaching::Off);
     }
-    Ok(prepared.render_monitored(&request, &job_monitor(job))?)
+    report_warnings(&prepared.warnings);
+    let output = prepared.render_monitored(&request, &job_monitor(job))?;
+    report_warnings(&output.warnings);
+    Ok(DeskAudio {
+        damage: route.damage(&output.lost_events),
+        output,
+    })
 }
 
 /// Earliest `ScoreTick` across all parts that has a sounding event (aligned to its section start
@@ -1146,6 +1223,15 @@ const SINK_IDLE: u8 = 0;
 const SINK_LIVE: u8 = 1;
 const SINK_OTHER: u8 = 2;
 
+/// Events a live plugin lost in its latest spell of losing them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LostEvents {
+    /// Counts the spells, so that a new one can be told from more of the last.
+    pub spell: u64,
+    pub count: u64,
+    ongoing: bool,
+}
+
 /// Shared telemetry published from the render worker to the UI.
 pub struct SharedTelemetry {
     completed: AtomicU64,
@@ -1174,6 +1260,9 @@ pub struct SharedTelemetry {
     live_auditioning: AtomicBool,
     /// `0` = inactive; `1..=10001` = noodle replay progress in `[0.0, 1.0]`.
     noodle_replay_progress: AtomicU32,
+    /// What each plugin of the live graph lost, by path. Apart from the error
+    /// queue, which a lasting flood would fill.
+    lost_events: Mutex<BTreeMap<String, LostEvents>>,
     audio_error_tx: mpsc::SyncSender<String>,
     audio_error_rx: Mutex<mpsc::Receiver<String>>,
     output_label: Mutex<String>,
@@ -1264,6 +1353,7 @@ impl SharedTelemetry {
             live_underruns: RecentUnderruns::new(),
             live_auditioning: AtomicBool::new(false),
             noodle_replay_progress: AtomicU32::new(0),
+            lost_events: Mutex::default(),
             audio_error_tx,
             audio_error_rx: Mutex::new(audio_error_rx),
             output_label: Mutex::new(output_label),
@@ -1403,6 +1493,34 @@ impl SharedTelemetry {
 
     pub fn is_catching_up(&self) -> bool {
         self.catching_up.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn lost_events(&self) -> BTreeMap<String, LostEvents> {
+        self.lost_events.lock().unwrap().clone()
+    }
+
+    /// Takes the losses since the last call, one entry a plugin. A plugin that
+    /// has none ends its spell. Returns those that start one.
+    fn note_lost_events(&self, lost: Vec<(String, u64)>) -> Vec<(String, u64)> {
+        let mut all = self.lost_events.lock().unwrap();
+        for (device, entry) in all.iter_mut() {
+            entry.ongoing &= lost.iter().any(|(path, _)| path == device);
+        }
+        let mut started = Vec::new();
+        for (device, count) in lost {
+            let entry = all.entry(device.clone()).or_default();
+            if entry.ongoing {
+                entry.count += count;
+            } else {
+                *entry = LostEvents {
+                    spell: entry.spell + 1,
+                    count,
+                    ongoing: true,
+                };
+                started.push((device, count));
+            }
+        }
+        started
     }
 
     /// Reports a live engine failure in the status line.
@@ -1867,6 +1985,10 @@ impl EngineHandle {
         self.inner.telemetry.take_error()
     }
 
+    pub(crate) fn lost_events(&self) -> BTreeMap<String, LostEvents> {
+        self.inner.telemetry.lost_events()
+    }
+
     /// How this engine uses the shared telemetry region.
     pub fn telemetry_region(&self) -> TelemetryRegion {
         self.inner
@@ -2135,7 +2257,13 @@ fn run_loader_reaper_thread(
     let mut in_flight: BTreeMap<u64, usize> = BTreeMap::new();
     let mut retired: BTreeSet<u64> = BTreeSet::new();
     let mut last_idle = Instant::now();
+    let mut last_report = Instant::now();
     loop {
+        // A flood ends its spell after a second without losses.
+        if last_report.elapsed() >= Duration::from_secs(1) {
+            report_lost_events(&sessions, &telemetry);
+            last_report = Instant::now();
+        }
         if last_idle.elapsed() >= Duration::from_millis(10) {
             service_plugins(&mut sessions, &telemetry);
             last_idle = Instant::now();

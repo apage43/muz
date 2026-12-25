@@ -1,7 +1,7 @@
 //! Control-thread bridge for the live worker. Meter frames stay in the
 //! worker-owned region when possible. Other engines and silent sessions
 //! can always carry a frame on their own private channel.
-use super::{PcmRingCursors, RealtimeScheduling, SharedTelemetry, TelemetryRegion};
+use super::{LostEvents, PcmRingCursors, RealtimeScheduling, SharedTelemetry, TelemetryRegion};
 use muz_proto::ShmTelemetrySnapshot;
 use muz_types::NodeId;
 use muz_workspace::{TelemetryShmReader, telemetry_shm_path};
@@ -32,6 +32,7 @@ pub(super) struct Heartbeat {
     auditioning: bool,
     replay_progress: u32,
     error: Option<String>,
+    lost_events: BTreeMap<String, LostEvents>,
     output: String,
     callback_frames: u32,
     realtime: RealtimeScheduling,
@@ -84,6 +85,7 @@ impl Heartbeat {
             auditioning: t.live_auditioning.load(Relaxed),
             replay_progress: t.noodle_replay_progress.load(Relaxed),
             error: t.take_error(),
+            lost_events: t.lost_events(),
             output: t.output_label(),
             callback_frames: t.sink_callback_frames.load(Relaxed),
             realtime: t.realtime(),
@@ -191,6 +193,7 @@ impl Mirror {
         *t.output_label.lock().unwrap() = beat.output;
         t.set_realtime(beat.realtime);
         *t.dsp_realtime.lock().unwrap() = beat.dsp_realtime;
+        *t.lost_events.lock().unwrap() = beat.lost_events;
         if let Some(error) = beat.error {
             t.report(error);
         }
@@ -225,6 +228,7 @@ mod tests {
         child.heard.store(8, Relaxed);
         child.sounded.store(12, Relaxed);
         child.last_output.store(77, Relaxed);
+        child.note_lost_events(vec![("lead.synth".into(), 5)]);
         child.mark_loaded(13);
         child.mark_load_failed(14, "test failure".into());
         child.cancelled_load_seq.store(15, Release);
@@ -274,6 +278,7 @@ mod tests {
         assert_eq!(desk.dsp_realtime(), child.dsp_realtime());
         assert_eq!(desk.ring_target_frames(), child.ring_target_frames());
         assert_eq!(desk.output_label(), "test output");
+        assert_eq!(desk.lost_events()["lead.synth"].count, 5);
         assert_eq!(desk.take_error().as_deref(), Some("test failure"));
         assert!(desk.live_underruns.has_recent(Instant::now(), None));
         assert!(

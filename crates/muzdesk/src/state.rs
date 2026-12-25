@@ -635,6 +635,8 @@ pub struct BgJobError {
     pub job: Option<BgJobStamp>,
     pub kind: BgJobKind,
     pub message: String,
+    /// What a lasting or repeated problem comes from: it keeps one row.
+    pub cause: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1645,6 +1647,8 @@ pub struct DeskState {
     audio_backend: AudioBackend,
     pub bg_jobs: BTreeMap<BgJobId, BgJobEntry>,
     pub bg_job_errors: Vec<BgJobError>,
+    /// The latest spell of lost events reported for each live plugin.
+    lost_event_spells: BTreeMap<String, u64>,
     next_bg_job_id: BgJobId,
     pub pending_compile_seq: u64,
     compile_worker: Option<CompileWorker>,
@@ -2020,6 +2024,7 @@ impl DeskState {
             audio_backend: AudioBackend::default(),
             bg_jobs: BTreeMap::new(),
             bg_job_errors: Vec::new(),
+            lost_event_spells: BTreeMap::new(),
             next_bg_job_id: 0,
             pending_compile_seq: 0,
             compile_worker: None,
@@ -3439,6 +3444,7 @@ impl DeskState {
                 self.report_bg_job_error(None, BgJobKind::Engine, error);
                 changed = true;
             }
+            changed |= self.poll_lost_events(&engine);
         }
         if self.loading_seq.is_none()
             && !self.live_swap_blocked()
@@ -5481,7 +5487,59 @@ impl DeskState {
 
     fn report_bg_job_error(&mut self, job: Option<BgJobStamp>, kind: BgJobKind, message: String) {
         self.set_error(&message);
-        self.bg_job_errors.push(BgJobError { job, kind, message });
+        self.bg_job_errors.push(BgJobError {
+            job,
+            kind,
+            message,
+            cause: None,
+        });
+    }
+
+    /// Reports a problem in the one row `cause` has, wherever it stands.
+    fn report_bg_job_cause(&mut self, kind: BgJobKind, cause: &str, message: String) {
+        self.set_error(&message);
+        if !self.update_bg_job_cause(&kind, cause, &message) {
+            self.bg_job_errors.push(BgJobError {
+                job: None,
+                kind,
+                message,
+                cause: Some(cause.to_owned()),
+            });
+        }
+    }
+
+    /// Rewrites the row of `cause`; false when it has none.
+    fn update_bg_job_cause(&mut self, kind: &BgJobKind, cause: &str, message: &str) -> bool {
+        let row = self
+            .bg_job_errors
+            .iter_mut()
+            .find(|row| row.kind == *kind && row.cause.as_deref() == Some(cause));
+        row.map(|row| message.clone_into(&mut row.message))
+            .is_some()
+    }
+
+    /// Reports each live plugin that starts to lose events once, then keeps the
+    /// count in its row until it stops. A row dismissed stays away as long.
+    fn poll_lost_events(&mut self, engine: &EngineHandle) -> bool {
+        let mut changed = false;
+        let all = engine.lost_events();
+        // A new engine worker starts without losses and counts spells afresh.
+        self.lost_event_spells
+            .retain(|device, _| all.contains_key(device));
+        for (device, lost) in all {
+            let message = crate::engine::lost_events_message(device.clone(), lost.count);
+            if self.lost_event_spells.get(&device) == Some(&lost.spell) {
+                let stale = self.bg_job_errors.iter().any(|row| {
+                    row.cause.as_deref() == Some(device.as_str()) && row.message != message
+                });
+                changed |= stale && self.update_bg_job_cause(&BgJobKind::Engine, &device, &message);
+            } else {
+                self.report_bg_job_cause(BgJobKind::Engine, &device, message);
+                self.lost_event_spells.insert(device, lost.spell);
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn finish_bg_job(&mut self, stamp: &BgJobStamp) -> Option<BgJobEntry> {

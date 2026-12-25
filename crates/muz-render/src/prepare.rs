@@ -1,7 +1,7 @@
 //! Building a render: performed events, kernels (external plugins, vocals,
 //! built-in devices), source digests and the executor.
 
-use crate::coverage::{CoverageKind, SwitchedKeys};
+use crate::coverage::{CoverageIssue, CoverageKind, SwitchedKeys};
 use crate::vocals::{CANONICAL_VOCAL_SAMPLE_RATE, build_vocal_synth_requests, vocal_piece_frames};
 use crate::{PluginFailure, RenderError, RenderWarning, asset_source_digest, total_piece_frames};
 use muz_graph::{AuditionCache, GraphExecutor};
@@ -12,9 +12,10 @@ use muz_plugins::vocal_runner::{
     synthesize_vocals_cached_or_preview_for_piece, synthesize_vocals_for_piece,
 };
 use muz_plugins::{
-    ActivationConfig, HostError, IsolatedPluginKernel, MainThreadHost, PluginController,
-    PluginHandle, PluginHealth, RenderMode, VocalAudioBuffer, VocalPlaybackKernel,
-    locate_device_plugin, plugin_input_fingerprint, resolve_external_automations,
+    ActivationConfig, HostError, HostedPluginKernel, IsolatedPluginKernel, MainThreadHost,
+    PluginController, PluginHandle, PluginHealth, RenderMode, VocalAudioBuffer,
+    VocalPlaybackKernel, locate_device_plugin, plugin_input_fingerprint,
+    resolve_external_automations,
 };
 use muz_proto::VocalSynthRequest;
 use muz_rt::{AudioBlock, AudioKernel};
@@ -26,7 +27,7 @@ use muz_types::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// What happens when the external vocal backend fails.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -288,6 +289,8 @@ pub struct PreparedRender {
     pub(crate) restart_signals: BTreeMap<NodeId, Arc<AtomicBool>>,
     /// Failure state of each plugin hosted out of process.
     pub(crate) plugin_health: Vec<(NodeId, PluginHealth)>,
+    /// Events each hosted plugin's blocks had no room for since last read.
+    pub(crate) plugin_drops: Vec<(NodeId, Arc<AtomicU64>)>,
     /// Nodes playing synthesized (or previewed) vocals.
     pub vocal_nodes: BTreeSet<NodeId>,
     /// Each sampled instrument's count of the notes nothing in it answered, by
@@ -566,8 +569,10 @@ impl PreparedRender {
         let start = std::time::Instant::now();
         let mut schedule = GestureSchedule::new(&automations, &topology.spine, rate);
         for (&node, part) in &performed {
-            let target = resolved_devs.get(&node).map(|d| d.spec.type_id.as_str());
-            let lanes = match target {
+            let target = resolved_devs.get(&node);
+            let plugin = target.filter(|d| d.is_external_plugin());
+            let lanes = match target.map(|d| d.spec.type_id.as_str()) {
+                _ if plugin.is_some() => HostedPluginKernel::RAMP_LANES,
                 Some(SampleZoneKernel::DEVICE_ID) => SampleZoneKernel::RAMP_LANES,
                 Some(muz_types::devices::param::synth_woodwind::TYPE_ID) => {
                     muz_kernels::woodwind::RAMP_LANES
@@ -575,6 +580,42 @@ impl PreparedRender {
                 _ => &[],
             };
             schedule.add_part_with_ramps(node, part, lanes);
+            let Some(plugin) = plugin else {
+                continue;
+            };
+            // Legato notes jump to their pitch, so there is no glide to resume.
+            if !plugin.extra.as_ref().is_some_and(|e| e.plugin_legato_notes) {
+                schedule.resume_glides(node);
+            }
+            let mut lanes = match handles.get(&node) {
+                Some(&handle) => host
+                    .unheard_lanes(handle)
+                    .map_err(|e| plugin_error(plugin, PluginFailure::Load(e.into())))?,
+                None => isolated
+                    .get(&node)
+                    .map_or_else(Vec::new, |kernel| kernel.unheard_lanes().to_vec()),
+            };
+            lanes.retain(|&lane| {
+                part.tone_meta
+                    .values()
+                    .flat_map(|meta| meta.express.keys())
+                    .any(|name| muz_score::expression_lane_slot(name) == Some(lane))
+            });
+            if !lanes.is_empty()
+                && let Some(track) = topology
+                    .tracks
+                    .iter()
+                    .find(|t| t.instrument_node == Some(node))
+            {
+                warnings.push(RenderWarning::Coverage(CoverageIssue {
+                    track: track.track_id.clone(),
+                    part: track.part_id.clone().unwrap_or_default(),
+                    node,
+                    device: plugin.path.clone(),
+                    type_id: plugin.spec.type_id.clone(),
+                    kind: CoverageKind::UnconsumedLanes { lanes },
+                }));
+            }
         }
 
         performance_time += start.elapsed();
@@ -605,6 +646,7 @@ impl PreparedRender {
         let mut plugin_modes = Vec::new();
         let mut restart_signals = BTreeMap::new();
         let mut plugin_health = Vec::new();
+        let mut plugin_drops = Vec::new();
         let mut vocal_nodes = BTreeSet::new();
         let mut kernels: BTreeMap<NodeId, Box<dyn AudioKernel>> = BTreeMap::new();
         let mut unanswered = Vec::new();
@@ -624,6 +666,7 @@ impl PreparedRender {
                         .check()
                         .map_err(|e| plugin_error(dev, PluginFailure::Isolated(e)))?;
                     plugin_health.push((dev.node_id, health));
+                    plugin_drops.push((dev.node_id, kernel.dropped_event_count()));
                     plugin_modes.push((dev.node_id, kernel.render_mode()));
                     kernels.insert(dev.node_id, Box::new(kernel));
                     continue;
@@ -641,6 +684,7 @@ impl PreparedRender {
                     .host
                     .take_latency_changes()
                     .map_err(|e| plugin_error(dev, PluginFailure::Activate(e)))?;
+                plugin_drops.push((dev.node_id, hosted.dropped_event_count()));
                 if let Some(flag) = hosted.restart_signal() {
                     restart_signals.insert(dev.node_id, flag);
                 }
@@ -872,6 +916,7 @@ impl PreparedRender {
             last_stem_cache_hits: BTreeSet::new(),
             restart_signals,
             plugin_health,
+            plugin_drops,
             vocal_nodes,
             unanswered,
             switched: coverage.switched,
@@ -968,6 +1013,7 @@ impl PreparedRender {
         let plugins = LivePlugins {
             spine: self.topology.spine.clone(),
             paths,
+            drops: self.plugin_drops,
             session: self.plugins,
             dirty: BTreeSet::new(),
             sample_rate: self.sample_rate,
@@ -1039,6 +1085,7 @@ pub struct LivePlugins {
     session: PluginSession,
     spine: FormSpine,
     paths: BTreeMap<NodeId, String>,
+    drops: Vec<(NodeId, Arc<AtomicU64>)>,
     sample_rate: u32,
 }
 
@@ -1053,6 +1100,19 @@ impl LivePlugins {
             .get(&node)
             .copied()
             .ok_or(HostError::UnknownHandle)
+    }
+
+    /// The path of each plugin that lost events since the last call, and how many.
+    pub fn take_lost_events(&self) -> Vec<(String, u64)> {
+        self.drops
+            .iter()
+            .map(|(node, dropped)| (node, dropped.swap(0, Ordering::Relaxed)))
+            .filter(|&(_, count)| count > 0)
+            .map(|(node, count)| {
+                let path = self.paths.get(node).cloned();
+                (path.unwrap_or_else(|| format!("node {}", node.0)), count)
+            })
+            .collect()
     }
 
     /// Service UI callbacks on the same thread that owns the controllers.

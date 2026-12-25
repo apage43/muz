@@ -574,7 +574,7 @@ impl Default for ShmTelemetrySnapshot {
 
 /// Version of the `DaemonRequest`/`DaemonResponse` wire protocol spoken over `daemon.sock`.
 /// A client states it in `DaemonRequest::Hello`; a daemon speaking another version refuses.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 7;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 8;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DaemonRequest {
@@ -949,6 +949,8 @@ pub struct RenderedCaptures {
     pub checkpoints_written: u64,
     /// Prepare warnings, then render warnings, in the order the pipeline raised them.
     pub warnings: Vec<JobWarning>,
+    /// The events each hosted plugin lost.
+    pub lost_events: std::collections::BTreeMap<NodeId, u64>,
 
     pub stems: Vec<(String, String)>,
     pub buses: Vec<(String, String)>,

@@ -5,7 +5,7 @@ use crate::editor::ResizeRequest;
 use crate::host::{
     Activation, ActivationConfig, Attachment, HostError, MAX_PORTS, ParamMapping, ParamSlot,
     PluginBlock, PluginController, PluginEvent, PluginProcessor, PortBuffers, bundle_binary,
-    check_port_layout, lookup_native, native_index,
+    check_port_layout, event_capacity, lookup_native, native_index,
 };
 use crate::midi::PITCH_BEND_MAX;
 use crate::state::{MAX_STATE_BYTES, decode_vst3, encode_frame};
@@ -30,8 +30,8 @@ use vst3::{Class, ComPtr, ComWrapper, Interface};
 const AUDIO_CLASS: &str = "Audio Module Class";
 const MAX_PARAMS: i32 = u16::MAX as i32 + 1;
 const MAX_QUEUES: usize = 4096;
-const POINTS_PER_QUEUE: usize = 32;
-const MAX_EVENTS: usize = 8192;
+/// Points a plugin can report per parameter and block; the last stands for more.
+const OUTPUT_POINTS: usize = 32;
 const MAX_UI_EDITS: usize = 4096;
 /// Full range of the tuning note expression in semitones (`0.5` is centred).
 const TUNING_SPAN: f64 = 240.0;
@@ -507,7 +507,7 @@ impl ValueQueue {
 
     fn add(&self, offset: int32, value: f64) -> int32 {
         let points = &mut self.data().points;
-        let full = points.len() == POINTS_PER_QUEUE;
+        let full = points.len() == points.capacity();
         match points.last_mut() {
             // Keep the newest value when coincident or out of room.
             Some(last) if full || last.0 == offset => *last = (offset, value),
@@ -564,14 +564,15 @@ unsafe impl Send for ParameterChanges {}
 unsafe impl Sync for ParameterChanges {}
 
 impl ParameterChanges {
-    fn new(params: usize) -> ComWrapper<Self> {
+    /// `points` is how many frames of a block each parameter can change on.
+    fn new(params: usize, points: usize) -> ComWrapper<Self> {
         let queues = (0..params.min(MAX_QUEUES))
             .map(|_| {
                 ComWrapper::new(ValueQueue {
                     data: UnsafeCell::new(QueueData {
                         id: 0,
                         index: 0,
-                        points: Vec::with_capacity(POINTS_PER_QUEUE),
+                        points: Vec::with_capacity(points),
                     }),
                 })
             })
@@ -679,9 +680,9 @@ unsafe impl Send for EventList {}
 unsafe impl Sync for EventList {}
 
 impl EventList {
-    fn new() -> ComWrapper<Self> {
+    fn new(capacity: usize) -> ComWrapper<Self> {
         ComWrapper::new(Self {
-            events: UnsafeCell::new(Vec::with_capacity(MAX_EVENTS)),
+            events: UnsafeCell::new(Vec::with_capacity(capacity)),
         })
     }
 
@@ -1255,10 +1256,11 @@ impl PluginController for Vst3Controller {
                 &instance.bus_channels(MediaTypes_::kAudio, BusDirections_::kOutput),
                 max,
             ),
-            input_changes: ParameterChanges::new(queues),
+            // The host adds points in frame order, so one a frame loses none.
+            input_changes: ParameterChanges::new(queues, max),
             midi,
-            output_changes: ParameterChanges::new(self.slots.len()),
-            events: EventList::new(),
+            output_changes: ParameterChanges::new(self.slots.len(), OUTPUT_POINTS),
+            events: EventList::new(event_capacity(config.max_block_frames)),
             slots: self.slots.clone(),
             ids: self.ids.clone(),
             offline: config.offline,
@@ -1356,6 +1358,11 @@ impl PluginController for Vst3Controller {
                     .then(|| (ParamIdx(i as u16), slot.from_native(value)))
             })
             .collect()
+    }
+
+    fn unheard_lanes(&self) -> Vec<u16> {
+        // VST3 has no pressure expression.
+        vec![7]
     }
 
     fn param_summaries(&self) -> Vec<PluginParamSummary> {
@@ -1587,14 +1594,19 @@ struct Vst3Processor {
 impl Vst3Processor {
     /// VST3 takes MIDI controllers as changes to their mapped parameters;
     /// unmapped ones have no destination.
-    fn send_midi(&mut self, offset: u32, number: usize, value: f64) {
-        if let Some(&Some((id, index))) = self.midi.get(number) {
-            self.input_changes
-                .host_add(index, id, offset as int32, value);
+    /// Returns false when there was no room for it.
+    fn send_midi(&mut self, offset: u32, number: usize, value: f64) -> bool {
+        match self.midi.get(number) {
+            Some(&Some((id, index))) => {
+                self.input_changes
+                    .host_add(index, id, offset as int32, value)
+            }
+            _ => true,
         }
     }
 
-    fn translate(&mut self, offset: u32, beat: f64, event: PluginEvent) {
+    /// Returns false when there was no room for the event.
+    fn translate(&mut self, offset: u32, beat: f64, event: PluginEvent) -> bool {
         let note_event = |kind: u32, body: Event__type0| Event {
             busIndex: 0,
             sampleOffset: offset as int32,
@@ -1611,17 +1623,13 @@ impl Vst3Processor {
                 note: None,
                 ..
             } => {
-                self.input_changes.host_add(
-                    usize::from(param.0),
-                    native_id,
-                    offset as int32,
-                    value,
-                );
+                self.input_changes
+                    .host_add(usize::from(param.0), native_id, offset as int32, value)
             }
             // Per-voice parameters are never advertised for VST3.
-            PluginEvent::Param { .. } => {}
+            PluginEvent::Param { .. } => true,
             PluginEvent::ControlChange { controller, value } => {
-                self.send_midi(offset, usize::from(controller), f64::from(value) / 127.0);
+                self.send_midi(offset, usize::from(controller), f64::from(value) / 127.0)
             }
             PluginEvent::PitchBend { value } => self.send_midi(
                 offset,
@@ -1632,35 +1640,31 @@ impl Vst3Processor {
                 note,
                 velocity,
                 tuning_semitones,
-            } => {
-                self.events.push(note_event(
-                    Event_::EventTypes_::kNoteOnEvent,
-                    Event__type0 {
-                        noteOn: NoteOnEvent {
-                            channel: 0,
-                            pitch: note.key,
-                            tuning: tuning_semitones * 100.0,
-                            velocity: velocity.max(1.0 / 127.0),
-                            length: 0,
-                            noteId: note.note_id,
-                        },
+            } => self.events.push(note_event(
+                Event_::EventTypes_::kNoteOnEvent,
+                Event__type0 {
+                    noteOn: NoteOnEvent {
+                        channel: 0,
+                        pitch: note.key,
+                        tuning: tuning_semitones * 100.0,
+                        velocity: velocity.max(1.0 / 127.0),
+                        length: 0,
+                        noteId: note.note_id,
                     },
-                ));
-            }
-            PluginEvent::NoteOff { note, velocity } => {
-                self.events.push(note_event(
-                    Event_::EventTypes_::kNoteOffEvent,
-                    Event__type0 {
-                        noteOff: NoteOffEvent {
-                            channel: 0,
-                            pitch: note.key,
-                            velocity,
-                            noteId: note.note_id,
-                            tuning: 0.0,
-                        },
+                },
+            )),
+            PluginEvent::NoteOff { note, velocity } => self.events.push(note_event(
+                Event_::EventTypes_::kNoteOffEvent,
+                Event__type0 {
+                    noteOff: NoteOffEvent {
+                        channel: 0,
+                        pitch: note.key,
+                        velocity,
+                        noteId: note.note_id,
+                        tuning: 0.0,
                     },
-                ));
-            }
+                },
+            )),
             PluginEvent::NoteTuning {
                 note,
                 semitones_from_onset,
@@ -1677,7 +1681,7 @@ impl Vst3Processor {
                                 .clamp(0.0, 1.0),
                         },
                     },
-                ));
+                ))
             }
             PluginEvent::NoteExpression { note, kind, value } => {
                 use crate::host::NoteExpressionKind;
@@ -1689,10 +1693,6 @@ impl Vst3Processor {
                     NoteExpressionKind::Pan => {
                         (NoteExpressionTypeIDs_::kPanTypeID, value.clamp(0.0, 1.0))
                     }
-                    NoteExpressionKind::Tuning => (
-                        NoteExpressionTypeIDs_::kTuningTypeID,
-                        (0.5 + value / TUNING_SPAN).clamp(0.0, 1.0),
-                    ),
                     NoteExpressionKind::Vibrato => (
                         NoteExpressionTypeIDs_::kVibratoTypeID,
                         value.clamp(0.0, 1.0),
@@ -1705,7 +1705,7 @@ impl Vst3Processor {
                         NoteExpressionTypeIDs_::kBrightnessTypeID,
                         value.clamp(0.0, 1.0),
                     ),
-                    NoteExpressionKind::Pressure => return,
+                    NoteExpressionKind::Pressure => return true,
                 };
                 self.events.push(note_event(
                     Event_::EventTypes_::kNoteExpressionValueEvent,
@@ -1716,7 +1716,7 @@ impl Vst3Processor {
                             value: norm,
                         },
                     },
-                ));
+                ))
             }
         }
     }
@@ -1740,6 +1740,7 @@ impl PluginProcessor for Vst3Processor {
             offset,
             frames,
             feedback,
+            dropped,
         } = block;
         if !self.started {
             // `kNotImplemented` is a normal answer, so the result is ignored.
@@ -1762,7 +1763,9 @@ impl PluginProcessor for Vst3Processor {
         let beats_per_frame = transport.tempo_bpm / 60.0 / f64::from(transport.sample_rate.max(1));
         for event in events {
             let beat = transport.start_beat + beats_per_frame * f64::from(event.offset);
-            self.translate(event.offset, beat, event.event);
+            if !self.translate(event.offset, beat, event.event) {
+                dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
 
         use ProcessContext_::StatesAndFlags_ as Flags;

@@ -8,12 +8,12 @@
 
 use muz_plugins::{
     Activation, ActivationConfig, EditorError, EditorMode, EditorRect, EditorView, HostError,
-    ParamMapping, ParamSlot, ParentWindowHandle, PluginBlock, PluginController,
+    NoteExpressionKind, ParamMapping, ParamSlot, ParentWindowHandle, PluginBlock, PluginController,
     PluginEditorSession, PluginEvent, PluginProcessor,
 };
 use muz_types::{DeviceCategory, DeviceInstanceSpec, DeviceSpec, ParamIdx, ParamScale, ParamSpec};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use std::time::Duration;
@@ -49,6 +49,11 @@ pub struct FakePlugin {
     close_window: AtomicBool,
     dirty: AtomicBool,
     no_state: AtomicBool,
+    /// Each note tuning received, in semitones from the key.
+    tunings: Mutex<Vec<f32>>,
+    unheard_lanes: Mutex<Vec<u16>>,
+    /// Events to count as lost in the next block of a render.
+    losing: AtomicU64,
 }
 
 static REGISTRY: Mutex<BTreeMap<String, Arc<FakePlugin>>> = Mutex::new(BTreeMap::new());
@@ -123,6 +128,27 @@ impl FakePlugin {
     }
     pub fn disable_state(&self) {
         self.no_state.store(true, Ordering::Release);
+    }
+
+    /// Loses `count` events in the next block after the one that settles the
+    /// plugin, as if it had no room for them.
+    pub fn lose_events(&self, count: u64) {
+        self.losing.store(count, Ordering::Release);
+    }
+
+    /// Whether the events of [`Self::lose_events`] are yet to be lost.
+    pub fn losing_events(&self) -> bool {
+        self.losing.load(Ordering::Acquire) > 0
+    }
+
+    /// Report no input for these per-note expression lanes.
+    pub fn ignore_lanes(&self, lanes: &[u16]) {
+        *self.unheard_lanes.lock().unwrap() = lanes.to_vec();
+    }
+
+    /// The note tunings received so far, in semitones from the key.
+    pub fn take_tunings(&self) -> Vec<f32> {
+        std::mem::take(&mut self.tunings.lock().unwrap())
     }
 
     pub fn activations(&self) -> u32 {
@@ -222,7 +248,9 @@ impl PluginController for FakeController {
                 settled: false,
                 after_settle: *self.plugin.after_settle.lock().unwrap(),
                 announce: self.plugin.running_latency.map(|_| self.plugin.clone()),
+                plugin: self.plugin.clone(),
                 hum: None,
+                volume: 1.0,
                 phase: 0.0,
             }),
             latency_frames: reported,
@@ -257,6 +285,9 @@ impl PluginController for FakeController {
     ) -> Result<PluginEditorSession, HostError> {
         let editor = FakeWindow(self.plugin.clone());
         Ok(PluginEditorSession::open(Box::new(editor), parent)?)
+    }
+    fn unheard_lanes(&self) -> Vec<u16> {
+        self.plugin.unheard_lanes.lock().unwrap().clone()
     }
     fn restart_signal(&self) -> Option<Arc<AtomicBool>> {
         Some(self.plugin.restart.clone())
@@ -318,8 +349,11 @@ struct DelayProcessor {
     crash: Arc<AtomicBool>,
     /// The plugin to announce the running latency to, until the first block.
     announce: Option<Arc<FakePlugin>>,
+    plugin: Arc<FakePlugin>,
     /// The note sounding and its key.
     hum: Option<(i32, i16)>,
+    /// Its volume expression.
+    volume: f32,
     phase: f32,
 }
 
@@ -339,6 +373,12 @@ impl PluginProcessor for DelayProcessor {
         {
             inject();
         }
+        if self.settled {
+            block.dropped.fetch_add(
+                self.plugin.losing.swap(0, Ordering::AcqRel),
+                Ordering::Relaxed,
+            );
+        }
         self.settled = true;
         if self.crash.load(Ordering::Acquire) {
             std::process::abort();
@@ -349,18 +389,35 @@ impl PluginProcessor for DelayProcessor {
         }
         for timed in block.events {
             match timed.event {
-                PluginEvent::NoteOn { note, .. } => self.hum = Some((note.note_id, note.key)),
+                PluginEvent::NoteOn { note, .. } => {
+                    self.hum = Some((note.note_id, note.key));
+                    self.volume = 1.0;
+                }
+                PluginEvent::NoteExpression {
+                    note,
+                    kind: NoteExpressionKind::Volume,
+                    value,
+                } if self.hum.is_some_and(|(id, _)| id == note.note_id) => {
+                    self.volume = value as f32;
+                }
                 PluginEvent::NoteOff { note, .. }
                     if self.hum.is_some_and(|(id, _)| id == note.note_id) =>
                 {
                     self.hum = None;
                 }
+                PluginEvent::NoteTuning {
+                    semitones_from_key, ..
+                } => self.plugin.tunings.lock().unwrap().push(semitones_from_key),
                 _ => {}
             }
         }
         let step = self.hum.map_or(0.0, |(_, key)| 0.0005 * f32::from(key));
         let phase = self.phase;
-        let level = if self.hum.is_some() { 0.2 } else { 0.0 };
+        let level = if self.hum.is_some() {
+            0.2 * self.volume
+        } else {
+            0.0
+        };
         self.phase = (phase + step * block.frames as f32).fract();
         let audio = block.audio;
         for (channel, line) in self.lines.iter_mut().enumerate() {

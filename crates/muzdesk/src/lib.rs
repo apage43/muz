@@ -3544,6 +3544,7 @@ track harm_vox = harm_vox -> vocal.synth() -> master
             job: None,
             kind: state::BgJobKind::Bounce,
             message: "render pass cancelled".into(),
+            cause: None,
         });
         st.shell.show_diagnostics_popover = true;
         st.sync_live_bindings();

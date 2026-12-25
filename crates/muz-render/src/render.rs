@@ -17,7 +17,7 @@ use muz_plugins::stem_cache::DEFAULT_STEM_CACHE_BYTES;
 use muz_plugins::{StemCache, StemKey};
 use muz_proto::CacheDecision;
 use muz_score::CompiledWorkspace;
-use muz_types::{NodeId, SessionTopology};
+use muz_types::{AudioEdge, NodeId, SessionTopology};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -295,6 +295,27 @@ pub struct RenderOutput {
     /// Problems that did not change the audio (prepare warnings excluded;
     /// see [`PreparedRender::warnings`]).
     pub warnings: Vec<RenderWarning>,
+    /// The events each hosted plugin lost, anywhere in the piece: the ones
+    /// [`RenderWarning::PluginEventsDropped`] counts. [`downstream`] tells what
+    /// they are heard in.
+    pub lost_events: BTreeMap<NodeId, u64>,
+}
+
+/// `nodes` and every node their sound reaches over `edges`, sidechains included.
+pub fn downstream<'a>(
+    edges: impl IntoIterator<Item = &'a AudioEdge> + Clone,
+    nodes: impl IntoIterator<Item = NodeId>,
+) -> BTreeSet<NodeId> {
+    let mut reached: BTreeSet<NodeId> = nodes.into_iter().collect();
+    let mut open: Vec<NodeId> = reached.iter().copied().collect();
+    while let Some(from) = open.pop() {
+        for edge in edges.clone().into_iter().filter(|edge| edge.from == from) {
+            if reached.insert(edge.to) {
+                open.push(edge.to);
+            }
+        }
+    }
+    reached
 }
 
 fn select(
@@ -502,6 +523,9 @@ impl PreparedRender {
                 }
             }
         }
+        // The most each plugin lost in a pass: this render's own covers no more
+        // of the piece than a full one before it.
+        let mut lost: BTreeMap<NodeId, u64> = BTreeMap::new();
         if partial {
             if prepass {
                 let mut captured = miss_buffers(&missed);
@@ -521,6 +545,8 @@ impl PreparedRender {
                         })
                     },
                 )?;
+                lost = self.lost_events();
+                let damaged = downstream(&self.topology.edges, lost.keys().copied());
                 for (node, key, _) in std::mem::take(&mut missed) {
                     if let Some(mut stem) = captured.remove(&node) {
                         if let Some(cache) = &stem_cache {
@@ -528,6 +554,7 @@ impl PreparedRender {
                                 cache,
                                 &key,
                                 decisions.get_mut(&node),
+                                damaged.contains(&node),
                                 &mut stem,
                                 full_frames.saturating_add(self.executor.total_latency_frames()),
                             );
@@ -585,12 +612,18 @@ impl PreparedRender {
                 })
             },
         )?;
+        for (node, count) in self.lost_events() {
+            let most = lost.entry(node).or_default();
+            *most = count.max(*most);
+        }
+        let damaged = downstream(&self.topology.edges, lost.keys().copied());
         for (node, key, _) in &missed {
             if let (Some(cache), Some(mut stem)) = (&stem_cache, stem_captures.remove(node)) {
                 store_stem(
                     cache,
                     key,
                     decisions.get_mut(node),
+                    damaged.contains(node),
                     &mut stem,
                     full_frames.saturating_add(self.executor.total_latency_frames()),
                 );
@@ -622,6 +655,13 @@ impl PreparedRender {
                     }
                 }),
         );
+        warnings.extend(
+            lost.iter()
+                .map(|(&node, &count)| RenderWarning::PluginEventsDropped {
+                    device: self.node_path(node),
+                    count,
+                }),
+        );
         let mut output = RenderOutput {
             receipt: None,
             section,
@@ -643,6 +683,7 @@ impl PreparedRender {
             },
             checkpoints_written: rendered.checkpoints_written,
             warnings,
+            lost_events: lost,
         };
         if request.receipt {
             let hash = router.into_inner().hash.unwrap_or_else(|| {
@@ -659,6 +700,16 @@ impl PreparedRender {
             )));
         }
         Ok(output)
+    }
+
+    /// The events each hosted plugin lost in the latest attempt of
+    /// [`Self::run`], for those that lost any.
+    fn lost_events(&self) -> BTreeMap<NodeId, u64> {
+        self.plugin_drops
+            .iter()
+            .map(|(node, dropped)| (*node, dropped.load(Ordering::Relaxed)))
+            .filter(|&(_, count)| count > 0)
+            .collect()
     }
 
     fn full_tail(&self) -> TailPolicy {
@@ -825,6 +876,10 @@ impl PreparedRender {
         let mut attempt = 0;
         loop {
             attempt += 1;
+            // What an abandoned attempt or a cancelled render lost is not in this one.
+            for (_, dropped) in &self.plugin_drops {
+                dropped.store(0, Ordering::Relaxed);
+            }
             let signals = &self.restart_signals;
             let health = &self.plugin_health;
             // A plugin whose isolated host failed stops the render at once.
@@ -923,16 +978,19 @@ fn stem_sha256(stem: &StereoBuffer) -> String {
     format!("{:x}", hash.finalize())
 }
 
+/// Stores a stem, unless it is `damaged`: made from the sound of a plugin that
+/// lost events. A later render would replay that without the warning.
 fn store_stem(
     cache: &StemCache,
     key: &StemKey,
     decision: Option<&mut CacheDecision>,
+    damaged: bool,
     stem: &mut StereoBuffer,
     frames: u64,
 ) {
     // A restart can change latency. Never truncate that capture to the
     // old key or store it under the original graph's execution identity.
-    let result = if frames as usize == key.frames {
+    let result = if !damaged && frames as usize == key.frames {
         stem.0.resize(key.frames, 0.);
         stem.1.resize(key.frames, 0.);
         cache.put(key, stem)

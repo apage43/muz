@@ -20,6 +20,8 @@ enum Mode {
     Ok,
     Crash,
     Hang,
+    /// Loses three events a block and hears neither expression nor pressure.
+    Lossy,
     /// Dies while the child loads and activates it.
     CrashOnLoad,
 }
@@ -37,6 +39,9 @@ impl PluginProcessor for Stub {
     fn process(&mut self, block: PluginBlock<'_, '_>) {
         match self.mode {
             Mode::Ok | Mode::CrashOnLoad => {}
+            Mode::Lossy => {
+                block.dropped.fetch_add(3, Ordering::Relaxed);
+            }
             // SAFETY: deliberately kills the child process, past the handler
             // `std` installs for stack overflows.
             Mode::Crash => unsafe {
@@ -68,6 +73,12 @@ struct StubController {
 impl PluginController for StubController {
     fn render_mode(&self) -> Option<RenderMode> {
         Some(RenderMode::RealtimeRequired)
+    }
+    fn unheard_lanes(&self) -> Vec<u16> {
+        match self.mode {
+            Mode::Lossy => vec![2, 7],
+            _ => Vec::new(),
+        }
     }
     fn spec(&self) -> &DeviceSpec {
         &self.spec
@@ -169,6 +180,7 @@ fn child_host() {
         Some("ok") => Some(Mode::Ok),
         Some("crash") => Some(Mode::Crash),
         Some("hang") => Some(Mode::Hang),
+        Some("lossy") => Some(Mode::Lossy),
         Some("crash_on_load") => Some(Mode::CrashOnLoad),
         _ => None,
     };
@@ -323,4 +335,21 @@ fn a_plugin_that_crashes_while_loading_is_a_typed_error() {
         "{error:?}"
     );
     assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+/// What the child knows of the plugin's shortcomings reaches this side.
+#[test]
+fn lost_events_and_unheard_lanes_come_back_from_the_child() {
+    let mut kernel = spawn("ok").unwrap();
+    assert!(kernel.unheard_lanes().is_empty());
+    block(&mut kernel, 0.25, 64);
+    assert_eq!(kernel.dropped_event_count().load(Ordering::Relaxed), 0);
+
+    let mut kernel = spawn("lossy").unwrap();
+    assert_eq!(kernel.unheard_lanes(), [2, 7]);
+    let lost = kernel.dropped_event_count();
+    block(&mut kernel, 0.25, 64);
+    assert_eq!(lost.load(Ordering::Relaxed), 3);
+    block(&mut kernel, 0.25, 64);
+    assert_eq!(lost.load(Ordering::Relaxed), 6);
 }

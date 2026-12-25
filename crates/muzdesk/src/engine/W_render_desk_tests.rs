@@ -227,6 +227,35 @@ fn W_render_desk_auditions_fall_back_to_the_builtin_voice_when_the_backend_fails
     assert!(peak > 1e-3, "the built-in voice sings: peak {peak}");
 }
 
+/// Playing publishes the events a plugin lost, apart from engine errors.
+#[test]
+fn W_render_desk_playing_reports_lost_plugin_events() {
+    let id = "test.desk.lost_events";
+    let plugin = FakePlugin::register(id, 0);
+    let engine = EngineHandle::start_with(
+        workspace_with_fake_insert(id),
+        ScoreTick::ZERO,
+        true,
+        true,
+        None,
+        Some(fake_plugin_loader),
+    )
+    .unwrap();
+    assert!(engine.wait_until_ready(Duration::from_secs(10)));
+    plugin.lose_events(7);
+    engine.send(EngineCmd::SetLooping(true));
+    engine.send(EngineCmd::Play);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while engine.lost_events().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let lost = engine.lost_events();
+    let error = engine.take_error();
+    engine.shutdown();
+    assert_eq!(lost["lead_trk.gain"].count, 7);
+    assert_eq!(error, None);
+}
+
 #[test]
 fn W_render_desk_loader_owns_floating_editors_and_stopped_state() {
     let id = "test.desk.local_editor";

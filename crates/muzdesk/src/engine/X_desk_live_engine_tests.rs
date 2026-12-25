@@ -1629,3 +1629,58 @@ fn X_desk_periods_count_only_requested_frames_not_delivered_by_the_sink() {
     let snap = tel.read();
     assert_eq!((snap.underrun_count, snap.missing_frames), (3, n * 3));
 }
+
+/// A flood that lasts has one row, whose count goes up, and leaves the error
+/// queue to other failures.
+#[test]
+fn a_lasting_flood_keeps_one_diagnostic() {
+    let ws = compile("desk_live_flood", HELD_PIECE);
+    let h = loaded(&ws);
+    let (mut desk, _commands) = h.connect_desk(&ws);
+    let telemetry = h.worker.telemetry.clone();
+    while telemetry.take_error().is_some() {}
+    let rows = |desk: &crate::DeskState| -> Vec<String> {
+        let rows = desk.bg_job_errors.iter();
+        rows.map(|row| row.message.clone()).collect()
+    };
+    for second in 0..30 {
+        telemetry.note_lost_events(vec![("lead.synth".into(), 10 + second)]);
+        if second % 3 == 0 {
+            desk.poll_background_jobs();
+            assert_eq!(rows(&desk).len(), 1);
+        }
+    }
+    telemetry.report("device unplugged".into());
+    desk.poll_background_jobs();
+    let shown = rows(&desk);
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert!(shown[0].contains("`lead.synth`") && shown[0].contains("735 of them"));
+    assert_eq!(shown[1], "device unplugged");
+
+    // Dismissed, it stays away until losses stop and start again.
+    desk.dismiss_bg_job_error(0);
+    telemetry.note_lost_events(vec![("lead.synth".into(), 5)]);
+    desk.poll_background_jobs();
+    assert_eq!(rows(&desk), ["device unplugged"]);
+    telemetry.note_lost_events(Vec::new());
+    desk.poll_background_jobs();
+    for _ in 0..2 {
+        telemetry.note_lost_events(vec![("lead.synth".into(), 3)]);
+        telemetry.note_lost_events(Vec::new());
+        desk.poll_background_jobs();
+        let shown = rows(&desk);
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert!(shown[1].contains("3 of them"), "{shown:?}");
+    }
+
+    // A new worker's first spell is news, whatever the last worker's number was.
+    desk.dismiss_bg_job_error(1);
+    telemetry.lost_events.lock().unwrap().clear();
+    desk.poll_background_jobs();
+    for _ in 0..3 {
+        telemetry.note_lost_events(Vec::new());
+        telemetry.note_lost_events(vec![("lead.synth".into(), 4)]);
+    }
+    desk.poll_background_jobs();
+    assert_eq!(rows(&desk).len(), 2);
+}

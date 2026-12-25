@@ -708,6 +708,33 @@ fn editor_contract_and_ui_edits() {
 }
 
 fn midi_block(map_bend: bool) -> Vec<String> {
+    let gesture = |sample_offset, kind| GestureEvent {
+        sample_offset,
+        kind,
+    };
+    let events = [
+        gesture(0, note_on()),
+        gesture(1, GestureKind::ControlChange { cc: 1, value: 1.0 }),
+        gesture(2, GestureKind::ControlChange { cc: 64, value: 1.0 }),
+        gesture(3, GestureKind::PitchBend { semitones: 2.0 }),
+        gesture(4, GestureKind::Keyswitch { key: 24 }),
+    ];
+    play(map_bend, &events)
+}
+
+fn note_on() -> GestureKind {
+    GestureKind::NoteOn {
+        voice_slot: 0,
+        voicing_id: DefId(1),
+        tone_id: DefId(1),
+        pitch_midi: 60.0,
+        velocity: 1.0,
+    }
+}
+
+/// The calls a 128-frame block of `events` makes, which a second such block
+/// makes without touching the heap.
+fn play(map_bend: bool, events: &[GestureEvent]) -> Vec<String> {
     MAP_BEND.set(map_bend);
     let module = module();
     let mut host = MainThreadHost::new();
@@ -717,26 +744,6 @@ fn midi_block(map_bend: bool) -> Vec<String> {
         .activate(handle, ActivationConfig::default(), NodeId(3), 5)
         .unwrap();
     take_log();
-    let gesture = |sample_offset, kind| GestureEvent {
-        sample_offset,
-        kind,
-    };
-    let events = [
-        gesture(
-            0,
-            GestureKind::NoteOn {
-                voice_slot: 0,
-                voicing_id: DefId(1),
-                tone_id: DefId(1),
-                pitch_midi: 60.0,
-                velocity: 1.0,
-            },
-        ),
-        gesture(1, GestureKind::ControlChange { cc: 1, value: 1.0 }),
-        gesture(2, GestureKind::ControlChange { cc: 64, value: 1.0 }),
-        gesture(3, GestureKind::PitchBend { semitones: 2.0 }),
-        gesture(4, GestureKind::Keyswitch { key: 24 }),
-    ];
     let (mut left, mut right) = (vec![0.0; 128], vec![0.0; 128]);
     let mut outputs = [&mut left[..], &mut right[..]];
     let mut audio = AudioBlock {
@@ -751,18 +758,57 @@ fn midi_block(map_bend: bool) -> Vec<String> {
         start_frame: 0,
         frames: 128,
     };
-    let _ = kernel.process(transport, &events, &mut audio);
+    let _ = kernel.process(transport, events, &mut audio);
     let log = take_log();
     QUIET.set(true);
     assert_eq!(
         heap_ops_during(|| {
-            let _ = kernel.process(transport, &events, &mut audio);
+            let _ = kernel.process(transport, events, &mut audio);
         }),
         0
     );
     QUIET.set(false);
     MAP_BEND.set(true);
     log
+}
+
+/// A tuning curve is note expression every 64 frames, after its note-on and
+/// before its note-off.
+#[test]
+fn a_tuning_curve_is_note_expression_at_the_control_rate() {
+    let at = |sample_offset, kind| GestureEvent {
+        sample_offset,
+        kind,
+    };
+    let events = [
+        at(0, note_on()),
+        at(
+            0,
+            GestureKind::VoiceExpressionRamp {
+                voice_slot: 0,
+                param: muz_types::ParamIdx(3),
+                target: 60.0,
+                duration_frames: 120,
+            },
+        ),
+        at(
+            120,
+            GestureKind::NoteOff {
+                voice_slot: 0,
+                tone_id: DefId(1),
+                release_velocity: 0.0,
+            },
+        ),
+    ];
+    assert_eq!(
+        play(true, &events)[1..],
+        [
+            "0 on 60 0".to_owned(),
+            format!("64 tune {}", 0.5 + 32.0 / 240.0),
+            "120 tune 0.75".to_owned(),
+            "120 off 60".to_owned(),
+        ]
+    );
 }
 
 #[test]
@@ -857,3 +903,53 @@ fn state_files_in_every_encoding_and_parameter_summaries() {
 
 #[allow(non_snake_case)]
 mod P_plugins_restart;
+
+/// The event list takes everything a block can hold, and what is beyond it is
+/// counted.
+#[test]
+fn the_fullest_block_reaches_the_plugin() {
+    let module = module();
+    let mut controller = Vst3Controller::from_module(&module, CID_HEX).unwrap();
+    let mut activation = controller.activate(ActivationConfig::default()).unwrap();
+    take_log();
+    let lost = crate::host::tests::fullest_block(&mut *activation.processor, 0);
+    let notes = take_log().iter().filter(|l| l.contains(" on ")).count();
+    assert_eq!((notes, lost), (event_capacity(256), 0));
+    let lost = crate::host::tests::fullest_block(&mut *activation.processor, 10);
+    assert_eq!(lost, 10);
+}
+
+/// A parameter can change on every frame of a block.
+#[test]
+fn every_change_of_a_parameter_in_a_block_arrives() {
+    let events: Vec<_> = (0..128)
+        .map(|i| GestureEvent {
+            sample_offset: i,
+            kind: GestureKind::ParamSet {
+                param: muz_types::ParamIdx(0),
+                value: i as f32 / 128.0,
+            },
+        })
+        .collect();
+    let log = play(true, &events);
+    let expected: Vec<_> = (0..128)
+        .map(|i| format!("{i} param 11 {}", f64::from(i) / 128.0))
+        .collect();
+    assert_eq!(log[1..], expected);
+}
+
+#[test]
+fn a_change_without_a_queue_is_reported() {
+    let changes = ParameterChanges::new(MAX_QUEUES + 1, 1);
+    assert!((0..MAX_QUEUES).all(|i| changes.host_add(i, i as u32, 0, 0.5)));
+    assert!(!changes.host_add(MAX_QUEUES, 1 << 20, 0, 0.5));
+}
+
+#[test]
+fn pressure_is_reported_as_unheard() {
+    let module = module();
+    let mut host = MainThreadHost::new();
+    let controller = Vst3Controller::from_module(&module, CID_HEX).unwrap();
+    let handle = host.attach(Box::new(controller)).unwrap();
+    assert_eq!(host.unheard_lanes(handle).unwrap(), [7]);
+}

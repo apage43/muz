@@ -1053,6 +1053,69 @@ fn clap_only_ports_use_note_expressions() {
     );
 }
 
+/// A tuning curve is note expression every 64 frames, after the note-on of its
+/// first frame and before the note-off of its last. A port without CLAP notes
+/// has no input for it and says so.
+#[test]
+fn a_tuning_curve_is_note_expression_at_the_control_rate() {
+    let mut host = MainThreadHost::new();
+    let handle = attach_fake(&mut host);
+    DIALECTS.set(CLAP_NOTE_DIALECT_MIDI);
+    assert_eq!(
+        host.unheard_lanes(handle).unwrap(),
+        [0, 1, 2, 3, 4, 5, 6, 7]
+    );
+    DIALECTS.set(CLAP_NOTE_DIALECT_CLAP);
+    assert!(host.unheard_lanes(handle).unwrap().is_empty());
+    let mut kernel = host
+        .activate(handle, ActivationConfig::default(), NodeId(1), 1)
+        .unwrap();
+    let start = performance()[0];
+    let param = ParamIdx(3);
+    let events = [
+        start,
+        at(
+            0,
+            GestureKind::VoiceExpression {
+                voice_slot: 0,
+                param,
+                value: -1.0,
+            },
+        ),
+        at(
+            0,
+            GestureKind::VoiceExpressionRamp {
+                voice_slot: 0,
+                param,
+                target: 1.0,
+                duration_frames: 256,
+            },
+        ),
+    ];
+    let off = GestureKind::NoteOff {
+        voice_slot: 0,
+        tone_id: DefId(1),
+        release_velocity: 0.0,
+    };
+    take_log();
+    block(&mut kernel, &events, 128);
+    block(&mut kernel, &[], 128);
+    block(&mut kernel, &[at(0, off)], 128);
+    DIALECTS.set(0);
+    assert_eq!(
+        take_log().split_off(1),
+        [
+            "0 on 60 id=0",
+            "0 tune -1",
+            "64 tune -0.5",
+            "0 tune 0",
+            "64 tune 0.5",
+            "0 tune 1",
+            "0 off 60 id=0",
+        ]
+    );
+}
+
 #[test]
 fn midi_forwarding_stays_off_the_heap() {
     DIALECTS.set(CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI);
@@ -1144,3 +1207,19 @@ mod P_plugins_restart;
 
 #[allow(non_snake_case)]
 mod W_clap_restart;
+
+/// The processor's own buffer takes everything a block can hold, and counts
+/// what is beyond it.
+#[test]
+fn the_fullest_block_reaches_the_plugin() {
+    DIALECTS.set(CLAP_NOTE_DIALECT_CLAP);
+    let mut controller = ClapController::from_module(module(), "test.gain").unwrap();
+    let mut activation = controller.activate(ActivationConfig::default()).unwrap();
+    take_log();
+    let lost = crate::host::tests::fullest_block(&mut *activation.processor, 0);
+    let notes = take_log().iter().filter(|l| l.contains(" on ")).count();
+    assert_eq!((notes, lost), (event_capacity(256), 0));
+    let lost = crate::host::tests::fullest_block(&mut *activation.processor, 10);
+    assert_eq!(lost, 20);
+    DIALECTS.set(0);
+}

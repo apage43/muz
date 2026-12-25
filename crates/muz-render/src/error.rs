@@ -1,5 +1,5 @@
 //! Typed render errors and warnings. Codes come from the muz-render range
-//! (E0520-E0533, W0362-W0369), plus the instrument coverage warnings
+//! (E0520-E0533, W0362-W0369, W0372), plus the instrument coverage warnings
 //! W0351-W0353 whose text `coverage.rs` builds and the clipped-file warning
 //! W0354; other message text is built here and nowhere else.
 
@@ -307,6 +307,10 @@ pub enum RenderWarning {
         /// keyswitch that selects no articulation: which.
         keyswitch: Option<KeyswitchMiss>,
     },
+    /// `count` events for a hosted plugin were lost because a block had no room
+    /// for them. Parameter, expression and controller events go first; only an
+    /// extreme flood costs notes, a note-off among them.
+    PluginEventsDropped { device: String, count: u64 },
     /// A track's instrument does not do something its part asks for.
     Coverage(CoverageIssue),
     /// `samples` samples written to the `bits`-bit integer file `path` were
@@ -341,6 +345,7 @@ impl RenderWarning {
             Self::PartNotPerformed { .. } => DiagCode::W0367,
             Self::VocalPreviewUnavailable { .. } => DiagCode::W0368,
             Self::UnansweredNotes { .. } => DiagCode::W0369,
+            Self::PluginEventsDropped { .. } => DiagCode::W0372,
             Self::Coverage(issue) => issue.code(),
             Self::Clipped { .. } => DiagCode::W0354,
         }
@@ -485,6 +490,11 @@ impl std::fmt::Display for RenderWarning {
                 }
                 Ok(())
             }
+            Self::PluginEventsDropped { device, count } => write!(
+                f,
+                "`{device}` got more events in one block than fit, so {count} of them {} lost",
+                if *count == 1 { "was" } else { "were" },
+            ),
             Self::Coverage(issue) => write!(f, "{issue}"),
             Self::Clipped {
                 path,

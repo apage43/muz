@@ -72,6 +72,8 @@ pub struct BounceJobOutput {
     pub(super) cached_hit: bool,
     pub(super) start_playing: bool,
     pub(super) audible_tracks: BTreeSet<String>,
+    /// Why the audio was not saved, when it is damaged.
+    pub(super) damage: Option<String>,
 }
 
 impl std::fmt::Debug for BounceJobOutput {
@@ -341,10 +343,10 @@ impl DeskState {
                         audio_cache::load(p, &key, rate, start_frame, &entry.cancel).ok()
                     });
                     let cached_hit = cached.is_some();
-                    let audio = match cached {
-                        Some(audio) => audio,
+                    let (audio, damage) = match cached {
+                        Some(audio) => (audio, None),
                         None => {
-                            let output = render_desk_audio(
+                            let DeskAudio { output, damage } = render_desk_audio(
                                 &ws,
                                 topo,
                                 mix,
@@ -354,15 +356,16 @@ impl DeskState {
                                 entry,
                             )?;
                             ensure!(output.start_frame == start_frame);
-                            audio_cache::publish(
-                                path.as_deref(),
+                            let audio = audio_cache::publish(
+                                path.as_deref().filter(|_| damage.is_none()),
                                 &key,
                                 rate,
                                 start_frame,
                                 output.master,
                                 output.receipt,
                                 &entry.cancel,
-                            )?
+                            )?;
+                            (audio, damage)
                         }
                     };
                     Ok(BounceJobOutput {
@@ -373,6 +376,7 @@ impl DeskState {
                         cached_hit,
                         start_playing,
                         audible_tracks,
+                        damage,
                     })
                 };
                 run().map_err(|err| err.to_string())
@@ -439,6 +443,13 @@ impl DeskState {
                 self.activate_bounce(&record, &artifact, output.audio, false);
                 if output.start_playing {
                     self.play_loaded_bounce(record.scope);
+                }
+                if let Some(damage) = output.damage {
+                    self.report_bg_job_cause(
+                        BgJobKind::Bounce,
+                        "lost events",
+                        format!("The bounce plays but was not saved: {damage}"),
+                    );
                 }
             }
             Err(err) => {

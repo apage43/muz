@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -241,6 +242,7 @@ enum Reply {
         spec: Box<DeviceSpec>,
         slots: Vec<WireSlot>,
         latency_frames: u32,
+        unheard_lanes: Vec<u16>,
     },
     Failed {
         detail: String,
@@ -252,6 +254,8 @@ enum Reply {
         channels: u16,
         #[serde(default)]
         latency_frames: Option<u32>,
+        /// Events the block had no room for.
+        dropped_events: u64,
     },
     /// The plugin asked to restart after the block and could not be
     /// activated again; the block's audio is still attached.
@@ -344,6 +348,8 @@ pub struct IsolatedPluginKernel {
     replies: Receiver<Frame>,
     stderr: Arc<Mutex<String>>,
     health: PluginHealth,
+    unheard_lanes: Vec<u16>,
+    dropped_events: Arc<AtomicU64>,
     block_timeout: Duration,
     failed: bool,
     scratch: Vec<f32>,
@@ -420,6 +426,8 @@ impl IsolatedPluginKernel {
             replies,
             stderr,
             health: PluginHealth::default(),
+            unheard_lanes: Vec::new(),
+            dropped_events: Arc::default(),
             block_timeout: DEFAULT_BLOCK_TIMEOUT,
             failed: false,
             scratch: Vec::new(),
@@ -441,6 +449,7 @@ impl IsolatedPluginKernel {
                     spec,
                     slots,
                     latency_frames,
+                    unheard_lanes,
                 },
                 _,
             )) => {
@@ -448,6 +457,7 @@ impl IsolatedPluginKernel {
                 kernel.spec = *spec;
                 kernel.slots = slots.into_iter().map(ParamSlot::from).collect();
                 kernel.latency_frames = latency_frames;
+                kernel.unheard_lanes = unheard_lanes;
                 Ok(kernel)
             }
             Ok((Reply::Failed { detail }, _)) => Err(IsolationError::Load { detail }),
@@ -469,6 +479,16 @@ impl IsolatedPluginKernel {
     /// Shared failure state; check it after rendering.
     pub fn health(&self) -> PluginHealth {
         self.health.clone()
+    }
+
+    /// Per-note expression lanes the plugin has no input for, ascending.
+    pub fn unheard_lanes(&self) -> &[u16] {
+        &self.unheard_lanes
+    }
+
+    /// Like `HostedPluginKernel::dropped_event_count`.
+    pub fn dropped_event_count(&self) -> Arc<AtomicU64> {
+        self.dropped_events.clone()
     }
 
     /// The plugin's device schema as the child loaded it.
@@ -718,10 +738,13 @@ impl IsolatedPluginKernel {
                 Reply::Output {
                     channels,
                     latency_frames,
+                    dropped_events,
                 },
                 samples,
             )) if samples.len() == usize::from(channels) * frames => {
                 copy_output(audio, channels, &samples);
+                self.dropped_events
+                    .fetch_add(dropped_events, Ordering::Relaxed);
                 // Reported to the graph from `process`.
                 if let Some(latency_frames) = latency_frames {
                     self.latency_frames = latency_frames;
@@ -789,9 +812,10 @@ pub fn serve_plugin_host(
         let spec = host.spec(handle)?;
         let slots = host.param_slots(handle)?;
         let mode = host.render_mode(handle)?;
-        Ok((handle, kernel, spec, slots, mode))
+        let unheard_lanes = host.unheard_lanes(handle)?;
+        Ok((handle, kernel, spec, slots, mode, unheard_lanes))
     });
-    let (handle, mut kernel, spec, slots, render_mode) = match loaded {
+    let (handle, mut kernel, spec, slots, render_mode, unheard_lanes) = match loaded {
         Ok(loaded) => loaded,
         Err(error) => {
             let detail = format!("{error:?}");
@@ -805,9 +829,11 @@ pub fn serve_plugin_host(
             spec: Box::new(spec),
             slots: slots.iter().map(WireSlot::from).collect(),
             latency_frames: kernel.latency_frames(),
+            unheard_lanes,
         },
         &[],
     )?;
+    let dropped = kernel.dropped_event_count();
     let mut rendered = Vec::new();
     while let Some((json, audio)) = read_frame(&mut input)? {
         match serde_json::from_slice(&json).map_err(io::Error::other)? {
@@ -851,6 +877,7 @@ pub fn serve_plugin_host(
                     Ok(restarts) => Reply::Output {
                         channels,
                         latency_frames: restarts.last().map(|r| r.to_frames),
+                        dropped_events: dropped.swap(0, Ordering::Relaxed),
                     },
                     Err(error) => Reply::RestartFailed {
                         channels,

@@ -520,10 +520,24 @@ struct HeldSpan {
     voicing: DefId,
     tone: DefId,
     pitch: f64,
+    /// The glide into `pitch`: where it starts and its length.
+    glide: Option<(f64, u32)>,
     velocity: f32,
 }
 
 impl HeldSpan {
+    /// The pitch at `frame` and the frames of glide still to come.
+    fn pitch_at(&self, frame: u64) -> (f64, u32) {
+        let since = frame.saturating_sub(self.on);
+        match self.glide {
+            Some((from, frames)) if since < u64::from(frames) => (
+                from + (self.pitch - from) * since as f64 / f64::from(frames),
+                frames - since as u32,
+            ),
+            _ => (self.pitch, 0),
+        }
+    }
+
     fn chase_end(&self) -> u64 {
         // At a glide's first frame the scheduled successor needs its predecessor.
         self.off.saturating_add(u64::from(self.ends_in_glide))
@@ -573,6 +587,10 @@ struct PartChase {
     string_notes: BTreeMap<DefId, NoteStringChase>,
     string_lanes: StringLaneHistory,
     shared_bow_turns: BTreeMap<u32, Vec<(u64, BowDirection)>>,
+    /// A held note is restarted part-way through its glide, not at its end.
+    resume_glides: bool,
+    /// Most notes sounding at once.
+    most_held: usize,
     /// Most events a chase can append.
     capacity: usize,
 }
@@ -649,6 +667,12 @@ impl PartChase {
                     velocity,
                     ..
                 } => {
+                    let glide = match kind {
+                        GestureKind::NoteGlide { glide_frames, .. } => open
+                            .get(&voice_slot)
+                            .map(|&i| (chase.spans[i].pitch_at(frame).0, glide_frames)),
+                        _ => None,
+                    };
                     // A valid continuation or a stolen slot ends the former owner's span.
                     if let Some(prev) = open.insert(voice_slot, chase.spans.len()) {
                         chase.spans[prev].off = frame;
@@ -663,6 +687,7 @@ impl PartChase {
                         voicing: voicing_id,
                         tone: tone_id,
                         pitch: pitch_midi,
+                        glide,
                         velocity,
                     });
                 }
@@ -805,6 +830,7 @@ impl PartChase {
             .map(|note| usize::from(note.technique.is_some()) + note.lanes.len() * 2)
             .max()
             .unwrap_or(0);
+        chase.most_held = most as usize;
         chase.capacity = chase.controllers.len()
             + 2
             + chase.string_lanes.len() * 2
@@ -899,13 +925,29 @@ impl PartChase {
             push(GestureKind::PitchBend { semitones });
         }
         for s in held() {
+            let (pitch_midi, glide_frames) = if self.resume_glides {
+                s.pitch_at(frame)
+            } else {
+                (s.pitch, 0)
+            };
             push(GestureKind::NoteOn {
                 voice_slot: s.slot,
                 voicing_id: s.voicing,
                 tone_id: s.tone,
-                pitch_midi: s.pitch,
+                pitch_midi,
                 velocity: s.velocity,
             });
+            if glide_frames > 0 {
+                push(GestureKind::NoteGlide {
+                    voice_slot: s.slot,
+                    voicing_id: s.voicing,
+                    tone_id: s.tone,
+                    predecessor_tone_id: s.tone,
+                    target_pitch_midi: s.pitch,
+                    glide_frames,
+                    velocity: s.velocity,
+                });
+            }
         }
         for s in held() {
             let lanes = self
@@ -1187,6 +1229,17 @@ impl GestureSchedule {
         list.sort_by_key(|(frame, kind)| (*frame, gesture_priority(kind)));
         let shared_bow = part.string_target.is_some_and(|t| t.players == 1);
         self.chase.insert(node, PartChase::new(list, shared_bow));
+    }
+
+    /// Lets a start mid-glide restart `node`'s held notes where the glide stands
+    /// and finish it, instead of at the pitch it is going to. For a destination
+    /// added already that takes a glide from a note to itself.
+    pub fn resume_glides(&mut self, node: NodeId) {
+        if let Some(chase) = self.chase.get_mut(&node)
+            && !std::mem::replace(&mut chase.resume_glides, true)
+        {
+            chase.capacity += chase.most_held;
+        }
     }
 
     pub fn last_event_frame(&self) -> Option<u64> {

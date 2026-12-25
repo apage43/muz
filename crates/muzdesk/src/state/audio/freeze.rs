@@ -303,7 +303,7 @@ impl DeskState {
                         topo.automations.retain(|lane| lane.target_node != cut.node);
                     }
                     let request = RenderRequest::full().nodes(vec![capture]);
-                    let mut output = render_desk_audio(
+                    let DeskAudio { mut output, damage } = render_desk_audio(
                         &ws,
                         topo,
                         mix,
@@ -316,6 +316,9 @@ impl DeskState {
                         rate,
                         entry,
                     )?;
+                    if let Some(damage) = damage {
+                        anyhow::bail!("Freeze was not saved: {damage}");
+                    }
                     let pcm = output.nodes.remove(&capture).unwrap_or_default();
                     let audio = audio_cache::publish(
                         artifact.as_deref(),

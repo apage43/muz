@@ -302,6 +302,7 @@ diagnostic_codes! {
     W0369 Warning "notes a sampled instrument does not answer",
     W0370 Warning "multiple vibrato modifiers target the same notes",
     W0371 Warning "simultaneous same-pitch notes with different durations",
+    W0372 Warning "events a plugin block had no room for",
 }
 
 /// Codes that are no longer raised. They stay reserved so they are never

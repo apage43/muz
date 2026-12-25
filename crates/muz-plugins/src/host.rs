@@ -24,19 +24,33 @@ use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::{self, ThreadId};
 
 /// Capacity of each direction of the parameter queue pair.
 pub const PARAM_QUEUE_CAPACITY: usize = 4096;
-/// Upper bound on events handed to a plugin per `process` call.
+/// Events a plugin can be handed per `process` call besides the control points
+/// of per-note curves, for which [`event_capacity`] adds room.
 const MAX_BLOCK_EVENTS: usize = 8192;
 /// Event slots reserved for note traffic so parameter floods cannot strand notes.
 const NOTE_HEADROOM: usize = 1024;
-/// Control-rate interval for parameter ramps and pitch glides.
+/// Control-rate interval for parameter ramps, pitch glides and expression curves.
 const CONTROL_FRAMES: u32 = 64;
 const MAX_VOICES: usize = 256;
+/// Per-note expression lanes: `VoiceExpression` parameters below this.
+const LANES: usize = 8;
+const TUNING_LANE: usize = 3;
+/// Every lane at rest: volume, expression and level at 1, the others at 0.
+const LANES_AT_REST: [f32; LANES] = [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+/// Most events the host sends a plugin in a `process` call of
+/// `max_block_frames`: [`MAX_BLOCK_EVENTS`] and a point for every lane of every
+/// voice at each control tick, at the block's first frame (left from the block
+/// before) and at a curve's end.
+pub(crate) fn event_capacity(max_block_frames: u32) -> usize {
+    MAX_BLOCK_EVENTS + MAX_VOICES * LANES * (max_block_frames / CONTROL_FRAMES + 2) as usize
+}
+
 const MAX_SCAN_DEPTH: usize = 8;
 /// Largest port layout a plugin may declare per direction.
 pub(crate) const MAX_PORTS: usize = 256;
@@ -735,7 +749,6 @@ pub struct NoteRef {
 pub enum NoteExpressionKind {
     Volume,
     Pan,
-    Tuning,
     Vibrato,
     Expression,
     Brightness,
@@ -811,6 +824,8 @@ pub struct PluginBlock<'a, 'b> {
     pub frames: usize,
     /// Plugin-originated parameter changes destined for the main thread.
     pub feedback: &'a mut Producer<ParamEvent>,
+    /// To count events the plugin could not be given for want of room.
+    pub dropped: &'a AtomicU64,
 }
 
 /// Audio-thread half of a plugin instance.
@@ -898,6 +913,10 @@ pub trait PluginController {
     fn current_values(&mut self) -> Vec<(ParamIdx, f32)> {
         Vec::new()
     }
+    /// Per-note expression lanes the plugin has no input for, ascending.
+    fn unheard_lanes(&self) -> Vec<u16> {
+        Vec::new()
+    }
     fn param_summaries(&self) -> Vec<PluginParamSummary> {
         Vec::new()
     }
@@ -947,6 +966,8 @@ struct HostedSlot {
     /// The processor of the latest activation's kernel, while that kernel
     /// lives, so `restart_in_place` can swap it.
     kernel: Option<Weak<ProcessorCell>>,
+    /// Events its kernels had no room for.
+    dropped: Arc<AtomicU64>,
 }
 
 /// Resolved `PluginDeviceOptions` kept for each activation.
@@ -1167,6 +1188,11 @@ impl MainThreadHost {
         Ok(self.slot(handle)?.controller.param_summaries())
     }
 
+    /// Per-note expression lanes the plugin has no input for, ascending.
+    pub fn unheard_lanes(&mut self, handle: PluginHandle) -> Result<Vec<u16>, HostError> {
+        Ok(self.slot(handle)?.controller.unheard_lanes())
+    }
+
     pub fn render_mode(&mut self, handle: PluginHandle) -> Result<Option<RenderMode>, HostError> {
         Ok(self.slot(handle)?.controller.render_mode())
     }
@@ -1193,6 +1219,7 @@ impl MainThreadHost {
                 settings: Settings::default(),
                 last_activation: None,
                 kernel: None,
+                dropped: Arc::default(),
             },
         );
         Ok(handle)
@@ -1259,6 +1286,7 @@ impl MainThreadHost {
         );
         kernel.translator.set_current(&current);
         kernel.restart = slot.controller.restart_signal();
+        kernel.translator.dropped = slot.dropped.clone();
         slot.kernel = Some(Arc::downgrade(&kernel.cell));
         kernel.set_bend_range(slot.settings.bend_range);
         kernel.set_keyswitch_mode(slot.settings.keyswitch_mode);
@@ -1703,7 +1731,7 @@ pub fn plugin_input_fingerprint(
 ) -> u64 {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(b"mz-plugin-v2");
+    hash.update(b"mz-plugin-v3");
     let device = (
         &instance.spec.type_id,
         &instance.plugin_bundle_id,
@@ -1778,18 +1806,138 @@ pub fn plugin_input_fingerprint(
 // Real-time kernel adapter
 // ============================================================================
 
+/// A value on its way to `target` in a straight line. Positions are read off the
+/// whole line, so they do not depend on how blocks divide it.
+#[derive(Clone, Copy, Default)]
+struct Line {
+    from: f64,
+    target: f64,
+    frames: u32,
+    left: u32,
+}
+
+impl Line {
+    fn new(from: f64, target: f64, frames: u32) -> Self {
+        Self {
+            from,
+            target,
+            frames,
+            left: frames,
+        }
+    }
+
+    /// Moves on by `step` frames, at most `left`, to the value there.
+    fn advance(&mut self, step: u32) -> f64 {
+        self.left -= step;
+        if self.left == 0 {
+            return self.target;
+        }
+        let done = f64::from(self.frames - self.left) / f64::from(self.frames);
+        self.from + (self.target - self.from) * done
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Voice {
     active: bool,
-    gliding: bool,
+    /// In [`Translator::moving`].
+    listed: bool,
     tone: DefId,
     note: NoteRef,
     onset_pitch: f64,
     /// Expression bend already included in the note-on tuning.
     onset_bend: f32,
     pitch: f64,
-    target: f64,
-    glide_left: u32,
+    glide: Line,
+    /// Where each expression lane stands. The tuning lane adds to the pitch.
+    lanes: [f32; LANES],
+    curves: [Line; LANES],
+    /// Bit `i` is set when lane `i` has a control point to send. The tuning
+    /// lane's stands for the glide too.
+    due: u8,
+    /// Frames from the last [`Voice::settle`] to the nearest end of the glide or
+    /// a curve; 0 when nothing moves.
+    next_end: u32,
+    /// Frames gone by since the last [`Voice::settle`].
+    behind: u32,
+}
+
+impl Voice {
+    fn new(tone: DefId, note: NoteRef, pitch: f64, bend: f32) -> Self {
+        Self {
+            active: true,
+            tone,
+            note,
+            onset_pitch: pitch,
+            onset_bend: bend,
+            pitch,
+            lanes: LANES_AT_REST,
+            ..Self::default()
+        }
+    }
+
+    /// Frames to the nearest end of the glide or a curve.
+    fn left(&self) -> Option<u32> {
+        (self.next_end > 0).then(|| self.next_end - self.behind)
+    }
+
+    /// Lets `step` frames pass, at most [`Self::left`]. Between control points
+    /// they are only counted.
+    fn advance(&mut self, step: u32, tick: bool) {
+        self.behind += step;
+        if tick || self.behind == self.next_end {
+            self.settle(tick);
+        }
+    }
+
+    /// Brings the pitch and the lanes to the present.
+    fn settle(&mut self, tick: bool) {
+        let step = std::mem::take(&mut self.behind);
+        if step == 0 {
+            return;
+        }
+        if self.glide.left > 0 {
+            self.pitch = self.glide.advance(step);
+            self.due |= u8::from(tick || self.glide.left == 0) << TUNING_LANE;
+        }
+        for (lane, curve) in self.curves.iter_mut().enumerate() {
+            if curve.left > 0 {
+                self.lanes[lane] = curve.advance(step) as f32;
+                self.due |= u8::from(tick || curve.left == 0) << lane;
+            }
+        }
+        self.find_next_end();
+    }
+
+    /// To be called when the glide or a curve of a settled voice is set.
+    fn find_next_end(&mut self) {
+        self.next_end = self
+            .curves
+            .iter()
+            .chain([&self.glide])
+            .map(|line| line.left)
+            .filter(|&left| left > 0)
+            .min()
+            .unwrap_or(0);
+    }
+
+    /// Expression belongs to one note: its curves end with it.
+    fn stop_curves(&mut self) {
+        self.curves = [Line::default(); LANES];
+        self.due = 0;
+    }
+
+    /// Puts every lane of a settled voice at rest for a new note. Bit `i` of the
+    /// result is set when the plugin may stand elsewhere on lane `i`: a curve
+    /// that is passing the resting value was last heard of away from it.
+    fn rest_lanes(&mut self) -> u8 {
+        let away = (0..LANES)
+            .filter(|&i| self.curves[i].left > 0 || self.lanes[i] != LANES_AT_REST[i])
+            .fold(0, |bits, i| bits | 1 << i);
+        self.lanes = LANES_AT_REST;
+        self.stop_curves();
+        away
+    }
 }
 
 /// Pressed keyswitches and wheel/pedal positions the plugin currently holds.
@@ -1814,8 +1962,9 @@ struct Performance {
 #[derive(Clone, Copy, Default)]
 struct ParamRamp {
     listed: bool,
-    target: f32,
-    left: u32,
+    /// A control point is to be sent.
+    due: bool,
+    line: Line,
 }
 
 /// Preallocated gesture-to-plugin-event translation state.
@@ -1826,18 +1975,21 @@ struct Translator {
     ramps: Box<[ParamRamp]>,
     ramping: Vec<u16>,
     voices: Box<[Voice]>,
-    gliding: Vec<u16>,
+    /// Voices with a glide or an expression curve under way.
+    moving: Vec<u16>,
     performance: Performance,
     /// Transient keyswitches and the frames until each is released.
     pressed: Vec<(NoteRef, u32)>,
     events: Vec<TimedEvent>,
+    capacity: usize,
     countdown: u32,
     next_note_id: i32,
-    dropped: u64,
+    dropped: Arc<AtomicU64>,
 }
 
 impl Translator {
-    fn new(slots: Arc<[ParamSlot]>, spec: &DeviceSpec) -> Self {
+    fn new(slots: Arc<[ParamSlot]>, spec: &DeviceSpec, max_block_frames: u32) -> Self {
+        let capacity = event_capacity(max_block_frames);
         let count = slots.len();
         let mut defaults = vec![0.0; count].into_boxed_slice();
         for param in &spec.params {
@@ -1852,13 +2004,14 @@ impl Translator {
             ramps: vec![ParamRamp::default(); count].into_boxed_slice(),
             ramping: Vec::with_capacity(count),
             voices: vec![Voice::default(); MAX_VOICES].into_boxed_slice(),
-            gliding: Vec::with_capacity(MAX_VOICES),
+            moving: Vec::with_capacity(MAX_VOICES),
             performance: Performance::default(),
             pressed: Vec::with_capacity(128),
-            events: Vec::with_capacity(MAX_BLOCK_EVENTS),
+            events: Vec::with_capacity(capacity),
+            capacity,
             countdown: CONTROL_FRAMES,
             next_note_id: 0,
-            dropped: 0,
+            dropped: Arc::default(),
         }
     }
 
@@ -1867,7 +2020,7 @@ impl Translator {
         self.ramps.fill(ParamRamp::default());
         self.ramping.clear();
         self.voices.fill(Voice::default());
-        self.gliding.clear();
+        self.moving.clear();
         self.pressed.clear();
         let performance = &mut self.performance;
         performance.bend = 0.0;
@@ -1889,6 +2042,11 @@ impl Translator {
             }
         }
         self.values.copy_from_slice(&self.defaults);
+        for &i in &self.ramping {
+            let i = usize::from(i);
+            let line = &mut self.ramps[i].line;
+            *line = Line::new(self.values[i].into(), line.target, line.left);
+        }
     }
 
     /// Returns a wheel or pedal left over from before a reset to rest.
@@ -2004,6 +2162,7 @@ impl Translator {
         if self.performance.bend_by_expression {
             self.performance.bend = range.clamp(semitones);
             for i in 0..self.voices.len() {
+                self.voices[i].settle(false);
                 let voice = self.voices[i];
                 if voice.active {
                     self.emit_tuning(offset, voice);
@@ -2017,13 +2176,13 @@ impl Translator {
     }
 
     fn has_param_room(&self) -> bool {
-        self.events.len() < MAX_BLOCK_EVENTS - NOTE_HEADROOM
+        self.events.len() < self.capacity - NOTE_HEADROOM
     }
 
     fn push(&mut self, offset: u32, event: PluginEvent) {
         let room = match event {
             PluginEvent::NoteOn { .. } | PluginEvent::NoteOff { .. } => {
-                self.events.len() < MAX_BLOCK_EVENTS
+                self.events.len() < self.capacity
             }
             _ => self.has_param_room(),
         };
@@ -2031,7 +2190,7 @@ impl Translator {
             let seq = self.events.len() as u32;
             self.events.push(TimedEvent { offset, seq, event });
         } else {
-            self.dropped += 1;
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -2070,7 +2229,7 @@ impl Translator {
         }
         let native = slot.clamp_native(native);
         self.values[i] = slot.from_native(native);
-        self.ramps[i].left = 0;
+        self.ramps[i].line.left = 0;
         self.push(
             offset,
             PluginEvent::Param {
@@ -2089,8 +2248,20 @@ impl Translator {
         }
         let i = usize::from(param.0);
         self.values[i] = value;
-        self.ramps[i].left = 0;
+        self.ramps[i].line.left = 0;
         self.emit_param(offset, param, value, None);
+    }
+
+    /// Nothing is moving between control points.
+    fn at_rest(&self) -> bool {
+        self.ramping.is_empty() && self.moving.is_empty()
+    }
+
+    /// The first movement after a rest starts a control interval.
+    fn start_control_clock(&mut self) {
+        if self.at_rest() {
+            self.countdown = CONTROL_FRAMES;
+        }
     }
 
     fn start_ramp(&mut self, offset: u32, param: ParamIdx, target: f32, frames: u32) {
@@ -2101,100 +2272,103 @@ impl Translator {
         if !self.writable(param, target) {
             return;
         }
-        if self.ramping.is_empty() && self.gliding.is_empty() {
-            self.countdown = CONTROL_FRAMES;
-        }
-        let ramp = &mut self.ramps[usize::from(param.0)];
-        ramp.target = target;
-        ramp.left = frames;
+        self.start_control_clock();
+        let i = usize::from(param.0);
+        let ramp = &mut self.ramps[i];
+        ramp.line = Line::new(self.values[i].into(), target.into(), frames);
         if !ramp.listed {
             ramp.listed = true;
             self.ramping.push(param.0);
         }
     }
 
-    /// Moves ramps and glides from `from` to `to`, emitting control points.
-    fn advance(&mut self, from: u32, to: u32, last_offset: u32) {
+    /// Lists a voice whose glide or curve has just been set.
+    fn start_moving(&mut self, index: usize) {
+        let voice = &mut self.voices[index];
+        if !voice.listed {
+            voice.listed = true;
+            self.moving.push(index as u16);
+        }
+    }
+
+    /// Moves ramps, glides and expression curves from `from` to `to`, sending
+    /// control points. One at `end`, the end of the block, belongs to the first
+    /// frame of the next, which sends it with [`Self::send_due`].
+    fn advance(&mut self, from: u32, to: u32, end: u32) {
         self.release_keyswitches(from, to);
         let mut at = from;
-        while at < to && !(self.ramping.is_empty() && self.gliding.is_empty()) {
+        while at < to && !self.at_rest() {
             let mut step = self.countdown.min(to - at);
             for &i in &self.ramping {
-                let left = self.ramps[usize::from(i)].left;
+                let left = self.ramps[usize::from(i)].line.left;
                 if left > 0 {
                     step = step.min(left);
                 }
             }
-            for &v in &self.gliding {
-                let left = self.voices[usize::from(v)].glide_left;
-                if left > 0 {
+            for &v in &self.moving {
+                if let Some(left) = self.voices[usize::from(v)].left() {
                     step = step.min(left);
                 }
             }
             at += step;
             self.countdown -= step;
             let tick = self.countdown == 0;
-            let offset = at.min(last_offset);
-
-            let mut n = 0;
-            while n < self.ramping.len() {
-                let i = usize::from(self.ramping[n]);
-                let ramp = &mut self.ramps[i];
-                if ramp.left == 0 {
-                    ramp.listed = false;
-                    self.ramping.swap_remove(n);
-                    continue;
-                }
-                self.values[i] += (ramp.target - self.values[i]) * (step as f32 / ramp.left as f32);
-                ramp.left -= step;
-                let done = ramp.left == 0;
-                if done {
-                    self.values[i] = ramp.target;
-                    ramp.listed = false;
-                    self.ramping.swap_remove(n);
-                } else {
-                    n += 1;
-                }
-                if tick || done {
-                    self.emit_param(offset, ParamIdx(i as u16), self.values[i], None);
-                }
-            }
-
-            let mut n = 0;
-            while n < self.gliding.len() {
-                let voice = &mut self.voices[usize::from(self.gliding[n])];
-                if voice.glide_left == 0 {
-                    voice.gliding = false;
-                    self.gliding.swap_remove(n);
-                    continue;
-                }
-                voice.pitch +=
-                    (voice.target - voice.pitch) * f64::from(step) / f64::from(voice.glide_left);
-                voice.glide_left -= step;
-                let done = voice.glide_left == 0;
-                if done {
-                    voice.pitch = voice.target;
-                    voice.gliding = false;
-                }
-                let snapshot = *voice;
-                if done {
-                    self.gliding.swap_remove(n);
-                } else {
-                    n += 1;
-                }
-                if tick || done {
-                    self.emit_tuning(offset, snapshot);
-                }
-            }
-
             if tick {
                 self.countdown = CONTROL_FRAMES;
+            }
+            for &i in &self.ramping {
+                let i = usize::from(i);
+                let ramp = &mut self.ramps[i];
+                if ramp.line.left > 0 {
+                    self.values[i] = ramp.line.advance(step) as f32;
+                    ramp.due |= tick || ramp.line.left == 0;
+                }
+            }
+            for &v in &self.moving {
+                self.voices[usize::from(v)].advance(step, tick);
+            }
+            if at < end {
+                self.send_due(at);
+            }
+        }
+    }
+
+    /// Sends the control points that are due and forgets what has arrived.
+    fn send_due(&mut self, offset: u32) {
+        let mut n = 0;
+        while n < self.ramping.len() {
+            let i = usize::from(self.ramping[n]);
+            let ramp = &mut self.ramps[i];
+            let due = std::mem::take(&mut ramp.due);
+            if ramp.line.left == 0 {
+                ramp.listed = false;
+                self.ramping.swap_remove(n);
+            } else {
+                n += 1;
+            }
+            if due {
+                self.emit_param(offset, ParamIdx(i as u16), self.values[i], None);
+            }
+        }
+        let mut n = 0;
+        while n < self.moving.len() {
+            let i = usize::from(self.moving[n]);
+            let voice = &mut self.voices[i];
+            let due = std::mem::take(&mut voice.due);
+            if voice.next_end == 0 {
+                voice.listed = false;
+                self.moving.swap_remove(n);
+            } else {
+                n += 1;
+            }
+            for lane in (0..LANES).filter(|lane| due & (1 << lane) != 0) {
+                self.emit_lane(offset, i, lane);
             }
         }
     }
 
     fn emit_tuning(&mut self, offset: u32, voice: Voice) {
-        let bend = self.performance.bend;
+        let bend = self.performance.bend + voice.lanes[TUNING_LANE];
         self.push(
             offset,
             PluginEvent::NoteTuning {
@@ -2206,42 +2380,104 @@ impl Translator {
         );
     }
 
+    /// Sends where a voice's expression lane stands.
+    fn emit_lane(&mut self, offset: u32, voice: usize, lane: usize) {
+        let voice = self.voices[voice];
+        let value = f64::from(voice.lanes[lane]);
+        let (kind, value) = match lane {
+            0 | 4 => (NoteExpressionKind::Volume, value.clamp(0.0, 4.0)),
+            // The lane is -1 (left) to 1 (right), as the native
+            // kernels read it; CLAP pan is 0 to 1 with 0.5 centred.
+            1 => (
+                NoteExpressionKind::Pan,
+                ((value + 1.0) / 2.0).clamp(0.0, 1.0),
+            ),
+            2 => (NoteExpressionKind::Expression, value.clamp(0.0, 1.0)),
+            TUNING_LANE => return self.emit_tuning(offset, voice),
+            5 => (NoteExpressionKind::Vibrato, value.clamp(0.0, 1.0)),
+            6 => (NoteExpressionKind::Brightness, value.clamp(0.0, 1.0)),
+            _ => (NoteExpressionKind::Pressure, value.clamp(0.0, 1.0)),
+        };
+        self.push(
+            offset,
+            PluginEvent::NoteExpression {
+                note: voice.note,
+                kind,
+                value,
+            },
+        );
+    }
+
+    /// Moves a voice's expression to `target` over `frames`.
+    fn set_expression(
+        &mut self,
+        offset: u32,
+        index: usize,
+        param: ParamIdx,
+        target: f32,
+        frames: u32,
+    ) {
+        let voice = &mut self.voices[index];
+        if !voice.active || !target.is_finite() {
+            return;
+        }
+        let lane = usize::from(param.0);
+        if lane >= LANES {
+            let note = voice.note;
+            let per_voice = self.slots.get(lane).is_some_and(|s| s.per_voice);
+            if per_voice && self.writable(param, target) {
+                self.emit_param(offset, param, target, Some(note));
+            }
+            return;
+        }
+        voice.settle(false);
+        let value = voice.lanes[lane];
+        let moves = frames > 0 && value != target;
+        voice.curves[lane] = if moves {
+            Line::new(value.into(), target.into(), frames)
+        } else {
+            Line::default()
+        };
+        voice.find_next_end();
+        if frames == 0 {
+            voice.lanes[lane] = target;
+            self.emit_lane(offset, index, lane);
+        } else if moves {
+            self.start_control_clock();
+            self.start_moving(index);
+        }
+    }
+
+    /// Puts a new note on a voice, which stays listed if it was moving.
+    fn start_voice(&mut self, index: usize, tone: DefId, pitch: f64) -> (NoteRef, f32) {
+        let note = NoteRef {
+            note_id: self.next_id(),
+            key: pitch.round().clamp(0.0, 127.0) as i16,
+        };
+        let bend = self.performance.bend;
+        let voice = &mut self.voices[index];
+        *voice = Voice {
+            listed: voice.listed,
+            ..Voice::new(tone, note, pitch, bend)
+        };
+        (note, (pitch - f64::from(note.key)) as f32 + bend)
+    }
+
     fn note_on(&mut self, offset: u32, index: usize, tone: DefId, pitch: f64, velocity: f32) {
         if !pitch.is_finite() {
             return;
         }
         let previous = self.voices[index];
         if previous.active {
-            self.push(
-                offset,
-                PluginEvent::NoteOff {
-                    note: previous.note,
-                    velocity: 0.0,
-                },
-            );
+            self.release_note(offset, previous.note);
         }
-        let note = NoteRef {
-            note_id: self.next_id(),
-            key: pitch.round().clamp(0.0, 127.0) as i16,
-        };
-        let bend = self.performance.bend;
-        self.voices[index] = Voice {
-            active: true,
-            gliding: previous.gliding,
-            tone,
-            note,
-            onset_pitch: pitch,
-            onset_bend: bend,
-            pitch,
-            target: pitch,
-            glide_left: 0,
-        };
+        let (note, tuning_semitones) = self.start_voice(index, tone, pitch);
         self.push(
             offset,
             PluginEvent::NoteOn {
                 note,
                 velocity: velocity.clamp(0.0, 1.0),
-                tuning_semitones: (pitch - f64::from(note.key)) as f32 + bend,
+                tuning_semitones,
             },
         );
     }
@@ -2273,23 +2509,8 @@ impl Translator {
                     return;
                 }
                 if self.performance.legato_notes {
-                    let previous = self.voices[i];
-                    let note = NoteRef {
-                        note_id: self.next_id(),
-                        key: target_pitch_midi.round().clamp(0.0, 127.0) as i16,
-                    };
-                    let bend = self.performance.bend;
-                    self.voices[i] = Voice {
-                        active: true,
-                        gliding: false,
-                        tone: tone_id,
-                        note,
-                        onset_pitch: target_pitch_midi,
-                        onset_bend: bend,
-                        pitch: target_pitch_midi,
-                        target: target_pitch_midi,
-                        glide_left: 0,
-                    };
+                    let previous = self.voices[i].note;
+                    let (note, tuning_semitones) = self.start_voice(i, tone_id, target_pitch_midi);
                     // Emit new NoteOn BEFORE old NoteOff so monophonic legato / sequential-syllable
                     // synths observe an overlapping key transition.
                     self.push(
@@ -2297,33 +2518,38 @@ impl Translator {
                         PluginEvent::NoteOn {
                             note,
                             velocity: velocity.clamp(0.0, 1.0),
-                            tuning_semitones: (target_pitch_midi - f64::from(note.key)) as f32
-                                + bend,
+                            tuning_semitones,
                         },
                     );
-                    self.push(
-                        offset,
-                        PluginEvent::NoteOff {
-                            note: previous.note,
-                            velocity: 0.0,
-                        },
-                    );
+                    self.release_note(offset, previous);
                     return;
                 }
-                if self.ramping.is_empty() && self.gliding.is_empty() {
-                    self.countdown = CONTROL_FRAMES;
-                }
+                self.start_control_clock();
                 let voice = &mut self.voices[i];
+                voice.settle(false);
+                // A new tone has expression of its own, which follows on this
+                // frame. The same tone retuned keeps what it has.
+                let away = if voice.tone == tone_id {
+                    0
+                } else {
+                    voice.rest_lanes()
+                };
                 voice.tone = tone_id;
-                voice.target = target_pitch_midi;
-                voice.glide_left = glide_frames;
+                voice.glide = Line::new(voice.pitch, target_pitch_midi, glide_frames);
                 if glide_frames == 0 {
                     voice.pitch = target_pitch_midi;
-                    let snapshot = *voice;
-                    self.emit_tuning(offset, snapshot);
-                } else if !voice.gliding {
-                    voice.gliding = true;
-                    self.gliding.push(i as u16);
+                }
+                voice.find_next_end();
+                for lane in (0..LANES).filter(|&lane| lane != TUNING_LANE) {
+                    if away & (1 << lane) != 0 {
+                        self.emit_lane(offset, i, lane);
+                    }
+                }
+                if glide_frames == 0 || away & (1 << TUNING_LANE) != 0 {
+                    self.emit_lane(offset, i, TUNING_LANE);
+                }
+                if glide_frames > 0 {
+                    self.start_moving(i);
                 }
             }
             GestureKind::NoteOff {
@@ -2334,7 +2560,10 @@ impl Translator {
                 let voice = &mut self.voices[index(voice_slot)];
                 if voice.active && voice.tone == tone_id {
                     voice.active = false;
-                    voice.glide_left = 0;
+                    voice.glide.left = 0;
+                    voice.behind = 0;
+                    voice.stop_curves();
+                    voice.find_next_end();
                     let note = voice.note;
                     self.push(
                         offset,
@@ -2349,66 +2578,13 @@ impl Translator {
                 voice_slot,
                 param,
                 value,
-            }
-            | GestureKind::VoiceExpressionRamp {
+            } => self.set_expression(offset, index(voice_slot), param, value, 0),
+            GestureKind::VoiceExpressionRamp {
                 voice_slot,
                 param,
-                target: value,
-                ..
-            } => {
-                let voice = self.voices[index(voice_slot)];
-                if !voice.active || !value.is_finite() {
-                    return;
-                }
-                let expr = match param.0 {
-                    0 | 4 => Some((NoteExpressionKind::Volume, f64::from(value).clamp(0.0, 4.0))),
-                    // The lane is -1 (left) to 1 (right), as the native
-                    // kernels read it; CLAP pan is 0 to 1 with 0.5 centred.
-                    1 => Some((
-                        NoteExpressionKind::Pan,
-                        ((f64::from(value) + 1.0) / 2.0).clamp(0.0, 1.0),
-                    )),
-                    2 => Some((
-                        NoteExpressionKind::Expression,
-                        f64::from(value).clamp(0.0, 1.0),
-                    )),
-                    3 => Some((
-                        NoteExpressionKind::Tuning,
-                        f64::from(value).clamp(-120.0, 120.0),
-                    )),
-                    5 => Some((
-                        NoteExpressionKind::Vibrato,
-                        f64::from(value).clamp(0.0, 1.0),
-                    )),
-                    6 => Some((
-                        NoteExpressionKind::Brightness,
-                        f64::from(value).clamp(0.0, 1.0),
-                    )),
-                    7 => Some((
-                        NoteExpressionKind::Pressure,
-                        f64::from(value).clamp(0.0, 1.0),
-                    )),
-                    _ => None,
-                };
-                if let Some((kind, value)) = expr {
-                    self.push(
-                        offset,
-                        PluginEvent::NoteExpression {
-                            note: voice.note,
-                            kind,
-                            value,
-                        },
-                    );
-                } else {
-                    let per_voice = self
-                        .slots
-                        .get(usize::from(param.0))
-                        .is_some_and(|s| s.per_voice);
-                    if per_voice && self.writable(param, value) {
-                        self.emit_param(offset, param, value, Some(voice.note));
-                    }
-                }
-            }
+                target,
+                duration_frames,
+            } => self.set_expression(offset, index(voice_slot), param, target, duration_frames),
             GestureKind::ParamSet { param, value } => self.set_param(offset, param, value),
             GestureKind::ParamLinearRamp {
                 param,
@@ -2547,6 +2723,8 @@ pub struct HostedPluginKernel {
     /// [`MainThreadHost::restart_in_place`].
     cell: Arc<ProcessorCell>,
     params_in: Consumer<ParamEvent>,
+    /// Taken from `params_in`, for a plugin block still to come.
+    edits: Vec<ParamEvent>,
     params_out: Producer<ParamEvent>,
     translator: Translator,
     apply_initial: bool,
@@ -2558,6 +2736,10 @@ pub struct HostedPluginKernel {
 }
 
 impl HostedPluginKernel {
+    /// Expression lanes whose curves reach the plugin as ramps, sent on as a
+    /// point every [`CONTROL_FRAMES`] however long the note is.
+    pub const RAMP_LANES: &[u16] = &[0, 1, 2, 3, 4, 5, 6, 7];
+
     fn new(
         node_id: NodeId,
         input_digest: u64,
@@ -2567,7 +2749,7 @@ impl HostedPluginKernel {
         activation: Activation,
         (params_in, params_out): (Consumer<ParamEvent>, Producer<ParamEvent>),
     ) -> Self {
-        let mut translator = Translator::new(slots, spec);
+        let mut translator = Translator::new(slots, spec, config.max_block_frames);
         translator.performance.bend_by_expression = activation.bend_by_expression;
         let cell = Arc::new(ProcessorCell::new(activation));
         Self {
@@ -2578,6 +2760,7 @@ impl HostedPluginKernel {
             seen_latency: cell.latency_frames.load(Ordering::Acquire),
             cell,
             params_in,
+            edits: Vec::with_capacity(PARAM_QUEUE_CAPACITY),
             params_out,
             translator,
             apply_initial: false,
@@ -2686,7 +2869,14 @@ impl HostedPluginKernel {
 
     /// Events discarded because a block exceeded the preallocated capacity.
     pub fn dropped_events(&self) -> u64 {
-        self.translator.dropped
+        self.translator.dropped.load(Ordering::Relaxed)
+    }
+
+    /// The count behind [`Self::dropped_events`], for a render owner that reads
+    /// and clears it after the kernel has been boxed into a graph.
+    /// Reactivation keeps the same count.
+    pub fn dropped_event_count(&self) -> Arc<AtomicU64> {
+        self.translator.dropped.clone()
     }
 
     /// False after a `reset` to a rate other than the activated one; the kernel
@@ -2813,36 +3003,6 @@ impl HostedPluginKernel {
         let last = frames - 1;
         let translator = &mut self.translator;
         translator.performance.bend_by_expression = bend_by_expression;
-        translator.events.clear();
-        translator.release_controls();
-        if !active.new_values.is_empty() {
-            translator.set_current(&active.new_values);
-            active.new_values.clear();
-        }
-        if self.apply_initial {
-            self.apply_initial = false;
-            for &(param, value) in &active.initial {
-                translator.set_native(0, param, value);
-            }
-        }
-        while translator.has_param_room() {
-            let Ok(event) = self.params_in.pop() else {
-                break;
-            };
-            translator.set_param(event.sample_offset.min(last), event.param, event.value);
-        }
-        let mut cursor = 0;
-        for event in events {
-            let offset = event.sample_offset.min(last).max(cursor);
-            translator.advance(cursor, offset, last);
-            cursor = offset;
-            translator.apply(offset, event.kind);
-        }
-        translator.advance(cursor, frames, last);
-        // Unstable sort never allocates; `seq` keeps same-frame order.
-        translator
-            .events
-            .sort_unstable_by_key(|e| (e.offset, e.seq));
 
         let rate = f64::from(self.config.sample_rate);
         let start_beat = transport.start_beat().0;
@@ -2851,14 +3011,51 @@ impl HostedPluginKernel {
         } else {
             (transport.end_beat().0 - start_beat) / f64::from(transport.frames)
         };
+        while self.edits.len() < PARAM_QUEUE_CAPACITY {
+            let Ok(event) = self.params_in.pop() else {
+                break;
+            };
+            self.edits.push(event);
+        }
+        let mut events = events.iter().peekable();
         let mut start = 0;
-        let mut first = 0;
         while start < frames {
             let n = (frames - start).min(self.config.max_block_frames);
-            let end = first + translator.events[first..].partition_point(|e| e.offset < start + n);
-            for event in &mut translator.events[first..end] {
-                event.offset -= start;
+            let within = |offset: u32| offset.min(last) < start + n;
+            let place = |offset: u32| offset.min(last).saturating_sub(start);
+            translator.events.clear();
+            if start == 0 {
+                translator.release_controls();
+                if !active.new_values.is_empty() {
+                    translator.set_current(&active.new_values);
+                    active.new_values.clear();
+                }
             }
+            translator.send_due(0);
+            if std::mem::take(&mut self.apply_initial) {
+                for &(param, value) in &active.initial {
+                    translator.set_native(0, param, value);
+                }
+            }
+            self.edits.retain(|event| {
+                let now = within(event.sample_offset) && translator.has_param_room();
+                if now {
+                    translator.set_param(place(event.sample_offset), event.param, event.value);
+                }
+                !now
+            });
+            let mut cursor = 0;
+            while let Some(event) = events.next_if(|event| within(event.sample_offset)) {
+                let offset = place(event.sample_offset).max(cursor);
+                translator.advance(cursor, offset, n);
+                cursor = offset;
+                translator.apply(offset, event.kind);
+            }
+            translator.advance(cursor, n, n);
+            // Unstable sort never allocates; `seq` keeps same-frame order.
+            translator
+                .events
+                .sort_unstable_by_key(|e| (e.offset, e.seq));
             let block_beat = start_beat + beats_per_frame * f64::from(start);
             let (tsig_num, tsig_denom, bar_number, bar_start_beats) =
                 MeterSpan::resolve(&self.meters, block_beat);
@@ -2873,13 +3070,13 @@ impl HostedPluginKernel {
                     bar_number,
                     bar_start_beats,
                 },
-                events: &translator.events[first..end],
+                events: &translator.events,
                 audio: &mut *audio,
                 offset: start as usize,
                 frames: n as usize,
                 feedback: &mut self.params_out,
+                dropped: &translator.dropped,
             });
-            first = end;
             start += n;
         }
     }
@@ -3007,7 +3204,7 @@ impl PortBuffers {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[allow(non_snake_case)]

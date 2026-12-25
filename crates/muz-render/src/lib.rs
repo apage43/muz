@@ -37,7 +37,7 @@ pub use prepare::{
 };
 pub use render::{
     Checkpoints, Exactness, PREVIEW_PRE_ROLL_SECONDS, RenderOnly, RenderOutput, RenderProgress,
-    RenderRequest, RenderScope, SectionMode, Selection, StemCaching,
+    RenderRequest, RenderScope, SectionMode, Selection, StemCaching, downstream,
 };
 pub use timeline::{
     DEFAULT_SAMPLE_RATE, RENDER_TAIL_SECONDS, TAIL_SILENCE_PEAK, TAIL_SILENCE_SECONDS,

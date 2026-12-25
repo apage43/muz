@@ -4,7 +4,7 @@
 
 use muz_perform::{
     GestureSchedule, PerformedPart, PerformedTone, TempoMap, frame_to_transport_slice,
-    seconds_to_tick,
+    lower_part_performed, seconds_to_tick,
 };
 use muz_score::{CompiledWorkspace, ExpressCurve, TonePerformanceMeta, compile_source_str};
 use muz_types::{
@@ -766,4 +766,103 @@ fn seek_does_not_resurrect_a_stale_glide_on_an_empty_or_reused_slot() {
         [note_on(0, 2, 64.0), glide(2, 5, 65.0)],
     );
     assert_eq!(held(1001), [note_on(0, 5, 65.0)]);
+}
+
+/// A destination that interpolates is sent the written breakpoints, however
+/// long the note is; a seek into the curve starts on it.
+#[test]
+fn a_long_notes_curve_reaches_an_interpolating_destination_whole() {
+    let ws = compile_source_str(
+        "long_curve.mz",
+        r#"piece long_curve
+meter 4/4
+tempo 120bpm
+form a:8
+part lead : Mono = seq([note(C4, 32beats).express({ tuning: [[0, 0], [1, 12]] })])
+track t = lead -> synth.studio() -> master
+"#,
+    )
+    .unwrap();
+    let part = lower_part_performed(
+        &ws.parts["lead"].score,
+        Some(&ws.parts["lead"].performance),
+        &ws.topology.spine,
+    )
+    .unwrap();
+    let node = NodeId(9);
+    let mut schedule = GestureSchedule::new(&[], &ws.topology.spine, RATE);
+    schedule.add_part_with_ramps(node, &part, &[3]);
+    let mut events = Vec::new();
+    schedule.events_for_block(node, 0, 20 * RATE, &mut events);
+    let length = (part.tones[0].release.0 * f64::from(RATE)).round() as u32;
+    let param = ParamIdx(3);
+    let expression = |value| GestureKind::VoiceExpression {
+        voice_slot: 0,
+        param,
+        value,
+    };
+    let ramp = |duration_frames| GestureKind::VoiceExpressionRamp {
+        voice_slot: 0,
+        param,
+        target: 12.0,
+        duration_frames,
+    };
+    assert_eq!(events.len(), 4, "note-on, start, ramp, note-off");
+    assert_eq!(events[1].kind, expression(0.0));
+    assert_eq!(events[2].kind, ramp(length));
+
+    let middle = schedule.initial_state_at(node, u64::from(length / 2));
+    assert_eq!(middle[1].kind, expression(6.0));
+    assert_eq!(middle[2].kind, ramp(length - length / 2));
+}
+
+#[test]
+fn a_seek_into_a_slur_can_resume_its_glide() {
+    let node = NodeId(4);
+    let slurred = |id, onset, release, pitch, glide| {
+        let mut tone = tone(id, onset, release, pitch);
+        tone.tie_from = Some(TieFrom {
+            prev_tone: DefId(id - 1),
+            glide: Seconds(glide),
+        });
+        tone
+    };
+    let part = PerformedPart {
+        tones: vec![
+            tone(1, 0.0, 1.0, 60.0),
+            slurred(2, 1.0, 2.0, 72.0, 2.0),
+            slurred(3, 2.0, 5.0, 60.0, 1.0),
+        ],
+        allocations: vec![(0, false), (0, true), (0, true)],
+        ..PerformedPart::default()
+    };
+    let mut schedule = GestureSchedule::new(&[], &compile("").topology.spine, RATE);
+    schedule.add_part(node, &part);
+    let held = |schedule: &GestureSchedule, frame| -> Vec<(f64, u32)> {
+        schedule
+            .initial_state_at(node, frame)
+            .iter()
+            .map(|e| match e.kind {
+                GestureKind::NoteOn { pitch_midi, .. } => (pitch_midi, 0),
+                GestureKind::NoteGlide {
+                    target_pitch_midi,
+                    glide_frames,
+                    ..
+                } => (target_pitch_midi, glide_frames),
+                kind => panic!("{kind:?}"),
+            })
+            .collect()
+    };
+    let rate = u64::from(RATE);
+    assert_eq!(held(&schedule, rate * 3 / 2), [(72.0, 0)]);
+    let before = schedule.block_capacity(node, 256);
+    schedule.resume_glides(node);
+    assert_eq!(schedule.block_capacity(node, 256), before + 1);
+    assert_eq!(
+        held(&schedule, rate * 3 / 2),
+        [(63.0, 0), (72.0, RATE * 3 / 2)]
+    );
+    // The third tone took over half way up.
+    assert_eq!(held(&schedule, rate * 5 / 2), [(63.0, 0), (60.0, RATE / 2)]);
+    assert_eq!(held(&schedule, rate * 4), [(60.0, 0)]);
 }

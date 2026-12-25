@@ -189,6 +189,18 @@ impl PluginControl {
     }
 }
 
+/// Publish events the playing revision's plugins lost since the last call.
+pub(super) fn report_lost_events(
+    sessions: &BTreeMap<u64, LivePlugins>,
+    telemetry: &SharedTelemetry,
+) {
+    let playing = sessions.get(&telemetry.loaded_seq());
+    let lost = playing.map(LivePlugins::take_lost_events);
+    for (device, count) in telemetry.note_lost_events(lost.unwrap_or_default()) {
+        report_warnings(&[RenderWarning::PluginEventsDropped { device, count }]);
+    }
+}
+
 /// Give plugin windows and controller callbacks a turn even with a stopped
 /// transport. Never hold the publication lock across a plugin call.
 pub(super) fn service_plugins(

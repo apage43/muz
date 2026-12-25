@@ -754,7 +754,7 @@ pub(crate) fn write_captures(
         },
         checkpoints_written: output.checkpoints_written as u64,
         warnings,
-
+        lost_events: output.lost_events.clone(),
         stems: named("stem", &output.stems)?,
         buses: named("bus", &output.buses)?,
         nodes: output
@@ -1019,6 +1019,14 @@ pub fn render_job_watched(
         }
         Err(error) => return Err(AttachError::Client(error).into()),
     };
+    Ok(read_captures(&captures, rendered)?)
+}
+
+/// Reads back what [`write_captures`] wrote and answered.
+fn read_captures(
+    captures: &CaptureDir,
+    rendered: RenderedCaptures,
+) -> Result<DaemonRender, AttachError> {
     let named = |pairs: &[(String, String)]| {
         pairs
             .iter()
@@ -1049,6 +1057,7 @@ pub fn render_job_watched(
         },
         checkpoints_written: rendered.checkpoints_written as usize,
         warnings: Vec::new(),
+        lost_events: rendered.lost_events,
     };
     Ok(DaemonRender {
         metrics,
@@ -1116,4 +1125,31 @@ fn checkpoint_location_survives_the_worker_reply() {
     let bytes = serde_json::to_vec(&job_warning(&warning)).unwrap();
     let reply: JobWarning = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(reply.to_diagnostic(), warning.to_diagnostic());
+}
+
+/// The desk decides from these whether it may save a daemon's render.
+#[test]
+fn lost_events_survive_the_worker_reply() {
+    let captures = CaptureDir::create().unwrap();
+    let output = RenderOutput {
+        receipt: None,
+        section: None,
+        master: Default::default(),
+        stems: Default::default(),
+        buses: Default::default(),
+        nodes: Default::default(),
+        start_frame: 0,
+        end_frame: 0,
+        tail_frames: 0,
+        exactness: Exactness::Exact {
+            from_checkpoint: None,
+        },
+        checkpoints_written: 0,
+        warnings: Vec::new(),
+        lost_events: [(muz_types::NodeId(7), 5)].into(),
+    };
+    let reply = write_captures(captures.path(), &output, Vec::new(), None).unwrap();
+    let reply = serde_json::from_slice(&serde_json::to_vec(&reply).unwrap()).unwrap();
+    let read = read_captures(&captures, reply).unwrap();
+    assert_eq!(read.output.lost_events, output.lost_events);
 }

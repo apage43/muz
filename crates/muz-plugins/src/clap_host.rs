@@ -3,9 +3,10 @@
 
 use crate::editor::ResizeRequest;
 use crate::host::{
-    Activation, ActivationConfig, Attachment, HostError, MAX_PORTS, NoteExpressionKind,
-    ParamMapping, ParamSlot, PluginBlock, PluginController, PluginEvent, PluginProcessor,
-    PortBuffers, RenderMode, bundle_binary, check_port_layout, lookup_native, native_index,
+    Activation, ActivationConfig, Attachment, HostError, HostedPluginKernel, MAX_PORTS,
+    NoteExpressionKind, ParamMapping, ParamSlot, PluginBlock, PluginController, PluginEvent,
+    PluginProcessor, PortBuffers, RenderMode, bundle_binary, check_port_layout, event_capacity,
+    lookup_native, native_index,
 };
 use crate::midi::{control_change_bytes, pitch_bend_bytes};
 use crate::state::{MAX_STATE_BYTES, decode_clap};
@@ -54,7 +55,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 
-const MAX_RAW_EVENTS: usize = 16_384;
+/// A detuned note-on is a note event and a tuning expression.
+const RAW_EVENTS_PER_EVENT: usize = 2;
 
 thread_local! {
     static IN_AUDIO_CALL: Cell<bool> = const { Cell::new(false) };
@@ -895,7 +897,10 @@ impl PluginController for ClapController {
         let processor = ClapProcessor {
             inputs: ClapPorts::new(&inputs, max),
             outputs: ClapPorts::new(&outputs, max),
-            events: Vec::with_capacity(MAX_RAW_EVENTS),
+            events: Vec::with_capacity(
+                RAW_EVENTS_PER_EVENT * event_capacity(config.max_block_frames),
+            ),
+            lost: 0,
             ids: native_index(&self.slots),
             slots: self.slots.clone(),
             notes,
@@ -1044,6 +1049,14 @@ impl PluginController for ClapController {
                     .then(|| (ParamIdx(i as u16), slot.from_native(value)))
             })
             .collect()
+    }
+
+    fn unheard_lanes(&self) -> Vec<u16> {
+        // Note expression needs a port that takes CLAP notes.
+        match note_port(&self.instance, self.instrument).dialect {
+            NoteDialect::Clap => Vec::new(),
+            NoteDialect::None | NoteDialect::Midi => HostedPluginKernel::RAMP_LANES.to_vec(),
+        }
     }
 
     fn param_summaries(&self) -> Vec<PluginParamSummary> {
@@ -1250,6 +1263,8 @@ struct ClapProcessor {
     inputs: ClapPorts,
     outputs: ClapPorts,
     events: Vec<RawEvent>,
+    /// Events of this block that `events` had no room for.
+    lost: u64,
     ids: Box<[(u32, u16)]>,
     slots: Arc<[ParamSlot]>,
     notes: NotePort,
@@ -1323,6 +1338,8 @@ impl ClapProcessor {
     fn push(&mut self, event: RawEvent) {
         if self.events.len() < self.events.capacity() {
             self.events.push(event);
+        } else {
+            self.lost += 1;
         }
     }
 
@@ -1442,7 +1459,6 @@ impl ClapProcessor {
                     let expr_id = match kind {
                         NoteExpressionKind::Volume => CLAP_NOTE_EXPRESSION_VOLUME,
                         NoteExpressionKind::Pan => CLAP_NOTE_EXPRESSION_PAN,
-                        NoteExpressionKind::Tuning => CLAP_NOTE_EXPRESSION_TUNING,
                         NoteExpressionKind::Vibrato => CLAP_NOTE_EXPRESSION_VIBRATO,
                         NoteExpressionKind::Expression => CLAP_NOTE_EXPRESSION_EXPRESSION,
                         NoteExpressionKind::Brightness => CLAP_NOTE_EXPRESSION_BRIGHTNESS,
@@ -1485,6 +1501,7 @@ impl PluginProcessor for ClapProcessor {
             offset,
             frames,
             feedback,
+            dropped,
         } = block;
         let requested = self
             .instance
@@ -1533,6 +1550,10 @@ impl PluginProcessor for ClapProcessor {
         self.events.clear();
         for event in events {
             self.translate(event.offset, event.event);
+        }
+        let lost = std::mem::take(&mut self.lost);
+        if lost > 0 {
+            dropped.fetch_add(lost, Ordering::Relaxed);
         }
 
         let seconds = transport.start_frame as f64 / f64::from(transport.sample_rate.max(1));

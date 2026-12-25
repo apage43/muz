@@ -19,8 +19,13 @@ fn slot(native_id: u32, max: f64) -> ParamSlot {
 struct Seen {
     /// Frames from the start of the engine block.
     at: u32,
+    /// The transport's frame for it.
+    frame: u64,
     event: PluginEvent,
 }
+
+/// Most events a [`Recorder`] keeps.
+const SEEN: usize = 1 << 16;
 
 /// Records into storage allocated up front, and echoes each parameter back.
 struct Recorder {
@@ -40,6 +45,7 @@ impl PluginProcessor for Recorder {
             if self.seen.len() < self.seen.capacity() {
                 self.seen.push(Seen {
                     at,
+                    frame: block.transport.start_frame + u64::from(timed.offset),
                     event: timed.event,
                 });
             }
@@ -84,7 +90,7 @@ impl PluginController for MockController {
         self.attached = attached;
         Ok(Activation {
             processor: Box::new(Recorder {
-                seen: Vec::with_capacity(1024),
+                seen: Vec::with_capacity(SEEN),
                 report: self.report.clone(),
                 _attachment: attachment,
             }),
@@ -177,6 +183,15 @@ fn transport(frames: u32) -> TransportSlice {
 }
 
 fn run(kernel: &mut HostedPluginKernel, events: &[GestureEvent], left: &mut [f32]) {
+    run_at(kernel, transport(left.len() as u32), events, left);
+}
+
+fn run_at(
+    kernel: &mut HostedPluginKernel,
+    at: TransportSlice,
+    events: &[GestureEvent],
+    left: &mut [f32],
+) {
     let frames = left.len();
     let mut right = vec![0.0; frames];
     let mut outputs = [left, &mut right[..]];
@@ -187,7 +202,7 @@ fn run(kernel: &mut HostedPluginKernel, events: &[GestureEvent], left: &mut [f32
         frames,
     };
     let ops = heap_ops_during(|| {
-        let _ = kernel.process(transport(frames as u32), events, &mut audio);
+        let _ = kernel.process(at, events, &mut audio);
     });
     assert_eq!(ops, 0, "audio path touched the heap");
 }
@@ -496,6 +511,226 @@ fn gestures_become_notes_ramps_and_glides() {
     assert_eq!(last_tuning, Some((2.25, 2.0)));
 }
 
+/// What a plugin receives from `events`, placed by their distance from the
+/// start of the performance, when the engine asks for blocks of `sizes` in
+/// turn; and how many events were dropped.
+fn perform(
+    events: &[GestureEvent],
+    frames: u32,
+    max_block_frames: u32,
+    sizes: &[u32],
+) -> (Vec<(u64, PluginEvent)>, u64) {
+    let (controller, received) = mock();
+    let mut host = MainThreadHost::new();
+    let handle = host.attach(controller).unwrap();
+    let mut kernel = host
+        .activate(handle, config(max_block_frames), NodeId(1), 1)
+        .unwrap();
+    let mut start = 0;
+    for size in sizes.iter().cycle() {
+        let n = (*size).min(frames - start);
+        if n == 0 {
+            break;
+        }
+        let block: Vec<_> = events
+            .iter()
+            .filter(|e| (start..start + n).contains(&e.sample_offset))
+            .map(|e| gesture(e.sample_offset - start, e.kind))
+            .collect();
+        let at = TransportSlice {
+            start_frame: start.into(),
+            ..transport(n)
+        };
+        run_at(&mut kernel, at, &block, &mut vec![0.0; n as usize]);
+        start += n;
+    }
+    let dropped = kernel.dropped_events();
+    drop(kernel);
+    let seen = received.recv().unwrap();
+    assert!(seen.len() < SEEN);
+    (seen.iter().map(|s| (s.frame, s.event)).collect(), dropped)
+}
+
+fn slot_on(voice_slot: u16, tone: u64, pitch_midi: f64) -> GestureKind {
+    GestureKind::NoteOn {
+        voice_slot,
+        voicing_id: DefId(1),
+        tone_id: DefId(tone),
+        pitch_midi,
+        velocity: 0.5,
+    }
+}
+
+fn slot_off(voice_slot: u16, tone: u64) -> GestureKind {
+    GestureKind::NoteOff {
+        voice_slot,
+        tone_id: DefId(tone),
+        release_velocity: 0.0,
+    }
+}
+
+fn slot_glide(voice_slot: u16, tone: u64, pitch: f64, glide_frames: u32) -> GestureKind {
+    GestureKind::NoteGlide {
+        voice_slot,
+        voicing_id: DefId(1),
+        tone_id: DefId(tone),
+        predecessor_tone_id: DefId(tone - 1),
+        target_pitch_midi: pitch,
+        glide_frames,
+        velocity: 0.5,
+    }
+}
+
+fn curve(voice_slot: u16, lane: u16, target: f32, duration_frames: u32) -> GestureKind {
+    GestureKind::VoiceExpressionRamp {
+        voice_slot,
+        param: ParamIdx(lane),
+        target,
+        duration_frames,
+    }
+}
+
+/// `(frame, semitones from the onset)` of each tuning.
+fn tunings(events: &[(u64, PluginEvent)]) -> Vec<(u64, f32)> {
+    events
+        .iter()
+        .filter_map(|&(frame, event)| match event {
+            PluginEvent::NoteTuning {
+                semitones_from_onset,
+                ..
+            } => Some((frame, semitones_from_onset)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A curve is a point every [`CONTROL_FRAMES`] to the end of the note, on the
+/// frame it is for, and adds to the pitch of the note.
+#[test]
+fn a_long_tuning_curve_reaches_the_plugin_at_the_control_rate() {
+    const FRAMES: u32 = 48_000 * 16;
+    let events = [
+        gesture(0, slot_on(3, 1, 60.5)),
+        // Twelve semitones up over sixteen seconds, while the volume stays put.
+        gesture(0, curve(3, 3, 12.0, FRAMES)),
+        gesture(0, curve(3, 0, 1.0, FRAMES)),
+        gesture(FRAMES, slot_off(3, 1)),
+    ];
+    let (seen, dropped) = perform(&events, FRAMES + 256, 256, &[256]);
+    assert_eq!(dropped, 0);
+    let tuning = tunings(&seen);
+    assert_eq!(tuning.len(), (FRAMES / CONTROL_FRAMES) as usize);
+    for (i, &(frame, value)) in tuning.iter().enumerate() {
+        let at = (i as u32 + 1) * CONTROL_FRAMES;
+        assert_eq!(frame, u64::from(at));
+        let expected = 12.0 * f64::from(at) / f64::from(FRAMES);
+        assert!((f64::from(value) - expected).abs() < 1e-5, "{at}: {value}");
+    }
+    // The volume curve goes nowhere, so it sends nothing. The last tuning
+    // comes before the note-off on the same frame.
+    assert_eq!(seen.len(), tuning.len() + 2);
+    let end = u64::from(FRAMES);
+    assert!(matches!(
+        seen[seen.len() - 2..],
+        [
+            (a, PluginEvent::NoteTuning { semitones_from_key, .. }),
+            (b, PluginEvent::NoteOff { .. }),
+        ] if a == end && b == end && semitones_from_key == 11.5
+    ));
+}
+
+#[test]
+fn a_curve_adds_to_a_glide_and_ends_with_its_note() {
+    let events = [
+        gesture(0, slot_on(3, 1, 60.0)),
+        gesture(0, curve(3, 3, 1.0, 128)),
+        // The next tone glides with a curve of its own; both move at once.
+        gesture(128, slot_glide(3, 2, 62.0, 128)),
+        gesture(128, curve(3, 3, -1.0, 256)),
+        gesture(320, slot_glide(3, 3, 64.0, 0)),
+        gesture(400, slot_off(3, 3)),
+    ];
+    let (seen, _) = perform(&events, 1024, 256, &[256]);
+    assert_eq!(
+        tunings(&seen),
+        [
+            (64, 0.5),
+            (128, 1.0),
+            (128, 0.0),
+            (192, 0.75),
+            (256, 1.5),
+            (320, 1.25),
+            (320, 4.0),
+        ]
+    );
+}
+
+/// Glides, curves on several lanes and parameter ramps starting and ending off
+/// the control grid are the same events at the same frames however the engine
+/// and the plugin divide time.
+#[test]
+fn plugin_events_do_not_depend_on_the_block_size() {
+    let ramp = |target, duration_frames| GestureKind::ParamLinearRamp {
+        param: ParamIdx(0),
+        target,
+        duration_frames,
+    };
+    let events = [
+        gesture(5, slot_on(0, 1, 60.0)),
+        gesture(5, curve(0, 3, 7.3, 9_001)),
+        gesture(5, curve(0, 1, -0.7, 3_333)),
+        gesture(100, ramp(77.0, 5_000)),
+        gesture(250, slot_on(1, 5, 64.3)),
+        gesture(250, curve(1, 6, 0.9, 777)),
+        gesture(1_024, slot_glide(1, 6, 66.0, 2_048)),
+        gesture(1_024, curve(1, 3, -2.0, 1_000)),
+        gesture(3_072, slot_off(1, 6)),
+        gesture(9_006, slot_off(0, 1)),
+        // After a rest the clock starts again with the next curve.
+        gesture(10_007, slot_on(1, 8, 50.0)),
+        gesture(10_007, curve(1, 3, 1.0, 640)),
+        gesture(11_000, slot_off(1, 8)),
+    ];
+    let whole = perform(&events, 12_000, 12_000, &[12_000]);
+    assert!(whole.0.len() > 300);
+    for (max_block_frames, sizes) in [
+        (256, &[256][..]),
+        (256, &[12_000]),
+        (64, &[64]),
+        (512, &[1]),
+        (128, &[37, 256, 1, 480, 64]),
+    ] {
+        let divided = perform(&events, 12_000, max_block_frames, sizes);
+        assert!(divided == whole, "{max_block_frames} {sizes:?}");
+    }
+}
+
+/// Every voice moving on every lane at once fits a block, whatever its size.
+#[test]
+fn every_voice_can_move_every_lane_at_once() {
+    let voices = MAX_VOICES as u16;
+    let mut events: Vec<_> = (0..voices)
+        .map(|v| gesture(0, slot_on(v, u64::from(v) + 1, 60.0)))
+        .collect();
+    for lane in 0..LANES as u16 {
+        // Every curve also ends off the grid, on a frame of its own.
+        events.extend((0..voices).map(|v| gesture(0, curve(v, lane, 0.5, 257 + u32::from(v)))));
+    }
+    events.extend((0..voices).map(|v| gesture(600, slot_off(v, u64::from(v) + 1))));
+    for block in [64, 256, 1024] {
+        let (seen, dropped) = perform(&events, 1024, block, &[block]);
+        assert_eq!(dropped, 0);
+        let points = seen.len() - 2 * usize::from(voices);
+        assert!(points > 256 * 8 * 5, "{points}");
+        let last = seen.len() - usize::from(voices);
+        assert!(
+            seen[last..]
+                .iter()
+                .all(|(_, e)| matches!(e, PluginEvent::NoteOff { .. }))
+        );
+    }
+}
+
 #[test]
 fn parameter_floods_never_drop_note_releases() {
     let (controller, received) = mock();
@@ -512,7 +747,7 @@ fn parameter_floods_never_drop_note_releases() {
             velocity: 1.0,
         },
     )];
-    events.extend((0..MAX_BLOCK_EVENTS).map(|_| {
+    events.extend((0..event_capacity(512)).map(|_| {
         gesture(
             1,
             GestureKind::ParamSet {
@@ -533,7 +768,7 @@ fn parameter_floods_never_drop_note_releases() {
     run(&mut kernel, &events, &mut left);
     assert!(kernel.dropped_events() > 0);
     drop(kernel);
-    // The recorder keeps the first 1024; drops happen only to parameters.
+    // Drops happen only to parameters.
     assert!(matches!(
         received.recv().unwrap()[0].event,
         PluginEvent::NoteOn { .. }
@@ -1080,3 +1315,248 @@ fn voice_expression_legato_notes_nih_state_automations_and_meter_map() {
 
 #[allow(non_snake_case)]
 mod W_clap_pan;
+
+/// The note expression sent on each frame, the tuning lane aside.
+fn expressions(events: &[(u64, PluginEvent)]) -> Vec<(u64, NoteExpressionKind, f64)> {
+    events
+        .iter()
+        .filter_map(|&(frame, event)| match event {
+            PluginEvent::NoteExpression { kind, value, .. } => Some((frame, kind, value)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn set(voice_slot: u16, lane: u16, value: f32) -> GestureKind {
+    GestureKind::VoiceExpression {
+        voice_slot,
+        param: ParamIdx(lane),
+        value,
+    }
+}
+
+/// A slur to a new tone returns what the last one moved to rest, before the
+/// new tone's own values on the same frame. Lanes nobody moved are not sent.
+#[test]
+fn a_slurred_note_starts_with_its_expression_at_rest() {
+    use NoteExpressionKind::{Pan, Pressure, Volume};
+    let events = [
+        gesture(0, slot_on(3, 1, 60.0)),
+        gesture(0, curve(3, 0, 0.0, 128)),
+        gesture(0, set(3, 7, 0.75)),
+        gesture(0, set(3, 3, 2.0)),
+        // Passes the centre on the frame of the slur, unsent.
+        gesture(0, set(3, 1, -1.0)),
+        gesture(0, curve(3, 1, 1.0, 400)),
+        gesture(200, slot_glide(3, 2, 62.0, 640)),
+        gesture(200, set(3, 7, 0.25)),
+    ];
+    let (seen, _) = perform(&events, 256, 256, &[256]);
+    let slur: Vec<_> = expressions(&seen)
+        .into_iter()
+        .filter(|&(frame, ..)| frame == 200)
+        .collect();
+    assert_eq!(
+        slur,
+        [
+            (200, Volume, 1.0),
+            (200, Pan, 0.5),
+            (200, Pressure, 0.0),
+            (200, Pressure, 0.25),
+        ]
+    );
+    // The last note's two semitones go at once, not at the next control point.
+    assert!(tunings(&seen).contains(&(200, 0.0)));
+
+    // The same tone retuned keeps its curves.
+    let events = [
+        gesture(0, slot_on(3, 1, 60.0)),
+        gesture(0, curve(3, 0, 0.0, 256)),
+        gesture(100, slot_glide(3, 1, 62.0, 0)),
+    ];
+    let (seen, _) = perform(&events, 512, 256, &[256]);
+    assert_eq!(
+        expressions(&seen),
+        [
+            (64, Volume, 0.75),
+            (128, Volume, 0.5),
+            (192, Volume, 0.25),
+            (256, Volume, 0.0),
+        ]
+    );
+}
+
+/// With `legato_notes` the slur is a note of its own, which the plugin starts
+/// at rest: nothing is sent for it.
+#[test]
+fn a_legato_note_takes_nothing_from_the_last_one() {
+    let (controller, received) = mock();
+    let mut host = MainThreadHost::new();
+    let handle = host.attach(controller).unwrap();
+    let mut kernel = host.activate(handle, config(256), NodeId(1), 1).unwrap();
+    kernel.set_legato_notes(true);
+    let events = [
+        gesture(0, slot_on(3, 1, 60.0)),
+        gesture(0, curve(3, 0, 0.0, 1_000)),
+        gesture(0, set(3, 3, 2.0)),
+        gesture(100, slot_glide(3, 2, 62.0, 640)),
+        gesture(100, curve(3, 6, 0.5, 128)),
+    ];
+    run(&mut kernel, &events, &mut [0.0; 256]);
+    drop(kernel);
+    let seen = received.recv().unwrap();
+    let second = seen
+        .iter()
+        .filter_map(|s| match s.event {
+            PluginEvent::NoteOn { note, .. } => Some(note),
+            _ => None,
+        })
+        .nth(1)
+        .unwrap();
+    let after: Vec<_> = seen
+        .iter()
+        .filter(|s| s.at >= 100)
+        .map(|s| s.event)
+        .collect();
+    let [
+        PluginEvent::NoteOn {
+            tuning_semitones, ..
+        },
+        PluginEvent::NoteOff { .. },
+        own @ ..,
+    ] = &after[..]
+    else {
+        panic!("{after:?}");
+    };
+    assert_eq!((*tuning_semitones, own.len()), (0.0, 3));
+    assert!(
+        own.iter().all(|e| matches!(
+            e,
+            PluginEvent::NoteExpression { note, kind: NoteExpressionKind::Brightness, .. }
+                if *note == second
+        )),
+        "{own:?}"
+    );
+}
+
+/// A reset forgets the notes held and what moves on them.
+#[test]
+fn a_reset_leaves_no_voice_behind() {
+    let (controller, received) = mock();
+    let mut host = MainThreadHost::new();
+    let handle = host.attach(controller).unwrap();
+    let mut kernel = host.activate(handle, config(256), NodeId(1), 1).unwrap();
+    let held = [
+        gesture(0, slot_on(3, 1, 60.0)),
+        gesture(0, curve(3, 3, 5.0, 100_000)),
+    ];
+    run(&mut kernel, &held, &mut [0.0; 256]);
+    kernel.reset(48_000);
+    // Neither a note-off for the old note nor its curve.
+    run(
+        &mut kernel,
+        &[gesture(9, slot_on(3, 2, 64.0))],
+        &mut [0.0; 256],
+    );
+    drop(kernel);
+    let seen = received.recv().unwrap();
+    assert!(
+        matches!(
+            seen[..],
+            [Seen { at: 9, event: PluginEvent::NoteOn { note, .. }, .. }] if note.key == 64
+        ),
+        "{seen:?}"
+    );
+}
+
+/// A ramp under way when state is loaded goes on from the value loaded.
+#[test]
+fn a_ramp_goes_on_from_the_state_loaded_during_it() {
+    let (controller, received) = mock();
+    let mut host = MainThreadHost::new();
+    let handle = host.attach(controller).unwrap();
+    let mut kernel = host.activate(handle, config(64), NodeId(1), 1).unwrap();
+    let ramp = GestureKind::ParamLinearRamp {
+        param: ParamIdx(0),
+        target: 100.0,
+        duration_frames: 320,
+    };
+    run(&mut kernel, &[gesture(0, ramp)], &mut [0.0; 64]);
+    host.restore_live_state(handle, &[60]).unwrap();
+    for _ in 0..5 {
+        run(&mut kernel, &[], &mut [0.0; 64]);
+    }
+    drop(kernel);
+    let values: Vec<_> = received
+        .recv()
+        .unwrap()
+        .iter()
+        .filter_map(|s| match s.event {
+            PluginEvent::Param { value, .. } => Some(value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(values, [60.0, 70.0, 80.0, 90.0, 100.0]);
+}
+
+/// Control points are counted from the first movement after a rest.
+#[test]
+fn a_rest_starts_the_control_clock_again() {
+    let events = [
+        gesture(0, slot_on(3, 1, 60.0)),
+        gesture(0, curve(3, 3, 1.0, 100)),
+        gesture(300, curve(3, 3, 2.0, 128)),
+    ];
+    let (seen, _) = perform(&events, 512, 256, &[256]);
+    let frames: Vec<_> = tunings(&seen).iter().map(|&(frame, _)| frame).collect();
+    assert_eq!(frames, [64, 100, 364, 428]);
+}
+
+/// As many events as a block holds, and what the format's own buffers lost of
+/// them: each note-on is out of tune, the most either format makes of an event.
+pub(crate) fn fullest_block(processor: &mut dyn PluginProcessor, extra: usize) -> u64 {
+    let events: Vec<_> = (0..event_capacity(256) + extra)
+        .map(|i| TimedEvent {
+            offset: 0,
+            seq: i as u32,
+            event: PluginEvent::NoteOn {
+                note: NoteRef {
+                    note_id: i as i32,
+                    key: 60,
+                },
+                velocity: 1.0,
+                tuning_semitones: 0.5,
+            },
+        })
+        .collect();
+    let input = [0.0_f32; 256];
+    let (mut left, mut right) = ([0.0_f32; 256], [0.0_f32; 256]);
+    let mut outputs = [&mut left[..], &mut right[..]];
+    let mut audio = AudioBlock {
+        inputs: &[&input, &input],
+        sidechain: &[],
+        outputs: &mut outputs,
+        frames: 256,
+    };
+    let (mut feedback, _params) = RingBuffer::new(8);
+    let dropped = AtomicU64::new(0);
+    processor.process(PluginBlock {
+        transport: BlockTransport {
+            start_frame: 0,
+            start_beat: 0.0,
+            tempo_bpm: 120.0,
+            sample_rate: 48_000,
+            tsig_num: 4,
+            tsig_denom: 4,
+            bar_number: 0,
+            bar_start_beats: 0.0,
+        },
+        events: &events,
+        audio: &mut audio,
+        offset: 0,
+        frames: 256,
+        feedback: &mut feedback,
+        dropped: &dropped,
+    });
+    dropped.load(Ordering::Relaxed)
+}

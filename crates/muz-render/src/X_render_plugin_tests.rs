@@ -586,3 +586,354 @@ fn plugin_bus_stems_follow_their_automation_and_sidechain_only() {
         assert_eq!(render(name, &edited), hits, "{name}");
     }
 }
+
+/// A piece whose lead plays on the fake plugin `id`, prepared.
+fn prepared_on_plugin(dir: &std::path::Path, id: &str, src: &str) -> PreparedRender {
+    let path = dir.join("piece.mz");
+    std::fs::write(&path, src).unwrap();
+    let mut ws = compile_target(&path).unwrap_or_else(|d| panic!("{d:#?}"));
+    let node = ws.topology.tracks[0].instrument_node.unwrap();
+    let device = std::sync::Arc::make_mut(&mut ws.topology)
+        .devices
+        .iter_mut()
+        .find(|d| d.node_id == node)
+        .unwrap();
+    device.spec.category = muz_types::DeviceCategory::ExternalPlugin;
+    device.spec.type_id = format!("clap:{id}");
+    device.plugin_bundle_id = Some(id.to_owned());
+    device.asset_path = Some(installed_module(dir).to_string_lossy().into_owned());
+    PreparedRender::prepare(
+        &ws,
+        ensure_renderable_topology(&ws),
+        &PrepareOptions {
+            plugin_loader: Some(fake_plugin_loader),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn preview(frames: std::ops::Range<u64>) -> RenderRequest {
+    RenderRequest {
+        scope: RenderScope::Span {
+            frames,
+            mode: SectionMode::Preview,
+        },
+        ..no_cache()
+    }
+}
+
+/// The largest move between two tunings, in semitones.
+fn largest_step(tunings: &[f32]) -> f32 {
+    tunings
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn a_long_tuning_curve_is_sent_to_a_plugin_instrument_without_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "test.x_render.long_curve";
+    let plugin = FakePlugin::register(id, 0);
+    // Four bars at 240 bpm, bent up a fifth and back. The part's articulation
+    // sounds 92 % of them: 3.68 s, or 176,640 frames.
+    let mut prepared = prepared_on_plugin(
+        dir.path(),
+        id,
+        r#"piece long_curve
+meter 4/4
+tempo 240bpm
+form a:4
+tail 0.1s
+
+part lead : Mono = seq([
+  note(C4, 16beats).express({ tuning: [[0, 0], [0.5, 7], [1, 0]] })
+])
+track keys = lead -> synth.studio() -> master
+"#,
+    );
+    plugin.take_tunings();
+    prepared.render(&no_cache()).unwrap();
+    let tunings = plugin.take_tunings();
+    // The start, and a point every 64 frames.
+    assert_eq!(tunings.len(), 1 + 176_640 / 64);
+    let peak = tunings.iter().fold(0.0_f32, |a, &t| a.max(t));
+    assert!((peak - 7.0).abs() < 1e-3, "{peak}");
+    let step = largest_step(&tunings);
+    assert!(step < 0.006, "largest step {step} semitones");
+
+    // A section entered mid-curve takes it up where it stands: its one-second
+    // pre-roll starts in the block at 47,872, on the 88,320-frame rise.
+    prepared.render(&preview(96_000..144_000)).unwrap();
+    let tunings = plugin.take_tunings();
+    assert!((tunings[0] - 7.0 * 47_872.0 / 88_320.0).abs() < 1e-3);
+    assert!(largest_step(&tunings) < 0.006);
+}
+
+#[test]
+fn a_section_entered_mid_slur_takes_the_glide_up_where_it_stands() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "test.x_render.long_slur";
+    let plugin = FakePlugin::register(id, 0);
+    let mut prepared = prepared_on_plugin(
+        dir.path(),
+        id,
+        r#"piece long_slur
+meter 4/4
+tempo 120bpm
+form a:2
+tail 0.1s
+
+part lead : Mono {
+  score { | c4:w | c5:w | }
+  with slur(2s)
+}
+track keys = lead -> synth.studio() -> master
+"#,
+    );
+    plugin.take_tunings();
+    prepared.render(&no_cache()).unwrap();
+    let whole = plugin.take_tunings();
+    prepared.render(&preview(168_000..192_000)).unwrap();
+    let section = plugin.take_tunings();
+    // The one-second pre-roll starts in the block at 119,808: 23,808 frames
+    // into the 96,000-frame glide, where the nearest key is D sharp.
+    let entered = 12.0 * (23_808.0 + 64.0) / 96_000.0 - 3.0;
+    assert!((section[0] - entered).abs() < 1e-3, "{}", section[0]);
+    assert!(largest_step(&section) < 0.01);
+    let (end, whole_end) = (section.last().unwrap(), whole.last().unwrap());
+    assert!((end + 3.0 - whole_end).abs() < 1e-3, "{end} {whole_end}");
+}
+
+#[test]
+fn expression_a_plugin_has_no_input_for_is_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "test.x_render.unheard";
+    let plugin = FakePlugin::register(id, 0);
+    plugin.ignore_lanes(&[3, 7]);
+    let prepared = prepared_on_plugin(
+        dir.path(),
+        id,
+        r#"piece unheard
+meter 4/4
+tempo 240bpm
+form a:1
+
+part lead : Mono = seq([
+  note(C4, 4beats).express({ tuning: [[0, 0], [1, 2]], volume: [[0, 1], [1, 0]] })
+])
+track keys = lead -> synth.studio() -> master
+"#,
+    );
+    let issues: Vec<_> = prepared
+        .warnings
+        .iter()
+        .filter_map(|w| match w {
+            RenderWarning::Coverage(issue) => Some(&issue.kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(issues, [&CoverageKind::UnconsumedLanes { lanes: vec![3] }]);
+}
+
+/// The devices W0372 names and their counts.
+fn lost(output: &RenderOutput) -> Vec<(String, u64)> {
+    output
+        .warnings
+        .iter()
+        .filter_map(|w| match w {
+            RenderWarning::PluginEventsDropped { device, count } => Some((device.clone(), *count)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn events_a_plugin_block_has_no_room_for_are_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "test.x_render.flood";
+    FakePlugin::register(id, 0);
+    let mut prepared = prepared_on_plugin(
+        dir.path(),
+        id,
+        r#"piece flood
+meter 4/4
+tempo 240bpm
+form a:1
+
+part lead : Mono = seq([note(C4, 4beats)])
+track keys = lead -> synth.studio() -> master
+"#,
+    );
+    assert_eq!(lost(&prepared.render(&no_cache()).unwrap()), []);
+    let node = prepared.topology.tracks[0].instrument_node.unwrap();
+    let bend = (
+        muz_types::Seconds(0.5),
+        muz_types::GestureKind::PitchBend { semitones: 1.0 },
+    );
+    prepared.schedule.add_part(
+        node,
+        &muz_perform::PerformedPart {
+            extra_gestures: vec![bend; 40_000],
+            ..Default::default()
+        },
+    );
+    prepared.executor.reserve_gestures(&prepared.schedule);
+    let stems = RenderRequest::full().stem_cache(StemCaching::Dir(dir.path().join("stems")));
+    // The warning comes with every render: the damaged stem is not kept.
+    for _ in 0..2 {
+        let lost = lost(&prepared.render(&stems).unwrap());
+        assert!(prepared.last_stem_cache_hits.is_empty());
+        let [(device, count)] = &lost[..] else {
+            panic!("{lost:?}");
+        };
+        assert_eq!(device, "keys.instrument");
+        assert!((1..40_000).contains(count), "{count}");
+    }
+}
+
+/// Neither a plugin's stem that lost events nor one made from it is stored, by
+/// a full render or by the full pass before an exact section.
+#[test]
+fn stems_made_from_lost_events_are_not_stored() {
+    // The synth feeds `glue`, not `air`: through its input, then only through
+    // the sidechain of `glue`'s effect.
+    let keyed = PLUGIN_SYNTH_AND_BUSES
+        .replace("[fx.chorus()] -> glue", "[fx.chorus()] -> master")
+        .replace("sidechain = kick", "sidechain = keys")
+        .replace(
+            "track kick = pulse -> synth.studio() -> master",
+            "track kick = pulse -> synth.studio() -> glue",
+        );
+    for (section, src) in [
+        (false, PLUGIN_SYNTH_AND_BUSES),
+        (true, PLUGIN_SYNTH_AND_BUSES),
+        (false, &keyed),
+        (true, &keyed),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut request =
+            RenderRequest::full().stem_cache(StemCaching::Dir(dir.path().join("stems")));
+        if section {
+            request.scope = RenderScope::Span {
+                frames: 48_000 * 2..48_000 * 3,
+                mode: SectionMode::Exact,
+            };
+            request = request.checkpoints(Checkpoints::Dir(dir.path().join("checkpoints")));
+        }
+        let (mut prepared, nodes) = prepare_plugin_buses(dir.path(), src);
+        let synth = &prepared.plugin_drops.iter().find(|(n, _)| *n == nodes[0]);
+        let drops = synth.unwrap().1.clone();
+        let hits = |prepared: &PreparedRender| {
+            nodes.map(|node| prepared.last_stem_cache_hits.contains(&node))
+        };
+        let damaged = prepared
+            .render_monitored(&request, &|_| {
+                drops.store(5, std::sync::atomic::Ordering::Relaxed);
+                true
+            })
+            .unwrap();
+        assert_eq!(lost(&damaged), [("keys.instrument".to_owned(), 5)]);
+        assert_eq!(damaged.lost_events, [(nodes[0], 5)].into());
+        let sound = prepared.render(&request).unwrap();
+        assert_eq!(hits(&prepared), [false, false, true], "section {section}");
+        assert_eq!(lost(&sound), []);
+        prepared.render(&request).unwrap();
+        assert_eq!(hits(&prepared), [true; 3], "section {section}");
+    }
+}
+
+/// Only what the finished attempt of a render lost is reported.
+#[test]
+fn events_lost_by_abandoned_renders_are_not_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "test.x_render.abandoned";
+    let plugin = FakePlugin::register(id, 0);
+    let mut prepared = prepared_on_plugin(
+        dir.path(),
+        id,
+        r#"piece abandoned
+meter 4/4
+tempo 240bpm
+form a:1
+
+part lead : Mono = seq([note(C4, 4beats)])
+track keys = lead -> synth.studio() -> master
+"#,
+    );
+    // Cancelled once the events are lost.
+    plugin.lose_events(5);
+    let cancelled = prepared.render_monitored(&no_cache(), &|_| plugin.losing_events());
+    assert!(matches!(cancelled, Err(RenderError::Cancelled)));
+    assert!(!plugin.losing_events());
+    assert_eq!(lost(&prepared.render(&no_cache()).unwrap()), []);
+
+    // Restarted once the events are lost.
+    plugin.lose_events(5);
+    let activations = plugin.activations();
+    let output = prepared
+        .render_monitored(&no_cache(), &|_| {
+            if !plugin.losing_events() && plugin.activations() == activations {
+                plugin.change_latency(48);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(plugin.activations(), activations + 1);
+    assert_eq!(lost(&output), []);
+
+    plugin.lose_events(5);
+    let output = prepared.render(&no_cache()).unwrap();
+    assert_eq!(lost(&output), [("keys.instrument".to_owned(), 5)]);
+}
+
+/// A note slurred from one that faded out sounds the same played through as
+/// entered by a seek.
+#[test]
+fn a_note_slurred_from_a_faded_one_sounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "test.x_render.faded_slur";
+    FakePlugin::register(id, 0);
+    let mut prepared = prepared_on_plugin(
+        dir.path(),
+        id,
+        r#"piece faded_slur
+meter 4/4
+tempo 120bpm
+form a:2
+tail 0.1s
+
+part lead : Mono {
+  score { | c4:w | c5:w | }
+  with slur(20ms)
+}
+track keys = lead -> synth.studio() -> master
+"#,
+    );
+    let fade = muz_types::GestureKind::VoiceExpressionRamp {
+        voice_slot: 0,
+        param: muz_types::ParamIdx(0),
+        target: 0.0,
+        duration_frames: 90_000,
+    };
+    prepared.schedule.add_part(
+        prepared.topology.tracks[0].instrument_node.unwrap(),
+        &muz_perform::PerformedPart {
+            extra_gestures: vec![(muz_types::Seconds(0.0), fade)],
+            ..Default::default()
+        },
+    );
+    prepared.executor.reserve_gestures(&prepared.schedule);
+    let peak = |samples: &[f32]| samples.iter().fold(0.0_f32, |a, s| a.max(s.abs()));
+    let (from, to) = (168_000, 180_000);
+    let whole = prepared.render(&no_cache()).unwrap().master.0;
+    let faded = peak(&whole[90_000..95_000]);
+    let through = peak(&whole[from as usize..to as usize]);
+    let entered = peak(&prepared.render(&preview(from..to)).unwrap().master.0);
+    assert!(faded < 0.1 * entered, "{faded} {entered}");
+    assert!(
+        (through - entered).abs() < 0.01 * entered,
+        "{through} {entered}"
+    );
+}
