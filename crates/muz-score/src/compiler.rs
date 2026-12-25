@@ -267,7 +267,8 @@ impl SiblingIndex {
 #[derive(Clone, Debug, Default)]
 struct LoadContext {
     /// Canonical paths of external `spine.mz` files loaded solely as implicit
-    /// value providers for an imported file from another directory.
+    /// value providers for an imported file from another directory. One that is
+    /// also imported by name supplies the form and is not listed.
     external_spines: BTreeSet<PathBuf>,
     /// Map from canonical path of an imported module to the canonical path of
     /// its external neighboring `spine.mz` value provider.

@@ -283,6 +283,20 @@ pub(super) fn load_target(
         );
     }
 
+    // A spine an imported part reads values from supplies the form too when a
+    // file also imports it by name, unless a loaded file has its own header.
+    if !context.external_spines.is_empty() {
+        let has_own_header = loaded_files.iter().any(|file| {
+            !context.external_spines.contains(&canonical_or_self(file))
+                && declares_own_piece_or_form(loader.scan(file, &sources[file]))
+        });
+        if !has_own_header {
+            for imported in import_map.values() {
+                context.external_spines.remove(&canonical_or_self(imported));
+            }
+        }
+    }
+
     // For a single-file check beside `spine.mz`, scan sibling `.mz` files in
     // the spine directory so sibling tracks, buses, parts, sidechain keys,
     // and automation/check targets resolve as routes. Record names for

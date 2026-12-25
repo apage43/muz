@@ -519,6 +519,45 @@ track t = echo -> synth.studio() -> master
 }
 
 #[test]
+fn bench_importing_a_spine_keeps_its_form_when_the_part_reads_a_shared_let() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let spine = "piece p\nmeter 4/4\ntempo 90bpm\nform a:2 b:2\nlet END = 16\n";
+    let part = "part x : Poly = seq([rest(at(\"b\", 1, 1)), note(c4, END * 1beats - 8beats)])\n\
+                track t = x -> synth.studio() -> master\n";
+    write(root, "spine.mz", spine);
+    write(root, "x.mz", part);
+    let alone = compile_target(&root.join("x.mz")).expect("the part beside its spine");
+    for (i, uses) in [
+        "use \"../spine.mz\"\nuse \"../x.mz\"\n",
+        "use \"../x.mz\"\nuse \"../spine.mz\"\n",
+        "use \"../spine.mz\" as sp\nuse \"../x.mz\"\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = format!("bench/b{i}.mz");
+        write(root, &file, uses);
+        let ws = compile_target(&root.join(&file)).unwrap_or_else(|d| panic!("{uses}: {d:?}"));
+        assert_eq!(notes(&ws, "x"), notes(&alone, "x"));
+        assert_eq!(ws.topology.spine, alone.topology.spine);
+        // The desk recompiles the captured sources; it must see the same form.
+        let again = muz_score::CompileSession::default()
+            .compile_image(&ws.source.image())
+            .expect("the source image compiles");
+        assert_eq!(again.topology.spine, alone.topology.spine);
+    }
+    // A bench beside the spine with a header of its own keeps its own form.
+    write(
+        root,
+        "own.mz",
+        "piece own\nform b:8\nuse \"./spine.mz\"\nuse \"./x.mz\"\n",
+    );
+    let ws = compile_target(&root.join("own.mz")).expect("its own form");
+    assert_eq!(ws.topology.spine.sections.len(), 1);
+}
+
+#[test]
 fn standalone_implicit_clock_warns_once_per_provider_and_keeps_measured_length() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

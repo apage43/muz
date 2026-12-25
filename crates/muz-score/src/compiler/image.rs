@@ -23,6 +23,7 @@ impl SourceSnapshot {
                 .iter()
                 .map(|((file, name), resolved)| (file.clone(), name.clone(), resolved.clone()))
                 .collect(),
+            external_spines: c.external_spines.clone(),
             external_spine_for: c.external_spine_for.clone(),
             dir_sibling_seeds: c.dir_sibling_seeds.clone(),
             providers: c.providers.clone(),
@@ -89,6 +90,7 @@ fn load_image(image: &SourceImage) -> Result<LoadedTarget, &'static str> {
     if i.external_spine_for
         .iter()
         .any(|(m, spine)| !positions.contains_key(m) || !positions.contains_key(spine))
+        || !i.external_spines.iter().all(|p| positions.contains_key(p))
         || !i.track_has_gain_insert.is_subset(&i.tracks)
         || !i.bus_has_gain_insert.is_subset(&i.buses)
     {
@@ -105,7 +107,7 @@ fn load_image(image: &SourceImage) -> Result<LoadedTarget, &'static str> {
             .collect(),
         import_map: imports,
         context: LoadContext {
-            external_spines: i.external_spine_for.values().cloned().collect(),
+            external_spines: i.external_spines.clone(),
             external_spine_for: i.external_spine_for.clone(),
             dir_sibling_seeds: i.dir_sibling_seeds.clone(),
             providers: i.providers.clone(),

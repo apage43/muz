@@ -38,6 +38,8 @@ pub struct SourceInput {
     pub files: BTreeMap<PathBuf, String>,
     /// (importer, authored import, resolution)
     pub imports: Vec<(PathBuf, String, PathBuf)>,
+    /// Neighboring spines loaded for their values only.
+    pub external_spines: BTreeSet<PathBuf>,
     pub external_spine_for: BTreeMap<PathBuf, PathBuf>,
     pub dir_sibling_seeds: Vec<PathBuf>,
     pub providers: BTreeMap<String, BTreeSet<PathBuf>>,
