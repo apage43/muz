@@ -158,6 +158,43 @@ pub(crate) fn render_check_png_with(
     })
 }
 
+/// Longest wait for a graph (SFZ, plugins, vocals) to load.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Longest wait for one playback stage to show its result. Only a failing check waits this
+/// long, so it leaves room for a machine that is busy with other work.
+const STAGE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Polls `done` until it holds or `timeout` passes.
+fn wait_for(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !done() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// Switches the playing A/B/X trial to each side and waits until that side has rendered
+/// audio of its own. Master meters cannot show this: they decay from whatever played
+/// before, and one reading can fall into a rest of the looping clip.
+pub(crate) fn check_abx_sides(
+    engine: &EngineHandle,
+    generation: u64,
+    timeout: Duration,
+) -> Result<()> {
+    for side in [AbxSide::A, AbxSide::B, AbxSide::X] {
+        engine.send(EngineCmd::SwitchAbx(side));
+        ensure!(
+            wait_for(timeout, || engine.trial_side_sounded(generation, side)),
+            "A/B/X BouncePlayer produced silent output on NullSink (side {side:?}, waited {}s)",
+            timeout.as_secs_f32()
+        );
+    }
+    Ok(())
+}
+
 /// Run the full headless `--check-engine --silent` verification suite on `NullSink`
 /// (zero GUI windows, zero `/dev/snd` file descriptors).
 pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
@@ -176,8 +213,9 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
     // before starting Play/Loop/Noodle/CAS/ABX verification (fast pieces return in <50ms,
     // while large multi-track SFZ/CLAP/VST3 arrangements have headroom to load cleanly).
     ensure!(
-        engine.wait_until_ready(Duration::from_secs(60)),
-        "engine worker failed to finish initial graph/kernel load within 60s"
+        engine.wait_until_ready(LOAD_TIMEOUT),
+        "engine worker failed to finish initial graph/kernel load within {}s",
+        LOAD_TIMEOUT.as_secs()
     );
     let start_snap = engine.telemetry();
 
@@ -186,7 +224,7 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
     let mut frames_advanced = 0u64;
     let mut master_peak = 0.0_f32;
     let mut max_strip_peak = 0.0_f32;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STAGE_TIMEOUT;
     while Instant::now() < deadline {
         let snap = engine.telemetry();
         frames_advanced = snap.current_frame.saturating_sub(start_snap.current_frame);
@@ -231,7 +269,7 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
     )));
     let mut saw_near_end = false;
     let mut loop_wrapped = false;
-    let wrap_deadline = Instant::now() + Duration::from_secs(3);
+    let wrap_deadline = Instant::now() + STAGE_TIMEOUT;
     while Instant::now() < wrap_deadline {
         let f = engine.telemetry().current_frame;
         if f >= loop_start_frame + (loop_end_frame - loop_start_frame) / 2 {
@@ -265,7 +303,7 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
         },
     });
     let mut paused_noodle_peak = 0.0_f32;
-    let noodle_deadline = Instant::now() + Duration::from_secs(2);
+    let noodle_deadline = Instant::now() + STAGE_TIMEOUT;
     while Instant::now() < noodle_deadline {
         let snap = engine.telemetry();
         let pk = snap
@@ -373,10 +411,7 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
     );
     let recompiled = muz_score::compile_target(&piece_file)
         .map_err(|d| anyhow::anyhow!("recompiling after CAS apply failed: {d:?}"))?;
-    engine.send(EngineCmd::LoadWorkspace(
-        Box::new(recompiled),
-        crate::engine::SwapMode::Gapless,
-    ));
+    let swap = engine.load_workspace(Box::new(recompiled), crate::engine::SwapMode::Gapless);
 
     // 5. A/B/X BouncePlayer switch on NullSink
     let ab_span = TickSpan {
@@ -385,29 +420,26 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
     };
     let clip_a = render_workspace_span_clip("Ref A", &ws, ab_span, DEFAULT_SAMPLE_RATE)?;
     let clip_b = clip_a.clone();
+    let pair = crate::player::MatchedPair::new([clip_a, clip_b]).map_err(anyhow::Error::msg)?;
+    // Commands queue behind the swap and telemetry stands still until it lands, however
+    // long loading takes, so nothing about A/B/X can be observed before then.
+    let landed = wait_for(LOAD_TIMEOUT, || !engine.is_load_pending());
+    ensure!(
+        landed && engine.loaded_seq() == swap,
+        "engine failed to swap in the edited workspace: {}",
+        engine
+            .take_error()
+            .unwrap_or_else(|| format!("still loading after {}s", LOAD_TIMEOUT.as_secs()))
+    );
     engine.send(EngineCmd::LoadAbxClips {
-        clips: crate::player::MatchedPair::new([clip_a, clip_b]).map_err(anyhow::Error::msg)?,
+        clips: pair,
         generation: 1,
         offset_secs: ws.topology.spine.ticks_to_seconds(ab_span.start).0,
         enabled: true,
         hidden_x_is_b: true.into(),
     });
     engine.send(EngineCmd::Play);
-    engine.send(EngineCmd::SwitchAbx(AbxSide::A));
-    std::thread::sleep(Duration::from_millis(25));
-    engine.send(EngineCmd::SwitchAbx(AbxSide::B));
-    std::thread::sleep(Duration::from_millis(25));
-    engine.send(EngineCmd::SwitchAbx(AbxSide::X));
-    std::thread::sleep(Duration::from_millis(25));
-    let abx_peak = engine
-        .telemetry()
-        .master_peak_l
-        .max(engine.telemetry().master_peak_r);
-    let abx_switched = abx_peak > 1e-4;
-    ensure!(
-        abx_switched,
-        "A/B/X BouncePlayer produced silent output on NullSink"
-    );
+    check_abx_sides(&engine, 1, STAGE_TIMEOUT)?;
 
     let snd_fd_count = count_dev_snd_fds();
     engine.shutdown();
@@ -424,7 +456,7 @@ pub fn run_check_engine(opts: &DeskLaunchOptions) -> Result<EngineCheckReport> {
         loop_wrapped,
         paused_noodle_peak,
         cas_revision_after,
-        abx_switched,
+        abx_switched: true,
         snd_fd_count,
     })
 }
@@ -464,4 +496,67 @@ fn render_via_wgpu_rune(
     write_png(out_path, width, height, &rgba)
         .with_context(|| format!("writing headless PNG to {}", out_path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::player::{BounceClip, MatchedPair};
+
+    /// A second-long clip that sounds only while `t` is under `sounding`.
+    fn clip(sounding: usize) -> BounceClip {
+        let samples: Vec<f32> = (0..DEFAULT_SAMPLE_RATE as usize)
+            .map(|t| {
+                let on = if t < sounding { 0.5 } else { 0.0 };
+                on * (std::f32::consts::TAU * 440.0 * t as f32 / DEFAULT_SAMPLE_RATE as f32).sin()
+            })
+            .collect();
+        let mut clip = BounceClip::from_planar("clip", &samples, &samples, DEFAULT_SAMPLE_RATE);
+        // The pair refuses a clip it cannot measure; let a silent one through.
+        clip.integrated_lufs = Some(-20.0);
+        clip
+    }
+
+    fn engine() -> EngineHandle {
+        let (ws, _, _) = compile_default_or_target(None);
+        let engine = EngineHandle::start(ws, ScoreTick::ZERO, true, true, None).unwrap();
+        assert!(engine.wait_until_ready(LOAD_TIMEOUT));
+        engine
+    }
+
+    fn start_trial(engine: &EngineHandle, clip: BounceClip) {
+        engine.send(EngineCmd::SetLooping(true));
+        engine.send(EngineCmd::LoadAbxClips {
+            clips: MatchedPair::new([clip.clone(), clip]).unwrap(),
+            generation: 1,
+            offset_secs: 0.0,
+            enabled: true,
+            hidden_x_is_b: true.into(),
+        });
+        engine.send(EngineCmd::Play);
+    }
+
+    #[test]
+    fn abx_check_waits_for_a_trial_that_starts_late_and_mostly_rests() {
+        let engine = engine();
+        let late = engine.clone();
+        let starter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            start_trial(&late, clip(1_024));
+        });
+        check_abx_sides(&engine, 1, STAGE_TIMEOUT).unwrap();
+        starter.join().unwrap();
+        engine.shutdown();
+    }
+
+    #[test]
+    fn abx_check_fails_on_silent_clips_after_audible_playback() {
+        let engine = engine();
+        engine.send(EngineCmd::Play);
+        assert!(wait_for(STAGE_TIMEOUT, || engine.telemetry().master_peak_l > 1e-4));
+        start_trial(&engine, clip(0));
+        let error = check_abx_sides(&engine, 1, Duration::from_millis(500)).unwrap_err();
+        assert!(error.to_string().contains("side A"), "{error}");
+        engine.shutdown();
+    }
 }

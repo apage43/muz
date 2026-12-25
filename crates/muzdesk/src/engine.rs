@@ -1116,6 +1116,20 @@ impl OutputFrame {
     }
 }
 
+/// Block peak above which an A/B/X side counts as sounding.
+const TRIAL_AUDIBLE_PEAK: f32 = 1e-4;
+
+/// Adds a trial side's tag to a mask of sides; another trial starts it over.
+fn merge_trial_tag(mask: &AtomicU64, tag: u64) {
+    let seen = mask.load(Ordering::Relaxed);
+    let merged = if seen >> 3 == tag >> 3 {
+        seen | tag
+    } else {
+        tag
+    };
+    mask.store(merged, Ordering::Relaxed);
+}
+
 impl AbxSide {
     pub(crate) const fn playback_mask(self) -> u64 {
         match self {
@@ -1139,6 +1153,11 @@ pub struct SharedTelemetry {
     editors: Mutex<BTreeSet<NodeId>>,
     plugin_edits: Mutex<(u64, BTreeSet<NodeId>)>,
     heard: AtomicU64,
+    /// Sides of the loaded A/B/X trial that rendered a block above
+    /// [`TRIAL_AUDIBLE_PEAK`] on their own, tagged like `heard`. The producer
+    /// writes it, so it also works with the null sink. It is no evidence that
+    /// anyone listened.
+    sounded: AtomicU64,
     last_output: AtomicU64,
     snapshot: Latest<ShmTelemetrySnapshot>,
     #[cfg(test)]
@@ -1227,6 +1246,7 @@ impl SharedTelemetry {
             editors: Mutex::default(),
             plugin_edits: Mutex::default(),
             heard: AtomicU64::new(0),
+            sounded: AtomicU64::new(0),
             last_output: AtomicU64::new(0),
             snapshot: Latest::new(initial),
             #[cfg(test)]
@@ -1779,6 +1799,12 @@ impl EngineHandle {
 
     pub(crate) fn heard(&self) -> u64 {
         self.inner.telemetry.heard.load(Ordering::Relaxed)
+    }
+
+    /// Whether `side` of trial `generation` has rendered audio.
+    pub(crate) fn trial_side_sounded(&self, generation: u64, side: AbxSide) -> bool {
+        let sounded = self.inner.telemetry.sounded.load(Ordering::Relaxed);
+        sounded >> 3 == generation && sounded & side.playback_mask() != 0
     }
 
     pub fn telemetry(&self) -> ShmTelemetrySnapshot {
@@ -3599,6 +3625,9 @@ impl EngineWorker {
                 &mut self.out_r[..n],
                 self.looping,
             );
+            if mixed == 0 && ml.max(mr) > TRIAL_AUDIBLE_PEAK {
+                merge_trial_tag(&self.telemetry.sounded, source.tag());
+            }
             if !self.looping && self.bounce_player.ended() {
                 self.playing = false;
             }

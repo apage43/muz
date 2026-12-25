@@ -21,6 +21,7 @@ pub(super) struct Heartbeat {
     inline: Option<Box<ShmTelemetrySnapshot>>,
     node_cpu: BTreeMap<NodeId, f32>,
     heard: u64,
+    sounded: u64,
     last_output: u64,
     loaded_generation: u64,
     loaded_seq: u64,
@@ -72,6 +73,7 @@ impl Heartbeat {
             inline,
             node_cpu: t.read_node_cpu(),
             heard: t.heard.load(Relaxed),
+            sounded: t.sounded.load(Relaxed),
             last_output: t.last_output.load(Relaxed),
             loaded_generation: t.loaded_generation(),
             loaded_seq: t.loaded_seq(),
@@ -167,6 +169,7 @@ impl Mirror {
         self.queue_frames = beat.queue_frames;
         t.publish_node_cpu(&beat.node_cpu);
         t.heard.store(beat.heard, Relaxed);
+        t.sounded.store(beat.sounded, Relaxed);
         t.last_output.store(beat.last_output, Relaxed);
         t.active_playing.store(beat.playing, Relaxed);
         t.sink_demand.store(beat.sink_demand, Release);
@@ -220,6 +223,7 @@ mod tests {
         ring.commit_read(128, 0);
         ring.commit_write(256);
         child.heard.store(8, Relaxed);
+        child.sounded.store(12, Relaxed);
         child.last_output.store(77, Relaxed);
         child.mark_loaded(13);
         child.mark_load_failed(14, "test failure".into());
@@ -250,6 +254,7 @@ mod tests {
             }
         );
         assert_eq!(desk.heard.load(Relaxed), 8);
+        assert_eq!(desk.sounded.load(Relaxed), 12);
         assert_eq!(desk.last_output.load(Relaxed), 77);
         assert_eq!(desk.loaded_seq(), 13);
         assert_eq!(desk.failed_load_seq.load(Acquire), 14);
