@@ -1123,7 +1123,7 @@ pub struct Notation {
     /// order; empty for `score { }` notation.
     blocks: Vec<DrumBlockRef>,
     /// Every bar written, as (start, length of its music) in the default layout.
-    bars: Vec<(i64, i64)>,
+    pub(crate) bars: Vec<(i64, i64)>,
     /// The notes and span the notation gave in the default meter.
     notes: Vec<PatternNote>,
     span_ticks: i64,
@@ -1152,7 +1152,7 @@ impl NotationSource {
     /// The notation, when `pat` still holds what it gave: exactly its notes
     /// for drums; for a score, the same span and only onsets it wrote, so that
     /// each note still belongs to the bar it was written in.
-    fn intact(&self, pat: &PatternVal) -> Option<&Notation> {
+    pub(crate) fn intact(&self, pat: &PatternVal) -> Option<&Notation> {
         self.0.as_deref().filter(|n| {
             n.span_ticks == pat.span_ticks
                 && if n.blocks.is_empty() {
@@ -1191,6 +1191,26 @@ impl NotationSource {
             return Self::default();
         }
         Self::drums(blocks, bars, out)
+    }
+
+    /// `items` at once, when every one is an intact score with the same bars.
+    fn stack<'a>(items: impl IntoIterator<Item = &'a PatternVal>, out: &PatternVal) -> Self {
+        let mut bars: Option<Vec<(i64, i64)>> = None;
+        for item in items {
+            let Some(n) = (item.notation.intact(item))
+                .filter(|n| n.blocks.is_empty() && n.span_ticks == out.span_ticks)
+            else {
+                return Self::default();
+            };
+            let all = bars.get_or_insert_with(|| n.bars.clone());
+            if !all.iter().map(|b| b.0).eq(n.bars.iter().map(|b| b.0)) {
+                return Self::default();
+            }
+            for (bar, other) in all.iter_mut().zip(&n.bars) {
+                bar.1 = bar.1.max(other.1);
+            }
+        }
+        bars.map_or_else(Self::default, |bars| Self::score(bars, out))
     }
 }
 
@@ -3583,14 +3603,19 @@ impl Evaluator {
                         .cloned()
                         .filter_map(|g| shift_gesture_in_slice(g, start, end))
                         .collect();
-                    Ok(Value::pattern(PatternVal {
+                    let mut out = PatternVal {
                         notes,
                         span_ticks: len,
                         gestures,
                         modifiers: p_rc.modifiers.clone(),
                         scopes: p_rc.scopes.clone(),
                         notation: Default::default(),
-                    }))
+                    };
+                    // The whole of a score is still in its bars.
+                    if start == 0 && p_rc.notation.intact(&out).is_some() {
+                        out.notation = p_rc.notation.clone();
+                    }
+                    Ok(Value::pattern(out))
                 }
                 "lane" => self.lane_method(p_rc, &pos, &named),
                 "shift" | "at" => {
@@ -5514,24 +5539,28 @@ impl Evaluator {
                 let mut gestures = Vec::new();
                 // Each item's modifiers stay with its own notes.
                 let mut scopes = Vec::new();
+                let mut parts = Vec::with_capacity(items.len());
                 for item in items {
                     let Value::Pattern(p) = item else {
                         let kind = wrong_type(name, "item", "a pattern", item);
                         return self.fail(kind);
                     };
+                    parts.push(p.clone());
                     max_span = max_span.max(p.span_ticks);
                     notes.extend(p.notes_scoped_into(&mut scopes, None));
                     gestures.extend(p.gestures.iter().cloned());
                 }
                 notes.sort_by_key(|n| n.at_ticks);
-                return Ok(Value::pattern(PatternVal {
+                let mut out = PatternVal {
                     notes,
                     span_ticks: max_span,
                     gestures,
                     modifiers: Vec::new(),
                     scopes,
                     notation: Default::default(),
-                }));
+                };
+                out.notation = NotationSource::stack(parts.iter().map(|p| &**p), &out);
+                return Ok(Value::pattern(out));
             }
             "drums" => {
                 let span_ticks = named

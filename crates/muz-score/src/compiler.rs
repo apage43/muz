@@ -890,6 +890,14 @@ fn lower_part_decl(
                         },
                     );
                 }
+                let lyrics = if places.is_empty() {
+                    None
+                } else {
+                    resolve_part_lyrics(&p.body, mod_key, eval).unwrap_or_else(|d| {
+                        push_unique(diagnostics, d);
+                        None
+                    })
+                };
                 // The pattern's own modifiers came from the expression's `.with(...)`
                 // calls; each placement's notes take them, and every scope of the
                 // pattern, exactly once.
@@ -900,6 +908,7 @@ fn lower_part_decl(
                 for (span, home, place, scope) in places {
                     // A notation value takes the meters of the bars it is placed in.
                     let written_bars = pat.notation.bars().map(<[_]>::len);
+                    let notation = pat.notation.intact(&pat).map(|n| n.bars.clone());
                     let relaid = match eval.relayout_at(&pat, spine, &p.name.name, span.start) {
                         Relayout::Relaid { pattern, overfull } => {
                             if let Some(bar) = overfull {
@@ -949,9 +958,9 @@ fn lower_part_decl(
                         eval,
                     );
                     let Placed {
-                        notes,
+                        mut notes,
                         gestures,
-                        events,
+                        mut events,
                         metas,
                         ringing: rings,
                         tone_scopes,
@@ -960,13 +969,29 @@ fn lower_part_decl(
                         tone_calls,
                         ..
                     } = placed;
-                    let events: Vec<ScoreEvent> = events
-                        .into_iter()
-                        .filter(|ev| {
-                            let ScoreEvent::Voicing { at, .. } = ev;
-                            !outranked(*at, home)
-                        })
-                        .collect();
+                    // The words are handed out over the whole place, like a block's.
+                    let meter = spine
+                        .meter_at(&p.name.name, span.start)
+                        .unwrap_or(eval.default_meter);
+                    events.sort_by_key(|ScoreEvent::Voicing { at, .. }| *at);
+                    let mut syllables = sing_place(
+                        &p.name.name,
+                        lyrics.as_ref(),
+                        &events,
+                        &metas,
+                        span,
+                        meter,
+                        notation.as_deref(),
+                        spine,
+                        mod_key,
+                        eval,
+                        diagnostics,
+                    );
+                    if lyrics.is_some() {
+                        stamp_syllables(&mut notes, &syllables);
+                    }
+                    syllables.retain(|s| !outranked(s.span.start, home));
+                    events.retain(|ScoreEvent::Voicing { at, .. }| !outranked(*at, home));
                     perf_entry.push_placed_scopes(
                         span,
                         &events,
@@ -980,7 +1005,7 @@ fn lower_part_decl(
                     perf_entry.tone_sources.extend(tone_sources);
                     perf_entry.tone_pitch_sources.extend(tone_pitch_sources);
                     perf_entry.tone_calls.extend(tone_calls);
-                    entry.syllables.extend(syllables_on_notes(&events, &metas));
+                    entry.syllables.extend(syllables);
                     entry.events.extend(events);
                     perf_entry.tone_meta.extend(metas);
                     perf_entry.gestures.extend(gestures.iter().cloned());
@@ -3716,6 +3741,72 @@ fn syllables_on_notes(
     around_graces(&events, meta, |sung| (note_syllables(sung, meta), ())).0
 }
 
+/// The syllables sung in one place: a `lyrics` line aligned with the notes, or the words
+/// the notes carry when there is none. `written` holds the bars of music written as notation.
+#[allow(clippy::too_many_arguments)]
+fn sing_place(
+    part_id: &str,
+    lyrics: Option<&(String, ByteSpan)>,
+    events: &[ScoreEvent],
+    meta: &BTreeMap<DefId, TonePerformanceMeta>,
+    place: TickSpan,
+    meter: Meter,
+    written: Option<&[(i64, i64)]>,
+    spine: &FormSpine,
+    mod_key: &str,
+    eval: &mut Evaluator,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<SyllableSpan> {
+    let Some((lyr, span)) = lyrics else {
+        return syllables_on_notes(events, meta);
+    };
+    for (word, kept) in foreign_lyric_words(lyr) {
+        let issue = BindIssue::LyricNotEnglish { word, kept };
+        report(issue, mod_key, *span, diagnostics, eval);
+    }
+    let bars = BarLines::of_lyrics(spine, part_id, place, meter, written);
+    let (syllables, mismatch) = around_graces(events, meta, |sung| align_lyrics(lyr, sung, &bars));
+    if let Some(mismatch) = mismatch {
+        warn_lyric_mismatch(part_id, mismatch, *span, place, spine, mod_key, eval);
+    }
+    syllables
+}
+
+/// Writes aligned `lyrics "..."` syllables onto the notes that sing them, so
+/// `part_lyrics(part)` works identically for `lyrics "..."` and `vocals.sing(...)`.
+fn stamp_syllables(pat_notes: &mut [PatternNote], syllables: &[SyllableSpan]) {
+    for syl in syllables {
+        // A grace note sings into the syllable but never takes it.
+        let mut covered: Vec<usize> = pat_notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.at_ticks >= syl.span.start.0 && n.at_ticks < syl.span.end.0)
+            .filter(|(_, n)| !n.tags.iter().any(|t| t == crate::eval::GRACE_TAG))
+            .map(|(i, _)| i)
+            .collect();
+        covered.sort_by_key(|&i| (pat_notes[i].at_ticks, i));
+        let mut last_onset: Option<(i64, u64)> = None;
+        let mut onset_rank = 0usize;
+        for i in covered {
+            let key = (pat_notes[i].at_ticks, pat_notes[i].voicing_group);
+            if pat_notes[i].voicing_group != 0 && last_onset == Some(key) {
+                continue;
+            }
+            if pat_notes[i].voicing_group != 0 {
+                last_onset = Some(key);
+            }
+            if pat_notes[i].vocal.lyric.is_none() {
+                pat_notes[i].vocal.lyric = Some(if onset_rank == 0 {
+                    syl.text.clone()
+                } else {
+                    "~".to_owned()
+                });
+            }
+            onset_rank += 1;
+        }
+    }
+}
+
 /// Lowers a part body (its `score`, `drums`, `lyrics` and `with`) into the
 /// place `section_start..section_end`. `scope` names the place for ids and
 /// `place` describes it in diagnostics.
@@ -3765,6 +3856,7 @@ fn lower_part_body(
     let prev_module = std::mem::replace(&mut eval.current_module, mod_key.into());
     // The score and the drums of one body are read by the same lowering as a
     // pattern value and placed side by side.
+    let mut bars = Vec::new();
     let blocks = (body.score.iter().map(Ok)).chain(body.drums.iter().map(Err));
     for block in blocks {
         let mut frame = ScoreFrame::placed(grid);
@@ -3782,6 +3874,10 @@ fn lower_part_body(
         };
         let issues = std::mem::take(&mut frame.issues);
         let written_bars = Some(frame.bars.len());
+        // The words follow the score when the body has drums too.
+        if bars.is_empty() {
+            bars = std::mem::take(&mut frame.bars);
+        }
         report_score_issues(issues, mod_key, diagnostics, eval);
         let pat = match read {
             Ok(pat) => pat,
@@ -3839,61 +3935,24 @@ fn lower_part_body(
     });
     *written_end = (*written_end).max(body_end);
 
-    let syllables = if let Some((lyr, span)) = lyrics {
-        for (word, kept) in foreign_lyric_words(lyr) {
-            let issue = BindIssue::LyricNotEnglish { word, kept };
-            report(issue, mod_key, *span, diagnostics, eval);
-        }
-        let bars = BarLines::of_place(spine, part_id, section_start, section_end, meter);
-        let (syllables, mismatch) = around_graces(&events, &perf.tone_meta, |sung| {
-            align_lyrics(lyr, sung, &bars)
-        });
-        if let Some(mismatch) = mismatch {
-            let lowered = TickSpan {
-                start: section_start,
-                end: section_end,
-            };
-            warn_lyric_mismatch(part_id, mismatch, *span, lowered, spine, mod_key, eval);
-        }
-        syllables
-    } else {
-        syllables_on_notes(&events, &perf.tone_meta)
+    let place = TickSpan {
+        start: section_start,
+        end: section_end,
     };
-
-    // Stamp aligned `lyrics "..."` syllables onto `pat_notes` so `part_lyrics(part)` works
-    // identically for declarative `lyrics "..."` blocks and `vocals.sing(...)` patterns.
-    if !syllables.is_empty() {
-        for syl in &syllables {
-            // A grace note sings into the syllable but never takes it.
-            let mut covered: Vec<usize> = pat_notes
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| n.at_ticks >= syl.span.start.0 && n.at_ticks < syl.span.end.0)
-                .filter(|(_, n)| !n.tags.iter().any(|t| t == crate::eval::GRACE_TAG))
-                .map(|(i, _)| i)
-                .collect();
-            covered.sort_by_key(|&i| (pat_notes[i].at_ticks, i));
-            let mut last_onset: Option<(i64, u64)> = None;
-            let mut onset_rank = 0usize;
-            for i in covered {
-                let key = (pat_notes[i].at_ticks, pat_notes[i].voicing_group);
-                if pat_notes[i].voicing_group != 0 && last_onset == Some(key) {
-                    continue;
-                }
-                if pat_notes[i].voicing_group != 0 {
-                    last_onset = Some(key);
-                }
-                if pat_notes[i].vocal.lyric.is_none() {
-                    pat_notes[i].vocal.lyric = Some(if onset_rank == 0 {
-                        syl.text.clone()
-                    } else {
-                        "~".to_owned()
-                    });
-                }
-                onset_rank += 1;
-            }
-        }
-    }
+    let syllables = sing_place(
+        part_id,
+        lyrics,
+        &events,
+        &perf.tone_meta,
+        place,
+        meter,
+        Some(&bars),
+        spine,
+        mod_key,
+        eval,
+        diagnostics,
+    );
+    stamp_syllables(&mut pat_notes, &syllables);
 
     let mut pattern = PatternVal {
         notes: pat_notes,

@@ -658,3 +658,22 @@ fn rational_durations_and_division_stay_distinct_with_comments() {
     assert!(formatted.contains("1/4beats"));
     assert!(formatted.contains("1 / 4beats"));
 }
+
+#[test]
+fn lyrics_after_a_pattern_part_round_trip() {
+    let head = "part lead in chorus : Vocal(voice = \"alto\", mode = Melody) = tune.up(2)";
+    let same_line = assert_fmt_properties(
+        "same line",
+        &format!("{head}   lyrics   \"wa- ter | ooh\"\nlet a = 1\n"),
+    );
+    assert_eq!(
+        same_line,
+        format!("{head} lyrics \"wa- ter | ooh\"\nlet a = 1\n")
+    );
+    let next_line = format!("{head}\n  lyrics words + \" ooh\"\nlet a = 1\n");
+    assert_eq!(assert_fmt_properties("next line", &next_line), next_line);
+    assert_fmt_properties(
+        "multi-line literal",
+        &format!("{head}\n  lyrics \"wa- ter\n    ooh\"\n"),
+    );
+}

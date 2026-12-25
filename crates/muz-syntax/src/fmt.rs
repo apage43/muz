@@ -544,6 +544,13 @@ impl Layout {
             {
                 return true;
             }
+            // `lyrics` on the line after `part lead : Vocal(...) = tune`.
+            if f.parent == SyntaxKind::LyricsClause
+                && f.tok.kind == SyntaxKind::KwLyrics
+                && self.open.is_empty()
+            {
+                return true;
+            }
             // Bars of a multi-line `harmony` declaration, unless its braces
             // (`harmony v = { ... }`) already indent them.
             if f.tok.kind == SyntaxKind::Pipe

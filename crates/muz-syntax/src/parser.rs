@@ -2498,9 +2498,22 @@ impl<'a> Parser<'a> {
         }
         let (body, pattern_expr) = if self.eat_normal(SyntaxKind::Eq).is_some() {
             let expr = self.parse_expr();
+            // `part lead : Vocal(...) = tune lyrics "..."`
+            let (lyrics, lyrics_expr) = if self.peek_normal_kind() == Some(SyntaxKind::KwLyrics) {
+                self.parse_lyrics_clause()
+            } else {
+                (None, None)
+            };
             self.eat_normal(SyntaxKind::Semi);
             let empty_span = expr.as_ref().map_or(name.span, |e| e.span);
-            (PartBody::empty(empty_span), expr)
+            (
+                PartBody {
+                    lyrics,
+                    lyrics_expr,
+                    ..PartBody::empty(empty_span)
+                },
+                expr,
+            )
         } else if self.peek_normal_kind() == Some(SyntaxKind::KwWith) {
             // Part-wide default `with` header shorthand:
             // `part gtr : Poly with humanize(5ms), gate(88%)`
@@ -2842,24 +2855,10 @@ impl<'a> Parser<'a> {
                     }
                 }
                 SyntaxKind::KwLyrics => {
-                    self.consume_trivia();
-                    self.start_node(SyntaxKind::LyricsClause);
-                    self.bump_normal();
-                    // `lyrics` takes any string expression; a plain literal is also kept as
-                    // text so it can be aligned without evaluation.
-                    let expr = match self.parse_multiline_lyrics_literal() {
-                        Some(lit) => Some(lit),
-                        None => self.parse_expr(),
-                    };
-                    if let Some(expr) = expr
-                        && first_of_kind
-                    {
-                        match &expr.kind {
-                            ExprKind::StringLit(s) => lyrics = Some((s.clone(), expr.span)),
-                            _ => lyrics_expr = Some(expr),
-                        }
+                    let clause = self.parse_lyrics_clause();
+                    if first_of_kind {
+                        (lyrics, lyrics_expr) = clause;
                     }
-                    self.finish_node();
                 }
                 SyntaxKind::KwWith => {
                     self.consume_trivia();
@@ -2905,6 +2904,27 @@ impl<'a> Parser<'a> {
             modifiers,
             span,
         })
+    }
+
+    /// `lyrics` and the string expression after it, as [`PartBody::lyrics`] and
+    /// [`PartBody::lyrics_expr`]: a plain literal is kept as text so it can be aligned
+    /// without evaluation.
+    fn parse_lyrics_clause(&mut self) -> (Option<(String, ByteSpan)>, Option<Expr>) {
+        self.consume_trivia();
+        self.start_node(SyntaxKind::LyricsClause);
+        self.bump_normal(); // lyrics
+        let expr = match self.parse_multiline_lyrics_literal() {
+            Some(lit) => Some(lit),
+            None => self.parse_expr(),
+        };
+        self.finish_node();
+        match expr {
+            Some(Expr {
+                kind: ExprKind::StringLit(text),
+                span,
+            }) => (Some((text, span)), None),
+            expr => (None, expr),
+        }
     }
 
     /// A string literal written directly after `lyrics` may span lines, so a song's text can

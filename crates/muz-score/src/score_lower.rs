@@ -133,6 +133,49 @@ impl BarLines {
         }
     }
 
+    /// The bars the `|` of `lyrics` count in a place. They are those of the
+    /// form, except where a `[pickup = ...]` starts the place inside a bar.
+    /// There, music written as notation keeps its own bars from the start of
+    /// the place on: `written` holds them as (start, length of their music).
+    /// Other music (`None`) has the rest of that bar as its first.
+    pub fn of_lyrics(
+        spine: &FormSpine,
+        part: &str,
+        place: muz_types::TickSpan,
+        fallback: Meter,
+        written: Option<&[(i64, i64)]>,
+    ) -> Self {
+        let mut lines = Self::of_place(spine, part, place.start, place.end, fallback);
+        let bar_at = |tick: i64| spine.bar_at(part, ScoreTick(tick)).map(|(_, bar)| bar);
+        let Some(cut) = bar_at(place.start.0).filter(|bar| bar.start < place.start) else {
+            return lines;
+        };
+        let Some(written) = written else {
+            let rest = Self::of_place(spine, part, cut.end, place.end, fallback);
+            lines.starts = vec![place.start.0];
+            lines.starts.extend(rest.starts);
+            (lines.end, lines.tail) = (rest.end, rest.tail);
+            return lines;
+        };
+        // Each bar is as long as the bar of the form it starts in. Once one is
+        // overfull, what follows it is in no bar.
+        const TOLERANCE: i64 = 64;
+        let mut starts = Vec::with_capacity(written.len());
+        let (mut at, mut tail) = (place.start.0, lines.tail);
+        for &(_, music) in written {
+            starts.push(at);
+            tail = bar_at(at).map_or(fallback.bar_ticks().0, |bar| bar.ticks());
+            if music > tail + TOLERANCE {
+                return lines;
+            }
+            at += tail;
+        }
+        if !starts.is_empty() {
+            (lines.starts, lines.end, lines.tail) = (starts, at, tail.max(1));
+        }
+        lines
+    }
+
     /// Index of the bar holding `tick`, from 0 at the start of the place.
     pub fn index_of(&self, tick: ScoreTick) -> i64 {
         let t = tick.0;
