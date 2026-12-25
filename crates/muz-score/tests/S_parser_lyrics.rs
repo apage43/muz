@@ -177,6 +177,24 @@ fn lyric_bars_after_a_pickup_are_the_bars_the_music_is_written_in() {
 }
 
 #[test]
+fn a_take_is_a_plain_whole_number() {
+    for (wrong, code) in [("true", "E0356"), ("2beats", "E0356"), ("50%", "E0356")] {
+        let src = format!(
+            "{HEAD}part vox in verse : Vocal(voice = \"alto\", mode = Melody) {{\n\
+             score {{ | c4:w | }}\n lyrics \"ooh\"\n with {{ take: {wrong} }}\n}}\n\
+             track t = vox -> vocal.synth() -> master\n"
+        );
+        let errs = compile_source_str("lyric_expr.mz", &src).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == code), "{wrong}: {errs:?}");
+        let src = src
+            .replace(&format!("with {{ take: {wrong} }}"), "")
+            .replace("vocal.synth()", &format!("vocal.synth(take = {wrong})"));
+        let errs = compile_source_str("lyric_expr.mz", &src).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "E0327"), "{wrong}: {errs:?}");
+    }
+}
+
+#[test]
 fn lyrics_on_a_pattern_part_are_checked_and_published() {
     let part = |lyrics: &str| {
         format!(

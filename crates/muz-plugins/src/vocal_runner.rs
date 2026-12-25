@@ -371,7 +371,8 @@ pub struct VocalPhraseRender {
     /// returned only audio.
     pub alignment: Option<VocalAlignment>,
     pub source: VocalSource,
-    pub start_frame: u64,
+    /// See [`VocalPhrase::start_frame`].
+    pub start_frame: i64,
     /// Content digest, the phrase's cache key.
     pub digest: String,
     pub cache_hit: bool,
@@ -2068,7 +2069,7 @@ fn run_jobs(
 }
 
 /// Sums phrase audio onto the song timeline; padding of neighbouring phrases
-/// may overlap.
+/// may overlap. What falls before the song's start is cut.
 fn assemble(
     total_frames: usize,
     phrases: &[VocalPhrase],
@@ -2083,9 +2084,10 @@ fn assemble(
         else {
             continue;
         };
-        let start = (phrase.start_frame as usize).min(total_frames);
+        let start = (phrase.start_frame.max(0) as usize).min(total_frames);
+        let cut = phrase.start_frame.min(0).unsigned_abs() as usize;
         for (target, source) in [(&mut mix.0, left), (&mut mix.1, right)] {
-            for (out, &sample) in target[start..].iter_mut().zip(source) {
+            for (out, &sample) in target[start..].iter_mut().zip(source.iter().skip(cut)) {
                 *out += sample;
             }
         }

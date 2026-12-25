@@ -14,8 +14,8 @@ fn request() -> VocalSynthRequest {
         total_frames: u64::from(RATE),
         notes: vec![VocalNoteSegment {
             tone_id: None,
-            onset_s: 0.2,
-            release_s: 0.6,
+            onset_s: 0.3,
+            release_s: 0.7,
             pitch_midi: 60.0,
             glide_from_midi: None,
             glide_s: 0.0,
@@ -28,6 +28,7 @@ fn request() -> VocalSynthRequest {
             slur: false,
             scoop_cents: 0.0,
             fall_cents: 0.0,
+            take: None,
         }],
         prompt_wav: None,
         prompt_text: None,
@@ -448,4 +449,135 @@ fn a_refusal_in_another_protocol_keeps_the_workers_message() {
         outcome.backend_failure,
         Some(VocalError::ProtocolMismatch { .. })
     ));
+}
+
+#[test]
+fn a_repeated_phrase_keeps_its_key_wherever_it_sits() {
+    // At these tempos most bars start between two 48 kHz frames. The last
+    // is a sixteenth at 120 bpm: its release lies halfway between two steps of 0.1 ms, where
+    // the error of a sum would decide the rounding.
+    for (bar_bpm, step) in [
+        (97.0, 20.0 / 97.0),
+        (128.0, 20.0 / 128.0),
+        (133.7, 20.0 / 133.7),
+        (120.0, 0.125),
+    ] {
+        let chorus = |bar: u32| {
+            let mut r = request();
+            let note = r.notes[0].clone();
+            r.total_frames = u64::from(RATE) * 600;
+            r.notes = (0..6)
+                .map(|i| {
+                    let onset_s = f64::from(bar) * 240.0 / bar_bpm + f64::from(i) * step;
+                    VocalNoteSegment {
+                        onset_s,
+                        release_s: onset_s + step * 0.85,
+                        ..note.clone()
+                    }
+                })
+                .collect();
+            let phrases = plan(&r);
+            assert_eq!(phrases.len(), 1);
+            phrases[0].request.request_digest.clone()
+        };
+        // Bar 0 has no room for the lead-in before it.
+        let first = chorus(0);
+        let moved = (1..180).filter(|&bar| chorus(bar) != first).count();
+        assert_eq!(
+            moved, 0,
+            "{moved} of 179 repeats at {bar_bpm} bpm keyed apart"
+        );
+    }
+}
+
+fn plan(request: &VocalSynthRequest) -> Vec<VocalPhrase> {
+    let identity = VocalBackend::Builtin.identity("lead", None).unwrap();
+    plan_vocal_phrases_for(request, &identity).unwrap()
+}
+
+#[test]
+fn a_long_phrase_is_cut_in_the_same_place_wherever_it_sits() {
+    let cuts = |at: f64, notes: &[(f64, f64)]| {
+        let mut r = request();
+        let note = r.notes[0].clone();
+        r.total_frames = u64::from(RATE) * 600;
+        r.notes = (notes.iter())
+            .map(|(on, off)| VocalNoteSegment {
+                onset_s: at + on,
+                release_s: at + off,
+                ..note.clone()
+            })
+            .collect();
+        (plan(&r).iter())
+            .map(|p| p.request.notes.len())
+            .collect::<Vec<_>>()
+    };
+    // Exactly the longest phrase, and one with a single rest of the shortest kind to cut at.
+    let full: Vec<_> = (0..22).map(|i| (f64::from(i), f64::from(i + 1))).collect();
+    let rested: Vec<_> = (0..24)
+        .map(|i| f64::from(i) + if i < 10 { 0.0 } else { 0.05 })
+        .map(|on| (on, on + 1.0))
+        .collect();
+    for i in 0..300 {
+        let at = f64::from(i) * 60.0 / 97.0;
+        assert_eq!(cuts(at, &full), [22], "at {at}");
+        assert_eq!(cuts(at, &rested), [10, 14], "at {at}");
+    }
+}
+
+#[test]
+fn a_phrase_at_the_start_of_the_song_lands_on_its_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = VocalCache::new(dir.path().join("cache"), 16 << 20).unwrap();
+    let singer = backend(dir.path(), "s", 16_384, OK);
+    // The lead-in is silent and the note is not.
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut out = hound::WavWriter::create(dir.path().join("voice-s.wav"), spec).unwrap();
+    for frame in 0..RATE / 2 {
+        let level = if frame < 14_400 { 0 } else { 16_384_i16 };
+        out.write_sample(level).unwrap();
+    }
+    out.finalize().unwrap();
+    let mut r = request();
+    r.total_frames = u64::from(RATE) * 3;
+    for onset in [0.0, 0.1, 1.0] {
+        (r.notes[0].onset_s, r.notes[0].release_s) = (onset, onset + 0.4);
+        let sung = synthesize_vocals_with(&r, &cache, &singer, false).unwrap();
+        let at = sung.left.iter().position(|s| *s != 0.0).unwrap();
+        assert_eq!(at, (onset * f64::from(RATE)).round() as usize);
+        assert_eq!(sung.cache_hit, onset > 0.0, "one take serves every place");
+    }
+}
+
+#[test]
+fn a_chorus_sung_twice_is_one_phrase_unless_its_takes_differ() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = VocalCache::new(dir.path().join("cache"), 16 << 20).unwrap();
+    let singer = backend(dir.path(), "t", 16_384, OK);
+    let mut r = request();
+    r.total_frames = u64::from(RATE) * 10;
+    (r.notes[0].onset_s, r.notes[0].release_s) = (0.0, 0.4);
+    let mut second = r.notes[0].clone();
+    (second.onset_s, second.release_s) = (5.2, 5.6);
+    r.notes.push(second);
+
+    let plain = digests(&r, &singer);
+    assert_eq!(plain[0], plain[1]);
+    r.notes[1].take = Some(2);
+    let takes = digests(&r, &singer);
+    assert_eq!(takes[0], plain[0], "an unnumbered phrase keeps its audio");
+    assert_ne!(takes[1], plain[1]);
+
+    // One phrase per run, so the last request asks for the second take.
+    synthesize_vocals_with(&r, &cache, &singer, false).unwrap();
+    assert_eq!(calls(dir.path(), "t"), 2);
+    let sent: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join("request-t.json")).unwrap()).unwrap();
+    let sent = sent["phrases"].as_array().unwrap();
+    assert!(sent.iter().any(|p| p["take"] == 2), "{sent:?}");
 }

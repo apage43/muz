@@ -672,6 +672,13 @@ class TestProtocolV2AndVramHygiene(unittest.TestCase):
             self.assertEqual(sr, 24000)
             self.assertAlmostEqual(float(np.median(rendered_wav[1000:-1000])), 0.40, places=2)
 
+            # Another take of the phrase starts from another seed.
+            req["phrases"][0]["take"] = 2
+            with _FakeSoulXEnv(root, cuda_available=False, infer_fn=lambda *_: wav) as env:
+                with mock.patch.object(worker, "measure_p90_pitch_err_cents", return_value=14.0):
+                    worker._run_soulx_locked(req)
+            self.assertEqual(env.manual_seeds, [100 + 2 * worker.TAKE_SEED_STEP])
+
     def test_score_mode_falls_back_cleanly_to_melody_on_unsupported_error(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -802,6 +809,9 @@ class TestProtocolV2AndVramHygiene(unittest.TestCase):
                 self.assertEqual(sr, 24000)
                 self.assertEqual(len(v2_req["phrases"]), 1)
                 self.assertEqual(v2_req["phrases"][0]["prompt"], str(alto_wav))
+                self.assertIsNone(v2_req["phrases"][0]["take"])
+                v1_req["notes"][0]["take"] = 2
+                self.assertEqual(worker.adapt_muz2_request(v1_req)[0]["phrases"][0]["take"], 2)
                 self.assertEqual(len(placements), 1)
                 self.assertGreaterEqual(total_frames, 24000)
 

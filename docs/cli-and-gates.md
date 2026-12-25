@@ -190,7 +190,7 @@ Look up a device in `instruments` and follow each `sample` index into the shared
 - `plugins` lists binary and initial state hashes. Verification here means the selected files were readable, with inline state taking precedence over file state. The check never hosts the plugin. It cannot verify state acceptance, licensing or what you will hear.
 - A cached singing phrase can be `verified` or `silent`. An uncached external phrase stays `unverified` unless a missing dependency makes it `unavailable`. With no backend configured, `substituted` marks the automatic formant preview. An explicit formant selection reads `builtin`.
 
-In `vocals`, find the track, then the group and phrase. Each phrase has a `start_frame` on the group’s sample clock, a padded length in frames and the local note times. Use the zero-based note index to match `notes` to `worker.notes`. The score supplies the current `tone_id` and `score_phones`. Identical phrases at different points in the piece can share a recording.
+In `vocals`, find the track, then the group and phrase. Each phrase has a `start_frame` on the group’s sample clock (negative when its lead-in starts before the song), a padded length in frames and the local note times. Use the zero-based note index to match `notes` to `worker.notes`. The score supplies the current `tone_id` and `score_phones`. Identical phrases at different points in the piece can share a recording.
 
 - `uncached` gives the requested cut. `builtin` shows how the score would be split for a worker. The built-in voice synthesizes the track as a whole.
 - `cached_audio_only` means the recording has no validated alignment. An older worker can still supply audio.

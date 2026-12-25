@@ -429,6 +429,7 @@ pub fn extract_vocals(plan: &muz_perform::PerformancePlan<'_>) -> DeskVocals {
                         let start_s = ph.start_frame as f64 / sr;
                         let dur_s = (ph.request.total_frames as f64 / sr).max(0.05);
                         let end_s = start_s + dur_s;
+                        let start_s = start_s.max(0.0);
                         let start_tick = seconds_to_tick_approx(&topo.spine, start_s);
                         let end_tick = seconds_to_tick_approx(&topo.spine, end_s);
                         let raw_text: String = ph

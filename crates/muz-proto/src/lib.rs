@@ -330,6 +330,10 @@ pub struct VocalNoteSegment {
     pub scoop_cents: f32,
     #[serde(default)]
     pub fall_cents: f32,
+    /// Which performance of the same words and notes this is. Phrases that
+    /// differ only in it are synthesized and cached separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<u32>,
 }
 
 /// Model input after word joining, melisma coda placement and onset adjustment.

@@ -21,6 +21,7 @@ fn note(onset_s: f64, release_s: f64, pitch_midi: f64, phones: &[&str]) -> Vocal
         slur: false,
         scoop_cents: 0.0,
         fall_cents: 0.0,
+        take: None,
     }
 }
 
@@ -254,6 +255,8 @@ fn external_backend_round_trip_and_memoization() {
     let dir = tempfile::tempdir().unwrap();
     let cache = VocalCache::new(dir.path().join("cache"), 4 << 20).unwrap();
     let backend = mock_backend(dir.path(), ANSWER);
+    // Late enough for the whole lead-in.
+    let phrase = || request("phrase", vec![note(0.3, 0.9, 57.0, &["S", "AA", "N"])]);
     // A built-in render must not shadow a newly configured backend.
     synthesize_vocals_with(&phrase(), &cache, &VocalBackend::Builtin, false).unwrap();
 
@@ -903,7 +906,7 @@ fn every_request_field_changes_the_cache_keys() {
     let original = keys(&base);
     assert_eq!(keys(&base.clone()), original);
     type Edit = fn(&mut VocalSynthRequest);
-    let edits: [(&str, Edit); 22] = [
+    let edits: [(&str, Edit); 23] = [
         ("voice_id", |r| r.voice_id = "alto".into()),
         ("sample_rate", |r| r.sample_rate = 44_100),
         ("prompt_wav", |r| r.prompt_wav = Some("other.wav".into())),
@@ -926,6 +929,7 @@ fn every_request_field_changes_the_cache_keys() {
         ("lyric", |r| r.notes[0].lyric = "sun".into()),
         ("slur", |r| r.notes[0].slur = true),
         ("scoop/fall", |r| r.notes[0].scoop_cents = 1.0),
+        ("take", |r| r.notes[0].take = Some(2)),
     ];
     let mut seen = std::collections::BTreeSet::from([original.0.clone(), original.1.clone()]);
     for (name, edit) in edits {

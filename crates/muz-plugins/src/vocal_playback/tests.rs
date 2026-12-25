@@ -157,6 +157,7 @@ fn synthesized_vocals_stream_bit_exactly() {
             slur: false,
             scoop_cents: 0.0,
             fall_cents: 0.0,
+            take: None,
         }],
         prompt_wav: None,
         prompt_text: None,

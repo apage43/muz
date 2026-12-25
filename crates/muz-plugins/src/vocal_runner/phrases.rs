@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_PHRASE_GAP_S: f64 = 0.5;
 /// Phrases are also divided so that none sings for longer than this.
 pub const MAX_PHRASE_SECONDS: f64 = 22.0;
-/// Silence requested before a phrase's first note (less at the song start).
+/// Silence requested before a phrase's first note.
 pub const PHRASE_PAD_LEAD_S: f64 = 0.30;
 /// Silence requested after a phrase's last note.
 pub const PHRASE_PAD_TAIL_S: f64 = 0.35;
@@ -27,8 +27,9 @@ const MIN_CUT_REST_S: f64 = 0.05;
 /// One breath phrase of a vocal track.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VocalPhrase {
-    /// Song frame at which the phrase's audio begins.
-    pub start_frame: u64,
+    /// Song frame at which the phrase's audio begins. Negative when the first
+    /// note comes sooner than [`PHRASE_PAD_LEAD_S`] into the song.
+    pub start_frame: i64,
     /// A self-contained request: note times are relative to `start_frame`,
     /// `total_frames` is the phrase length and `request_digest` identifies the
     /// phrase's content wherever it sits in the song.
@@ -115,8 +116,10 @@ pub(crate) fn content_digest(
 }
 
 /// Rounds to 0.1 ms so a phrase keeps its digest when moved within the song.
+/// Rounding to whole nanoseconds first drops floating-point noise, which could
+/// otherwise tip a time that lies halfway between two steps either way.
 fn tidy(seconds: f64) -> f64 {
-    (seconds * 1e4).round() / 1e4
+    ((seconds * 1e9).round() / 1e5).round() / 1e4
 }
 
 /// Divides validated notes into phrases: a new one starts after a rest of at
@@ -162,7 +165,7 @@ fn group(notes: &[VocalNoteSegment], gap_s: f64) -> Vec<Vec<&VocalNoteSegment>> 
 /// divided.
 fn cut_point(phrase: &[&VocalNoteSegment]) -> Option<usize> {
     let first = phrase.first()?.onset_s;
-    let fits = |release: f64| release - first <= MAX_PHRASE_SECONDS;
+    let fits = |release: f64| release - first <= MAX_PHRASE_SECONDS + GAP_TOLERANCE_S;
     if phrase.iter().all(|n| fits(n.release_s)) {
         return None;
     }
@@ -175,7 +178,11 @@ fn cut_point(phrase: &[&VocalNoteSegment]) -> Option<usize> {
                 return Some(best.map_or(i, |(at, _)| at));
             }
             let rest = note.onset_s - end;
-            let rest = if rest < MIN_CUT_REST_S { 0.0 } else { rest };
+            let rest = if rest < MIN_CUT_REST_S - GAP_TOLERANCE_S {
+                0.0
+            } else {
+                rest
+            };
             if best.is_none_or(|(_, longest)| rest >= longest - GAP_TOLERANCE_S) {
                 best = Some((i, rest));
             }
@@ -194,18 +201,20 @@ pub(crate) fn plan(request: &VocalSynthRequest, context: &KeyContext<'_>) -> Vec
         .into_iter()
         .filter_map(|notes| {
             let first = notes.first()?.onset_s;
-            let start_frame = ((first - PHRASE_PAD_LEAD_S).max(0.0) * rate).round() as u64;
-            if start_frame >= request.total_frames {
+            let start_frame = ((first - PHRASE_PAD_LEAD_S) * rate).round() as i64;
+            if start_frame >= request.total_frames as i64 {
                 return None;
             }
-            let start_s = start_frame as f64 / rate;
+            // Times count from the first note, not from `start_frame`: its
+            // rounding differs from place to place in the song.
+            let local = |at: f64| tidy(PHRASE_PAD_LEAD_S + (at - first));
             // A note held past the end of the song does not lengthen the phrase.
             let song_end = request.total_frames as f64 / rate;
             let release = notes
                 .iter()
                 .fold(first, |end, n| end.max(n.release_s))
                 .min(song_end);
-            let duration = tidy(release + PHRASE_PAD_TAIL_S - start_s).max(PHRASE_PAD_TAIL_S);
+            let duration = local(release + PHRASE_PAD_TAIL_S).max(PHRASE_PAD_TAIL_S);
             let mut phrase = VocalSynthRequest {
                 request_digest: String::new(),
                 voice_id: request.voice_id.clone(),
@@ -214,8 +223,8 @@ pub(crate) fn plan(request: &VocalSynthRequest, context: &KeyContext<'_>) -> Vec
                 notes: notes
                     .into_iter()
                     .map(|note| VocalNoteSegment {
-                        onset_s: tidy(note.onset_s - start_s),
-                        release_s: tidy(note.release_s - start_s),
+                        onset_s: local(note.onset_s),
+                        release_s: local(note.release_s),
                         ..note.clone()
                     })
                     .collect(),
@@ -281,6 +290,9 @@ struct WorkerPhrase<'a> {
     steps: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seed: Option<u64>,
+    /// The take of the first note that names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    take: Option<u32>,
     pad_lead_s: f64,
     pad_tail_s: f64,
     duration_s: f64,
@@ -378,6 +390,7 @@ pub(crate) fn payload<'a>(
                 cfg: request.cfg,
                 steps: request.steps,
                 seed: request.seed,
+                take: request.notes.iter().find_map(|note| note.take),
                 pad_lead_s: PHRASE_PAD_LEAD_S,
                 pad_tail_s: PHRASE_PAD_TAIL_S,
                 duration_s: tidy(request.total_frames as f64 / f64::from(request.sample_rate)),

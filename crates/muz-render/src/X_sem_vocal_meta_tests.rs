@@ -1,4 +1,4 @@
-//! A note's typed vocal fields (`control`, `prompt`, `seed`) reach the vocal
+//! A note's typed vocal fields (`control`, `prompt`, `seed`, `take`) reach the vocal
 //! backend request; tags and articulation names never do.
 
 use super::*;
@@ -108,4 +108,28 @@ fn words_sung_by_a_pattern_match_a_lyrics_line() {
     assert_eq!(words, ["wa-", "ter", "", "ooh"]);
     assert_eq!(pattern, block);
     assert_eq!(spliced, block);
+}
+
+/// A take numbered on a section or on its notes reaches every note the section sings.
+#[test]
+fn a_take_numbers_the_notes_of_one_chorus() {
+    let dir = tempfile::tempdir().unwrap();
+    let head = "piece meta\nmeter 4/4\ntempo 120bpm\nform a:1 a:1\n\
+                use \"std/vocals.mz\" as vox\n\
+                let mel = score { | c4:h d4:h | }\n\
+                part v in a : Vocal(voice = \"alto\", mode = Melody) = mel\n";
+    let tail = "track t = v -> vocal.synth() -> master\n";
+    let takes = |second: &str| -> Vec<Option<u32>> {
+        let ws = compile(dir.path(), &format!("{head}{second}{tail}"));
+        let mut reqs = requests(&ws, "v");
+        assert_eq!(reqs.len(), 1, "a take never splits the track");
+        reqs.remove(0).notes.into_iter().map(|n| n.take).collect()
+    };
+    let kind = "Vocal(voice = \"alto\", mode = Melody)";
+    let numbered = [None, None, Some(2), Some(2)];
+    let on_section =
+        format!("part v in a#2 : {kind} {{\n  score {{ #{{mel}} }}\n  with {{ take: 2 }}\n}}\n");
+    assert_eq!(takes(&on_section), numbered);
+    let on_notes = format!("part v in a#2 : {kind} = vox.vocal_take(mel, 2)\n");
+    assert_eq!(takes(&on_notes), numbered);
 }

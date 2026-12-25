@@ -147,6 +147,11 @@ pub enum ModifierError {
     NotAModifier { found: &'static str },
     /// A record in a `with` clause carries a key that is not a vocal synthesis option.
     UnknownSynthOption { name: String },
+    /// A vocal synthesis option in a `with` record has a value of the wrong kind.
+    SynthOptionValue {
+        name: String,
+        expected: &'static str,
+    },
     /// A lowered performance function that breaks the rules the performance layer relies
     /// on (only a hand-built one can).
     InvalidFunction { reason: &'static str },
@@ -241,7 +246,7 @@ impl ModifierError {
     pub fn code(&self) -> DiagCode {
         match self {
             Self::NotAModifier { .. } => DiagCode::E0355,
-            Self::UnknownSynthOption { .. } => DiagCode::E0356,
+            Self::UnknownSynthOption { .. } | Self::SynthOptionValue { .. } => DiagCode::E0356,
             Self::OutOfRange { .. } => DiagCode::E0358,
             Self::InvalidFunction { .. } => DiagCode::E0552,
         }
@@ -259,6 +264,9 @@ impl std::fmt::Display for ModifierError {
                     f,
                     "unknown vocal synthesis option `{name}` in `with` record"
                 )
+            }
+            Self::SynthOptionValue { name, expected } => {
+                write!(f, "vocal synthesis option `{name}` expects {expected}")
             }
             Self::InvalidFunction { reason } => {
                 write!(f, "invalid performance function: {reason}")
@@ -567,6 +575,9 @@ pub struct VocalNoteMeta {
     /// The backend's random seed for this note's phrase.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
+    /// Which performance of the same words and notes this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<u32>,
 }
 
 impl VocalNoteMeta {

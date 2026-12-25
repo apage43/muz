@@ -241,7 +241,7 @@ pub fn build_vocal_synth_requests(
             .to_owned();
 
         let meta = perf.and_then(|p| p.tone_meta.get(&t.tone_id));
-        // A note's own vocal fields (`control`, `prompt`, `seed`) override the
+        // A note's own vocal fields (`control`, `prompt`, `seed`, `take`) override the
         // device and section options.
         if let Some(vocal) = meta.map(|m| &m.vocal) {
             if let Some(control) = vocal.control {
@@ -252,6 +252,9 @@ pub fn build_vocal_synth_requests(
             }
             if let Some(seed) = vocal.seed {
                 eff_opts.seed = Some(seed);
+            }
+            if vocal.take.is_some() {
+                eff_opts.take = vocal.take;
             }
         }
 
@@ -328,6 +331,9 @@ pub fn build_vocal_synth_requests(
             slur: t.tie_from.is_some(),
             scoop_cents,
             fall_cents,
+            // Kept per note: a pickup sung before the section that names the
+            // take stays in its phrase.
+            take: eff_opts.take,
         };
 
         let key = VocalGroupKey {

@@ -707,6 +707,12 @@ impl PatternNote {
                 .map_or(Value::Null, |s| Value::num(s as f64)),
         );
         m.insert(
+            "take".into(),
+            self.vocal
+                .take
+                .map_or(Value::Null, |t| Value::num(f64::from(t))),
+        );
+        m.insert(
             "tags".into(),
             Value::list(self.tags.iter().cloned().map(Value::Str).collect()),
         );
@@ -917,7 +923,7 @@ impl PatternNote {
             }
         }
         // The vocal fields: a string each (`null` clears it), `control` one of
-        // its modes, `seed` a whole number.
+        // its modes, `seed` and `take` whole numbers.
         for field in ["lyric", "style", "prompt"] {
             let Some(v) = rec.get(field) else { continue };
             let text = match v {
@@ -948,25 +954,29 @@ impl PatternNote {
                 other => return Err(wrong_kind("control", "`\"score\"` or `\"melody\"`", other)),
             };
         }
-        if let Some(v) = rec.get("seed") {
-            const SEED: &str = "a non-negative whole number";
-            out.vocal.seed = match v {
+        for (field, max) in [("seed", u64::MAX as f64), ("take", f64::from(u32::MAX))] {
+            let Some(v) = rec.get(field) else { continue };
+            let whole = match v {
                 Value::Null => None,
                 v => {
-                    let f = number("seed", v, &[], SEED)?;
-                    if !(f >= 0.0 && f.fract() == 0.0 && f <= u64::MAX as f64) {
+                    let f = number(field, v, &[], "a non-negative whole number")?;
+                    if !(f >= 0.0 && f.fract() == 0.0 && f <= max) {
                         return Err(EvalErrorKind::ArgumentRange {
                             callee: callee.to_owned(),
-                            name: "seed".to_owned(),
+                            name: field.to_owned(),
                             value: f,
                             min: 0.0,
-                            max: u64::MAX as f64,
+                            max,
                             unit: crate::perf_meta::ArgUnit::Whole,
                         });
                     }
-                    Some(f as u64)
+                    Some(f)
                 }
             };
+            match field {
+                "seed" => out.vocal.seed = whole.map(|f| f as u64),
+                _ => out.vocal.take = whole.map(|f| f as u32),
+            }
         }
         if let Some(v) = given("articulation") {
             let Value::Str(s) = v else {
@@ -1079,6 +1089,7 @@ const NOTE_FIELDS: &[&str] = &[
     "slur",
     "style",
     "tags",
+    "take",
     "tie",
     "velocity",
 ];
@@ -6354,7 +6365,7 @@ impl Evaluator {
                 Value::Record(rec) if type_id == "vocal.synth" => {
                     let mut opts = vocal_opts.take().unwrap_or_default();
                     for (rk, rv) in rec.iter() {
-                        if !apply_vocal_synth_kv(&mut opts, rk, rv) {
+                        if !self.vocal_synth_option(&spec, &mut opts, rk, rv)? {
                             self.set_vocal_synth_param(&spec, rk, rv, &mut param_values)?;
                         }
                     }
@@ -6704,6 +6715,25 @@ impl Evaluator {
         }
     }
 
+    /// Reads `key` as a `vocal.synth` option; `false` when it is none.
+    fn vocal_synth_option(
+        &mut self,
+        spec: &DeviceSpec,
+        opts: &mut VocalSynthOptions,
+        key: &str,
+        value: &Value,
+    ) -> Result<bool, String> {
+        match apply_vocal_synth_kv(opts, key, value) {
+            Ok(matched) => Ok(matched),
+            Err(expected) => self.fail(EvalErrorKind::ArgumentType {
+                callee: spec.type_id.clone(),
+                name: key.to_owned(),
+                expected,
+                found: value.type_name(),
+            }),
+        }
+    }
+
     /// Sets a `vocal.synth` parameter from an options record. A key that is
     /// neither a vocal option nor a parameter, or a value of the wrong kind,
     /// is an error.
@@ -6767,7 +6797,7 @@ impl Evaluator {
             {
                 let mut opts = vocal_opts.take().unwrap_or_default();
                 for (rk, rv) in rec.iter() {
-                    if !apply_vocal_synth_kv(&mut opts, rk, rv) {
+                    if !self.vocal_synth_option(spec, &mut opts, rk, rv)? {
                         self.set_vocal_synth_param(spec, rk, rv, param_values)?;
                     }
                 }
@@ -6777,7 +6807,7 @@ impl Evaluator {
                 return Ok(());
             }
             let mut opts = vocal_opts.take().unwrap_or_default();
-            let matched = apply_vocal_synth_kv(&mut opts, k, v);
+            let matched = self.vocal_synth_option(spec, &mut opts, k, v)?;
             if !opts.is_empty() {
                 *vocal_opts = Some(opts);
             }
@@ -9182,6 +9212,7 @@ const VOCAL_SYNTH_OPTIONS: &[&str] = &[
     "cfg",
     "steps",
     "seed",
+    "take",
     "phrase_gap_s",
     "scoop_cents",
     "fall_cents",

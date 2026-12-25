@@ -24,7 +24,8 @@ Supports both `muz2` wire protocols over stdin -> stdout:
            "phones": ["HH", "OW1", "L", "D"],
            "vibrato_rate_hz": 5.4, "vibrato_depth_cents": 32.0, "vibrato_delay_s": 0.24,
            "velocity": 0.85, "lyric": "hold", "slur": false,
-           "scoop_cents": 0.0, "fall_cents": 0.0
+           "scoop_cents": 0.0, "fall_cents": 0.0,
+           "take": 2                              # optional; see "take" below
          }
        ]
      }
@@ -43,6 +44,7 @@ Supports both `muz2` wire protocols over stdin -> stdout:
            "id": "...", "output_path": "...", "track": "vocal", "phrase_index": 0,
            "prompt": "...", "prompt_text": "ah", "prompt_meta": null,
            "control": "score", "cfg": 3.5, "steps": 40, "seed": 42,
+           "take": 2,                  # optional
            "pad_lead_s": 0.30, "pad_tail_s": 0.35, "duration_s": 5.42,
            "options": {"vel_contour_db": 3, "legato_join_ms": 35},
            "notes": [{"start_s": 0.30, "end_s": 0.92, "pitch": 71, "velocity": 0.85,
@@ -52,6 +54,9 @@ Supports both `muz2` wire protocols over stdin -> stdout:
      }
    stdout:
      {"ok": true, "protocol": 3, "rendered": ["..."]}
+
+"take" numbers a repeat of the same words and notes that should be sung anew.
+The worker moves the seed by it, so each take is another performance.
 
 With report_progress, the worker flushes a line after each phrase WAV is ready:
      {"protocol": 3, "phrase_done": "..."}
@@ -172,6 +177,8 @@ VEL_CONTOUR_SPAN = 0.15
 DEFAULT_PSOLA_STRENGTH = 0.88
 DEFAULT_RETRY_P90_CENTS = 28.0
 DEFAULT_MAX_SEED_ATTEMPTS = 3
+# Seed distance between two takes, clear of the phrase and retry offsets.
+TAKE_SEED_STEP = 100_003
 DEFAULT_TAIL_HOLD_S = 0.11
 DEFAULT_TAIL_FADE_S = 0.09
 _RESERVED_CONFIG_KEYS = frozenset({"backends", "default_backend", "default_prompt_dir", "voices"})
@@ -1334,6 +1341,7 @@ def adapt_muz2_request(req: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Tuple[
                 "expr": expr,
             })
 
+        take = next((n["take"] for n in group if n.get("take") is not None), None)
         phrase_entry: Dict[str, Any] = {
             "id": f"{digest}-p{idx}",
             "output_path": phrase_out,
@@ -1345,6 +1353,7 @@ def adapt_muz2_request(req: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Tuple[
             "cfg": cfg_val,
             "steps": steps_val,
             "seed": base_seed + idx,
+            "take": take,
             "pad_lead_s": pad_lead,
             "pad_tail_s": DEFAULT_PAD_TAIL_S,
             "duration_s": duration_s,
@@ -1559,6 +1568,7 @@ def _run_soulx_locked(
             )
             if protocol < 2:
                 base_seed += phrase_index * 7
+            base_seed += int(p.get("take") or 0) * TAKE_SEED_STEP
 
             def _build_target_item(mode: str) -> Dict[str, Any]:
                 if mode == "score":

@@ -66,6 +66,8 @@ pub struct VocalSynthOptions {
     pub cfg: Option<f32>,
     pub steps: Option<u32>,
     pub seed: Option<u64>,
+    /// Which performance of the same words and notes this is.
+    pub take: Option<u32>,
     pub phrase_gap_s: Option<f64>,
     pub scoop_cents: Option<f32>,
     pub fall_cents: Option<f32>,
@@ -83,6 +85,7 @@ impl VocalSynthOptions {
             && self.cfg.is_none()
             && self.steps.is_none()
             && self.seed.is_none()
+            && self.take.is_none()
             && self.phrase_gap_s.is_none()
             && self.scoop_cents.is_none()
             && self.fall_cents.is_none()
@@ -113,6 +116,9 @@ impl VocalSynthOptions {
         }
         if other.seed.is_some() {
             self.seed = other.seed;
+        }
+        if other.take.is_some() {
+            self.take = other.take;
         }
         if other.phrase_gap_s.is_some() {
             self.phrase_gap_s = other.phrase_gap_s;
@@ -4052,8 +4058,17 @@ fn collect_modifier_value(val: Value, clause: &mut WithClause) -> Result<(), Mod
         }
         Value::Record(rec) => {
             for (k, v) in rec.iter() {
-                if !apply_vocal_synth_kv(&mut clause.vocal_opts, k, v) {
-                    return Err(ModifierError::UnknownSynthOption { name: k.clone() });
+                match apply_vocal_synth_kv(&mut clause.vocal_opts, k, v) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(ModifierError::UnknownSynthOption { name: k.clone() });
+                    }
+                    Err(expected) => {
+                        return Err(ModifierError::SynthOptionValue {
+                            name: k.clone(),
+                            expected,
+                        });
+                    }
                 }
             }
         }
@@ -4102,8 +4117,30 @@ fn value_to_cents(v: &Value) -> Option<f32> {
     }
 }
 
-pub(crate) fn apply_vocal_synth_kv(opts: &mut VocalSynthOptions, key: &str, v: &Value) -> bool {
-    match key {
+/// Sets the option `key`. `Ok(false)` when there is no such option, an error naming what
+/// it takes when a `take` value would otherwise be dropped unnoticed.
+pub(crate) fn apply_vocal_synth_kv(
+    opts: &mut VocalSynthOptions,
+    key: &str,
+    v: &Value,
+) -> Result<bool, &'static str> {
+    let known = match key {
+        "take" => {
+            if !matches!(v, Value::Null) {
+                const TAKE: &str = "a non-negative whole number";
+                opts.take = match v {
+                    Value::Num {
+                        value,
+                        dim: DimHint::None,
+                        ..
+                    } if value.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(value) => {
+                        Some(*value as u32)
+                    }
+                    _ => return Err(TAKE),
+                };
+            }
+            true
+        }
         "voice" | "voice_id" => {
             if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 opts.voice = Some(s.to_owned());
@@ -4216,7 +4253,8 @@ pub(crate) fn apply_vocal_synth_kv(opts: &mut VocalSynthOptions, key: &str, v: &
             true
         }
         _ => false,
-    }
+    };
+    Ok(known)
 }
 
 fn part_kind_to_voice_mode(kind: &PartKind) -> VoiceMode {
