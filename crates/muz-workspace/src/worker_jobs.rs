@@ -91,7 +91,6 @@ fn execute_with(
     // (modifiers and vocals included), the piece's tail, exact sections.
     let options = PrepareOptions {
         vocals: VocalPolicy {
-            fresh,
             fallback: VocalFallback::Error,
             ..Default::default()
         },

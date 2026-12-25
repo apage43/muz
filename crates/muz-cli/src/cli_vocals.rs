@@ -24,7 +24,8 @@ pub(crate) struct VocalsCmd {
     /// Select one vocal track, writing <track>.wav instead of <part>.wav
     #[arg(long)]
     track: Option<String>,
-    /// Re-synthesize all vocal phrases instead of reading the vocal cache
+    /// Sing every phrase again through the vocal backend instead of reading the vocal
+    /// cache (`--fresh-vocals` on `mz render`)
     #[arg(long)]
     fresh: bool,
 }

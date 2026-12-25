@@ -594,6 +594,7 @@ pub enum DaemonRequest {
         path: String,
         out_path: Option<String>,
         section: Option<String>,
+        /// Skip stem reads. Cached vocal phrases still play.
         fresh: bool,
         preview: bool,
     },

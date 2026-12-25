@@ -342,6 +342,21 @@ track vocal = vox -> vocal.synth() -> [hp(110Hz)] -> master
         before,
         "unchanged vocals must keep their stems"
     );
+    // `--fresh` renders stems again but leaves the singer alone.
+    let calls = || std::fs::read_to_string(dir.join("calls")).unwrap().len();
+    let render = |fresh, fresh_vocals| {
+        let sung = calls();
+        let args = RenderArgs {
+            out: Some(&dir.join("mix.wav")),
+            fresh,
+            fresh_vocals,
+            ..Default::default()
+        };
+        run_render(&piece, &args).unwrap();
+        calls() - sung
+    };
+    assert_eq!(render(true, false), 0, "`--fresh` called the singer");
+    assert_eq!(render(false, true), 1, "`--fresh-vocals` played the cache");
     sing(0.25);
     run_vocals(&piece, None, true, None).unwrap();
     let selected = dir.join("selected");
@@ -391,7 +406,7 @@ fn fresh_vocals_replace_what_downstream_caches_were_fed() {
     std::fs::write(
         &script,
         format!(
-            "read -r line\nprintf '{{\"ok\":true,\"protocol\":3,\"audio_path\":\"{}/voice.wav\"}}\\n'\n",
+            "read -r line\nprintf x >> '{0}/calls'\nprintf '{{\"ok\":true,\"protocol\":3,\"audio_path\":\"{0}/voice.wav\"}}\\n'\n",
             dir.path().display()
         ),
     )

@@ -54,7 +54,7 @@ mz render ../candidate-b --section chorus#2 -o .muzdesk/auditions/req_B.wav
 ```
 
 - CLI renders read saved source. Staging an edit alone leaves that source untouched. See `mz docs desk` for the four-bar walkthrough.
-- Pass `--fresh` to bypass vocal, native string and plugin stem reads. Section checkpoints remain enabled. Add `--receipt` to record which inputs and caches each candidate used.
+- Pass `--fresh` to bypass native string and plugin stem reads. Cached vocal phrases still play; `--fresh-vocals` sings them again through the vocal backend. Section checkpoints remain enabled. Add `--receipt` to record which inputs and caches each candidate used.
 - **Never** use `--preview` (`RenderHorizon::ApproximateAudition`) when rendering A/B listening candidates: it starts cold one second before the section, re-attacks earlier held notes, and omits earlier reverb/compressor tails.
 
 ### 2. Align Loudness and Section Bounds Before Asking

@@ -31,9 +31,14 @@ pub(crate) struct RenderCmd {
     /// Save hashes, cache decisions and playback details next to the WAV as .receipt.json
     #[arg(long)]
     receipt: bool,
-    /// Bypass vocal and plugin/native stem reads. Exact section checkpoints remain enabled
+    /// Bypass plugin/native stem reads. Cached vocal phrases still play without calling the
+    /// vocal backend, and exact section checkpoints remain enabled
     #[arg(long)]
     fresh: bool,
+    /// Sing every vocal phrase again through the vocal backend instead of reading the
+    /// vocal cache
+    #[arg(long)]
+    fresh_vocals: bool,
     /// Audition `--section` from a cold start one second before it instead of rendering
     /// it exactly: earlier notes are re-attacked and earlier tails are missing
     #[arg(long, requires = "section")]
@@ -61,6 +66,7 @@ pub(crate) fn run(cmd: RenderCmd) -> Result<()> {
         receipt: cmd.receipt,
         section: cmd.section.as_deref(),
         fresh: cmd.fresh,
+        fresh_vocals: cmd.fresh_vocals,
         preview: cmd.preview,
         only: &cmd.only,
         tail: cmd.tail,
@@ -217,8 +223,10 @@ pub struct RenderArgs<'a> {
     pub out: Option<&'a Path>,
     pub receipt: bool,
     pub section: Option<&'a str>,
-    /// Skip vocal and native or plugin stem reads. Checkpoints remain eligible.
+    /// Skip native or plugin stem reads. Vocal phrases and checkpoints remain eligible.
     pub fresh: bool,
+    /// Skip vocal phrase reads, so the vocal backend sings every phrase.
+    pub fresh_vocals: bool,
     /// Audition the section from a cold start instead of rendering it exactly.
     pub preview: bool,
     /// Just the mix of these tracks (all of them when empty).
@@ -390,7 +398,7 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
         std::fs::create_dir_all(parent)?;
     }
     let vocals = VocalPolicy {
-        fresh: args.fresh,
+        fresh: args.fresh_vocals,
         fallback: args.vocals,
         ..Default::default()
     };
@@ -401,6 +409,11 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
     }
     if args.fresh {
         request.overrides.insert("fresh".into(), "true".into());
+    }
+    if args.fresh_vocals {
+        request
+            .overrides
+            .insert("fresh_vocals".into(), "true".into());
     }
     let rate = args.output.sample_rate;
     let (output, piece_name, fallback_parts) = match daemon.as_mut() {
