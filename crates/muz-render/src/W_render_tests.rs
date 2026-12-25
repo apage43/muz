@@ -2,6 +2,7 @@
 
 use super::*;
 use muz_score::{CompiledWorkspace, compile_target};
+use muz_types::SessionTopology;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -561,4 +562,172 @@ mute [wet] during window(6beats, 7beats, ramp = 0beats, floor_db = -160dB)
             }
         }
     }
+}
+
+/// Two bars per section at 120 bpm: a lead and a pad through a bus ducked by
+/// the drums, a shared echo return, an automated send and a kit track.
+const ENSEMBLE: &str = r#"piece ensemble
+meter 4/4
+tempo 120bpm
+form a:2 b:2 c:1
+tail 0.5s
+
+part lead : Poly { score { | c4:q e4:q g4:h | c4:w | c4:h e4:h | g4:w | c4:w | } }
+part pad : Poly { score { | c3:w | e3:w | g3:w | c3:w | c3:w | } }
+part low : Poly { score { | c2:h c2:h | c2:w | c2:h c2:h | c2:w | c2:w | } }
+part beat : Drums { drums { | kick: X . X . | snare: . X . X | * 5 } }
+
+track lead_t = lead -> synth.studio() -> band @ -6dB, sends = { echo: -9dB }
+track pad_t = pad -> synth.studio() -> band @ -9dB, sends = { echo: -6dB }
+track low_t = low -> synth.studio() -> master @ -9dB
+track beat_t = beat -> kit({
+  kick: { source: synth.studio(), midi_note: 36, sends: { echo: -12dB } },
+  snare: { source: synth.studio(), midi_note: 38 }
+}) -> master @ -6dB
+
+bus band = [fx.comp(threshold_db = -30dB, ratio = 6.0, sidechain = beat_t)] -> master @ -2dB
+bus echo = [fx.reverb()] -> master @ -3dB
+
+automate lead_t.send.echo in b: -12dB -> -3dB linear
+automate low_t.gain_db in b: -9dB -> -3dB linear
+"#;
+
+fn ids(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn render_narrowed(
+    source: &CompiledWorkspace,
+    request: &RenderRequest,
+) -> (SessionTopology, RenderOutput) {
+    let mut ws = source.clone();
+    let topology = request.narrow(&mut ws).unwrap();
+    let mut prepared =
+        PreparedRender::prepare(&ws, topology.clone(), &PrepareOptions::default()).unwrap();
+    (topology, prepared.render(request).unwrap())
+}
+
+fn track_ids(topology: &SessionTopology) -> Vec<&str> {
+    topology
+        .tracks
+        .iter()
+        .map(|t| t.track_id.as_str())
+        .collect()
+}
+
+fn bus_ids(topology: &SessionTopology) -> Vec<&str> {
+    let mut ids: Vec<_> = topology.buses.iter().map(|b| b.bus_id.as_str()).collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn a_capture_preview_prepares_only_what_feeds_its_stems_and_changes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = compile(dir.path(), "ensemble.mz", ENSEMBLE);
+    let request = |stems: &[&str], buses: &[&str]| {
+        RenderRequest::section("b", SectionMode::Preview)
+            .stems(Selection::Only(ids(stems)))
+            .buses(Selection::Only(ids(buses)))
+            .stem_cache(StemCaching::Off)
+    };
+    let whole = prepare(&ws)
+        .render(&request(&["lead_t", "beat_t"], &["band"]))
+        .unwrap();
+
+    let stems = request(&["lead_t"], &[]).only(RenderOnly::Captures);
+    let (topology, output) = render_narrowed(&ws, &stems);
+    assert_eq!(track_ids(&topology), ["lead_t"]);
+    assert!(topology.buses.is_empty(), "{:?}", bus_ids(&topology));
+    assert!(peak(&output.stems["lead_t"].0) > 1e-3);
+    assert_eq!(output.stems["lead_t"], whole.stems["lead_t"]);
+
+    // A kit track needs its pads; the bus needs its members and its key.
+    let (topology, output) =
+        render_narrowed(&ws, &request(&["beat_t"], &[]).only(RenderOnly::Captures));
+    assert_eq!(
+        track_ids(&topology),
+        ["beat_t.kick", "beat_t.snare", "beat_t"]
+    );
+    assert_eq!(output.stems["beat_t"], whole.stems["beat_t"]);
+    let (topology, output) =
+        render_narrowed(&ws, &request(&[], &["band"]).only(RenderOnly::Captures));
+    assert!(!track_ids(&topology).contains(&"low_t"));
+    assert_eq!(bus_ids(&topology), ["band"]);
+    assert_eq!(output.buses["band"], whole.buses["band"]);
+}
+
+#[test]
+fn a_mix_of_named_tracks_keeps_their_buses_sends_and_sidechain_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = compile(dir.path(), "ensemble.mz", ENSEMBLE);
+    let of = |names: &[&str], ws: &CompiledWorkspace| {
+        let request = RenderRequest::full()
+            .only(RenderOnly::Tracks(ids(names)))
+            .buses(Selection::All)
+            .stem_cache(StemCaching::Off);
+        render_narrowed(ws, &request)
+    };
+    let (topology, lead) = of(&["lead_t"], &ws);
+    // The drums key the band's compressor; nothing else is prepared.
+    assert_eq!(
+        track_ids(&topology),
+        ["lead_t", "beat_t.kick", "beat_t.snare", "beat_t"]
+    );
+    assert_eq!(bus_ids(&topology), ["band", "echo", "master"]);
+    assert!(
+        topology
+            .automations
+            .iter()
+            .all(|a| { topology.devices.iter().any(|d| d.node_id == a.target_node) })
+    );
+
+    // The same piece with the other sources silent in the mix: the pad and
+    // the bass gone, the drums only feeding the sidechain.
+    let muted = ENSEMBLE
+        .replace("track low_t = low", "track low_t = silent")
+        .replace("track pad_t = pad", "track pad_t = silent")
+        .replace("sends: { echo: -12dB }", "sends: {}")
+        .replace(
+            "}) -> master @ -6dB",
+            "}) -> key @ -6dB\nbus key = [] -> master @ -200dB",
+        )
+        .replace(
+            "track lead_t",
+            "part silent : Poly { score { | r:w | r:w | r:w | r:w | r:w | } }\ntrack lead_t",
+        );
+    let expected = prepare(&compile(dir.path(), "muted.mz", &muted))
+        .render(&RenderRequest::full().stem_cache(StemCaching::Off))
+        .unwrap();
+    let frames = lead.master.0.len().min(expected.master.0.len());
+    let off = (0..frames)
+        .map(|i| (lead.master.0[i] - expected.master.0[i]).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(peak(&lead.master.0) > 1e-3 && peak(&lead.buses["echo"].0) > 1e-4);
+    assert!(off < 1e-5, "differs from the muted mix by {off}");
+
+    // Without the key the lead would not be ducked.
+    let dry = ENSEMBLE.replace(", sidechain = beat_t", "");
+    let (_, dry) = of(&["lead_t"], &compile(dir.path(), "dry.mz", &dry));
+    assert_ne!(dry.master.0, lead.master.0);
+
+    // One pad of a kit plays through the kit's own chain, alone.
+    let (topology, kick) = of(&["beat_t.kick"], &ws);
+    assert_eq!(track_ids(&topology), ["beat_t.kick", "beat_t"]);
+    assert_eq!(bus_ids(&topology), ["echo", "master"]);
+    assert!(peak(&kick.master.0) > 1e-3);
+}
+
+#[test]
+fn narrowing_to_an_unknown_track_names_the_ones_there_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = compile(dir.path(), "ensemble.mz", ENSEMBLE);
+    let error = RenderRequest::full()
+        .only(RenderOnly::Tracks(ids(&["band"])))
+        .narrow(&mut ws)
+        .unwrap_err();
+    assert!(
+        matches!(&error, RenderError::UnknownCapture { kind: "track", name, .. } if name == "band"),
+        "{error}"
+    );
 }

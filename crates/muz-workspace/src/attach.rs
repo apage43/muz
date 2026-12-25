@@ -18,13 +18,13 @@ use crate::{
 };
 use muz_graph::StereoBuffer;
 use muz_proto::{
-    CompileOutcome, DaemonRequest, DaemonResponse, JobCache, JobContext, JobExactness, JobScope,
-    JobSelection, JobVocalFallback, JobWarning, PluginInspection, RenderFailure, RenderJob,
-    RenderedCaptures,
+    CompileOutcome, DaemonRequest, DaemonResponse, JobCache, JobContext, JobExactness, JobOnly,
+    JobScope, JobSelection, JobVocalFallback, JobWarning, PluginInspection, RenderFailure,
+    RenderJob, RenderedCaptures,
 };
 use muz_render::{
-    Checkpoints, Exactness, RenderOutput, RenderRequest, RenderScope, RenderWarning, SectionMode,
-    Selection, StemCaching, VocalFallback, VocalPolicy,
+    Checkpoints, Exactness, RenderOnly, RenderOutput, RenderRequest, RenderScope, RenderWarning,
+    SectionMode, Selection, StemCaching, VocalFallback, VocalPolicy,
 };
 use muz_score::CompiledWorkspace;
 use muz_types::DiagCode;
@@ -571,6 +571,11 @@ pub fn render_job(
         StemCaching::Dir(dir) => job_cache(Some(dir), true),
         StemCaching::Off => job_cache(None, false),
     };
+    let only = match &request.only {
+        RenderOnly::Everything => JobOnly::Everything,
+        RenderOnly::Tracks(ids) => JobOnly::Tracks(ids.iter().cloned().collect()),
+        RenderOnly::Captures => JobOnly::Captures,
+    };
     RenderJob {
         analysis: None,
         path: ws.source.target_path.to_string_lossy().into_owned(),
@@ -584,6 +589,7 @@ pub fn render_job(
             VocalFallback::ForceBuiltin => JobVocalFallback::ForceBuiltin,
         },
         scope,
+        only,
         stems: job_selection(&request.stems),
         buses: job_selection(&request.buses),
         nodes: request.nodes.clone(),
@@ -627,6 +633,11 @@ pub(crate) fn render_request(job: &RenderJob) -> RenderRequest {
             },
             ..RenderRequest::full()
         },
+    };
+    request.only = match &job.only {
+        JobOnly::Everything => RenderOnly::Everything,
+        JobOnly::Tracks(ids) => RenderOnly::Tracks(ids.iter().cloned().collect()),
+        JobOnly::Captures => RenderOnly::Captures,
     };
     request.stems = selection(&job.stems);
     request.buses = selection(&job.buses);

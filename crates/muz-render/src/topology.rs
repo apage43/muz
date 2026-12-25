@@ -6,6 +6,7 @@ use muz_types::{
     AudioEdge, BusBinding, DeviceInstanceSpec, FormSpine, NodeId, SessionTopology, TrackBinding,
     VoiceMode, builtin_device_spec,
 };
+use std::collections::BTreeSet;
 
 /// The compiled topology made renderable. A piece that declares parts but no
 /// tracks plays every part on `synth.studio` into the master bus (the render
@@ -86,6 +87,107 @@ pub fn ensure_renderable_topology(ws: &CompiledWorkspace) -> SessionTopology {
         }
     }
     topo
+}
+
+fn track_nodes(track: &TrackBinding) -> impl Iterator<Item = NodeId> + '_ {
+    track
+        .instrument_node
+        .into_iter()
+        .chain(track.insert_nodes.iter().copied())
+}
+
+fn bus_nodes(bus: &BusBinding) -> impl Iterator<Item = NodeId> + '_ {
+    std::iter::once(bus.node_id).chain(bus.insert_nodes.iter().copied())
+}
+
+/// Adds to `nodes` everything the `(from, to)` links lead to.
+fn spread<I: Iterator<Item = (NodeId, NodeId)>>(
+    nodes: &mut BTreeSet<NodeId>,
+    links: impl Fn() -> I,
+) {
+    loop {
+        let before = nodes.len();
+        for (from, to) in links() {
+            if nodes.contains(&from) {
+                nodes.insert(to);
+            }
+        }
+        if nodes.len() == before {
+            break;
+        }
+    }
+}
+
+/// Reduces `topo` to the mix of `tracks`: those tracks, every bus and send
+/// they reach, the master, and whatever keys a sidechain on that path. A
+/// sidechain source keeps its own inputs but is not heard, unless it is a bus
+/// the tracks pass through, which then holds the selected tracks only.
+pub(crate) fn keep_mix(topo: &mut SessionTopology, tracks: &BTreeSet<String>) {
+    let mut heard: BTreeSet<NodeId> = topo
+        .tracks
+        .iter()
+        .filter(|t| tracks.contains(&t.track_id))
+        .flat_map(track_nodes)
+        .collect();
+    let audio = || topo.edges.iter().filter(|e| !e.is_sidechain);
+    // A kit track is fed by its pads, which are tracks of their own.
+    spread(&mut heard, || audio().map(|e| (e.to, e.from)));
+    let master = topo.buses.iter().filter(|b| b.bus_id == "master");
+    heard.extend(master.flat_map(bus_nodes));
+    spread(&mut heard, || audio().map(|e| (e.from, e.to)));
+    topo.edges
+        .retain(|e| e.is_sidechain || !heard.contains(&e.to) || heard.contains(&e.from));
+    keep_upstream(topo, heard);
+}
+
+/// Reduces `topo` to `needed` and everything that feeds it, sidechains
+/// included, so the outputs of `needed` do not change. Tracks and buses stay
+/// whole.
+pub(crate) fn keep_upstream(topo: &mut SessionTopology, mut needed: BTreeSet<NodeId>) {
+    loop {
+        let before = needed.len();
+        spread(&mut needed, || topo.edges.iter().map(|e| (e.to, e.from)));
+        for track in &topo.tracks {
+            if track_nodes(track).any(|n| needed.contains(&n)) {
+                needed.extend(track_nodes(track));
+            }
+        }
+        for bus in &topo.buses {
+            if bus_nodes(bus).any(|n| needed.contains(&n)) {
+                needed.extend(bus_nodes(bus));
+            }
+        }
+        if needed.len() == before {
+            break;
+        }
+    }
+    topo.devices.retain(|d| needed.contains(&d.node_id));
+    topo.edges
+        .retain(|e| needed.contains(&e.from) && needed.contains(&e.to));
+    topo.tracks
+        .retain(|t| track_nodes(t).any(|n| needed.contains(&n)));
+    topo.buses.retain(|b| needed.contains(&b.node_id));
+    topo.automations.retain(|a| needed.contains(&a.target_node));
+}
+
+/// The nodes whose outputs are the stems of `tracks` and the outputs of
+/// `buses`.
+pub(crate) fn capture_nodes(
+    topo: &SessionTopology,
+    tracks: &[String],
+    buses: &[String],
+) -> BTreeSet<NodeId> {
+    topo.tracks
+        .iter()
+        .filter(|t| tracks.contains(&t.track_id))
+        .filter_map(|t| track_nodes(t).last())
+        .chain(
+            topo.buses
+                .iter()
+                .filter(|b| buses.contains(&b.bus_id))
+                .map(bus_output_node),
+        )
+        .collect()
 }
 
 /// The node whose output is the bus's output: its last insert, or the bus

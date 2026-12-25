@@ -9,8 +9,8 @@ use anyhow::{Context, Result};
 use muz_perform::PerformancePlan;
 use muz_render::{
     AudioFileKind, Checkpoints, DEFAULT_SAMPLE_RATE, Exactness, PluginHosting, PrepareOptions,
-    PreparedRender, RenderError, RenderOutput, RenderRequest, RenderWarning, SampleFormat,
-    SectionMode, VocalFallback, VocalPolicy, ensure_renderable_topology, write_audio_file,
+    PreparedRender, RenderError, RenderOnly, RenderOutput, RenderRequest, RenderWarning,
+    SampleFormat, SectionMode, VocalFallback, VocalPolicy, write_audio_file,
 };
 use muz_types::{DiagCode, DiagnosticSeverity};
 use muz_types::{GateMetric, GateSeverity};
@@ -38,6 +38,10 @@ pub(crate) struct RenderCmd {
     /// it exactly: earlier notes are re-attacked and earlier tails are missing
     #[arg(long, requires = "section")]
     preview: bool,
+    /// Render the mix of these tracks alone (comma-separated or repeated ids), through the
+    /// buses and sends they use. Nothing else is prepared except sidechain sources, unheard
+    #[arg(long, value_delimiter = ',')]
+    only: Vec<String>,
     /// Override export tail duration in seconds (defaults to piece `tail` declaration, or automatic silence detection)
     #[arg(long)]
     tail: Option<f64>,
@@ -58,6 +62,7 @@ pub(crate) fn run(cmd: RenderCmd) -> Result<()> {
         section: cmd.section.as_deref(),
         fresh: cmd.fresh,
         preview: cmd.preview,
+        only: &cmd.only,
         tail: cmd.tail,
         vocals: vocal_fallback(cmd.allow_vocal_fallback),
         checkpoints: Checkpoints::Default,
@@ -216,6 +221,8 @@ pub struct RenderArgs<'a> {
     pub fresh: bool,
     /// Audition the section from a cold start instead of rendering it exactly.
     pub preview: bool,
+    /// Just the mix of these tracks (all of them when empty).
+    pub only: &'a [String],
     /// Tail in seconds, replacing the piece's `tail` declaration.
     pub tail: Option<f64>,
     pub vocals: VocalFallback,
@@ -343,7 +350,24 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
     }
     let mut daemon = cli_daemon::attach_render(&args.daemon, path, "render")?;
     let mut ws = compile_or_report(path)?;
-    let mut topo = ensure_renderable_topology(&ws);
+    let mut request = match args.section {
+        Some(section) => RenderRequest::section(
+            section,
+            if args.preview {
+                SectionMode::Preview
+            } else {
+                SectionMode::Exact
+            },
+        ),
+        None => RenderRequest::full(),
+    }
+    .checkpoints(args.checkpoints.clone())
+    .fresh_stem_cache(args.fresh);
+    if !args.only.is_empty() {
+        request = request.only(RenderOnly::Tracks(args.only.iter().cloned().collect()));
+        request.overrides.insert("only".into(), args.only.join(","));
+    }
+    let mut topo = request.narrow(&mut ws).map_err(render_error)?;
     if let Some(tail) = args.tail {
         if !(tail.is_finite() && tail >= 0.0) {
             return Err(usage(format!(
@@ -371,19 +395,6 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
         ..Default::default()
     };
 
-    let mut request = match args.section {
-        Some(section) => RenderRequest::section(
-            section,
-            if args.preview {
-                SectionMode::Preview
-            } else {
-                SectionMode::Exact
-            },
-        ),
-        None => RenderRequest::full(),
-    }
-    .checkpoints(args.checkpoints.clone())
-    .fresh_stem_cache(args.fresh);
     request.receipt = args.receipt;
     if let Some(tail) = args.tail {
         request.overrides.insert("tail_s".into(), tail.to_string());
@@ -447,6 +458,9 @@ pub fn run_render(path: &Path, args: &RenderArgs<'_>) -> Result<String> {
         left.len() as f64 / f64::from(rate),
         peak
     );
+    if !args.only.is_empty() {
+        message.push_str(&format!("\nonly: {}", args.only.join(", ")));
+    }
     if let Some(scope) = describe_section_render(&output, rate) {
         message.push('\n');
         message.push_str(&scope);

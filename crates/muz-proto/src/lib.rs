@@ -566,7 +566,7 @@ impl Default for ShmTelemetrySnapshot {
 
 /// Version of the `DaemonRequest`/`DaemonResponse` wire protocol spoken over `daemon.sock`.
 /// A client states it in `DaemonRequest::Hello`; a daemon speaking another version refuses.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 6;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 7;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DaemonRequest {
@@ -761,6 +761,16 @@ pub enum JobSelection {
     Only(Vec<String>),
 }
 
+/// Which part of the piece a render job prepares and plays.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobOnly {
+    Everything,
+    /// The mix of these tracks.
+    Tracks(Vec<String>),
+    /// What the job's stems, buses and nodes need.
+    Captures,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobScope {
     Full,
@@ -865,6 +875,7 @@ pub struct RenderJob {
     pub vocal_preview: bool,
     pub vocal_fallback: JobVocalFallback,
     pub scope: JobScope,
+    pub only: JobOnly,
     pub stems: JobSelection,
     pub buses: JobSelection,
     pub nodes: Vec<NodeId>,

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{DaemonServer, SupervisedWorkerPool};
-use muz_render::{PrepareOptions, PreparedRender, ensure_renderable_topology};
+use muz_render::{PrepareOptions, PreparedRender};
 use std::collections::BTreeSet;
 
 const PIECE: &str = r#"piece attach_probe
@@ -63,6 +63,7 @@ fn W_attach_render_request_survives_the_wire() {
             .stems(Selection::Only(BTreeSet::from(["lead_trk".to_owned()])))
             .buses(Selection::All)
             .checkpoints(Checkpoints::Dir(dir.path().join("cp")))
+            .only(RenderOnly::Captures)
             .fresh_stem_cache(true)
             .stem_cache(StemCaching::Off),
         RenderRequest {
@@ -70,6 +71,7 @@ fn W_attach_render_request_survives_the_wire() {
                 frames: 100..2000,
                 mode: SectionMode::Exact,
             },
+            only: RenderOnly::Tracks(BTreeSet::from(["bass_trk".to_owned()])),
             nodes: vec![muz_types::NodeId(3)],
             checkpoints: Checkpoints::Off,
             ..RenderRequest::full()
@@ -277,8 +279,14 @@ fn W_attach_render_job_matches_the_in_process_pipeline() {
                 .stems(Selection::Only(BTreeSet::from(["bass_trk".to_owned()])))
                 .checkpoints(Checkpoints::Dir(dir.path().join("cp"))),
         ),
+        (
+            None,
+            RenderRequest::section("b#1", SectionMode::Preview)
+                .only(RenderOnly::Tracks(BTreeSet::from(["bass_trk".to_owned()]))),
+        ),
     ] {
-        let mut topology = ensure_renderable_topology(&ws);
+        let mut local_ws = ws.clone();
+        let mut topology = request.narrow(&mut local_ws).unwrap();
         if let Some(tail) = tail {
             topology.spine.tail_s = Some(tail);
         }
@@ -287,7 +295,7 @@ fn W_attach_render_job_matches_the_in_process_pipeline() {
             vocals,
             ..Default::default()
         };
-        let local = PreparedRender::prepare(&ws, topology, &options)
+        let local = PreparedRender::prepare(&local_ws, topology, &options)
             .unwrap()
             .render(&request)
             .unwrap();

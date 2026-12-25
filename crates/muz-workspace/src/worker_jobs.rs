@@ -179,7 +179,8 @@ fn execute_with(
 fn render_job(root: &Path, job: &RenderJob) -> Result<DaemonResponse> {
     let root = root.canonicalize()?;
     crate::attach::enter_job_context(&job.context)?;
-    let (_, ws) = crate::CollaborationStore::open(&root)?.compile_snapshot(Path::new(&job.path))?;
+    let (_, mut ws) =
+        crate::CollaborationStore::open(&root)?.compile_snapshot(Path::new(&job.path))?;
     let digest = crate::attach::source_digest(&ws);
     if digest != job.source_digest {
         return Ok(DaemonResponse::Error {
@@ -190,7 +191,11 @@ fn render_job(root: &Path, job: &RenderJob) -> Result<DaemonResponse> {
             ),
         });
     }
-    let mut topology = ensure_renderable_topology(&ws);
+    let request = crate::attach::render_request(job);
+    let mut topology = match request.narrow(&mut ws) {
+        Ok(topology) => topology,
+        Err(error) => return Ok(render_failure(&ws, &error, Vec::new())),
+    };
     if let Some(tail) = job.tail_s {
         topology.spine.tail_s = Some(tail);
     }
@@ -211,7 +216,6 @@ fn render_job(root: &Path, job: &RenderJob) -> Result<DaemonResponse> {
         .map(crate::attach::job_warning)
         .collect();
     let progress = ProgressRegion::open(Path::new(&job.capture_dir), job.sample_rate);
-    let request = crate::attach::render_request(job);
     let monitor = |p| {
         progress.publish(p);
         true

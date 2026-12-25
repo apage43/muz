@@ -3,9 +3,11 @@
 use crate::capture::{Capture, CaptureSink, MemoryCaptures};
 use crate::coverage::SwitchedKeys;
 use crate::error::render_failure;
+use crate::topology::{capture_nodes, keep_mix, keep_upstream};
 use crate::{
-    KeyswitchMiss, PreparedRender, RenderError, RenderWarning, bus_output_node, piece_tail_policy,
-    resolve_section, song_end_frame, total_piece_frames,
+    KeyswitchMiss, PreparedRender, RenderError, RenderWarning, bus_output_node,
+    ensure_renderable_topology, piece_tail_policy, resolve_section, song_end_frame,
+    total_piece_frames,
 };
 use muz_graph::{
     CacheableStemNode, CheckpointStore, GraphError, GraphOutput, RangeRender, RangeRequest,
@@ -14,7 +16,8 @@ use muz_graph::{
 use muz_plugins::stem_cache::DEFAULT_STEM_CACHE_BYTES;
 use muz_plugins::{StemCache, StemKey};
 use muz_proto::CacheDecision;
-use muz_types::NodeId;
+use muz_score::CompiledWorkspace;
+use muz_types::{NodeId, SessionTopology};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,6 +102,19 @@ pub enum Selection {
     Only(BTreeSet<String>),
 }
 
+/// Which part of the piece a render prepares and plays.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RenderOnly {
+    #[default]
+    Everything,
+    /// The mix of these tracks alone, through the buses and sends they use.
+    /// Tracks that key a sidechain on that path play into it unheard.
+    Tracks(BTreeSet<String>),
+    /// What the requested stems and buses need, so those captures are the
+    /// ones the whole piece gives. The master is not meaningful.
+    Captures,
+}
+
 /// Where exact section renders keep their checkpoints.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Checkpoints {
@@ -127,6 +143,8 @@ pub struct RenderRequest {
     pub receipt: bool,
     pub overrides: BTreeMap<String, String>,
     pub scope: RenderScope,
+    /// Applied by [`Self::narrow`], before the render is prepared.
+    pub only: RenderOnly,
     /// Track stems to return, keyed by track id.
     pub stems: Selection,
     /// Bus outputs to return, keyed by bus id.
@@ -145,6 +163,7 @@ impl RenderRequest {
             receipt: false,
             overrides: BTreeMap::new(),
             scope: RenderScope::Full,
+            only: RenderOnly::Everything,
             stems: Selection::None,
             buses: Selection::None,
             nodes: Vec::new(),
@@ -161,6 +180,38 @@ impl RenderRequest {
             },
             ..Self::full()
         }
+    }
+    pub fn only(mut self, only: RenderOnly) -> Self {
+        self.only = only;
+        self
+    }
+    /// The topology to prepare this request with: the renderable one, reduced
+    /// to what [`Self::only`] keeps. Parts that nothing kept plays leave `ws`
+    /// too, so nobody performs them.
+    pub fn narrow(&self, ws: &mut CompiledWorkspace) -> Result<SessionTopology, RenderError> {
+        let mut topo = ensure_renderable_topology(ws);
+        let track_ids = || topo.tracks.iter().map(|t| t.track_id.clone()).collect();
+        match &self.only {
+            RenderOnly::Everything => return Ok(topo),
+            RenderOnly::Tracks(ids) => {
+                select(&Selection::Only(ids.clone()), "track", track_ids())?;
+                keep_mix(&mut topo, ids);
+            }
+            RenderOnly::Captures => {
+                let tracks = select(&self.stems, "track", track_ids())?;
+                let bus_ids = topo.buses.iter().map(|b| b.bus_id.clone()).collect();
+                let buses = select(&self.buses, "bus", bus_ids)?;
+                let mut needed = capture_nodes(&topo, &tracks, &buses);
+                needed.extend(&self.nodes);
+                keep_upstream(&mut topo, needed);
+            }
+        }
+        ws.parts.retain(|id, _| {
+            topo.tracks
+                .iter()
+                .any(|t| t.part_id.as_deref() == Some(id.as_str()))
+        });
+        Ok(topo)
     }
     pub fn stems(mut self, stems: Selection) -> Self {
         self.stems = stems;
@@ -430,15 +481,19 @@ impl PreparedRender {
         // Other misses execute normally, as with caching disabled. An
         // unfrozen opaque node forces exact replay from the beginning.
         admit_misses(&mut missed, MISS_CAPTURE_BYTES);
-        let has_missed_opaque = missed
-            .iter()
-            .any(|(_, _, kind)| *kind == StemCacheKind::Opaque);
+        // A preview starts cold: a plugin without a cached stem plays from
+        // the pre-roll like everything else.
+        let prepass = partial
+            && mode == SectionMode::Exact
+            && missed
+                .iter()
+                .any(|(_, _, kind)| *kind == StemCacheKind::Opaque);
         if request.receipt {
             for (node, _, _) in &missed {
                 if let Some(decision) = decisions.get_mut(node) {
                     decision.action = if !partial {
                         "render"
-                    } else if has_missed_opaque {
+                    } else if prepass {
                         "full_prepass"
                     } else {
                         "render_range"
@@ -448,7 +503,7 @@ impl PreparedRender {
             }
         }
         if partial {
-            if has_missed_opaque {
+            if prepass {
                 let mut captured = miss_buffers(&missed);
                 // Preserve the full render's block boundary at the form end.
                 self.run(
@@ -481,9 +536,9 @@ impl PreparedRender {
                     }
                 }
             } else {
-                // Native `ExactCheckpoint` instruments that miss on a partial render
-                // run normally (via checkpoints or preview pre-roll) instead of
-                // forcing a full-piece pre-render.
+                // What misses on a partial render otherwise runs normally (via
+                // checkpoints or preview pre-roll) instead of forcing a full-piece
+                // pre-render.
                 missed.clear();
             }
         }

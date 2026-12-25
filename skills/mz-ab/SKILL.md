@@ -45,7 +45,7 @@ Exit statuses: `0` when all checks pass (compile warnings alone do not fail), `1
 
 ### 2. Section Delta Comparison Table
 
-When tuning a mix or arrangement change, compare baseline vs candidate on the exact same section (`--section <sec#k>`), never using `--preview`:
+When tuning a mix or arrangement change, compare baseline vs candidate on the exact same section (`--section <sec#k>`), never using `--preview`. To balance a few players by ear first, `mz render <piece_dir> --only gtr_l,gtr_r --section chorus#1 --preview` renders just their mix from a cold start:
 
 ```bash
 # 1. Baseline render & saved acoustic metric baseline

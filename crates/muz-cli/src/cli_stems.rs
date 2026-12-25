@@ -2,14 +2,17 @@
 //! one section, to WAV and/or WavPack files as it renders.
 
 use crate::cli_render::{
-    AudioOutput, OutputFlags, describe_vocal_fallback, emit_clipped, emit_performance_warnings,
-    emit_render_warnings, prepare_render, render_error, vocal_fallback, vocal_fallback_parts,
+    AudioOutput, OutputFlags, describe_section_render, describe_vocal_fallback, emit_clipped,
+    emit_performance_warnings, emit_render_warnings, prepare_render, render_error, vocal_fallback,
+    vocal_fallback_parts,
 };
+use crate::errors::usage;
 use crate::{cli_daemon, compile_or_report};
 use anyhow::{Context, Result};
 use muz_render::{
-    AudioFileKind, Capture, CaptureFiles, Checkpoints, RenderError, RenderOutput, RenderRequest,
-    SampleFormat, SectionMode, Selection, VocalFallback, VocalPolicy, ensure_renderable_topology,
+    AudioFileKind, Capture, CaptureFiles, Checkpoints, RenderError, RenderOnly, RenderOutput,
+    RenderRequest, SampleFormat, SectionMode, Selection, VocalFallback, VocalPolicy,
+    ensure_renderable_topology,
 };
 use muz_types::SessionTopology;
 use std::collections::BTreeSet;
@@ -32,6 +35,10 @@ pub(crate) struct StemsCmd {
     /// Export one section, sample-identical to the same frames of the full render
     #[arg(long)]
     section: Option<String>,
+    /// Audition `--section` from a cold start one second before it, rendering only what the
+    /// exported tracks and buses need: earlier notes are re-attacked and earlier tails are missing
+    #[arg(long, requires = "section")]
+    preview: bool,
     /// File format of each stem
     #[arg(long, value_enum, default_value_t = StemFormat::Both)]
     format: StemFormat,
@@ -51,6 +58,7 @@ pub(crate) fn run(cmd: StemsCmd) -> Result<()> {
         buses: cmd.buses,
         only: &cmd.only,
         section: cmd.section.as_deref(),
+        preview: cmd.preview,
         format: cmd.format,
         vocals: vocal_fallback(cmd.allow_vocal_fallback),
         checkpoints: Checkpoints::Default,
@@ -90,8 +98,11 @@ pub struct StemArgs<'a> {
     pub buses: bool,
     /// Just these tracks and buses.
     pub only: &'a [String],
-    /// Just this section, rendered exactly.
+    /// Just this section, rendered exactly unless `preview` is set.
     pub section: Option<&'a str>,
+    /// Audition the section from a cold start, without the tracks and buses
+    /// the stems do not need.
+    pub preview: bool,
     pub format: StemFormat,
     pub vocals: VocalFallback,
     pub checkpoints: Checkpoints,
@@ -141,12 +152,28 @@ fn stem_selection(topo: &SessionTopology, args: &StemArgs<'_>) -> Result<(Select
 }
 
 pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
+    if args.preview && args.section.is_none() {
+        return Err(usage(
+            "`--preview` auditions one section; name it with `--section`",
+        ));
+    }
     let mut daemon = cli_daemon::attach_render(&args.daemon, path, "stems")?;
-    let ws = compile_or_report(path)?;
-    let plan = muz_perform::PerformancePlan::owned(&ws, ensure_renderable_topology(&ws));
+    let mut ws = compile_or_report(path)?;
+    let (tracks, buses) = stem_selection(&ensure_renderable_topology(&ws), args)?;
+    let request = match (args.section, args.preview) {
+        (Some(section), true) => {
+            RenderRequest::section(section, SectionMode::Preview).only(RenderOnly::Captures)
+        }
+        (Some(section), false) => RenderRequest::section(section, SectionMode::Exact),
+        (None, _) => RenderRequest::full(),
+    }
+    .stems(tracks.clone())
+    .buses(buses.clone())
+    .checkpoints(args.checkpoints.clone());
+    let topo = request.narrow(&mut ws).map_err(render_error)?;
+    let plan = muz_perform::PerformancePlan::owned(&ws, topo);
     let topo = plan.topology();
     emit_performance_warnings(&plan);
-    let (tracks, buses) = stem_selection(topo, args)?;
     let stems_dir = args
         .out_dir
         .map(Path::to_path_buf)
@@ -158,13 +185,6 @@ pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
         fallback: args.vocals,
         ..Default::default()
     };
-    let request = match args.section {
-        Some(section) => RenderRequest::section(section, SectionMode::Exact),
-        None => RenderRequest::full(),
-    }
-    .stems(tracks.clone())
-    .buses(buses.clone())
-    .checkpoints(args.checkpoints.clone());
     let rate = args.output.sample_rate;
     // Each selected track and bus goes to its file(s) as it renders.
     let wav = AudioFileKind::Wav(args.output.format);
@@ -203,11 +223,17 @@ pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
             files.target(capture.clone(), stems_dir.join(format!("{name}.wav")), wav);
         }
     }
-    let (section, fallback_parts, written) = match daemon.as_mut() {
+    // An exact section says so by its scope; a preview says what it lacks.
+    let preview_note = |output: &RenderOutput| {
+        args.preview
+            .then(|| describe_section_render(output, rate))?
+    };
+    let (section, note, fallback_parts, written) = match daemon.as_mut() {
         Some(session) => {
             let (output, warnings) = cli_daemon::render(session, &ws, None, vocals, &request, rate)
                 .map_err(cli_daemon::render_failure)?;
             let parts = vocal_fallback_parts(warnings.iter().map(|w| w.code));
+            let note = preview_note(&output);
             let RenderOutput {
                 section,
                 stems,
@@ -224,7 +250,7 @@ pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
                     .with_context(|| format!("failed writing {capture}"))?;
             }
             let written = sink.finish().context("failed writing stems")?;
-            (section, parts, written)
+            (section, note, parts, written)
         }
         None => {
             let mut prepared = prepare_render(plan, vocals, true, false, rate)?;
@@ -234,7 +260,12 @@ pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
                 .map_err(render_error)?;
             emit_render_warnings(&output.warnings);
             let written = files.finish().context("failed writing stems")?;
-            (output.section, parts, written)
+            (
+                output.section.clone(),
+                preview_note(&output),
+                parts,
+                written,
+            )
         }
     };
     for file in &written {
@@ -264,6 +295,10 @@ pub fn run_stems(path: &Path, args: &StemArgs<'_>) -> Result<String> {
             stems_dir.display()
         )
     };
+    if let Some(note) = note {
+        message.push('\n');
+        message.push_str(&note);
+    }
     if let Some(note) = describe_vocal_fallback(fallback_parts) {
         message.push('\n');
         message.push_str(&note);

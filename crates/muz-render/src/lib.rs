@@ -36,8 +36,8 @@ pub use prepare::{
     PrepareOptions, PreparedRender, VocalFallback, VocalPolicy, synthesize_vocal_part,
 };
 pub use render::{
-    Checkpoints, Exactness, PREVIEW_PRE_ROLL_SECONDS, RenderOutput, RenderProgress, RenderRequest,
-    RenderScope, SectionMode, Selection, StemCaching,
+    Checkpoints, Exactness, PREVIEW_PRE_ROLL_SECONDS, RenderOnly, RenderOutput, RenderProgress,
+    RenderRequest, RenderScope, SectionMode, Selection, StemCaching,
 };
 pub use timeline::{
     DEFAULT_SAMPLE_RATE, RENDER_TAIL_SECONDS, TAIL_SILENCE_PEAK, TAIL_SILENCE_SECONDS,

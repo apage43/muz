@@ -341,3 +341,90 @@ fn stems_export_selected_targets_sections_and_formats() {
     );
     assert!(error.to_string().starts_with("error[E0528]"), "{error}");
 }
+
+const BALANCE: &str = r#"piece balance
+meter 4/4
+tempo 120bpm
+form a:4 b:1 c:1
+tail 0.5s
+
+part one : Poly { score { | c4:w | c4:w | c4:w | c4:w | c4:q e4:q g4:h | c4:w | } }
+part two : Poly { score { | c3:w | c3:w | c3:w | c3:w | e3:h g3:h | c3:w | } }
+part odd : Vocal("tester") { score { | c4:w | c4:w | c4:w | c4:w | c4:w | c4:w | } lyrics "la la la la la la" }
+
+track one_t = one -> synth.studio() -> duo @ -6dB
+track two_t = two -> synth.studio() -> duo @ -6dB
+track odd_t = odd -> vocal.synth(voice = "tester") -> master @ -6dB
+bus duo = [fx.reverb()] -> master @ -3dB
+"#;
+
+/// The unselected singer has no backend here. With `VocalFallback::Error`
+/// preparing it fails, so a render that succeeds never touched it.
+#[test]
+fn named_tracks_preview_and_render_without_preparing_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("vocals.json"),
+        r#"{"default_backend": "gone", "backends": {"gone": {"command": ["/nonexistent/singer"]}}}"#,
+    )
+    .unwrap();
+    let piece = dir.path().join("balance.mz");
+    std::fs::write(&piece, BALANCE).unwrap();
+    let only = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let pair = only(&["one_t", "two_t"]);
+    let stems = |only: &[String], section, preview| {
+        run_stems(
+            &piece,
+            &StemArgs {
+                out_dir: Some(&dir.path().join("stems")),
+                only,
+                section,
+                preview,
+                format: StemFormat::Wav,
+                checkpoints: Checkpoints::Off,
+                ..Default::default()
+            },
+        )
+    };
+    // The exact export still prepares the whole piece.
+    stems(&pair, Some("b"), false).unwrap_err();
+    let message = stems(&pair, Some("b"), true).unwrap();
+    assert!(
+        message.contains("2 WAV stem(s) of section `b#1`"),
+        "{message}"
+    );
+    assert!(message.contains("preview, not exact"), "{message}");
+    assert!(message.contains("cold start at 7.00s"), "{message}");
+    let one = read_wav(&dir.path().join("stems/one_t.wav"));
+    assert_eq!(one.0.len(), 96_000);
+    assert!(peak(&one.0) > 1e-3);
+    let error = stems(&pair, None, true).unwrap_err().to_string();
+    assert!(error.contains("--section"), "{error}");
+
+    let render = |only: &[String], section, preview, name: &str| {
+        let out = dir.path().join(name);
+        run_render(
+            &piece,
+            &RenderArgs {
+                out: Some(&out),
+                only,
+                section,
+                preview,
+                checkpoints: Checkpoints::Off,
+                ..Default::default()
+            },
+        )
+        .map(|message| (message, read_wav(&out)))
+    };
+    render(&[], Some("b"), true, "all.wav").unwrap_err();
+    let (message, both) = render(&pair, Some("b"), true, "both.wav").unwrap();
+    assert!(message.contains("only: one_t, two_t"), "{message}");
+    assert_eq!(both.0.len(), 96_000);
+    assert!(peak(&both.0) > 1e-3);
+    // Without `--preview` the section is exact for this mix.
+    let (_, full) = render(&pair, None, false, "full.wav").unwrap();
+    let (_, exact) = render(&pair, Some("b"), false, "exact.wav").unwrap();
+    assert_eq!(bits(&exact.0), bits(&full.0[384_000..480_000]));
+    let error = render(&only(&["duo"]), None, false, "bus.wav").unwrap_err();
+    assert!(error.to_string().contains("one_t"), "{error}");
+}

@@ -373,6 +373,17 @@ fn receipt_separates_full_plugin_prepass_from_the_requested_interval() {
         events.lock().unwrap().push(p);
         true
     };
+    // A preview starts cold: it does not run the piece to fill the stem cache.
+    let preview = RenderRequest {
+        scope: RenderScope::Span {
+            frames: 48000..72000,
+            mode: SectionMode::Preview,
+        },
+        ..request.clone()
+    };
+    let preview = render.render_monitored(&preview, &watch).unwrap();
+    assert!(events.lock().unwrap().drain(..).all(|p| !p.prepass));
+    assert_eq!(preview.exactness, Exactness::Preview { from_frame: 0 });
     let first = render.render_monitored(&request, &watch).unwrap();
     let mut frames = events.lock().unwrap();
     assert!(
