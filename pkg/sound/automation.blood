@@ -28,6 +28,7 @@ priv struct Curve {
     frame: u64 = 0
     current: f32 = 0.0
     live: bool = false
+    returning: bool = false
     start: u64 = 0
     end: u64 = 0
     from: f64 = 0.0
@@ -105,9 +106,21 @@ priv fn constant(c: Curve) -> bool { c.points.is_empty() && !c.live }
 
 priv fn dial(mut c: Curve, t: Time) -> f64 {
     if c.live && t.frame >= c.start {
-        if t.frame >= c.end { return c.to }
-        return c.from + (c.to - c.from) * (t.frame - c.start).to_f64() / (c.end - c.start).to_f64()
+        // Keep the written ramp advancing under a live override, including
+        // its incremental f32 rounding. On release, blend back into that
+        // moving lane, not a sampled value that would pin it after the glide.
+        let saved = if c.points.is_empty() { c.initial } else { written_value(mut c, t) }
+        let to = if c.returning { saved } else { c.to }
+        if t.frame >= c.end {
+            if c.returning { c.live = false }
+            return to
+        }
+        return c.from + (to - c.from) * (t.frame - c.start).to_f64() / (c.end - c.start).to_f64()
     }
+    written_value(mut c, t)
+}
+
+priv fn written_value(mut c: Curve, t: Time) -> f64 {
     // A live upstream delay increase can put this insert before the last
     // waypoint or back inside a ramp. Re-chase it from the authored values.
     if t.frame < c.frame { c.next = 0; c.frame = 0 }

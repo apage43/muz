@@ -22,7 +22,7 @@ priv struct Hosted {
     bend: f64 = 0.0
 }
 
-priv struct NativeControl { id: u64, last: f64, min: f64, max: f64, stepped: bool, moving: bool }
+priv struct NativeControl { id: u64, last: f64, min: f64, max: f64, stepped: bool, writable: bool, moving: bool }
 
 priv fn plugin_error(d: Device, reason: str) -> roll.Error {
     issue(d.site, "E0374", "Plugin `${d.path}`: $reason")
@@ -92,7 +92,8 @@ priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, transport: host.Tra
         let .Some(slot) = plugs.index(info, knob.id) else { fail plugin_error(d, "unknown or ambiguous parameter `${knob.id}`") }
         let c = info.params[slot]
         let moving = bank.moves.find_index({ row => row.slot == i }).is_some()
-        if moving && (!c.automatable || !c.writable) { fail plugin_error(d, "`${knob.id}` is not automatable") }
+        let writable = c.automatable && c.writable
+        if moving && !writable { fail plugin_error(d, "`${knob.id}` is not automatable") }
         if moving && h.params.find_index({ other => other.id == c.id && other.moving }).is_some() {
             fail plugin_error(d, "multiple automation addresses select `${c.name}`")
         }
@@ -106,7 +107,7 @@ priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, transport: host.Tra
             }
         }
         bank.values[i] = c.value
-        h.params.push(NativeControl { id: c.id, last: c.value, min: c.min, max: c.max, stepped: c.is_stepped, moving })
+        h.params.push(NativeControl { id: c.id, last: c.value, min: c.min, max: c.max, stepped: c.is_stepped, writable, moving })
     }
 }
 
@@ -122,10 +123,14 @@ priv fn launch(mut all: Vec<Hosted>, d: Device, opts: Options, clock: conductor.
     slot
 }
 
+priv fn host_value(c: NativeControl, value: f64) -> f64 {
+    let v = if c.stepped { value.round() } else { value }
+    v.clamp(c.min, c.max)
+}
+
 priv fn queue_param(mut h: Hosted, slot: u64, value: f64, offset: u64) {
     let c = h.params[slot]
-    let v = if c.stepped { value.round() } else { value }
-    v = v.clamp(c.min, c.max)
+    let v = host_value(c, value)
     if v == c.last { return }
     h.events.push(host.Event { kind: 3, offset, id: c.id, value: v })
     h.params[slot].last = v

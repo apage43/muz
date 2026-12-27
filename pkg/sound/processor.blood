@@ -308,14 +308,20 @@ priv fn rack(mut legs: Vec<Leg>, mut wet: Planes, mut stages: Vec<Processor>, p:
     }
 }
 
-priv fn blend(mut proc: Processor, clock: conductor.Clock, mut block: Planes, times: [Time], rate: u64, n: u64, lead: u64) needs { dsp.Math } {
+priv fn blend(mut proc: Processor, mut block: Planes, times: [Time], n: u64, lead: u64) needs { dsp.Math } {
+    let moving = !proc.params.moves.is_empty()
+    let fixed = !moving && proc.mods.is_empty()
+    let mix = if proc.legs.is_empty() { 0.0f32 } else { proc.params.values[0].to_f32().clamp(0.0, 1.0) }
+    let gain = db_gain(proc.params.values[1])
     for i in 0..n {
         let x = Pair { l: block.left[i], r: block.right[i] }
         let y = aligned(mut proc.dry, x)
-        if i >= lead { automate(mut proc.params, clock_at(clock, times, i, proc.offset, rate)) }
-        for mod in proc.mods { proc.params.values[mod.slot] = mod.values[i].to_f64() }
-        let mix = if proc.legs.is_empty() { 0.0f32 } else { proc.params.values[0].to_f32().clamp(0.0, 1.0) }
-        let gain = db_gain(proc.params.values[1])
+        if !fixed {
+            if moving && i >= lead { automate(mut proc.params, Time { frame: behind(times[i].frame, proc.offset) }) }
+            for mod in proc.mods { proc.params.values[mod.slot] = mod.values[i].to_f64() }
+            if !proc.legs.is_empty() { mix = proc.params.values[0].to_f32().clamp(0.0, 1.0) }
+            gain = db_gain(proc.params.values[1])
+        }
         block.left[i] = gain * (y.l + mix * (proc.wet.left[i] - y.l))
         block.right[i] = gain * (y.r + mix * (proc.wet.right[i] - y.r))
     }
@@ -336,7 +342,7 @@ priv fn run_insert(mut stages: Vec<Processor>, slot: u64, p: Plan, clock: conduc
         rack(mut legs, mut wet, mut stages, p, clock, mut kernels, mut hosts, sources, block, times, rate, offset, n, profile)?
         stages[slot].wet = move wet
         stages[slot].legs = move legs
-        blend(mut stages[slot], clock, mut block, times, rate, n, lead)
+        blend(mut stages[slot], mut block, times, n, lead)
     } else if stages[slot].effect.algorithm == .Hosted {
         let h = stages[slot].effect.kernel
         let index = stages[slot].device
@@ -361,7 +367,7 @@ priv fn quiescent(params: Bank, last: u64) -> bool {
     true
 }
 
-priv fn effect_tick(mut s: Effect, d: Device, mut kernels: Vec<patch.State>, params: [f64], frame: fx.Frame, seconds: f64)
+priv fn effect_tick(mut s: Effect, d: Device, mut kernels: Vec<patch.State>, params: [f64], frame: fx.Frame, t: Time)
         -> (f32, f32) needs { patch.Jit } {
     match s.algorithm {
         .Dynamics => fx.dynamics_tick(mut s.dynamics[0], params, frame),
@@ -370,7 +376,7 @@ priv fn effect_tick(mut s: Effect, d: Device, mut kernels: Vec<patch.State>, par
         .Color => fx.color_tick(mut s.color[0], params, frame),
         .Patch => {
             let .Some(program) = d.program else { assert false; return (0.0, 0.0) }
-            let input = patch.Input { left: frame.left.to_f64(), right: frame.right.to_f64(), beats: frame.beats, seconds, bpm: frame.bpm }
+            let input = patch.Input { left: frame.left.to_f64(), right: frame.right.to_f64(), beats: t.beats, seconds: t.seconds, bpm: t.bpm }
             let y = patch.process(program, mut kernels[s.kernel], params, input)
             (y.left.to_f32(), y.right.to_f32())
         }
@@ -383,10 +389,15 @@ priv fn process_span(mut proc: Processor, p: Plan, clock: conductor.Clock, mut k
         if proc.effect.algorithm == .Space && proc.key == std.u64.MAX && proc.mods.is_empty() &&
                 (priming || quiescent(proc.params, behind(times[end - 1].frame, proc.offset))) &&
                 fx.space_skip_silent(proc.effect.space[0], block.left[first..end], block.right[first..end]) { return }
+        // Most inserts need only the latency-aligned frame number. Do not
+        // re-walk the tempo map for every sample of each delayed EQ, etc.
+        let timed = proc.effect.algorithm == .Patch || proc.effect.sync != std.u64.MAX
+        let moving = !priming && !proc.params.moves.is_empty()
         for i in first..end {
-            let t = clock_at(clock, times, i, proc.offset, rate)
+            let t = if timed { clock_at(clock, times, i, proc.offset, rate) }
+                else { Time { frame: behind(times[i].frame, proc.offset) } }
             let x = Pair { l: block.left[i], r: block.right[i] }
-            let frame = fx.Frame { left: x.l, right: x.r, at: t.frame, beats: t.beats, bpm: t.bpm }
+            let frame = fx.Frame { left: x.l, right: x.r, at: t.frame }
             if proc.key != std.u64.MAX {
                 let signal = sources[proc.key].output
                 let key = aligned(mut proc.key_delay, Pair { l: signal.left[i], r: signal.right[i] })
@@ -394,14 +405,14 @@ priv fn process_span(mut proc: Processor, p: Plan, clock: conductor.Clock, mut k
                 frame.key_left = key.l * proc.key_gain
                 frame.key_right = key.r * proc.key_gain
             }
-            if !priming { automate(mut proc.params, t) }
+            if moving { automate(mut proc.params, t) }
             for mod in proc.mods { proc.params.values[mod.slot] = mod.values[i].to_f64() }
             let params = proc.params.values
             if proc.effect.sync != std.u64.MAX {
                 frame.synced = true
                 frame.interval = wire.interval(clock, t.tick, params[proc.effect.sync])
             }
-            let (l, r) = effect_tick(mut proc.effect, p.devices[proc.device], mut kernels, params, frame, t.seconds)
+            let (l, r) = effect_tick(mut proc.effect, p.devices[proc.device], mut kernels, params, frame, t)
             block.left[i] = l
             block.right[i] = r
         }

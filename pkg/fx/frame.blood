@@ -1,7 +1,7 @@
 namespace fx
 
-/// All clocks describe this exact sample. When a processor is beat-bound,
-/// interval is elapsed seconds since the requested beat in the tempo map.
+/// A beat-bound processor receives the exact tempo-map lookback in seconds.
+/// The absolute musical clock belongs to patch code, not native inserts.
 @derive(Copy)
 pub struct Frame {
     left: f32
@@ -10,8 +10,6 @@ pub struct Frame {
     key_right: f32 = 0.0
     keyed: bool = false
     at: u64 = 0
-    beats: f64 = 0.0
-    bpm: f64 = 120.0
     interval: f64 = 0.0
     synced: bool = false
 }

@@ -1,0 +1,111 @@
+namespace sound
+
+// Sample the *next* frame of the old glide, not its destination or the
+// previous block's last sample. A second edit can land anywhere in a glide.
+priv fn retarget_curve(mut c: Curve, t: Time, frames: u64, target: Option<f64>) {
+    let from = dial(mut c, t)
+    c.from = from
+    c.to = target ?? c.initial
+    c.start = t.frame
+    c.end = t.frame + frames
+    c.live = true
+    c.returning = target.is_none()
+}
+
+priv fn retarget_knob(d: Device, slot: u64, mut bank: Bank, mut hosts: [Hosted], worker: u64,
+                      t: Time, frames: u64, target: Option<f64>) -> bool {
+    let stepped = d.knobs[slot].stepped
+    if d.hosted {
+        let param = hosts[worker].params[slot]
+        // As at bind time, never drive one native parameter through two
+        // aliases. Desk's unprobed schema doesn't know the instance flags.
+        if !param.writable || (!param.moving && hosts[worker].params.any({ other => other.id == param.id && other.moving })) {
+            return false
+        }
+        stepped = param.stepped
+        hosts[worker].params[slot].moving = true
+    }
+    let i = bank.moves.find_index({ change => change.slot == slot }) ?? bank.moves.len()
+    if i == bank.moves.len() {
+        // A static knob has no curve yet. For plugins this is the actual
+        // settled value after restoring any preset or editor capture.
+        let initial = bank.values[slot]
+        bank.moves.push(Dial { slot, path: Curve { initial } })
+    }
+    retarget_curve(mut bank.moves[i].path, t, if stepped { 0u64 } else { frames }, target)
+    if d.hosted {
+        let param = hosts[worker].params[slot]
+        bank.moves[i].path.from = host_value(param, bank.moves[i].path.from)
+        bank.moves[i].path.to = host_value(param, bank.moves[i].path.to)
+    }
+    true
+}
+
+priv fn retarget_device(mut c: Channel, clock: conductor.Clock, at: u64, rate: u64,
+                        d: Device, device: u64, slot: u64, target: Option<f64>) -> bool needs { dsp.Math } {
+    if c.cut != std.u64.MAX { return false }
+    if d.instrument {
+        if c.player.kind is .None | .Sung { return false }
+        let t = position(clock, behind(at + c.player.prime, c.player.offset), rate)
+        return retarget_knob(d, slot, mut c.player.bank, mut c.hosts, c.player.plugin, t, rate / 50, target)
+    }
+    let .Some(j) = c.stages.find_index({ x => x.device == device }) else { return false }
+    if c.stages[j].mods.any({ mod => mod.slot == slot }) { return false }
+    let t = position(clock, behind(at + c.stages[j].prime, c.stages[j].offset), rate)
+    let kernel = c.stages[j].effect.kernel
+    retarget_knob(d, slot, mut c.stages[j].params, mut c.hosts, kernel, t, rate / 50, target)
+}
+
+priv fn retarget_one(m: score.Score, p: Plan, mut e: Engine, path: str, target: Option<f64>) -> bool needs { dsp.Math } {
+    let frames = e.rate / 50
+    let dot = std.text.rfind(path, ".") ?? return false
+    let key = path[dot + 1..]
+    if (key is "gain_db" | "pan") && route(p, path[..dot]) is .Some(strip) {
+        // A channel omitted at setup cannot be heard without reselect
+        // requesting a fresh graph, which will receive the entire snapshot.
+        let .Some(j) = e.channels.find_index({ c => c.route == strip }) else { return true }
+        // Even a frozen route has a live, post-cut fader. Do not spend its
+        // glide during pre-ringing before the graph's local origin.
+        let frame = std.num.max(e.prime_end - e.latency, behind(e.at, e.buses[strip].latency))
+        let t = position(m.env.clock, frame, e.rate)
+        e.channels[j].level.fixed = false
+        if key == "pan" { retarget_curve(mut e.channels[j].level.pan, t, frames, target) }
+        else { retarget_curve(mut e.channels[j].level.level, t, frames, target) }
+        return true
+    }
+    for i in 0..p.devices.len() {
+        let d = p.devices[i]
+        // Match the full remaining key: a host parameter name can itself
+        // contain dots, and a rack can have several levels of child inserts.
+        let n = d.path.len()
+        if d.strip == std.u64.MAX || path.len() <= n || !path.starts_with(d.path) || path.byte(n) != '.' { continue }
+        let .Some(slot) = d.knobs.find_index({ k => k.id == path[n + 1..] }) else { continue }
+        if d.knobs[slot].fixed { return false }
+        let .Some(j) = e.channels.find_index({ c => c.route == d.strip }) else { return true }
+        return retarget_device(mut e.channels[j], m.env.clock, e.at, e.rate, d, i, slot, target)
+    }
+    false
+}
+
+/// Between live blocks, merge two path-sorted absolute Desk snapshots. Only
+/// changed paths restart a glide. On false discard the engine and prepare the
+/// new snapshot: earlier edits in the same batch may already have landed.
+pub fn retarget(m: score.Score, p: Plan, mut e: Engine, before: [Change], after: [Change]) -> bool needs { dsp.Math } {
+    let i = 0u64
+    let j = 0u64
+    while i < before.len() || j < after.len() {
+        if j == after.len() || (i < before.len() && std.text.cmp(before[i].path, after[j].path) == .Less) {
+            if !retarget_one(m, p, mut e, before[i].path, .None) { return false }
+            i += 1
+            continue
+        }
+        let edit = after[j]
+        j += 1
+        if i < before.len() && before[i].path == edit.path {
+            i += 1
+            if before[i - 1].value == edit.value { continue }
+        }
+        if !retarget_one(m, p, mut e, edit.path, .Some(edit.value)) { return false }
+    }
+    true
+}

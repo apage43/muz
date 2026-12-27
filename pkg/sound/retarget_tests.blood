@@ -1,0 +1,105 @@
+namespace sound
+
+test "live retarget interrupts a fader glide without restarting pan or a held patch voice" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
+        let m = input_score(r#"form a:1
+tail 0s
+patch steady(amount: Float = 0.5) : Instrument { out stereo(amount, amount) }
+track tone = note(C4, 4beats) -> steady() -> fx.gain() -> master @ 0dB
+"#)?
+        let rig = prepare(mut m, "glide")?
+        let opts = Options { live: true, rate: 8000, block: 80, end: 560 }
+        load(mut m, mut rig, ".", "glide", opts)?
+        let e = begin(m, rig, move opts, [])?
+        defer close(mut e)
+        assert step(m, rig, mut e, [])? == 80 && e.signals[0].pcm[0] == 0.5
+        let first = [Change { path: "tone.gain_db", value: -12.0 }, Change { path: "tone.pan", value: 1.0 }]
+        assert retarget(m, rig, mut e, [], first)
+        assert step(m, rig, mut e, [])? == 80 && e.signals[0].pcm[0] == 0.5
+        let next = [Change { path: "tone.gain.gain_linear", value: 0.5 }, Change { path: "tone.gain.invert", value: 1.0 },
+            Change { path: "tone.gain_db", value: -18.0 }, Change { path: "tone.instrument.amount", value: 0.25 },
+            Change { path: "tone.pan", value: 1.0 }]
+        assert retarget(m, rig, mut e, first, next)
+        // At 10 ms: -6 dB, half right. Polarity steps on this very frame.
+        assert step(m, rig, mut e, [])? == 80
+        assert (e.signals[0].pcm[0] + 0.1252968).abs() < 0.000001
+        assert (e.signals[0].pcm[1] + 0.2505936).abs() < 0.000001
+        // Pan finishes on its original deadline; the other three controls
+        // are halfway to their new targets: -12 dB, 0.375 and 0.75.
+        assert step(m, rig, mut e, [])? == 80 && e.signals[0].pcm[0] == 0.0
+        assert (e.signals[0].pcm[1] + 0.0706468).abs() < 0.000001
+        assert retarget(m, rig, mut e, next, [])
+        assert step(m, rig, mut e, [])? == 80 && e.signals[0].pcm[0] == 0.0
+        assert (e.signals[0].pcm[1] - 0.0157366).abs() < 0.000001
+        assert step(m, rig, mut e, [])? == 80
+        assert (e.signals[0].pcm[1] - 0.0997913).abs() < 0.000001
+        assert step(m, rig, mut e, [])? == 80 && !e.signals[0].pcm.any({ x => x != 0.5 })
+    }
+}
+
+test "a frozen fader and downstream insert glide on their local timeline and rejoin written automation" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
+        let m = input_score(r#"tempo 120bpm
+form a:1
+tail 0s
+track dry = note(C4) -> synth.studio() -> room
+track other = note(E4) -> synth.studio() -> master
+bus room = [fx.gain()] -> master
+bus master = [fx.gain()]
+automate room.pan = curve([[0, 0], [0.25beats, 1]], "linear")
+"#)?
+        let rig = prepare(mut m, "return")?
+        let opts = Options { live: true, rate: 8000, block: 80, end: 720, only: ["room"] }
+        load(mut m, mut rig, ".", "return", opts)?
+        let cuts = [Cut { id: "room", digest: "room", pcm: Vec.filled<f32>(1600, 0.5), latency: 37 }]
+        let reference = begin(m, rig, opts.clone(), cuts)?
+        defer close(mut reference)
+        let e = begin(m, rig, move opts, cuts)?
+        defer close(mut e)
+        assert step(m, rig, mut reference, cuts)? == 0 && step(m, rig, mut e, cuts)? == 0
+        let edits = [Change { path: "master.gain.gain_linear", value: 0.5 },
+            Change { path: "other.pan", value: 1.0 }, Change { path: "room.pan", value: -1.0 }]
+        for turn in 0..8u64 {
+            if turn == 1 { assert retarget(m, rig, mut e, [], edits) }
+            if turn == 3 { assert retarget(m, rig, mut e, edits, []) }
+            assert step(m, rig, mut reference, cuts)? == 80 && step(m, rig, mut e, cuts)? == 80
+            if turn == 1 { assert e.signals[0].pcm[0] == reference.signals[0].pcm[0] }
+            if turn == 2 {
+                assert e.signals[0].pcm[0] == 0.375
+                assert (e.signals[0].pcm[1] - 0.2025).abs() < 0.000001
+            }
+            if turn == 3 { assert e.signals[0].pcm[0] == 0.25 && e.signals[0].pcm[1] == 0.0 }
+            if turn >= 5 { assert e.signals[0].pcm == reference.signals[0].pcm }
+        }
+        // The cut is pre-fader, but its own insert is baked into the audio.
+        assert !retarget(m, rig, mut e, [], [Change { path: "room.gain.invert", value: 1.0 }])
+    }
+}
+
+test "live host events respect the settled domain, native steps and interrupted return to the preset" {
+    provide { dsp.Math, std.sys.Host } {
+        let m = input_score(r#"form a:1
+track lead = note(C4) -> plugin("test", params = {Gain: 0.5, Mode: 0}) -> master
+"#)?
+        let rig = prepare(mut m, "events")?
+        let d = rig.devices[0]
+        let bank = Bank { values: [0.25, 0.0] }
+        let hosts = [Hosted { params: [
+            NativeControl { id: 7, last: 0.25, min: 0.0, max: 0.75, stepped: false, writable: true, moving: false },
+            NativeControl { id: 8, last: 0.0, min: 0.0, max: 1.0, stepped: true, writable: true, moving: false }] }]
+        let at = Time { frame: 100 }
+        assert retarget_knob(d, 0, mut bank, mut hosts, 0, at, 160, .Some(1.0))
+        assert retarget_knob(d, 1, mut bank, mut hosts, 0, at, 160, .Some(0.9))
+        host_automation(mut hosts[0], mut bank, at, 3)
+        host_automation(mut hosts[0], mut bank, Time { frame: 180 }, 83)
+        assert retarget_knob(d, 0, mut bank, mut hosts, 0, Time { frame: 180 }, 160, .None)
+        host_automation(mut hosts[0], mut bank, Time { frame: 180 }, 83)
+        host_automation(mut hosts[0], mut bank, Time { frame: 260 }, 163)
+        host_automation(mut hosts[0], mut bank, Time { frame: 340 }, 243)
+        let events = hosts[0].events
+        assert events.len() == 4 && events[0].id == 8 && events[0].value == 1.0 && events[0].offset == 3
+        assert events[1].id == 7 && events[1].value == 0.5 && events[1].offset == 83
+        assert events[2].id == 7 && events[2].value == 0.375 && events[2].offset == 163
+        assert events[3].id == 7 && events[3].value == 0.25 && events[3].offset == 243
+    }
+}

@@ -104,7 +104,6 @@ priv fn fader(m: score.Score, opts: Options, r: Route) -> Fader needs { dsp.Math
 }
 
 priv fn fade(mut f: Fader, t: Time, x: Pair, priming: bool) -> Pair needs { dsp.Math } {
-    if f.muted { return Pair {} }
     if !priming && !f.fixed {
         f.gain = db_gain(dial(mut f.level, t))
         f.balance = stereo(0.0, dial(mut f.pan, t))

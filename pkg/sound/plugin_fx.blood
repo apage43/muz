@@ -22,7 +22,7 @@ priv fn plug_effect(mut s: PlugFx, d: Device, mut kernels: Vec<patch.State>, val
         let gain = db_gain(values[1])
         return Pair { l: gain * input.l, r: gain * input.r }
     }
-    let frame = fx.Frame { left: input.l, right: input.r, at: t.frame, beats: t.beats, bpm: t.bpm }
+    let frame = fx.Frame { left: input.l, right: input.r, at: t.frame }
     if side is .Some(key) {
         frame.keyed = true
         frame.key_left = key.l
@@ -33,7 +33,7 @@ priv fn plug_effect(mut s: PlugFx, d: Device, mut kernels: Vec<patch.State>, val
         frame.synced = true
         frame.interval = values[s.effect.sync] * 60.0 / t.bpm
     }
-    let (l, r) = effect_tick(mut s.effect, d, mut kernels, values, frame, t.seconds)
+    let (l, r) = effect_tick(mut s.effect, d, mut kernels, values, frame, t)
     Pair { l, r }
 }
 

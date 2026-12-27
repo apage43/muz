@@ -315,8 +315,7 @@ priv fn signal(src: Bus, tap: Tap) -> view Planes from { src } {
     match tap { .Input => src.input, .Insert => src.insert, .Output => src.output }
 }
 
-priv fn sum_inputs(mut dest: Planes, mut feeds: [Link], buses: [Bus], clock: conductor.Clock, times: [Time],
-                   rate: u64, n: u64, elapsed: u64) needs { dsp.Math } {
+priv fn sum_inputs(mut dest: Planes, mut feeds: [Link], buses: [Bus], times: [Time], n: u64, elapsed: u64) needs { dsp.Math } {
     for i in 0..n { dest.left[i] = 0.0; dest.right[i] = 0.0 }
     for input in mut feeds {
         // Gate after alignment so reopening a send never plays stale audio.
@@ -324,9 +323,16 @@ priv fn sum_inputs(mut dest: Planes, mut feeds: [Link], buses: [Bus], clock: con
         let src = signal(buses[input.source], input.tap)
         let lead = input.offset.saturating_sub(elapsed)
         let base = input.gain.base
+        if !input.gain.moving && input.lag.ring.is_empty() {
+            for i in 0..n {
+                dest.left[i] += src.left[i] * base
+                dest.right[i] += src.right[i] * base
+            }
+            continue
+        }
         for i in 0..n {
             let level = if input.gain.moving && i >= lead {
-                edge_level(mut input.gain, clock_at(clock, times, i, input.offset, rate))
+                edge_level(mut input.gain, Time { frame: behind(times[i].frame, input.offset) })
             } else { base }
             let sample = Pair { l: src.left[i] * level, r: src.right[i] * level }
             let step = aligned(mut input.lag, sample)
@@ -358,7 +364,7 @@ priv fn run_channel(m: score.Score, p: Plan, mut c: Channel, buses: [Bus], cuts:
             c.bus.insert.right[i] = if k < audio.len() { audio[k + 1] } else { 0.0 }
         }
     } else {
-        sum_inputs(mut c.bus.insert, mut c.feeds, buses, m.env.clock, times, q.rate, n, elapsed)
+        sum_inputs(mut c.bus.insert, mut c.feeds, buses, times, n, elapsed)
         if !c.bus.input.left.is_empty() { copy_block(mut c.bus.input, c.bus.insert, n) }
         if c.player.kind != .None {
             let start = if q.profile { std.perf.now_ns() } else { 0u64 }
@@ -384,9 +390,26 @@ priv fn run_channel(m: score.Score, p: Plan, mut c: Channel, buses: [Bus], cuts:
     let pre = c.bus.insert
     let latency = c.bus.latency
     let lead = latency.saturating_sub(elapsed)
-    let fixed = c.level.fixed && !c.level.windows
+    if c.level.muted {
+        for i in 0..n { c.bus.output.left[i] = 0.0; c.bus.output.right[i] = 0.0 }
+        return
+    }
+    // Check once per block. Keep both multiplies in authored order: a
+    // combined scalar would change the rounding of non-centred signals.
+    if c.level.fixed && !c.level.windows {
+        let gain = c.level.gain
+        let pan = c.level.balance
+        for i in 0..n {
+            let l = pre.left[i] * gain * pan.l
+            let rgt = pre.right[i] * gain * pan.r
+            if !l.is_finite() || !rgt.is_finite() { fail check_sample(r, behind(times[i].frame, latency)) }
+            c.bus.output.left[i] = l
+            c.bus.output.right[i] = rgt
+        }
+        return
+    }
     for i in 0..n {
-        let t = if fixed || i < lead { times[i] } else { clock_at(m.env.clock, times, i, latency, q.rate) }
+        let t = Time { frame: behind(times[i].frame, latency) }
         let y = fade(mut c.level, t, Pair { l: pre.left[i], r: pre.right[i] }, i < lead)
         if !y.l.is_finite() || !y.r.is_finite() { fail check_sample(r, behind(times[i].frame, latency)) }
         c.bus.output.left[i] = y.l
