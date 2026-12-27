@@ -7,9 +7,9 @@ priv enum PluginExit { None, Leave, Close, Score, Restore }
 priv enum PluginTab { Source, Ports, Controls }
 
 priv struct PluginPanel {
-    editor: session.PluginEditor = session.PluginEditor {}
+    editor: session.PluginEditor = session.plugin_editor()
     confirm: PluginExit = .None
-    poll_at: u64 = 0
+    after_hide: PluginExit = .None
     parent: str = ""
     destination: str = ""
     tab: PluginTab = .Source
@@ -31,29 +31,48 @@ priv enum PluginAction {
 
 priv fn plugin_active(s: Studio) -> bool { s.plugin.editor.active }
 
-priv fn plugin_close(mut s: Studio) needs { host.Worker } {
+priv fn plugin_close(mut s: Studio) needs { host.Worker, output.Linux, patch.Jit } {
     session.editor_close(mut s.plugin.editor)
-    s.plugin = PluginPanel {}
+    session.editor_discard(mut s.live)
+    let editor = move s.plugin.editor
+    s.plugin = PluginPanel { editor }
 }
 
-priv fn plugin_tick(mut s: Studio, now: u64) -> bool needs { host.Worker, output.Linux, patch.Jit } {
-    if !plugin_active(s) || now < s.plugin.poll_at { return false }
-    s.plugin.poll_at = now + 250000000
-    let changed = session.editor_poll(mut s.plugin.editor, mut s.live)
-    if changed { s.plugin.confirm = .None }
-    changed
+priv fn plugin_tick(mut s: Studio, _now: u64, inbox: std.sync.Channel<session.EditorRequest>, outbox: std.sync.Channel<session.EditorResult>)
+        -> bool needs { std.sys.Fs, host.Worker, output.Linux, patch.Jit } {
+    let changed = session.editor_poll(mut s.plugin.editor, mut s.live, inbox, outbox)
+    if !changed { return false }
+    s.plugin.confirm = .None
+    let intent = s.plugin.after_hide
+    if intent != .None && !s.plugin.editor.busy {
+        s.plugin.after_hide = .None
+        if plugin_active(s) && !s.plugin.editor.worker.visible {
+            if intent == .Leave {
+                if plugin_guard(mut s, intent) {
+                    plugin_close(mut s)
+                    s.live.status = "Editor closed · repeat navigation to leave"
+                }
+            } else { plugin_action(mut s, .Exit(intent)) }
+        }
+    }
+    true
 }
 
 // Before accepting a destructive command, drain the last UI notifications.
 // Hide first so a knob cannot change behind a pending discard confirmation.
 priv fn plugin_guard(mut s: Studio, intent: PluginExit) -> bool needs { host.Worker, output.Linux, patch.Jit } {
-    if plugin_active(s) {
-        try { session.editor_hide(mut s.plugin.editor, mut s.live)? } catch { e => {
-            s.live.status = e.message.clone()
-            s.plugin.confirm = .None
+    if plugin_active(s) && s.plugin.editor.descriptor.is_some() {
+        if s.plugin.editor.busy {
+            s.live.status = "Waiting for the plugin host · repeat when ready"
             return false
-        } }
-        if session.editor_poll(mut s.plugin.editor, mut s.live) { s.plugin.confirm = .None }
+        }
+        if s.plugin.editor.worker.visible {
+            s.plugin.confirm = .None
+            try { session.editor_command(mut s.plugin.editor, mut s.live, s.device, .Hide)? }
+                catch { err => { s.live.status = err.message.clone(); return false } }
+            s.plugin.after_hide = intent
+            return false
+        }
     }
     if session.editor_dirty(s.plugin.editor) && s.plugin.confirm != intent {
         s.plugin.confirm = intent
@@ -97,7 +116,7 @@ priv fn plugin_action(mut s: Studio, move action: PluginAction)
     if s.disconnected && (action is .Show | .Exit(.Score) | .Exit(.Restore) | .Write) {
         s.live.status = "Reconnect in Health before using the external editor"; return
     }
-    if !(action is .Exit(_)) { s.plugin.confirm = .None }
+    if !(action is .Exit(_)) { s.plugin.confirm = .None; s.plugin.after_hide = .None }
     match move action {
         .Parent(text) => s.plugin.parent = move text
         .Destination(text) => s.plugin.destination = move text
@@ -107,6 +126,7 @@ priv fn plugin_action(mut s: Studio, move action: PluginAction)
             if intent == .None { s.plugin.confirm = .None; s.live.status = "Session kept"; return }
             if intent == .Leave && s.plugin.confirm != .Leave { return }
             if !plugin_guard(mut s, intent) { return }
+            session.editor_discard(mut s.live)
             session.editor_close(mut s.plugin.editor)
             s.plugin.tab = .Source
             s.plugin.first = 0

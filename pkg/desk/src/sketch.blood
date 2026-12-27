@@ -17,6 +17,7 @@ priv fn sk_history(mut s: Studio, redo: bool) {
         keys_reset_history(mut s.keyboard)
         s.live.status = if redo { "Moved the notes back into Sketch" } else { "Returned the notes to Keys" }
     } else { s.live.status = if redo { "Redid Sketch edit" } else { "Undid Sketch edit" } }
+    if changed && s.pad.cursor.is_some() { sketch.follow(mut s.pad, false) }
 }
 
 priv fn sketch_action(mut s: Studio, action: SketchAction)
@@ -45,19 +46,46 @@ priv fn sketch_action(mut s: Studio, action: SketchAction)
         .Grid => s.pad.grid = sketch.grid(sk_grid_name(s.pad.grid, true))
         .Guide => s.pad.guide = match s.pad.guide { "off" => "scale", "scale" => "chord", _ => "off" }
         .Draw => s.pad.draw = !s.pad.draw
+        .Traverse(forward) => {
+            s.pencil.hover = .None
+            if sketch.traverse(mut s.pad, forward) { reply = sk_listen(s.pad, s.pencil.listen) }
+            else { s.live.status = "No editable notes · arrows place the cursor, I inserts" }
+        }
+        .Insert(free) => {
+            s.pencil.hover = .None
+            reply = sk_insert(mut s.pad, free, s.pencil.listen)
+        }
+        .Nudge { time, pitches, edge, free } => {
+            s.pencil.hover = .None
+            if sketch.nudge(mut s.pad, time, pitches, edge, free) {
+                reply = sk_listen(s.pad, s.pencil.listen)
+            } else if edge { s.live.status = "Select a note with Tab · resize within the passage" }
+            else { s.live.status = "Selection at the edge of the passage or pitch range" }
+        }
         .Clear => {
             if s.pencil.stroke is .Some(_) { sk_cancel(mut s.pad, mut s.pencil) }
-            else { sketch.clear(mut s.pad) }
+            else {
+                s.pencil.hover = .None
+                let c = sketch.position(s.pad)
+                sketch.clear(mut s.pad)
+                s.pad.cursor = .Some(sketch.Cursor { id: 0, ..c })
+                sketch.follow(mut s.pad, false)
+            }
         }
-        .All => sketch.select_all(mut s.pad)
+        .All => {
+            sketch.select_all(mut s.pad)
+            sketch.follow(mut s.pad, false)
+        }
         .Delete => {
             if !sketch.erase(mut s.pad) { s.live.status = "Select editable notes to delete" }
+            else if s.pad.cursor.is_some() { sketch.follow(mut s.pad, false) }
         }
         .Undo => sk_history(mut s, false)
         .Redo => sk_history(mut s, true)
         .Quantize => {
             if s.pad.grid == 0 { s.live.status = "Choose a grid before quantizing" }
             else if !sketch.quantize(mut s.pad) { s.live.status = "Nothing quantized · check selection and scope edges" }
+            else if s.pad.cursor.is_some() { sketch.follow(mut s.pad, false) }
         }
         .Level(delta) => {
             if s.pad.notes.find_index({ n => n.selected }) is .Some(i) {
@@ -67,8 +95,9 @@ priv fn sketch_action(mut s: Studio, action: SketchAction)
         }
         .Listen => s.pencil.listen = !s.pencil.listen
         .Preview => {
-            if s.pad.notes.find_index({ n => n.selected }) is .Some(i) { reply = .Attack(s.pad.notes[i].id) }
-            else { s.live.status = "Select a note or play the piano keys on the left" }
+            if sketch.anchor(s.pad) is .Some(n) { reply = .Attack(n.id) }
+            else if s.pad.cursor is .Some(c) { reply = .Pitch(c.midi) }
+            else { s.live.status = "Tab selects a note · arrows place the cursor" }
         }
         .Mute => sketch_mute(mut s)
         .Boundary => {
@@ -80,7 +109,10 @@ priv fn sketch_action(mut s: Studio, action: SketchAction)
         }
         .Stage => sketch_stage(mut s)
         .Fit => sketch.fit(mut s.pad)
-        .Zoom(inward) => sk_zoom(mut s.pad, view.start + (view.end - view.start) / 2, inward)
+        .Zoom(inward) => {
+            let at = if s.pad.cursor is .Some(c) { c.tick } else { view.start + (view.end - view.start) / 2 }
+            sk_zoom(mut s.pad, at, inward)
+        }
         .Pan { horizontal, pitches } => {
             let step = std.num.max(1u64, (view.end - view.start) / 4).to_i64()
             sk_pan(mut s.pad, view, horizontal * step, pitches)
@@ -88,7 +120,9 @@ priv fn sketch_action(mut s: Studio, action: SketchAction)
     }
     match reply {
         .None => {}
-        .Locked => s.live.status = "Held notes cannot be edited until released"
+        .Locked => s.live.status = if !s.pad.incoming.is_empty() && s.pad.boundary != "clip" {
+            "Held note protected · Alt+B trims incoming notes"
+        } else { "Held notes cannot be edited until released" }
         .Attack(id) => sketch_preview(mut s, id)
         .Pitch(midi) => sketch_pitch(mut s, midi)
     }
@@ -103,10 +137,12 @@ priv fn sketch_keys(mut v: ui.View<Msg>, s: Studio) {
     v.key(.Char('3'), alt, .Sketch(.Scope(2)))
     v.key(.Char('z'), ctrl, .Sketch(.Undo))
     v.key(.Char('z'), ui.Mods { cmd: true, shift: true }, .Sketch(.Redo))
+    v.key(.Char('y'), ctrl, .Sketch(.Redo))
     v.key(.Char('a'), ctrl, .Sketch(.All))
     v.key(.Delete, none, .Sketch(.Delete))
     v.key(.Backspace, none, .Sketch(.Delete))
     v.key(.Enter, ctrl, .Sketch(.Stage))
+    v.key(.Char('b'), alt, .Sketch(.Boundary))
     v.key(.Enter, none, .Sketch(.Preview))
     v.key(.Home, none, .Sketch(.Fit))
     v.key(.PageUp, none, .Sketch(.Pan { horizontal: 0, pitches: 6 }))
@@ -117,6 +153,22 @@ priv fn sketch_keys(mut v: ui.View<Msg>, s: Studio) {
     v.key(.Char('='), none, .Sketch(.Zoom(true)))
     v.key(.Char('+'), ui.Mods { shift: true }, .Sketch(.Zoom(true)))
     if !s.keys.armed {
+        let shift = ui.Mods { shift: true }
+        v.key(.Tab, none, .Sketch(.Traverse(true)))
+        v.key(.Tab, shift, .Sketch(.Traverse(false)))
+        v.key(.Up, shift, .Sketch(.Level(0.05)))
+        v.key(.Down, shift, .Sketch(.Level(-0.05)))
+        for free in [false, true] {
+            let m = ui.Mods { opt: free }
+            let edge = ui.Mods { opt: free, shift: true }
+            v.key(.Char('i'), m, .Sketch(.Insert(free)))
+            v.key(.Left, m, .Sketch(.Nudge { time: -1, pitches: 0, edge: false, free }))
+            v.key(.Right, m, .Sketch(.Nudge { time: 1, pitches: 0, edge: false, free }))
+            v.key(.Up, m, .Sketch(.Nudge { time: 0, pitches: 1, edge: false, free }))
+            v.key(.Down, m, .Sketch(.Nudge { time: 0, pitches: -1, edge: false, free }))
+            v.key(.Left, edge, .Sketch(.Nudge { time: -1, pitches: 0, edge: true, free }))
+            v.key(.Right, edge, .Sketch(.Nudge { time: 1, pitches: 0, edge: true, free }))
+        }
         v.key(.Char('d'), none, .Sketch(.Draw))
         v.key(.Char('g'), none, .Sketch(.Grid))
         v.key(.Char('h'), none, .Sketch(.Guide))
@@ -154,7 +206,8 @@ priv fn sk_tools(mut v: ui.View<Msg>, s: Studio, width: f32) {
         button(mut v, "undo", "Undo", false, .Sketch(.Undo))
         button(mut v, "redo", "Redo", false, .Sketch(.Redo))
         v.space()
-        if width >= 1020.0 { caption(mut v, "wheel", "Wheel  Zoom     Shift + wheel  Pan") }
+        if width >= 1210.0 { caption(mut v, "wheel", "Wheel  Zoom     Shift + wheel  Pan     Ctrl + wheel  Pitch zoom") }
+        if width >= 930.0 { caption(mut v, "history", "Ctrl+A  All     Ctrl+Z / Y  Undo / redo") }
         button(mut v, "out", "−", false, .Sketch(.Zoom(false)))
         button(mut v, "fit", "Fit", false, .Sketch(.Fit))
         button(mut v, "in", "+", false, .Sketch(.Zoom(true)))
@@ -165,12 +218,26 @@ priv fn sk_detail(pad: sketch.Sketch, pencil: Pencil, width: f32) -> str {
     let selected = 0u64
     let held = 0u64
     let velocity = 0u64
+    let duration = 0u64
     for n in pad.notes {
-        if n.selected { selected += 1; velocity = (n.velocity * 100.0).round().to_u64() }
+        if n.selected {
+            selected += 1
+            velocity = (n.velocity * 100.0).round().to_u64()
+            duration = n.end - n.start
+        }
         if n.held { held += 1 }
     }
     let info = if selected == 0 { "${pad.notes.len()} notes" } else { "$selected selected" }
-    if selected == 1 { info.push("  ·  vel $velocity%") }
+    if pencil.hover.is_none() && pad.cursor is .Some(c) {
+        let name = keys.note_name(c.midi)
+        if selected == 0 { info = "Cursor  $name" }
+        else if selected == 1 { info = "$name  ·  vel $velocity%" }
+        else { info.push("  ·  $name") }
+        info.push("  ·  tick ${c.tick}")
+        if selected == 1 { info.push("  ·  length $duration") }
+        let degree = sketch.tint(pad, c.tick, c.midi)
+        if degree > 0 { info.push("  ·  degree $degree") }
+    } else if selected == 1 { info.push("  ·  vel $velocity%") }
     if held > 0 { info.push("  ·  $held held") }
     if pad.outgoing > 0 { info.push("  ·  ${pad.outgoing} beyond scope") }
     if pencil.hover is .Some(point) && point.y >= 0.0 {
@@ -194,7 +261,7 @@ priv fn sketch_view(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) nee
         }
         return
     }
-    let hints = height >= 480.0
+    let hints = height >= 340.0
     let dynamics = if height >= 540.0 { (height * 0.065).min(54.0) } else { 0.0f32 }
     let roll_height = height - 78.0 - 40.0 - dynamics - (if hints { 26.0 } else { 0.0 })
     sk_canvas(mut v, pad, s.pencil, width, roll_height, studio_tick(s), s.live.tracks[s.live.selected].ink)
@@ -219,10 +286,13 @@ priv fn sketch_view(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) nee
     }
     if hints {
         v.row("sketch-hints", ui.Box { h: .Fixed(26.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-            if !s.keys.armed { caption(mut v, "mode", "D  Draw / select") }
-            caption(mut v, "edit", "Shift  Add     Alt  Free     Drag end  Resize     Ruler  Pan")
-            if width >= 930.0 { caption(mut v, "pitch", "Ctrl + wheel  Pitch zoom") }
-            if width >= 1140.0 { v.space(); caption(mut v, "stage", "Ctrl + Enter  Stage and attach") }
+            let notes = if s.keys.armed { "Keys armed · disarm to edit notes" }
+                else if width < 995.0 { "Tab  Notes    Esc  Clear    Arrows  Move    I  Insert    Shift+Left/Right  Resize    Alt  Free" }
+                else { "Tab / Shift+Tab  Notes    Esc  Deselect    Arrows  Cursor / move    I  Insert    Shift+Left/Right  Resize    Alt  Free" }
+            if !s.keys.armed && width >= 1230.0 { notes.push("    Ctrl+Up/Down  Track    Shift+Up/Down  Velocity") }
+            if !s.keys.armed && width >= 1580.0 { notes.push("    D  Draw / select    Shift  Add    Ruler  Pan") }
+            text_block(mut v, "notes", notes, 11.5, DIM, ui.FACE_SEMIBOLD)
+            caption(mut v, "stage", "Ctrl+Enter  Stage")
         }
     }
 }

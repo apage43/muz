@@ -152,6 +152,9 @@ priv enum SketchAction {
     Grid
     Guide
     Draw
+    Traverse { forward: bool }
+    Insert { free: bool }
+    Nudge { time: i64, pitches: i64, edge: bool, free: bool }
     All
     Clear
     Delete
@@ -256,13 +259,22 @@ priv fn sk_area(stroke: SketchStroke) -> sketch.View {
 
 priv fn sk_free(stroke: SketchStroke) -> bool { stroke.from.mods.opt || stroke.to.mods.opt }
 
+priv fn sk_draw_start(pad: sketch.Sketch, at: u64, free: bool) -> u64 {
+    let start = std.num.min(at, pad.scope.end - 1)
+    if pad.grid > 0 && !free && sketch.snap(start, pad.scope.start, pad.grid) >= pad.scope.end {
+        return pad.scope.start + (pad.scope.end - 1 - pad.scope.start) / pad.grid * pad.grid
+    }
+    start
+}
+
+priv fn sk_draw_length(pad: sketch.Sketch) -> u64 {
+    if pad.grid == 0 { roll.PPQ / 4 } else { pad.grid }
+}
+
 priv fn sk_new_note(pad: sketch.Sketch, stroke: SketchStroke) -> sketch.Note {
     let area = sk_area(stroke)
-    let step = if pad.grid == 0 { roll.PPQ / 4 } else { pad.grid }
-    let start = std.num.min(area.start, pad.scope.end - 1)
-    if pad.grid > 0 && !sk_free(stroke) && sketch.snap(start, pad.scope.start, step) >= pad.scope.end {
-        start = pad.scope.start + (pad.scope.end - 1 - pad.scope.start) / step * step
-    }
+    let step = sk_draw_length(pad)
+    let start = sk_draw_start(pad, area.start, sk_free(stroke))
     let end = if sk_moved(stroke) && (stroke.to.x - stroke.from.x).abs() >= 2.0 { area.end } else { start + step }
     sketch.Note { start, end: std.num.min(pad.scope.end, end), midi: sk_midi(stroke.view, stroke.from) }
 }

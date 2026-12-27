@@ -187,12 +187,14 @@ priv fn health_output(mut v: ui.View<Msg>, s: Studio, width: f32) {
         let rate = if t.rate == 0 { "No device report" } else { "${t.rate} Hz  ·  ${t.period} frames  ·  ${t.periods} periods" }
         health_fact(mut v, "rate", "DEVICE", rate, INK)
         let cpu = if t.rate == 0 { "—" } else { "${health_load(t.cpu_ns)}  /  ${health_load(t.peak_ns)}" }
-        health_fact(mut v, "cpu", "CPU  /  PEAK", cpu, if t.peak_ns >= 10000000 { AMBER } else { INK })
-        let dropped = t.missing - t.starved
-        health_fact(mut v, "loss", "UNDERRUNS", "${t.underruns} short  ·  $dropped missing frames", if dropped > 0 { ROSE } else { INK })
+        health_fact(mut v, "cpu", "CPU / 2 s PEAK", cpu, if t.peak_ns >= 10000000 { AMBER } else { INK })
+        if t.sink_missing is .Some(dropped) {
+            health_fact(mut v, "loss", "UNDERRUNS", "${t.underruns} short  ·  $dropped missing frames", if dropped > 0 { ROSE } else { INK })
+        } else {
+            health_fact(mut v, "loss", "UNDERRUNS", if t.rate == 0 { "—" } else { "Unavailable on PulseAudio" }, DIM)
+        }
         if t.starved != 0 {
-            let tenths = t.starved / 4800
-            health_fact(mut v, "held", "REFILLS", "${tenths / 10}.${tenths % 10} s waiting for audio this session", AMBER)
+            health_fact(mut v, "held", "REFILLS", "${t.starved / 48} ms waiting for rendered audio", AMBER)
         }
         let midi = if t.midi_lost { "Lost · reconnect input" } else if t.midi_connected { "Connected" } else { "Off" }
         health_fact(mut v, "midi", "MIDI", "$midi · ${t.unsupported} unsupported", if t.midi_lost { ROSE } else if t.midi_connected { MINT } else { DIM })

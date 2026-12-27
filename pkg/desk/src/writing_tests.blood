@@ -117,6 +117,11 @@ test "broken, source-only and reordered spines cannot consume or misplace a park
         std.sys.write_text("$root/melody.mz", "let motif = note(C4)\n")?
         load_now(mut s, root)
         assert !s.live.playable && !s.live.files.is_empty() && s.keys.captured.is_empty()
+        assert unsaved_work(s) && !request_close(mut s) && s.exit == .Confirm
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        key_in(mut scene, mut s, .Escape)
+        assert s.exit == .Running && unsaved_work(s)
         std.sys.write_text("$root/melody.mz", playable)?
         std.sys.write_text("$root/spine.mz", form.replace("a:1 b:1", "b:1 a:1"))?
         load_now(mut s, root)

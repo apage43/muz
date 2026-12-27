@@ -48,7 +48,7 @@ priv fn plugin_tools(mut v: ui.View<Msg>, s: Studio, wide: bool) {
             plugin_button(mut v, "close", "Close host  X", false, .Exit(.Close))
         }
         let state = if e.failed { "HOST FAILED" } else if !e.active { "NOT LOADED" }
-            else if e.worker.visible { "EDITOR OPEN" } else if e.stopped { "STOPPED" } else { "EDITOR CLOSED" }
+            else if e.busy { "WAITING" } else if e.worker.visible { "EDITOR OPEN" } else if e.stopped { "STOPPED" } else { "EDITOR CLOSED" }
         v.space()
         label(mut v, "state", state, 11.5, if e.failed { ROSE } else if e.active { MINT } else { DIM }, ui.FACE_SEMIBOLD)
     }
@@ -57,7 +57,7 @@ priv fn plugin_tools(mut v: ui.View<Msg>, s: Studio, wide: bool) {
             if e.descriptor is .Some(info) && info.editor {
                 if e.worker.visible {
                     plugin_button(mut v, "hide", "Hide editor  E", true, .Hide)
-                    inspect_line(mut v, "help", "Stop + hide, then Capture to audition editor changes.", 12.5, INK, ui.FACE_MEDIUM)
+                    inspect_line(mut v, "help", "Changes update live playback. Stop + hide to capture a restore point.", 12.5, INK, ui.FACE_MEDIUM)
                 } else {
                     caption(mut v, "parent", "X11 / XWAYLAND")
                     plugin_field(mut v, "xid", "Optional parent XID · blank for floating", s.plugin.parent, false)
@@ -69,7 +69,7 @@ priv fn plugin_tools(mut v: ui.View<Msg>, s: Studio, wide: bool) {
     if preview.captures.get_view(d.path) is .Some(snapshot) {
         v.row("preset", ui.Box { h: .Fixed(40.0), pad, gap: 7.0, align: .Center, style }) { mut v =>
             let suffix = if snapshot.format == "Clap" { ".clap-preset" } else { ".vstpreset" }
-            let mode = if preview.path == d.path { "AUDITION" } else { "CAPTURE" }
+            let mode = if preview.path == d.path && preview.editing.is_none() { "AUDITION" } else { "CAPTURE" }
             let state = if snapshot.written.is_empty() { "not written" } else { "written" }
             label(mut v, "bytes", "$mode   ${snapshot.bytes.len()} B · $state", 12.0, AMBER, ui.FACE_MEDIUM)
             plugin_field(mut v, "path", "New absolute path$suffix", s.plugin.destination, true)
@@ -93,8 +93,11 @@ priv fn plugin_warning(mut v: ui.View<Msg>, s: Studio) {
             let loss = if e.uncertain { "Worker lost · uncaptured changes may be lost. Reload or restore explicitly." }
                 else { "Could not load the host · check the diagnostic, then reload or restore." }
             inspect_line(mut v, "loss", loss, 13.0, ROSE, ui.FACE_MEDIUM)
+        } else if !e.preview_error.is_empty() {
+            inspect_line(mut v, "previewError", "Latest edit not previewed · ${e.preview_error}", 13.0, ROSE, ui.FACE_MEDIUM)
         } else if session.editor_dirty(e) {
-            inspect_line(mut v, "dirty", "Uncaptured edits · stop and hide, then capture. Writing a preset is a separate step.", 13.0, AMBER, ui.FACE_MEDIUM)
+            let mode = if session.updating(s.live) { "Updating mix" } else if e.stopped { "Stopped" } else { "Editor preview" }
+            inspect_line(mut v, "dirty", "$mode · uncaptured edits · T then C to keep in session. Write saves only the last capture.", 12.5, AMBER, ui.FACE_MEDIUM)
         } else if !s.live.plugin_preview.path.is_empty() {
             inspect_line(mut v, "audition", "Live audition only: ${s.live.plugin_preview.path} · captures expire on project change or quit.", 12.5, AMBER, ui.FACE_MEDIUM)
         } else {

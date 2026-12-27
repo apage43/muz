@@ -266,6 +266,9 @@ priv fn sk_canvas<M>(mut v: ui.View<M>, pad: sketch.Sketch, pencil: Pencil, widt
     if pencil.hover is .Some(pt) {
         if pt.y >= 0.0 { pitch = sk_midi(view, pt) }
         if pt.x >= 0.0 { focus = sk_tick(view, pt) }
+    } else if pad.cursor is .Some(c) {
+        pitch = c.midi
+        focus = c.tick
     }
     v.row("sketch-roll", ui.Box.fixed(width, height)) { mut v =>
         v.col("keybed", ui.Box.fixed(SK_KEYS, height)) { mut v =>
@@ -302,6 +305,17 @@ priv fn sk_canvas<M>(mut v: ui.View<M>, pad: sketch.Sketch, pencil: Pencil, widt
                     }
                     if pad.outgoing > 0 && view.end == pad.scope.end {
                         line(mut g, size.w - 1.5, 0.0, size.w - 1.5, size.h, 3.0, ROSE)
+                    }
+                    if pad.cursor is .Some(c) && c.tick >= view.start && c.tick < view.end &&
+                            c.midi >= view.low && c.midi <= view.high {
+                        let x = sk_x(view, size.w, c.tick).clamp(1.5, size.w - 1.5)
+                        let row = sk_row(view, size.h)
+                        let y = (view.high - c.midi).to_f32() * row
+                        let tip = (x + 8.0).min(size.w)
+                        let color = if c.id == 0 { MINT } else { INK }
+                        line(mut g, x, y, x, y + row, 2.5, color)
+                        line(mut g, x, y + 1.0, tip, y + 1.0, 2.0, color)
+                        line(mut g, x, y + row - 1.0, tip, y + row - 1.0, 2.0, color)
                     }
                 }
             }

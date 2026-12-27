@@ -8,6 +8,37 @@ priv enum SketchReply {
     Attack { id: u64 }
 }
 
+priv fn sk_listen(pad: sketch.Sketch, listen: bool) -> SketchReply {
+    if !listen { return .None }
+    if pad.cursor is .Some(c) && c.id != 0 { return .Attack(c.id) }
+    .None
+}
+
+// Keyboard editing addresses written pitches, including the attack behind a
+// performed curve. Test the final snapped cell, not the pre-snap cursor.
+priv fn sk_insert(mut pad: sketch.Sketch, free: bool, listen: bool) -> SketchReply {
+    let c = sketch.position(pad)
+    let at = sk_draw_start(pad, c.tick, free)
+    let start = if free { at } else { sketch.snap(at, pad.scope.start, pad.grid) }
+    let end = std.num.min(pad.scope.end, start.saturating_add(sk_draw_length(pad)))
+    if pad.boundary != "clip" {
+        for n in pad.incoming {
+            if n.midi == c.midi && n.end > start { return .Locked }
+        }
+    }
+    if pad.notes.find_index({ n => n.midi == c.midi && n.end > start && n.start < end }) is .Some(i) {
+        if pad.notes[i].held { return .Locked }
+        // Match a click over an existing note rather than stacking duplicates.
+        let id = pad.notes[i].id
+        sketch.select(mut pad, id, false)
+        sketch.follow(mut pad, false)
+        return sk_listen(pad, listen)
+    }
+    let _ = sketch.draw(mut pad, sketch.Note { start, end, midi: c.midi }, free)
+    sketch.follow(mut pad, false)
+    sk_listen(pad, listen)
+}
+
 priv fn sk_pick(view: sketch.View, notes: [sketch.Note], pencil: Pencil, ink: [session.ContourPoint],
         point: SketchPoint, tick: u64, pitch: u64, incoming: bool) -> Option<u64> {
     for offset in 0..notes.len() {
@@ -39,6 +70,7 @@ priv fn sk_press(mut pad: sketch.Sketch, mut pencil: Pencil, point: SketchPoint,
         pencil.stroke = .Some(stroke)
         return .Pitch(pitch)
     }
+    pad.cursor = .None
     let hit = sk_pick(view, pad.notes, pencil, ink, point, tick, pitch, false)
     let extend = point.mods.shift || point.mods.cmd || point.mods.ctrl
     let .Some(i) = hit else {

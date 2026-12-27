@@ -8,8 +8,8 @@ priv const DESK_PLAIN: f32 = DESK_TOP + DESK_STATUS
 priv const DESK_DETAIL: f32 = DESK_PLAIN + DESK_TRANSPORT + MAP_HEIGHT
 
 priv fn desk_body(s: Studio, height: f32) -> f32 {
-    if !s.live.playable || s.page == .Library { height - DESK_PLAIN }
-    else if s.page == .Arrange { height - DESK_PLAIN - DESK_TRANSPORT }
+    if !s.live.playable { height - DESK_PLAIN }
+    else if s.page is .Arrange | .Library { height - DESK_PLAIN - DESK_TRANSPORT }
     else { height - DESK_DETAIL }
 }
 
@@ -31,10 +31,16 @@ priv fn nav_tab(mut v: ui.View<Msg>, id: str, name: str, shortcut: str, active: 
     v.describe(if active { ui.SELECTED } else { ui.SELECTABLE }, name)
 }
 
+priv fn ctrl_tabs(s: Studio) -> bool {
+    !s.live.playable || (s.page is .Library | .Control | .Patch | .Plugin | .Keys)
+}
+
 priv fn header(mut v: ui.View<Msg>, s: Studio, width: f32) {
     let live = s.live
     let page = s.page
-    let wide = width >= 1030.0
+    let modified = ctrl_tabs(s)
+    let wide = width >= (if modified { 1370.0f32 } else { 1030.0f32 })
+    let prefix = if modified && wide { "Ctrl " } else { "" }
     let dirty = live.unsaved || live.writing.is_some() || s.pad.dirty
     v.row("top", ui.Box { h: .Fixed(DESK_TOP), gap: 3.0, align: .Center, style: surface(mut v, PANEL) }) { mut v =>
         // The compositor may start a move anywhere in this non-interactive
@@ -44,7 +50,7 @@ priv fn header(mut v: ui.View<Msg>, s: Studio, width: f32) {
             brand(mut v)
             if live.playable {
                 let title = if live.piece == "untitled" { std.path.file_name(live.project) ?? "untitled" } else { live.piece.clone() }
-                let room = if wide { width - 895.0 } else { width - 685.0 }
+                let room = if wide { width - if modified { 1110.0 } else { 895.0 } } else { width - 685.0 }
                 chrome_rule(mut v, "split")
                 tl_field(mut v, "piece", title, room, 14.0, INK, ui.FACE_SEMIBOLD)
                 v.describe(ui.READ_ONLY, title)
@@ -60,17 +66,17 @@ priv fn header(mut v: ui.View<Msg>, s: Studio, width: f32) {
             }
         }
         if live.playable {
-            nav_tab(mut v, "arrange", "Arrange", "1", page == .Arrange, wide, .View(.Arrange))
-            nav_tab(mut v, "source", "Source", "2", page == .Source, wide, .View(.Source))
-            nav_tab(mut v, "mix", "Mix", "3", page is .Mix | .Patch | .Plugin | .Control, wide, .View(.Mix))
-            nav_tab(mut v, "review", "Review", "4", page == .Review, wide, .View(.Review))
-            nav_tab(mut v, "sketch", "Sketch", "5", page == .Sketch, wide, .View(.Sketch))
-            nav_tab(mut v, "keys", "Keys", "6", page == .Keys, wide, .View(.Keys))
+            nav_tab(mut v, "arrange", "Arrange", "${prefix}1", page == .Arrange, wide, .View(.Arrange))
+            nav_tab(mut v, "source", "Source", "${prefix}2", page == .Source, wide, .View(.Source))
+            nav_tab(mut v, "mix", "Mix", "${prefix}3", page is .Mix | .Patch | .Plugin | .Control, wide, .View(.Mix))
+            nav_tab(mut v, "review", "Review", "${prefix}4", page == .Review, wide, .View(.Review))
+            nav_tab(mut v, "sketch", "Sketch", "${prefix}5", page == .Sketch, wide, .View(.Sketch))
+            nav_tab(mut v, "keys", "Keys", "${prefix}6", page == .Keys, wide, .View(.Keys))
         } else if !live.files.is_empty() || !live.evidence_path.is_empty() {
             nav_tab(mut v, "source", "Source", "", page == .Source, wide, .View(.Source))
         }
-        nav_tab(mut v, "library", "Library", if live.playable { "7" } else { "" }, page == .Library, wide, .Browse(.Toggle))
-        if live.playable { nav_tab(mut v, "record", "Record", "8", page == .Record, wide, .View(.Record)) }
+        nav_tab(mut v, "library", "Library", if live.playable { "${prefix}7" } else { "" }, page == .Library, wide, .Browse(.Toggle))
+        if live.playable { nav_tab(mut v, "record", "Record", "${prefix}8", page == .Record, wide, .View(.Record)) }
         v.row("document", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets.xy(10.0, 0.0), align: .Center }) { mut v =>
             if dirty { button(mut v, "save", "Save…", true, .Save) }
             else if !live.project.is_empty() { button(mut v, "open", "Reopen", false, .Reopen) }
@@ -200,7 +206,8 @@ priv fn transport(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math }
         let section = live.sections[bar.section]
         let name = section_title(live.clock, bar.section)
         let range = if !looped { "Whole piece" } else if live.loop_start == section.start && live.loop_end == section.end { "Section loop" } else { "Range loop" }
-        let context = if width >= 990.0 { "${mix_abbrev(name, if wide { 26u64 } else { 15u64 })}    ·    $range" } else { mix_abbrev(name, 12) }
+        let context = if width >= 990.0 { "${mix_abbrev(name, if wide { 26u64 } else { 15u64 })}    ·    $range" }
+            else if looped { "$range · ${mix_abbrev(name, 10)}" } else { mix_abbrev(name, 16) }
         let refill = session.refill_progress(live)
         if refill.is_empty() { text_block(mut v, "section", context, 13.0, if looped { BLUE } else { INK }, ui.FACE_SEMIBOLD) }
         else { text_block(mut v, "refill", refill, 13.0, AMBER, ui.FACE_SEMIBOLD) }
@@ -252,6 +259,6 @@ priv fn status_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
         if width > 1070.0 && live.playable && s.page != .Record && !session.auto_preparing(live) { bounce_badge(mut v, live) }
         if live.playable { button(mut v, "choir", if width > 980.0 { "Ctrl 0   Vocals" } else { "Vocals" }, s.page == .Choir, .View(.Choir)) }
         let state = if s.disconnected { "Offline" } else if live.worker_failed { "Recovery" } else { "Health" }
-        button(mut v, "health", "9   $state", s.page == .Health, .View(.Health))
+        button(mut v, "health", if ctrl_tabs(s) { "Ctrl 9   $state" } else { "9   $state" }, s.page == .Health, .View(.Health))
     }
 }

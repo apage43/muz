@@ -3,7 +3,11 @@ namespace desk
 @derive(Copy, Eq)
 priv enum Page { Arrange, Source, Mix, Review, Patch, Sketch, Keys, Library, Record, Control, Health, Plugin, Choir }
 
+@derive(Copy, Eq)
+priv enum ExitChoice { Running, Confirm, Discard }
+
 priv enum Msg {
+    Close { discard: bool }
     Discuss { action: Discuss }
     Health { action: HealthAction }
     Plugin { action: PluginAction }
@@ -47,6 +51,7 @@ priv enum Msg {
 
 priv struct Studio {
     live: session.Desk
+    exit: ExitChoice = .Running
     client: relay.Client = relay.client()
     managed: bool = false
     disconnected: bool = false
@@ -151,6 +156,7 @@ priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
     }
     if s.console.drag.is_some() && !(msg is .Console(.Change { .. })) { approval_abort(mut s); s.console.drag = .None }
     match move msg {
+        .Close(discard) => { s.exit = if discard { .Discard } else { .Running }; return }
         .Reconnect => reconnect(mut s)
         .CancelCheck => session.cancel_comparison(mut s.live)
         .RestartDaemon => {
@@ -353,9 +359,14 @@ priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     v.key(.Char('['), m, section_step(live, -1))
     v.key(.Char(']'), m, section_step(live, 1))
     if s.page == .Source { return }
+    if s.page == .Sketch {
+        v.key(.Up, ctrl, .Act(.Select(tl_neighbor(s, -1))))
+        v.key(.Down, ctrl, .Act(.Select(tl_neighbor(s, 1))))
+        sketch_keys(mut v, s)
+        return
+    }
     v.key(.Up, m, .Act(.Select(tl_neighbor(s, -1))))
     v.key(.Down, m, .Act(.Select(tl_neighbor(s, 1))))
-    if s.page == .Sketch { sketch_keys(mut v, s); return }
     if s.page == .Arrange { timeline_keys(mut v, s) }
     v.key(.Left, m, .Event(-1))
     v.key(.Right, m, .Event(1))

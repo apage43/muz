@@ -182,6 +182,7 @@ priv fn mix_move(d: MixDrag, x: f32, y: f32, fine: bool) -> f64 {
 priv fn mix_gesture(drag: Option<MixDrag>, target: session.ControlPoint, value: f64, saved: f64,
         low: f64, high: f64, e: ui.InputEvent) -> Option<MixAction> {
     if e.kind is .Down { button: .Left, clicks } {
+        if target is .Level(_) && (e.x < 24.0 || e.x > 63.0) { return .None }
         if clicks == 2 { return .Some(.Change { target, value: saved, finish: true }) }
         let pixels = if target is .Level(_) { std.f32.max(180.0, e.rect.h - 16.0) }
             else { std.f32.max(150.0, e.rect.w - 12.0) }

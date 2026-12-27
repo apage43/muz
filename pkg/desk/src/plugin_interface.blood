@@ -63,7 +63,7 @@ priv fn plugin_interface(mut v: ui.View<Msg>, s: Studio, height: f32) {
                         inspect_line(mut v, "access", "$access$step$scope", 12.0, MINT, ui.FACE_MEDIUM)
                     }
                     v.col("domain", ui.Box { w: .Fill, justify: .Center }) { mut v =>
-                        inspect_line(mut v, "value", "At load  ${inspect_number(p.value)}    /    Default  ${inspect_number(p.r#default)}", 12.0, BLUE, ui.FACE_MONO)
+                        inspect_line(mut v, "value", "Host  ${inspect_number(p.value)}    /    Default  ${inspect_number(p.r#default)}", 12.0, BLUE, ui.FACE_MONO)
                         inspect_line(mut v, "bounds", "Range  ${inspect_number(p.min)} … ${inspect_number(p.max)}", 12.0, DIM, ui.FACE_MONO)
                     }
                 }

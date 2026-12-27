@@ -52,6 +52,41 @@ priv fn translate(from: conductor.Clock, to: conductor.Clock, frame: u64) -> u64
     conductor.frame(to, std.num.min(tick, to.end), RATE)
 }
 
+// Match by route identity, never the position of the track in either view.
+// Switches follow compatible arrangements; absolute moves belong to one score.
+priv fn carry_mix(s: Desk, mut next: Desk) fails { Error } {
+    let same = s.project == next.project
+    let index = Map.new<str, u64>()
+    for i in 0..s.strips.len() { index.insert(s.strips[i].id.clone(), i) }
+    for i in 0..next.strips.len() {
+        let .Some(j) = index.lookup(next.strips[i].id) else { continue }
+        let old = s.strips[j]
+        if old.kind != next.strips[i].kind { continue }
+        if j == s.selected && i < next.tracks.len() && !next.staged { next.selected = i }
+        if captured(next, i, true).is_some() { continue }
+        next.strips[i].mute = old.mute
+        next.strips[i].solo = old.solo
+        if same && old.db != old.saved_db && old.db != next.strips[i].saved_db {
+            next.strips[i].db = old.db
+            next.moves.push(sound.Change { path: "${old.id}.gain_db", value: old.db })
+        }
+        if same && old.pan != old.saved_pan && old.pan != next.strips[i].saved_pan {
+            next.strips[i].pan = old.pan
+            next.moves.push(sound.Change { path: "${old.id}.pan", value: old.pan })
+        }
+        if i < next.tracks.len() {
+            next.tracks[i].mute = old.mute
+            next.tracks[i].solo = old.solo
+            next.tracks[i].pan = next.strips[i].pan
+        }
+    }
+    next.moves.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    if !next.staged { next.candidate_db = next.strips[next.selected].db }
+    project_switches(mut next)?
+    next.preview = adjusted(next)
+    next.touched = next.preview
+}
+
 // Build new PCM while the old program still owns the sink. A failed render
 // leaves that program live. A compatible swap never tears down the device.
 pub fn install(mut s: Desk, move next: Desk, compatible: bool) needs { std.sys.Fs, output.Linux, Rendering, relay.Os } fails { Error } {
@@ -74,17 +109,7 @@ priv fn activate(mut s: Desk, move next: Desk, compatible: bool, published: str)
         s = move next
         return
     }
-    for i in 0..next.tracks.len() {
-        for j in 0..s.tracks.len() {
-            if next.tracks[i].name != s.tracks[j].name { continue }
-            next.tracks[i].mute = s.tracks[j].mute
-            next.tracks[i].solo = s.tracks[j].solo
-            next.strips[i].mute = s.tracks[j].mute
-            next.strips[i].solo = s.tracks[j].solo
-            if j == s.selected && !next.staged { next.selected = i; next.candidate_db = next.tracks[i].db }
-            break
-        }
-    }
+    carry_mix(s, mut next)?
     next.section = std.num.min(s.section, next.sections.len() - 1)
     next.playback = s.playback
     if s.playback == .Loop {
@@ -139,7 +164,8 @@ priv fn activate(mut s: Desk, move next: Desk, compatible: bool, published: str)
     // failure. Never tell a caller to restore the old graph or retry a save.
     if s.requested && audio.take() is .Some(a) {
         let installed = s.status.clone()
-        try { submit(mut s, a, .Live, same_length, false)? } catch { e => {
+        let source: MixSource = if s.preview { .Preview } else { .Live }
+        try { submit(mut s, a, source, same_length, false)? } catch { e => {
             stop(mut s)
             s.worker_failed = true
             s.status = "$installed · playback stopped: ${e.message}"

@@ -189,3 +189,93 @@ test "Sketch keeps the middle bend of an unequal three-part tie on one editable 
     let .Attack(id) = sk_press(mut pad, mut pencil, middle, .Left, lane.ink) else { assert false; return }
     assert id == pad.notes[0].id
 }
+
+test "keyboard insertion honors snapped incoming holds, live holds and the final partial cell" {
+    let pad = sketch.open(sketch.Scope { part: "reed", start: roll.PPQ, end: 2 * roll.PPQ + 50000 }, [
+        sketch.Note { start: 0, end: roll.PPQ + 30000, midi: 60 },
+        sketch.Note { start: roll.PPQ, end: 2 * roll.PPQ, midi: 61, held: true }
+    ])
+    pad.grid = sketch.grid("1/8T")
+    pad.cursor = .Some(sketch.Cursor { tick: roll.PPQ + 50000, midi: 60 })
+    assert sk_insert(mut pad, false, true) is .Locked && !pad.dirty
+    pad.boundary = "clip"
+    assert sk_insert(mut pad, false, true) is .Attack(_)
+    assert pad.notes[1].start == roll.PPQ && pad.notes[1].end == roll.PPQ + 320000
+    assert sk_insert(mut pad, false, true) is .Attack(_) && pad.notes.len() == 2
+    sketch.clear(mut pad)
+    assert sketch.nudge(mut pad, 0, 1, false, false)
+    assert sk_insert(mut pad, false, true) is .Locked && !pad.notes[0].selected
+    pad.cursor = .Some(sketch.Cursor { tick: 2 * roll.PPQ + 20000, midi: 64 })
+    let _ = sk_insert(mut pad, false, false)
+    assert pad.notes[2].start == 2 * roll.PPQ && pad.notes[2].end == pad.scope.end
+    assert sketch.undo(mut pad)
+    pad.cursor = .Some(sketch.Cursor { tick: 2 * roll.PPQ + 20000, midi: 64 })
+    let _ = sk_insert(mut pad, true, false)
+    assert pad.notes[2].start == 2 * roll.PPQ + 20000 && pad.notes[2].end == pad.scope.end
+}
+
+priv fn sk_modified(mut scene: ui.Scene<Msg>, mut s: Studio, key: ui.KeyIn, mods: ui.Mods)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+    scene.input_with(mut s, .Key { key, mods }, studio_draw, enqueue)
+    dispatch(mut s)
+    scene.invalidate()
+    draw_fake(mut scene, s)
+}
+
+test "compact Sketch keyboard edits, failed staging and project switches keep the same draft and undo history" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-roll-keys")?
+        defer dir.close_quiet()
+        let first = dir.join("first.mz")?
+        let other = dir.join("other.mz")?
+        let source = catalog.new_piece(1, 4, 4, 120, "lead")?
+        std.sys.write_text(first, "$source\npart second in main : Poly { score { | r:w | } }\ntrack second_track = second -> synth.studio() -> master\n")?
+        std.sys.write_text(other, source)?
+        let s = studio(session.open(first), false)
+        defer relay.close(mut s.client)
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        key_in(mut scene, mut s, .Char('5'))
+        s.pencil.listen = false
+        let ctrl = ui.Mods { cmd: true }
+        let shift = ui.Mods { shift: true }
+        key_in(mut scene, mut s, .Char('i'))
+        key_in(mut scene, mut s, .Right)
+        key_in(mut scene, mut s, .Down)
+        assert s.live.selected == 0 && s.pad.notes[0].midi == 59 && s.pad.notes[0].start == 240000
+        sk_modified(mut scene, mut s, .Right, shift)
+        sk_modified(mut scene, mut s, .Right, ui.Mods { opt: true })
+        assert s.pad.notes[0].start == 250000 && s.pad.notes[0].end == 730000
+        key_in(mut scene, mut s, .Escape)
+        key_in(mut scene, mut s, .Up)
+        key_in(mut scene, mut s, .Char('i'))
+        assert s.pad.notes[1].start == 240000 && s.pad.notes[1].midi == 60
+        key_in(mut scene, mut s, .Tab)
+        assert s.pad.notes[0].selected && !s.pad.notes[1].selected
+        sk_modified(mut scene, mut s, .Tab, shift)
+        assert s.pad.notes[1].selected && !s.pad.notes[0].selected
+        sk_modified(mut scene, mut s, .Enter, ctrl)
+        assert s.page == .Sketch && s.live.status.contains("draft retained") && s.pad.dirty
+        let cursor = s.pad.cursor
+        load_now(mut s, other)
+        assert s.live.project == other && s.pad.notes.is_empty() && !s.pad.dirty && s.pad.cursor.is_none()
+        load_now(mut s, first)
+        assert s.live.project == first && s.pad.cursor == cursor && s.pad.dirty
+        scene.invalidate()
+        draw_fake(mut scene, s)
+        key_in(mut scene, mut s, .Char('5'))
+        key_in(mut scene, mut s, .Delete)
+        assert s.pad.notes.len() == 1 && s.pad.notes[0].midi == 59
+        sk_modified(mut scene, mut s, .Char('z'), ctrl)
+        assert s.pad.notes.len() == 2 && s.pad.notes[1].selected
+        sk_modified(mut scene, mut s, .Char('z'), ui.Mods { cmd: true, shift: true })
+        assert s.pad.notes.len() == 1
+        sk_modified(mut scene, mut s, .Char('z'), ctrl)
+        sk_modified(mut scene, mut s, .Char('a'), ctrl)
+        assert s.pad.notes[0].selected && s.pad.notes[1].selected && geometry_ok(scene)
+        let hints = ui.key("desk").child("body").child("sketch-hints")
+        let .Some(notes) = scene.rect_of(hints.child("notes")) else { assert false; return }
+        let .Some(stage) = scene.rect_of(hints.child("stage")) else { assert false; return }
+        assert notes.x + notes.w <= stage.x && stage.x + stage.w <= 800.0 && stage.y + stage.h <= 560.0
+    }
+}

@@ -30,7 +30,7 @@ priv fn review(mut v: ui.View<Msg>, s: Studio) {
                 }
             }
             if live.staged {
-                caption(mut v, "range", "Listening loop   ·   ${section_title(live.clock, live.section)}   ·   Matched RMS")
+                caption(mut v, "range", "Listening loop   ·   ${section_title(live.clock, live.section)}   ·   Matched LUFS")
                 let a = if live.heard is .Saved | .Both { "played" } else { "not played" }
                 let b = if live.heard is .Staged | .Both { "played" } else { "not played" }
                 v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
@@ -50,17 +50,60 @@ priv fn review(mut v: ui.View<Msg>, s: Studio) {
     }
 }
 
+priv fn unsaved_work(s: Studio) -> bool {
+    if s.live.unsaved || s.pad.dirty || s.pinned.len() != 0 || !s.keys.captured.is_empty() ||
+            s.live.writing.is_some() || !s.annotation.is_empty() || s.pencil.stroke.is_some() { return true }
+    for versions in s.benches.values_view() {
+        for b in versions.values_view() {
+            if !b.blank.is_empty() || b.buffers.len() != 0 || b.staged.is_some() || !b.keys.captured.is_empty() || !b.note.is_empty() { return true }
+        }
+    }
+    false
+}
+
+priv fn request_close(mut s: Studio) -> bool needs { output.Linux, relay.Os, session.Rendering } {
+    if s.exit == .Confirm { return false }
+    disarm(mut s)
+    if !unsaved_work(s) { return plugin_leave(mut s) }
+    s.exit = .Confirm
+    false
+}
+
+// Use a separate input tree so no pointer, accelerator or focused text field
+// behind the confirmation can edit a score. Enter is deliberately non-destructive.
+priv fn close_view(mut v: ui.View<Msg>) {
+    v.key(.Escape, ui.Mods {}, .Close(false))
+    v.key(.Enter, ui.Mods {}, .Close(false))
+    v.col("desk", ui.Box { h: .Fill, style: surface(mut v, BASE) }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(DESK_TOP), style: surface(mut v, PANEL) }) { mut v =>
+            v.row("titlebar", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v => brand(mut v) }
+        }
+        v.col("confirm", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed(530.0), h: .Hug, gap: 14.0, pad: ui.Insets.all(24.0), style: surface(mut v, PANEL) }) { mut v =>
+                label(mut v, "title", "Close with unsaved work?", 20.0, INK, ui.FACE_SEMIBOLD)
+                text_block(mut v, "message", "Closing discards unsaved scores, sketches and key captures, including drafts in other open pieces. Saved files stay unchanged.", 14.0, DIM, ui.FACE_REGULAR)
+                v.row("choices", ui.Box { h: .Fixed(34.0), gap: 10.0, align: .Center }) { mut v =>
+                    button(mut v, "keep", "Esc   Keep editing", true, .Close(false))
+                    v.space()
+                    button(mut v, "discard", "Discard and close", false, .Close(true))
+                }
+            }
+        }
+    }
+}
+
 priv fn studio_draw(s: Studio, mut v: ui.View<Msg>) needs { dsp.Math } {
+    if s.exit != .Running { close_view(mut v); return }
     let width = v.width()
     let live = s.live
-    let transport_visible = live.playable && s.page != .Library
+    let transport_visible = live.playable
     let body = desk_body(s, v.height())
     v.col("desk", ui.Box { h: .Fill, style: surface(mut v, BASE) }) { mut v =>
         studio_keys(mut v, s)
         header(mut v, s, width)
         if transport_visible {
             transport(mut v, s, width)
-            if s.page != .Arrange { song_map(mut v, s, Camera { span: tl_total(s) }, width) }
+            if !(s.page is .Arrange | .Library) { song_map(mut v, s, Camera { span: tl_total(s) }, width) }
         }
         v.col("body", ui.Box { h: .Fill }) { mut v =>
             match s.page {

@@ -78,6 +78,12 @@ test "mix cost order follows measured instance IDs and never passes frozen or hi
 test "mix relative drag has no click jump, fine motion, final release, cancellation and per-control reset" {
     let e = ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: 70.0, y: 90.0,
         rect: ui.Rect { x: 17.0, y: 120.0, w: 96.0, h: 256.0 }, mods: ui.Mods {}, time_ns: 0 }
+    assert mix_gesture(.None, .Level(2), -10.0, -6.0, -96.0, 24.0, e).is_none()
+    e.kind = .Down { button: .Left, clicks: 2 }
+    e.x = 84.0
+    assert mix_gesture(.None, .Level(2), -10.0, -6.0, -96.0, 24.0, e).is_none()
+    e.x = 43.0
+    e.kind = .Down { button: .Left, clicks: 1 }
     let .Some(.Begin(d)) = mix_gesture(.None, .Level(2), -10.0, -6.0, -96.0, 24.0, e) else { assert false; return }
     e.kind = .Move
     assert mix_gesture(.Some(d), .Level(2), -10.0, -6.0, -96.0, 24.0, e).is_none()
