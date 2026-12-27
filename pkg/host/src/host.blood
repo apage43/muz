@@ -103,7 +103,7 @@ priv fn request(mut s: Session, words: [u64], clock: Transport, path: str, key: 
         if r.error != 0 { s.error = move text; return false }
         s.info = move text
     }
-    if words[0] == 5 {
+    if words[0] == 5 || words[0] == 16 {
         s.state = Vec.filled<u8>(r.state, 0)
         let got = Worker.read(s.channel, mut s.state)
         if got != 0 { s.state = []; return fault(mut s, got) }
@@ -190,6 +190,8 @@ pub fn open(mut s: Session, path: str, class_id: str, state: [u8], rate: u64, of
 pub fn set(mut s: Session, key: str, value: f64) -> bool needs { Worker } { command(mut s, 3, key, value, [], 0) }
 pub fn load(mut s: Session, state: [u8]) -> bool needs { Worker } { command(mut s, 4, "", 0.0, state, 0) }
 pub fn capture(mut s: Session) -> bool needs { Worker } { command(mut s, 5, "", 0.0, [], 0) }
+/// Fetch a changed editor state, without acknowledging a session capture.
+pub fn preview(mut s: Session) -> bool needs { Worker } { command(mut s, 16, "", 0.0, [], 0) }
 pub fn stop(mut s: Session) -> bool needs { Worker } { command(mut s, 7, "", 0.0, [], 0) }
 pub fn restart(mut s: Session) -> bool needs { Worker } { command(mut s, 8, "", 0.0, [], 0) }
 pub fn editor(mut s: Session, parent: u64) -> bool needs { Worker } { command(mut s, 9, "", 0.0, [], parent) }

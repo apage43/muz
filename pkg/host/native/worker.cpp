@@ -411,6 +411,16 @@ int main() {
                         p.stop(); p.load(data); p.activate(); p.refresh(); p.dirty = false;
                         text = p.info();
                         break;
+                    case Preview:
+                        // Deliver at most one snapshot per batch of UI edits. It
+                        // never acknowledges a save or clears the dirty flag.
+                        if (p.dirty && p.preview_pending.exchange(false)) {
+                            result = p.capture();
+                            require(!result.empty() && result.size() <= MAX_STATE, "No usable live plugin state");
+                            p.refresh();
+                            text = p.info();
+                        }
+                        break;
                     case Capture:
                         result = p.capture();
                         require(result.size() <= MAX_STATE, "Plugin state too large");

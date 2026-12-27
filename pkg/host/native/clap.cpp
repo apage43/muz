@@ -39,10 +39,14 @@ class Clap final : public Plugin {
             [](Host h) { return self(h).owner == std::this_thread::get_id(); },
             [](Host h) { return self(h).owner == std::this_thread::get_id() && self(h).audio.load(); }};
         static const clap_host_params_t params{
-            [](Host h, uint32_t) { self(h).rescan = true; },
+            [](Host h, uint32_t flags) {
+                auto &p = self(h);
+                if (p.visible && (flags & (CLAP_PARAM_RESCAN_VALUES | CLAP_PARAM_RESCAN_ALL))) p.edited();
+                p.rescan = true;
+            },
             [](Host h, clap_id, uint32_t) { self(h).rescan = true; },
             [](Host h) { self(h).flush = true; }};
-        static const clap_host_state_t state{[](Host h) { self(h).dirty = true; }};
+        static const clap_host_state_t state{[](Host h) { self(h).edited(); }};
         static const clap_host_latency_t latency{[](Host h) { self(h).timing = true; }};
         static const clap_host_tail_t tail{[](Host h) { self(h).timing = true; }};
         static const clap_host_timer_support_t timers{
@@ -94,7 +98,7 @@ class Clap final : public Plugin {
             if (e->type == CLAP_EVENT_NOTE_END) return true;
             if (e->type == CLAP_EVENT_PARAM_VALUE || e->type == CLAP_EVENT_PARAM_GESTURE_END ||
                 e->type == CLAP_EVENT_PARAM_GESTURE_BEGIN) {
-                p.dirty = true;
+                p.edited();
                 p.rescan = true;
                 return true;
             }

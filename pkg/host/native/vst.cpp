@@ -47,16 +47,17 @@ class VstHost final : public Plugin, public IHostApplication, public IComponentH
     tresult beginEdit(ParamID) override { return kResultOk; }
     tresult performEdit(ParamID id, ParamValue value) override {
         if (!std::isfinite(value) || !changes.add(id, 0, unit(value))) return kResultFalse;
-        dirty = true;
+        edited();
         return kResultOk;
     }
     tresult endEdit(ParamID) override { return kResultOk; }
     tresult restartComponent(int32 flags) override {
         if (flags & (kReloadComponent | kIoChanged | kLatencyChanged)) restart_requested = true;
+        if (visible && (flags & kParamValuesChanged)) edited();
         rescan = true;
         return kResultOk;
     }
-    tresult setDirty(TBool changed) override { if (changed) dirty = true; return kResultOk; }
+    tresult setDirty(TBool changed) override { if (changed) edited(); return kResultOk; }
     tresult requestOpenEditor(FIDString) override { return kResultFalse; }
     tresult startGroupEdit() override { return kResultOk; }
     tresult finishGroupEdit() override { return kResultOk; }

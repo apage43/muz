@@ -80,6 +80,7 @@ struct Voice {
     bool instrument;
     Trace trace;
     const char *gate = getenv("BMZ_PROBE_RENDEZVOUS");
+    const char *witness = getenv("BMZ_PROBE_FIRST_SAMPLE");
     Settings settings;
     double rate = 48000, phase = 0, velocity = 0, tuning = 0, bend = 0, pressure = 1, volume = 1, mod = 1;
     int key = 0, id = -1;
@@ -163,7 +164,17 @@ struct Voice {
         phase += std::exp2((key + tuning + bend - 69) / 12.) * 440. / rate;
         phase -= std::floor(phase);
         double wave = settings.mode ? 2 * phase - 1 : std::sin(phase * 6.283185307179586);
-        return wave * velocity * settings.gain * pressure * volume * mod;
+        float x = wave * velocity * settings.gain * pressure * volume * mod;
+        // One actual nonzero output per performance, not editor metadata
+        // or stationary setup blocks. Only the private window test opts in.
+        if (witness && x != 0) {
+            FILE *out = fopen(witness, "a");
+            if (!out) abort();
+            fprintf(out, "%d %.17g %.9g\n", getpid(), settings.gain, x);
+            fclose(out);
+            witness = nullptr;
+        }
+        return x;
     }
     float effect(float main, float side) const {
         return (settings.mode ? -main : main) * settings.gain + side * .25;

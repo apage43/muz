@@ -120,7 +120,7 @@ int32_t bmz_host_request(const struct channel *c, const uint64_t *words, size_t 
     if (r->wire != BMZ_HOST_WIRE || r->text > MAX_TEXT ||
         r->frames != (r->error ? 0 : m.frames) ||
         (m.op == Pin ? r->state != (r->error ? 0 : m.parent)
-                     : r->state > MAX_STATE || (r->state && (r->error || m.op != Capture))) ||
+                     : r->state > MAX_STATE || (r->state && (r->error || (m.op != Capture && m.op != Preview)))) ||
         (r->error && !r->text)) return -3;
     TRANSFER(0, pcm, r->frames * 2 * sizeof *pcm);
 #undef TRANSFER

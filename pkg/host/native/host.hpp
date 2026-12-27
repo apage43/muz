@@ -62,6 +62,8 @@ struct Plugin {
     bool offline = false, editor = false, visible = false, active = false;
     bool note_input = false, midi = false, wheel = false, note_expression = false;
     std::atomic<bool> dirty{false}, restart_requested{false};
+    std::atomic<bool> preview_pending{false};
+    void edited() { dirty = true; preview_pending = true; }
     uint32_t latency = 0, tail = 0;
     uint64_t lost = 0, restarts = 0;
     virtual ~Plugin() = default;

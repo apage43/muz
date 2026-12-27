@@ -187,6 +187,11 @@ public:
         if (events && next != events->getEventCount()) return kResultFalse;
         if (b.numSamples && timing(clock->state & ProcessContext::kPlaying) && handler)
             handler->restartComponent(kLatencyChanged);
+        if (!requested && handler && probe::fault("edit") && (clock->state & ProcessContext::kPlaying)) {
+            requested = true;
+            settings.gain = .25;
+            handler->beginEdit(7); handler->performEdit(7, settings.gain); handler->endEdit(7);
+        }
         return kResultOk;
     }
     int32 getParameterCount() override { return instrument ? 4 : 2; }

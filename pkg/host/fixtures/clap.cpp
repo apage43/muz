@@ -75,6 +75,10 @@ clap_process_status process(P plug, const clap_process_t *block) {
     if (at != events->size(events)) return CLAP_PROCESS_ERROR;
     if (p.timing(block->transport->flags & CLAP_TRANSPORT_IS_PLAYING))
         p.ext<clap_host_latency_t>(CLAP_EXT_LATENCY)->changed(p.host);
+    if (!p.requested && probe::fault("edit") && (block->transport->flags & CLAP_TRANSPORT_IS_PLAYING)) {
+        p.requested = true;
+        p.host->request_callback(p.host);
+    }
     return CLAP_PROCESS_CONTINUE;
 }
 const clap_plugin_audio_ports_t ports{
@@ -165,7 +169,11 @@ const clap_plugin_factory_t factory{
             auto *p = new Instance(host, i);
             p->api = {&classes[i], p, [](P) { return true; }, [](P p) { delete &get(p); },
                 [](P p, double rate, uint32_t, uint32_t) { get(p).rate = rate; return true; },
-                [](P) {}, [](P) { return true; }, [](P) {}, [](P p) { get(p).reset(); }, process, extension, [](P) {}};
+                [](P) {}, [](P) { return true; }, [](P) {}, [](P p) { get(p).reset(); }, process, extension, [](P plug) {
+                    auto &p = get(plug);
+                    p.settings.gain = .25;
+                    p.ext<clap_host_state_t>(CLAP_EXT_STATE)->mark_dirty(p.host);
+                }};
             return &p->api;
         }
         return nullptr;
