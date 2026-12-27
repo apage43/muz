@@ -1,0 +1,161 @@
+namespace measure
+
+// One fresh process per observation. The driver owns the private fixture,
+// run order and Linux peak-RSS reading. Never launch Desk or an audio sink.
+priv bundle Rendering = { patch.Jit, host.Worker, std.tasks.PoolTasks }
+
+@derive(std.Json)
+priv struct Edit {
+    load_ns: u64, compile_ns: u64, inspect_ns: u64, prepare_ns: u64, total_ns: u64
+    source_bytes: u64, reused_parts: u64, tracks: u64, frames: u64, latency: u64
+    identity: str = ""
+}
+
+@derive(std.Json)
+priv struct Slow { start: u64, ns: u64 }
+
+@derive(std.Json)
+priv struct Live {
+    frames: u64 = 0, blocks: u64 = 0, overruns: u64 = 0, latency: u64, tracks: u64
+    p50_ns: u64 = 0, p95_ns: u64 = 0, p99_ns: u64 = 0, max_ns: u64 = 0
+    peak: f64 = 0.0, worst: Vec<Slow> = []
+}
+
+priv fn live(m: score.Score, p: sound.Plan, mut e: sound.Engine) -> str needs { Rendering } fails { roll.Error } {
+    let r = Live { tracks: m.tracks.len(), latency: e.latency }
+    let times = Vec.with_capacity<Slow>(e.end / 256 + 2)
+    while !e.done {
+        let at = e.at
+        let start = std.perf.now_ns()
+        let n = sound.step(m, p, mut e, [])?
+        let ns = std.perf.now_ns() - start
+        times.push(Slow { start: at, ns })
+        if ns * 48000 > 256 * 1000000000 { r.overruns += 1 }
+        r.frames += n
+        for x in e.signals[0].pcm { r.peak = r.peak.max(x.abs().to_f64()) }
+    }
+    if r.frames != e.end || r.peak == 0.0 { fail roll.problem(0, 0, "live", "incomplete or silent master") }
+    times.sort_by { a, b => b.ns.cmp(a.ns) }
+    r.blocks = times.len()
+    r.p50_ns = times[r.blocks / 2].ns
+    r.p95_ns = times[r.blocks / 20].ns
+    r.p99_ns = times[r.blocks / 100].ns
+    r.max_ns = times[0].ns
+    if times.len() > 10 { times.truncate(10) }
+    r.worst = move times
+    std.json.encode(r)
+}
+
+@derive(std.Json)
+priv struct Capture {
+    tracks: u64, frames: u64 = 0, latency: u64, blocks: u64 = 0
+    render_ns: u64 = 0, check_ns: u64 = 0, max_signal_bytes: u64 = 0
+    master_capacity_bytes: u64 = 0, stem_capacity_bytes: u64 = 0
+    final_signal_bytes: u64 = 0, true_peak: f64 = 0.0, telemetry: Vec<f64> = []
+}
+
+priv fn capture(m: score.Score, p: sound.Plan, mut e: sound.Engine, mut checks: gate.Report) -> str
+        needs { Rendering } fails { roll.Error } {
+    let r = Capture { tracks: m.tracks.len(), latency: e.latency }
+    let start = std.perf.now_ns()
+    let meter = gate.acoustics(checks, m.routing, 48000, 0, "")
+    r.check_ns = std.perf.now_ns() - start
+    if meter.signals.len() != 1 || e.signals.len() != 1 { fail roll.problem(0, 0, "capture", "expected master only") }
+    while !e.done {
+        let before = std.perf.now_ns()
+        let n = sound.step(m, p, mut e, [])?
+        let rendered = std.perf.now_ns()
+        if n != 0 { gate.block(mut meter, 0, e.signals[0].pcm) }
+        r.check_ns += std.perf.now_ns() - rendered
+        r.render_ns += rendered - before
+        r.frames += n
+        r.blocks += 1
+        // These are the actual resident signal samples, not container
+        // capacity, the meter's working state or a theoretical full stem.
+        r.final_signal_bytes = e.signals[0].pcm.len() * 4
+        r.max_signal_bytes = std.num.max(r.max_signal_bytes, r.final_signal_bytes)
+    }
+    // Memory still owned by the signal taps at EOF, including unused slots
+    // in the last quantum. The analysis sink retains no separate audio.
+    r.master_capacity_bytes = e.signals[0].pcm.cap() * 4
+    for i in 1..e.signals.len() { r.stem_capacity_bytes += e.signals[i].pcm.cap() * 4 }
+    let finish = std.perf.now_ns()
+    gate.finish(mut meter, mut checks, m.env.sources)
+    r.check_ns += std.perf.now_ns() - finish
+    let peak = false
+    for row in checks.readings {
+        if row.gate_id == "true_peak" { peak = true; r.true_peak = row.value }
+        if row.gate_id.starts_with("telemetry.") { r.telemetry.push(row.value) }
+    }
+    if r.frames != e.end || checks.failed || !peak || r.telemetry.len() != 9 || r.telemetry[2] != r.true_peak {
+        fail roll.problem(0, 0, "capture", "incomplete master or failed acoustic checks")
+    }
+    std.json.encode(r)
+}
+
+priv fn sample(mode: str, prior: Option<view score.Score>) -> str
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, Rendering, waves.Codec } fails { roll.Error } {
+    let start = std.perf.now_ns()
+    let snap = book.load("piece.mz")?
+    let loaded = std.perf.now_ns()
+    let bytes = snap.files[snap.entry].text.len()
+    let rev = std.enc.hex_32(std.hash.blake3(snap.files[snap.entry].text))
+    let m = score.compile(move snap.files, snap.entry, snap.isolated, [], prior)?
+    let compiled = std.perf.now_ns()
+    let p = sound.prepare(mut m, rev)?
+    let patches = Map.new<str, u64>()
+    for d in p.devices {
+        if d.instrument && !d.definition && d.graph is .Some(g) { patches.insert(p.routes[d.strip].id.clone(), g.expression_reads) }
+    }
+    let report = gate.inspect(mut m.env, snap.root, m.routing, m.parts, m.tracks, patches, m.pads, m.entry)?
+    if report.failed { fail roll.problem(0, 0, "score", "fixture assertions failed") }
+    let inspected = std.perf.now_ns()
+    let opts = sound.Options { live: mode == "live" }
+    if opts.live { for route in p.routes { if route.kind != "master" { opts.meters.push(route.id.clone()) } } }
+    sound.load(mut m, mut p, snap.root, rev, opts)?
+    let e = sound.begin(m, p, move opts, [])?
+    defer sound.close(mut e)
+    let prepared = std.perf.now_ns()
+    if mode == "live" { return live(m, p, mut e)? }
+    if mode == "capture" { return capture(m, p, mut e, mut report)? }
+    let r = Edit { load_ns: loaded - start, compile_ns: compiled - loaded, inspect_ns: inspected - compiled,
+        prepare_ns: prepared - inspected, total_ns: prepared - start, source_bytes: bytes,
+        reused_parts: m.reused, tracks: m.tracks.len(), frames: e.end, latency: e.latency }
+    // Verification is outside the measured interval. Include locations,
+    // assertions and specialized performances, not just source fingerprints.
+    let hash = std.hash.Blake3.new()
+    hash.update(std.json.encode(m.parts))
+    hash.update(std.json.encode(m.tracks))
+    hash.update(std.json.encode(m.env.warnings))
+    hash.update(wire.json(m.routing))
+    hash.update(gate.json(report))
+    r.identity = std.enc.hex_32(hash.finish())
+    std.json.encode(r)
+}
+
+priv fn run() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, Rendering, waves.Codec } fails { roll.Error } {
+    let mode = std.sys.Env.var("BMZ_MEASURE") ?? ""
+    if mode == "warm" {
+        // Model a new buffer at the same logical path, so the real incremental
+        // compiler can rebase the old source sites without modifying any file.
+        let base = book.load("base.mz")?
+        base.files[base.entry].path = std.path.join(base.root, "piece.mz")
+        let previous = score.compile(move base.files, base.entry, base.isolated, [], .None)?
+        return sample(mode, .Some(previous))?
+    }
+    if mode is "cold" | "live" | "capture" { return sample(mode, .None)? }
+    fail roll.problem(0, 0, "usage", "run via tools/measure.py")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Rendering, waves.Codec } {
+        try {
+            let data = run()?
+            std.sys.Stdio.write_out_no_sigpipe(data)?
+            0
+        } catch {
+            roll.Error { code, message, .. } => { std.sys.Stdio.eprintln("$code: $message"); 1 },
+            std.sys.IoError { .. } => 1
+        }
+    }
+}

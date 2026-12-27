@@ -1,0 +1,17 @@
+Package {
+    name: "measure"
+    entry: "measure.main"
+    caps: [.Env, .Fs, .Clock, .Process, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "book", caps: [.Fs, .Env, .Process] }
+        Dep { name: "dsp", allow_ffi: true }
+        Dep { name: "gate", caps: [.Fs, .Env], allow_ffi: true }
+        Dep { name: "host", allow_ffi: true }
+        Dep { name: "patch", caps: [.Fs, .Env, .Scheduler], allow_ffi: true }
+        Dep { name: "roll" }
+        Dep { name: "score", allow_ffi: true }
+        Dep { name: "sound", caps: [.Fs, .Env, .Scheduler], allow_ffi: true }
+        Dep { name: "waves", caps: [.Fs], allow_ffi: true }
+        Dep { name: "wire", allow_ffi: true }
+    ]
+}
