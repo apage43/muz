@@ -33,13 +33,25 @@ pub fn streaming(s: Desk) -> bool {
     s.requested && s.remix is .Some(job) && job.seek is .Some(q) && q.sent != 0 && job.gate == 0
 }
 
+pub fn mix_wait(s: Desk) -> str {
+    if s.playing && s.reconciling && s.switch_frame > s.telemetry.frame {
+        return "Mix in ${startup_ms(s.switch_frame - s.telemetry.frame)}"
+    }
+    "Updating"
+}
+
 // A confirmed standstill between pages is neither a pause nor a fresh
 // launch. Leave the normal clock and pause controls on screen while held.
 pub fn refill_progress(s: Desk) -> str {
     let now = s.telemetry
-    if !s.requested || !now.active || now.pending || now.playing || now.stale || now.failed || now.finished || now.paused { return "" }
+    if !s.requested || !now.active || now.playing || now.stale || now.failed || now.finished || now.paused { return "" }
+    // A replacement held before its first audible period is still pending.
+    if now.pending && now.starved == 0 { return "" }
     let .Some(job) = s.remix else { return "" }
-    let .Some(q) = job.seek else { return "" }
+    let .Some(q) = job.seek else {
+        let (stage, detail) = preparation(s, job)
+        return if detail.is_empty() { stage } else { "$stage · $detail" }
+    }
     if q.inflight && job.render_end == 0 { return "Waiting for loop · ${job.wired} / ${job.routes} routes" }
     let at = q.skip + now.meter_frame
     let lead = startup_ms((q.pcm.len() / 2).saturating_sub(at))
@@ -68,6 +80,10 @@ pub fn startup_progress(s: Desk) -> (str, str) {
         if s.recorder.work is .Some(w) { return take_progress(w, s.recorder) }
         return ("Preparing playback", "")
     }
+    preparation(s, job)
+}
+
+priv fn preparation(s: Desk, job: Remix) -> (str, str) {
     let mode = if s.fast_seek { "Chase" } else { "Exact" }
     if job.wiring && job.render_end != 0 {
         if s.fast_seek {

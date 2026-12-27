@@ -183,6 +183,8 @@ priv fn accept_switch(mut s: Desk, mut job: Remix, mut q: SeekPass, from: u64) {
     job.gate = 0
     q.mix = s.recorder.mix.clone()
     q.valid_from = from
+    // The first submission will carry this switch if we are still wiring.
+    if q.sent == 0 { return }
     submitted(mut s, if s.preview { "Live mix" } else { "Live" })
     s.switch_frame = q.cue + from - s.origin
 }
@@ -221,7 +223,8 @@ pub fn poll_setup(mut s: Desk, queue: SetupQueue, outbox: std.sync.Channel<Setup
     // A soloed start may have elided a route, or the producer may have
     // finished ahead of the command. Re-chase instead of losing the edit.
     if reply.rewire || (reply.last && job.gate != 0 && !(reply.page is .Some(p) && p.gate == job.gate)) {
-        s.remix = .Some(Remix { glide: false, ready: 0 })
+        s.remix = .Some(move job)
+        restart_mix(mut s, false)?
         return
     }
     if reply.page.take() is .Some(page) {

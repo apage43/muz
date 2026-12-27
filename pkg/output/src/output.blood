@@ -91,7 +91,7 @@ pub shareable extern service Linux {
 }
 
 // Private ABI. Bump on any change to the wire layout or audio contract.
-priv const WIRE: u64 = 0x424d5a000000000d
+priv const WIRE: u64 = 0x424d5a000000000e
 priv const AUDIBLE: u64 = 0
 priv const SILENT: u64 = 1
 priv const SWAP: u64 = 2
@@ -108,6 +108,7 @@ priv const PLAY_ONCE: u64 = 14
 priv const SEEK_ONCE: u64 = 15
 priv const MONITOR_LINK: u64 = 16
 priv const REPLACE_SEEK: u64 = 17
+priv const END_FEED: u64 = 18
 pub const PAGE_FRAMES: u64 = 24000
 // The clocked full-song driver queues consecutive 10 ms packets, not
 // competing live edits. Bound that lead separately from interactive changes.
@@ -287,6 +288,13 @@ pub fn feed(mut p: Player, samples: [f32], at: u64, frames: u64) -> bool needs {
     }
     if Linux.submit(p.channel, samples, words) != 0 { return disconnect(mut p, SUBMIT) }
     true
+}
+
+/// A new graph is being prepared. Drain the old prefix, but do not wait
+/// for another page of this generation or change the presentation ticket.
+pub fn end_feed(mut p: Player, sent: u64) -> bool needs { Linux } {
+    if poll(mut p).failed { return false }
+    control(mut p, packet(p.requested, sent, END_FEED))
 }
 
 /// Leave the worker and live voices running; freeze only the song clock.

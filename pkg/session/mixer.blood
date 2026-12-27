@@ -262,6 +262,36 @@ priv fn finish_seek(mut s: Desk, move job: Remix, move q: SeekPass, done: bool) 
 @derive(Copy, Eq)
 priv enum MixChange { Switch, Glide, Rebuild }
 
+// A cold pass must both chase the cue and catch the moving cursor. Keep
+// a costly graph warm when its next quantum will be heard sooner. Bound
+// that choice by one startup buffer plus the partially rendered page.
+priv fn switch_in_place(lead: u64, cue: u64, setup_ns: u64, work: u64, elapsed_ns: u64) -> bool {
+    if lead <= 2 * output.PAGE_FRAMES { return true }
+    if lead > (SEEK_LEAD_PAGES + 1) * output.PAGE_FRAMES { return false }
+    let chase = std.num.min(cue, 4 * RATE) + lead
+    let cold_ns = setup_ns.to_f64() + chase.to_f64() * elapsed_ns.to_f64() / work.to_f64()
+    cold_ns >= lead.to_f64() * 1_000_000_000.0 / RATE.to_f64()
+}
+
+priv fn restart_mix(mut s: Desk, glide: bool) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+    let resume = s.requested || updating(s)
+    // A complete backing owns no producer. A partial one must explicitly
+    // relinquish its feed before we cancel the job that owned its next page.
+    if s.requested && s.active && s.remix is .Some(job) && job.seek is .Some(q) && q.sent != 0 {
+        let sent = q.sent
+        if !output.end_feed(mut s.player, sent) {
+            refresh(mut s)
+            fail conflict(s.status)
+        }
+    }
+    cancel_remix(mut s)
+    s.trial = false
+    s.preview = adjusted(s)
+    if resume {
+        s.remix = .Some(Remix { glide, ready: if glide { std.perf.now_ns() + 25_000_000 } else { 0u64 } })
+    }
+}
+
 priv fn mix_changed(mut s: Desk, change: MixChange) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
     s.cached_loop = .None
     s.touched = true
@@ -278,14 +308,14 @@ priv fn mix_changed(mut s: Desk, change: MixChange) needs { patch.Jit, host.Work
         s.status = "Still hearing recording ${s.history_playing[0..10]} · choose Live in Record to hear mixer changes"
         return
     }
-    let resume = s.requested || updating(s)
-    // In a heavy, near-real-time graph the next quantum is closer than
-    // reloading its plug-ins. Never wait out a long prepared prefix. Loops
-    // need a new traversal or the old switches would return on each wrap.
-    if change == .Switch && s.requested && s.fast_seek && s.remix.take() is .Some(job) {
+    // A loop needs a new traversal or the old switches would return on wrap.
+    if change == .Switch && s.requested && s.fast_seek && s.playback == .Once && s.remix.take() is .Some(job) {
+        // The setup worker also reads the mailbox before its first DSP step.
+        // Reversing a switch mid-setup need not reload the same plug-ins.
         let at = s.frame + s.post_roll
-        if job.seek is .Some(q) && q.once && q.inflight && q.sent > 0 &&
-                std.num.max(job.render_at, q.cue + q.pcm.len() / 2) <= at + 2 * output.PAGE_FRAMES {
+        if job.wiring || (job.seek is .Some(q) && q.inflight &&
+                switch_in_place(std.num.max(job.render_at, q.cue + q.pcm.len() / 2).saturating_sub(at),
+                    at, q.setup_ns, q.work, if q.reusing { 0u64 } else { std.perf.now_ns() - q.began })) {
             job.gate = std.sync.next_unique_id()
             s.remix = .Some(move job)
             s.preview = adjusted(s)
@@ -293,13 +323,7 @@ priv fn mix_changed(mut s: Desk, change: MixChange) needs { patch.Jit, host.Work
         }
         s.remix = .Some(move job)
     }
-    cancel_remix(mut s)
-    s.trial = false
-    s.preview = adjusted(s)
-    if resume {
-        let glide = change == .Glide
-        s.remix = .Some(Remix { glide, ready: if glide { std.perf.now_ns() + 25_000_000 } else { 0u64 } })
-    }
+    restart_mix(mut s, change == .Glide)?
 }
 
 priv fn require_open(s: Desk, i: u64, fader: bool) fails { Error } {

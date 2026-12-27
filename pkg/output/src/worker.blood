@@ -376,6 +376,10 @@ priv fn stream() -> u64 needs { Worker } {
                 if !append_page(mut pages, mut t, command, next) { return PROTOCOL }
                 continue
             }
+            if command[3] == END_FEED {
+                if !end_pages(mut pages, t, command, next) { return PROTOCOL }
+                continue
+            }
             if command[3] == PANIC {
                 router = Router {}
                 // Close these before accepting a fresh graph in this same batch.
@@ -391,7 +395,14 @@ priv fn stream() -> u64 needs { Worker } {
                 if t.glide_end != 0 && can_glide(prior, pages) {
                     if !glide_start(mut blend, prior, pages, mut block) { return PROTOCOL }
                 } else { blend.offset = 2 * PERIOD; t.glide_end = 0 }
-                if command[3] != PAUSE { pages.loaded = 0 }
+                if command[3] != PAUSE {
+                    // A dry live switch is still a refill. Don't play just
+                    // the first half-second and immediately stall again.
+                    pages.refilling = command[3] == REPLACE_SEEK && (pages.refilling ||
+                        (pages.ended && !covers(t.song, next.to_u64(), PERIOD)))
+                    pages.loaded = 0
+                    pages.ended = false
+                }
             }
             if command[3] == SEEK || command[3] == SEEK_ONCE || command[3] == REPLACE_SEEK {
                 if !install_page(mut pages, next.to_u64()) { return PROTOCOL }

@@ -306,6 +306,7 @@ priv fn drain_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe, glide: bo
         send_seek(mut s, q.cue + q.skip, q.total - q.skip, q.sent, q.pcm[first * 2..end * 2], mut probe, glide)?
         if q.sent == 0 {
             s.meter_offset = q.skip
+            if q.valid_from > q.skip { s.switch_frame = q.cue + q.valid_from - s.origin }
             if q.reusing { s.status = "Playing prepared audio · Space to pause" }
         }
         q.sent += end - first

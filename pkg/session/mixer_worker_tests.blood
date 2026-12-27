@@ -122,6 +122,15 @@ test "window cancellation retires queued pages without submitting them to a succ
     }
 }
 
+test "a costly graph can switch across startup lead without queuing behind a distant render" {
+    let lead = 4 * RATE
+    // Four seconds of pre-roll, then four seconds to the old frontier.
+    assert switch_in_place(lead, 10 * RATE, 800_000_000, lead, 2_000_000_000)
+    assert !switch_in_place(lead, 0, 800_000_000, lead, 2_000_000_000)
+    assert switch_in_place(lead, 0, 100_000_000, lead, 4_000_000_000)
+    assert !switch_in_place(30 * RATE, 10 * RATE, 100_000_000, lead, 6_000_000_000)
+}
+
 test "a running renderer hears the latest mute and solo without replaying its old prefix" {
     provide { std.sys.Host, Rendering, waves.Codec, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-switch")?
@@ -147,18 +156,22 @@ track two = held -> synth.studio() -> master pan = 100%
             let busy = false
             play_saved(mut s)?
             window_mix(mut s, queue, requests, mut busy)?
+            // Toggle during a live re-chase, before the graph's first reply.
+            s.requested = true
+            switch_strip(mut s, 0, false)?
+            let .Some(starting) = s.remix.take() else { assert false; return }
             let reply = results.recv()?
             let .Some(first) = reply.page.take() else { assert false; return }
             let pass = accept_page(mut s, .None, move first, true)
             pass.sent = output.PAGE_FRAMES
-            s.requested = true
+            starting.wiring = false
             s.frame = pass.sent
-            s.remix = .Some(Remix { glide: false, ready: 0, seek: .Some(move pass) })
+            starting.seek = .Some(move pass)
+            s.remix = .Some(move starting)
             // The credit remains held until the edit is posted. The worker
             // may have already rendered one more page, but not the song.
             for k in 0..4u64 {
-                let solo = k >= 2
-                switch_strip(mut s, 0, solo)?
+                if k != 0 { switch_strip(mut s, 0, k >= 2)? }
                 let .Some(job) = s.remix.take() else { assert false; return }
                 assert job.gate != 0
                 post_switches(queue, s, job.gate)

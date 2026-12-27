@@ -105,6 +105,31 @@ test "a dry stream holds its exact position until a lead or the short final page
     assert available(t.song, pages)
 }
 
+test "a retired feed holds through a slow graph change without hiding a hung live producer" {
+    let t = Timeline {}
+    let voices = [LiveVoice {}; 1]
+    let block = [0f32; 960]
+    assert update(mut t, mut voices, [WIRE, 2, 123, SEEK_ONCE, 180000], 24000)
+    let pages = Pages { loaded: 24000 }
+    assert !end_pages(mut pages, t, [WIRE, 1, 24000, END_FEED], CONTROL)
+    assert !end_pages(mut pages, t, [WIRE, 2, 48000, END_FEED], CONTROL)
+    for _ in 0..50 { assert mark(mut t, block); accepted(mut t, 0) }
+    assert !available(t.song, pages)
+    hold(mut t, mut pages)
+    assert pages.waiting == PERIOD
+    t.song.playing = true
+    assert end_pages(mut pages, t, [WIRE, 2, 24000, END_FEED], CONTROL)
+    assert !accepts_page(pages, t, [WIRE, 2, 24000, MORE], 24000)
+    for _ in 0..600 {
+        hold(mut t, mut pages)
+        assert mark(mut t, block)
+        t.song.playing = true
+        accepted(mut t, 0)
+    }
+    assert t.song.cursor == 24123 && t.song.elapsed == 24000
+    assert pages.waiting == 0 && t.starved > 5 * 48000
+}
+
 test "a live suffix replaces the backing at installation, not at the last presented frame" {
     let t = Timeline {}
     let voices = [LiveVoice {}; 1]

@@ -28,6 +28,7 @@ priv struct Pages {
     high: u64 = 0
     waiting: u64 = 0
     refilling: bool = false
+    ended: bool = false
 }
 
 priv fn covers(song: Song, loaded: u64, lead: u64) -> bool {
@@ -47,14 +48,24 @@ priv fn available(song: Song, pages: Pages) -> bool {
 priv fn hold(mut t: Timeline, mut pages: Pages) {
     if t.first == t.queued { t.first += PERIOD } else { pages.refilling = true }
     t.starved += PERIOD
-    pages.waiting += PERIOD
+    if !pages.ended { pages.waiting += PERIOD }
     t.song.playing = false
+}
+
+// A retiring producer may leave audio in the queue. Keep the old clock
+// until the last complete period; only the next generation can resume it.
+priv fn end_pages(mut pages: Pages, t: Timeline, command: [u64], size: i64) -> bool {
+    if size != CONTROL || command[0] != WIRE || command[1] != t.installed || command[2] != pages.loaded ||
+            pages.ended || pages.loaded == 0 || pages.loaded >= backing_frames(t.song) || !t.song.playing { return false }
+    pages.ended = true
+    pages.waiting = 0
+    true
 }
 
 priv fn install_page(mut pages: Pages, frames: u64) -> bool needs { Worker } {
     let index = pages.loaded / PAGE_FRAMES
     if Worker.install(TRANSPORT + 1 + index) != 0 { return false }
-    if index == 0 { pages.retired = 0; pages.refilling = false; Worker.retire(TRANSPORT) }
+    if index == 0 { pages.retired = 0; Worker.retire(TRANSPORT) }
     pages.waiting = 0
     pages.loaded += frames
     pages.high = std.num.max(pages.high, index + 1)
@@ -64,7 +75,7 @@ priv fn install_page(mut pages: Pages, frames: u64) -> bool needs { Worker } {
 priv fn accepts_page(pages: Pages, t: Timeline, command: [u64], size: i64) -> bool {
     let end = backing_frames(t.song)
     command[0] == WIRE && command[1] == t.installed && command[2] == pages.loaded &&
-        (t.song.playing || t.song.finished) && pages.loaded != 0 && pages.loaded < end && size > 0 &&
+        !pages.ended && (t.song.playing || t.song.finished) && pages.loaded != 0 && pages.loaded < end && size > 0 &&
         size.to_u64() == std.num.min(PAGE_FRAMES, end - pages.loaded)
 }
 
