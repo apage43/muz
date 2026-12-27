@@ -1,7 +1,7 @@
 namespace session
 
 test "Desk start is cancellable before output, and a superseding seek discards the old prefix" {
-    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, journal.Os, relay.Os, output.Linux } {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-transport")?
         defer tmp.close_quiet()
         let path = tmp.join("loop.mz")?
@@ -28,7 +28,7 @@ test "Desk start is cancellable before output, and a superseding seek discards t
 }
 
 test "a failed first mix leaves no pending playback or false listening evidence" {
-    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, journal.Os, relay.Os, output.Linux } {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-no-device")?
         defer tmp.close_quiet()
         let path = tmp.join("loop.mz")?
@@ -43,7 +43,7 @@ test "a failed first mix leaves no pending playback or false listening evidence"
 }
 
 test "Desk recording cancels mid-job, reuses exact loop evidence and rejects changed in-flight mix" {
-    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, journal.Os, relay.Os, output.Linux } {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-record")?
         defer tmp.close_quiet()
         let path = tmp.join("take.mz")?
@@ -107,7 +107,7 @@ test "recording prompt counts distinct live dropouts in a rolling five-second wi
 }
 
 test "Desk audition and bounce match exact prefix replay across a live fader and patch chain" {
-    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, journal.Os, relay.Os, output.Linux } {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-parity")?
         defer tmp.close_quiet()
         let path = tmp.join("parity.mz")?

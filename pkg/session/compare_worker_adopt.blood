@@ -20,7 +20,7 @@ priv fn accept_listen(mut s: Desk, move audio: ListeningPair, generation: u64)
 }
 
 priv fn listen(mut s: Desk)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, Rendering, waves.Codec } fails { Error } {
     if comparison_pending(s) { cancel_comparison(mut s); return }
     if s.worker_failed { fail conflict("Restart playback first · draft retained") }
     let input = comparison_input(s, "listen")?
@@ -50,7 +50,7 @@ priv fn verify_comparison(mut s: Desk) needs { journal.Os, relay.Os } fails { Er
 }
 
 priv fn approve_comparison(mut s: Desk, mut client: relay.Client, input: ComparisonInput, move check: Receipt)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, Rendering, waves.Codec } fails { Error } {
     let .Some(pair) = s.comparison else { fail conflict("Compare the staged passage before applying") }
     if pair.receipt.section != input.name || pair.receipt.change != input.change || pair.receipt.base != input.revision {
         fail conflict("The heard passage no longer matches the selection")
@@ -78,7 +78,7 @@ priv fn accept_review(mut s: Desk, move pair: ListeningPair) needs { std.sys.Ran
 pub enum ComparisonEvent { Idle, Changed, Applied, Created }
 
 priv fn finish_comparison(mut s: Desk, mut client: relay.Client, mut job: ComparisonJob) -> ComparisonEvent
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, output.Linux, relay.Os, Rendering, waves.Codec } fails { Error } {
     let .Some(report) = job.result.take() else { fail conflict("No comparison result") }
     let .Some(p) = s.saved else { fail conflict("Score closed · comparison discarded") }
     if job.input.mode == "invite" {
@@ -114,7 +114,7 @@ priv fn comparison_current(s: Desk, job: ComparisonJob) -> bool {
 }
 
 pub fn poll_comparison(mut s: Desk, mut client: relay.Client) -> ComparisonEvent
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, output.Linux, relay.Os, Rendering, waves.Codec } {
     let .Some(job) = s.comparing_job.take() else { return .Idle }
     if !comparison_current(s, job) || !relay.alive(client) {
         relay.cancel(mut job.task)

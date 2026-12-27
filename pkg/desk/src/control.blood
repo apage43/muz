@@ -182,7 +182,7 @@ priv fn approval_return(mut s: Studio, revert: bool)
 }
 
 priv fn approval_stage(mut s: Studio)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, output.Linux, patch.Jit, host.Worker, relay.Os, waves.Codec } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, output.Linux, session.Rendering, relay.Os, waves.Codec } {
     if s.approval.review.is_none() { return }
     if !claim_edit(mut s) { return }
     let .Some(review) = s.approval.review else { return }
@@ -208,7 +208,7 @@ priv fn approval_stage(mut s: Studio)
 }
 
 priv fn approval_action(mut s: Studio, move action: ApprovalAction)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, output.Linux, patch.Jit, host.Worker, relay.Os, waves.Codec } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, output.Linux, session.Rendering, relay.Os, waves.Codec } {
     if s.page != .Control { return }
     match move action {
         .Scope(linked) => approval_build(mut s, linked)

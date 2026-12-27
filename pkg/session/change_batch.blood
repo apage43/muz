@@ -133,14 +133,14 @@ priv fn changes(p: Project, req: Request) -> Reply needs { dsp.Math, std.sys.Fs,
 @derive(std.Json)
 priv struct Publication { change: str, revision: str, reviewed: Receipt }
 
-priv fn apply(p: Project, id: str, receipt: Receipt) -> Reply needs { std.sys.Fs, std.sys.Env, journal.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+priv fn apply(p: Project, id: str, receipt: Receipt) -> Reply needs { std.sys.Fs, std.sys.Env, journal.Os, Rendering, waves.Codec } fails { Error } {
     apply_checked(p, id, receipt, .None)?
 }
 
 // Only Desk can supply the independent rendering from its authenticated
 // worker. CLI receipts, including operation retries, never fill this slot.
 priv fn apply_checked(p: Project, id: str, receipt: Receipt, move verified: Option<Receipt>)
-        -> Reply needs { std.sys.Fs, std.sys.Env, journal.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        -> Reply needs { std.sys.Fs, std.sys.Env, journal.Os, Rendering, waves.Codec } fails { Error } {
     let ids = std.text.split(id, ",")
     unique_changes(ids)?
     if receipt.change != id { fail conflict("receipt is for a different change or batch order") }

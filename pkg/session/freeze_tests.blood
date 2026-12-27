@@ -1,7 +1,7 @@
 namespace session
 
 test "Desk bus freeze survives reopening, preserves the live mix and never attaches across revisions" {
-    provide { std.sys.Host, journal.Os, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, Rendering, waves.Codec } {
         let temp = std.r#test.TempDir.with_prefix("bmz-freeze-desk")?
         defer temp.close_quiet()
         let path = temp.join("song.mz")?

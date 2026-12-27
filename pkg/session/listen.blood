@@ -55,7 +55,7 @@ priv fn request_path(root: str, path: str) -> str {
 
 // Verify the actual file and independently reproduce its receipts. A pair of
 // equally long WAVs (or two hand-written sidecars) proves no such alignment.
-priv fn checked_take(p: Project, path: str) -> (Receipt, Audio) needs { std.sys.Fs, std.sys.Env, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+priv fn checked_take(p: Project, path: str) -> (Receipt, Audio) needs { std.sys.Fs, std.sys.Env, Rendering, waves.Codec } fails { Error } {
     let receipt = verified_receipt("$path.receipt.json")?
     if p.revision != receipt.base { fail conflict("candidate has a different base: $path") }
     let audio = if receipt.change.is_empty() {
@@ -96,7 +96,7 @@ priv fn draw_side() -> bool needs { std.sys.Random } fails { Error } {
 // The invitation contains listening files only. Its private answer key is a
 // review record, never a write token. Only apply accepts a render receipt.
 priv fn invitation(p: Project, move r: RequestRecord) -> Reply
-        needs { std.sys.Fs, std.sys.Env, std.sys.Random, journal.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Random, journal.Os, Rendering, waves.Codec } fails { Error } {
     let pair: Vec<Candidate> = []
     let audio: Vec<Audio> = []
     for i in 0..r.candidates.len() {
@@ -230,7 +230,7 @@ priv fn hide_preference(mut r: RequestRecord) {
 }
 
 priv fn create_request(mut p: Project, req: Request) -> Reply
-        needs { std.sys.Fs, std.sys.Env, std.sys.Random, journal.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Random, journal.Os, Rendering, waves.Codec } fails { Error } {
     if req.prompt.trim().is_empty() { fail review_error("a listening request needs a prompt") }
     if req.candidates.len() == 1 || (req.candidates.is_empty() && req.blind) { fail review_error("give at least two candidates for a comparison") }
     let anchor = anchor(p, req)?
@@ -303,12 +303,12 @@ priv fn feedback_replay(req: Request, move reply: Reply) -> Reply needs { std.sy
     reply
 }
 
-pub fn request(req: Request) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+pub fn request(req: Request) -> Reply needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, Rendering, waves.Codec } fails { Error } {
     submit_feedback(req, false)?
 }
 
 priv fn submit_feedback(req: Request, from_desk: bool) -> Reply
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, Rendering, waves.Codec } fails { Error } {
     if req.job is .Requests || (req.job is .Note && req.body.is_empty() && req.action != "add") {
         // History remains accessible when the current score cannot compile.
         return list_feedback(project_root(req.path)?, req.job is .Note)?

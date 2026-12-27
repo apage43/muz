@@ -54,11 +54,11 @@ priv fn translate(from: conductor.Clock, to: conductor.Clock, frame: u64) -> u64
 
 // Build new PCM while the old program still owns the sink. A failed render
 // leaves that program live. A compatible swap never tears down the device.
-pub fn install(mut s: Desk, move next: Desk, compatible: bool) needs { std.sys.Fs, output.Linux, patch.Jit, host.Worker, relay.Os } fails { Error } {
+pub fn install(mut s: Desk, move next: Desk, compatible: bool) needs { std.sys.Fs, output.Linux, Rendering, relay.Os } fails { Error } {
     activate(mut s, move next, compatible, "")?
 }
 
-priv fn activate(mut s: Desk, move next: Desk, compatible: bool, published: str) needs { std.sys.Fs, output.Linux, patch.Jit, host.Worker, relay.Os } fails { Error } {
+priv fn activate(mut s: Desk, move next: Desk, compatible: bool, published: str) needs { std.sys.Fs, output.Linux, Rendering, relay.Os } fails { Error } {
     next.supervised = s.supervised
     cancel_comparison(mut s)
     if next.saved.is_none() { fail conflict(next.status) }
@@ -239,7 +239,7 @@ priv fn record_note(root: str, d: Draft, message: str, mut edits: Vec<journal.Ed
 }
 
 pub fn save_score(mut s: Desk, message: str)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, relay.Os, output.Linux, Rendering, waves.Codec } fails { Error } {
     let .Some(base) = s.saved else { fail conflict("No score to save") }
     let edits: Vec<journal.Edit> = []
     let generation = if s.unsaved { recover(base.root)? } else { base.generation }
@@ -390,7 +390,7 @@ priv fn publish_split(p: Project, dest: str, files: [roll.Source])
 }
 
 pub fn split_score(mut s: Desk, path: str, files: [roll.Source])
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, relay.Os, output.Linux, Rendering, waves.Codec } fails { Error } {
     if s.writing.is_some() || s.staged { fail conflict("Finish the pending change before splitting") }
     let p = fresh(s)?
     let dest = std.path.normalize(path)

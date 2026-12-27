@@ -17,7 +17,7 @@ priv fn claim(mut s: Studio, transport: bool) -> bool needs { relay.Os } {
 priv fn claim_edit(mut s: Studio) -> bool needs { relay.Os } { claim(mut s, false) }
 priv fn claim_transport(mut s: Studio) -> bool needs { relay.Os } { claim(mut s, true) }
 
-priv fn relinquish(mut s: Studio, transport: bool) needs { relay.Os, output.Linux, patch.Jit, host.Worker } {
+priv fn relinquish(mut s: Studio, transport: bool) needs { relay.Os, output.Linux, session.Rendering } {
     session.cancel_comparison(mut s.live)
     if transport {
         disarm(mut s); session.stop(mut s.live)
@@ -27,7 +27,7 @@ priv fn relinquish(mut s: Studio, transport: bool) needs { relay.Os, output.Linu
         else { "Editing released · pending work retained" }
 }
 
-priv fn disconnect(mut s: Studio) needs { std.sys.Fs, relay.Os, output.Linux, patch.Jit, host.Worker } {
+priv fn disconnect(mut s: Studio) needs { std.sys.Fs, relay.Os, output.Linux, session.Rendering } {
     health_close(mut s); choir_close(mut s)
     session.cancel_comparison(mut s.live)
     session.record_close(mut s.live)
@@ -57,7 +57,7 @@ priv fn connect_project(mut s: Studio) -> bool needs { relay.Os } {
     true
 }
 
-priv fn reconnect(mut s: Studio) needs { std.sys.Fs, relay.Os, host.Worker, patch.Jit, output.Linux } {
+priv fn reconnect(mut s: Studio) needs { std.sys.Fs, relay.Os, session.Rendering, output.Linux } {
     disconnect(mut s)
     if connect_project(mut s) {
         s.live.status = "New project session · press Play or explicitly claim editing"

@@ -135,7 +135,7 @@ priv fn export_summary(proof: Receipt) -> str {
 }
 
 priv fn deliver(p: Project, req: Request, base: str) -> Reply
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Rendering, waves.Codec } fails { Error } {
     let opts = export_options(p, req)?
     let name = scope_name(p, req)?
     let start = opts.first

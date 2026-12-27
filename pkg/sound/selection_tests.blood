@@ -1,7 +1,7 @@
 namespace sound
 
 test "return solo keeps direct and grouped feeders without their dry or sibling sends" {
-    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
         let m = input_score(r#"form a:1
 tail 0s
 part held = note(C4, 4beats)
@@ -60,7 +60,7 @@ bus wet = [fx.comp(sidechain = keybus)] -> master
 }
 
 test "muting an ancestor also closes descendant post-fader sends outside that bus" {
-    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
         let m = input_score(r#"piece branches
 form a:1
 tail 0s

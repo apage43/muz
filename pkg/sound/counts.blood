@@ -1,0 +1,27 @@
+namespace sound
+
+// Render workers own these scalars. Only the graph owner publishes them to
+// the device profiles, which also hold path and backend strings.
+@derive(Copy)
+priv struct Counts {
+    frames: u64 = 0
+    ns: u64 = 0
+    latency: u64 = 0
+    tail: u64 = 0
+    lost: u64 = 0
+    restarts: u64 = 0
+}
+
+priv fn counts(profile: Profile) -> Counts {
+    Counts { frames: profile.frames, ns: profile.ns, latency: profile.latency, tail: profile.tail,
+             lost: profile.lost, restarts: profile.restarts }
+}
+
+priv fn publish_counts(mut profile: Profile, c: Counts) {
+    profile.frames = c.frames
+    profile.ns = c.ns
+    profile.latency = c.latency
+    profile.tail = c.tail
+    profile.lost = c.lost
+    profile.restarts = c.restarts
+}

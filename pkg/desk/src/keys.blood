@@ -1,13 +1,13 @@
 namespace desk
 
-priv fn keys_play(mut s: Studio, action: KeysAction) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+priv fn keys_play(mut s: Studio, action: KeysAction) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     if action is .Panic && s.keyboard.replay is .Some(_) { replay_capture(mut s) }
     let now = keys_tick(mut s)
     let events = keys_gesture(mut s.keyboard, mut s.keys, action, now)
     key_events(mut s, move events)
 }
 
-priv fn keys_action(mut s: Studio, action: KeysAction) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+priv fn keys_action(mut s: Studio, action: KeysAction) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     match action {
         .Arm | .Panic | .Layout | .Sustain | .Latch | .Strike | .Pointer { .. } => keys_play(mut s, action)
         .Octave(delta) => keys.shift(mut s.keys, delta)

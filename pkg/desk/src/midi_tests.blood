@@ -11,7 +11,7 @@ test "a paused MIDI chord retains worker timing when the whole gesture arrives i
 }
 
 test "a failed worker finalizes a MIDI capture without cutting a pointer attack" {
-    provide { std.sys.Host, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, output.Linux, session.Rendering, waves.Codec } {
         let s = Studio { live: session.open("") }
         s.live.worker_failed = true
         keys.pointer(mut s.keys, .Some(0), 0)

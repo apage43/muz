@@ -1,7 +1,7 @@
 namespace session
 
 test "native Studio monitor and transport agree on selected instrument, pan and fader" {
-    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, Rendering, waves.Codec } {
         let dir = std.r#test.TempDir.with_prefix("bmz-monitor")?
         defer dir.close_quiet()
         let path = dir.join("mix.mz")?
@@ -40,7 +40,7 @@ track two = line -> synth.studio(waveform = "square", cutoff = 800Hz) -> master 
 }
 
 test "a woodwind key isolates the selected route and an unavailable sampler never plays Studio" {
-    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, Rendering, waves.Codec } {
         let dir = std.r#test.TempDir.with_prefix("bmz-keys")?
         defer dir.close_quiet()
         let path = dir.join("example.mz")?

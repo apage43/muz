@@ -29,7 +29,7 @@ test "a late listening result cannot cross a reordered pair, batch, section or r
 }
 
 test "a heard louder candidate is attested before leveling, not by lab playback or a different journal head" {
-    provide { std.sys.Host, journal.Os, relay.Os, waves.Codec, patch.Jit, host.Worker, output.Linux } {
+    provide { std.sys.Host, journal.Os, relay.Os, waves.Codec, Rendering, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-review-grant")?
         defer tmp.close_quiet()
         let path = tmp.join("song.mz")?
@@ -62,7 +62,7 @@ test "a heard louder candidate is attested before leveling, not by lab playback 
 }
 
 test "replacing a chosen attachment after playback restores the unheard confirmation" {
-    provide { std.sys.Host, journal.Os, relay.Os, waves.Codec, patch.Jit, host.Worker, output.Linux } {
+    provide { std.sys.Host, journal.Os, relay.Os, waves.Codec, Rendering, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-review-replace")?
         defer tmp.close_quiet()
         let path = tmp.join("song.mz")?

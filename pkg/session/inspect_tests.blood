@@ -47,7 +47,7 @@ track solo = line -> synth.studio() -> master
 }
 
 test "nested project probes and playback share the ancestor recording" {
-    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, Rendering, waves.Codec } {
         let dir = std.r#test.TempDir.with_prefix("bmz-ancestor-audio")?
         defer dir.close_quiet()
         let leaf = dir.join("benches/revision")?

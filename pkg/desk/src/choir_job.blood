@@ -61,7 +61,7 @@ priv fn choir_safe(s: Studio, job: ChoirJob) -> bool {
 }
 
 priv fn choir_tick(mut s: Studio, now: u64) -> bool
-        needs { std.sys.Fs, std.sys.Env, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+        needs { std.sys.Fs, std.sys.Env, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     let moved = s.page == .Choir && s.choir.follow && s.live.playing
     if moved { choir_locate(mut s) }
     let .Some(job) = s.choir.job.take() else { return moved }

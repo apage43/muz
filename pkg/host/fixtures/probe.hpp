@@ -5,7 +5,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <poll.h>
+#include <string>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -59,7 +62,13 @@ struct Trace {
     void event(unsigned offset, const char *kind, int channel, int key, int note, double value, double detail = 0) {
         if (!path || !frames) return;
         if (!out) {
-            out = fopen(path, "a");
+            // A directory keeps each isolated consumer's stream in ABI order
+            // without imposing any order on events from different workers.
+            struct stat info{};
+            if (!stat(path, &info) && S_ISDIR(info.st_mode)) {
+                auto file = std::string(path) + "/" + std::to_string(getpid()) + ".events";
+                out = fopen(file.c_str(), "a");
+            } else out = fopen(path, "a");
             if (!out) abort();
             setvbuf(out, nullptr, _IOLBF, 0);
         }
@@ -70,6 +79,7 @@ struct Trace {
 struct Voice {
     bool instrument;
     Trace trace;
+    const char *gate = getenv("BMZ_PROBE_RENDEZVOUS");
     Settings settings;
     double rate = 48000, phase = 0, velocity = 0, tuning = 0, bend = 0, pressure = 1, volume = 1, mod = 1;
     int key = 0, id = -1;
@@ -80,6 +90,26 @@ struct Voice {
     float history[2][39]{};
     explicit Voice(bool instrument) : instrument(instrument) {
         if (!instrument && fault("settle")) latency = 39;
+    }
+    // Only the first playing block participates. The test releases a pair
+    // after both callbacks arrive, never during serial startup/settling.
+    bool rendezvous(char format) {
+        if (!gate) return true;
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        if (strlen(gate) >= sizeof address.sun_path) return false;
+        strcpy(address.sun_path, gate);
+        gate = nullptr;
+        int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0);
+        if (fd < 0) return false;
+        char tag[] = {format, instrument ? 's' : 'e'}, reply = 0;
+        pollfd wait{fd, POLLIN, 0};
+        bool ok = !connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof address) &&
+                  send(fd, tag, sizeof tag, MSG_NOSIGNAL) == 2 &&
+                  poll(&wait, 1, 2000) > 0 && recv(fd, &reply, 1, 0) == 1;
+        close(fd);
+        if (ok && reply == 'x') _exit(1);
+        return ok && reply == 'r';
     }
     void reset() {
         velocity = phase = tuning = bend = 0; pressure = volume = mod = 1;

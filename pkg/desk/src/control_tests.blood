@@ -1,7 +1,7 @@
 namespace desk
 
 test "cancelling a cross-strip drag restores the prior audition, focus and selection without staging" {
-    provide { std.sys.Host, journal.Os, waves.Codec, patch.Jit, host.Worker, output.Linux, relay.Os } {
+    provide { std.sys.Host, journal.Os, waves.Codec, session.Rendering, output.Linux, relay.Os } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-gesture")?
         defer tmp.close_quiet()
         let path = tmp.join("song.mz")?
@@ -53,7 +53,7 @@ test "review paging reaches both ends of a long UTF-8 change without dropping a 
 }
 
 test "the narrow approval panel never carries a bus acknowledgement across scopes" {
-    provide { std.sys.Host, journal.Os, waves.Codec, patch.Jit, host.Worker, output.Linux, relay.Os } {
+    provide { std.sys.Host, journal.Os, waves.Codec, session.Rendering, output.Linux, relay.Os } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-bus-approval")?
         defer tmp.close_quiet()
         let path = tmp.join("song.mz")?

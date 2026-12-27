@@ -92,6 +92,7 @@ priv struct Leg {
 
 priv struct Processor {
     device: u64
+    counts: Counts = Counts {}
     algorithm: Algorithm
     params: Bank
     offset: u64 = 0
@@ -210,6 +211,7 @@ priv fn processor(m: score.Score, p: Plan, opts: Options, index: u64, origin: u6
     }
     profiles[index].latency = state.latency
     profiles[index].tail = state.tail
+    state.counts = counts(profiles[index])
     let slot = stages.len()
     stages.push(move state)
     slot
@@ -237,6 +239,7 @@ priv fn align_insert(mut stages: Vec<Processor>, slot: u64, offset: u64, elapsed
         resize_delay(mut stages[slot].dry, longest)
         stages[slot].legs = move legs
         stages[slot].latency = longest
+        stages[slot].counts.latency = longest
         profiles[index].latency = longest
     }
     stages[slot].latency
@@ -251,7 +254,7 @@ priv fn clock_at(clock: conductor.Clock, times: [Time], i: u64, slot: u64, rate:
 // during fan-out: a nested rack never borrows or copies its parent's state.
 priv fn rack(mut legs: Vec<Leg>, mut wet: Planes, mut stages: Vec<Processor>, p: Plan, clock: conductor.Clock,
              mut kernels: Vec<patch.State>, mut hosts: Vec<Hosted>, sources: [Bus], block: Planes, times: [Time], rate: u64,
-             offset: u64, n: u64, mut profiles: Vec<Profile>, profile: bool) needs { patch.Jit, host.Worker } fails { roll.Error } {
+             offset: u64, n: u64, profile: bool) needs { patch.Jit, host.Worker } fails { roll.Error } {
     for i in 0..n { wet.left[i] = 0.0; wet.right[i] = 0.0 }
     for leg in mut legs {
         copy_block(mut leg.dry, block, n)
@@ -264,7 +267,7 @@ priv fn rack(mut legs: Vec<Leg>, mut wet: Planes, mut stages: Vec<Processor>, p:
                     mod.values[i] = value
                 }
             }
-            run_insert(mut stages, slot, p, clock, mut kernels, mut hosts, sources, mut leg.dry, times, rate, n, mut profiles, profile)?
+            run_insert(mut stages, slot, p, clock, mut kernels, mut hosts, sources, mut leg.dry, times, rate, n, profile)?
         }
         let fixed = leg.mods.is_empty()
         let base = db_gain(leg.levels[0].clamp(-160.0, 48.0))
@@ -302,7 +305,7 @@ priv fn blend(mut proc: Processor, clock: conductor.Clock, mut block: Planes, ti
 }
 
 priv fn run_insert(mut stages: Vec<Processor>, slot: u64, p: Plan, clock: conductor.Clock, mut kernels: Vec<patch.State>,
-                   mut hosts: Vec<Hosted>, sources: [Bus], mut block: Planes, times: [Time], rate: u64, n: u64, mut profiles: Vec<Profile>,
+                   mut hosts: Vec<Hosted>, sources: [Bus], mut block: Planes, times: [Time], rate: u64, n: u64,
                    profile: bool) needs { patch.Jit, host.Worker } fails { roll.Error } {
     let before = if profile { std.perf.now_ns() } else { 0u64 }
     // Each insert has its own arrival within the graph prime. Its pre-origin
@@ -313,21 +316,20 @@ priv fn run_insert(mut stages: Vec<Processor>, slot: u64, p: Plan, clock: conduc
         let legs = std.mem.take(mut stages[slot].legs)
         let wet = std.mem.replace(mut stages[slot].wet, Planes {})
         let offset = stages[slot].offset
-        rack(mut legs, mut wet, mut stages, p, clock, mut kernels, mut hosts, sources, block, times, rate, offset, n, mut profiles, profile)?
+        rack(mut legs, mut wet, mut stages, p, clock, mut kernels, mut hosts, sources, block, times, rate, offset, n, profile)?
         stages[slot].wet = move wet
         stages[slot].legs = move legs
         blend(mut stages[slot], clock, mut block, times, rate, n, lead)
     } else if stages[slot].algorithm == .Hosted {
         let h = stages[slot].kernel
         let index = stages[slot].device
-        plugin_insert(mut hosts[h], mut stages[slot], p.devices[index], clock, sources, mut block, times, rate, n, lead, mut profiles[index])?
+        plugin_insert(mut hosts[h], mut stages[slot], p.devices[index], clock, sources, mut block, times, rate, n, lead)?
     } else {
         if lead > 0 { process_span(mut stages[slot], p, clock, mut kernels, sources, mut block, times, rate, 0, lead, true) }
         if lead < n { process_span(mut stages[slot], p, clock, mut kernels, sources, mut block, times, rate, lead, n, false) }
     }
-    let index = stages[slot].device
-    if profile { profiles[index].ns += std.perf.now_ns() - before }
-    profiles[index].frames += n
+    if profile { stages[slot].counts.ns += std.perf.now_ns() - before }
+    stages[slot].counts.frames += n
 }
 
 priv fn quiescent(params: Bank, last: u64) -> bool {

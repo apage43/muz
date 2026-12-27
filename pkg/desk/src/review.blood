@@ -47,7 +47,7 @@ priv struct Discussion {
 }
 
 priv fn discussion_tick(mut s: Studio) -> bool
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     if !session.comparison_pending(s.live) { return false }
     if s.disconnected || !s.library.pending.is_empty() {
         session.cancel_comparison(mut s.live)
@@ -136,13 +136,13 @@ priv fn review_text(mut s: Studio, field: ReviewField, move value: str) {
     }
 }
 
-priv fn discussion_reload(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+priv fn discussion_reload(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     if s.live.unsaved { return }
     if session.review(mut s.live, .Reload) { review_slots(mut s.discussion, s.live.review) }
     if s.discussion.tab == .Drafts { review_draft_list(mut s) }
 }
 
-priv fn discussion_open(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+priv fn discussion_open(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     if s.live.staged || s.live.writing.is_some() || s.discussion.tab == .Lab { s.discussion.tab = .Edits }
     s.discussion.drafts.discard = ""
     if s.live.unsaved { s.discussion.tab = .Edits; return }
@@ -156,7 +156,7 @@ priv fn discussion_open(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.
 
 // Inspection may select slots, but must not decode user recordings, render
 // a candidate, invoke processors or mint an X assignment.
-priv fn discussion_scene(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+priv fn discussion_scene(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     s.page = .Review
     s.discussion.tab = .Listen
     discussion_reload(mut s)
@@ -170,7 +170,7 @@ priv fn discussion_scene(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys
     }
 }
 
-priv fn discussion_submit(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+priv fn discussion_submit(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     if s.disconnected { s.live.status = "Reconnect before adding feedback"; return }
     if session.comparison_pending(s.live) { s.live.status = "Finish or cancel the current job before sending"; return }
     match s.discussion.tab {
@@ -203,7 +203,7 @@ priv fn discussion_submit(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sy
     }
 }
 
-priv fn discuss(mut s: Studio, move action: Discuss) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, patch.Jit, host.Worker, relay.Os, waves.Codec } {
+priv fn discuss(mut s: Studio, move action: Discuss) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, session.Rendering, relay.Os, waves.Codec } {
     if !(action is .Draft(_)) { s.discussion.drafts.discard = "" }
     if s.disconnected && (action is .Pair | .Tab(.Lab)) { s.live.status = "Reconnect before comparing"; return }
     if session.comparison_pending(s.live) && (action is .Slot { .. } | .Link(_) | .Tab(_)) {

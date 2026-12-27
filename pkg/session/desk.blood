@@ -373,7 +373,7 @@ priv fn refresh(mut s: Desk) needs { output.Linux } {
     }
 }
 
-pub fn key(mut s: Desk, pitch: u64, velocity: u64, preview: bool) needs { output.Linux, patch.Jit, host.Worker } {
+pub fn key(mut s: Desk, pitch: u64, velocity: u64, preview: bool) needs { output.Linux, Rendering } {
     perform_key(mut s, pitch, velocity, preview, false)
 }
 
@@ -459,7 +459,7 @@ priv fn set_range(mut s: Desk, start: u64, end: u64, frame: u64, mode: output.Pl
 }
 
 priv fn decide(mut s: Desk, action: Action)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, patch.Jit, host.Worker, relay.Os, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, Rendering, relay.Os, waves.Codec } fails { Error } {
     if action is .Refresh {
         refresh(mut s)
         if !s.requested && s.telemetry.finished && s.frame == s.loop_end { cancel_remix(mut s) }
@@ -554,7 +554,7 @@ priv fn decide(mut s: Desk, action: Action)
 }
 
 pub fn act(mut s: Desk, action: Action)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, patch.Jit, host.Worker, relay.Os, waves.Codec } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, Rendering, relay.Os, waves.Codec } {
     try { decide(mut s, action)? } catch { e => {
         if e.code == 4 || action is .Compare | .Apply { forget_comparison(mut s) }
         s.status = e.message.clone()

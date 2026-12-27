@@ -115,7 +115,7 @@ priv fn engine_summary(r: EngineReport) -> Reply {
 /// the same paced transport checks. A plain check stops after a sounding run.
 /// Play observes the first three seconds from the cue or the natural end.
 pub fn check_engine(path: str, profile: str, period: u64) -> Reply
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, Rendering, waves.Codec } fails { Error } {
     if period != 480 && period != 512 { fail Error { code: 2, message: "--period expects 480 or 512" } }
     let mode = match profile {
         "" => "check"

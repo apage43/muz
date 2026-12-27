@@ -1,7 +1,7 @@
 namespace session
 
 test "automatic instruments play every part through the authored master only when no track exists" {
-    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+    provide { std.sys.Host, waves.Codec, Rendering } {
         let dir = std.r#test.TempDir.with_prefix("bmz-default-tracks")?
         defer dir.close_quiet()
         let path = dir.join("default.mz")?

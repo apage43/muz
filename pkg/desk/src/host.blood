@@ -1,6 +1,6 @@
 namespace desk
 
-priv fn initial(args: Args) -> Studio needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+priv fn initial(args: Args) -> Studio needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     let configured = std.sys.Env.var("BMZ_LIBRARY") ?? (std.sys.Env.var("MZ_LIBRARY") ?? "")
     let roots = catalog.roots(args.roots, configured, std.sys.Env.var("HOME") ?? "")
     let primary = if args.path.is_empty() { "" } else { home_path(args.path) }
@@ -46,7 +46,7 @@ priv fn initial(args: Args) -> Studio needs { std.sys.Fs, std.sys.Env, std.sys.P
     app
 }
 
-priv fn pulse(mut s: Studio, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+priv fn pulse(mut s: Studio, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     if s.live.active || s.live.requested {
         let failed = s.live.worker_failed
         session.act(mut s.live, .Refresh)
@@ -61,7 +61,7 @@ priv fn pulse(mut s: Studio, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.
 }
 
 priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, inbox: std.sync.Channel<Load>, outbox: std.sync.Channel<Loaded>)
-        needs { ui.WindowHost, ui.Titlebar, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        needs { ui.WindowHost, ui.Titlebar, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     let next_watch = 0u64
     let next_refresh = 0u64
     let next_paint = 0u64
@@ -180,7 +180,7 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
 }
 
 priv fn run_studio(args: Args) -> u8
-        needs { ui.WindowHost, ui.Titlebar, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.sys.Random, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        needs { ui.WindowHost, ui.Titlebar, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     let app = initial(args)
     if !args.change.is_empty() && !app.live.staged { std.sys.Stdio.eprintln(app.live.status); return 1 }
     if !args.render.is_empty() {

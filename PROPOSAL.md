@@ -95,6 +95,8 @@ To check playback without opening a window or audio device, run `BMZ_PROFILE=pla
 
 If Auto would record first (`seek.outcome = auto_bounce`) or the observed window is still buffering (`preparing`), the Play probe cancels, reports the measured DSP time per second of music (`render_ratio`) and exits 4. No audio was played or compared. `bounce_seconds` estimates the total render time from the sampled workload; later sections can cost more or less.
 
+Playback and export process independent tracks, buses and plugin chains in parallel. Sidechains wait for their sources, and the mix always adds inputs in score order. Device times in `--profile` overlap; use the Play probe’s `render_ratio` to judge whether the whole graph can keep up. For a single-thread comparison, start the process doing the work with `BLOOD_THREADS=1` (for example, `BLOOD_THREADS=1 bmz render . --no-daemon --fresh -o serial.wav`).
+
 Desk and the CLI reuse compiled patch code across launches. This does not reuse audio, notes, knob values or instrument state. A changed patch body that generates different code recompiles independently of its neighbors. Set `BMZ_JIT_CACHE=trace` for per-module hits and compiles on stderr, or `BMZ_JIT_CACHE=0` to disable disk reuse. The private object cache lives in `$XDG_CACHE_HOME/bmz/jit` (default `~/.cache/bmz/jit`); its authentication key lives separately under `$XDG_STATE_HOME/bmz` (default `~/.local/state/bmz`). Removing the cached objects forces a rebuild. Missing, unsafe or unusable storage does not prevent playback.
 
 ### Finish a record

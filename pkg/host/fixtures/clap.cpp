@@ -54,6 +54,8 @@ clap_process_status process(P plug, const clap_process_t *block) {
     if (!block->transport || (block->transport->tempo <= 0 && block->in_events->size(block->in_events)) ||
         (probe::fault("transport") && (!p.offline || block->transport->tempo != 97 || block->transport->tsig_num != 7)))
         return CLAP_PROCESS_ERROR;
+    if (block->frames_count && (block->transport->flags & CLAP_TRANSPORT_IS_PLAYING) && !p.rendezvous('C'))
+        return CLAP_PROCESS_ERROR;
     p.trace.begin(std::llround(block->transport->song_pos_seconds * p.rate / CLAP_SECTIME_FACTOR), block->frames_count);
     auto *events = block->in_events;
     bool echo = p.instrument && probe::fault("note-output");

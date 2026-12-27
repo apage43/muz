@@ -28,7 +28,7 @@ priv fn monitor(p: Project, selected: u64, changes: [sound.Change]) -> Option<ou
 }
 
 priv fn perform_key(mut s: Desk, pitch: u64, velocity: u64, preview: bool, midi: bool)
-        needs { output.Linux, patch.Jit, host.Worker } {
+        needs { output.Linux, Rendering } {
     if s.worker_failed { return }
     // Neither a changed target nor an unavailable replacement instrument may
     // trap a held key. Release by ownership, not the current route.

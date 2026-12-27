@@ -1,0 +1,76 @@
+namespace sound
+
+@derive(Copy)
+priv struct Quantum { frames: u64, elapsed: u64, rate: u64, profile: bool }
+
+// The selected graph can be shallower than the score: a freeze or a solo
+// removes incoming edges. Include detectors even though they aren't summed.
+// Stable grouping leaves each channel's own reduction order untouched.
+priv fn plan_waves(mut e: Engine, choice: Selection) needs { std.tasks.Tasks } {
+    let depth = Vec.filled<u64>(choice.active.len(), 0)
+    for c in e.channels {
+        let level = 0u64
+        for feed in choice.through[c.route] { level = std.num.max(level, depth[feed.source] + 1) }
+        depth[c.route] = level
+        if level == e.waves.len() { e.waves.push(0) }
+        e.waves[level] += 1
+    }
+    if e.waves.len() < e.channels.len() {
+        e.channels.sort_by { a, b => depth[a.route].cmp(depth[b.route]) }
+        e.parallel = std.tasks.Tasks.width() > 1
+    }
+    let end = 0u64
+    for count in mut e.waves { end += count; count = end }
+}
+
+// The pool lends each job one disjoint channel and borrows the immutable
+// graph and already published inputs until the whole dispatch has joined.
+// The subnormal mode is thread-local: set it on the executing carrier, not
+// around pool startup, and restore it even if an isolated host fails.
+priv fn run_wave(mut channels: [Channel], m: score.Score, p: Plan, buses: [Bus], cuts: [Cut], key: Option<perform.Plan>,
+                 times: [Time], q: Quantum, parallel: bool) needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
+    if channels.len() == 1 || !parallel {
+        let changed = patch.NativeCode.audio_begin()
+        defer patch.NativeCode.audio_end(changed)
+        for c in mut channels { run_channel(m, p, mut c, buses, cuts, key, times, q)? }
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut channels, 1) { _, mut group =>
+        let changed = patch.NativeCode.audio_begin()
+        defer patch.NativeCode.audio_end(changed)
+        try { run_channel(m, p, mut group[0], buses, cuts, key, times, q)? }
+        catch { err => group[0].problem = .Some(move err) }
+    }
+    // Report the first failing route in plan order, not the fastest failure.
+    for c in mut channels { if c.problem.take() is .Some(err) { fail move err } }
+}
+
+priv fn exchange_buses(mut channels: [Channel], mut buses: [Bus]) {
+    for c in mut channels { std.mem.swap(mut c.bus, mut buses[c.route]) }
+}
+
+priv fn execute_block(mut e: Engine, m: score.Score, p: Plan, cuts: [Cut], frames: u64) -> bool
+        needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
+    let q = Quantum { frames, elapsed: e.at - (e.prime_end - e.latency), rate: e.rate, profile: e.profiling }
+    let retime = false
+    let start = 0u64
+    for end in e.waves {
+        // Move only the buffer handles. The insert tap is the working buffer;
+        // no route reads its own bus or another member of this wave.
+        exchange_buses(mut e.channels[start..end], mut e.buses)
+        errdefer exchange_buses(mut e.channels[start..end], mut e.buses)
+        run_wave(mut e.channels[start..end], m, p, e.buses, cuts, e.key_plan, e.times, q, e.parallel)?
+        exchange_buses(mut e.channels[start..end], mut e.buses)
+        for i in start..end {
+            let c = e.channels[i]
+            if c.player.kind != .None { publish_counts(mut e.profiles[c.player.device], c.counts) }
+            for stage in c.stages { publish_counts(mut e.profiles[stage.device], stage.counts) }
+            for h in mut e.channels[i].hosts {
+                if h.retime { retime = true; h.retime = false }
+                if e.auto_tail && h.session.tail > h.initial_tail { e.minimum = e.end }
+            }
+        }
+        start = end
+    }
+    retime
+}

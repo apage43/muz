@@ -1,7 +1,7 @@
 namespace sound
 
-// Workers live in a flat, engine-owned table. Even a failed nested insert or
-// partially wired strip leaves its process reachable by close().
+// Each route owns a flat table of plugin workers, so close() can reach
+// every process even if wiring fails partway through a nested insert.
 priv struct Hosted {
     session: host.Session = host.session()
     initial_tail: u64 = 0
@@ -163,7 +163,7 @@ priv fn quantum(clock: conductor.Clock, t: Time, rate: u64, remaining: u64) -> (
     (transport, count)
 }
 
-priv fn submit(mut h: Hosted, d: Device, transport: host.Transport, mut block: Planes, base: u64, mut profile: Profile)
+priv fn submit(mut h: Hosted, d: Device, transport: host.Transport, mut block: Planes, base: u64, mut profile: Counts)
         needs { host.Worker } fails { roll.Error } {
     if h.events.len() > 65536 { fail plugin_error(d, "too many simultaneous events at frame ${transport.frame}") }
     if !host.process(mut h.session, transport, h.events, mut h.pcm, h.side) { fail plugin_error(d, h.session.error) }
@@ -202,7 +202,7 @@ priv fn submit(mut h: Hosted, d: Device, transport: host.Transport, mut block: P
 }
 
 priv fn plugin_insert(mut h: Hosted, mut proc: Processor, d: Device, clock: conductor.Clock, sources: [Bus],
-                      mut block: Planes, times: [Time], rate: u64, n: u64, lead: u64, mut profile: Profile)
+                      mut block: Planes, times: [Time], rate: u64, n: u64, lead: u64)
         needs { dsp.Math, host.Worker } fails { roll.Error } {
     let base = 0u64
     while base < n {
@@ -226,13 +226,13 @@ priv fn plugin_insert(mut h: Hosted, mut proc: Processor, d: Device, clock: cond
             j += 1
             if h.events.len() >= 32768 { break }
         }
-        submit(mut h, d, transport, mut block, base, mut profile)?
+        submit(mut h, d, transport, mut block, base, mut proc.counts)?
         base += j
     }
 }
 
 priv fn plugin_play(mut h: Hosted, mut s: Player, d: Device, plan: perform.Plan, clock: conductor.Clock,
-                    buses: [Bus], mut block: Planes, times: [Time], n: u64, mut profile: Profile) needs { dsp.Math, host.Worker } fails { roll.Error } {
+                    buses: [Bus], mut block: Planes, times: [Time], n: u64, mut profile: Counts) needs { dsp.Math, host.Worker } fails { roll.Error } {
     let base = std.num.min(n, s.prime)
     for i in 0..base { block.left[i] = 0.0; block.right[i] = 0.0 }
     s.prime -= base

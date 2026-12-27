@@ -148,7 +148,7 @@ priv fn seek_presented(st: output.Status, span: EngineLoop, pcm: [f32]) fails { 
 
 // Independent, unpaged renders of the partial traversal and the loop. Hash
 // the concatenated little-endian stereo float samples, without packet padding.
-priv fn seek_reference(s: Desk, cue: u64, pcm: [f32], mut r: EngineReport) needs { patch.Jit, host.Worker } fails { Error } {
+priv fn seek_reference(s: Desk, cue: u64, pcm: [f32], mut r: EngineReport) needs { Rendering } fails { Error } {
     let .Some(p) = s.saved else { fail engine_problem("no score at seek verification") }
     let intro: Option<Audio> = if cue == s.loop_start { .None } else {
         let opts = listen_options(s)
@@ -199,7 +199,7 @@ priv fn seek_pause(mut s: Desk, span: EngineLoop, mut r: EngineReport) needs { o
 }
 
 priv fn check_seek(mut s: Desk, move p: Project, mut r: EngineReport, launched: u64)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, Rendering, waves.Codec } fails { Error } {
     projection(mut s, p)?
     if !s.playable { fail engine_problem(s.status) }
     s.saved = .Some(move p)

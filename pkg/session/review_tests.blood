@@ -74,7 +74,7 @@ test "a changed or withdrawn pending edit invalidates only its own ABX pair" {
 }
 
 test "Desk only opens the chosen attachments and records the confirmed slot after refresh" {
-    provide { std.sys.Host, patch.Jit, host.Worker, relay.Os, journal.Os, output.Linux, waves.Codec } {
+    provide { std.sys.Host, Rendering, relay.Os, journal.Os, output.Linux, waves.Codec } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-feedback")?
         defer tmp.close_quiet()
         let path = tmp.join("loop.mz")?

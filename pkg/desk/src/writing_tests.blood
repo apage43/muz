@@ -1,6 +1,6 @@
 namespace desk
 
-priv fn load_now(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+priv fn load_now(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     request_open(mut s, path)
     match s.load.take() {
         .Some(.Piece { ticket, path: file }) => adopt(mut s, ticket, session.open(file))
@@ -15,7 +15,7 @@ priv fn draw_pitch(mut s: Studio, step: u64, midi: u64) {
 }
 
 test "saving an older review never clears newer notes; a late reopen cannot undo publication" {
-    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
         let d = std.r#test.TempDir.with_prefix("bmz-score-save")?
         defer d.close_quiet()
         let path = d.join("song.mz")?
@@ -61,7 +61,7 @@ test "saving an older review never clears newer notes; a late reopen cannot undo
 }
 
 test "saving the parked proposal keeps the active track's independent draft editable" {
-    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
         let d = std.r#test.TempDir.with_prefix("bmz-two-parts")?
         defer d.close_quiet()
         let path = d.join("duet.mz")?
@@ -88,7 +88,7 @@ test "saving the parked proposal keeps the active track's independent draft edit
 }
 
 test "broken, source-only and reordered spines cannot consume or misplace a parked draft" {
-    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
         let d = std.r#test.TempDir.with_prefix("bmz-version")?
         defer d.close_quiet()
         let root = d.path()
@@ -130,7 +130,7 @@ test "broken, source-only and reordered spines cannot consume or misplace a park
 }
 
 test "a file link remains read-only and a parked blank reserves its path even across split" {
-    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
         let d = std.r#test.TempDir.with_prefix("bmz-owners")?
         defer d.close_quiet()
         let root = d.path()
@@ -166,7 +166,7 @@ test "a file link remains read-only and a parked blank reserves its path even ac
 }
 
 test "an overlong sibling rejected before install leaves the existing graph and history current" {
-    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
         let d = std.r#test.TempDir.with_prefix("bmz-activate")?
         defer d.close_quiet()
         let root = d.path()
@@ -192,7 +192,7 @@ test "an overlong sibling rejected before install leaves the existing graph and 
 }
 
 test "recreating the same score and repeating a reviewed edit after revert use new journal operations" {
-    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
         let d = std.r#test.TempDir.with_prefix("bmz-operation")?
         defer d.close_quiet()
         let path = d.join("repeat.mz")?
@@ -213,7 +213,7 @@ test "recreating the same score and repeating a reviewed edit after revert use n
 }
 
 test "a split must compare automation and mute windows even when all performed notes match" {
-    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
         let d = std.r#test.TempDir.with_prefix("bmz-split-mix")?
         defer d.close_quiet()
         let path = d.join("mix.mz")?

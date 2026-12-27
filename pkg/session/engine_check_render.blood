@@ -9,13 +9,13 @@ priv struct EngineSample {
     pitch: u64 = 60
 }
 
-priv fn engine_begin(p: Project, profile: bool, live: bool) -> sound.Engine needs { patch.Jit, host.Worker } fails { Error } {
+priv fn engine_begin(p: Project, profile: bool, live: bool) -> sound.Engine needs { Rendering } fails { Error } {
     let opts = sound.Options { block: ENGINE_BLOCK, profile, live }
     if profile { for track in p.music.routing.tracks { opts.meters.push(track.id.clone()) } }
     try { sound.begin(p.music, p.rig, move opts, [])? } catch { e => fail export_error(p, e) }
 }
 
-priv fn engine_reference(p: Project) -> str needs { patch.Jit, host.Worker } fails { Error } {
+priv fn engine_reference(p: Project) -> str needs { Rendering } fails { Error } {
     let e = engine_begin(p, false, false)?
     defer sound.close(mut e)
     let hash = std.hash.Blake3.new()
@@ -31,7 +31,7 @@ priv fn engine_reference(p: Project) -> str needs { patch.Jit, host.Worker } fai
 
 // Compare unpaged audio after the paced observation. Hosted devices can
 // deliberately select different oversampling and latency for offline export.
-priv fn play_reference(s: Desk, q: SeekStats, pcm: [f32], mut r: EngineReport) needs { patch.Jit, host.Worker } fails { Error } {
+priv fn play_reference(s: Desk, q: SeekStats, pcm: [f32], mut r: EngineReport) needs { Rendering } fails { Error } {
     let .Some(p) = s.saved else { fail engine_problem("no score at playback verification") }
     let opts = live_options(s)
     plugin_options(s, mut opts)
@@ -178,7 +178,7 @@ priv fn engine_stats(mut r: EngineReport, move times: Vec<EngineBlock>) {
 }
 
 priv fn engine_run(p: Project, mut player: output.Player, mut r: EngineReport) -> EngineSample
-        needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
+        needs { output.Linux, Rendering } fails { Error } {
     let e = engine_begin(p, true, r.profile != "offline")?
     defer sound.close(mut e)
     let sample = EngineSample {}

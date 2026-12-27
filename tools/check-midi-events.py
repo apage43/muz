@@ -208,6 +208,96 @@ def check(label, name, fmt, events):
         assert any(e.frame == 16000 and e.kind == 'on' and e.key == 62 for e in notes)
 
 
+def render_reference(cli, reference, name, path, section=()):
+    cmd = [reference, 'render', 'song.mz', *FLAGS, *section, '-o', cli.root / f'{name}-reference.wav']
+    result = subprocess.run(cmd, cwd=cli.root, env=cli.env | {'BMZ_PROBE_EVENTS': str(path)},
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+    assert result.returncode == 0 and path.exists(), (name, result.returncode, result.stdout[-1500:], result.stderr[-1500:])
+
+
+def route_streams(label, directory, block, mode):
+    # Identify receivers by their distinct opening pitches, never by PID or
+    # launch order. Keep each complete ABI stream in its original order.
+    # First key: second key, transition, release, CC1, initial wheel MSB.
+    lines = {48: (55, 4000, 8000, 32, 32),
+             64: (62, 4000, 12000, 64, 96),
+             83: (77, 8000, 12000, 96, 32)}
+    streams = {}
+    for path in directory.iterdir():
+        if not path.is_file():
+            continue
+        events = read_events(path, block)
+        if mode == 'midi-only':
+            assert all(e.kind == 'midi' for e in events), (label, events)
+            notes = [(e.frame, 'on' if e.detail == 144 else 'off', e.key)
+                     for e in events if e.detail in (144, 128)]
+        else:
+            notes = [(e.frame, e.kind, e.key) for e in events if e.kind in ('on', 'off')]
+        assert notes, (label, events)
+        first = notes[0][2]
+        assert first in lines and first not in streams, (label, first, streams.keys())
+        second, change, end, cc, wheel = lines[first]
+        assert notes == [(0, 'on', first), (change, 'off', first),
+                         (change, 'on', second), (end, 'off', second)], (label, notes)
+        if mode == 'vst3':
+            assert [(e.detail, e.value) for e in events if e.frame == 0 and e.kind == 'param'] == [
+                (9, cc/127), (10, wheel*128/16383)], (label, events)
+        else:
+            assert [(e.detail, e.key, e.value) for e in events
+                    if e.frame == 0 and e.kind == 'midi' and e.detail in (176, 224)] == [
+                (176, 1, cc), (224, 0, wheel)], (label, events)
+        streams[first] = events
+    assert streams.keys() == lines.keys(), (label, 'receiving pitches', streams.keys())
+    return streams
+
+
+def parallel_routes(cli, reference, fmt, fault):
+    mode = fault or fmt
+    name = f'parallel-{mode}'
+    cli.score('''piece receivers
+meter 4/4
+tempo 120bpm
+form a:1
+tail 0s
+part lowline in a : Poly {
+  score { | c3:q@cc(1,32)@bend(-2st) g3:q@bend(1st) r:h | }
+  with gate(100%)
+}
+part midline in a : Poly {
+  score { | e4:q@cc(1,64)@bend(1st) d4:h@bend(-2st) r:q | }
+  with gate(100%)
+}
+part highline in a : Poly {
+  score { | b5:h@cc(1,96)@bend(-2st) f5:q@bend(1st) r:q | }
+  with gate(100%)
+}
+track lower = lowline -> {fmt}("probe") -> master @ 0dB
+track middle = midline -> {fmt}("probe") -> master @ 0dB
+track upper = highline -> {fmt}("probe") -> master @ 0dB
+'''.replace('{fmt}', fmt))
+    cli.env['BMZ_PROBE_FAULT'] = fault
+    baseline = None
+    if reference:
+        directory = cli.root / f'{name}-reference.events'
+        directory.mkdir()
+        render_reference(cli, reference, name, directory)
+        baseline = route_streams((name, 'reference'), directory, 0, mode)
+    for threads in (1, 3):
+        for block in (127, 4000, 5003):
+            label = f'{name}-{threads}t-{block}'
+            directory = cli.root / f'{label}.events'
+            directory.mkdir()
+            cli.env.update(BLOOD_THREADS=str(threads), BMZ_PROBE_EVENTS=str(directory))
+            report, _ = cli.export(label, *FLAGS, '--profile', f'--block-size={block}')
+            assert report['lost'] == 0 and all(p['lost'] == 0 for p in report['profiles']), (label, report['profiles'])
+            streams = route_streams(label, directory, block, mode)
+            if baseline is None:
+                baseline = streams
+            else:
+                for key, expected in baseline.items():
+                    compare((label, key), expected, streams[key])
+
+
 def qualify(binary, reference, fmt, root):
     cli = Cli(root, binary)
     shutil.copy2(binary.with_name('bmz-host'), root / 'bmz-host')
@@ -231,10 +321,7 @@ track lead = line -> {fmt}("probe"{settings}) -> master @ 0dB
         baseline = None
         if reference:
             path = root / f'{name}-reference.events'
-            cmd = [reference, 'render', 'song.mz', *FLAGS, *section, '-o', root / f'{name}-reference.wav']
-            result = subprocess.run(cmd, cwd=root, env=cli.env | {'BMZ_PROBE_EVENTS': str(path)},
-                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
-            assert result.returncode == 0 and path.exists(), (label, result.returncode, result.stdout[-1500:], result.stderr[-1500:])
+            render_reference(cli, reference, name, path, section)
             baseline = read_events(path, 0)
         for block in ((64, 127, 4000) if name == 'boundary' else (127, 5003)):
             path = root / f'{name}-{block}.events'
@@ -249,6 +336,9 @@ track lead = line -> {fmt}("probe"{settings}) -> master @ 0dB
                 baseline = events
             else:
                 compare((label, block), baseline, events)
+    parallel_routes(cli, reference, fmt, '')
+    if fmt == 'clap':
+        parallel_routes(cli, reference, fmt, 'midi-only')
 
 
 def main():
@@ -261,7 +351,7 @@ def main():
     for fmt in ('clap', 'vst3'):
         with tempfile.TemporaryDirectory(prefix='bmz-events-') as directory:
             qualify(binary, reference, fmt, Path(directory))
-    print('Hosted events: CLAP, MIDI-only and VST3 order, timing, switches, bend, pressure, legato and chase passed' +
+    print('Hosted events: CLAP, MIDI-only and VST3 parallel routes, order, timing, switches, bend, pressure, legato and chase passed' +
           (' against mz' if reference else ' across block sizes'))
 
 

@@ -134,7 +134,7 @@ priv fn health_poll(mut s: Studio) -> bool needs { relay.Os } {
 }
 
 priv fn health_tick(mut s: Studio, now: u64) -> bool
-        needs { std.sys.Fs, std.sys.Env, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+        needs { std.sys.Fs, std.sys.Env, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     health_bind(mut s)
     let changed = health_poll(mut s)
     if s.page != .Health || !s.managed || s.live.daemon != "auto" { s.health.confirm_restart = false }

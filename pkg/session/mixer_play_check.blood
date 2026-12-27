@@ -26,7 +26,7 @@ priv fn play_presented(s: Desk, q: SeekStats, pcm: [f32]) fails { Error } {
 }
 
 priv fn check_play(mut s: Desk, move p: Project, mut r: EngineReport, launched: u64)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, Rendering, waves.Codec } fails { Error } {
     projection(mut s, p)?
     if !s.playable { fail engine_problem(s.status) }
     let hosted = p.rig.devices.any({ d => d.hosted })

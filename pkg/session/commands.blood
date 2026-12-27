@@ -43,7 +43,7 @@ priv fn prepare_delivery(mut p: Project, req: Request, opts: sound.Options)
 }
 
 priv fn inspect(mut p: Project, req: Request, base: str) -> Reply
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, patch.Jit, waves.Codec, host.Worker, singer.Worker } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Rendering, waves.Codec, singer.Worker } fails { Error } {
     if req.job is .Eval {
         if req.action == "events" {
             playable(mut p)?
@@ -79,7 +79,7 @@ priv fn inspect(mut p: Project, req: Request, base: str) -> Reply
 }
 
 pub fn execute(req: Request) -> Reply
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, journal.Os, patch.Jit, waves.Codec, host.Worker, singer.Worker } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, journal.Os, Rendering, waves.Codec, singer.Worker } fails { Error } {
     // A legacy tree is evidence, not a BMZ session. Never resume its log.
     if req.job is .Migrate { return migrate(req)? }
     if replay_before_load(req)? is .Some(prior) { return prior }

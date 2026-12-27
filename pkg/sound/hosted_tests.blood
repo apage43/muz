@@ -41,7 +41,7 @@ track lead = line -> plugin("test", legato_notes = true) -> master
 }
 
 test "fast seek chases the last controller and the middle of a note ramp; preview and exact retain separate origins" {
-    provide { std.sys.Host, host.Worker, patch.Jit, waves.Codec } {
+    provide { std.sys.Host, host.Worker, patch.Jit, waves.Codec, std.tasks.PoolTasks } {
         let m = input_score(r#"piece seek
 tempo 120bpm
 form a:4
@@ -85,7 +85,7 @@ track lead = line -> synth.studio() -> master
 }
 
 test "pinned singing audio replaces the player, interpolates both channels and invalidates by PCM" {
-    provide { std.sys.Host, patch.Jit, waves.Codec, host.Worker } {
+    provide { std.sys.Host, patch.Jit, waves.Codec, host.Worker, std.tasks.PoolTasks } {
         let m = input_score(r#"piece sung
 form a:1
 part line in a : Poly { score { | c4:w | } }

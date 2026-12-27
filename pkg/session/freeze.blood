@@ -110,7 +110,7 @@ priv fn freeze_open(mut s: Desk) needs { std.sys.Fs, std.sys.Env } {
 }
 
 priv fn freeze_capture(p: Project, move opts: sound.Options, capacity: u64) -> Vec<f32>
-        needs { patch.Jit, host.Worker } fails { Error } {
+        needs { Rendering } fails { Error } {
     // Always rebuild from the prepared source, including on refreeze: never
     // feed the previous take back into itself or borrow a preview checkpoint.
     // A quiet pre-fader tail may still be audible through a downstream boost
@@ -134,7 +134,7 @@ priv fn freeze_capture(p: Project, move opts: sound.Options, capacity: u64) -> V
 }
 
 priv fn freeze_change(mut s: Desk, strip: u64, redo: bool)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, Rendering, waves.Codec } fails { Error } {
     if strip >= s.strips.len() { fail conflict("Choose a strip to freeze") }
     let .Some(p) = s.saved else { fail conflict("Open a score before freezing") }
     if s.unsaved || s.revision != p.revision { fail conflict("Save or reopen this score before freezing") }

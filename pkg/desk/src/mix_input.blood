@@ -57,7 +57,7 @@ priv fn mix_step(mut s: Studio, delta: i64) needs { std.sys.Fs, std.sys.Env, std
     if tab == .Devices { mix_focus(mut s, index) } else { select_strip(mut s, index) }
 }
 
-priv fn mix_change(mut s: Studio, target: session.ControlPoint, value: f64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+priv fn mix_change(mut s: Studio, target: session.ControlPoint, value: f64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, session.Rendering, waves.Codec } {
     match target {
         .Level(strip) => if value != s.live.strips[strip].db { mix_edit(mut s, .Level { strip, db: value }) }
         .Pan(strip) => if value != s.live.strips[strip].pan { mix_edit(mut s, .Pan { strip, pan: value }) }
@@ -67,7 +67,7 @@ priv fn mix_change(mut s: Studio, target: session.ControlPoint, value: f64) need
     }
 }
 
-priv fn mix_action(mut s: Studio, move action: MixAction) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+priv fn mix_action(mut s: Studio, move action: MixAction) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, session.Rendering, waves.Codec } {
     if !(action is .Begin(_) | .Change { .. }) { s.console.drag = .None }
     match action {
         .Tab(tab) => {

@@ -53,7 +53,7 @@ priv fn review_all(mut d: DraftList) {
     for row in d.rows { if row.state == "staged" { d.included.push(row.id.clone()) } }
 }
 
-priv fn review_link(mut s: Studio, id: str) needs { std.sys.Fs, journal.Os, relay.Os, std.sys.Env, std.sys.Process, std.sys.Random, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+priv fn review_link(mut s: Studio, id: str) needs { std.sys.Fs, journal.Os, relay.Os, std.sys.Env, std.sys.Process, std.sys.Random, output.Linux, session.Rendering, waves.Codec } {
     if s.live.review.active { let _ = session.review(mut s.live, .Stop) }
     s.discussion.tab = .Drafts
     s.discussion.drafts.history = true
@@ -67,7 +67,7 @@ priv fn review_link(mut s: Studio, id: str) needs { std.sys.Fs, journal.Os, rela
     }
 }
 
-priv fn review_draft_action(mut s: Studio, action: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, patch.Jit, host.Worker, relay.Os, waves.Codec } {
+priv fn review_draft_action(mut s: Studio, action: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, session.Rendering, relay.Os, waves.Codec } {
     let d = s.discussion.drafts
     if d.index >= d.rows.len() { return }
     let focus = d.rows[d.index]

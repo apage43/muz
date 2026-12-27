@@ -93,7 +93,7 @@ priv fn health_scanned(mut s: Studio, ticket: u64, move result: session.SourceWa
 }
 
 priv fn health_watch_tick(mut s: Studio, now: u64) -> bool
-        needs { std.sys.Fs, std.sys.Env, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+        needs { std.sys.Fs, std.sys.Env, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     if s.live.unsaved || s.live.project.is_empty() || !s.library.pending.is_empty() { return false }
     if s.health.watch.open != 0 {
         let accepted = s.health.watch.open == s.library.generation && !s.library.failures.contains(s.health.watch.target)

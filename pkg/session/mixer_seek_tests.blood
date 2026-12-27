@@ -1,7 +1,7 @@
 namespace session
 
 test "a deep Desk seek starts four seconds behind the cursor, not behind its containing loop" {
-    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, journal.Os, relay.Os, output.Linux } {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-seek")?
         defer tmp.close_quiet()
         let s = untitled(tmp.join("deep.mz")?, "piece deep\ntempo 120bpm\nform verse:64\ntail 0s\ntrack notes = note(C4) -> synth.studio() -> master\n")?
@@ -29,7 +29,7 @@ test "a deep Desk seek starts four seconds behind the cursor, not behind its con
 }
 
 test "a seek one frame before wrap primes both sides and repeats from the loop head" {
-    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, Rendering, waves.Codec } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-seam")?
         defer tmp.close_quiet()
         let s = untitled(tmp.join("seam.mz")?, "piece seam\nform a:1\ntrack lead = note(C4) -> synth.studio() -> master\n")?
@@ -49,7 +49,7 @@ test "a seek one frame before wrap primes both sides and repeats from the loop h
 }
 
 test "a one-section score only repeats by choice; releasing it preserves the cue and replay starts at zero" {
-    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, journal.Os, relay.Os, output.Linux } {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-once")?
         defer tmp.close_quiet()
         let s = untitled(tmp.join("one.mz")?, "piece one\nform solo:1\ntail 0s\ntrack lead = note(C4) -> synth.studio() -> master\n")?
@@ -73,7 +73,7 @@ test "a one-section score only repeats by choice; releasing it preserves the cue
 }
 
 test "Play drains the release, a pause resumes inside it and a whole-form loop cuts at the bar" {
-    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, output.Linux } {
+    provide { std.sys.Host, Rendering, waves.Codec, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-release")?
         defer tmp.close_quiet()
         let s = untitled(tmp.join("piece.mz")?, "piece ring\nmeter 1/4\ntempo 240bpm\nform solo:1\ntail 0.125s\ntrack lead = note(C4, 1beats) -> synth.studio() -> master\n")?
@@ -121,7 +121,7 @@ test "startup covers UI gaps, another chase and sustained slower-than-real-time 
 }
 
 test "Auto needs sustained late DSP and an unfunded lead, not one long stall or an expensive finish" {
-    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, Rendering, waves.Codec } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-pace")?
         defer tmp.close_quiet()
         let s = untitled(tmp.join("pace.mz")?, "piece pace\ntempo 120bpm\nform a:12\ntail 0s\ntrack voice = note(C4) -> synth.studio() -> master\n")?
@@ -151,7 +151,7 @@ test "Auto needs sustained late DSP and an unfunded lead, not one long stall or 
 }
 
 test "cancelling, seeking, releasing transport or changing the mix retires automatic playback before publication" {
-    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, journal.Os, relay.Os, output.Linux } {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-auto")?
         defer tmp.close_quiet()
         let s = untitled(tmp.join("auto.mz")?, "piece slow\nform a:1 b:1\ntail 0s\ntrack voice = note(C4) -> synth.studio() -> master\n")?

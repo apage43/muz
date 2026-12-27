@@ -29,7 +29,7 @@ priv fn check_references(mut capture: gate.Acoustics, checks: gate.Report, specs
 }
 
 priv fn measure(p: Project, move opts: sound.Options, mut capture: gate.Acoustics)
-        needs { patch.Jit, host.Worker } fails { roll.Error } {
+        needs { Rendering } fails { roll.Error } {
     opts.outputs = capture.signals.clone()
     let engine: sound.Engine = sound.begin(p.music, p.rig, move opts, [])?
     defer sound.close(mut engine)
@@ -107,7 +107,7 @@ priv fn check_reply(checks: gate.Report, exit: u8) -> Reply {
 }
 
 priv fn acoustics(p: Project, req: Request, _base: str) -> Reply
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, patch.Jit, waves.Codec, host.Worker } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Rendering, waves.Codec } fails { Error } {
     if req.preview { fail Error { code: 2, message: "check requires exact audio; --preview is for audition only" } }
     if !req.audio && req.section.is_empty() && req.references.is_empty() && req.baseline.is_empty() && req.save_baseline.is_empty() {
         return check_reply(p.checks, 0)

@@ -6,7 +6,7 @@ priv fn draw_fake(mut scene: ui.Scene<Msg>, s: Studio) needs { dsp.Math } {
 }
 
 priv fn key_in(mut scene: ui.Scene<Msg>, mut s: Studio, key: ui.KeyIn)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     scene.input_with(mut s, .Key { key }, studio_draw, enqueue)
     dispatch(mut s)
     scene.invalidate()
@@ -14,7 +14,7 @@ priv fn key_in(mut scene: ui.Scene<Msg>, mut s: Studio, key: ui.KeyIn)
 }
 
 test "trace and inspect the second occurrence without changing source, transport or selection" {
-    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
         let dir = std.r#test.TempDir.with_prefix("bmz-desk")?
         defer dir.close_quiet()
         let src = std.sys.Fs.read("examples/decision/spine.mz")?
@@ -110,7 +110,7 @@ test "trace and inspect the second occurrence without changing source, transport
 }
 
 test "source to instrument to expression restores both source selections and the staged loop" {
-    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
         let dir = std.r#test.TempDir.with_prefix("bmz-desk-links")?
         defer dir.close_quiet()
         let path = dir.join("links.mz")?
@@ -193,7 +193,7 @@ track two = line -> solo(amount = 60%) -> master @ -6dB
 }
 
 test "First note skips an empty opening to the earliest performed track without editing or starting playback" {
-    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
         let dir = std.r#test.TempDir.with_prefix("bmz-desk-opening")?
         defer dir.close_quiet()
         let path = dir.join("empty.mz")?

@@ -6,7 +6,7 @@ priv fn health_deliver_scan(mut s: Studio) -> bool needs { std.sys.Fs, std.sys.E
 }
 
 test "automatic reload defers for a draft created during compile, then consumes the change once" {
-    provide { std.sys.Host, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec, relay.Os } {
+    provide { std.sys.Host, journal.Os, output.Linux, session.Rendering, waves.Codec, relay.Os } {
         let dir = std.r#test.TempDir.with_prefix("bmz-watch-adopt")?
         defer dir.close_quiet()
         let path = dir.join("song.mz")?
@@ -45,7 +45,7 @@ test "automatic reload defers for a draft created during compile, then consumes 
 }
 
 test "an earlier rescan does not reopen a project after another choice or deliver an old gate" {
-    provide { std.sys.Host, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec, relay.Os } {
+    provide { std.sys.Host, journal.Os, output.Linux, session.Rendering, waves.Codec, relay.Os } {
         let dir = std.r#test.TempDir.with_prefix("bmz-watch-epoch")?
         defer dir.close_quiet()
         let path = dir.join("song.mz")?

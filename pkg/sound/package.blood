@@ -1,6 +1,6 @@
 Package {
     name: "sound"
-    caps: [.Fs, .Env]
+    caps: [.Fs, .Env, .Scheduler]
     test_caps: [.Process]
     deps: [
         Dep { name: "host", allow_ffi: true }

@@ -51,7 +51,7 @@ priv fn snapshot_message(s: Desk, req: Request, tag: str, extra: str) -> str {
 
 pub fn run_snapshot(payload: str) -> Reply
         needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, journal.Os,
-            relay.Os, waves.Codec, patch.Jit, host.Worker, singer.Worker } fails { Error } {
+            relay.Os, waves.Codec, Rendering, singer.Worker } fails { Error } {
     let job = try { std.json.decode<SnapshotJob>(payload)? } catch { _ => fail conflict("Incomplete or oversized offline snapshot") }
     if job.engine != sound.BUILD || job.entry >= job.files.len() { fail conflict("Worker is not compatible with this Desk snapshot") }
     let req = move job.request

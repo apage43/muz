@@ -1,7 +1,7 @@
 namespace desk
 
 test "voice panel seeks a repeated syllable by occurrence and rejects stale or frozen takes at adoption" {
-    provide { std.sys.Host, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
         let dir = std.r#test.TempDir.with_prefix("bmz-choir")?
         defer dir.close_quiet()
         let path = dir.join("line.mz")?

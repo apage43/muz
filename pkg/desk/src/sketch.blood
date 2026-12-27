@@ -20,7 +20,7 @@ priv fn sk_history(mut s: Studio, redo: bool) {
 }
 
 priv fn sketch_action(mut s: Studio, action: SketchAction)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     if action is .Scope(mode) { sketch_scope(mut s, mode); return }
     if s.pad.view.end <= s.pad.view.start { return }
     let view = s.pad.view

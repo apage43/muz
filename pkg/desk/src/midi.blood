@@ -17,7 +17,7 @@ priv fn midi_stamp(mut clock: keys.Clock, transport: u64, playing: bool, bpm: f6
     tick.saturating_sub(lag.round().to_u64())
 }
 
-priv fn midi_tick(mut s: Studio) needs { output.Linux, patch.Jit, host.Worker } {
+priv fn midi_tick(mut s: Studio) needs { output.Linux, session.Rendering } {
     if !s.live.active || s.live.worker_failed {
         midi_release(mut s)
         return

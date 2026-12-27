@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Qualify score-to-worker audio with the repository's two isolated probes."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import runpy
+import select
 import shlex
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -188,9 +193,100 @@ def qualify(cli, build, fmt):
     assert selected.cast('f')[1] == .25
 
 
+def rendezvous(cli, crash):
+    # No elapsed-time test: neither processor can finish its first audio
+    # callback until both isolated workers in its dependency level arrive.
+    path = cli.root / ('crash.sock' if crash else 'mix.sock')
+    cli.env['BMZ_PROBE_RENDEZVOUS'] = str(path)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server, \
+            ThreadPoolExecutor(1) as pool, ExitStack() as clients:
+        server.bind(str(path))
+        server.listen(4)
+        server.settimeout(5)
+        if crash:
+            render = pool.submit(rejected, cli, fault='settle', words=['plugin', 'brass.tint', 'crash'])
+        else:
+            render = pool.submit(cli.export, 'concurrent', *FLAGS, '--block-size=127')
+        workers = {}
+        for expected in ((b'Cs', b'Vs'), (b'Ce', b'Ve')):
+            pair = {}
+            for _ in expected:
+                conn = clients.enter_context(server.accept()[0])
+                conn.settimeout(2)
+                tag = conn.recv(2)
+                assert tag in expected and tag not in pair, (tag, expected)
+                pair[tag] = conn
+                pid, _, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                assert pid not in workers, workers
+                fd = os.pidfd_open(pid)
+                clients.callback(os.close, fd)
+                workers[pid] = fd
+                if tag == b'Ve':
+                    victim = fd
+            if crash and b'Ve' in pair:
+                # Kill one insert while its sibling is still inside process().
+                pair.pop(b'Ve').sendall(b'x')
+                assert select.select([victim], [], [], 1)[0], 'insert did not exit'
+            for conn in pair.values():
+                conn.sendall(b'r')
+        result = render.result()
+        exited = select.select(list(workers.values()), [], [], 0)[0]
+        assert len(exited) == 4, ('leaked host workers', [pid for pid, fd in workers.items() if fd not in exited])
+        return result
+
+
+def parallel_chains(cli, build):
+    shutil.copy2(build / 'bmz-host', cli.root / 'bmz-host')
+    aliases = {}
+    for fmt in ('clap', 'vst3'):
+        module = str((build / 'host' / 'fixtures' / ('Probe.' + fmt)).resolve(strict=True))
+        aliases[fmt + '_voice'] = {'path': module, 'class': 'Probe Synth'}
+        aliases[fmt + '_fx'] = {'path': module, 'class': 'Probe Effect'}
+    (cli.root / 'plugins.json').write_text(json.dumps(aliases))
+    cli.score('''piece crossing
+meter 1/4
+tempo 120bpm
+form a:1
+tail 0s
+track reed = note(A4, 1beats) -> clap("clap_voice") -> winds @ 0dB, pan = -100%
+track horn = note(C4, 1beats) -> vst3("vst3_voice") -> brass @ 0dB, pan = 100%
+bus winds = [plugin("clap_fx", id = "bloom", sidechain = "horn", params = {Gain: 0.25}), fx.gain(-6dB)] -> master
+bus brass = [plugin("vst3_fx", id = "tint", sidechain = "reed", params = {Gain: 0.5}), fx.gain(-6dB)] -> master
+automate winds.bloom.Gain = curve([[0, 0.25], [0.25beats, 0.75]], "step")
+''')
+    cli.env.update(BLOOD_THREADS='1', BMZ_PROBE_FAULT='settle')
+    serial, reference = cli.export('serial', *FLAGS, '--block-size=127')
+    cli.env['BLOOD_THREADS'] = '4'
+    parallel, actual = rendezvous(cli, crash=False)
+    record['same'](actual, reference, 'parallel hosted chains')
+    # Each hard-panned voice also feeds the opposite bus at 1/4. Only the
+    # left total changes, from 1/4 + 1/4 to 3/4 + 1/4 at sample 1000.
+    samples = actual.cast('f')
+    for channel, ratio in enumerate((2, 1)):
+        early = max(map(abs, samples[channel:1800:2]))
+        later = max(map(abs, samples[2200 + channel:4000:2]))
+        assert early > .01 and abs(later / early - ratio) < .01, (channel, early, later)
+
+    def profiles(report):
+        return [{k: v for k, v in row.items() if k != 'ns'} for row in report['profiles']]
+
+    assert profiles(serial) == profiles(parallel), (serial['profiles'], parallel['profiles'])
+    assert serial['latency'] == parallel['latency'] == 9 and parallel['lost'] == 0
+    rows = {p['path']: p for p in parallel['profiles']}
+    for path, backend, latency in (('reed.instrument', 'clap', 3), ('horn.instrument', 'vst3', 3),
+                                   ('winds.bloom', 'clap', 6), ('brass.tint', 'vst3', 6)):
+        row = rows[path]
+        assert (row['backend'], row['latency'], row['tail']) == (backend, latency, 32), row
+        assert row['frames'] == parallel['frames'] + parallel['latency'], row
+    rendezvous(cli, crash=True)
+    assert not (cli.root / 'rejected.wav.partial').exists()
+
+
 if __name__ == '__main__':
     binary = Path(sys.argv[1]).resolve(strict=True)
     for name in ('clap', 'vst3'):
         with tempfile.TemporaryDirectory(prefix='bmz-external-') as directory:
             qualify(Cli(Path(directory), binary), binary.parent, name)
+    with tempfile.TemporaryDirectory(prefix='bmz-parallel-') as directory:
+        parallel_chains(Cli(Path(directory), binary), binary.parent)
     print('Hosted instruments, inserts, transport, state and failure isolation passed')

@@ -41,7 +41,7 @@ priv struct Bench {
     note: str
 }
 
-priv fn remember(mut s: Studio) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+priv fn remember(mut s: Studio) needs { output.Linux, relay.Os, session.Rendering } {
     if !s.live.playable { return }
     disarm(mut s)
     pin_scope(mut s)
@@ -148,7 +148,7 @@ priv fn rejected(mut s: Studio, ticket: u64, error: str) {
     s.live.status = if s.live.playable { "$error · still on ${s.live.project}" } else { error.clone() }
 }
 
-priv fn adopt(mut s: Studio, ticket: u64, move next: session.Desk) needs { std.sys.Fs, output.Linux, relay.Os, patch.Jit, host.Worker } {
+priv fn adopt(mut s: Studio, ticket: u64, move next: session.Desk) needs { std.sys.Fs, output.Linux, relay.Os, session.Rendering } {
     if ticket != s.library.generation || s.library.pending.is_empty() { return }
     if !health_accept(mut s, ticket) { return }
     if !choir_accept(mut s, ticket, next) { return }
@@ -234,7 +234,7 @@ priv fn new_path(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
     std.path.join(root, std.path.file_name(p) ?? "")
 }
 
-priv fn request_open(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+priv fn request_open(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     // Resolve the parent only. The selected leaf may be a link to a
     // read-only dependency outside this project's publication boundary.
     let target = new_path(path)
@@ -261,7 +261,7 @@ priv fn request_root(mut s: Studio, path: str) needs { std.sys.Env } {
 }
 
 priv fn request_new(mut s: Studio, path: str, bars: u64, top: u64, bottom: u64, bpm: u64, part: str)
-        needs { std.sys.Fs, std.sys.Env, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        needs { std.sys.Fs, std.sys.Env, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     let source = try { catalog.new_piece(bars, top, bottom, bpm, part)? } catch { e => { s.shelf.error = e.message.clone(); return } }
     let name = new_path(path)
     if name == s.live.project || s.benches.contains(name) { s.shelf.error = "A draft already owns this name · return to it or choose another"; return }
@@ -271,7 +271,7 @@ priv fn request_new(mut s: Studio, path: str, bars: u64, top: u64, bottom: u64, 
     if s.live.unsaved { s.page = .Keys; s.keys.armed = true; s.shelf.mode = .Tree }
 }
 
-priv fn request_save(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+priv fn request_save(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     if s.pad.dirty && s.live.writing.is_none() { sketch_stage(mut s); return }
     let published = ""
     if s.live.writing is .Some(d) {
@@ -303,7 +303,7 @@ priv fn request_save(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     s.live.status = label
 }
 
-priv fn request_split(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+priv fn request_split(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     if s.pad.dirty || s.pinned.len() != 0 || s.live.unsaved || s.live.writing.is_some() || s.live.staged {
         s.shelf.error = "Finish pending edits before splitting"
         return
@@ -337,7 +337,7 @@ priv fn request_split(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env,
     s.live.status = label
 }
 
-priv fn exchange(mut s: Studio, inbox: std.sync.Channel<Load>, outbox: std.sync.Channel<Loaded>) -> bool needs { std.sys.Fs, output.Linux, relay.Os, patch.Jit, host.Worker } {
+priv fn exchange(mut s: Studio, inbox: std.sync.Channel<Load>, outbox: std.sync.Channel<Loaded>) -> bool needs { std.sys.Fs, output.Linux, relay.Os, session.Rendering } {
     match s.load.take() { .Some(q) => { let _ = inbox.send(move q) }, .None => {} }
     match s.scan.take() { .Some(q) => { let _ = inbox.send(move q) }, .None => {} }
     match s.health.watch.queue.take() { .Some(q) => { let _ = inbox.send(move q) }, .None => {} }

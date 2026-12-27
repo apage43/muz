@@ -155,6 +155,7 @@ public:
         if (!active || !processing || !clock || (clock->tempo <= 0 && b.inputEvents && b.inputEvents->getEventCount()) ||
             (b.numSamples && probe::fault("transport") &&
             (!offline || clock->tempo != 97 || clock->timeSigNumerator != 7))) return kResultFalse;
+        if (b.numSamples && (clock->state & ProcessContext::kPlaying) && !rendezvous('V')) return kResultFalse;
         trace.begin(clock->projectTimeSamples, b.numSamples);
         int32 next = 0;
         auto *events = b.inputEvents;

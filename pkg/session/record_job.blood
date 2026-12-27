@@ -1,11 +1,11 @@
 namespace session
 
 priv fn take_engine(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> sound.Engine
-        needs { patch.Jit, host.Worker } fails { Error } {
+        needs { Rendering } fails { Error } {
     try { sound.begin(p.music, p.rig, move opts, cuts)? } catch { e => fail invalid(e) }
 }
 
-priv fn take_begin(mut w: TakeWork, s: Desk) needs { relay.Os, patch.Jit, host.Worker } fails { Error } {
+priv fn take_begin(mut w: TakeWork, s: Desk) needs { relay.Os, Rendering } fails { Error } {
     let .Some(p) = s.saved else { fail conflict("Score closed before recording") }
     let opts = live_options(s)
     opts.first = s.recorder.request.span.first
@@ -22,7 +22,7 @@ priv fn take_begin(mut w: TakeWork, s: Desk) needs { relay.Os, patch.Jit, host.W
 }
 
 priv fn take_check(mut s: Desk, mut w: TakeWork)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, relay.Os, Rendering, waves.Codec } fails { Error } {
     let r = s.recorder
     let pinned = !r.request.id.is_empty()
     let found: Option<u64> = if pinned { r.history.find_index({ row => row.id == r.request.id }) }
@@ -107,7 +107,7 @@ priv fn take_current(s: Desk) needs { journal.Os } fails { Error } {
     }
 }
 
-priv fn take_load(mut s: Desk, mut w: TakeWork) -> bool needs { std.sys.Fs, journal.Os, relay.Os, patch.Jit, host.Worker, output.Linux } fails { Error } {
+priv fn take_load(mut s: Desk, mut w: TakeWork) -> bool needs { std.sys.Fs, journal.Os, relay.Os, Rendering, output.Linux } fails { Error } {
     let i = w.index
     let row = s.recorder.history[i]
     if row.stored {
@@ -152,7 +152,7 @@ priv fn take_measure(samples: [f32], mut peak: f32, mut bytes: std.bytes.Bytes, 
     hash.update(bytes)
 }
 
-priv fn take_step(p: Project, cuts: [sound.Cut], mut w: TakeWork, mut e: sound.Engine) needs { patch.Jit, host.Worker, std.sys.Clock } fails { Error } {
+priv fn take_step(p: Project, cuts: [sound.Cut], mut w: TakeWork, mut e: sound.Engine) needs { Rendering, std.sys.Clock } fails { Error } {
     let start = std.sys.Clock.now()
     // Yield even on a cold exact prefix (step may return zero output). The
     // limit also bounds work with a frozen/coarse clock and cheap devices.
@@ -177,7 +177,7 @@ priv fn take_result(w: TakeWork, mut e: sound.Engine, mix: str) -> TakeRendered 
         pcm: std.enc.hex_32(w.hash.finish()), profiles: std.mem.take(mut e.profiles) }
 }
 
-priv fn take_render(mut s: Desk, mut w: TakeWork) -> bool needs { patch.Jit, host.Worker, std.sys.Clock } fails { Error } {
+priv fn take_render(mut s: Desk, mut w: TakeWork) -> bool needs { Rendering, std.sys.Clock } fails { Error } {
     let .Some(e) = w.engine.take() else { fail conflict("Recording engine is closed") }
     let .Some(p) = s.saved else { sound.close(mut e); fail conflict("Score closed during recording") }
     try { take_step(p, s.cuts, mut w, mut e)? } catch { err => { sound.close(mut e); fail move err } }
@@ -287,7 +287,7 @@ priv fn take_store(mut s: Desk, mut w: TakeWork) -> bool needs { std.sys.Fs, std
 }
 
 priv fn take_pump(mut s: Desk, mut w: TakeWork) -> bool
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, Rendering, waves.Codec, output.Linux } fails { Error } {
     if s.recorder.invalidated { fail conflict("Mix changed during recording · Retry to use the new mix") }
     match w.stage {
         .Check => { take_check(mut s, mut w)?; false }
@@ -300,7 +300,7 @@ priv fn take_pump(mut s: Desk, mut w: TakeWork) -> bool
 }
 
 pub fn record_pump(mut s: Desk)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, Rendering, waves.Codec, output.Linux } fails { Error } {
     // A transport release can arrive outside the command dispatcher. Never
     // let its automatic job finish or start playback behind the next owner.
     if s.recorder.busy && s.recorder.mode == .Auto && !s.recorder.request.play {

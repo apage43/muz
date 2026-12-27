@@ -1,7 +1,7 @@
 namespace sound
 
 test "the first live quantum chases only held bends, controller state and absolute mix automation" {
-    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, std.tasks.PoolTasks } {
         let m = input_score(r#"piece chase
 tempo 120bpm
 form a:4

@@ -44,7 +44,7 @@ priv fn review_source_stamp(root: str, row: RequestRecord, index: u64) -> str ne
 }
 
 priv fn load_review_take(p: Project, r: RequestRecord, i: u64) -> ReviewTake
-        needs { std.sys.Fs, std.sys.Env, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, Rendering, waves.Codec } fails { Error } {
     let .Some(relative) = r.candidates[i].audio_path else { fail conflict("candidate ${i + 1} has no audio attachment") }
     let path = request_path(p.root, relative)
     let stat = try { std.sys.Fs.lstat(path)? } catch { _ => fail conflict("candidate ${i + 1} · missing attachment") }
@@ -78,7 +78,7 @@ priv fn review_label(r: RequestRecord, index: u64) -> str {
 }
 
 priv fn select_review_pair(p: Project, r: RequestRecord, a: u64, b: u64) -> ListeningPair
-        needs { std.sys.Fs, std.sys.Env, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, Rendering, waves.Codec } fails { Error } {
     if a == b || a >= r.candidates.len() || b >= r.candidates.len() { fail conflict("choose two distinct candidates") }
     let first = r.candidates[a].id
     let second = r.candidates[b].id
@@ -98,7 +98,7 @@ priv fn select_review_pair(p: Project, r: RequestRecord, a: u64, b: u64) -> List
 }
 
 priv fn pending_review_pair(saved: Project, input: ComparisonInput) -> ListeningPair
-        needs { std.sys.Fs, std.sys.Env, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, Rendering, waves.Codec } fails { Error } {
     let pending = if input.draft is .Some(d) { candidate_score(saved, d)? } else { resolve(saved, input.change)? }
     let left = render(saved, input.name)?
     let right = render(pending, input.name)?

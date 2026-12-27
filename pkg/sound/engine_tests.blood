@@ -9,7 +9,7 @@ priv fn input_score(move text: str) -> score.Score needs { dsp.Math, std.sys.Fs,
     score.compile(move files.files, files.entry, files.isolated, [], .None)?
 }
 
-priv fn listen_to(m: score.Score, rig: Plan, move options: Options) -> Vec<f32> needs { patch.Jit, host.Worker } fails { roll.Error } {
+priv fn listen_to(m: score.Score, rig: Plan, move options: Options) -> Vec<f32> needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
     let e: Engine = begin(m, rig, move options, [])?
     defer close(mut e)
     let pcm: Vec<f32> = []
@@ -21,7 +21,7 @@ priv fn listen_to(m: score.Score, rig: Plan, move options: Options) -> Vec<f32> 
 }
 
 test "strip meters observe a frozen return without reactivating its instrument; an explicit stem still renders" {
-    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
         let m = input_score(r#"piece observed
 form a:1
 patch steady() { out stereo(0.25, 0.5) }
@@ -46,7 +46,7 @@ bus room = -> master
 }
 
 test "a live move glides for twenty milliseconds; a scheduled step does not" {
-    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
         let m = input_score(r#"piece fades
 tempo 120bpm
 form a:1
@@ -70,7 +70,7 @@ track left = line -> constant() -> master @ 0dB
 }
 
 test "selected track retains detector input but never sums its dry signal" {
-    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
         let m = input_score(r#"piece detector
 form a:1
 tail 0s
@@ -92,7 +92,7 @@ track voice = one -> tone() -> [fx.comp(sidechain = "key", threshold_db = -32dB,
 }
 
 test "send gain multiplies its dB level by a linear envelope on the selected tap" {
-    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
         let m = input_score(r#"piece send_level
 tempo 120bpm
 form a:1

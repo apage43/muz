@@ -85,7 +85,7 @@ priv fn engine_pause(mut player: output.Player, span: EngineLoop, mut r: EngineR
 }
 
 priv fn engine_gesture(mut s: Desk, frozen: output.Status, pitch: u64, mut r: EngineReport)
-        needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
+        needs { output.Linux, Rendering } fails { Error } {
     perform_key(mut s, pitch, 110, false, false)
     if !s.status.is_empty() { fail engine_problem(s.status) }
     let until = std.perf.now_ns() + ENGINE_TIMEOUT
@@ -119,7 +119,7 @@ priv fn engine_tally(mut player: output.Player, mut r: EngineReport) needs { out
 }
 
 priv fn engine_transport(mut s: Desk, sample: EngineSample, mut r: EngineReport)
-        needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
+        needs { output.Linux, Rendering } fails { Error } {
     let frames = sample.pcm.len() / 2
     let first = engine_loop(mut s.player, sample.pcm, frames - 1, mut r)?
     let mute = Vec.filled<f32>(sample.pcm.len(), 0.0)

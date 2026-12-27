@@ -33,7 +33,7 @@ test "timeline compact curves leave the selected vocal and its neighbour fully v
 }
 
 test "arrangement bulk folds keep a selected bus member onscreen without seeking or losing individual folds" {
-    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-timeline-fold")?
         defer tmp.close_quiet()
         let path = tmp.join("song.mz")?

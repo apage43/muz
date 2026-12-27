@@ -81,7 +81,7 @@ priv fn take_options(mut job: TakeJob, p: Project) -> sound.Options needs { rela
 }
 
 priv fn take_worker(move p: Project, extra: str) -> Reply
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.sys.Clock, std.sys.Stdio, relay.Os, patch.Jit, host.Worker } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.sys.Clock, std.sys.Stdio, relay.Os, Rendering } fails { Error } {
     let job = try { std.json.decode<TakeJob>(extra)? } catch { _ => fail conflict("Invalid recording snapshot") }
     let opts = take_options(mut job, p)?
     let cuts = try { take_cuts(p, job.cuts)? } catch { _ => fail conflict("Frozen audio changed · reopen before recording") }

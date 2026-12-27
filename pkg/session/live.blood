@@ -99,7 +99,7 @@ pub fn seek_mode(mut s: Desk) needs { output.Linux, patch.Jit, host.Worker } {
 
 // A metering scene uses one actual, bounded native excerpt, never a hardware
 // output, synthetic level or claim that the passage was heard.
-pub fn meter_scene(mut s: Desk) needs { patch.Jit, host.Worker } fails { Error } {
+pub fn meter_scene(mut s: Desk) needs { Rendering } fails { Error } {
     let .Some(p) = s.saved else { fail conflict("Choose a playable piece for the metering scene") }
     let opts = listen_options(s)
     opts.end = std.num.min(s.loop_end, opts.first + RATE)

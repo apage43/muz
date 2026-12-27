@@ -82,7 +82,7 @@ priv fn choir_enter(mut s: Studio) needs { dsp.Math } {
 }
 
 priv fn choir_action(mut s: Studio, move action: ChoirAction)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     match action {
         .Cancel => {
             if choir_active(s) {

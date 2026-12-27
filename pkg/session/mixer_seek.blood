@@ -21,7 +21,7 @@ priv struct SeekPass {
 }
 
 priv fn seek_engine(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> sound.Engine
-        needs { patch.Jit, host.Worker } fails { Error } {
+        needs { Rendering } fails { Error } {
     try { sound.begin(p.music, p.rig, move opts, cuts)? } catch { e => fail export_error(p, e) }
 }
 
@@ -63,7 +63,7 @@ priv fn seek_load(s: Desk, cue: u64, total: u64) -> Vec<u64> {
     move starts
 }
 
-priv fn begin_seek(mut s: Desk) -> SeekPass needs { patch.Jit, host.Worker } fails { Error } {
+priv fn begin_seek(mut s: Desk) -> SeekPass needs { Rendering } fails { Error } {
     let .Some(p) = s.saved else { fail conflict("No score loaded") }
     let length = s.loop_end.saturating_sub(s.loop_start)
     if length == 0 || length > MAX_FRAMES {
@@ -169,7 +169,7 @@ priv fn seek_frontier(q: SeekPass) -> u64 {
 // Never restart a processor at a page boundary. In particular, preserve
 // buffered latency and a partially emitted last block across the loop seam.
 priv fn fill_seek(mut q: SeekPass, p: Project, cuts: [sound.Cut], mut meters: Vec<Vec<f32>>, mut devices: Vec<DeviceView>, mut probe: SeekProbe)
-        -> bool needs { patch.Jit, host.Worker } fails { Error } {
+        -> bool needs { Rendering } fails { Error } {
     let began = std.perf.now_ns()
     let base = seek_frontier(q)
     let target = 2 * std.num.min(output.PAGE_FRAMES, q.total - base)
@@ -242,7 +242,7 @@ priv fn send_seek(mut s: Desk, cue: u64, total: u64, at: u64, pcm: [f32], mut pr
 }
 
 priv fn pump_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe) -> bool
-        needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+        needs { Rendering, output.Linux } fails { Error } {
     let .Some(p) = s.saved else { fail conflict("No score loaded") }
     let base = seek_frontier(q)
     let full = if q.sent != 0 && q.sent < base { q.pcm.len() >= 2 * std.num.min(output.PAGE_FRAMES, q.total - base) }

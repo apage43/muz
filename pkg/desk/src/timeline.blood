@@ -120,7 +120,7 @@ priv fn tl_zoom_msg(s: Studio, inward: bool) -> Msg {
 }
 
 priv fn timeline_action(mut s: Studio, action: TimelineAction)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     let c = tl_current(s)
     match action {
         .Unit => s.timeline.unit = match s.timeline.unit {

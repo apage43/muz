@@ -177,6 +177,49 @@ mute source during window(0.25beats, 0.5beats, ramp = 0beats, silent = true)
             assert isclose(pcm[i] / early[i], scale, abs_tol=2e-6), (label, i, pcm[i] / early[i], scale)
 
 
+def parallel(cli):
+    # Uneven routes force multiple joins: signal and detector, pre-fader
+    # sends from a processed bus, a rack with its own dry/wet compensation,
+    # then a master with lookahead. Compare every tap, not only the sum.
+    cli.score('piece waves\n' + CLOCK + '''
+patch lead() : Instrument {
+  oversample(2)
+  out stereo(osc.sine(note.freq) * env.adsr(2ms, 5ms, 85%, 100ms) * 0.25)
+}
+patch trim() : Fx { out stereo(audio.in_l * 0.8, audio.in_r * 0.7) }
+part keys = stack([note(60, 2beats), note(67, 1.75beats).shift(0.125beats)])
+track line = keys -> lead() -> [trim()] -> left_bus @ -4dB, sends = {air: -13dB}
+track bass = note(40, 2beats) -> synth.studio() -> right_bus @ -5dB
+track tick = note(72, 0.25beats) -> lead() -> right_bus @ -12dB
+track pad = keys -> synth.studio() -> left_bus @ -7dB
+bus left_bus = [fx.comp(sidechain = "tick"), trim()] -> master, sends = {air: {pre: true, gain: -6dB}}
+bus right_bus = [rack([[trim()], [rack([[fx.limiter(lookahead_ms = 3ms)]])]], mix = 75%)] -> master
+bus air = [fx.delay(time_s = 0.05s, mix = 1, feedback = 0.1)] -> master
+bus master = [fx.limiter(lookahead_ms = 1ms)]
+automate line.gain_db in turn: -6dB -> -18dB linear
+automate line.send.air.gain_linear in gap: 30% -> 90% linear
+automate right_bus.pan in gap: -50% -> 50% linear
+''')
+    for block, mode in ((127, ()), (503, ('--interpreted',))):
+        flags = ('--no-daemon', '--fresh', '--profile', '--buses', '--format=wav',
+                 '--sample-rate=8000', f'--block-size={block}', '--frames=503:19019', *mode)
+        for trial, width in enumerate((1, 2, 4, 4)):
+            cli.env['BLOOD_THREADS'] = str(width)
+            report, audio = cli.export(f'waves-{block}-{trial}', *flags, stems=True)
+            assert report['latency'] >= 32 and report['lost'] == 0
+            assert all(max(map(abs, pcm.cast('f'))) > 0 for pcm in audio.values()), audio.keys()
+            counts = [{k: v for k, v in row.items() if k != 'ns'} for row in report['profiles']]
+            assert all(row['frames'] == report['end'] + report['latency'] for row in counts)
+            if width == 1:
+                serial, profiles = audio, counts
+            else:
+                assert counts == profiles, (block, width, counts)
+                assert audio.keys() == serial.keys()
+                for name, pcm in audio.items():
+                    assert pcm == serial[name], (block, width, trial, name)
+    del cli.env['BLOOD_THREADS']
+
+
 def implicit_instruments(cli):
     parts = '''piece duo
 meter 1/4
@@ -208,5 +251,6 @@ if __name__ == '__main__':
         cli = Cli(Path(directory), Path(sys.argv[1]).resolve(strict=True))
         graph(cli)
         taps(cli)
+        parallel(cli)
         implicit_instruments(cli)
-    print('Routing passed: graph, kits, sidechains, clock, control slots, mute and sample-accurate sends')
+    print('Routing passed: graph, kits, sidechains, clock, control slots, mute, sends and serial/parallel PCM')

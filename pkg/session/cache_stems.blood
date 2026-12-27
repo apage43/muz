@@ -135,7 +135,7 @@ priv fn stem_plan(p: Project, opts: sound.Options, shape: CacheShape, checkpoint
 }
 
 priv fn stem_begin(p: Project, move opts: sound.Options, mut work: StemWork) -> sound.Engine
-        needs { patch.Jit, host.Worker } fails { Error } {
+        needs { Rendering } fails { Error } {
     if !work.cuts.is_empty() {
         let trial = try { sound.begin(p.music, p.rig, opts.clone(), work.cuts)? } catch { e => fail export_error(p, e) }
         let expected = work.end.saturating_add(trial.latency)

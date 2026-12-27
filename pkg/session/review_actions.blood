@@ -74,7 +74,7 @@ priv fn select_created_request(mut s: Desk, id: str) needs { std.sys.Fs, journal
 }
 
 priv fn append_review(mut s: Desk, move req: Request)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, Rendering, waves.Codec, output.Linux } fails { Error } {
     let cmd = desk_feedback(s, move req)?
     if s.supervised && cmd.job is .Request {
         let input = comparison_input(s, "invite")?
@@ -96,7 +96,7 @@ priv fn blind_pair_error() -> str {
 }
 
 priv fn request_comparison(mut s: Desk, a: u64, b: u64)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Random, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Random, journal.Os, relay.Os, Rendering, waves.Codec } fails { Error } {
     let .Some(p) = s.saved else { fail conflict("open a score first") }
     let row = s.review.requests[s.review.selected]
     let input = comparison_input(s, "pair")?
@@ -109,7 +109,7 @@ priv fn request_comparison(mut s: Desk, a: u64, b: u64)
 }
 
 priv fn lab_comparison(mut s: Desk)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, Rendering, waves.Codec } fails { Error } {
     let input = comparison_input(s, "lab")?
     if s.supervised { start_comparison(mut s, move input)?; return }
     if s.unsaved {
@@ -125,7 +125,7 @@ priv fn lab_comparison(mut s: Desk)
 }
 
 priv fn review_command(mut s: Desk, move cmd: ReviewAction) -> bool
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, Rendering, waves.Codec, output.Linux } fails { Error } {
     if review_stale(s) { review_discard(mut s) }
     if (cmd is .Play(_) | .Send(_) | .Fresh) && changed_pair(s) {
         let choice = std.mem.take(mut s.review.choice)
@@ -203,6 +203,6 @@ priv fn review_command(mut s: Desk, move cmd: ReviewAction) -> bool
 }
 
 pub fn review(mut s: Desk, move cmd: ReviewAction) -> bool
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, journal.Os, relay.Os, Rendering, waves.Codec, output.Linux } {
     try { review_command(mut s, move cmd)? } catch { e => { s.status = e.message.clone(); false } }
 }

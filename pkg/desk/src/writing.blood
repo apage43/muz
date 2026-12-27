@@ -113,7 +113,7 @@ priv fn reviewed(s: Studio, d: session.Draft, key: str) -> bool {
     matches_review(s, kept, d)
 }
 
-priv fn edit_proposal(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+priv fn edit_proposal(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     let .Some(d) = s.live.writing else { return }
     let .Some(i) = s.live.tracks.find_index({ t => t.name == d.track }) else { return }
     let start = d.start
@@ -147,7 +147,7 @@ priv fn sketch_stage(mut s: Studio) needs { dsp.Math, std.sys.Fs, std.sys.Env, s
     try { stage_pad(mut s)? } catch { e => s.live.status = "${e.message} · draft retained" }
 }
 
-priv fn sketch_mute(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+priv fn sketch_mute(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     let i = s.live.selected
     session.act(mut s.live, .Mute(i))
     s.pad.muted = s.live.tracks[i].mute
@@ -184,7 +184,7 @@ priv fn keys_guide(mut s: Studio) needs { dsp.Math } {
     s.keys.guide = move guide
 }
 
-priv fn key_events(mut s: Studio, move events: Vec<keys.Event>) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+priv fn key_events(mut s: Studio, move events: Vec<keys.Event>) needs { output.Linux, relay.Os, session.Rendering } {
     if events.any({ e => e.on }) && !claim_transport(mut s) { return }
     for e in events {
         let velocity = if e.on { e.velocity } else { 0u64 }
@@ -192,7 +192,7 @@ priv fn key_events(mut s: Studio, move events: Vec<keys.Event>) needs { output.L
     }
 }
 
-priv fn physical(mut s: Studio, ev: ui.engine.HostEvent) -> bool needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+priv fn physical(mut s: Studio, ev: ui.engine.HostEvent) -> bool needs { output.Linux, relay.Os, session.Rendering } {
     let down = ev.kind == 256
     let blocked = !s.live.playable || s.page != .Keys || (ev.mods & 13) != 0
     if down && (blocked || !s.keys.armed) { return false }
@@ -208,7 +208,7 @@ priv fn physical(mut s: Studio, ev: ui.engine.HostEvent) -> bool needs { output.
 @derive(Copy)
 priv struct ReplayHit { at: u64, pitch: u64, velocity: u64 }
 
-priv fn clear_replay(mut s: Studio) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+priv fn clear_replay(mut s: Studio) needs { output.Linux, relay.Os, session.Rendering } {
     // Only the preview bank belongs to replay. A live physical note of the
     // same pitch must survive a second click on Replay.
     for i in s.replay_index..s.replay.len() {
@@ -218,7 +218,7 @@ priv fn clear_replay(mut s: Studio) needs { output.Linux, relay.Os, patch.Jit, h
     s.replay.clear(); s.replay_index = 0; s.keyboard.replay = .None
 }
 
-priv fn replay_capture(mut s: Studio) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+priv fn replay_capture(mut s: Studio) needs { output.Linux, relay.Os, session.Rendering } {
     if !claim_transport(mut s) { return }
     if s.keyboard.replay.is_some() { clear_replay(mut s); return }
     let notes = keys.replay(s.keys)
@@ -234,7 +234,7 @@ priv fn replay_capture(mut s: Studio) needs { output.Linux, relay.Os, patch.Jit,
     s.keyboard.replay = .Some(0.0)
 }
 
-priv fn update_notes(mut s: Studio, now: u64) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+priv fn update_notes(mut s: Studio, now: u64) needs { output.Linux, relay.Os, session.Rendering } {
     let tick = keys_tick(mut s)
     if s.preview_end != 0 && now >= s.preview_end {
         s.preview_end = 0
@@ -253,7 +253,7 @@ priv fn update_notes(mut s: Studio, now: u64) needs { output.Linux, relay.Os, pa
     else { s.keyboard.replay = .Some(elapsed.to_f32() / s.replay[s.replay.len() - 1].at.to_f32()) }
 }
 
-priv fn disarm(mut s: Studio) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+priv fn disarm(mut s: Studio) needs { output.Linux, relay.Os, session.Rendering } {
     midi_release(mut s)
     clear_replay(mut s)
     let now = keys_tick(mut s)
@@ -264,22 +264,22 @@ priv fn disarm(mut s: Studio) needs { output.Linux, relay.Os, patch.Jit, host.Wo
     if s.live.active { session.quiet(mut s.live) }
 }
 
-priv fn preview_key(mut s: Studio, pitch: u64, velocity: u64) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+priv fn preview_key(mut s: Studio, pitch: u64, velocity: u64) needs { output.Linux, relay.Os, session.Rendering } {
     let now = keys_tick(mut s)
     let events = keys.preview(mut s.keys, pitch, velocity, now)
     key_events(mut s, move events)
     s.preview_end = std.perf.now_ns() + 270000000
 }
 
-priv fn sketch_pitch(mut s: Studio, midi: u64) needs { output.Linux, relay.Os, patch.Jit, host.Worker } { preview_key(mut s, midi, s.keys.velocity) }
+priv fn sketch_pitch(mut s: Studio, midi: u64) needs { output.Linux, relay.Os, session.Rendering } { preview_key(mut s, midi, s.keys.velocity) }
 
-priv fn sketch_preview(mut s: Studio, id: u64) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+priv fn sketch_preview(mut s: Studio, id: u64) needs { output.Linux, relay.Os, session.Rendering } {
     if sketch.audition(s.pad, id) is .Some(note) {
         preview_key(mut s, note.pitch.to_u64(), std.num.max(1u64, (127.0 * note.velocity).round().to_u64()))
     }
 }
 
-priv fn transfer_capture(mut s: Studio, clip: bool) needs { output.Linux, relay.Os, patch.Jit, host.Worker } {
+priv fn transfer_capture(mut s: Studio, clip: bool) needs { output.Linux, relay.Os, session.Rendering } {
     let at = s.pad.scope.start
     let before = s.keys.captured.len()
     if !sketch.transfer(mut s.pad, mut s.keys.captured, at, true, clip) {

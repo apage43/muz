@@ -138,7 +138,7 @@ priv fn browse_nav(mut s: Studio, key: ui.KeyIn, rows: u64) -> str {
     catalog.key(mut s.library, browse_nav_name(key))
 }
 
-priv fn browse_submit(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+priv fn browse_submit(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     match s.shelf.mode {
         .New => {
             let cfg = try { browse_settings(s.shelf.blank)? } catch {
@@ -174,7 +174,7 @@ priv fn browse_submit(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.St
     }
 }
 
-priv fn browse_action(mut s: Studio, action: BrowseAction) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+priv fn browse_action(mut s: Studio, action: BrowseAction) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     let path = ""
     match action {
         .Toggle => if s.page == .Library { browse_leave(mut s) } else { browse_enter(mut s, .Tree) }

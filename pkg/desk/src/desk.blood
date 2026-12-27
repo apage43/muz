@@ -126,7 +126,7 @@ priv fn print_result(text: str, code: u8) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, ui.Titlebar, journal.Os, output.Linux, std.tasks.PoolTasks, patch.Jit, host.Worker, waves.Codec, relay.Os } {
+    provide { std.sys.Host, ui.WindowHost, ui.Titlebar, journal.Os, output.Linux, session.Rendering, waves.Codec, relay.Os } {
         let words = std.os.args()
         if words.len() == 1 && (words[0] is "--help" | "-h") { return print_result(USAGE, 0) }
         let .Some(args) = parse_args(words) else {

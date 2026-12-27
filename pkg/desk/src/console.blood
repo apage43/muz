@@ -35,7 +35,7 @@ priv fn select_strip(mut s: Studio, index: u64) needs { dsp.Math } {
 }
 
 priv fn mix_edit(mut s: Studio, move msg: Msg)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, session.Rendering, waves.Codec } {
     try {
         match move msg {
             .Level { strip, db } => {

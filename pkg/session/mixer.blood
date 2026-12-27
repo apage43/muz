@@ -75,7 +75,7 @@ priv fn listen_options(s: Desk) -> sound.Options {
     opts
 }
 
-priv fn audition(s: Desk) -> Audio needs { patch.Jit, host.Worker } fails { Error } {
+priv fn audition(s: Desk) -> Audio needs { Rendering } fails { Error } {
     let .Some(p) = s.saved else { fail conflict("No score loaded") }
     collect(p, listen_options(s), s.cuts)?
 }
@@ -148,14 +148,14 @@ pub fn mix_ready(s: Desk) -> bool {
 
 // A full replacement preserves the active sink's cursor and glide. A fresh
 // fast seek instead starts at the cue and feeds the rest between input polls.
-pub fn mix_pump(mut s: Desk) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+pub fn mix_pump(mut s: Desk) needs { Rendering, output.Linux } fails { Error } {
     let probe = SeekProbe {}
     drive_mix(mut s, mut probe)?
 }
 
 // The paced seek qualification records only PCM accepted by the same
 // transport used by Desk. Interactive playback retains no second copy.
-priv fn drive_mix(mut s: Desk, mut probe: SeekProbe) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+priv fn drive_mix(mut s: Desk, mut probe: SeekProbe) needs { Rendering, output.Linux } fails { Error } {
     if s.worker_failed || s.comparing || !s.history_playing.is_empty() { cancel_remix(mut s); return }
     let .Some(job) = s.remix.take() else { return }
     if job.seek.is_some() || (!s.requested && s.fast_seek) {
@@ -306,7 +306,7 @@ pub fn switch_strip(mut s: Desk, i: u64, solo: bool) needs { patch.Jit, host.Wor
 }
 
 pub fn freeze(mut s: Desk, i: u64, redo: bool)
-        needs { std.sys.Fs, std.sys.Env, std.sys.Process, patch.Jit, host.Worker, waves.Codec, output.Linux } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, Rendering, waves.Codec, output.Linux } fails { Error } {
     freeze_change(mut s, i, redo)?
     // A cut mutation can change stored channel indices. No running engine
     // may dereference its old indices against that new cut set.

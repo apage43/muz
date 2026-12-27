@@ -1,7 +1,7 @@
 namespace session
 
 test "bounce handoff preserves exact live controls and pinned cut, rejects a replaced slot or changed score" {
-    provide { std.sys.Host, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, relay.Os, Rendering, waves.Codec } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-record-cut")?
         defer tmp.close_quiet()
         let path = tmp.join("song.mz")?
@@ -51,7 +51,7 @@ track quiet = line -> synth.studio() -> master
 }
 
 test "a completed bounce cannot be installed after its live mix changes" {
-    provide { std.sys.Host, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } {
+    provide { std.sys.Host, journal.Os, relay.Os, Rendering, waves.Codec, output.Linux } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-record-install")?
         defer tmp.close_quiet()
         let path = tmp.join("song.mz")?

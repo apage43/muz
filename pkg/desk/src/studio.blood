@@ -121,17 +121,17 @@ priv fn seek_selection(mut s: Studio) needs { dsp.Math } {
     keys_guide(mut s)
 }
 
-priv fn timeline_seek(mut s: Studio, frame: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+priv fn timeline_seek(mut s: Studio, frame: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     session.act(mut s.live, .Seek(frame))
     seek_selection(mut s)
 }
 
-priv fn timeline_loop(mut s: Studio, start: u64, end: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+priv fn timeline_loop(mut s: Studio, start: u64, end: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     session.act(mut s.live, .Range { start, end })
     seek_selection(mut s)
 }
 
-priv fn select_hit(mut s: Studio, track: u64, event: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+priv fn select_hit(mut s: Studio, track: u64, event: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, session.Rendering, waves.Codec } {
     if track >= s.live.tracks.len() || event >= s.live.tracks[track].events.len() { return }
     if track != s.live.selected { select_strip(mut s, track) }
     if track != s.live.selected { return }
@@ -143,7 +143,7 @@ priv fn select_hit(mut s: Studio, track: u64, event: u64) needs { std.sys.Fs, st
     if s.timeline.listen && s.page == .Arrange { preview_key(mut s, h.key.to_u64(), (h.velocity * 127.0).round().to_u64()) }
 }
 
-priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, patch.Jit, host.Worker, relay.Os, waves.Codec } {
+priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, session.Rendering, relay.Os, waves.Codec } {
     let msg = match s.pending.take() { .Some(m) => move m, .None => return }
     let page = s.page
     if page == .Plugin && (msg is .View(_) | .Device(_) | .Browse(_) | .Expression(_) | .Reopen | .Save | .Return) {

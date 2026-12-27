@@ -1,5 +1,9 @@
 namespace session
 
+/// Render graphs borrow the score, dispatch independent channels and join
+/// before callers can consume a block or drop a plugin session.
+pub bundle Rendering = { patch.Jit, host.Worker, std.tasks.PoolTasks }
+
 // Only interactive playback and blind review keep a whole take in memory.
 // File delivery streams the same engine without this bound.
 priv const MAX_FRAMES: u64 = 14400000
@@ -29,7 +33,7 @@ priv fn measure_block(mut levels: Levels, pcm: [f32]) {
 
 priv fn audio_frame(seconds: f64) -> u64 { (seconds.max(0.0) * RATE.to_f64()).round().to_u64() }
 
-priv fn render(p: Project, name: str) -> Audio needs { patch.Jit, host.Worker } fails { Error } {
+priv fn render(p: Project, name: str) -> Audio needs { Rendering } fails { Error } {
     let opts = options(p, Request { job: .Render, section: name.clone() })?
     collect(p, move opts, [])?
 }
@@ -61,7 +65,7 @@ priv struct Collection {
     levels: Levels = Levels {}
 }
 
-priv fn collect_begin(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> Collection needs { patch.Jit, host.Worker } fails { Error } {
+priv fn collect_begin(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> Collection needs { Rendering } fails { Error } {
     let engine: sound.Engine = try { sound.begin(p.music, p.rig, move opts, cuts)? } catch { e => fail export_error(p, e) }
     let start = engine.first
     let capacity = engine.end.saturating_sub(start)
@@ -75,7 +79,7 @@ priv fn collect_begin(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -
     Collection { engine, pcm, meters }
 }
 
-priv fn collect_block(mut work: Collection, p: Project, cuts: [sound.Cut]) needs { patch.Jit, host.Worker } fails { Error } {
+priv fn collect_block(mut work: Collection, p: Project, cuts: [sound.Cut]) needs { Rendering } fails { Error } {
     let n = try { sound.step(p.music, p.rig, mut work.engine, cuts)? } catch { e => fail export_error(p, e) }
     if n == 0 { return }
     let at = work.pcm.len() / 2
@@ -93,7 +97,7 @@ priv fn collect_finish(mut work: Collection) -> Audio fails { Error } {
         profiles: std.mem.take(mut work.engine.profiles), latency: work.engine.latency }
 }
 
-priv fn collect(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> Audio needs { patch.Jit, host.Worker } fails { Error } {
+priv fn collect(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> Audio needs { Rendering } fails { Error } {
     let work = collect_begin(p, move opts, cuts)?
     defer sound.close(mut work.engine)
     while !work.engine.done { collect_block(mut work, p, cuts)? }

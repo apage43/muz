@@ -70,7 +70,7 @@ priv fn check_comparison_inputs(p: Project, input: ComparisonInput) needs { std.
 }
 
 priv fn render_comparison(p: Project, input: ComparisonInput) -> ListeningPair
-        needs { std.sys.Fs, std.sys.Env, journal.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, journal.Os, Rendering, waves.Codec } fails { Error } {
     check_comparison_inputs(p, input)?
     if input.mode == "pair" {
         let .Some(row) = input.row else { fail conflict("Missing listening request") }
@@ -86,7 +86,7 @@ priv fn render_comparison(p: Project, input: ComparisonInput) -> ListeningPair
 // Never accept a command, edit lease or proof from a project file. Only the
 // private authenticated snapshot entry point can invoke this controller.
 priv fn comparison_worker(move p: Project, extra: str) -> Reply
-        needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+        needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, journal.Os, relay.Os, Rendering, waves.Codec } fails { Error } {
     let input = try { std.json.decode<ComparisonInput>(extra)? } catch { _ => fail conflict("Invalid comparison snapshot") }
     let report = ComparisonReport { token: digest(extra) }
     std.sys.Stdio.eprintln("BMZ_PROGRESS 5")

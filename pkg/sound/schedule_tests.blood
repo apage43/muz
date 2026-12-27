@@ -1,7 +1,7 @@
 namespace sound
 
 test "pedal on a release frame holds the gate until lift, even between irregular blocks" {
-    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
         let m = input_score(r#"piece pedal
 form a:1
 part line in a : Poly { score { | c4:w | } }
@@ -25,7 +25,7 @@ track t = line -> key() -> master @ 0dB
 }
 
 test "releasing the foreground mono note restores a held slot's most recent expression" {
-    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker } {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
         let m = input_score(r#"piece fallback
 form a:1
 part line in a : MonoLegato { score { | c4:h g4:h | } }
