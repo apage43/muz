@@ -3,6 +3,7 @@ namespace desk
 @derive(Copy)
 priv struct TimelineLane {
     group: u64
+    visible_group: u64 = 0
     family: TrackFamily = .Unknown
     row: u64 = 0
     height: f32 = 0.0
@@ -25,6 +26,8 @@ priv struct Timeline {
     layout_owner: str = ""
     layout_path: str = ""
     edit_groups: bool = false
+    menu: TrackMenu = .Closed
+    menu_cursor: u64 = 0
     group_text: str = ""
     group_page: u64 = 0
     groups: Vec<TimelineGroup> = []
@@ -82,7 +85,7 @@ priv fn timeline_bind(mut s: Studio) {
     tl_group_tracks(mut s.timeline, s.live)
 }
 
-priv fn tl_grouped(t: Timeline) -> bool { t.lanes.len() > t.groups.len() }
+priv fn tl_grouped(t: Timeline) -> bool { t.groups.any({ g => g.members.len() > 1 }) }
 
 priv fn tl_total(s: Studio) -> u64 { s.live.sections[s.live.sections.len() - 1].end }
 
@@ -179,8 +182,6 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
             tl_save_layout(mut s)
         }
         .FoldAll(expand) => {
-            let rows = if expand { s.timeline.lanes.len() } else { s.timeline.groups.len() }
-            if s.timeline.order.len() == rows { return }
             for i in 0..s.timeline.groups.len() { tl_fold(mut s.timeline, i, !expand) }
             tl_reorder(mut s.timeline)
             tl_save_layout(mut s)
@@ -236,12 +237,18 @@ priv fn timeline_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     v.key(.Char('e'), m, .Timeline(.Control(i)))
     if s.timeline.details && s.timeline.auxiliary.len() > 1 { v.key(.Char('e'), shift, .Timeline(.Auxiliary)) }
     v.key(.Char('G'), shift, .Timeline(.Group(.Editor)))
+    v.key(.Char('g'), ctrl, .Timeline(.Group(.Menu(.Group))))
+    v.key(.Char('s'), ui.Mods { opt: true }, .Timeline(.Group(.Menu(.Sort))))
     if tl_grouped(s.timeline) { fold_keys(mut v, .Timeline) }
-    if s.timeline.groups[lane.group].members.len() > 1 { v.key(.Char('g'), m, .Timeline(.Fold(lane.group))) }
+    let group = lane.visible_group
+    while s.timeline.groups[group].members.len() == 1 && s.timeline.groups[group].parent != std.u64.MAX {
+        group = s.timeline.groups[group].parent
+    }
+    if s.timeline.groups[group].members.len() > 1 { v.key(.Char('g'), m, .Timeline(.Fold(group))) }
     v.key(.Char('h'), m, .Timeline(.Listen))
-    if s.timeline.groups[lane.group].folded {
-        v.key(.Char('m'), m, .Timeline(.Group(.Switch { group: lane.group, solo: false })))
-        v.key(.Char('j'), m, .Timeline(.Group(.Switch { group: lane.group, solo: true })))
+    if s.timeline.groups[group].folded {
+        v.key(.Char('m'), m, .Timeline(.Group(.Switch { group, solo: false })))
+        v.key(.Char('j'), m, .Timeline(.Group(.Switch { group, solo: true })))
     } else {
         v.key(.Char('m'), m, .Act(.Mute(i)))
         v.key(.Char('j'), m, .Act(.Solo(i)))

@@ -108,12 +108,16 @@ priv fn tl_note_channel(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w
     }
 }
 
+priv fn tl_aux_height(s: Studio) -> f32 {
+    if s.timeline.details && !s.live.auxiliary.is_empty() { 38.0 } else { 0.0 }
+}
+
 priv fn tl_auxiliary(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32) -> f32 needs { dsp.Math } {
-    if !s.timeline.details || s.live.auxiliary.is_empty() { return 0.0 }
+    let h = tl_aux_height(s)
+    if h == 0.0 { return 0.0 }
     let i = s.timeline.aux_index
     let count = s.live.auxiliary.len()
     let lane = s.live.auxiliary[i]
-    let h = 38.0f32
     v.row("auxiliary", ui.Box { h: .Fixed(h), style: surface(mut v, PLANE) }) { mut v =>
         v.col("route", ui.Box { w: .Fixed(LABEL), h: .Fill, pad: ui.Insets.xy(10.0, 0.0), justify: .Center,
                 style: v.style(ui.Style { clip_children: true, hover_bg: .Some(rgb(EDGE)) }) }) { mut v =>

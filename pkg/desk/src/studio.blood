@@ -43,7 +43,6 @@ priv enum Msg {
     Save
     Unstage
     Reopen
-    Quit
 }
 
 priv struct Studio {
@@ -111,7 +110,7 @@ priv fn studio(move live: session.Desk, patch: bool) -> Studio needs { dsp.Math 
 }
 
 priv fn enqueue(mut s: Studio, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    if msg is .Quit { cmds.quit() } else { s.pending = .Some(move msg) }
+    s.pending = .Some(move msg)
     move cmds
 }
 
@@ -152,7 +151,6 @@ priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
     }
     if s.console.drag.is_some() && !(msg is .Console(.Change { .. })) { approval_abort(mut s); s.console.drag = .None }
     match move msg {
-        .Quit => return
         .Reconnect => reconnect(mut s)
         .CancelCheck => session.cancel_comparison(mut s.live)
         .RestartDaemon => {
@@ -273,6 +271,7 @@ priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
         if page == .Keys || page == .Sketch { disarm(mut s) }
         if page == .Sketch && s.pencil.stroke.is_some() { sk_cancel(mut s.pad, mut s.pencil) }
         s.timeline.drag = .None
+        s.timeline.menu = .Closed
         s.console.drag = .None
         if page == .Source && s.link.take() is .Some(link) { s.reader = move link.previous }
         if (page is .Patch | .Plugin) && s.page == .Source && s.link.is_none() { s.link = s.patch_link.take() }
@@ -301,6 +300,7 @@ priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     let m = ui.Mods {}
     let ctrl = ui.Mods { cmd: true }
     let live = s.live
+    if s.page == .Arrange && s.timeline.menu != .Closed { tl_menu_keys(mut v, s.timeline); return }
     browse_shortcuts(mut v)
     if !live.playable { v.key(.Char('9'), ctrl, .View(.Health)) }
     if live.playable { v.key(.Char('0'), ctrl, .View(.Choir)) }
@@ -319,7 +319,7 @@ priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     else if s.page == .Source && s.link.is_some() { v.key(.Escape, m, .Return) }
     else if s.page == .Record { v.key(.Escape, m, .View(.Mix)) }
     else if s.page == .Arrange && s.timeline.edit_groups { v.key(.Escape, m, .Timeline(.Group(.Editor))) }
-    else if s.page == .Arrange { v.key(.Escape, m, .Quit) }
+    else if s.page == .Arrange { v.key(.Escape, m, .Timeline(.Cancel)) }
     else { v.key(.Escape, m, .View(if live.playable { Page.Arrange } else { Page.Library })) }
     v.key(.Char('o'), ctrl, .Browse(.Open))
     if s.page == .Health {

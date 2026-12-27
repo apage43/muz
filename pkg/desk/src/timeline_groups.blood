@@ -1,11 +1,18 @@
 namespace desk
 
 @derive(Copy, Eq, std.Json)
-priv enum GroupBy { None, Bus, Type }
+priv enum OldGrouping { None, Bus, Type }
+
+@derive(std.Json)
+priv struct OldLayout { mode: OldGrouping, percussion: bool, overrides: Map<str, str>, folded: Vec<str> }
+
+@derive(Copy, Eq)
+priv enum TrackMenu { Closed, Group, Sort }
 
 @derive(std.Json)
 priv struct TrackLayout {
-    mode: GroupBy = .Bus
+    levels: Vec<TrackField> = [.Bus]
+    sort: Vec<TrackSort> = []
     percussion: bool = false
     // A missing key follows the rule. An empty name explicitly stays loose.
     overrides: Map<str, str> = Map.new<str, str>()
@@ -14,6 +21,10 @@ priv struct TrackLayout {
 
 priv struct TimelineGroup {
     name: str = ""
+    kind: str = ""
+    key: str = ""
+    parent: u64 = std.u64.MAX
+    children: Vec<u64> = []
     members: Vec<u64> = []
     bus: u64 = std.u64.MAX
     folded: bool = false
@@ -21,53 +32,82 @@ priv struct TimelineGroup {
 
 @derive(Copy)
 priv enum GroupAction {
-    By { mode: GroupBy }, Percussion, Editor, Assign, Existing { group: u64 }, Loose, Auto, Reset,
+    Menu { which: TrackMenu }, Cursor { at: u64 }, Clear { which: TrackMenu },
+    Toggle { which: TrackMenu, field: TrackField }, Earlier { which: TrackMenu, at: u64 }, Reverse { at: u64 },
+    Percussion, Editor, Assign, Existing { group: u64 }, Loose, Auto, Reset,
     More { start: u64 }, Reveal { track: u64 }, Switch { group: u64, solo: bool }
 }
 
-priv fn tl_group_name(prefs: TrackLayout, lane: session.Lane, kind: TrackFamily) -> str {
-    if prefs.overrides.get_cloned(lane.name) is .Some(name) { return move name }
-    if prefs.percussion && tl_percussive(kind) { return "Percussion" }
-    match prefs.mode {
-        .None => "",
-        .Bus => if lane.output == "master" { "" } else { lane.output.clone() },
-        .Type => tl_family_name(kind)
+// The parent index is stable during one rebuild only. Persist the complete
+// length-delimited path instead: identically named children of two buses have
+// independent folds, even after changing the sort direction.
+priv fn tl_bucket(mut t: Timeline, mut lookup: Map<str, u64>, track: u64, parent: u64, kind: str, move name: str) -> u64 {
+    let loose = name.is_empty()
+    let key = "$parent:${name}"
+    let index = if loose { t.groups.len() } else { lookup.get(key) ?? t.groups.len() }
+    if index == t.groups.len() {
+        if !loose { lookup.insert(move key, index) }
+        let segment = "${kind}:${name.len()}:$name"
+        let path = if parent == std.u64.MAX { segment.clone() } else { "${t.groups[parent].key}/$segment" }
+        if parent != std.u64.MAX { t.groups[parent].children.push(index) }
+        t.groups.push(TimelineGroup { name: move name, kind: kind.clone(), parent, key: move path })
     }
+    t.groups[index].members.push(track)
+    index
 }
 
-// Preserve first appearance and member order. Empty names never share a row.
-// Only a complete, unmodified bus group can operate the real bus strip. A
-// virtual or split group must never mute a track which isn't in that folder.
+// The projection owns the ordering, not the session. A pinned track goes to
+// the named top-level folder; percussion is collected before applying rules.
 priv fn tl_group_tracks(mut t: Timeline, live: session.Desk) {
-    let groups = Map.new<str, u64>()
+    let lookup = Map.new<str, u64>()
     let counts = Map.new<str, u64>()
     t.groups.clear()
-    for i in 0..live.tracks.len() {
+    let indices = tl_sorted(t, live)
+    for i in indices {
         let lane = live.tracks[i]
-        let name = tl_group_name(t.layout, lane, t.lanes[i].family)
-        let count = counts.get(lane.output) ?? 0u64
-        counts.insert(lane.output.clone(), count + 1)
-        let index = groups.get(name) ?? t.groups.len()
-        if index == t.groups.len() {
-            if !name.is_empty() { groups.insert(name.clone(), index) }
-            t.groups.push(TimelineGroup { name: move name })
-        }
-        t.groups[index].members.push(i)
-        t.lanes[i].group = index
-    }
-    for group in mut t.groups {
-        if group.members.len() > 1 { group.folded = t.layout.folded.contains(group.name) }
-    }
-    if t.layout.mode == .Bus {
-        for i in live.tracks.len()..live.strips.len() {
-            let strip = live.strips[i]
-            if strip.kind != "bus" || strip.id == "master" { continue }
-            let group = groups.get(strip.id) ?? continue
-            let members = t.groups[group].members
-            if members.len() == (counts.get(strip.id) ?? 0u64) && !members.any({ j => live.tracks[j].output != strip.id }) {
-                t.groups[group].bus = i
+        let n = counts.get(lane.output) ?? 0u64
+        counts.insert(lane.output.clone(), n + 1)
+        let parent = std.u64.MAX
+        if t.layout.overrides.get_cloned(lane.name) is .Some(name) {
+            parent = tl_bucket(mut t, mut lookup, i, parent, "Manual", move name)
+        } else if t.layout.percussion && tl_percussive(t.lanes[i].family) {
+            parent = tl_bucket(mut t, mut lookup, i, parent, "Kit", "Percussion")
+        } else if t.layout.levels.is_empty() || (t.layout.levels.len() == 1 && t.layout.levels[0] == .Bus && lane.output == "master") {
+            parent = tl_bucket(mut t, mut lookup, i, parent, "", "")
+        } else {
+            for depth in 0..t.layout.levels.len() {
+                let field = t.layout.levels[depth]
+                let name = tl_text_key(live, t.lanes[i], i, field)
+                parent = tl_bucket(mut t, mut lookup, i, parent, tl_field_name(field), move name)
             }
         }
+        t.lanes[i].group = parent
+    }
+    // A manual member can join an automatic top-level folder with children.
+    // Give those leaves their own row, rather than losing them during DFS.
+    for i in indices {
+        let g = t.lanes[i].group
+        if !t.groups[g].children.is_empty() {
+            let child = tl_bucket(mut t, mut lookup, i, g, "", "")
+            t.lanes[i].group = child
+        }
+    }
+    let buses = Map.new<str, u64>()
+    for i in 0..live.strips.len() {
+        let strip = live.strips[i]
+        if strip.kind == "bus" && strip.id != "master" { buses.insert(strip.id.clone(), i) }
+        // A send or sub-bus can carry audio from outside the folder.
+        if strip.kind == "bus" && !strip.output.is_empty() { counts.insert(strip.output.clone(), std.u64.MAX) }
+        for send in strip.sends { counts.insert(send.clone(), std.u64.MAX) }
+    }
+    for group in mut t.groups {
+        if group.members.len() < 2 { continue }
+        group.folded = t.layout.folded.contains(group.key)
+        if group.kind != "Bus" { continue }
+        if group.members.len() != (counts.get(group.name) ?? 0u64) { continue }
+        let complete = true
+        for j in group.members { if live.tracks[j].output != group.name { complete = false; break } }
+        if complete { group.bus = buses.get(group.name) ?? std.u64.MAX }
     }
     t.drag = .None
     t.group_page = 0
@@ -94,6 +134,38 @@ priv fn tl_layout_path(project: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let id = std.enc.hex_32(std.crypto.sha256(path))
     "$root/bmz/arrange/$id.json"
 }
+priv fn tl_decode_layout(bytes: [u8]) -> TrackLayout fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(bytes)
+    if doc.get_field("mode")?.is_some() {
+        let old = std.json.decode_bytes<OldLayout>(bytes)?
+        let levels: Vec<TrackField> = match old.mode { .None => [], .Bus => [.Bus], .Type => [.Type] }
+        let layout = TrackLayout { levels: move levels, percussion: old.percussion, overrides: move old.overrides }
+        for name in old.folded {
+            let suffix = "${name.len()}:$name"
+            layout.folded.push("Manual:$suffix")
+            if old.percussion && name == "Percussion" { layout.folded.push("Kit:$suffix") }
+            if !layout.levels.is_empty() { layout.folded.push("${tl_field_name(layout.levels[0])}:$suffix") }
+        }
+        return layout
+    }
+    let layout = std.json.decode_bytes<TrackLayout>(bytes)?
+    let levels: Vec<TrackField> = []
+    for field in layout.levels {
+        if tl_allowed(.Group, field) && !levels.contains(field) { levels.push(field) }
+    }
+    layout.levels = move levels
+    let order: Vec<TrackSort> = []
+    for rule in layout.sort {
+        if tl_allowed(.Sort, rule.field) && !order.any({ existing => existing.field == rule.field }) { order.push(rule) }
+    }
+    layout.sort = move order
+    layout
+}
+
+priv fn tl_allowed(which: TrackMenu, field: TrackField) -> bool {
+    for i in 0..tl_menu_count(which) { if field == tl_menu_field(which, i) { return true } }
+    false
+}
 
 priv fn tl_open_layout(mut s: Studio) needs { std.sys.Fs, std.sys.Env } {
     if !s.live.playable || s.live.unsaved || s.live.project == s.timeline.layout_owner { return }
@@ -103,7 +175,7 @@ priv fn tl_open_layout(mut s: Studio) needs { std.sys.Fs, std.sys.Env } {
     if !s.timeline.layout_path.is_empty() {
         try {
             let bytes = std.sys.Fs.read_regular_bounded_nofollow(s.timeline.layout_path, 1048576)?
-            s.timeline.layout = std.json.decode_bytes<TrackLayout>(bytes)?
+            s.timeline.layout = tl_decode_layout(bytes)?
         } catch {
             std.json.Bad { .. } => s.live.status = "Couldn't read saved track groups · using bus layout"
             std.sys.IoError { .. } => {}
@@ -123,7 +195,7 @@ priv fn tl_save_layout(mut s: Studio) needs { std.sys.Fs } {
 
 priv fn tl_fold(mut t: Timeline, i: u64, folded: bool) {
     if t.groups[i].members.len() < 2 || t.groups[i].folded == folded { return }
-    let name = t.groups[i].name
+    let name = t.groups[i].key
     t.groups[i].folded = folded
     if folded { t.layout.folded.push(name.clone()) }
     else { t.layout.folded.retain({ item => item != name }) }
@@ -134,9 +206,33 @@ priv fn tl_group_action(mut s: Studio, action: GroupAction) needs { std.sys.Fs, 
     if track >= s.live.tracks.len() { return }
     let key = s.live.tracks[track].name
     match action {
+        .Menu(which) => {
+            s.timeline.menu = if s.timeline.menu == which { .Closed } else { which }
+            s.timeline.menu_cursor = 0
+            return
+        }
+        .Cursor(at) => { s.timeline.menu_cursor = at; return }
         .Editor => { s.timeline.edit_groups = !s.timeline.edit_groups; s.timeline.group_page = 0; return }
         .More(start) => { s.timeline.group_page = start; return }
-        .By(mode) => s.timeline.layout.mode = mode
+        .Clear(which) => {
+            if which == .Group { s.timeline.layout.levels.clear() }
+            else { s.timeline.layout.sort.clear() }
+        }
+        .Toggle { which, field } => {
+            let pos = tl_rule_position(s.timeline.layout, which, field)
+            if which == .Group {
+                if pos == 0 { s.timeline.layout.levels.push(field) }
+                else { s.timeline.layout.levels.retain({ other => other != field }) }
+            } else {
+                if pos == 0 { s.timeline.layout.sort.push(TrackSort { field }) }
+                else { s.timeline.layout.sort.retain({ other => other.field != field }) }
+            }
+        }
+        .Earlier { which, at } => {
+            if which == .Group { s.timeline.layout.levels.swap(at, at - 1) }
+            else { s.timeline.layout.sort.swap(at, at - 1) }
+        }
+        .Reverse(at) => s.timeline.layout.sort[at].descending = !s.timeline.layout.sort[at].descending
         .Percussion => s.timeline.layout.percussion = !s.timeline.layout.percussion
         .Auto => { let _ = s.timeline.layout.overrides.remove(key) }
         .Loose => s.timeline.layout.overrides.insert(key.clone(), "")
@@ -147,13 +243,20 @@ priv fn tl_group_action(mut s: Studio, action: GroupAction) needs { std.sys.Fs, 
                 return
             }
             s.timeline.layout.overrides.insert(key.clone(), name.clone())
-            s.timeline.layout.folded.retain({ item => item != name })
+            for group in s.timeline.groups {
+                if group.parent == std.u64.MAX && group.name == name {
+                    s.timeline.layout.folded.retain({ item => item != group.key })
+                }
+            }
             s.timeline.group_text = ""
         }
         .Reset => { s.timeline.layout.overrides.clear(); s.timeline.group_text = "" }
         .Reveal(i) => {
             let index = s.timeline.lanes[i].group
-            tl_fold(mut s.timeline, index, false)
+            while index != std.u64.MAX {
+                tl_fold(mut s.timeline, index, false)
+                index = s.timeline.groups[index].parent
+            }
             tl_reorder(mut s.timeline)
             select_strip(mut s, i)
             tl_save_layout(mut s)

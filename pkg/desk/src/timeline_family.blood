@@ -46,7 +46,9 @@ priv fn tl_hint(name: str) -> TrackFamily {
         }
         // A kit prefix is common even on cymbal and percussion stems.
         if next is .Cymbal | .Percussion { return next }
-        if family == .Unknown || next == .Drum { family = next }
+        // A role like "lead" or "pad" is weaker evidence than a later
+        // instrument token in names such as lead_guitar or pad_strings.
+        if family == .Unknown || next == .Drum || (family == .Synth && next != .Unknown) { family = next }
     }
     family
 }

@@ -5,6 +5,7 @@ test "kit prefixes keep distinct sections before percussion is collected" {
     assert tl_hint("kit_shaker") == .Percussion
     assert tl_hint("t_drm_snare") == .Drum
     assert tl_hint("humming") == .Voice
+    assert tl_hint("lead_guitar") == .Guitar && tl_hint("pad_strings") == .Strings
     assert !tl_percussive(tl_hint("bassoon"))
 }
 
@@ -44,7 +45,8 @@ bus far = [] -> master
         tl_group_action(mut s, .Reveal(4))
         assert s.live.selected == 4 && !s.timeline.groups[drums].folded
         tl_group_action(mut s, .Loose)
-        tl_group_action(mut s, .By(.Type))
+        tl_group_action(mut s, .Clear(.Group))
+        tl_group_action(mut s, .Toggle { which: .Group, field: .Type })
         assert s.timeline.lanes[0].group == s.timeline.lanes[3].group
         assert s.timeline.lanes[4].group != s.timeline.lanes[5].group
         s.timeline.group_text = "  Front row  "
@@ -52,12 +54,12 @@ bus far = [] -> master
         select_strip(mut s, 0)
         let destination = s.timeline.lanes[4].group
         tl_group_action(mut s, .Existing(destination))
-        tl_group_action(mut s, .By(.None))
+        tl_group_action(mut s, .Clear(.Group))
         assert s.timeline.groups[0].name == "Front row" && s.timeline.groups[0].members.len() == 2
         assert s.timeline.lanes[5].group == s.timeline.lanes[1].group
         timeline_action(mut s, .FoldAll(false))
         let settings = std.json.decode<TrackLayout>(std.sys.Fs.read_text(s.timeline.layout_path)?)?
-        assert settings.percussion && settings.mode == .None && settings.folded.contains("Front row")
+        assert settings.percussion && settings.levels.is_empty() && settings.folded.contains(s.timeline.groups[0].key)
         assert settings.overrides.get("fiddle")? == "Front row" && settings.overrides.get("cymbals")? == "Front row"
         assert s.live.tracks[0].output == "master" && s.live.tracks[4].output == "far"
         assert !s.live.staged && !s.live.requested && s.client.edit == 0 && s.client.transport == 0
@@ -76,4 +78,82 @@ bus far = [] -> master
         draw_fake(mut scene, s)
         assert geometry_ok(scene)
     }
+}
+
+test "nested arrangements keep same-named branches independent through sort, save and reveal" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-branches")?
+        defer tmp.close_quiet()
+        let path = tmp.join("spine.mz")?
+        let text = r#"piece branches
+form a:1
+part line = note(C4)
+track viola = line -> synth.studio() -> room
+track fiddle = line -> synth.studio() -> hall
+track cello = line -> synth.studio() -> room
+track flute = line -> synth.studio() -> room
+track violin = line -> synth.studio() -> hall
+bus room = [] -> master
+bus hall = [] -> master
+"#
+        std.sys.write_text(path, text)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        s.timeline.layout_path = tmp.join("layout.json")?
+        select_strip(mut s, 2)
+        let scene = ui.Scene.open<Msg>(1024, 800.0, 560.0)
+        tl_group_action(mut s, .Menu(.Group))
+        draw_fake(mut scene, s)
+        let panel = ui.key("desk").child("body").child("arrangeLayers").child("ruleMenu").child("position").child("panel")
+        let .Some(bounds) = scene.rect_of(panel) else { assert false; return }
+        assert bounds.y >= 240.0 && bounds.y + bounds.h <= 526.0
+        key_in(mut scene, mut s, .Right)
+        key_in(mut scene, mut s, .Space)
+        assert geometry_ok(scene) && !s.live.requested
+        key_in(mut scene, mut s, .Escape)
+        let a = s.timeline.lanes[2].group
+        let b = s.timeline.lanes[1].group
+        let room = s.timeline.groups[a].parent
+        assert a != b && s.timeline.groups[a].name == "Strings" && s.timeline.groups[b].name == "Strings"
+        assert s.timeline.groups[room].name == "room" && s.timeline.groups[room].bus != std.u64.MAX
+        assert s.timeline.groups[a].bus == std.u64.MAX
+        timeline_action(mut s, .Fold(a))
+        assert s.timeline.order.len() == 4 && !s.timeline.groups[b].folded
+        timeline_action(mut s, .Fold(room))
+        assert s.timeline.order.len() == 3 && s.timeline.lanes[2].visible_group == room
+        tl_group_action(mut s, .Toggle { which: .Sort, field: .Count })
+        tl_group_action(mut s, .Toggle { which: .Sort, field: .Name })
+        tl_group_action(mut s, .Reverse(1))
+        let saved = tl_decode_layout(std.sys.Fs.read_regular_bounded_nofollow(s.timeline.layout_path, 65536)?)?
+        assert saved.levels.len() == 2 && saved.sort[1].descending
+        s.timeline.layout = move saved
+        tl_group_tracks(mut s.timeline, s.live)
+        assert s.timeline.order.len() == 3 && s.timeline.order[0] == 4 && s.timeline.order[1] == 1
+        tl_group_action(mut s, .Reveal(2))
+        assert s.timeline.order.len() == 5 && s.timeline.order[2] == 0 && s.timeline.order[3] == 2
+        assert s.live.selected == 2 && s.live.tracks[2].output == "room"
+        tl_group_action(mut s, .Earlier { which: .Group, at: 1 })
+        let parent = s.timeline.groups[s.timeline.lanes[2].group].parent
+        assert s.timeline.groups[parent].name == "Strings" && s.timeline.groups[parent].members.len() == 4
+        tl_group_action(mut s, .Clear(.Group))
+        assert s.timeline.order[0] == 4 && s.timeline.order[4] == 2
+        tl_group_action(mut s, .Clear(.Sort))
+        for i in 0..5u64 { assert s.timeline.order[i] == i }
+        for field in GROUP_FIELDS { tl_group_action(mut s, .Toggle { which: .Group, field }) }
+        for field in SORT_FIELDS { tl_group_action(mut s, .Toggle { which: .Sort, field }) }
+        tl_group_action(mut s, .Menu(.Sort))
+        scene.invalidate()
+        draw_fake(mut scene, s)
+        assert geometry_ok(scene) && !s.live.staged && !s.live.requested && std.sys.Fs.read_text(path)? == text
+    }
+}
+
+test "old Arrange layouts retain hand-picked membership and folded names" {
+    let old = OldLayout { mode: .Type, percussion: true, overrides: Map.new<str, str>(), folded: ["Strings", "My kit"] }
+    old.overrides.insert("snare", "My kit")
+    old.overrides.insert("bell", "")
+    let next = tl_decode_layout(std.json.encode(old))?
+    assert next.levels.len() == 1 && next.levels[0] == .Type && next.percussion && next.sort.is_empty()
+    assert next.overrides.get("snare")? == "My kit" && next.overrides.get("bell")? == ""
+    assert next.folded.contains("Type:7:Strings") && next.folded.contains("Manual:6:My kit")
 }

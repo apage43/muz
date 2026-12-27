@@ -1,16 +1,41 @@
 namespace desk
 
-// Rebuild the two-way index only on a fold or projection. Every member of a
-// folded bus maps to the same slot; the selected member occupies it at draw.
+// Only the first folded ancestor occupies a slot. The selected member can
+// still represent that slot without changing its saved event or its height.
+priv fn tl_visit(mut t: Timeline, index: u64) {
+    if !t.groups[index].folded && !t.groups[index].children.is_empty() {
+        for j in 0..t.groups[index].children.len() {
+            let child = t.groups[index].children[j]
+            tl_visit(mut t, child)
+        }
+        return
+    }
+    let g = t.groups[index]
+    let start = t.order.len()
+    for i in g.members {
+        t.lanes[i].visible_group = index
+        t.lanes[i].row = if g.folded { start } else { t.order.len() }
+        if !g.folded || start == t.order.len() { t.order.push(i) }
+    }
+}
+
 priv fn tl_reorder(mut t: Timeline) {
     t.order.clear()
-    for group in t.groups {
-        let start = t.order.len()
-        for i in group.members {
-            t.lanes[i].row = if group.folded { start } else { t.order.len() }
-            if !group.folded || start == t.order.len() { t.order.push(i) }
-        }
+    for i in 0..t.groups.len() {
+        if t.groups[i].parent == std.u64.MAX { tl_visit(mut t, i) }
     }
+}
+
+priv const TL_FOLDER: f32 = 30.0
+
+priv fn tl_has_header(t: Timeline, track: u64) -> bool {
+    let g = t.groups[t.lanes[track].visible_group]
+    g.parent != std.u64.MAX || (!g.name.is_empty() && (g.members.len() > 1 || g.kind != "Bus"))
+}
+
+priv fn tl_header_space(t: Timeline, track: u64, adjacent: u64) -> f32 {
+    if adjacent != std.u64.MAX && t.lanes[track].visible_group == t.lanes[adjacent].visible_group { return 0.0 }
+    if tl_has_header(t, track) { TL_FOLDER } else { 0.0 }
 }
 
 priv fn tl_track(t: Timeline, selected: u64, row: u64) -> u64 {
@@ -33,11 +58,12 @@ priv struct TimelineLayout {
 
 priv fn tl_height(t: Timeline, layout: TimelineLayout, track: u64) -> f32 {
     let lane = t.lanes[track]
-    if lane.height > 0.0 { return std.f32.min(layout.room, lane.height + layout.extra) }
+    let room = layout.room - tl_header_space(t, track, std.u64.MAX)
+    if lane.height > 0.0 { return std.f32.min(room, lane.height + layout.extra) }
     let h = layout.base + layout.extra
     if lane.vocal { h += layout.lyrics }
     if track == layout.stretch { h += layout.remainder }
-    std.f32.min(layout.room, h)
+    std.f32.min(room, h)
 }
 
 priv fn tl_layout(t: Timeline, selected: u64, room: f32) -> TimelineLayout {
@@ -46,12 +72,17 @@ priv fn tl_layout(t: Timeline, selected: u64, room: f32) -> TimelineLayout {
     // Admit rows at their minimum before distributing spare height. A tall
     // resized lane must not evict a neighbour that could still fit.
     let page = TimelineLayout { stretch: selected, first: target, last: target + 1, room, extra }
-    let spare = room - tl_height(t, page, selected)
-    // Alternate sides while whole rows fit. The selection always wins over a
-    // fixed-height neighbour, even if the window shrank after a lane resize.
+    let spare = room - tl_header_space(t, selected, std.u64.MAX) - tl_height(t, page, selected)
+    // Alternate sides while whole rows fit. Selection wins over a tall neighbour.
     loop {
-        let before = if page.first > 0 { tl_height(t, page, t.order[page.first - 1]) } else { room + 1.0 }
-        let after = if page.last < t.order.len() { tl_height(t, page, t.order[page.last]) } else { room + 1.0 }
+        let before = if page.first > 0 {
+            let prev = t.order[page.first - 1]
+            tl_height(t, page, prev) + tl_header_space(t, prev, t.order[page.first])
+        } else { room + 1.0 }
+        let after = if page.last < t.order.len() {
+            let next = t.order[page.last]
+            tl_height(t, page, next) + tl_header_space(t, next, t.order[page.last - 1])
+        } else { room + 1.0 }
         if before > spare && after > spare { break }
         if before <= spare && (after > spare || target - page.first < page.last - target) {
             page.first -= 1

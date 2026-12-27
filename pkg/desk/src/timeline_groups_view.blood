@@ -9,22 +9,21 @@ priv fn tl_group_button(mut v: ui.View<Msg>, id: str, text: str, w: f32, active:
 
 priv fn tl_group_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
     let t = s.timeline
-    let mode = t.layout.mode
+    let compact = width < 930.0
+    let menu_width = if compact { 188.0f32 } else { 224.0f32 }
     v.row("groupBar", ui.Box { h: .Fixed(TL_GROUP_BAR), gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: surface(mut v, PLANE) }) { mut v =>
-        caption(mut v, "title", "Group by")
-        tl_group_button(mut v, "none", "None", 52.0, mode == .None, .By(.None))
-        tl_group_button(mut v, "bus", "Bus", 44.0, mode == .Bus, .By(.Bus))
-        tl_group_button(mut v, "type", "Type", 48.0, mode == .Type, .By(.Type))
+        tl_dropdown(mut v, t, .Group, "group", menu_width)
+        tl_dropdown(mut v, t, .Sort, "sort", menu_width)
         tl_divider(mut v, "percussionRule")
-        tl_group_button(mut v, "drums", "Collect percussion", 138.0, t.layout.percussion, .Percussion)
+        tl_group_button(mut v, "drums", if compact { "Percussion" } else { "Collect percussion" }, if compact { 86.0 } else { 138.0 }, t.layout.percussion, .Percussion)
         v.describe(0, "Gather drums and percussion across buses · manual choices take precedence")
         tl_group_button(mut v, "edit", if t.edit_groups { "Done" } else { "Edit groups" }, 94.0, t.edit_groups, .Editor)
         v.describe(0, "Assign the selected track to a named group or leave it loose · Shift+G")
-        if width >= 1000.0 {
+        if width >= 1140.0 {
             let manual = t.layout.overrides.len()
             let count = t.lanes.len() - t.order.len()
-            let text = if manual != 0 { "$manual manual  ·  $count folded away" }
-                else if count != 0 { "$count folded away" } else { "View only · routing unchanged" }
+            let text = if manual != 0 { "$manual pinned  ·  $count hidden" }
+                else if count != 0 { "$count tracks in folded groups" } else { "View only · routing unchanged" }
             label(mut v, "status", "  $text", 11.5, DIM, ui.FACE_MEDIUM)
         }
         v.space()
@@ -38,7 +37,9 @@ priv fn tl_edit_groups(mut v: ui.View<Msg>, s: Studio, width: f32) {
     let t = s.timeline
     let track = s.live.selected
     let lane = s.live.tracks[track]
-    let name = t.groups[t.lanes[track].group].name
+    let root = t.lanes[track].group
+    while t.groups[root].parent != std.u64.MAX { root = t.groups[root].parent }
+    let name = t.groups[root].name
     let manual = t.layout.overrides.contains(lane.name)
     let membership = if name.is_empty() { "Loose" } else { name.clone() }
     v.row("editTrack", ui.Box { h: .Fixed(TL_PICK), gap: 5.0, pad: ui.Insets.xy(10.0, 0.0), align: .Center, style: surface(mut v, PANEL) }) { mut v =>
@@ -67,7 +68,7 @@ priv fn tl_edit_groups(mut v: ui.View<Msg>, s: Studio, width: f32) {
         let capacity = ((width - LABEL - 172.0) / 126.0).to_u64()
         for i in start..t.groups.len() {
             let g = t.groups[i]
-            if g.name.is_empty() { continue }
+            if g.name.is_empty() || g.parent != std.u64.MAX { continue }
             if shown == capacity { end = i; break }
             if shown == 0 { caption(mut v, "move", "Move to") }
             v.row_ix(i, ui.Box { w: .Fixed(121.0), h: .Fill, align: .Center }) { mut v =>
@@ -101,9 +102,79 @@ priv fn tl_group_mix(live: session.Desk, g: TimelineGroup) -> (bool, bool, f32) 
     (mute, solo, peak)
 }
 
-// Pool all members, not just the one which happened to be selected at fold.
-// Consecutive notes in the same pixel run are a single stroke per member.
-priv fn tl_summary(mut g: ui.canvas.Ctx, s: Studio, group: TimelineGroup, c: Camera, w: f32, h: f32) {
+priv fn tl_group_tint(g: TimelineGroup) -> u32 {
+    match g.kind { "Bus" => ACCENT, "Manual" => AMBER, "Kit" => ROSE, "Type" => MINT, _ => 0xc2aff7 }
+}
+
+priv fn tl_crumb(mut v: ui.View<Msg>, t: Timeline, index: u64, space: f32) {
+    let group = t.groups[index]
+    let tint = tl_group_tint(group)
+    let foldable = group.members.len() > 1
+    let short = space < 148.0
+    let label_w = if short { 0.0f32 } else { v.measure_text(group.kind, ui.Font { size_pt: 11.0, face: ui.FACE_SEMIBOLD }) + 12.0 }
+    let title_w = v.measure_text(group.name, ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD }) + 6.0
+    let w = space.min(title_w + label_w + 40.0)
+    let style = v.style(ui.Style { hover_bg: if foldable { .Some(rgb(EDGE)) } else { .None }, radius: 3.0 })
+    v.row_at("crumb", index, ui.Box { w: .Fixed(w), h: .Fixed(25.0), pad: ui.Insets.xy(5.0, 0.0), gap: 4.0, align: .Center, style }) { mut v =>
+        if foldable {
+            v.on_click(.Timeline(.Fold(index)))
+            let action = if group.folded { "Expand" } else { "Collapse" }
+            v.describe(0, "$action ${group.kind} ${group.name} · ${group.members.len()} tracks")
+            v.canvas_static("disclosure", ui.Size { w: 12.0, h: 12.0 }) { mut g =>
+                if group.folded {
+                    line(mut g, 4.0, 1.0, 9.0, 6.0, 1.8, tint)
+                    line(mut g, 9.0, 6.0, 4.0, 11.0, 1.8, tint)
+                } else {
+                    line(mut g, 1.0, 4.0, 6.0, 9.0, 1.8, tint)
+                    line(mut g, 6.0, 9.0, 11.0, 4.0, 1.8, tint)
+                }
+            }
+        }
+        if !short { label(mut v, "kind", group.kind, 11.0, tint, ui.FACE_SEMIBOLD) }
+        tl_field(mut v, "title", group.name, (w - label_w - 30.0).max(16.0), 13.5, INK, ui.FACE_SEMIBOLD)
+    }
+}
+
+priv fn tl_path(mut v: ui.View<Msg>, t: Timeline, index: u64, space: f32) {
+    let g = t.groups[index]
+    if g.parent != std.u64.MAX {
+        tl_path(mut v, t, g.parent, space)
+        if !g.name.is_empty() {
+            v.row_at("between", index, ui.Box { w: .Fixed(12.0), h: .Fill, align: .Center }) { mut v =>
+                label(mut v, "slash", "/", 12.0, DIM, ui.FACE_MEDIUM)
+            }
+        }
+    }
+    if !g.name.is_empty() { tl_crumb(mut v, t, index, space) }
+}
+
+priv fn tl_folder(mut v: ui.View<Msg>, s: Studio, index: u64, width: f32) {
+    let t = s.timeline
+    let group = t.groups[index]
+    let tint = tl_group_tint(group)
+    let depth = 1u64
+    let p = group.parent
+    while p != std.u64.MAX { depth += 1; p = t.groups[p].parent }
+    let space = (width - 278.0) / depth.to_f32() - 22.0
+    let count = group.members.len()
+    let (mute, solo, peak) = tl_group_mix(s.live, group)
+    v.row_at("folder", index, ui.Box { h: .Fixed(TL_FOLDER), gap: 4.0, align: .Center, pad: ui.Insets { right: 9.0 }, style: surface(mut v, RAISED) }) { mut v =>
+        v.rect("rail", ui.Box { w: .Fixed(4.0), h: .Fill, style: surface(mut v, tint) })
+        tl_path(mut v, t, index, space)
+        caption(mut v, "size", if count == 1 { "1 track" } else { "$count tracks" })
+        v.space()
+        if count > 1 {
+            let scope = if group.bus == std.u64.MAX { "tracks" } else { "bus" }
+            v.canvas_static("peak", ui.Size { w: 48.0, h: 12.0 }) { mut g => tl_meter(mut g, 48.0, 6.0, peak) }
+            tl_button(mut v, "mute", "Mute $scope", 82.0, 22.0, mute, .Timeline(.Group(.Switch { group: index, solo: false })))
+            tl_button(mut v, "solo", "Solo $scope", 82.0, 22.0, solo, .Timeline(.Group(.Switch { group: index, solo: true })))
+        }
+    }
+}
+
+// Coalesce adjacent notes per member and split dense runs before the canvas
+// cap. A cursor-only tick reuses the entire static preview.
+priv fn tl_summary(mut v: ui.View<Msg>, s: Studio, group: TimelineGroup, c: Camera, w: f32, h: f32) {
     let step = (h - 8.0) / group.members.len().to_f32()
     let weight = (step * 0.55).clamp(1.0, 4.0)
     for k in 0..group.members.len() {
@@ -112,57 +183,65 @@ priv fn tl_summary(mut g: ui.canvas.Ctx, s: Studio, group: TimelineGroup, c: Cam
         let window = tl_window(lane.events, c)
         let tint = if lane.mute { DIM } else { family(i) }
         let y = 4.0 + (k.to_f32() + 0.5) * step
-        let a = -1.0f32
-        let b = -1.0f32
-        for n in window.start..window.end {
-            let event = lane.events[n]
-            if event.end <= c.left { continue }
-            let left = tl_project(c, w, event.start).max(0.0)
-            let right = tl_project(c, w, event.end).max(left + 1.0).min(w)
-            if a < 0.0 || left > b + 0.5 {
-                if a >= 0.0 { line(mut g, a, y, b, y, weight, tint) }
-                a = left
+        v.stack_at("member", i, ui.Box { h: .Fill }) { mut v =>
+            let start = window.start
+            while start < window.end {
+                let end = std.num.min(start + ui.canvas.CTX_STROKES, window.end)
+                v.stack_at("batch", start, ui.Box { h: .Fill }) { mut v =>
+                    v.canvas_static("events", ui.Size { w, h }) { mut g =>
+                        let a = -1.0f32
+                        let b = -1.0f32
+                        for n in start..end {
+                            let event = lane.events[n]
+                            if event.end <= c.left { continue }
+                            let left = tl_project(c, w, event.start).max(0.0)
+                            let right = tl_project(c, w, event.end).max(left + 1.0).min(w)
+                            if a < 0.0 || left > b + 0.5 {
+                                if a >= 0.0 { line(mut g, a, y, b, y, weight, tint) }
+                                a = left
+                            }
+                            b = b.max(right)
+                        }
+                        if a >= 0.0 { line(mut g, a, y, b, y, weight, tint) }
+                    }
+                }
+                start = end
             }
-            b = b.max(right)
         }
-        if a >= 0.0 { line(mut g, a, y, b, y, weight, tint) }
     }
 }
 
 priv fn tl_folded_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, height: f32, marks: [TimelineLine]) {
-    let index = s.timeline.lanes[track].group
+    let index = s.timeline.lanes[track].visible_group
     let group = s.timeline.groups[index]
-    let (mute, solo, peak) = tl_group_mix(s.live, group)
     let h = height - 1.0
     let active = track == c.track
     v.col_ix(track, ui.Box { h: .Fixed(height), style: surface(mut v, if active { PANEL } else { BASE }) }) { mut v =>
         v.row("summary", ui.Box { h: .Fixed(h) }) { mut v =>
-            v.col("folder", ui.Box { w: .Fixed(LABEL), h: .Fill, justify: .Center, pad: ui.Insets.xy(9.0, 0.0), gap: 3.0,
-                    style: surface(mut v, if active { ACTIVE } else { RAISED }) }) { mut v =>
-                v.row("controls", ui.Box { h: .Fixed(23.0), gap: 4.0, align: .Center }) { mut v =>
-                    v.row("open", ui.Box { h: .Fill, gap: 4.0, align: .Center, style: v.style(ui.Style { hover_bg: .Some(rgb(EDGE)) }) }) { mut v =>
-                        v.on_click(.Timeline(.Fold(index)))
-                        label(mut v, "chevron", "›", 17.0, ACCENT, ui.FACE_SEMIBOLD)
-                        tl_field(mut v, "name", group.name, 92.0, 13.5, ACCENT, ui.FACE_SEMIBOLD)
+            let step = (h - 8.0) / group.members.len().to_f32()
+            v.col("folder", ui.Box { w: .Fixed(LABEL), h: .Fill, justify: .Center, pad: ui.Insets.xy(13.0, 4.0),
+                    style: surface(mut v, if active { ACTIVE } else { PLANE }) }) { mut v =>
+                if step >= 18.0 {
+                    for i in group.members {
+                        v.row_ix(i, ui.Box { h: .Fixed(step), gap: 8.0, align: .Center, style: v.style(ui.Style { hover_bg: .Some(rgb(EDGE)) }) }) { mut v =>
+                            v.on_click(.Timeline(.Group(.Reveal(i))))
+                            v.rect("tint", ui.Box { w: .Fixed(9.0), h: .Fixed(3.0), style: surface(mut v, family(i)) })
+                            tl_field(mut v, "member", s.live.tracks[i].name, 130.0, 12.0, if i == c.track { LIME } else { INK }, ui.FACE_MEDIUM)
+                        }
                     }
-                    tl_button(mut v, "mute", "M", 23.0, 22.0, mute, .Timeline(.Group(.Switch { group: index, solo: false })))
-                    tl_button(mut v, "solo", "S", 23.0, 22.0, solo, .Timeline(.Group(.Switch { group: index, solo: true })))
-                }
-                v.row("count", ui.Box { h: .Fixed(18.0), gap: 4.0, align: .Center }) { mut v =>
+                } else {
                     v.on_click(.Timeline(.Fold(index)))
-                    let what = if group.bus == std.u64.MAX { "Group" } else { "Bus" }
-                    tl_field(mut v, "size", "$what · ${group.members.len()} tracks", 107.0, 11.5, DIM, ui.FACE_MEDIUM)
-                    v.canvas_static("peak", ui.Size { w: 48.0, h: 12.0 }) { mut g => tl_meter(mut g, 48.0, 6.0, peak) }
+                    let title = if active { "Selected · ${s.live.tracks[track].name}" } else { "${group.members.len()} hidden tracks" }
+                    tl_field(mut v, "focus", title, 148.0, 12.0, if active { LIME } else { INK }, ui.FACE_MEDIUM)
+                    caption(mut v, "hint", "Click a line to reveal")
                 }
             }
             v.stack("preview", ui.Box { w: .Fixed(w), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-                let stamp = tl_plot_stamp(s.timeline, c, track, w, h)
+                let stamp = ui.stamp_mix(tl_plot_stamp(s.timeline, c, track, w, h), index)
                 for i in group.members { stamp = ui.stamp_mix(stamp, if s.live.tracks[i].mute { 1u64 } else { 0u64 }) }
                 if v.begin_memo("summary", stamp) is .Some(memo) {
-                    v.canvas_static("members", ui.Size { w, h }) { mut g =>
-                        tl_lines(mut g, marks, h)
-                        tl_summary(mut g, s, group, c, w, h)
-                    }
+                    v.canvas_static("grid", ui.Size { w, h }) { mut g => tl_lines(mut g, marks, h) }
+                    tl_summary(mut v, s, group, c, w, h)
                     v.end_memo(move memo)
                 }
                 v.canvas_static("cursor", ui.Size { w, h }) { mut g => tl_head(mut g, s, c, w, h) }

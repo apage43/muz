@@ -94,18 +94,20 @@ priv fn tl_meter(mut g: ui.canvas.Ctx, w: f32, y: f32, value: f32) {
 priv fn tl_title(mut v: ui.View<Msg>, s: Studio, track: u64, h: f32, quiet: bool, active: bool) {
     let t = s.live.tracks[track]
     let lane = s.timeline.lanes[track]
-    let group = s.timeline.groups[lane.group]
-    let grouped = group.members.len() > 1
+    let grouped = tl_has_header(s.timeline, track)
     let tall = h >= 84.0
     let bg = if active { ACTIVE } else { PLANE }
     let tint = if quiet { DIM } else { family(track) }
-    v.col("title", ui.Box { w: .Fixed(LABEL), h: .Fixed(h), gap: 2.0, pad: ui.Insets.xy(9.0, if tall { 8.0 } else { 3.0 }),
+    let inset = if grouped { 12.0f32 } else { 9.0f32 }
+    let w = if grouped { LABEL - 4.0 } else { LABEL }
+    v.col("title", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 2.0,
+            pad: ui.Insets { left: inset, right: 8.0, top: if tall { 8.0 } else { 3.0 }, bottom: if tall { 8.0 } else { 3.0 } },
             justify: .Center, style: surface(mut v, bg) }) { mut v =>
         v.row("name", ui.Box { h: .Fixed(22.0), gap: 4.0, align: .Center }) { mut v =>
             v.row("select", ui.Box { h: .Fill, align: .Center, gap: 7.0, style: v.style(ui.Style { hover_bg: .Some(rgb(EDGE)) }) }) { mut v =>
                 v.on_click(.Act(.Select(track)))
                 v.rect("color", ui.Box { w: .Fixed(3.0), h: .Fixed(16.0), style: surface(mut v, tint) })
-                tl_field(mut v, "track", t.name, 96.0, 14.0, if quiet { DIM } else { INK }, ui.FACE_SEMIBOLD)
+                tl_field(mut v, "track", t.name, w - 76.0 - inset, 13.5, if quiet { DIM } else { INK }, ui.FACE_SEMIBOLD)
             }
             tl_button(mut v, "mute", "M", 23.0, 22.0, t.mute, .Act(.Mute(track)))
             tl_button(mut v, "solo", "S", 23.0, 22.0, t.solo, .Act(.Solo(track)))
@@ -123,21 +125,10 @@ priv fn tl_title(mut v: ui.View<Msg>, s: Studio, track: u64, h: f32, quiet: bool
             v.space()
         }
         v.row("routing", ui.Box { h: .Fixed(20.0), gap: 5.0, align: .Center }) { mut v =>
-            v.row("group", ui.Box { h: .Fill, align: .Center, gap: 2.0, style: v.style(ui.Style { hover_bg: .Some(rgb(if grouped { EDGE } else { bg })) }) }) { mut v =>
-                let route: view str = if t.output.is_empty() { "Master" } else { t.output }
-                if grouped {
-                    v.on_click(.Timeline(.Fold(lane.group)))
-                    v.canvas_static("disclosure", ui.Size { w: 10.0, h: 12.0 }) { mut g =>
-                        line(mut g, 1.0, 4.0, 5.0, 8.0, 1.5, ACCENT)
-                        line(mut g, 5.0, 8.0, 9.0, 4.0, 1.5, ACCENT)
-                    }
-                    let name = "${group.name} (${group.members.len()})"
-                    tl_field(mut v, "bus", name, 95.0, 11.5, ACCENT, ui.FACE_MEDIUM)
-                    v.describe(0, "Collapse ${group.name} · output $route")
-                } else if !group.name.is_empty() && s.timeline.layout.overrides.contains(t.name) {
-                    tl_field(mut v, "bus", group.name, 107.0, 11.5, ACCENT, ui.FACE_MEDIUM)
-                } else { tl_field(mut v, "bus", route, 107.0, 11.5, DIM, ui.FACE_MEDIUM) }
-            }
+            let route: view str = if t.output.is_empty() { "master" } else { t.output }
+            let target = if t.mute { "Muted" } else if quiet { "Not audible" } else { "Out · $route" }
+            tl_field(mut v, "route", target, w - 61.0 - inset, 11.5, if quiet { ROSE } else { DIM }, ui.FACE_MEDIUM)
+            v.describe(0, "Output · $route")
             v.canvas_static("peak", ui.Size { w: 48.0, h: 12.0 }) { mut g => tl_meter(mut g, 48.0, 6.0, t.peak) }
         }
     }
@@ -154,6 +145,10 @@ priv fn tl_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, he
     let bg = if active { PANEL } else { BASE }
     v.col_ix(track, ui.Box { h: .Fixed(height), style: surface(mut v, bg) }) { mut v =>
         v.row("main", ui.Box { h: .Fixed(h) }) { mut v =>
+            if tl_has_header(s.timeline, track) {
+                let tint = tl_group_tint(s.timeline.groups[lane.visible_group])
+                v.rect("rail", ui.Box { w: .Fixed(4.0), h: .Fill, style: surface(mut v, tint) })
+            }
             tl_title(mut v, s, track, h, quiet, active)
             tl_notes(mut v, s, c, track, w, h, marks, quiet, window)
         }
@@ -272,7 +267,10 @@ priv fn tl_rows(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32, room: f32, ma
         for k in layout.first..layout.last {
             let track = tl_track(s.timeline, c.track, k)
             let h = tl_height(s.timeline, layout, track)
-            if s.timeline.groups[s.timeline.lanes[track].group].folded {
+            let index = s.timeline.lanes[track].visible_group
+            let prev = if k == layout.first { std.u64.MAX } else { s.timeline.order[k - 1] }
+            if tl_header_space(s.timeline, track, prev) > 0.0 { tl_folder(mut v, s, index, w + LABEL) }
+            if s.timeline.groups[index].folded {
                 tl_folded_row(mut v, s, c, track, w, h, marks)
             } else { tl_row(mut v, s, c, track, w, h, layout.extra, marks, solo) }
         }
@@ -280,6 +278,14 @@ priv fn tl_rows(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32, room: f32, ma
 }
 
 priv fn timeline_view(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) needs { dsp.Math } {
+    if s.timeline.menu == .Closed { tl_surface(mut v, s, width, height); return }
+    v.stack("arrangeLayers", ui.Box { h: .Fill }) { mut v =>
+        v.col("behind", ui.Box { h: .Fill }) { mut v => tl_surface(mut v, s, width, height) }
+        tl_menu(mut v, s.timeline, width, height, TL_TOOLS + TL_RULER + tl_aux_height(s) + TL_GROUP_BAR)
+    }
+}
+
+priv fn tl_surface(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) needs { dsp.Math } {
     let c = tl_current(s)
     let w = width - LABEL
     let marks = tl_grid(s.live.clock, c, w)

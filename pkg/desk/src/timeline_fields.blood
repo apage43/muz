@@ -1,0 +1,112 @@
+namespace desk
+
+// Compare only authored or performed data. A live fader ride, mute or meter
+// update must never move the row under the pointer.
+@derive(Copy, Eq, std.Json)
+priv enum TrackField {
+    Bus, Type, Instrument, Part, Source, Section, Register, Prefix, Automation,
+    Name, Start, End, Count, Pitch, Gain, Pan
+}
+
+priv const GROUP_FIELDS: [TrackField; 9] = [
+    .Bus, .Type, .Instrument, .Part, .Source, .Section, .Register, .Prefix, .Automation
+]
+priv const SORT_FIELDS: [TrackField; 12] = [
+    .Name, .Bus, .Type, .Instrument, .Part, .Source, .Start, .End, .Count, .Pitch, .Gain, .Pan
+]
+
+priv fn tl_field_name(field: TrackField) -> str {
+    match field {
+        .Bus => "Bus", .Type => "Type", .Instrument => "Instrument", .Part => "Part", .Source => "Source file",
+        .Section => "First section", .Register => "Register", .Prefix => "Name prefix", .Automation => "Automation",
+        .Name => "Track name", .Start => "First note", .End => "Last release", .Count => "Note count",
+        .Pitch => "Pitch centre", .Gain => "Score level", .Pan => "Score pan"
+    }
+}
+
+priv fn tl_text_key(live: session.Desk, lane: TimelineLane, i: u64, field: TrackField) -> str {
+    let track = live.tracks[i]
+    match field {
+        .Bus => if track.output.is_empty() { "master" } else { track.output.clone() },
+        .Type => tl_family_name(lane.family),
+        .Instrument => if track.instrument.is_empty() { "No instrument" } else { track.instrument.clone() },
+        .Part => if track.part.is_empty() { "Inline" } else { track.part.clone() },
+        .Source => {
+            if track.site.file >= live.files.len() { return "Generated" }
+            let path = live.files[track.site.file].path
+            std.text.strip_prefix(path, "${live.project}/") ?? path.clone()
+        }
+        .Section => {
+            if track.events.is_empty() { return "No notes" }
+            let first = track.events[0].start
+            for k in 0..live.sections.len() {
+                if first < live.sections[k].end { return section_title(live.clock, k) }
+            }
+            "Tail"
+        }
+        .Register => {
+            if track.events.is_empty() { return "No notes" }
+            let middle = (track.low_pitch + track.high_pitch) * 0.5
+            if middle < 48.0 { "Low · below C3" } else if middle < 72.0 { "Middle · C3–B4" } else { "High · C5 up" }
+        }
+        .Prefix => {
+            let name = track.name
+            for k in 0..name.len() {
+                if name.byte(k) is '_' | '-' | '.' | ' ' { return if k == 0 { name.clone() } else { name[0..k].clone() } }
+            }
+            name.clone()
+        }
+        .Automation => if track.automation.is_empty() { "No automation" } else { "Automated" },
+        _ => track.name.clone()
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct TrackSort { field: TrackField, descending: bool = false }
+
+priv struct SortColumn { descending: bool, numbers: Vec<f64> = [], names: Vec<str> = [] }
+
+priv fn tl_order_compare(columns: [SortColumn], a: u64, b: u64) -> Ordering {
+    for col in columns {
+        let i = if col.descending { b } else { a }
+        let j = if col.descending { a } else { b }
+        if !col.names.is_empty() {
+            let c = col.names[i].cmp(col.names[j])
+            if c != .Equal { return c }
+        } else {
+            if col.numbers[i] < col.numbers[j] { return .Less }
+            if col.numbers[i] > col.numbers[j] { return .Greater }
+        }
+    }
+    a.cmp(b)
+}
+
+priv fn tl_sorted(t: Timeline, live: session.Desk) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..live.tracks.len() { order.push(i) }
+    if t.layout.sort.is_empty() { return order }
+    let columns: Vec<SortColumn> = []
+    for key in t.layout.sort {
+        let c = SortColumn { descending: key.descending }
+        for i in order {
+            let track = live.tracks[i]
+            let n = track.events.len()
+            match key.field {
+                .Count => c.numbers.push(n.to_f64())
+                .Start | .End | .Pitch => {
+                    // Empty tracks follow the musical ones in either direction.
+                    if n == 0 { c.numbers.push(if c.descending { -1.0 } else { 1.0e30 }) }
+                    else if key.field == .Start { c.numbers.push(track.events[0].start.to_f64()) }
+                    else if key.field == .End { c.numbers.push(track.events[n - 1].through.to_f64()) }
+                    else { c.numbers.push((track.low_pitch + track.high_pitch).to_f64() * 0.5) }
+                }
+                .Gain => c.numbers.push(live.strips[i].saved_db)
+                .Pan => c.numbers.push(live.strips[i].saved_pan)
+                _ => c.names.push(std.text.ascii_lower_str(tl_text_key(live, t.lanes[i], i, key.field)))
+            }
+        }
+        columns.push(move c)
+    }
+    order.sort_by { a, b => tl_order_compare(columns, a, b) }
+    order
+}
