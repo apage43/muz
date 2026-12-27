@@ -22,6 +22,7 @@ priv struct SeekStats {
 // the per-quantum observations and the PCM accepted by the real worker.
 priv struct SeekProbe {
     active: bool = false, began: u64 = 0, cue: u64 = 0
+    blackout: u64 = 0
     setup_ns: u64 = 0, repeat_setup_ns: u64 = 0, first_page_ns: u64 = 0, prepared_ns: u64 = 0
     ready_pages: u64 = 0, required_pages: u64 = 0, prepared_frames: u64 = 0
     intro_blocks: u64 = 0, streamed_blocks: u64 = 0, work: u64 = 0, emitted: u64 = 0, chase: u64 = 0
@@ -223,6 +224,7 @@ priv fn check_seek(mut s: Desk, move p: Project, mut r: EngineReport, launched: 
     // Withhold further producer work for more than a whole page of *real
     // consumption*. Keep servicing receipts as Desk would during UI activity.
     let stress = RATE * 2 / 3
+    probe.blackout = stress
     loop {
         if mix_ready(s) && (!s.requested || progress >= stress) {
             drive_mix(mut s, mut probe)?

@@ -96,7 +96,8 @@ priv fn plugin_warning(mut v: ui.View<Msg>, s: Studio) {
         } else if !e.preview_error.is_empty() {
             inspect_line(mut v, "previewError", "Latest edit not previewed · ${e.preview_error}", 13.0, ROSE, ui.FACE_MEDIUM)
         } else if session.editor_dirty(e) {
-            let mode = if session.updating(s.live) { "Updating mix" } else if e.stopped { "Stopped" } else { "Editor preview" }
+            let mode = if session.updating(s.live) && !session.streaming(s.live) { "Updating mix" }
+                else if e.stopped { "Stopped" } else { "Editor preview" }
             inspect_line(mut v, "dirty", "$mode · uncaptured edits · T then C to keep in session. Write saves only the last capture.", 12.5, AMBER, ui.FACE_MEDIUM)
         } else if !s.live.plugin_preview.path.is_empty() {
             inspect_line(mut v, "audition", "Live audition only: ${s.live.plugin_preview.path} · captures expire on project change or quit.", 12.5, AMBER, ui.FACE_MEDIUM)

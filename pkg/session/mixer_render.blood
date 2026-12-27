@@ -1,12 +1,12 @@
 namespace session
 
-// Only sealed page deltas cross to the window. A DSP quantum can overshoot
-// a page boundary, and two adjacent packets can share a meter window.
+// A quantum can overshoot the requested boundary. Adjacent replies can
+// share meter windows. Keep all per-strip peaks in one flat allocation.
 priv struct MixPage {
-    cue: u64, total: u64, planned: u64, began: u64, setup_ns: u64
-    work: u64 = 0, seam: bool = false
+    cue: u64, total: u64, planned: u64, setup_ns: u64
+    work: u64 = 0, runtime: u64 = 0, seam: bool = false
     gate: u64 = 0, switched_at: u64 = 0
-    pcm: Vec<f32> = [], meters: Vec<Vec<f32>> = [], profiles: Vec<u64> = []
+    pcm: Vec<f32> = [], meters: Vec<f32> = [], stride: u64 = 0, profiles: Vec<u64> = []
 }
 
 priv fn render_position(queue: SetupQueue, e: sound.Engine) {
@@ -15,14 +15,10 @@ priv fn render_position(queue: SetupQueue, e: sound.Engine) {
     queue.end.store(e.end + e.latency, .Release)
 }
 
-priv fn render_block(queue: SetupQueue, graph: PlaybackGraph, mut e: sound.Engine,
-                      mut pcm: Vec<f32>, mut meters: Vec<Vec<f32>>, offset: u64) needs { Rendering } fails { roll.Error } {
+priv fn render_block(queue: SetupQueue, graph: PlaybackGraph, mut e: sound.Engine) -> u64 needs { Rendering } fails { roll.Error } {
     let n = sound.step(graph.music, graph.rig, mut e, graph.cuts)?
     render_position(queue, e)
-    if n == 0 { return }
-    let at = offset + pcm.len() / 2
-    pcm.append_copy(e.signals[0].pcm)
-    for i in 0..meters.len() { append_meter(mut meters[i], at, e.signals[i + 1].pcm) }
+    n
 }
 
 priv fn render_exact(queue: SetupQueue, graph: PlaybackGraph, move e: sound.Engine)
@@ -31,15 +27,27 @@ priv fn render_exact(queue: SetupQueue, graph: PlaybackGraph, move e: sound.Engi
     defer sound.close(mut work.engine)
     while !work.engine.done {
         if sound.setup_cancelled(queue.meter) { return SetupResult {} }
-        render_block(queue, graph, mut work.engine, mut work.pcm, mut work.meters, 0)?
-        measure_block(mut work.levels, work.engine.signals[0].pcm)
+        if render_block(queue, graph, mut work.engine)? != 0 {
+            let at = work.pcm.len() / 2
+            let master = work.engine.signals[0].pcm
+            work.pcm.append_copy(master)
+            measure_block(mut work.levels, master)
+            for i in 0..work.meters.len() { append_meter(mut work.meters[i], at, work.engine.signals[i + 1].pcm) }
+        }
     }
     let audio = try { collect_finish(mut work)? } catch { err => return SetupResult { failure: .Some(move err) } }
     SetupResult { audio: .Some(move audio) }
 }
 
+priv fn update_controls(graph: PlaybackGraph, mut e: sound.Engine, before: sound.Options, after: sound.Options)
+        -> bool needs { dsp.Math } fails { roll.Error } {
+    if (before.only != after.only || before.muted != after.muted) &&
+            !sound.reselect(graph.music, graph.rig, mut e, graph.cuts, after)? { return false }
+    sound.retarget(graph.music, graph.rig, mut e, before.changes, after.changes)
+}
+
 priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, graph: PlaybackGraph, request: SetupRequest)
-        -> SetupResult needs { Rendering } fails { roll.Error } {
+        -> SetupResult needs { Rendering, output.Linux } fails { roll.Error } {
     let start = std.perf.now_ns()
     let opts = request.opts
     let e = sound.prepare_playback(graph.music, graph.rig, opts, graph.cuts, queue.meter)?
@@ -57,24 +65,57 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
         total += opts.end - request.start
         planned += opts.end - request.start + std.num.min(request.start, 4 * RATE) + e.latency
     }
-    let work = 0u64
+    let applied: Option<sound.Options> = .None
     let frames = 0u64
     let gate = 0u64
     let switched_at = 0u64
+    let feed: Option<Feed> = .None
+    defer close_feed(feed.take())
     loop {
+        // Wait before computing the next block, not just before publishing
+        // it. A parked graph stays exactly where a new fader move needs it.
+        let target = 0u64
+        if feed.is_none() {
+            queue.demand.acquire(1)
+            if sound.setup_cancelled(queue.meter) { return SetupResult {} }
+            feed = std.sync.Mutex.with(queue.feed, { mut slot => slot.take() })
+            if feed.is_none() {
+                let extra = std.num.min(7u64, queue.demand.available_permits())
+                if extra != 0 { queue.demand.acquire(extra) }
+                target = (frames / output.LIVE_FRAMES + 1 + extra) * output.LIVE_FRAMES
+            }
+        }
+        let lead = queue.lead.load(.Acquire)
+        if feed is .Some(port) {
+            let limit = output.requested_frames(port.writer, lead)
+            if sound.setup_cancelled(queue.meter) { return SetupResult {} }
+            let .Some(end) = limit else {
+                close_feed(feed.take())
+                publish_mix(queue, outbox, SetupResult { last: false, parked: true })
+                continue
+            }
+            // Deliver small batches even while recovering. A near-budget
+            // graph must not spend its entire lead before publishing PCM.
+            let batch = ((frames - port.skip) / output.LIVE_FRAMES + 2) * output.LIVE_FRAMES
+            target = port.skip + std.num.min(batch, end)
+            if target <= frames { continue }
+        }
+        target = std.num.min(target, total)
+        let started = std.perf.now_ns()
         let base = frames
-        let target = std.num.min(total, (base / output.PAGE_FRAMES + 1) * output.PAGE_FRAMES)
         let size = target - base + opts.block
-        let page = MixPage { cue, total, planned, began, setup_ns: began - start, pcm: Vec.with_capacity<f32>(size * 2) }
-        for _ in 1..e.signals.len() { page.meters.push(Vec.with_capacity<f32>(size / METER_PERIOD + 2)) }
+        let stride = (base % METER_PERIOD + size + METER_PERIOD - 1) / METER_PERIOD
+        let page = MixPage { cue, total, planned, setup_ns: began - start, pcm: Vec.with_capacity<f32>(size * 2),
+            stride, meters: Vec.filled<f32>(stride * (e.signals.len() - 1), 0.0) }
         while frames < target {
             if sound.setup_cancelled(queue.meter) { return SetupResult {} }
             if queue.gate.load(.Acquire) != gate {
-                let next = std.sync.Mutex.with(queue.switches, { mut slot => slot.take() })
+                let next = std.sync.Mutex.with(queue.controls, { mut slot => slot.take() })
                 if next is .Some(mask) {
-                    if !sound.reselect(graph.music, graph.rig, mut e, graph.cuts, mask.opts)? {
-                        return SetupResult { rewire: true }
-                    }
+                    if opts.end != 0 && !seam && frames != 0 { return SetupResult { rewire: true } }
+                    let before: view sound.Options = if applied is .Some(last) { last } else { opts }
+                    if !update_controls(graph, mut e, before, mask.opts)? { return SetupResult { rewire: true } }
+                    applied = .Some(move mask.opts)
                     gate = mask.ticket
                     switched_at = frames + e.latency
                 }
@@ -89,27 +130,58 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
                 queue.loop_base.store(wired, .Release)
                 queue.end.store(0, .Release)
                 let repeat = opts.clone()
+                if applied is .Some(mix) {
+                    repeat.only = mix.only.clone()
+                    repeat.muted = mix.muted.clone()
+                    repeat.changes = mix.changes.clone()
+                }
                 repeat.first = request.start
+                page.runtime += std.perf.now_ns() - started
                 let next = sound.prepare_playback(graph.music, graph.rig, repeat, graph.cuts, queue.meter)?
                 sound.close(mut e)
                 e = move next
+                started = std.perf.now_ns()
                 seam = false
             }
             let before = e.at
-            render_block(queue, graph, mut e, mut page.pcm, mut page.meters, base % METER_PERIOD)?
-            work += e.at - before
-            frames = base + page.pcm.len() / 2
+            let n = render_block(queue, graph, mut e)?
+            page.work += e.at - before
+            if n != 0 {
+                page.pcm.append_copy(e.signals[0].pcm)
+                for i in 1..e.signals.len() {
+                    let row = page.meters.slice_mut((i - 1) * stride, i * stride)
+                    merge_meter(mut row, frames - base + base % METER_PERIOD, e.signals[i].pcm)
+                }
+                frames += n
+            }
             if opts.end == 0 && e.done && e.end < cue + total {
                 planned -= cue + total - e.end
                 total = e.end - cue
                 break
             }
         }
-        page.total = total; page.planned = planned; page.work = work; page.seam = seam
+        page.runtime += std.perf.now_ns() - started
+        page.total = total; page.planned = planned; page.seam = seam
         page.gate = gate; page.switched_at = switched_at
-        for profile in e.profiles { page.profiles.push(profile.ns) }
+        let parked = false
+        if feed.take() is .Some(port) {
+            parked = !output.deliver(mut port.writer, page.pcm, frames == total, std.num.min(lead, output.REFILL_FRAMES))
+            feed = .Some(move port)
+        }
+        // Device totals are display data. Don't ship the whole graph on
+        // every audio packet, particularly for scores with hundreds of FX.
+        if base == 0 || frames == total || base / (RATE / 5) != frames / (RATE / 5) {
+            page.profiles = Vec.with_capacity<u64>(e.profiles.len())
+            for profile in e.profiles { page.profiles.push(profile.ns) }
+        }
         if frames == total { return SetupResult { page: .Some(move page) } }
         publish_mix(queue, outbox, SetupResult { last: false, page: .Some(move page) })
+        // Pause may race a DSP block. Preserve its history before the
+        // barrier so a new writer starts at exactly the same frontier.
+        if parked {
+            close_feed(feed.take())
+            publish_mix(queue, outbox, SetupResult { last: false, parked: true })
+        }
     }
 }
 
@@ -119,32 +191,50 @@ priv fn accept_page(mut s: Desk, move previous: Option<SeekPass>, move page: Mix
         .None => {
             s.cached_loop = .None
             s.meters.clear()
-            for _ in page.meters { s.meters.push(Vec.with_capacity<f32>((page.total + METER_PERIOD - 1) / METER_PERIOD)) }
-            SeekPass { cue: page.cue, total: page.total, once: s.playback == .Once, began: page.began,
+            for _ in 0..page.meters.len() / page.stride {
+                s.meters.push(Vec.with_capacity<f32>((page.total + METER_PERIOD - 1) / METER_PERIOD))
+            }
+            SeekPass { cue: page.cue, total: page.total, once: s.playback == .Once,
+                intro: if page.seam { page.total - (s.loop_end - s.loop_start) } else { 0u64 },
                 setup_ns: page.setup_ns, planned: page.planned, mix: s.recorder.mix.clone(), engine: .None,
                 load: seek_load(s, page.cue, page.total), pcm: Vec.with_capacity<f32>(page.total * 2) }
         }
     }
     q.inflight = inflight; q.seam = page.seam
-    q.total = page.total; q.planned = page.planned; q.work = page.work
-    let slot = q.pcm.len() / 2 / METER_PERIOD
+    q.total = page.total; q.planned = page.planned
+    let base = q.pcm.len() / 2
+    let slot = base / METER_PERIOD
+    let count = (base % METER_PERIOD + page.pcm.len() / 2 + METER_PERIOD - 1) / METER_PERIOD
     for i in 0..s.meters.len() {
-        let peaks = page.meters[i]
-        if slot < s.meters[i].len() {
-            s.meters[i][slot] = s.meters[i][slot].max(peaks[0])
-            for k in 1..peaks.len() { s.meters[i].push(peaks[k]) }
-        } else { s.meters[i].append_copy(peaks) }
+        for k in 0..count {
+            let peak = page.meters[i * page.stride + k]
+            if slot + k == s.meters[i].len() { s.meters[i].push(peak) }
+            else { s.meters[i][slot + k] = s.meters[i][slot + k].max(peak) }
+        }
     }
-    for i in 0..s.devices.len() { s.devices[i].live_ns = page.profiles[i] }
+    for i in 0..page.profiles.len() { s.devices[i].live_ns = page.profiles[i] }
     q.pcm.append_copy(page.pcm)
+    price_audio(mut q, page.work, page.runtime)
     move q
 }
 
-priv fn deliver_page(mut s: Desk, move job: Remix, move q: SeekPass) needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
-    let probe = SeekProbe {}
-    let done = try { drain_seek(mut s, mut q, mut probe, job.glide)? } catch { e => {
-        if s.requested { stop(mut s) }
-        fail move e
-    } }
+priv fn deliver_page(mut s: Desk, queue: SetupQueue, move job: Remix, move q: SeekPass) needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
+    let done = false
+    if q.delivery == .Direct {
+        // The original DSP quantum is retained for replay and meters, not
+        // submitted a second time by the UI. Ignore an unfinished period.
+        let available = q.pcm.len() / 2 - q.skip
+        done = !q.inflight
+        q.sent = if done { available } else { available / output.LIVE_FRAMES * output.LIVE_FRAMES }
+        q.reusing = false
+        if done { q.delivery = .Window }
+    } else {
+        let probe = SeekProbe {}
+        done = try { drain_seek(mut s, mut q, mut probe, job.glide)? } catch { e => {
+            if s.requested { stop(mut s) }
+            fail move e
+        } }
+    }
+    if !done { request_audio(queue, mut q, mut s)? }
     finish_seek(mut s, move job, move q, done)
 }

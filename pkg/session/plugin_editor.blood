@@ -251,7 +251,7 @@ pub fn editor_poll(mut e: PluginEditor, mut s: Desk, inbox: std.sync.Channel<Edi
         .Some(next) => move next
         .None => {
             if !e.active { return changed }
-            let hold = !e.shown || e.stopped || (updating(s) && s.plugin_preview.editing.is_some())
+            let hold = !e.shown || e.stopped || (updating(s) && !streaming(s) && s.plugin_preview.editing.is_some())
             EditorRequest { serial: e.serial, op: if hold { .Status } else { .Preview } }
         }
     }

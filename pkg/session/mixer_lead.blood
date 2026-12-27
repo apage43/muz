@@ -1,0 +1,112 @@
+namespace session
+
+// The transport speaks in 10 ms periods. Half-second storage pages are not
+// a latency setting. Prime four periods before the direct producer takes over.
+priv const FIRST_PULL: u64 = 2 * output.LIVE_FRAMES
+priv const MIN_LEAD: u64 = 4 * output.LIVE_FRAMES
+priv const MAX_LEAD: u64 = 4 * RATE
+priv const HORIZON: u64 = 8 * RATE
+
+priv fn periods(frames: u64) -> u64 { (frames + output.LIVE_FRAMES - 1) / output.LIVE_FRAMES }
+
+priv struct SeekBudget {
+    buffered: u64, total: u64, ratio: f64
+    replay: u64 = 0, setup_ns: u64 = 0, intro: u64 = 0
+}
+
+// Project only work that cannot fit in the time before consumption. Most
+// processing (inserts, sends, hosts) is paid even in a rest, so count a rise
+// in voices as a risk, not a linear multiplier on the entire graph. The
+// second graph at a loop seam, unlike normal setup, is due during playback.
+priv fn seek_required(b: SeekBudget, load: [u64]) -> u64 {
+    let margin = if b.ratio < 0.5 { MIN_LEAD } else if b.ratio < 0.75 { 6 * output.LIVE_FRAMES }
+        else if b.ratio < 0.9 { 10 * output.LIVE_FRAMES } else { 20 * output.LIVE_FRAMES }
+    let cost = b.ratio * 1.04
+    let restart = b.setup_ns.to_f64() * RATE.to_f64() / 1_000_000_000.0 + cost * b.replay.to_f64()
+    if restart == 0.0 && cost * 1.25 <= 1.0 { return margin }
+    let until = std.num.min(b.total, b.buffered + HORIZON)
+    let page = output.PAGE_FRAMES
+    let at = b.buffered
+    let deficit = 0.0f64
+    let worst = 0.0f64
+    while at < until {
+        let i = at / page
+        let end = std.num.min(until, (i + 1) * page)
+        if restart != 0.0 {
+            if at >= b.intro {
+                deficit += restart
+                worst = worst.max(deficit)
+                restart = 0.0
+            } else { end = std.num.min(end, b.intro) }
+        }
+        let scale = 1.0f64
+        if !load.is_empty() {
+            let density = load[i].to_f64() / load[b.buffered.saturating_sub(1) / page].to_f64()
+            scale += 0.25 * (density - 1.0).clamp(0.0, 1.0)
+        }
+        deficit += (end - at).to_f64() * (cost * scale - 1.0)
+        worst = worst.max(deficit)
+        at = end
+    }
+    std.num.min(MAX_LEAD, margin + periods(worst.ceil().to_u64()) * output.LIVE_FRAMES)
+}
+
+// Price active DSP time only. A parked producer and a paused transport must
+// not teach the next block that the graph is slower than real time.
+priv fn price_audio(mut q: SeekPass, frames: u64, ns: u64) {
+    q.work += frames
+    q.run_ns += ns
+    let window = std.num.min(q.work, frames + RATE / 3)
+    let cost = ns.to_f64() * RATE.to_f64() / 1_000_000_000.0
+    q.ratio += (cost - q.ratio * frames.to_f64()) / window.to_f64()
+    let at = q.pcm.len() / 2
+    // A decaying tail is a poor proxy for four seconds of held voices
+    // at the loop head. Include the cost of the whole passage here.
+    let seam = q.repeat.is_some() || q.seam
+    let cost = if seam { q.ratio.max(q.run_ns.to_f64() * RATE.to_f64() / (q.work.to_f64() * 1_000_000_000.0)) } else { q.ratio }
+    let b = SeekBudget { buffered: at, total: q.total, ratio: cost,
+        replay: if seam { q.planned.saturating_sub(q.work + q.total - at) } else { 0u64 },
+        setup_ns: if seam { q.setup_ns } else { 0u64 }, intro: q.intro }
+    q.required = seek_required(b, q.load)
+}
+
+// Raise protection once per actual dry spell, not once per receipt of
+// silence. Give it back gradually after several seconds of healthy audio.
+priv fn recover_lead(mut q: SeekPass, now: output.Status) {
+    if now.pending { return }
+    if now.starved > q.starved {
+        // Starvation describes the write cursor. The sink can still be
+        // playing older periods, including across repeated polls of one ack.
+        if q.hold_until == 0 || now.consumed > q.hold_until {
+            q.guard = std.num.min(output.REFILL_FRAMES, 2 * std.num.max(q.guard, q.required))
+        }
+        q.hold_until = now.consumed + now.queued + MIN_LEAD
+        q.starved = now.starved
+        q.recheck = now.consumed + 3 * RATE
+    } else if q.guard != 0 && now.consumed >= q.recheck {
+        q.guard = q.guard / (2 * output.LIVE_FRAMES) * output.LIVE_FRAMES
+        if q.guard <= q.required { q.guard = 0 }
+        q.recheck = now.consumed + 3 * RATE
+    }
+}
+
+priv fn render_ahead(q: SeekPass) -> u64 {
+    let light = q.delivery == .Direct && q.ratio < 0.25 && q.required == MIN_LEAD
+    std.num.max(q.guard, if light { 3 * output.LIVE_FRAMES } else { q.required })
+}
+
+priv fn refill_target(q: SeekPass) -> u64 { std.num.min(output.REFILL_FRAMES, render_ahead(q)) }
+
+// Coordinates are offsets into this performance, not wall time and not the
+// score's ruler (which wraps, and stops before an instrument release).
+priv fn render_limit(q: SeekPass, now: output.Status) -> u64 {
+    let lead = std.num.max(q.guard, q.required)
+    if now.pending && q.replacing {
+        // The previous generation can have run past the replacement cue.
+        // Keep feeding until we get a cursor in the new backing.
+        return std.num.min(q.total, q.skip + q.sent + MIN_LEAD)
+    }
+    let at = if now.pending { 0u64 } else { now.meter_frame }
+    let device = std.num.max(now.queued, now.period)
+    std.num.min(q.total, q.skip + at + device + lead)
+}

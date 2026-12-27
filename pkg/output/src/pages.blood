@@ -10,9 +10,29 @@ priv fn span(offset: u64, frames: u64, mode: Playback) -> u64 {
     if offset == 0 { frames } else { frames + (frames - offset) }
 }
 
-priv fn first_page(offset: u64, frames: u64, mode: Playback) -> u64 {
-    if offset >= frames || frames > stream_limit(mode) { return 0 }
-    std.num.min(PAGE_FRAMES, span(offset, frames, mode))
+// Maximum dry recovery target and the default for strict page streams.
+pub const REFILL_FRAMES: u64 = 4 * PAGE_FRAMES
+
+priv fn valid_refill(refill: u64) -> bool {
+    refill <= REFILL_FRAMES && refill % LIVE_FRAMES == 0
+}
+
+// A strict stream fills a whole mapping per packet. An interactive stream
+// can also stop on any producer period, never straddling a mapping boundary.
+priv fn valid_chunk(at: u64, end: u64, count: u64, refill: u64) -> bool {
+    if count == 0 || at >= end || !valid_refill(refill) { return false }
+    let limit = std.num.min(PAGE_FRAMES - at % PAGE_FRAMES, end - at)
+    count == limit || (refill != 0 && count < limit && count % LIVE_FRAMES == 0)
+}
+
+priv fn valid_start(offset: u64, frames: u64, mode: Playback, count: u64, refill: u64) -> bool {
+    offset < frames && frames <= stream_limit(mode) && valid_chunk(0, span(offset, frames, mode), count, refill)
+}
+
+priv fn page_options(command: [u64]) -> bool {
+    if command.len() < 8 || (command[3] != REPLACE_SEEK && (command[5] != 0 || command[6] != 0)) { return false }
+    for word in command[8..] { if word != 0 { return false } }
+    true
 }
 
 priv fn source_frame(song: Song) -> u64 {
@@ -27,7 +47,9 @@ priv struct Pages {
     retired: u64 = 0
     high: u64 = 0
     waiting: u64 = 0
+    refill: u64 = 0
     refilling: bool = false
+    direct: bool = false
     ended: bool = false
 }
 
@@ -35,12 +57,11 @@ priv fn covers(song: Song, loaded: u64, lead: u64) -> bool {
     loaded == 0 || loaded == backing_frames(song) || source_frame(song) + lead <= loaded
 }
 
-// Once dry, collect two seconds instead of stuttering on every half-second
-// page. A partial last page always releases the held transport immediately.
-pub const REFILL_FRAMES: u64 = 4 * PAGE_FRAMES
-
+// Hold only after running dry. A complete backing, including a short final
+// fragment, can always play out without waiting for more audio.
 priv fn available(song: Song, pages: Pages) -> bool {
-    covers(song, pages.loaded, if pages.refilling { REFILL_FRAMES } else { PERIOD })
+    let recovery = if pages.refill == 0 { REFILL_FRAMES } else { pages.refill }
+    covers(song, pages.loaded, if pages.refilling { recovery } else { PERIOD })
 }
 
 // A handoff can start beyond page zero. A silent hold is not the first
@@ -55,17 +76,24 @@ priv fn hold(mut t: Timeline, mut pages: Pages) {
 // A retiring producer may leave audio in the queue. Keep the old clock
 // until the last complete period; only the next generation can resume it.
 priv fn end_pages(mut pages: Pages, t: Timeline, command: [u64], size: i64) -> bool {
-    if size != CONTROL || command[0] != WIRE || command[1] != t.installed || command[2] != pages.loaded ||
-            pages.ended || pages.loaded == 0 || pages.loaded >= backing_frames(t.song) || !t.song.playing { return false }
+    if size != CONTROL || command[0] != WIRE || command[1] != t.installed || pages.ended || pages.loaded == 0 { return false }
+    // A direct producer reports its history asynchronously. Its current
+    // boundary belongs to this worker, not the last GUI presentation.
+    if pages.direct {
+        if command[2] != 0 { return false }
+    } else if command[2] != pages.loaded || pages.loaded >= backing_frames(t.song) || !t.song.playing { return false }
+    for word in command[4..] { if word != 0 { return false } }
     pages.ended = true
     pages.waiting = 0
     true
 }
 
-priv fn install_page(mut pages: Pages, frames: u64) -> bool needs { Worker } {
+priv fn install_page(mut pages: Pages, song: Song, frames: u64, refill: u64) -> bool needs { Worker } {
     let index = pages.loaded / PAGE_FRAMES
-    if Worker.install(TRANSPORT + 1 + index) != 0 { return false }
-    if index == 0 { pages.retired = 0; Worker.retire(TRANSPORT) }
+    let last = pages.loaded + frames == backing_frames(song)
+    if Worker.page(TRANSPORT + 1 + index, pages.loaded % PAGE_FRAMES, if last { 1 } else { 0 }) != 0 { return false }
+    if pages.loaded == 0 { pages.retired = 0; Worker.retire(TRANSPORT) }
+    pages.refill = refill
     pages.waiting = 0
     pages.loaded += frames
     pages.high = std.num.max(pages.high, index + 1)
@@ -73,20 +101,20 @@ priv fn install_page(mut pages: Pages, frames: u64) -> bool needs { Worker } {
 }
 
 priv fn accepts_page(pages: Pages, t: Timeline, command: [u64], size: i64) -> bool {
-    let end = backing_frames(t.song)
-    command[0] == WIRE && command[1] == t.installed && command[2] == pages.loaded &&
-        !pages.ended && (t.song.playing || t.song.finished) && pages.loaded != 0 && pages.loaded < end && size > 0 &&
-        size.to_u64() == std.num.min(PAGE_FRAMES, end - pages.loaded)
+    if command[0] != WIRE || command[1] != t.installed || command[2] != pages.loaded || command[3] != MORE ||
+            pages.ended || (!t.song.playing && !t.song.finished) || pages.loaded == 0 || size <= 0 ||
+            !page_options(command) || (command[7] == 0) != (pages.refill == 0) { return false }
+    let end = command[4]
+    if end != 0 && (t.song.mode != .Once || end >= t.song.frames || end <= t.song.skip + pages.loaded) { return false }
+    let total = if end == 0 { backing_frames(t.song) } else { end - t.song.skip }
+    valid_chunk(pages.loaded, total, size.to_u64(), command[7])
 }
 
 priv fn append_page(mut pages: Pages, mut t: Timeline, command: [u64], size: i64) -> bool needs { Worker } {
-    let end = command[4]
-    if end != 0 {
-        if t.song.mode != .Once || end >= t.song.frames || end <= t.song.skip + pages.loaded { return false }
-        // A held installation cursor may already be past this quiet tail.
-        set_end(mut t.song, end)
-    }
-    accepts_page(pages, t, command, size) && install_page(mut pages, size.to_u64())
+    if !accepts_page(pages, t, command, size) { return false }
+    // A held installation cursor may already be past this quiet tail.
+    if command[4] != 0 { set_end(mut t.song, command[4]) }
+    install_page(mut pages, t.song, size.to_u64(), command[7])
 }
 
 // Do not make hundreds of munmap calls on one device callback. The unused

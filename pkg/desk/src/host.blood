@@ -111,9 +111,8 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
             scene.invalidate()
         }
         session.startup_tick(mut app.live)
-        // Let the producer refill while the GPU presents. Only the window
-        // publishes pages and transport transitions; intermediate progress
-        // rides the refresh clock, not one forced draw per worker response.
+        // Only the window installs transport changes and retained prefixes.
+        // After handoff the renderer feeds the sink independently of present.
         if session.window_mix_ready(app.live, wiring) {
             let requested = app.live.requested
             try { session.window_mix(mut app.live, setup, requests, mut wiring)? } catch { e => app.live.status = e.message.clone() }
@@ -229,7 +228,7 @@ priv fn run_studio(args: Args) -> u8
     let mailbox = session.setup_mailbox()
     let setup = session.setup_queue(mailbox)
     let requests = std.sync.Channel.new<session.SetupRequest>(1)
-    let results = std.sync.Channel.new<session.SetupResult>(1)
+    let results = session.setup_results(setup)
     let editor_in = std.sync.Channel.new<session.EditorRequest>(1)
     let editor_out = std.sync.Channel.new<session.EditorResult>(1)
     let monitors = session.monitor_queue()

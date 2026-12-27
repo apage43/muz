@@ -123,7 +123,7 @@ priv fn deliver_midi(mut t: Timeline, mut r: Router, mut voices: [LiveVoice], va
         t.unsupported += 1
     }
     if r.count == 0 { return true }
-    let packet = [0u64; 24]
+    let packet = [0u64; 25]
     packet[0] = WIRE
     packet[23] = Worker.now()
     for i in 0..r.count {

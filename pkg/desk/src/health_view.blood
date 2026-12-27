@@ -98,7 +98,7 @@ priv fn health_shelf(mut v: ui.View<Msg>, s: Studio, width: f32) {
             let (stage, detail) = session.startup_progress(live)
             text_block(mut v, "mix", "$stage  $detail", 13.0, BLUE, ui.FACE_MEDIUM)
         } else if session.streaming(live) {
-            text_block(mut v, "mix", "Audio prepared · ${session.mix_percent(live)}%", 13.0, BLUE, ui.FACE_MEDIUM)
+            text_block(mut v, "mix", session.live_buffer(live), 13.0, BLUE, ui.FACE_MEDIUM)
         } else if session.updating(live) { text_block(mut v, "mix", "Updating mix · ${session.mix_percent(live)}%", 13.0, BLUE, ui.FACE_MEDIUM) }
         if live.recorder.busy {
             button(mut v, "record", "Bounce ${(live.recorder.progress * 100.0).to_u64()}% · Manage", false, .View(.Record))

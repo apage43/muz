@@ -1,0 +1,77 @@
+namespace output
+
+// Owned by the rendering task. Pause or a generation change closes the
+// other end in the output process, independently of any queued GUI updates.
+pub struct Writer {
+    priv channel: Channel
+    priv ticket: u64
+    priv sent: u64
+    priv cue: u64
+    priv end: u64
+    priv once: bool
+    priv partial: Vec<f32>
+}
+
+/// Transfer at a submitted period boundary. The renderer may already have
+/// advanced partway through the next period in a different DSP block size.
+pub fn producer(mut p: Player, sent: u64, cue: u64, tail: [f32]) -> Option<Writer> needs { Linux } {
+    let channel = Channel {}
+    if Linux.delivery(mut channel, p.channel, packet(p.requested, sent, PRODUCER)) != 0 {
+        let _ = disconnect(mut p, SUBMIT)
+        return .None
+    }
+    let partial = Vec.with_capacity<f32>(2 * PERIOD)
+    for x in tail { partial.push(x) }
+    .Some(Writer { channel, ticket: p.requested, sent, cue, end: p.frames, once: p.mode == .Once, partial })
+}
+
+pub fn retire_producer(move w: Writer) needs { Linux } { Linux.finish(w.channel.socket) }
+
+// The sink can install a new mix at any sample. Request a whole packet
+// *past* that cursor, including the last packet needed to release a hold.
+// Otherwise the renderer can park one partial packet short forever.
+priv fn demand_end(cursor: u64, loaded: u64, recovery: u64, lead: u64) -> u64 {
+    let through = cursor + std.num.max(lead, recovery)
+    std.num.min((through + PERIOD - 1) / PERIOD * PERIOD, loaded + 8 * PERIOD)
+}
+
+/// Only the producer waits. A delayed producer discards superseded cursors;
+/// an empty result retires the route. Cap unacknowledged writes separately
+/// from render-ahead, so a refill cannot exhaust the local socket buffer.
+pub fn requested_frames(w: Writer, lead: u64) -> Option<u64> needs { Linux } {
+    Linux.wait(w.channel, 10)
+    let request = [0u64; 3]
+    let limit = w.sent
+    loop {
+        let n = Linux.receive(w.channel, mut request)
+        if n == 0 { return .Some(limit) }
+        if n < 0 || request[0] > MAX_STREAM || request[1] > w.sent || !valid_refill(request[2]) { return .None }
+        limit = demand_end(request[0], request[1], request[2], lead)
+    }
+}
+
+/// Never carry a new mix, gate, or seek on this socket. A short final
+/// packet can announce a decay that settled before the original upper bound.
+pub fn deliver(mut w: Writer, pcm: [f32], last: bool, refill: u64) -> bool needs { Linux } {
+    let at = 0u64
+    while at < pcm.len() {
+        let n = std.num.min(2 * PERIOD - w.partial.len(), pcm.len() - at)
+        let complete = last && at + n == pcm.len()
+        let frames = (w.partial.len() + n) / 2
+        let end = w.cue + w.sent + frames
+        let trim = if complete && w.once && end < w.end { end } else { 0u64 }
+        if w.partial.is_empty() && frames == PERIOD {
+            let command = page_packet(w.ticket, w.sent, MORE, trim, refill)
+            if Linux.submit(w.channel, pcm[at..at + n], command) != 0 { return false }
+        } else {
+            for x in pcm[at..at + n] { w.partial.push(x) }
+            if !complete && frames < PERIOD { break }
+            let command = page_packet(w.ticket, w.sent, MORE, trim, refill)
+            if Linux.submit(w.channel, w.partial, command) != 0 { return false }
+            w.partial.clear()
+        }
+        w.sent += frames
+        at += n
+    }
+    true
+}

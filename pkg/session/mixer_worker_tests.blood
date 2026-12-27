@@ -14,7 +14,7 @@ test "window worker preserves the off-grid loop seam, meter overlaps and exact r
         {
             let .Some(p) = s.saved else { assert false; return }
             while reference.pcm.len() < reference.total * 2 {
-                let _ = fill_seek(mut reference, p, s.cuts, mut s.meters, mut s.devices, mut probe)?
+                fill_seek(mut reference, p, s.cuts, mut s.meters, mut s.devices, mut probe)?
             }
         }
         let expected = std.mem.take(mut s.meters)
@@ -31,6 +31,7 @@ test "window worker preserves the off-grid loop seam, meter overlaps and exact r
             let busy = false
             play_saved(mut s)?
             window_mix(mut s, queue, requests, mut busy)?
+            queue.demand.release(periods(reference.total))
             let stream: Option<SeekPass> = .None
             loop {
                 let result = results.recv()?
@@ -157,13 +158,14 @@ track two = held -> synth.studio() -> master pan = 100%
             play_saved(mut s)?
             window_mix(mut s, queue, requests, mut busy)?
             // Toggle during a live re-chase, before the graph's first reply.
+            queue.demand.release(periods(2 * RATE))
             s.requested = true
             switch_strip(mut s, 0, false)?
             let .Some(starting) = s.remix.take() else { assert false; return }
             let reply = results.recv()?
             let .Some(first) = reply.page.take() else { assert false; return }
             let pass = accept_page(mut s, .None, move first, true)
-            pass.sent = output.PAGE_FRAMES
+            pass.sent = pass.pcm.len() / 2
             starting.wiring = false
             s.frame = pass.sent
             starting.seek = .Some(move pass)
@@ -174,7 +176,7 @@ track two = held -> synth.studio() -> master pan = 100%
                 if k != 0 { switch_strip(mut s, 0, k >= 2)? }
                 let .Some(job) = s.remix.take() else { assert false; return }
                 assert job.gate != 0
-                post_switches(queue, s, job.gate)
+                post_controls(queue, s, job.gate)
                 loop {
                     queue.space.release(1)
                     let next = results.recv()?
@@ -198,7 +200,13 @@ track two = held -> synth.studio() -> master pan = 100%
                 }
                 s.remix = .Some(move job)
             }
-            // A distant warm render must not queue a toggle seconds ahead.
+            // A distant warm prefix, even with its continuation parked,
+            // must not queue a toggle behind previously prepared audio.
+            let .Some(warm) = s.remix.take() else { assert false; return }
+            let .Some(q) = warm.seek.take() else { assert false; return }
+            q.reusing = true
+            warm.seek = .Some(move q)
+            s.remix = .Some(move warm)
             s.frame = 0
             switch_strip(mut s, 1, true)?
             assert s.requested && s.remix is .Some(job) && job.seek.is_none()
@@ -220,4 +228,86 @@ test "Auto moves from a printed take to the live mix on a switch, but explicit B
         switch_strip(mut s, 0, false)?
         assert s.history_playing.is_empty() && window_mix_ready(s, false) && s.requested
     }
+}
+
+test "a parked loop intro takes the last drag before its next period and keeps that mix at the seam" {
+    provide { std.sys.Host, Rendering, waves.Codec, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-live-intro")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("held.mz")?, r#"piece held
+form a:1
+tail 0s
+patch steady() : Instrument { out stereo(0.5, 0.5) }
+track voice = note(C4, 4beats) -> steady() -> master @ 0dB
+"#)?
+        s.silent = .Some(true)
+        s.playback = .Loop
+        s.loop_end = 12003; s.frame = 4011
+        let mailbox = setup_mailbox()
+        let queue = setup_queue(mailbox)
+        let requests = std.sync.Channel.new<SetupRequest>(1)
+        let results = std.sync.Channel.new<SetupResult>(1)
+        defer std.sync.Channel.release(move requests)
+        defer setup_release(move mailbox, move results)
+        scope(max_concurrency = 2) {
+            let worker = fork { setup_worker(queue, requests, results) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer setup_shutdown(queue, requests)
+            let busy = false
+            play_saved(mut s)?
+            window_mix(mut s, queue, requests, mut busy)?
+            let first = results.recv()?
+            let .Some(page) = first.page.take() else { assert false; return }
+            let q = accept_page(mut s, .None, move page, true)
+            let boundary = q.pcm.len() / 2
+            assert q.seam && boundary < RATE / 10 && q.pcm[0] == 0.5
+            q.sent = FIRST_PULL
+            s.requested = true
+            s.remix = .Some(Remix { seek: .Some(move q), ready: 0, glide: false })
+            level(mut s, 0, -36.0)?
+            level(mut s, 0, -12.0)?
+            balance(mut s, 0, 1.0)?
+            let .Some(job) = s.remix.take() else { assert false; return }
+            assert job.gate != 0 && job.seek.is_some()
+            post_controls(queue, s, job.gate)
+            queue.demand.release(periods(2 * s.loop_end))
+            loop {
+                queue.space.release(1)
+                let reply = results.recv()?
+                let .Some(part) = reply.page.take() else { assert false; return }
+                assert part.gate == job.gate && part.switched_at == boundary
+                job.seek = .Some(accept_page(mut s, job.seek.take(), move part, !reply.last))
+                if reply.last { break }
+            }
+            let .Some(pass) = job.seek.take() else { assert false; return }
+            assert pass.pcm[boundary * 2] == 0.5 && pass.pcm[(boundary + 1) * 2] < 0.5
+            for frame in boundary + RATE / 50..pass.total {
+                assert pass.pcm[2 * frame] == 0.0 && (pass.pcm[2 * frame + 1] - 0.1255943).abs() < 0.000001
+            }
+            accept_switch(mut s, mut job, mut pass, boundary)
+            assert !replay_covers(s, pass, pass.cue)
+        }
+    }
+}
+
+test "sink demand includes device queue and off-grid skip; a single hold grows reserve only once" {
+    let q = SeekPass { cue: 913, skip: 971, total: 20 * RATE, planned: 20 * RATE, once: true, sent: MIN_LEAD,
+        setup_ns: 0, load: [], pcm: [], engine: .None, mix: "" }
+    let now = output.Status { meter_frame: 801, queued: 1920, period: 480, playing: true }
+    let before = render_limit(q, now)
+    assert before == q.skip + now.meter_frame + now.queued + MIN_LEAD
+    now.starved = 480
+    // The audible receipt can still say "playing" for several callbacks
+    // while the producer has started accumulating a refill.
+    recover_lead(mut q, now)
+    let after = render_limit(q, now)
+    assert after > before
+    recover_lead(mut q, now)
+    now.consumed = 480
+    now.starved += 480
+    recover_lead(mut q, now)
+    assert render_limit(q, now) == after
+    now.playing = true; now.consumed = 4 * RATE
+    recover_lead(mut q, now)
+    assert render_limit(q, now) == before
 }

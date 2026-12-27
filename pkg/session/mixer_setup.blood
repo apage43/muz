@@ -12,11 +12,14 @@ pub struct SetupRequest {
     priv opts: sound.Options, priv seek: bool, priv start: u64
 }
 
-priv struct SwitchMask { ticket: u64, opts: sound.Options }
+priv struct MixControls { ticket: u64, opts: sound.Options }
+
+priv struct Feed { writer: output.Writer, skip: u64 }
 
 pub struct SetupResult {
     priv last: bool = true
     priv rewire: bool = false
+    priv parked: bool = false
     priv page: Option<MixPage> = .None
     priv audio: Option<Audio> = .None
     priv error: Option<roll.Error> = .None
@@ -26,18 +29,23 @@ pub struct SetupResult {
 // Keep the linear lock in the window scope. Both threads borrow its slot
 // through the queue, just as they borrow the request and result channels.
 pub linear struct SetupMailbox {
-    priv switches: std.sync.Mutex<Option<SwitchMask>>
+    priv controls: std.sync.Mutex<Option<MixControls>>
+    priv feed: std.sync.Mutex<Option<Feed>>
 }
 
 pub fn setup_mailbox() -> SetupMailbox {
-    SetupMailbox { switches: std.sync.Mutex.new<Option<SwitchMask>>(.None) }
+    SetupMailbox { controls: std.sync.Mutex.new<Option<MixControls>>(.None), feed: std.sync.Mutex.new<Option<Feed>>(.None) }
 }
 
-// One result slot and at most one subsequent page being rendered. Unlike a
-// blocking send, a producer awaiting credit can also be woken by shutdown.
+// History can trail the output worker by several UI frames. The producer
+// needs separate demand permits only before the direct socket takes over.
+// Shutdown wakes both waits; the window never waits for either.
 pub struct SetupQueue {
     priv gate: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
-    priv switches: view std.sync.Mutex<Option<SwitchMask>>
+    priv controls: view std.sync.Mutex<Option<MixControls>>
+    priv feed: view std.sync.Mutex<Option<Feed>>
+    priv lead: std.sync.Atomic<u64> = std.sync.Atomic.new(MIN_LEAD)
+    priv demand: std.sync.Semaphore = std.sync.Semaphore.new(0)
     priv meter: sound.Setup = sound.setup_meter()
     priv space: std.sync.Semaphore = std.sync.Semaphore.new(1)
     priv closing: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
@@ -49,15 +57,27 @@ pub struct SetupQueue {
 }
 
 pub fn setup_queue(mailbox: SetupMailbox) -> SetupQueue from { mailbox } {
-    SetupQueue { switches: mailbox.switches }
+    SetupQueue { controls: mailbox.controls, feed: mailbox.feed }
 }
 
-// One absolute mask, never a queue of toggle deltas. The worker takes the
-// message between blocks and does all graph work outside the mailbox lock.
-priv fn post_switches(queue: SetupQueue, s: Desk, ticket: u64) {
+// Single-packet callers use the initial slot. The native window consumes
+// bounded batches so a slow redraw need not stall the audio worker.
+pub fn setup_results(queue: SetupQueue) -> std.sync.Channel<SetupResult> {
+    let capacity = 32u64
+    queue.space.release(capacity - 1)
+    std.sync.Channel.new<SetupResult>(capacity)
+}
+
+priv fn close_feed(move feed: Option<Feed>) needs { output.Linux } {
+    if feed is .Some(f) { output.retire_producer(move f.writer) }
+}
+
+// One absolute mix, never a queue of deltas. The worker takes the latest
+// value between blocks, then runs all DSP outside the mailbox lock.
+priv fn post_controls(queue: SetupQueue, s: Desk, ticket: u64) {
     if ticket == 0 || queue.gate.load(.Relaxed) == ticket { return }
-    let next = Option.Some(SwitchMask { ticket, opts: switch_options(s) })
-    std.sync.Mutex.with(queue.switches, { mut slot => slot = next.take() })
+    let next = Option.Some(MixControls { ticket, opts: live_options(s) })
+    std.sync.Mutex.with(queue.controls, { mut slot => slot = next.take() })
     queue.gate.store(ticket, .Release)
 }
 
@@ -68,7 +88,7 @@ priv fn publish_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, mo
     let _ = outbox.send(move reply)
 }
 
-pub fn setup_worker(queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>, outbox: std.sync.Channel<SetupResult>) needs { Rendering } {
+pub fn setup_worker(queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>, outbox: std.sync.Channel<SetupResult>) needs { Rendering, output.Linux } {
     let cache: Option<PlaybackGraph> = .None
     loop {
         let request = inbox.recv() ?? break
@@ -78,6 +98,7 @@ pub fn setup_worker(queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>, ou
         let reply = try { render_mix(queue, outbox, graph, request)? } catch {
             e => SetupResult { error: .Some(move e) }
         }
+        close_feed(std.sync.Mutex.with(queue.feed, { mut slot => slot.take() }))
         cache = .Some(move graph)
         publish_mix(queue, outbox, move reply)
     }
@@ -87,12 +108,14 @@ pub fn setup_shutdown(queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>) 
     queue.closing.store(true, .Release)
     sound.cancel_setup(queue.meter)
     queue.space.release(1)
+    queue.demand.release(1)
     std.sync.Channel.close(inbox)
 }
 
-pub fn setup_release(move mailbox: SetupMailbox, move outbox: std.sync.Channel<SetupResult>) {
-    let SetupMailbox { switches } = move mailbox
-    let _ = std.sync.Mutex.into_inner(move switches)
+pub fn setup_release(move mailbox: SetupMailbox, move outbox: std.sync.Channel<SetupResult>) needs { output.Linux } {
+    let SetupMailbox { controls, feed } = move mailbox
+    close_feed(std.sync.Mutex.into_inner(move feed))
+    let _ = std.sync.Mutex.into_inner(move controls)
     std.sync.Channel.release(move outbox)
 }
 
@@ -111,9 +134,8 @@ pub fn window_mix_ready(s: Desk, busy: bool) -> bool {
     if !mix_ready(s) { return false }
     let .Some(job) = s.remix else { return false }
     if job.seek is .Some(q) {
-        if q.sent == 0 && !q.reusing { return false }
-        let need = if q.sent == 0 { 3 * output.PAGE_FRAMES } else { output.PAGE_FRAMES }
-        return q.pcm.len() / 2 >= std.num.min(q.total, q.skip + q.sent + need)
+        if q.delivery == .Direct || (q.sent == 0 && !q.reusing) { return false }
+        return queued_audio(q)
     }
     !busy
 }
@@ -123,7 +145,7 @@ pub fn window_mix(mut s: Desk, queue: SetupQueue, inbox: std.sync.Channel<SetupR
     if s.worker_failed || s.comparing || !s.history_playing.is_empty() { cancel_remix(mut s); return }
     let .Some(job) = s.remix.take() else { return }
     if job.seek.take() is .Some(q) {
-        deliver_page(mut s, move job, move q)?
+        deliver_page(mut s, queue, move job, move q)?
         return
     }
     if busy { s.remix = .Some(move job); return }
@@ -151,7 +173,10 @@ pub fn window_mix(mut s: Desk, queue: SetupQueue, inbox: std.sync.Channel<SetupR
     }
     sound.reset_setup(queue.meter)
     queue.gate.store(0, .Release)
-    std.sync.Mutex.with(queue.switches, { mut slot => slot = .None })
+    std.sync.Mutex.with(queue.controls, { mut slot => slot = .None })
+    // No previous worker is running. Cancelled starts can leave permits.
+    queue.demand.acquire(queue.demand.available_permits())
+    if seek { queue.demand.release(periods(FIRST_PULL)) }
     queue.loop_base.store(0, .Relaxed)
     queue.end.store(0, .Release)
     if inbox.try_send(move request) is .Err(_) { fail conflict("Playback setup worker unavailable") }
@@ -186,7 +211,34 @@ priv fn accept_switch(mut s: Desk, mut job: Remix, mut q: SeekPass, from: u64) {
     // The first submission will carry this switch if we are still wiring.
     if q.sent == 0 { return }
     submitted(mut s, if s.preview { "Live mix" } else { "Live" })
-    s.switch_frame = q.cue + from - s.origin
+    s.switch_frame = from.saturating_sub(q.skip)
+}
+
+// Grant startup work one packet at a time. After submission the sink,
+// not the display clock, requests every additional period directly.
+priv fn request_audio(queue: SetupQueue, mut q: SeekPass, mut s: Desk) needs { output.Linux } fails { Error } {
+    if !q.inflight || q.delivery == .Draining { return }
+    if q.sent == 0 {
+        let through = q.skip + render_ahead(q)
+        queue.demand.release(std.num.min(8u64, periods(through.saturating_sub(q.pcm.len() / 2))))
+        return
+    }
+    if q.delivery == .Direct {
+        recover_lead(mut q, s.telemetry)
+        queue.lead.store(render_ahead(q), .Release)
+        return
+    }
+    if queued_audio(q) { return }
+    let at = q.skip + q.sent
+    let .Some(writer) = output.producer(mut s.player, q.sent, q.cue + q.skip - s.loop_start, q.pcm[at * 2..]) else {
+        refresh(mut s)
+        fail conflict(s.status)
+    }
+    let next = Option.Some(Feed { writer, skip: q.skip })
+    std.sync.Mutex.with(queue.feed, { mut slot => slot = next.take() })
+    q.delivery = .Direct
+    queue.lead.store(render_ahead(q), .Release)
+    queue.demand.release(1)
 }
 
 // The sole in-flight ticket follows its submitted prefix through Pause,
@@ -198,15 +250,26 @@ pub fn poll_setup(mut s: Desk, queue: SetupQueue, outbox: std.sync.Channel<Setup
     if s.worker_failed || s.comparing || !s.history_playing.is_empty() { cancel_remix(mut s) }
     if s.replay is .Some(q) && q.inflight { return }
     let current = s.remix is .Some(job) && (job.wiring || (job.seek is .Some(q) && q.inflight))
-    if !current { sound.cancel_setup(queue.meter) }
+    if !current && !sound.setup_cancelled(queue.meter) {
+        sound.cancel_setup(queue.meter)
+        queue.demand.release(1)
+    }
     if s.remix.take() is .Some(job) {
         if current {
             render_progress(mut job, queue)
-            post_switches(queue, s, job.gate)
+            post_controls(queue, s, job.gate)
         } else { job.activity = .Retiring }
         s.remix = .Some(move job)
     }
-    let .Ok(reply) = outbox.try_recv() else { return }
+    for _ in 0..16 {
+        let .Ok(reply) = outbox.try_recv() else { return }
+        accept_setup(mut s, queue, move reply, current, mut busy)?
+        if !busy { return }
+    }
+}
+
+priv fn accept_setup(mut s: Desk, queue: SetupQueue, move reply: SetupResult, current: bool, mut busy: bool)
+        needs { Rendering, output.Linux } fails { Error } {
     queue.space.release(1)
     busy = !reply.last
     if !current { return }
@@ -223,8 +286,19 @@ pub fn poll_setup(mut s: Desk, queue: SetupQueue, outbox: std.sync.Channel<Setup
     // A soloed start may have elided a route, or the producer may have
     // finished ahead of the command. Re-chase instead of losing the edit.
     if reply.rewire || (reply.last && job.gate != 0 && !(reply.page is .Some(p) && p.gate == job.gate)) {
+        let change = if job.glide { MixChange.Dial } else { MixChange.Switch }
         s.remix = .Some(move job)
-        restart_mix(mut s, false)?
+        restart_mix(mut s, change)?
+        return
+    }
+    if reply.parked {
+        let .Some(q) = job.seek.take() else { fail conflict("Missing playback continuation") }
+        if q.delivery != .Draining {
+            stop(mut s)
+            fail conflict("Lost the live audio feed")
+        }
+        q.delivery = .Window
+        deliver_page(mut s, queue, move job, move q)?
         return
     }
     if reply.page.take() is .Some(page) {
@@ -233,7 +307,7 @@ pub fn poll_setup(mut s: Desk, queue: SetupQueue, outbox: std.sync.Channel<Setup
         let from = page.switched_at
         let q = accept_page(mut s, job.seek.take(), move page, busy)
         if changed { accept_switch(mut s, mut job, mut q, from) }
-        deliver_page(mut s, move job, move q)?
+        deliver_page(mut s, queue, move job, move q)?
         return
     }
     let .Some(audio) = reply.audio.take() else { fail conflict("Playback cancelled") }

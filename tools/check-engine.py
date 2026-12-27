@@ -161,8 +161,9 @@ def check(root, env, mode, period, *, interrupt=False):
             assert q['chase_frames'] == 8 * 48000 and q['latency_frames'] > 0 and r['loop_wraps'] >= 2, r
         assert 0 < q['setup_ns'] <= q['first_page_ns'] <= q['prepared_ns'] <= r['warm_ns'], r
         assert q['startup_ns'] > 0 and r['warm_ns'] <= q['first_consumed_ns'] <= q['first_signal_ns'], r
-        assert 3 <= q['required_pages'] <= q['ready_pages'] < q['pages'], r
-        assert q['lead_frames'] <= q['ready_pages'] * 24000 <= q['prepared_frames'] < r['frames'], r
+        assert 0 < q['required_pages'] <= q['ready_pages'] < q['pages'], r
+        assert (q['ready_pages'] - 1) * 24000 < q['lead_frames'] <= q['prepared_frames'] < r['frames'], r
+        assert q['prepared_frames'] <= q['ready_pages'] * 24000, r
         assert q['pumps'] > 3 and 0 < q['streamed_blocks'] <= q['loop_blocks'] + q['intro_blocks'], r
         assert q['loop_blocks'] > 0 and q['loop_blocks'] + q['intro_blocks'] == r['blocks'], r
         assert r['blocks'] >= (q['rendered_frames'] + 255) // 256, r
@@ -212,6 +213,8 @@ def play(root, env, period, *, end, cue=0, tail=0, silence=0):
     q = r['seek']
     assert q['outcome'] == 'live' and q['render_ratio'] > 0 and q['bounce_seconds'] == 0, r
     assert q['replay_ns'] > 0 and q['reused_frames'] >= min(72_000, end + tail - cue), r
+    if q['render_ratio'] < 0.5:
+        assert 0 < q['lead_frames'] < 4800, r
     assert (q['start'], q['cue'], q['end']) == (0, cue, end), r
     assert r['seeks'] == int(cue != 0) and q['reference'] == ('live_seek' if cue else 'offline'), r
     assert q['chase_frames'] == min(cue, 4 * 48_000), r

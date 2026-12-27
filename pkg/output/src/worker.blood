@@ -4,8 +4,10 @@ namespace output
 // changes at a period boundary, while previously queued frames may still play.
 priv extern service Worker {
     fn attach() -> i32 = "bmz_output_attach"
-    fn accept(mut command: [u64], initial: i32) -> i64 = "bmz_output_accept"
+    fn accept(mut command: [u64], source: i32) -> i64 = "bmz_output_accept"
+    fn request(cursor: u64, loaded: u64, recovery: u64) = "bmz_output_request"
     fn install(id: u64) -> i32 = "bmz_output_install"
+    fn page(id: u64, offset: u64, last: i32) -> i32 = "bmz_output_page"
     fn retire(id: u64) = "bmz_output_retire"
     fn copy(id: u64, offset: u64, mut dst: [f32]) -> i32 = "bmz_output_copy"
     fn watch(id: u64, lift: i32) -> i32 = "bmz_output_watch"
@@ -25,12 +27,14 @@ priv extern service Worker {
     fn message() -> i64 = "bmz_output_message"
 }
 
-priv const PERIOD: u64 = 480
+priv const PERIOD: u64 = LIVE_FRAMES
 priv const PERIOD_NS: u64 = 10_000_000
 priv const CONTROL: i64 = -2
 priv const PIPE: i64 = -3
+priv const MALFORMED: i64 = -4
 priv const LINK_BASE: u64 = 384
-priv const TRANSPORT: u64 = LINK_BASE + 48
+priv const RENDER: u64 = LINK_BASE + 48
+priv const TRANSPORT: u64 = RENDER + 1
 priv const INPUT_PACKET: u64 = 10
 priv const DEVICE_CHANGE: u64 = 11
 
@@ -186,7 +190,7 @@ priv fn signal(mut t: Timeline, block: [f32]) {
 
 priv fn flag(value: bool) -> u64 { if value { 1 } else { 0 } }
 
-priv fn report(t: Timeline) -> [u64; 24] {
+priv fn report(t: Timeline) -> [u64; 25] {
     let m = Moment {}
     if t.consumed > 0 {
         // At an exact period boundary the newest consumed sample still
@@ -201,7 +205,8 @@ priv fn report(t: Timeline) -> [u64; 24] {
      t.periods, t.underruns, t.cpu_ns, t.peak_ns, flag(t.fallback),
      flag(t.midi_connected), flag(t.midi_lost), t.unsupported,
      if m.blending || (t.glide_end != 0 && t.consumed <= t.glide_end) { 2u64 }
-     else { flag(t.signal_at != 0 && t.consumed >= t.signal_at) }, t.starved, source_frame(m.song)]
+     else { flag(t.signal_at != 0 && t.consumed >= t.signal_at) }, t.starved, source_frame(m.song),
+     t.queued - t.consumed]
 }
 
 priv fn initial(mut t: Timeline, command: [u64], size: i64) -> bool {
@@ -245,13 +250,13 @@ priv fn update(mut t: Timeline, mut voices: [LiveVoice], command: [u64], size: i
         t.song = Song { playing: true, frames: size.to_u64(), cursor: value, elapsed: t.song.elapsed,
             mode: if mode == PLAY_ONCE { .Once } else { .Loop } }
     } else if mode == SEEK || mode == SEEK_ONCE || mode == REPLACE_SEEK {
-        if command.len() < 5 { return false }
+        if !page_options(command) { return false }
         let frames = command[4]
         let replace = mode == REPLACE_SEEK
         let playback: Playback = if replace { t.song.mode } else if mode == SEEK_ONCE { .Once } else { .Loop }
-        if size <= 0 || size.to_u64() != first_page(value, frames, playback) { return false }
+        if size <= 0 || !valid_start(value, frames, playback, size.to_u64(), command[7]) { return false }
         if replace {
-            if command.len() < 7 || command[5] > 1 || (!t.song.playing && !t.song.finished) ||
+            if command[5] > 1 || (!t.song.playing && !t.song.finished) ||
                     (playback == .Loop && frames != t.song.frames) ||
                     (playback == .Once && (value > t.song.cursor || command[6] != 0)) { return false }
         } else {
@@ -361,6 +366,7 @@ priv fn stream() -> u64 needs { Worker } {
             let next = Worker.accept(mut command, 0)
             if next == 0 { break }
             if next == -1 { return LOST }
+            if next == MALFORMED { return PROTOCOL }
             if loopback && !silent && (command[3] == INPUT_PACKET || command[3] == DEVICE_CHANGE) {
                 if command[0] != WIRE || command[1] != t.installed || next != CONTROL { return PROTOCOL }
                 if command[3] == DEVICE_CHANGE {
@@ -372,12 +378,22 @@ priv fn stream() -> u64 needs { Worker } {
                 }
                 continue
             }
+            if command[3] == PRODUCER {
+                if next != PIPE || pages.direct || pages.ended || pages.refill == 0 || (!t.song.playing && !t.song.finished) ||
+                        command[0] != WIRE || command[1] != t.installed || command[2] != pages.loaded ||
+                        pages.loaded == 0 || pages.loaded >= backing_frames(t.song) { return PROTOCOL }
+                for word in command[4..] { if word != 0 { return PROTOCOL } }
+                if Worker.install(RENDER) != 0 { return PROTOCOL }
+                pages.direct = true
+                continue
+            }
             if command[3] == MORE {
-                if !append_page(mut pages, mut t, command, next) { return PROTOCOL }
+                if pages.direct || !append_page(mut pages, mut t, command, next) { return PROTOCOL }
                 continue
             }
             if command[3] == END_FEED {
                 if !end_pages(mut pages, t, command, next) { return PROTOCOL }
+                if pages.direct { Worker.retire(RENDER); pages.direct = false }
                 continue
             }
             if command[3] == PANIC {
@@ -391,13 +407,13 @@ priv fn stream() -> u64 needs { Worker } {
             let prior = t.song
             if !update(mut t, mut voices, command, next) { return PROTOCOL }
             if installed != t.installed {
+                if pages.direct { Worker.retire(RENDER); pages.direct = false }
                 // Capture the outgoing mix before replacing any of its mappings.
                 if t.glide_end != 0 && can_glide(prior, pages) {
                     if !glide_start(mut blend, prior, pages, mut block) { return PROTOCOL }
                 } else { blend.offset = 2 * PERIOD; t.glide_end = 0 }
                 if command[3] != PAUSE {
-                    // A dry live switch is still a refill. Don't play just
-                    // the first half-second and immediately stall again.
+                    // A dry live switch still needs the new producer's recovery lead.
                     pages.refilling = command[3] == REPLACE_SEEK && (pages.refilling ||
                         (pages.ended && !covers(t.song, next.to_u64(), PERIOD)))
                     pages.loaded = 0
@@ -405,7 +421,7 @@ priv fn stream() -> u64 needs { Worker } {
                 }
             }
             if command[3] == SEEK || command[3] == SEEK_ONCE || command[3] == REPLACE_SEEK {
-                if !install_page(mut pages, next.to_u64()) { return PROTOCOL }
+                if !install_page(mut pages, t.song, next.to_u64(), command[7]) { return PROTOCOL }
             } else if next > 0 || next == PIPE {
                 let id = if command[3] == KEY_STREAM { command[2] / 128 }
                     else if command[3] == MONITOR_LINK { claim_link(mut links, t.strikes) }
@@ -431,6 +447,16 @@ priv fn stream() -> u64 needs { Worker } {
                 if value == 0 { break }
                 if !deliver_midi(mut t, mut router, mut voices, value) { return MIDI_OVERFLOW }
                 if !t.midi_connected { break }
+            }
+        }
+        // The dedicated socket has audio authority for this generation
+        // only. Controls above take priority, even over already sent PCM.
+        if pages.direct && pages.loaded < backing_frames(t.song) {
+            for _ in 0..8 {
+                let next = Worker.accept(mut command, 2)
+                if next == 0 || next == -1 { break }
+                if !append_page(mut pages, mut t, command, next) { return PROTOCOL }
+                if pages.loaded == backing_frames(t.song) { Worker.retire(RENDER); break }
             }
         }
         // A late producer never earns consumption or repeats a short page
@@ -459,6 +485,9 @@ priv fn stream() -> u64 needs { Worker } {
         let serving = playing || mixed.left != 0.0 || mixed.right != 0.0
         if waiting { t.song.playing = true }
         retire_pages(mut pages, t.song)
+        if pages.direct && pages.loaded < backing_frames(t.song) {
+            Worker.request(source_frame(t.song), pages.loaded, if pages.refilling { pages.refill } else { 0u64 })
+        }
         if clocked {
             if Worker.until(t.deadline) != 0 { return PACER }
         } else if backend == PULSE {
@@ -488,7 +517,7 @@ pub fn main() -> u8 {
         if Worker.attach() != 0 { return 2 }
         defer Worker.release()
         let code = stream()
-        let error = [0u64; 24]
+        let error = [0u64; 25]
         error[0] = WIRE; error[5] = code
         let _ = Worker.reply(error)
         1

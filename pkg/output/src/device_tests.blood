@@ -39,7 +39,7 @@ test "hardware held and pedaled notes never release other channels or Keys" {
 test "worker loss releases only MIDI captures already delivered, never queued attacks" {
     provide { Linux } {
         let p = Player {}
-        let event = [0u64; 24]
+        let event = [0u64; 25]
         event[0] = WIRE; event[22] = 1 + 128 * 60 + 118; event[23] = 123
         assert acknowledge(mut p, event) == 0
         let .Some(first) = midi(mut p) else { assert false; return }

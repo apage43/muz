@@ -39,7 +39,7 @@ test "a seek one frame before wrap primes both sides and repeats from the loop h
         defer close_seek(mut q)
         let .Some(p) = s.saved else { assert false; return }
         let probe = SeekProbe {}
-        while !fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? {}
+        while q.engine.is_some() || q.repeat.is_some() { fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? }
         let looped = audition(s)?
         assert looped.peak > 0.0 && q.total == 2097 && q.pcm.len() == q.total * 2
         for i in 0..2 { assert q.pcm[i] == looped.pcm[4190 + i] }
@@ -84,13 +84,13 @@ test "Play drains the release, a pause resumes inside it and a whole-form loop c
         let q = begin_seek(mut s)?
         defer close_seek(mut q)
         let probe = SeekProbe {}
-        while !fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? {}
+        while q.engine.is_some() { fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? }
         assert q.total == 18000 && q.pcm == reference.pcm
         position_playhead(mut s, 13031, false)
         assert s.frame == 11999 && s.post_roll == 1032
         let resumed = begin_seek(mut s)?
         defer close_seek(mut resumed)
-        while !fill_seek(mut resumed, p, s.cuts, mut s.meters, mut s.devices, mut probe)? {}
+        while resumed.engine.is_some() { fill_seek(mut resumed, p, s.cuts, mut s.meters, mut s.devices, mut probe)? }
         assert resumed.cue == 13031 && resumed.total == 4969
         for i in 0..resumed.pcm.len() { assert resumed.pcm[i] == reference.pcm[26062 + i] }
         set_range(mut s, 0, 12000, 0, .Loop)?
@@ -101,30 +101,33 @@ test "Play drains the release, a pause resumes inside it and a whole-form loop c
 test "audition lead covers nearby pressure but never withholds more than four seconds" {
     let page = output.PAGE_FRAMES
     let total = 40 * page
-    // A fast graph can stream; it need not wait for the full traversal.
-    let b = SeekBudget { buffered: 3 * page, total, work: 3 * page, elapsed_ns: 150_000_000 }
-    assert seek_required(b, []) == 3
+    let b = SeekBudget { buffered: 3 * page, total, ratio: 0.1 }
+    let light = seek_required(b, [])
+    assert light < RATE / 10 && light % output.LIVE_FRAMES == 0
+    b.ratio = 0.85
+    let steady = seek_required(b, [])
     // A quiet lead does not establish throughput under a sustained chord.
     let load = Vec.filled<u64>(40, 12)
     for i in 0..3 { load[i] = 1 }
-    assert seek_required(b, load) > 3
+    assert seek_required(b, load) > steady
     // At the seam another chase is due; further into the loop there is
     // still time to do the same work without delaying playback.
+    b.ratio = 0.1
     b.replay = 4 * RATE; b.setup_ns = 150_000_000
-    assert seek_required(b, []) == 4
+    assert seek_required(b, []) > RATE / 2
     b.intro = 12 * page
-    assert seek_required(b, []) == 3
-    let slow = SeekBudget { buffered: 6 * page, total, work: 6 * page, elapsed_ns: 6_000_000_000 }
-    assert seek_required(slow, []) == 8
+    assert seek_required(b, []) == light
+    let slow = SeekBudget { buffered: 6 * page, total, ratio: 2.0 }
+    assert seek_required(slow, []) == 4 * RATE
     // The length of the piece and a dense passage minutes away must not
     // turn an ordinary deep seek into a render of the remaining song.
     b.replay = 0; b.setup_ns = 0
     b.total = 500 * page
     let later = Vec.filled<u64>(500, 1)
     for i in 200..500 { later[i] = 100 }
-    assert seek_required(b, later) == 3
+    assert seek_required(b, later) == light
     slow.total = b.total
-    assert seek_required(slow, later) == 8
+    assert seek_required(slow, later) == 4 * RATE
 }
 
 test "cancelling, seeking, releasing transport or changing the mix retires automatic playback before publication" {

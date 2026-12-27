@@ -18,14 +18,15 @@ test "null gaps count missing periods without advancing over unserved music" {
 
 test "queued samples and fractional latency are not acknowledged early" {
     let t = Timeline {}
+    let p = Player { requested: 1 }
     accepted(mut t, 10000)
-    assert t.consumed == 0
+    assert acknowledge(mut p, report(t)) == 0 && t.consumed == 0 && p.state.queued == 480
     accepted(mut t, 10001)
-    assert t.consumed == 479
+    assert acknowledge(mut p, report(t)) == 0 && t.consumed == 479 && p.state.queued == 481
     accepted(mut t, 22000)
-    assert t.consumed == 479
+    assert acknowledge(mut p, report(t)) == 0 && t.consumed == 479 && p.state.queued == 961
     accepted(mut t, 0)
-    assert t.consumed == 1920
+    assert acknowledge(mut p, report(t)) == 0 && t.consumed == 1920 && p.state.queued == 0
 }
 
 test "Pulse latency cannot prove zero sink loss; refills stay separate from measured short periods" {

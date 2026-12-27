@@ -42,6 +42,12 @@ priv fn render(p: Project, name: str) -> Audio needs { Rendering } fails { Error
 // Meter windows follow the listening cursor, not engine block boundaries.
 // A block can straddle multiple windows, including a partial first or last.
 priv fn append_meter(mut meter: Vec<f32>, at: u64, pair: [f32]) {
+    let end = (at + pair.len() / 2 + METER_PERIOD - 1) / METER_PERIOD
+    while meter.len() < end { meter.push(0.0) }
+    merge_meter(mut meter, at, pair)
+}
+
+priv fn merge_meter(mut meter: [f32], at: u64, pair: [f32]) {
     let n = pair.len() / 2
     let i = 0u64
     while i < n {
@@ -52,8 +58,7 @@ priv fn append_meter(mut meter: Vec<f32>, at: u64, pair: [f32]) {
             peak = peak.max(pair[2 * i].abs()).max(pair[2 * i + 1].abs())
             i += 1
         }
-        if slot == meter.len() { meter.push(peak) }
-        else { meter[slot] = meter[slot].max(peak) }
+        meter[slot] = meter[slot].max(peak)
     }
 }
 

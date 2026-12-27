@@ -13,11 +13,11 @@ test "Stop, Home and an off-grid resume keep the prefix and the original rendere
         {
             let .Some(p) = s.saved else { assert false; return }
             while q.pcm.len() < 6 * output.PAGE_FRAMES {
-                let _ = fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)?
+                fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)?
             }
         }
         let prefix = q.pcm.len()
-        assert prefix < reference.pcm.len() && prefix > 6 * output.PAGE_FRAMES
+        assert prefix < reference.pcm.len() && prefix >= 6 * output.PAGE_FRAMES
         q.sent = 3 * output.PAGE_FRAMES
         s.remix = .Some(Remix { seek: .Some(move q), ready: 0, glide: false })
         s.frame = 701
@@ -40,7 +40,7 @@ test "Stop, Home and an off-grid resume keep the prefix and the original rendere
         assert warm.skip == 9731 && warm.pcm.len() == prefix
         let .Some(p) = s.saved else { assert false; return }
         while warm.engine.is_some() {
-            let _ = fill_seek(mut warm, p, s.cuts, mut s.meters, mut s.devices, mut probe)?
+            fill_seek(mut warm, p, s.cuts, mut s.meters, mut s.devices, mut probe)?
         }
         assert warm.pcm == reference.pcm && s.meters == reference.meters
     }
@@ -63,7 +63,7 @@ test "a cancelled launch, mixer edit or explicit exact request cannot replay a c
             let q = begin_seek(mut s)?
             let probe = SeekProbe {}
             let .Some(p) = s.saved else { assert false; return }
-            while !fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? {}
+            while q.pcm.is_empty() { fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? }
             s.replay = .Some(move q)
             if exact { seek_mode(mut s) } else { level(mut s, 0, -25.0)? }
             assert s.replay.is_none()

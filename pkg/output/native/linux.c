@@ -8,6 +8,7 @@
 #include <pulse/simple.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -116,6 +117,18 @@ int32_t bmz_output_monitor(const struct channel *c, const uint64_t *command, siz
     return error == EAGAIN || error == ENOBUFS || error == ETOOMANYREFS ? -2 : -1;
 }
 
+// The UI transfers one end in transport order. The renderer owns only
+// this session's other end; it cannot send commands to the control socket.
+int32_t bmz_output_delivery(struct channel *writer, const struct channel *c,
+                            const uint64_t *command, size_t words) {
+    int fd = bmz_output_monitor(c, command, words);
+    if (fd < 0) return fd;
+    uint64_t id = cookie(fd);
+    if (!id) { close(fd); return -1; }
+    *writer = (struct channel){fd, -1, id};
+    return 0;
+}
+
 // A half-close is a latched release, a full close is cancellation. No gate
 // packets are queued or consumed, even if the producer was slow to start.
 int32_t bmz_output_gate(int32_t fd) {
@@ -147,18 +160,28 @@ int32_t bmz_output_publish(int32_t fd, const float *pcm, size_t count) {
 
 void bmz_output_finish(int32_t fd) { close(fd); }
 
+// Only interactive SEEK, MORE, SEEK_ONCE and REPLACE_SEEK packets carry
+// inline PCM. The launch command uses these same words for device selection.
+enum { PAGE_FRAMES = 24000, INLINE_FRAMES = 8 * 480 };
+static bool live_packet(const uint64_t *command, size_t words) {
+    if (words <= 7 || !command[7]) return false;
+    uint64_t mode = command[3];
+    return mode == 12 || mode == 13 || mode == 15 || mode == 17;
+}
+
 int32_t bmz_output_submit(const struct channel *c, const float *samples, size_t count,
                           const uint64_t *command, size_t words) {
     if (!c->cookie || cookie(c->socket) != c->cookie) return -1;
     // Live controls share the ordered, bounded packet queue with PCM swaps.
     // A failed send tears down the session; never silently lose a note-off.
-    if (!count) {
-        size_t bytes = words * sizeof *command;
+    if (!count || (count <= 2 * INLINE_FRAMES && live_packet(command, words))) {
+        struct iovec io[] = {
+            {(void *)command, words * sizeof *command}, {(void *)samples, count * sizeof *samples}
+        };
+        struct msghdr msg = {.msg_iov = io, .msg_iovlen = count ? 2 : 1};
         ssize_t n;
-        do {
-            n = send(c->socket, command, bytes, MSG_DONTWAIT | MSG_NOSIGNAL);
-        } while (n < 0 && errno == EINTR);
-        return n == (ssize_t)bytes ? 0 : -1;
+        do { n = sendmsg(c->socket, &msg, MSG_DONTWAIT | MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+        return n == (ssize_t)(io[0].iov_len + io[1].iov_len) ? 0 : -1;
     }
     int file = memfd_create("bmz-loop", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (file < 0) return -1;
@@ -195,10 +218,11 @@ int32_t bmz_output_receive(const struct channel *c, uint64_t *receipt, size_t wo
 
 // Worker-only state. Attach before receiving any command, accounting for the
 // race in which the launching thread dies before PR_SET_PDEATHSIG is armed.
-// One staging descriptor: Blood validates the command and chooses its owner
-// before it can replace a mapping, gate or graph audio socket.
-struct region { const float *data; size_t samples; };
-enum { GATES = 384, PIPES = GATES + 48 };
+// Blood validates the staged command before it can replace any backing,
+// gate or graph socket. Inline bytes live only until the next accept.
+struct region { float *data; size_t samples; bool assembled; };
+static float packet[2 * INLINE_FRAMES];
+enum { GATES = 384, RENDER = GATES + 48, PIPES = RENDER + 1 };
 static int incoming_pipe = -1;
 static int sockets[PIPES]; // stored as fd + 1, zero means unassigned
 static struct region incoming, regions[1 + 1200];
@@ -212,34 +236,52 @@ int32_t bmz_output_attach(void) {
     return fcntl(CONTROL, F_SETFD, FD_CLOEXEC);
 }
 
-// Stereo frames for a sealed mapping, -3 for a live stream socket, -2 for a
-// control, 0 for an empty queue, -1 for a broken channel or malformed packet.
-int64_t bmz_output_accept(uint64_t *command, size_t words, int32_t initial) {
+// Each absolute cursor supersedes any unread ones. A held sink also
+// reports its current refill threshold in case the render budget shrank.
+// Never wait on either an unresponsive producer or a blocked window.
+void bmz_output_request(uint64_t cursor, uint64_t loaded, uint64_t recovery) {
+    if (!sockets[RENDER]) return;
+    const uint64_t request[] = {cursor, loaded, recovery};
+    (void)send(sockets[RENDER] - 1, request, sizeof request, MSG_DONTWAIT | MSG_NOSIGNAL);
+}
+
+// Stereo frames for PCM, -3 for a live stream socket, -2 for a control,
+// 0 for an empty queue, -1 for a broken channel, -4 for malformed input.
+int64_t bmz_output_accept(uint64_t *command, size_t words, int32_t source) {
+    const int fd = source == 2 ? sockets[RENDER] - 1 : CONTROL;
+    if (fd < 0) return -1;
     union rights control;
-    struct iovec io = {command, words * sizeof *command};
-    struct msghdr msg = {.msg_iov = &io, .msg_iovlen = 1,
+    struct iovec io[] = {{command, words * sizeof *command}, {packet, sizeof packet}};
+    struct msghdr msg = {.msg_iov = io, .msg_iovlen = 2,
                           .msg_control = control.bytes, .msg_controllen = sizeof control.bytes};
     ssize_t n;
     do {
-        n = recvmsg(CONTROL, &msg, MSG_CMSG_CLOEXEC | (initial ? 0 : MSG_DONTWAIT));
+        n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC | (source == 1 ? 0 : MSG_DONTWAIT));
     } while (n < 0 && errno == EINTR);
     if (n < 0 && errno == EAGAIN) return 0;
     if (n <= 0) return -1;
     struct cmsghdr *hdr = CMSG_FIRSTHDR(&msg);
-    if (!hdr)
-        return (size_t)n == io.iov_len && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ? -2 : -1;
+    if (!hdr) {
+        if ((size_t)n < io[0].iov_len || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+            incoming.data || incoming_pipe != -1) return -4;
+        size_t bytes = (size_t)n - io[0].iov_len;
+        if (!bytes) return -2;
+        if (bytes % (2 * sizeof(float)) || !live_packet(command, words)) return -4;
+        incoming = (struct region){.data = packet, .samples = bytes / sizeof(float)};
+        return (int64_t)(incoming.samples / 2);
+    }
     if (hdr->cmsg_level != SOL_SOCKET || hdr->cmsg_type != SCM_RIGHTS ||
-        hdr->cmsg_len != CMSG_LEN(sizeof(int))) return -1;
+        hdr->cmsg_len != CMSG_LEN(sizeof(int))) return -4;
     int file;
     memcpy(&file, CMSG_DATA(hdr), sizeof file);
-    if ((size_t)n != io.iov_len || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
-        incoming.data || incoming_pipe != -1) { close(file); return -1; }
+    if (source == 2 || (size_t)n != io[0].iov_len || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+        incoming.data || incoming_pipe != -1) { close(file); return -4; }
     int kind, domain;
     socklen_t len = sizeof kind;
     if (getsockopt(file, SOL_SOCKET, SO_TYPE, &kind, &len) == 0) {
         len = sizeof domain;
         if (kind != SOCK_SEQPACKET || getsockopt(file, SOL_SOCKET, SO_DOMAIN, &domain, &len) ||
-            domain != AF_UNIX) { close(file); return -1; }
+            domain != AF_UNIX) { close(file); return -4; }
         incoming_pipe = file;
         return -3;
     }
@@ -248,17 +290,20 @@ int64_t bmz_output_accept(uint64_t *command, size_t words, int32_t initial) {
     if (seals < 0 || (seals & SEALED) != SEALED || fstat(file, &st) ||
         st.st_size <= 0 || st.st_size % (2 * sizeof(float))) {
         close(file);
-        return -1;
+        return -4;
     }
-    const float *next = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, file, 0);
+    float *next = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, file, 0);
     close(file);
     if (next == MAP_FAILED) return -1;
-    incoming = (struct region){next, st.st_size / sizeof *next};
+    incoming = (struct region){.data = next, .samples = st.st_size / sizeof *next};
     return (int64_t)(incoming.samples / 2);
 }
 
 static void dispose(struct region *p) {
-    if (p->data) munmap((void *)p->data, p->samples * sizeof *p->data);
+    if (p->data && p->data != packet) {
+        size_t samples = p->assembled ? 2 * PAGE_FRAMES : p->samples;
+        munmap(p->data, samples * sizeof *p->data);
+    }
     *p = (struct region){0};
 }
 
@@ -278,10 +323,36 @@ int32_t bmz_output_install(uint64_t id) {
         return 0;
     }
     id -= PIPES;
-    if (id >= sizeof regions / sizeof *regions || !incoming.data) return -1;
+    if (id >= sizeof regions / sizeof *regions || !incoming.data || incoming.data == packet) return -1;
     dispose(&regions[id]);
     regions[id] = incoming;
     incoming = (struct region){0};
+    return 0;
+}
+
+// Keep complete sealed pages mapped directly. Otherwise assemble one
+// writable page across any mix of small packets and sealed fragments.
+// Reuse a superseded page only after Blood has captured the old glide.
+int32_t bmz_output_page(uint64_t id, uint64_t offset, int32_t last) {
+    if (id <= PIPES || id - PIPES >= sizeof regions / sizeof *regions || !incoming.data ||
+        offset >= PAGE_FRAMES || incoming.samples > 2 * (PAGE_FRAMES - offset)) return -1;
+    if (!offset && incoming.data != packet && (last || incoming.samples == 2 * PAGE_FRAMES))
+        return bmz_output_install(id);
+    struct region *p = &regions[id - PIPES];
+    if (!offset) {
+        if (!p->assembled) {
+            dispose(p);
+            float *data = mmap(NULL, 2 * PAGE_FRAMES * sizeof(float), PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (data == MAP_FAILED) return -1;
+            p->data = data;
+            p->assembled = true;
+        }
+        p->samples = 0;
+    } else if (!p->assembled || p->samples != 2 * offset) return -1;
+    memcpy(p->data + p->samples, incoming.data, incoming.samples * sizeof(float));
+    p->samples += incoming.samples;
+    dispose(&incoming);
     return 0;
 }
 
@@ -351,7 +422,9 @@ int32_t bmz_output_open(void) {
     pulse_free = dlsym(library, "pa_simple_free");
     if (!create || !pulse_write || !pulse_latency || !pulse_free) return -1;
     pa_sample_spec spec = {PA_SAMPLE_FLOAT32NE, 48000, 2};
-    pa_buffer_attr attr = {UINT32_MAX, 3840 * 4, UINT32_MAX, 3840, UINT32_MAX};
+    // Request two 10 ms periods at the sink. The producer has its own
+    // adaptive reserve; adding another four here only delays a live gesture.
+    pa_buffer_attr attr = {UINT32_MAX, 3840 * 2, UINT32_MAX, 3840, UINT32_MAX};
     stream = create(NULL, "BMZ", PA_STREAM_PLAYBACK, NULL, "Audition", &spec, NULL, &attr, NULL);
     return stream ? 0 : -1;
 }

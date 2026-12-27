@@ -12,13 +12,13 @@ import sys
 import tempfile
 import time
 
-WIRE = 0x424D5A000000000E
+WIRE = 0x424D5A0000000010
 COMMAND = struct.Struct('<18Q')
-STATUS = struct.Struct('<24Q')
+STATUS = struct.Struct('<25Q')
 AUDIBLE, SILENT, KEYS_AUDIBLE, PAUSE, KEY, KEY_STREAM, INPUT, CHANGE = 0, 1, 3, 6, 7, 9, 10, 11
 SWAP, KEYS_SILENT, SEEK, MORE = 2, 4, 12, 13
 PANIC, PLAY_ONCE, SEEK_ONCE, MONITOR_LINK = 8, 14, 15, 16
-REPLACE_SEEK, END_FEED = 17, 18
+REPLACE_SEEK, END_FEED, PRODUCER = 17, 18, 19
 FINISHED = 2
 ALSA_NULL, LOOPBACK = 3, 4
 PCM = struct.pack('<ff', .5, -.25) * 8192
@@ -61,10 +61,13 @@ class Channel:
         self.sock, self.pid = sock, pid
         self.notes = []
 
-    def send(self, generation, value, mode, *options, pcm=None, wire=WIRE):
-        data = COMMAND.pack(wire, generation, value, mode, *options, *([0] * (14 - len(options))))
+    def send(self, generation, value, mode, *options, pcm=None, inline=b'', refill=None, wire=WIRE):
+        words = [wire, generation, value, mode, *options, *([0] * (14 - len(options)))]
+        if refill is not None:
+            words[7] = refill
+        parts = [COMMAND.pack(*words), inline]
         if pcm is None:
-            self.sock.sendall(data)
+            assert self.sock.sendmsg(parts) == COMMAND.size + len(inline)
             return
         fd = os.memfd_create('output-check', os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
         try:
@@ -72,7 +75,7 @@ class Channel:
             seals = fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SEAL
             fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
             rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [fd]))]
-            assert self.sock.sendmsg([data], rights) == len(data)
+            assert self.sock.sendmsg(parts, rights) == COMMAND.size + len(inline)
         finally:
             os.close(fd)
 
@@ -131,7 +134,136 @@ def worker(exe, config):
         os.waitpid(pid, 0)
 
 
+def check_producer(exe, config):
+    # The controller stops supplying PCM. Only the sink clock can pull the
+    # continuation (including a one-frame early release) from this point.
+    with worker(exe, config) as w:
+        w.send(1, 0, KEYS_SILENT)
+        w.send(2, 37, SEEK_ONCE, 24000, inline=LEFT * 6, refill=1440)
+        with w.pipe(2, PRODUCER, 2880) as link:
+            cursor, loaded, recovery = struct.unpack('<QQQ', link.recv(25))
+            assert 0 < cursor <= loaded == 2880 and recovery == 0
+            producer = Channel(link, w.pid)
+            producer.send(2, 2880, MORE, inline=RIGHT * 4, refill=1440)
+            producer.send(2, 4800, MORE, 4838, inline=LEFT[:8], refill=1440)
+            played = w.until(lambda r: r[6] > 2880)
+            assert not played[4] and not peak(played, 9) and peak(played, 10) == .75, played
+            done = w.until(lambda r: r[8] == FINISHED)
+            assert done[6:8] == (4801, 4838) and not done[4], done
+            expect_gate(link, -1)
+    for mode in (PAUSE, END_FEED, SEEK_ONCE):
+        with worker(exe, config) as w:
+            w.send(1, 0, KEYS_SILENT)
+            w.send(2, 0, SEEK_ONCE, 24000, inline=LEFT * 4, refill=960)
+            with w.pipe(2, PRODUCER, 1920) as link:
+                link.recv(25)
+                if mode == SEEK_ONCE:
+                    w.send(3, 0, SEEK_ONCE, 480, inline=RIGHT, refill=960)
+                    r = w.until(lambda r: r[1] == 3 and r[8] == FINISHED)
+                    assert peak(r, 10) == .75 and not peak(r, 9), r
+                else:
+                    w.send(2 if mode == END_FEED else 3, 0, mode)
+                expect_gate(link, -1)
+    # Let the initial reserve drain. The held sink must explicitly tell
+    # even a faster new mix how much PCM is needed to release its clock.
+    with worker(exe, config) as w:
+        w.send(1, 0, KEYS_SILENT)
+        w.send(2, 37, SEEK_ONCE, 24000, inline=LEFT * 4, refill=1920)
+        with w.pipe(2, PRODUCER, 1920) as link:
+            held = w.until(lambda r: r[22] and not r[8])
+            assert held[6:8] == (1920, 1957), held
+            for _ in range(6):
+                cursor, loaded, recovery = struct.unpack('<QQQ', link.recv(25))
+                if recovery:
+                    break
+            assert (cursor, loaded, recovery) == (1920, 1920, 1920)
+            Channel(link, w.pid).send(2, loaded, MORE, refill=1920, inline=RIGHT * 4)
+            back = w.until(lambda r: r[8])
+            assert back[6:8] == (2400, 2437) and peak(back, 10) == .75, back
+    # A producer can neither seek nor write a nonconsecutive block.
+    for mode, offset in ((PAUSE, 0), (MORE, 1921)):
+        with worker(exe, config) as w:
+            w.send(1, 0, KEYS_SILENT)
+            w.send(2, 0, SEEK_ONCE, 24000, inline=LEFT * 4, refill=960)
+            with w.pipe(2, PRODUCER, 1920) as link:
+                Channel(link, w.pid).send(2, offset, mode, inline=RIGHT, refill=960)
+                w.until(lambda r: True, error=5)
+
+
+def check_live(exe, config):
+    # Raise the target while held, then lower it enough to resume. The
+    # first unheard packet must survive subsequent packets on the same page.
+    with worker(exe, config) as w:
+        w.send(1, 0, KEYS_SILENT, LOOPBACK, 480)
+        w.send(2, 17, SEEK_ONCE, 50017, refill=480, inline=LEFT)
+        held = w.until(lambda r: r[22] and not r[8])
+        assert held[6:9] == (480, 497, 0) and held[23:] == (480, 0), held
+        w.send(2, 480, MORE, refill=1440, inline=RIGHT)
+        still = w.until(lambda r: r[13] >= held[13] + 3)
+        assert still[6:11] == (480, 497, 0, 0, 0) and still[22] > held[22], still
+        w.send(2, 960, MORE, refill=960, inline=LEFT)
+        back = w.until(lambda r: r[8])
+        assert back[1] == 2 and back[3] == held[3] and back[6:9] == (960, 977, 1), back
+        assert (peak(back, 9), peak(back, 10)) == (0, .75), back
+        second = w.until(lambda r: r[6] == 1440)
+        assert (peak(second, 9), peak(second, 10)) == (.5, 0), second
+        w.until(lambda r: not r[8])
+        # A one-frame automatic release bypasses even the largest dry target.
+        w.send(2, 1440, MORE, 1458, refill=96000, inline=RIGHT[:8])
+        done = w.until(lambda r: r[8] == FINISHED)
+        assert done[6:8] == (1441, 1458) and done[23] == 1441 and peak(done, 10) == .75, done
+
+    # Replace a retired partial page at the dry cursor. Assemble inline
+    # and sealed fragments, then cross a full mapping back to inline PCM.
+    with worker(exe, config) as w:
+        w.send(1, 0, KEYS_SILENT, LOOPBACK, 480)
+        w.send(2, 17, SEEK_ONCE, 48018, refill=480, inline=LEFT)
+        w.send(2, 480, END_FEED)
+        w.until(lambda r: r[22] and not r[8])
+        w.send(3, 17, REPLACE_SEEK, 48018, refill=960, inline=LEFT + RIGHT)
+        held = w.until(lambda r: r[1] == 3)
+        assert held[2] == held[3] and held[6:9] == (480, 497, 0), held
+        w.send(3, 960, MORE, refill=960, pcm=LEFT * 48)
+        w.send(3, 24000, MORE, refill=960, pcm=RIGHT * 50)
+        w.send(3, 48000, MORE, refill=960, inline=LEFT[:8])
+        for n, peaks in ((960, (0, .75)), (1440, (.5, 0)), (24000, (.5, 0)),
+                         (24480, (0, .75)), (48000, (0, .75)), (48001, (.5, 0))):
+            r = w.until(lambda r: r[6] >= n)
+            assert r[1] == 3 and r[2] > r[3] and r[6:8] == (n, n + 17) and r[23] == n, r
+            assert (peak(r, 9), peak(r, 10)) == peaks, r
+        assert r[8] == FINISHED, r
+
+    # A chased intro and a loop need not meet on a packet boundary. Keep
+    # the loop samples in this assembled page after retiring the intro.
+    with worker(exe, config) as w:
+        w.send(1, 0, KEYS_SILENT, LOOPBACK, 480)
+        w.send(2, 479, SEEK, 960, refill=480, inline=LEFT)
+        w.send(2, 480, MORE, refill=480, inline=LEFT[:8] + RIGHT * 2)
+        r = w.until(lambda r: r[6] >= 1920)
+        assert r[7] == 479 and r[23] == 960 and (peak(r, 9), peak(r, 10)) == (0, .75), r
+
+    for generation, at, refill, options, inline, pcm in (
+            (1, 480, 480, (), LEFT, None),          # stale generation
+            (2, 960, 480, (), LEFT, None),          # out of order
+            (2, 480, 0, (), b'', LEFT * 49),        # switches to strict mode
+            (2, 480, 481, (), LEFT, None),          # off-grid refill
+            (2, 480, 96480, (), LEFT, None),        # excessive refill
+            (2, 480, 480, (0, 1), LEFT, None),      # glide on MORE
+            (2, 480, 480, (), LEFT[:-8], None),     # incomplete nonfinal period
+            (2, 480, 480, (), LEFT[:-4], None),     # unpaired sample
+            (2, 480, 480, (), LEFT * 9, None),      # truncated inline packet
+            (2, 480, 480, (), LEFT, LEFT),          # ambiguous payload
+            (2, 480, 480, (), b'', LEFT * 50)):     # crosses a mapping boundary
+        with worker(exe, config) as w:
+            w.send(1, 0, KEYS_SILENT, LOOPBACK, 480)
+            w.send(2, 0, SEEK_ONCE, 50000, refill=480, inline=LEFT)
+            w.send(generation, at, MORE, *options, refill=refill, inline=inline, pcm=pcm)
+            w.until(lambda r: True, error=5)
+
+
 def check(exe, config):
+    check_live(exe, config)
+    check_producer(exe, config)
     for quantum in (480, 512):
         with worker(exe, config) as w:
             start = time.monotonic()
@@ -140,6 +272,7 @@ def check(exe, config):
             r = w.until(lambda r: r[13] >= 12)
             assert time.monotonic() - start > .05, 'unpaced callback'
             assert first[2] == quantum and r[2] == r[6] == r[13] * quantum, r
+            assert first[24] == (-quantum) % 480 and r[24] == (-r[2]) % 480, r
             assert r[7] == (11 + r[2]) % 8192 and r[11:13] == (48000, quantum), r
             assert not (r[4] or r[14] or any(r[17:21])) and 0 < r[15] <= r[16], r
             assert (peak(r, 9), peak(r, 10)) == (.5, .25), r
@@ -390,4 +523,4 @@ if __name__ == '__main__':
         conf = Path(root, 'alsa.conf')
         conf.write_text('pcm.null { type null }\n')
         check(str(Path(sys.argv[1]).resolve()), conf)
-    print('output: paced 480/512, ALSA null, partial shortage, pause, rate, loss/recovery, shared graph gates and protocol passed')
+    print('output: paced 480/512, ALSA null, live packets, refill, pause, rate, loss/recovery, shared graph gates and protocol passed')
