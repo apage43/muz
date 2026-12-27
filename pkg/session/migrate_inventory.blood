@@ -42,10 +42,31 @@ priv fn migration_media(name: str) -> bool {
 
 priv fn migration_state(name: str) -> bool {
     let lower = std.text.ascii_lower_str(name)
-    for ext in [".state", ".clapstate", ".vstpreset", ".preset", ".fxp", ".fxb", ".nih.json", ".state.json"] {
+    for ext in [".state", ".clapstate", ".clap-preset", ".vstpreset", ".preset", ".fxp", ".fxb", ".nih.json", ".state.json"] {
         if lower.ends_with(ext) { return true }
     }
     false
+}
+
+priv fn migration_state_detail(path: str, move data: Vec<u8>) -> str {
+    let info = try { plugs.inspect_state(std.bytes.Bytes.from_vec(move data), path)? } catch {
+        e => return "${e.message}; retained for manual review"
+    }
+    let instrument = info.id == DAW_INSTRUMENT || info.id == "com.plausiblyreliable.muz2.instrument"
+    let effect = info.id == DAW_EFFECT || info.id == "com.plausiblyreliable.muz2.fx"
+    let prefix = if info.kind.is_empty() { "" } else { "${info.kind} · " }
+    if instrument || effect || !info.native.is_empty() {
+        for role in [true, false] {
+            if (instrument && !role) || (effect && role) { continue }
+            let id = try { sound.inspect_preset(info.native, role)? } catch { _ => continue }
+            let device = if id.starts_with("patch.") { "patch" } else { id.clone() }
+            let kind = if role { "instrument" } else { "FX" }
+            return "${prefix}MZDS v2 $kind · $device metadata; re-export from source and audition"
+        }
+        return "${prefix}invalid or unsupported native state; retained for manual review"
+    }
+    if info.kind.is_empty() { return "opaque state; not loaded or translated" }
+    "${info.kind} envelope read; plugin content not verified"
 }
 
 priv fn migration_config(name: str) -> bool {
@@ -72,7 +93,7 @@ priv fn migration_file(path: str, name: str, cache: bool) -> MigrationFile {
     else if !desk && name.ends_with(".mz") { f.kind = "source" }
     else if migration_media(name) { f.kind = if desk { "review audio" } else { "media" } }
     else if migration_state(name) || path.starts_with("states/") || path.starts_with("presets/") {
-        f.kind = "plugin state"; f.status = "review"; f.detail = "opaque state, not loaded or translated"
+        f.kind = "plugin state"; f.status = "review"
     } else if desk && (path.starts_with(".muzdesk/review/") || path.starts_with(".muzdesk/receipts/") || path.starts_with(".muzdesk/approvals/")) {
         f.kind = "review evidence"; f.status = "review"
     } else {
@@ -128,11 +149,10 @@ priv fn migration_asset(mut m: Migration, source: str, kind: str, raw: str, base
     else if std.path.is_abs(key) || key == ".." || key.starts_with("../") || key.starts_with("~/") {
         link.status = "external"; link.detail = "not copied; map and verify independently"
     } else if m.members.lookup(key) is .Some(i) {
-        if m.report.files[i].kind == "unclassified" && (kind is "plugin state" | "state" | "default_state_path") &&
-                (key.ends_with(".bin") || key.ends_with(".json") || key.ends_with(".dat")) {
+        if m.report.files[i].kind == "unclassified" && (kind is "plugin state" | "state" | "state_path" | "default_state_path") &&
+                (key.ends_with(".bin") || key.ends_with(".json") || key.ends_with(".dat") || key.ends_with(".raw")) {
             m.report.files[i].kind = "plugin state"
             m.report.files[i].write = if key.starts_with(".muzdesk/") { ".bmz/legacy/${key[9..key.len()]}" } else { key.clone() }
-            m.report.files[i].detail = "referenced opaque state; not loaded or translated"
         }
         let f = m.report.files[i]
         if f.write.is_empty() { link.status = "review"; link.detail = "excluded; preserve or remap manually" }
@@ -253,7 +273,7 @@ priv fn migration_settings(mut m: Migration, source: str, base: str, key: str, v
         }
         .List { items } => { for i in 0..items.len() { migration_settings(mut m, source, base, key, items[i]) } }
         .Str { value: raw } => {
-            if key is "path" | "state" | "default_state_path" | "prompt_wav" | "fingerprint_paths" | "model_path" {
+            if key is "path" | "state" | "state_path" | "default_state_path" | "prompt_wav" | "fingerprint_paths" | "model_path" {
                 migration_asset(mut m, source, key, raw, base, "")
             }
         }

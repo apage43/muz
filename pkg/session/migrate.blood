@@ -38,14 +38,15 @@ priv fn migration_plan(source: i32, root: str, req: Request) -> Migration
     let m = Migration { report: MigrationReport { source: root.clone(), destination: req.into.clone(), plan: req.plan,
         files: migration_inventory(source)? } }
     let sources = 0u64
-    for i in 0..m.report.files.len() {
-        let f = m.report.files[i]
-        m.members.insert(f.path.clone(), i)
+    for f in mut m.report.files {
+        let index = m.members.len()
+        m.members.insert(f.path.clone(), index)
         if f.write.is_empty() { continue }
         if f.kind == "source" { sources += 1 }
         let data = migration_read(source, f.path)?
         m.report.writes.push(f.write.clone())
-        m.report.files[i].sha256 = migration_hash(data)
+        f.sha256 = migration_hash(data)
+        if f.kind == "plugin state" { f.detail = migration_state_detail(f.path, move data) }
     }
     if sources == 0 { fail conflict("$root: no .mz project sources") }
     for i in 0..m.report.files.len() {
@@ -68,7 +69,9 @@ priv fn migration_plan(source: i32, root: str, req: Request) -> Migration
     }
     for f in mut m.report.files {
         if f.write.is_empty() || !f.sha256.is_empty() { continue }
-        f.sha256 = migration_hash(migration_read(source, f.path)?)
+        let data = migration_read(source, f.path)?
+        f.sha256 = migration_hash(data)
+        if f.kind == "plugin state" { f.detail = migration_state_detail(f.path, move data) }
         m.report.writes.push(f.write.clone())
     }
     migration_media_links(mut m.report)

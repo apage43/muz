@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """O3: copy a Rust-layout collaboration store, then read it through BMZ."""
 
+from base64 import b64encode
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,6 +34,38 @@ def tree_digest(root):
     return digest.hexdigest()
 
 
+def states(root):
+    # A sparse v2 state is legal. Opening the third-party binaries to look
+    # inside a preset would be incorrect even when a DLL exists locally.
+    def field(value):
+        return struct.pack('<I', len(value)) + value
+
+    def preset(kind, value):
+        name = b'com.plausiblyreliable.muz2.' + kind
+        return b'clap' + struct.pack('>I', len(name)) + name + value
+
+    chunk = (b'MZDS\x02\x00\x00\x00' + field(b'synth.studio') + struct.pack('<I', 0)
+             + field(b'{"voice_mode":"Poly","param_specs":[]}'))
+    uid = b'112233445566778899AABBCCDDEEFF01'
+    vst = (b'VST3\x01\x00\x00\x00' + uid + struct.pack('<Q', 52) + b'dataList'
+           + struct.pack('<I4sQQ', 1, b'Comp', 48, 4))
+    files = {
+        'keys.clap-preset': preset(b'instrument', chunk),
+        'incorrect.clap-preset': preset(b'fx', chunk),
+        'broken.clap-preset': b'clap\xff\xff\xff\xff',
+        'broken.state': chunk[:-1],
+        'transport.state': b'MZV3' + field(b'comp') + b'ctrl',
+        'short.state': b'MZV3\x09\x00\x00\x00x',
+        'voice.vstpreset': vst,
+        'bad.vstpreset': vst[:-1],
+        'metadata.state.json': json.dumps({'format': 'mz-plugin-state',
+                                           'component': b64encode(chunk).decode()}).encode(),
+        'user.raw': chunk,
+    }
+    for name, data in files.items():
+        (root / name).write_bytes(data)
+
+
 def make_store(root, marker):
     for name in ('notes', 'requests', 'answers', 'operations', 'changes/superseded', 'changes/applied',
                  'changes/discarded', 'review', 'tmp'):
@@ -50,7 +84,12 @@ def make_store(root, marker):
             out.setparams((1, 2, 48000, 0, 'NONE', ''))
             out.writeframes(b'\x03\x00\x02\x00' * 128)
     (root / 'patch.bin').write_bytes(b'\x00\xffstate\x80\x00')
-    (root / 'plugins.json').write_text(json.dumps({'pad': {'path': '../synth.clap', 'state': 'patch.bin'}}))
+    states(root)
+    (root / 'plugins.json').write_text(json.dumps({
+        'pad': {'path': '../synth.clap', 'state': 'patch.bin'},
+        'keys': {'path': '../old.clap', 'state': 'keys.clap-preset'},
+        'user': {'path': '../old.clap', 'default_state_path': 'user.raw'},
+    }))
     (root / 'vocals.json').write_text(json.dumps({'default_backend': 'probe', 'backends': {
         'probe': {'command': ['/usr/bin/touch', str(marker)], 'extra_args': ['PRIVATE-COMMAND-ARG']}},
         'voices': {'alto': {'prompt_wav': 'takes/voice.wav'}}}))
@@ -137,6 +176,14 @@ def qualify(temp):
     assert any(l['reference'] == LOST and l['status'] == 'missing' for l in plan['links'])
     assert any(l['reference'] == str(settings) and l['kind'] == 'configuration' for l in plan['links'])
     assert any(l['reference'] == 'patch.bin' and l['resolved'] == 'patch.bin' for l in plan['links'])
+    details = {f['path']: f['detail'] for f in plan['files'] if f['kind'] == 'plugin state' and f['status'] == 'review'}
+    for name in ('keys.clap-preset', 'metadata.state.json', 'user.raw'):
+        assert 'MZDS v2 instrument' in details[name] and 'synth.studio' in details[name], details
+    for name in ('incorrect.clap-preset', 'broken.clap-preset', 'short.state', 'bad.vstpreset', 'broken.state'):
+        assert 'invalid' in details[name], details
+    assert 'MZV3' in details['transport.state'] and 'VST3' in details['voice.vstpreset']
+    assert 'opaque' in details['patch.bin'] and 'JSON envelope' in details['metadata.state.json']
+    assert any(l['reference'] == 'keys.clap-preset' and l['status'] == 'preserved' for l in plan['links'])
     assert any(l['reference'] == 'takes/missing.wav' and l['status'] == 'missing' for l in plan['links'])
     cli('migrate', old, reject=True)
     cli('migrate', old, '--plan', '--into', new, reject=True)
@@ -178,6 +225,8 @@ def qualify(temp):
             content = (new / f['write']).read_bytes()
             assert content == (old / f['path']).read_bytes() and hashlib.sha256(content).hexdigest() == f['sha256']
     assert (new / 'patch.bin').read_bytes() == (old / 'patch.bin').read_bytes()
+    for state in details:
+        assert (new / state).read_bytes() == (old / state).read_bytes()
     assert (new / f'.bmz/legacy/operations/{OP}.toml').is_file()
     assert (new / '.bmz/legacy/state.toml').read_bytes() == (old / '.muzdesk/state.toml').read_bytes()
     notes = cli('note', new, '--no-daemon')

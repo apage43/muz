@@ -171,6 +171,8 @@ In **Ctrl+0 Vocals**, select a voice with **[** or **]**, **S** to synthesize, *
 
 Use `bmz migrate OLD --plan --json` before `bmz migrate OLD --into NEW`. Use a **new** destination. Read `NEW/.bmz/migration.json` for archived settings, pending decisions and unresolved references. Migration does not activate external code or convert old listening claims into new approvals. Keep the original for rollback and audition changed sounds before accepting the copy.
 
+The inventory inspects CLAP and VST3 preset envelopes, MZV3 frames, tagged JSON and native MZDS v2 metadata without opening the devices. It keeps the original bytes, including damaged or opaque states marked for review. A readable envelope is not proof of matching audio. Re-export native devices from source rather than replacing the plugin in a saved DAW session.
+
 `make test-studio` runs isolated integration fixtures. `make test-windows` requires Xvfb and xdotool and exercises two real windows on a private display. Neither substitutes for an attended hardware and listening check.
 
 ## 1. What changes for a musician

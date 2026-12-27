@@ -158,6 +158,55 @@ priv fn vst_frame(data: [u8], chunks: Chunks, override_ctrl: Option<std.bytes.By
 
 priv fn tag(data: [u8]) -> u32 { if data.len() < 4 { 0u32 } else { std.bytes.load_u32_be(data, 0) } }
 
+priv fn component_size(data: [u8]) -> u64 fails { Error } {
+    if data.len() < 8 { fail invalid("truncated MZV3 header") }
+    let size = std.bytes.load_u32_le(data, 4).to_u64()
+    if size > data.len() - 8 { fail invalid("truncated MZV3 component") }
+    size
+}
+
+pub struct StateEnvelope {
+    kind: str
+    id: str = ""
+    native: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Inspect the already-pinned bytes, without resolving an alias or starting
+/// a host. An untagged third-party stream has no inferable format or class.
+pub fn inspect_state(move data: std.bytes.Bytes, path: str) -> StateEnvelope fails { Error } {
+    if data.len() > MAX_STATE { fail invalid("file exceeds limit") }
+    let ext = extension(path)
+    let info = StateEnvelope { kind: "" }
+    if ext == "clap-preset" || tag(data) == 0x636c6170 {
+        let (offset, id) = clap_header(data, "")?
+        data.consume(offset)
+        info.kind = "CLAP"; info.id = move id
+    }
+    let wrapped = try { envelope(data, "Clap", info.id)? } catch {
+        std.json.Bad { .. } => fail invalid("invalid JSON envelope fields"),
+        _ => ?
+    }
+    if move wrapped is .Some(parts) {
+        if info.kind.is_empty() { info.kind = "JSON envelope" }
+        if !parts.id.is_empty() { info.id = move parts.id }
+        data = move parts.component
+    }
+    let magic = tag(data)
+    if ext == "vstpreset" && magic != 0x56535433 { fail invalid("expected a VST3 preset") }
+    if magic == 0x4d5a4453 {
+        info.native = move data
+    } else if info.kind != "CLAP" {
+        if magic == 0x56535433 {
+            let chunks = preset(data, info.id)?
+            info.kind = "VST3"; info.id = move chunks.id
+        } else if magic == 0x4d5a5633 {
+            let _ = component_size(data)?
+            info.kind = "MZV3"
+        }
+    }
+    info
+}
+
 /// CLAP receives the exact state stream; VST3 receives one MZV3 frame. Keep
 /// a validated frame in place rather than double-framing a re-saved state.
 pub fn normalize(move data: std.bytes.Bytes, path: str, format: str, plugin_id: str) -> std.bytes.Bytes fails { Error } {
@@ -191,9 +240,7 @@ priv fn decode(move data: std.bytes.Bytes, path: str, format: str, mut plugin_id
     if format != "Vst3" { fail invalid("unknown plugin format") }
     let chunks = Chunks { end: data.len() }
     if magic == 0x4d5a5633 {
-        if data.len() < 8 { fail invalid("truncated MZV3 header") }
-        let size = std.bytes.load_u32_le(data, 4).to_u64()
-        if size > data.len() - 8 { fail invalid("truncated MZV3 component") }
+        let size = component_size(data)?
         if controller.is_none() { return data }
         chunks = Chunks { comp: 8, end: 8 + size, ctrl: 8 + size, last: data.len() }
     } else if magic == 0x56535433 {
