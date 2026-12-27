@@ -107,8 +107,12 @@ priv fn plug_queue(mut pending: Vec<PlugGesture>, g: PlugGesture) {
 
 priv fn plug_note(mut s: PlugVoice, d: Device, mut kernels: Vec<patch.State>, e: PlugEvent, t: Time) needs { patch.Jit } {
     if s.player.kind == .Kit { return }
-    // At most one outstanding release per slot once other events are barred.
-    let limit = PLUG_GESTURES - s.keys.len()
+    // A wildcard can expand to a gesture for every key. Dispatch a full
+    // batch at this same frame before accepting more, never part of a
+    // wildcard. No sample, clock advance or growing vector is involved.
+    if e.kind != 5 && e.kind != 6 && s.pending.len() > PLUG_GESTURES - s.keys.len() {
+        plug_drain(mut s, d, mut kernels, d.values, t.frame)
+    }
     if e.kind == 2 || e.kind == 3 {
         for i in 0..s.keys.len() {
             if !plug_selects(e, s.keys[i]) { continue }
@@ -130,7 +134,7 @@ priv fn plug_note(mut s: PlugVoice, d: Device, mut kernels: Vec<patch.State>, e:
         return
     }
     if e.kind == 1 {
-        if e.key < 0 || e.key > 127 || s.pending.len() >= limit { return }
+        if e.key < 0 || e.key > 127 { return }
         let i = plug_slot(s.keys)
         let k = PlugKey { channel: e.channel, key: e.key, note_id: e.note_id, tone: s.serial, held: true,
             velocity: e.value.to_f32().clamp(0.0, 1.0).to_f64(), pitch: e.key.to_f64() }
@@ -146,7 +150,6 @@ priv fn plug_note(mut s: PlugVoice, d: Device, mut kernels: Vec<patch.State>, e:
         0 => e.value.max(0.0), 1 => e.value.clamp(0.0, 1.0) * 2.0 - 1.0, _ => e.value,
     }
     for i in 0..s.keys.len() {
-        if s.pending.len() >= limit { break }
         let k = s.keys[i]
         if !plug_selects(e, k) { continue }
         if lane == 3 && !s.tuning_lane {
@@ -196,15 +199,19 @@ priv fn plug_dispatch(mut p: Player, mut live: perform.Plan, d: Device, mut kern
     else { voice_event(mut p, d, live, e, values, mut kernels) }
 }
 
+priv fn plug_drain(mut s: PlugVoice, d: Device, mut kernels: Vec<patch.State>, values: [f64], frame: u64) needs { patch.Jit } {
+    for g in s.pending {
+        // The shared string bridge collects simultaneous attacks before
+        // assigning fingers. Only the last owner per slot can be present.
+        if s.player.kind == .String && g.tone != s.keys[g.slot].tone { continue }
+        plug_dispatch(mut s.player, mut s.live, d, mut kernels, values, frame, g)
+    }
+    s.pending.clear()
+}
+
 priv fn plug_sample(mut s: PlugVoice, d: Device, mut kernels: Vec<patch.State>, values: [f64], t: Time) -> Pair needs { patch.Jit } {
     if !s.pending.is_empty() {
-        for g in s.pending {
-            // The shared string bridge collects simultaneous attacks before
-            // assigning fingers. Only the last owner per slot can be present.
-            if s.player.kind == .String && g.tone != s.keys[g.slot].tone { continue }
-            plug_dispatch(mut s.player, mut s.live, d, mut kernels, values, t.frame, g)
-        }
-        s.pending.clear()
+        plug_drain(mut s, d, mut kernels, values, t.frame)
     }
     voice_frame(mut s.player, d, values, t, mut kernels)
 }

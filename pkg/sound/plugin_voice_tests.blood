@@ -44,7 +44,7 @@ test "live mono restores a background expression but never a stolen key" {
     }
 }
 
-test "a saturated live expression queue leaves room to release every polyphonic gate" {
+test "dense live expressions reach every polyphonic gate and still release" {
     provide { std.sys.Host, waves.Codec, patch.Jit, std.tasks.PoolTasks } {
         let rig = plug_gate_rig()?
         let d = rig.devices[rig.routes[0].source]
@@ -60,8 +60,13 @@ test "a saturated live expression queue leaves room to release every polyphonic 
         let t = Time { frame: 1 }
         let pressure = PlugEvent { kind: 11, value: 0.5, ..all }
         for i in 0..300 { plug_note(mut s, d, mut kernels, pressure, t) }
-        plug_note(mut s, d, mut kernels, all, t)
-        let quiet = plug_sample(mut s, d, mut kernels, d.values, t)
+        plug_note(mut s, d, mut kernels, PlugEvent { kind: 4, index: 1, value: 0.0, ..all }, t)
+        let left = plug_sample(mut s, d, mut kernels, d.values, t)
+        assert left.l > 5.5 && left.r == 0.0
+        let end = Time { frame: 2 }
+        for i in 0..300 { plug_note(mut s, d, mut kernels, pressure, end) }
+        plug_note(mut s, d, mut kernels, all, end)
+        let quiet = plug_sample(mut s, d, mut kernels, d.values, end)
         assert quiet.l == 0.0 && quiet.r == 0.0
     }
 }

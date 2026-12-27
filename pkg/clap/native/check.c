@@ -349,6 +349,7 @@ int main(int argc, char **argv) {
     play(&synth, instrument, &fx, automation);
     CHECK(value(&synth, 3) == 2 && value(&fx, 0) == -6);
     synth.p->deactivate(synth.p);
+    CHECK(value(&synth, 3) == 1);
     // The strict CLI export contains an actual sine patch with an envelope.
     // Unlike the Studio oscillator, it consumes sustain and the pitch wheel.
     Chunk patch = {0};

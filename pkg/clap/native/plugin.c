@@ -6,6 +6,10 @@
 #include <strings.h>
 #include "plugin_events.h"
 
+// The entire advertised backlog is usable by any event. Keep additional
+// space for one release per voice, and an unconditional reset fence.
+enum { RESET_DEVICE = 0, MAX_QUEUED = BMZ_DEFERRED + 16 };
+
 typedef struct {
     bmz_info info; // Immutable, including the values at construction.
     bmz_device *device;
@@ -32,14 +36,9 @@ typedef struct {
 
     // CLAP serializes process, reset and active flush. The installer must not
     // touch this queue until the host has deactivated the plugin.
-    bmz_event deferred[BMZ_DEFERRED];
+    bmz_event deferred[MAX_QUEUED + 1];
     uint32_t queued;
-    // Coalesce contended automation independently. A saturated MIDI burst
-    // cannot crowd out the last target, and reset must not lose parameters.
-    uint32_t changes, changed[BMZ_MAX_PARAMS];
-    double target[BMZ_MAX_PARAMS];
-    bool pending_value[BMZ_MAX_PARAMS];
-    bool reset_before, reset_after;
+    bool flush_error;
 } Instance;
 
 static Instance *instance(const clap_plugin_t *p) { return p->plugin_data; }
@@ -206,12 +205,14 @@ static bool activate(const clap_plugin_t *p, double rate, uint32_t min, uint32_t
     }
     return true;
 }
+static bool replay(Instance *s);
 static void deactivate(const clap_plugin_t *p) {
     Instance *s = instance(p);
     s->active = s->processing = false;
+    // No more audio callbacks before activation. Commit accepted automation
+    // to the snapshot, but never apply old IDs to a replacement layout.
+    if (!s->pending) replay(s);
     s->queued = 0;
-    while (s->changes) s->pending_value[s->changed[--s->changes]] = false;
-    s->reset_before = s->reset_after = false;
     if (s->pending) {
         Prepared *next = s->pending;
         s->pending = NULL;
@@ -326,40 +327,32 @@ static void clear_audio(Prepared *a) {
     a->side_latched = false;
     a->fault = !bmz_reset(a->device);
 }
-static bool replay(Instance *s);
+static void queue_reset(Instance *s) {
+    if (!s->queued || s->deferred[s->queued - 1].kind != RESET_DEVICE)
+        s->deferred[s->queued++] = (bmz_event){.kind = RESET_DEVICE};
+}
 static void reset(const clap_plugin_t *p) {
     Instance *s = instance(p);
-    s->queued = 0;
-    s->reset_after = false;
-    s->reset_before = true;
+    queue_reset(s);
     if (acquire(s)) {
         replay(s);
         release(s);
     }
 }
 
-static void defer(Instance *s, bmz_event e) {
-    if (e.kind == BMZ_PARAM) {
-        uint32_t id = (uint32_t)e.index;
-        if (id >= BMZ_MAX_PARAMS) return;
-        if (!s->pending_value[id]) s->changed[s->changes++] = id;
-        s->pending_value[id] = true;
-        s->target[id] = e.value;
-        return;
-    }
-    // Reserve release headroom even if a controller burst fills the queue.
-    // If releases themselves overflow, silence every voice after replay rather
-    // than letting a lost note-off or pedal-up leave a permanently held note.
+static bool defer(Instance *s, bmz_event e) {
+    // Keep raw events, including parameter changes and RPNs, in arrival
+    // order. A busy callback cannot consult the device being installed.
     bool off = e.kind == BMZ_OFF || e.kind == BMZ_CHOKE ||
                (e.kind == BMZ_CC && ((e.index == 64 && e.value < 0.5) ||
                                      e.index == 120 || e.index == 123));
-    if (!off && s->queued >= BMZ_DEFERRED - 16) return;
-    if (s->queued == BMZ_DEFERRED) s->reset_after = true;
-    else s->deferred[s->queued++] = e;
+    if (s->queued >= (off ? MAX_QUEUED : BMZ_DEFERRED)) return false;
+    s->deferred[s->queued++] = e;
+    return true;
 }
 
 static bool deliver(Instance *s, bmz_event e, bool busy) {
-    if (busy) { defer(s, e); return true; }
+    if (busy) return defer(s, e);
     Prepared *a = s->live;
     if (e.kind == BMZ_PARAM) {
         const bmz_param *v = find_param(&a->info, (clap_id)e.index);
@@ -377,20 +370,12 @@ static bool deliver(Instance *s, bmz_event e, bool busy) {
 
 static bool replay(Instance *s) {
     Prepared *a = s->live;
-    if (s->reset_before) clear_audio(a);
-    s->reset_before = false;
-    for (uint32_t i = 0; i < s->changes; i++) {
-        uint32_t id = s->changed[i];
-        s->pending_value[id] = false;
-        if (!a->fault) a->fault = !deliver(s, (bmz_event){
-            .kind = BMZ_PARAM, .index = (int32_t)id, .value = s->target[id]}, false);
+    for (uint32_t i = 0; i < s->queued; i++) {
+        bmz_event e = s->deferred[i];
+        if (e.kind == RESET_DEVICE) clear_audio(a);
+        else if (!a->fault) a->fault = !deliver(s, e, false);
     }
-    s->changes = 0;
-    for (uint32_t i = 0; i < s->queued && !a->fault; i++)
-        a->fault = !deliver(s, s->deferred[i], false);
     s->queued = 0;
-    if (s->reset_after) clear_audio(a);
-    s->reset_after = false;
     return !a->fault;
 }
 
@@ -471,7 +456,16 @@ static bool events(Instance *s, Block *b, const clap_input_events_t *list, bool 
 static void flush(const clap_plugin_t *p, const clap_input_events_t *in, const clap_output_events_t *out) {
     (void)out;
     Instance *s = instance(p);
-    if (!acquire(s)) { events(s, NULL, in, true); return; }
+    if (!acquire(s)) {
+        uint32_t start = s->queued;
+        if (!events(s, NULL, in, true)) {
+            // flush has no status result. Reject the transaction as a unit
+            // and surface the error through the enclosing or next process.
+            s->queued = start;
+            s->flush_error = true;
+        }
+        return;
+    }
     s->live->fault = !replay(s) || !events(s, NULL, in, false);
     release(s);
 }
@@ -513,6 +507,7 @@ static clap_process_status process(const clap_plugin_t *plugin, const clap_proce
     Block b = {0};
     if (!s->processing || !buffers(s, p, &b)) return CLAP_PROCESS_ERROR;
     bool busy = !acquire(s);
+    uint32_t start = s->queued;
     bool ok = busy || replay(s);
     if (!busy && b.side[0] && !s->live->side_latched) {
         // Hosts typically connect silence to an unpatched auxiliary port.
@@ -526,10 +521,21 @@ static clap_process_status process(const clap_plugin_t *plugin, const clap_proce
     }
     if (ok && p->transport) ok = transport(s, &b, p->transport, busy);
     if (ok) ok = events(s, &b, p->in_events, busy);
-    if (!busy) {
+    if (busy && !ok) {
+        // The rejected block may contain a release we never reached. Do
+        // not commit its prefix or erase earlier accepted automation. Reset
+        // after the accepted work, before any subsequent attacks.
+        s->queued = start;
+        queue_reset(s);
+    } else if (!busy) {
         if (ok) ok = render_to(s->live, &b, b.frames);
         s->live->fault = !ok;
         release(s);
+    }
+    if (s->flush_error) {
+        s->flush_error = false;
+        queue_reset(s);
+        ok = false;
     }
     if (busy || !ok) {
         memset(b.out[0], 0, b.frames * sizeof(float));

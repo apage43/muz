@@ -15,13 +15,15 @@ struct Audio {
     clap_process_t block;
 };
 
-typedef struct {
+typedef struct Events {
     const clap_event_header_t **items;
     uint32_t count;
     const clap_plugin_t *reenter;
     const clap_process_t *nested;
     const clap_input_events_t *flush;
     bool reset_after_flush;
+    struct Events *next;
+    bool reject;
 } Events;
 
 // The host's event callback runs inside the processing gate. Re-enter there
@@ -32,8 +34,18 @@ static uint32_t size(const clap_input_events_t *in) {
     if (e->reenter) {
         const clap_plugin_t *p = e->reenter;
         e->reenter = NULL;
-        if (e->nested) CHECK(p->process(p, e->nested) == CLAP_PROCESS_CONTINUE);
-        else if (e->flush) {
+        if (e->nested) {
+            clap_process_t block = *e->nested;
+            clap_input_events_t input = *block.in_events;
+            block.in_events = &input;
+            float **out = block.audio_outputs->data32;
+            for (Events *batch = input.ctx; batch; batch = batch->next) {
+                input.ctx = batch;
+                for (uint32_t i = 0; i < block.frames_count; i++) out[0][i] = out[1][i] = NAN;
+                CHECK(p->process(p, &block) == (batch->reject ? CLAP_PROCESS_ERROR : CLAP_PROCESS_CONTINUE));
+                for (uint32_t i = 0; i < block.frames_count; i++) CHECK(out[0][i] == 0 && out[1][i] == 0);
+            }
+        } else if (e->flush) {
             const clap_plugin_params_t *params = p->get_extension(p, CLAP_EXT_PARAMS);
             params->flush(p, e->flush, NULL);
             if (e->reset_after_flush) p->reset(p);
@@ -87,7 +99,7 @@ static float render(Audio *a, Events *events) {
     clap_process_status status = a->f->p->process(a->f->p, &a->block);
     end(m, frames);
     a->block.in_events = NULL;
-    CHECK(status == CLAP_PROCESS_CONTINUE);
+    CHECK(status == (events && events->reject ? CLAP_PROCESS_ERROR : CLAP_PROCESS_CONTINUE));
     float peak = 0;
     for (unsigned ch = 0; ch < 2; ch++) {
         for (unsigned i = 0; i < frames; i++) {
@@ -101,7 +113,6 @@ static float render(Audio *a, Events *events) {
 
 static float busy(Audio *a, Events *events) {
     float silence[2][BLOCK];
-    for (int i = 0; i < BLOCK; i++) silence[0][i] = silence[1][i] = NAN;
     float *channels[] = {silence[0], silence[1]};
     clap_audio_buffer_t out = {.data32 = channels, .channel_count = 2};
     clap_input_events_t in = {events, size, get};
@@ -111,9 +122,6 @@ static float busy(Audio *a, Events *events) {
     Events outer = {.reenter = a->f->p, .nested = events ? &nested : NULL};
     float peak = render(a, &outer);
     CHECK(!outer.reenter);
-    if (events) {
-        for (int i = 0; i < BLOCK; i++) CHECK(silence[0][i] == 0 && silence[1][i] == 0);
-    }
     return peak;
 }
 static float ring_out(Audio *a) {
@@ -121,6 +129,76 @@ static float ring_out(Audio *a) {
     for (int i = 0; i < 20; i++) render(a, NULL);
     return render(a, NULL);
 }
+static void dense(Audio *a, const clap_event_note_t *on, const clap_event_note_t *off) {
+    clap_event_note_t next = *on;
+    next.note_id++;
+    next.key = 60;
+    clap_event_note_expression_t tune = {.header = HEADER(CLAP_EVENT_NOTE_EXPRESSION, tune, 0),
+        .expression_id = CLAP_NOTE_EXPRESSION_TUNING, .note_id = next.note_id,
+        .channel = -1, .key = -1, .value = 12};
+    clap_event_note_expression_t pressure = tune;
+    pressure.expression_id = CLAP_NOTE_EXPRESSION_PRESSURE;
+    pressure.note_id = on->note_id;
+    pressure.value = 0.5;
+    clap_event_param_value_t square = param(0, 3, 1), sine = param(0, 3, 2);
+
+    // A reference attack and its continuation catch both missing events
+    // and duplicate replay. Only the second, retuned note should sound.
+    float attack[2][BLOCK], held[2][BLOCK];
+    reset(a);
+    CHECK(render(a, EVENTS(&next.header, &tune.header)) > 0.01f);
+    memcpy(attack, a->wet, sizeof attack);
+    render(a, NULL);
+    memcpy(held, a->wet, sizeof held);
+    reset(a);
+    flush(a, 3, 0);
+    const clap_event_header_t *burst[BMZ_DEFERRED + 1];
+    burst[0] = &on->header;
+    burst[1] = &square.header;
+    for (unsigned i = 2; i < BMZ_DEFERRED - 3; i++) burst[i] = &pressure.header;
+    burst[BMZ_DEFERRED - 3] = &next.header;
+    burst[BMZ_DEFERRED - 2] = &tune.header;
+    burst[BMZ_DEFERRED - 1] = &sine.header;
+    burst[BMZ_DEFERRED] = &off->header;
+    unsigned half = BMZ_DEFERRED / 2;
+    Events second = {.items = burst + half, .count = BMZ_DEFERRED + 1 - half};
+    Events first = {.items = burst, .count = half, .next = &second};
+    CHECK(busy(a, &first) == 0);
+    render(a, NULL);
+    CHECK(!memcmp(attack, a->wet, sizeof attack));
+    render(a, NULL);
+    CHECK(!memcmp(held, a->wet, sizeof held));
+
+    // Overflow must reject the *whole* failing block. Its final release
+    // cannot be relied on. The earlier square target survives recovery,
+    // the previous voice does not, and the following attack still plays.
+    reset(a);
+    CHECK(render(a, EVENTS(&square.header, &on->header)) > 0.01f);
+    memcpy(attack, a->wet, sizeof attack);
+    reset(a);
+    CHECK(render(a, EVENTS(&sine.header, &next.header)) > 0.01f);
+    for (unsigned i = 0; i < BMZ_DEFERRED; i++) burst[i] = &sine.header;
+    next.header.type = CLAP_EVENT_NOTE_OFF;
+    burst[BMZ_DEFERRED] = &next.header;
+    Events *accepted = EVENTS(&square.header);
+    Events rejected = {.items = burst, .count = BMZ_DEFERRED + 1, .reject = true, .next = EVENTS(&on->header)};
+    accepted->next = &rejected;
+    CHECK(busy(a, accepted) > 0);
+    render(a, NULL);
+    CHECK(!memcmp(attack, a->wet, sizeof attack));
+    CHECK(render(a, EVENTS(&off->header)) > 0 && ring_out(a) == 0);
+
+    // Even a release-only backlog is bounded. Releases for a different
+    // address must not hide overflow or leave this key sounding forever.
+    CHECK(render(a, EVENTS(&on->header)) > 0.01f);
+    for (unsigned i = 0; i < BMZ_DEFERRED; i++) burst[i] = &next.header;
+    Events extra = {.items = burst, .count = BMZ_DEFERRED, .reject = true};
+    Events full = {.items = burst, .count = BMZ_DEFERRED, .next = &extra};
+    CHECK(busy(a, &full) > 0);
+    CHECK(render(a, NULL) == 0);
+    flush(a, 3, 2);
+}
+
 static void deferred(Audio *a, clap_event_note_t *on) {
     clap_event_note_t off = *on;
     off.header.type = CLAP_EVENT_NOTE_OFF;
@@ -142,6 +220,7 @@ static void deferred(Audio *a, clap_event_note_t *on) {
     CHECK(render(a, EVENTS(&on->header)) > 0);
     CHECK(busy(a, &(Events){.items = burst, .count = BMZ_DEFERRED + 1}) > 0);
     CHECK(ring_out(a) == 0);
+    dense(a, on, &off);
     // Reset wins over earlier attacks, but not later ones.
     reset(a);
     CHECK(busy(a, EVENTS(&on->header)) == 0);
@@ -194,6 +273,10 @@ void instrument(Audio *a) {
     render(a, EVENTS(&release.header));
     CHECK(!memcmp(tail, a->wet, sizeof tail));
     deferred(a, &on);
+    // Stop before another process call: deactivation must commit pending
+    // automation to the project, not discard it with the live voices.
+    clap_event_param_value_t pending = param(0, 3, 1);
+    CHECK(busy(a, EVENTS(&pending.header)) == 0);
 }
 
 void midi_controls(Audio *a) {
@@ -256,6 +339,16 @@ void automation(Audio *a) {
     render(a, NULL);
     check_gain(a, 0, -powf(10, -6.0f / 20));
     flush(a, 1, 0);
+    render(a, NULL);
+    check_gain(a, 0, powf(10, -6.0f / 20));
+
+    // A contended flush is void, so the process enclosing it must report
+    // overflow and silence its output. No prefix may change the next block.
+    const clap_event_header_t *burst[BMZ_DEFERRED + 1];
+    for (unsigned i = 0; i <= BMZ_DEFERRED; i++) burst[i] = &phase.header;
+    nested.ctx = &(Events){.items = burst, .count = BMZ_DEFERRED + 1};
+    Events failed = {.reenter = a->f->p, .flush = &nested, .reject = true};
+    CHECK(render(a, &failed) == 0);
     render(a, NULL);
     check_gain(a, 0, powf(10, -6.0f / 20));
 
