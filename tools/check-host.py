@@ -7,10 +7,12 @@ import json
 import math
 import os
 from pathlib import Path
+import runpy
 import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -18,7 +20,7 @@ WIRE = 0x424D5A4800000002
 COMMAND = struct.Struct('<5QdQ3d9Q')
 REPLY = struct.Struct('<10Q')
 EVENT = struct.Struct('<3Qq2Qd')
-SCAN, OPEN, SET, LOAD, CAPTURE, BLOCK, STOP, RESTART, SHOW, HIDE, STATUS, CLOSE, PIN, OPEN_PINNED, SETTLE = range(1, 16)
+SCAN, OPEN, SET, LOAD, CAPTURE, BLOCK, STOP, RESTART, SHOW, HIDE, STATUS, CLOSE, PIN, OPEN_PINNED, SETTLE, PREVIEW = range(1, 17)
 
 
 def receive(sock, count):
@@ -192,6 +194,32 @@ def effect(binary, plugin, cid):
         c.call(SETTLE, reject='did not settle')
 
 
+def live_preview(binary, plugin, cid):
+    # A plugin-originated edit during processing must reach a separately
+    # prepared playback instance without Stop, Capture or a preset file.
+    with worker(binary, 'edit') as c, worker(binary) as playback:
+        c.call(OPEN, plugin, cid)
+        c.call(PREVIEW)
+        assert not c.state and not c.dirty
+        samples = [.5, -.25] * 16
+        before = c.call(BLOCK, samples=samples)
+        assert before == (.25, -.125) * 16
+        info = c.call(PREVIEW)
+        assert c.dirty and info['params'][0]['value'] == .25
+        state = c.state
+        playback.call(OPEN, plugin, cid)
+        playback.call(LOAD, state=state)
+        playback.call(SETTLE)
+        after = playback.call(BLOCK, samples=samples)
+        assert after == (.125, -.0625) * 16
+        assert c.call(BLOCK, samples=samples, frame=16) == after
+        c.call(PREVIEW)
+        assert c.dirty and not c.state, 'unchanged editor serialized its state again'
+        c.call(STOP)
+        c.call(CAPTURE)
+        assert not c.dirty and c.state == state
+
+
 def editor(binary, plugin):
     # Optional X11 qualification: obtain a real foreign parent, attach, send
     # an input event to the plugin window and observe its state via the ABI.
@@ -219,17 +247,27 @@ def editor(binary, plugin):
             assert x.XQueryTree(display, parent, ct.byref(xid()), ct.byref(xid()), ct.byref(children), ct.byref(n)) and n.value == 1
             child = xid(children[0])
             x.XFree(children)
-            # XButtonEvent is the prefix of XEvent on Linux x86-64.
-            data = ct.create_string_buffer(192)
-            struct.pack_into('@iLiPLLLLiiiiIIi', data, 0, 4, 0, 1, display.value, child.value, root.value, 0, 0,
-                             75, 10, 75, 10, 0, 1, 1)
-            assert x.XSendEvent(display, child, False, 1 << 2, ct.byref(data))
-            x.XSync(display, 0)
-            until = time.monotonic() + 1
-            while not c.dirty and time.monotonic() < until:
-                time.sleep(.01)
-                c.call(STATUS)
-            assert c.dirty
+            for pos in (225, 75):
+                # XButtonEvent is the prefix of XEvent on Linux x86-64.
+                data = ct.create_string_buffer(192)
+                struct.pack_into('@iLiPLLLLiiiiIIi', data, 0, 4, 0, 1, display.value, child.value, root.value, 0, 0,
+                                 pos, 10, pos, 10, 0, 1, 1)
+                assert x.XSendEvent(display, child, False, 1 << 2, ct.byref(data))
+                x.XSync(display, 0)
+                until = time.monotonic() + 1
+                while time.monotonic() < until:
+                    info = c.call(PREVIEW)
+                    if c.state:
+                        break
+                    time.sleep(.01)
+                assert c.visible and c.dirty and c.state
+                assert info['params'][0]['value'] == pos / 300
+                with worker(binary) as playback:
+                    playback.call(OPEN, plugin)
+                    playback.call(LOAD, state=c.state)
+                    playback.call(SETTLE)
+                    pcm = playback.call(BLOCK, events=[(1, 0, 69, 1, 0, 0, 1.)], samples=[0.] * 64)
+                    assert math.isclose(pcm[0], pos / 300 * math.sin(math.tau * 440 / 48000), abs_tol=1e-6)
             c.call(STOP)
             c.call(HIDE)
             assert not c.visible and c.dirty
@@ -238,6 +276,68 @@ def editor(binary, plugin):
     finally:
         x.XDestroyWindow(display, parent)
         x.XCloseDisplay(display)
+
+
+def desk_editor(exe, plugin):
+    # Share the window qualification's private X server and child tracking.
+    # No key or pointer operation is ever sent to an attended display.
+    argv = sys.argv
+    try:
+        sys.argv = [argv[0], str(exe)]
+        helpers = runpy.run_path(str(Path(__file__).with_name('check-windows.py')))
+    finally:
+        sys.argv = argv
+    until = helpers['until']
+    with tempfile.TemporaryDirectory(prefix='bmz-editor-') as tmp, helpers['display'](Path(tmp)) as env:
+        root = Path(tmp)
+        config = root / 'plugins.json'
+        config.write_text(json.dumps({'probe': {'path': str(plugin), 'class': 'Probe Synth'}}))
+        score = root / 'edit.mz'
+        source = '''piece edit
+form a:8
+tail 0s
+track lead = note(A4, 32beats) -> plugin("probe", p7 = 0.5) -> master
+'''
+        score.write_text(source)
+        log = root / 'signal'
+        loaded = root / 'loaded'
+        env.update(BMZ_PLUGIN_CONFIG=str(config), BMZ_PROBE_FIRST_SAMPLE=str(log), BMZ_PROBE_LOADED=str(loaded))
+
+        def x(*words, check=True):
+            return subprocess.run(['xdotool', *words], cwd=root, env=env, capture_output=True, text=True,
+                                  check=check, timeout=4).stdout.strip()
+
+        def window(name):
+            return x('search', '--onlyvisible', '--name', f'^{name}$', check=False)
+
+        def sample(gain):
+            if log.exists():
+                for row in log.read_text().splitlines():
+                    pid, value, pcm = row.split()
+                    if float(value) == gain:
+                        return int(pid), float(pcm)
+
+        cmd = [helpers['DESK'], score, '--silent', '--no-daemon', '--patch', '--size', '1080x700']
+        with subprocess.Popen(cmd, cwd=root, env=env) as desk:
+            try:
+                main = until(lambda: window('BMZ Desk'), 'no Desk window')
+                x('windowfocus', '--sync', main, 'key', 'l')
+                until(loaded.exists, 'Load did not start the isolated editor')
+                x('sleep', '.35', 'key', 'e')
+                editor_id = until(lambda: window('Probe Synth'), 'native editor did not open')
+                x('windowfocus', '--sync', main, 'key', 'space')
+                original, before = until(lambda: sample(.5), 'no initial plugin audio')
+                players = until(lambda: helpers['players'](desk.pid), 'no paced playback')
+                for pos in (75, 225):
+                    x('windowraise', editor_id, 'mousemove', '--window', editor_id, str(pos), '10', 'click', '1')
+                    pid, after = until(lambda: sample(pos / 300), 'no new performance for the editor gesture')
+                    assert pid != original and math.isclose(after / before, pos / 150, rel_tol=1e-5)
+                    assert window('Probe Synth') == editor_id and helpers['players'](desk.pid) == players
+                assert score.read_text() == source and not list(root.glob('*preset'))
+            finally:
+                if desk.poll() is None:
+                    desk.terminate()
+                desk.wait(timeout=5)
 
 
 def cli(exe, plugin, root, fault='', witness=''):
@@ -258,6 +358,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('bmz', type=Path)
     parser.add_argument('--x11', action='store_true')
+    parser.add_argument('--desk', action='store_true', help='also drive Desk and both editors on a private Xvfb display')
     args = parser.parse_args()
     exe = args.bmz.resolve(strict=True)
     binary = (exe.parent / 'bmz-host').resolve(strict=True)
@@ -271,8 +372,11 @@ def main():
             sealed_module(binary, plugin, classes[0]['id'], root)
             instrument(binary, plugin, classes[0]['id'])
             effect(binary, plugin, classes[1]['id'])
+            live_preview(binary, plugin, classes[1]['id'])
             if args.x11:
                 editor(binary, plugin)
+            if args.desk:
+                desk_editor(exe, plugin)
             cli(exe, plugin, root, 'crash')
             cli(exe, plugin, root)
         with socket.socket(socket.AF_UNIX) as witness:
@@ -286,7 +390,7 @@ def main():
                 helper.settimeout(1)
                 assert helper.recv(1) == b'', 'orphaned plugin helper'
         cli(exe, plugin, root)
-    print('host: CLAP + VST3 isolated discovery, events, transport, audio, state, restart, crash and timeout passed')
+    print('host: CLAP + VST3 isolated discovery, events, transport, audio, live preview, state, restart, crash and timeout passed')
 
 
 if __name__ == '__main__':

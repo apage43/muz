@@ -9,7 +9,7 @@ priv const TAKE_CHUNK: u64 = 524288
 priv const TAKE_HISTORY: u64 = 20
 
 @derive(std.Json)
-priv struct TakeCapture { path: str, format: str, class_id: str, digest: str, size: u64 }
+priv struct TakeCapture { path: str, format: str, class_id: str, digest: str, size: u64, editor_preview: bool = false }
 
 @derive(std.Json)
 priv struct TakeProof {

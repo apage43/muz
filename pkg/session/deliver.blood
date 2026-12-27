@@ -176,6 +176,7 @@ priv fn write_delivery(p: Project, req: Request, base: str, move opts: sound.Opt
         if stop != 0 && !stems.captures.is_empty() { opts.end = stems.end }
         let engine = stem_begin(p, move opts, mut stems)?
         defer sound.close(mut engine)
+        sound.report_unanswered(mut engine, p.music, p.rig)
         stem_reserve(mut stems, engine)
         while !engine.done {
             let at = engine.at
@@ -190,6 +191,9 @@ priv fn write_delivery(p: Project, req: Request, base: str, move opts: sound.Opt
         }
         end = if stop != 0 { stop } else { engine.end }
         latency = engine.latency
+        cache.unanswered = std.mem.take(mut stems.unanswered)
+        let reports = sound.take_unanswered(mut engine)
+        for report in move reports { cache.unanswered.push(move report) }
         if !stems.captures.is_empty() {
             sound.cache_continue(mut engine, stems.end)
             while !engine.done {
@@ -204,7 +208,7 @@ priv fn write_delivery(p: Project, req: Request, base: str, move opts: sound.Opt
             for capture in stems.captures { stems.rows[capture.decision].issue = cache.proof.issue.clone() }
         } else {
             for capture in stems.captures {
-                stem_publish(stems.root, mut stems.rows[capture.decision], capture, engine)
+                stem_publish(stems.root, mut stems.rows[capture.decision], capture, engine, p, cache.unanswered)
             }
         }
         if req.profile || engine.profiles.any({ d => d.lost != 0 || d.restarts != 0 }) {
@@ -216,7 +220,7 @@ priv fn write_delivery(p: Project, req: Request, base: str, move opts: sound.Opt
     if !cache.hit { cache_finish(mut cache, end, latency) }
     cache.proof.stems = std.mem.take(mut stems.rows)
     let decisions = std.mem.replace(mut cache.proof, CacheProof {})
-    let proof = export_receipt(p, req, base, name, start, end, latency, move files, move profiles, move decisions, shape)
+    let proof = export_receipt(p, req, base, name, start, end, latency, move files, move profiles, move decisions, shape, cache.unanswered)
     for warning in proof.warnings { std.sys.Stdio.eprintln("warning: $warning") }
     if !proof.cache.issue.is_empty() { std.sys.Stdio.eprintln("warning: checkpoint store · ${proof.cache.issue}") }
     for row in proof.cache.stems {

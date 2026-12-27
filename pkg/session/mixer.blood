@@ -54,13 +54,31 @@ pub fn automation_site(s: Desk, index: u64, param: u64) -> Option<roll.Site> nee
     .Some(p.music.routing.automation[owner].site)
 }
 
-priv fn live_options(s: Desk) -> sound.Options {
-    let opts = sound.Options { changes: s.moves.clone() }
+priv fn switch_options(s: Desk) -> sound.Options {
+    let opts = sound.Options {}
     for t in s.strips {
         if t.solo { opts.only.push(t.id.clone()) }
         if t.mute { opts.muted.push(t.id.clone()) }
     }
     opts
+}
+
+priv fn live_options(s: Desk) -> sound.Options {
+    let opts = switch_options(s)
+    opts.changes = s.moves.clone()
+    opts
+}
+
+// Compute on a switch or compatible load, never on an animation frame.
+priv fn project_switches(mut s: Desk) fails { Error } {
+    let .Some(p) = s.saved else { return }
+    let opts = switch_options(s)
+    if opts.only.is_empty() && opts.muted.is_empty() {
+        for strip in mut s.strips { strip.audible = true }
+        return
+    }
+    let heard = try { sound.audible_routes(p.music.routing, p.rig, opts)? } catch { e => fail export_error(p, e) }
+    for i in 0..s.strips.len() { s.strips[i].audible = heard[i] }
 }
 
 priv fn listen_options(s: Desk) -> sound.Options {
@@ -349,6 +367,7 @@ pub fn switch_group(mut s: Desk, members: [u64], solo: bool) needs { patch.Jit, 
         if solo { s.strips[i].solo = !all } else { s.strips[i].mute = !all }
         if i < s.tracks.len() { s.tracks[i].mute = s.strips[i].mute; s.tracks[i].solo = s.strips[i].solo }
     }
+    project_switches(mut s)?
     mix_changed(mut s, false)?
 }
 

@@ -15,6 +15,7 @@ priv struct TakeJob {
 @derive(std.Json)
 priv struct TakeRendered {
     mix: str, first: u64, frames: u64, latency: u64, pcm: str, profiles: Vec<sound.Profile>
+    warnings: Vec<str> = []
 }
 
 priv fn take_job(s: Desk, move opts: sound.Options) -> TakeJob {
@@ -28,7 +29,7 @@ priv fn take_job(s: Desk, move opts: sound.Options) -> TakeJob {
 priv fn take_launch(mut w: TakeWork, s: Desk, move opts: sound.Options) needs { relay.Os } fails { Error } {
     let job = take_job(s, move opts)
     if job.capture is .Some(c) {
-        let .Some(state) = s.plugin_preview.captures.get_view(c.path) else { fail conflict("Session capture no longer available") }
+        let .Some(state) = plugin_snapshot(s.plugin_preview) else { fail conflict("Session capture no longer available") }
         if !relay.stage_state(mut w.task, state.bytes) { fail conflict("Cannot send the session capture to the recording worker") }
     }
     let payload = snapshot_audio(s, "bounce", std.json.encode(job))
@@ -100,7 +101,7 @@ priv fn take_worker(move p: Project, extra: str) -> Reply
             let percent = (100.0 * e.at.to_f64() / (e.end + e.latency).to_f64()).to_u64()
             if percent > progress { std.sys.Stdio.eprintln("BMZ_PROGRESS $percent"); progress = percent }
         }
-        take_result(w, mut e, job.mix)?
+        take_result(w, mut e, job.mix, p)?
     }
     // The snapshot resolved these inputs before the first block. A longer
     // recording can outlive a sample, plug-in, preset or voice replacement.

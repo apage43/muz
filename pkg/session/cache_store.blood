@@ -1,7 +1,7 @@
 namespace session
 
 priv const CACHE_LIMIT: u64 = 1073741824
-priv const CACHE_FOOTER: u64 = 192
+priv const CACHE_FOOTER: u64 = 200
 
 priv fn cache_dir(root: str, store: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     if !root.starts_with("/") { fail std.sys.io(.Invalid, root) }
@@ -103,11 +103,15 @@ priv fn cache_append(mut c: RenderCache, signals: [sound.Signal], n: u64)
     }
 }
 
-priv fn cache_publish(mut c: RenderCache, latency: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+// Seal the sparse attack log with the performance table, but keep it out
+// of the PCM digest and prefix key. Older slots lack render-time evidence.
+priv fn cache_publish(mut c: RenderCache, latency: u64, notes: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = c.at * c.stride + CACHE_FOOTER + c.events.len() + notes.len()
+    if notes.len() > EVENT_LIMIT || size > CACHE_LIMIT { fail std.sys.io(.Invalid, "checkpoint exceeds storage allowance") }
     cache_flush(mut c)?
     let pcm = c.sha.finish()
     let footer = std.bytes.Bytes.with_capacity(CACHE_FOOTER)
-    footer.push_str("BMZPCM02")
+    footer.push_str("BMZPCM03")
     footer.push_str(c.proof.key)
     footer.push_u64_le(c.at)
     footer.push_u64_le(latency)
@@ -117,18 +121,21 @@ priv fn cache_publish(mut c: RenderCache, latency: u64) needs { std.sys.Fs } fai
     footer.push_u64_le(c.graph_latency)
     footer.push_u64_le(c.history)
     footer.push_u64_le(c.last)
+    footer.push_u64_le(notes.len())
     let seal = std.hash.Blake3.new()
     seal.update(footer)
     seal.update(c.events)
+    seal.update(notes)
     footer.push_bytes(seal.finish())
     let .Some(fd) = std.mem.take(mut c.file) else { fail std.sys.io(.Invalid, c.stage) }
     try {
         if !c.events.is_empty() { std.sys.Fs.write_all(fd, c.events)? }
+        if !notes.is_empty() { std.sys.Fs.write_all(fd, notes)? }
         std.sys.Fs.write_all(fd, footer)?
         std.sys.Fs.sync(fd, .Stable)?
     } catch { e => { std.sys.Fs.close_quiet(move fd); fail e } }
     std.sys.Fs.close(move fd)?
-    cache_evict(c.dir, c.path, CACHE_LIMIT - c.at * c.stride - CACHE_FOOTER - c.events.len())?
+    cache_evict(c.dir, c.path, CACHE_LIMIT - size)?
     std.sys.Fs.rename(c.stage, c.path)?
     c.stage = ""
     c.proof.stored = true
@@ -156,17 +163,21 @@ priv fn cache_lookup(mut c: RenderCache, outputs: [str]) needs { std.sys.Fs } fa
     }
     let payload = st.len - CACHE_FOOTER
     let footer = std.sys.Fs.read_exact_at(fd, payload, CACHE_FOOTER)?
-    if !std.bytes.eq(footer[0..8], "BMZPCM02") || !std.bytes.eq(footer[8..72], c.proof.key) {
+    if !std.bytes.eq(footer[0..8], "BMZPCM03") || !std.bytes.eq(footer[8..72], c.proof.key) {
         fail std.sys.io(.Invalid, c.path)
     }
     let event_bytes = std.bytes.load_u64_le(footer, 128)
     if event_bytes >= payload || event_bytes > EVENT_LIMIT || event_bytes % EVENT_BYTES != 0 { fail std.sys.io(.Invalid, c.path) }
-    let size = payload - event_bytes
+    let note_bytes = std.bytes.load_u64_le(footer, 160)
+    if note_bytes > EVENT_LIMIT || note_bytes >= payload - event_bytes { fail std.sys.io(.Invalid, c.path) }
+    let size = payload - event_bytes - note_bytes
     let events = std.sys.Fs.read_exact_at(fd, size, event_bytes)?
+    let notes = std.sys.Fs.read_exact_at(fd, size + event_bytes, note_bytes)?
     let seal = std.hash.Blake3.new()
-    seal.update(footer[0..160])
+    seal.update(footer[0..168])
     seal.update(events)
-    if !std.bytes.eq(footer[160..192], seal.finish()) { fail std.sys.io(.Invalid, c.path) }
+    seal.update(notes)
+    if !std.bytes.eq(footer[168..200], seal.finish()) { fail std.sys.io(.Invalid, c.path) }
     let frames = std.bytes.load_u64_le(footer, 72)
     let natural = std.bytes.load_u64_le(footer, 88)
     if size % c.stride != 0 || size / c.stride != frames || natural > 1 {
@@ -198,6 +209,14 @@ priv fn cache_lookup(mut c: RenderCache, outputs: [str]) needs { std.sys.Fs } fa
     }
     let pcm = sha.finish()
     if !std.bytes.eq(footer[96..128], pcm) { fail std.sys.io(.Invalid, c.path) }
+    if !notes.is_empty() {
+        let rows = try { std.json.decode<Vec<sound.Unanswered>>(std.bytes.to_str(notes)?)? }
+            catch { _ => fail std.sys.io(.Invalid, c.path) }
+        for row in rows {
+            if row.notes.any({ n => n.key > 127 || n.switch < -1 || n.switch > 127 }) { fail std.sys.io(.Invalid, c.path) }
+        }
+        c.unanswered = move rows
+    }
     let _ = try std.sys.Fs.set_times_fd(fd, .Omit, .Now)
     c.proof.pcm_sha256 = std.enc.hex_32(pcm)
     c.proof.status = "hit"

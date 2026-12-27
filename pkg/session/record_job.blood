@@ -2,7 +2,9 @@ namespace session
 
 priv fn take_engine(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> sound.Engine
         needs { Rendering } fails { Error } {
-    try { sound.begin(p.music, p.rig, move opts, cuts)? } catch { e => fail invalid(e) }
+    let e = try { sound.begin(p.music, p.rig, move opts, cuts)? } catch { err => fail invalid(err) }
+    sound.report_unanswered(mut e, p.music, p.rig)
+    move e
 }
 
 priv fn take_begin(mut w: TakeWork, s: Desk) needs { relay.Os, Rendering } fails { Error } {
@@ -179,10 +181,13 @@ priv fn take_step(p: Project, cuts: [sound.Cut], mut w: TakeWork, mut e: sound.E
     }
 }
 
-priv fn take_result(w: TakeWork, mut e: sound.Engine, mix: str) -> TakeRendered fails { Error } {
+priv fn take_result(w: TakeWork, mut e: sound.Engine, mix: str, p: Project) -> TakeRendered fails { Error } {
     if e.profiles.any({ d => d.lost != 0 }) { fail conflict("Plugin dropped events · take was not saved") }
     if w.frames == 0 || e.end - e.first != w.frames { fail conflict("Recording did not produce the full requested span") }
-    TakeRendered { mix: mix.clone(), first: e.first, frames: w.frames, latency: e.latency,
+    let reports = sound.take_unanswered(mut e)
+    let warnings: Vec<str> = []
+    performance_warnings(mut warnings, p, reports, e.first, e.end)
+    TakeRendered { mix: mix.clone(), first: e.first, frames: w.frames, latency: e.latency, warnings,
         pcm: std.enc.hex_32(w.hash.finish()), profiles: std.mem.take(mut e.profiles) }
 }
 
@@ -196,7 +201,7 @@ priv fn take_render(mut s: Desk, mut w: TakeWork) -> bool needs { Rendering, std
         return false
     }
     defer sound.close(mut e)
-    let result = take_result(w, mut e, s.recorder.mix)?
+    let result = take_result(w, mut e, s.recorder.mix, p)?
     take_receipt(mut s, mut w, move result)?
     false
 }
@@ -216,7 +221,7 @@ priv fn take_receipt(mut s: Desk, mut w: TakeWork, move result: TakeRendered) ne
         if !d.digest.is_empty() { proof.external_inputs.push("${d.path}: ${d.digest}") }
     }
     for cut in s.cuts { proof.frozen.push("${cut.id}: ${cut.digest}") }
-    for warning in p.checks.warnings { proof.warnings.push("${warning.code}: ${warning.message}") }
+    proof.warnings = std.mem.take(mut result.warnings)
     if req.force { proof.cache = "forced re-render" }
     w.memory = s.unsaved || proof.capture.is_some()
     w.rendered = .Some(move result)
@@ -317,9 +322,9 @@ pub fn record_pump(mut s: Desk)
         s.recorder.notice = "Playback cancelled"
         return
     }
-    let live = s.playing && s.history_playing.is_empty() && !s.comparing && s.recorder.mode != .Bounce
-    if !live || s.missing != s.recorder.missing {
-        take_gaps(mut s.recorder, s.missing, live, if live { std.sys.Clock.now() } else { 0 })
+    let live = s.playing && s.history_playing.is_empty() && !s.comparing && !s.review.active && s.recorder.mode != .Bounce
+    if !live || s.telemetry.underruns != s.recorder.underruns {
+        take_gaps(mut s.recorder, s.telemetry, live, if live { std.perf.now_ns() } else { 0 })
     }
     let w = match s.recorder.work.take() { .Some(w) => move w, .None => return }
     let done = try { take_pump(mut s, mut w)? } catch { e => {

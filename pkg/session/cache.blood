@@ -33,6 +33,7 @@ priv linear struct RenderCache {
     history: u64 = 0
     last: u64 = 0
     events: std.bytes.Bytes = std.bytes.Bytes.new()
+    unanswered: Vec<sound.Unanswered> = []
     signals: Vec<sound.Signal> = []
     block: u64 = 0
     stride: u64 = 0
@@ -139,7 +140,8 @@ priv fn cache_finish(mut c: RenderCache, end: u64, latency: u64) needs { std.sys
         c.proof.issue = "incomplete checkpoint coverage"
         return
     }
-    try { cache_publish(mut c, latency)? } catch { e => c.proof.issue = io_error(e).message }
+    let notes = if c.unanswered.is_empty() { "" } else { std.json.encode(c.unanswered) }
+    try { cache_publish(mut c, latency, notes)? } catch { e => c.proof.issue = io_error(e).message }
 }
 
 priv fn cache_dispose(move f: Option<std.os.Fd>) needs { std.sys.Fs } {

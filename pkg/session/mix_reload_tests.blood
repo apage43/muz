@@ -1,0 +1,44 @@
+namespace session
+
+test "compatible Desk reload keeps absolute moves by identity and projects audible routes" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, Rendering, waves.Codec } {
+        let temp = std.r#test.TempDir.with_prefix("bmz-live-reload")?
+        defer temp.close_quiet()
+        let path = temp.join("first.mz")?
+        let sibling = temp.join("other.mz")?
+        let head = "piece band\nform a:1\n"
+        let lead = "track lead = note(C4) -> synth.studio() -> inner @ -7dB, sends = {air: -18dB}\n"
+        let key = "track key = note(C5) -> synth.studio() -> master @ -6dB\n"
+        let buses = "bus inner = [] -> band\nbus band = [comp(sidechain = key)] -> master @ -4dB\nbus air = [] -> master\n"
+        std.sys.write_text(path, "$head$lead$key$buses")?
+        let s = open(path)
+        assert s.playable
+        let group = s.strips.find_index({ t => t.id == "band" }).get()?
+        let send = s.strips.find_index({ t => t.id == "air" }).get()?
+        switch_strip(mut s, group, true)?
+        assert s.strips[0].audible && !s.strips[1].audible
+        switch_strip(mut s, group, true)?
+        switch_strip(mut s, group, false)?
+        assert !s.strips[0].audible && s.strips[1].audible
+        switch_strip(mut s, send, true)?
+        assert s.strips[0].audible && !s.strips[1].audible
+        switch_strip(mut s, send, true)?
+        level(mut s, 0, -15.0)?
+        level(mut s, group, -17.0)?
+        balance(mut s, 0, 0.375)?
+        let updated = "$head${key.replace("-6dB", "-8dB")}${lead.replace("-7dB", "-9dB")}$buses"
+        std.sys.write_text(path, updated)?
+        install(mut s, open(path), true)?
+        let bus = s.strips.find_index({ t => t.id == "band" }).get()?
+        assert s.selected == 1 && s.strips[bus].mute && s.strips[bus].db == -17.0
+        assert s.strips[0].db == -8.0 && s.tracks[1].db == -9.0 && s.candidate_db == -15.0
+        assert s.tracks[1].pan == 0.375 && !s.strips[1].audible && s.preview
+        assert s.moves.len() == 3 && s.moves[0].path == "band.gain_db" && s.moves[2].path == "lead.pan"
+        std.sys.write_text(sibling, updated)?
+        install(mut s, open(sibling), true)?
+        assert s.strips[bus].mute && !s.strips[1].audible && s.moves.is_empty()
+        assert s.strips[bus].db == -4.0 && s.candidate_db == -9.0 && s.tracks[1].pan == 0.0
+        install(mut s, open(path), false)?
+        assert s.strips[1].audible && !s.strips[bus].mute && !s.preview
+    }
+}

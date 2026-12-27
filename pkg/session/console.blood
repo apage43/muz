@@ -19,6 +19,7 @@ pub struct StripView {
     peak: f32 = 0.0
     mute: bool = false
     solo: bool = false
+    audible: bool = true
     frozen: bool = false
     freeze_reason: str = ""
     captured: str = ""

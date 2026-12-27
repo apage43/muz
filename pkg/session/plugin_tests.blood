@@ -19,3 +19,37 @@ test "an editor capture follows its instance only for audition, never the stored
     assert listen_options(s).plugin_state.is_empty() && !adjusted(s)
     assert take_capture(s).is_none()
 }
+
+test "an editor preview changes the running mix but not Restore or the stored mix" {
+    provide { output.Linux, patch.Jit, host.Worker } {
+        let s = Desk { project: "", requested: true }
+        s.plugin_preview.captures.insert("lead.fx", plugin_capture("Clap", "fx", [10]))
+        s.plugin_preview.path = "lead.fx"
+        let .Some(before) = take_capture(s) else { assert false; return }
+        plugin_edit(mut s, "lead.fx", plugin_capture("Clap", "fx", [20]))?
+        assert s.requested && s.preview && s.remix is .Some(job) && job.glide
+        assert listen_options(s).plugin_state == [20u8] && live_options(s).plugin_state.is_empty()
+        let .Some(proof) = take_capture(s) else { assert false; return }
+        assert proof.editor_preview && proof.digest == digest([20u8]) && proof.digest != before.digest
+        let .Some(saved) = s.plugin_preview.captures.get_view("lead.fx") else { assert false; return }
+        assert !before.editor_preview && saved.identity == before.digest
+        plugin_edit(mut s, "lead.fx", plugin_capture("Clap", "fx", [30]))?
+        assert listen_options(s).plugin_state == [30u8]
+        editor_discard(mut s)
+        assert s.requested && updating(s) && listen_options(s).plugin_state == [10u8]
+        let .Some(restored) = take_capture(s) else { assert false; return }
+        assert !restored.editor_preview && restored.digest == before.digest
+    }
+}
+
+test "closing an editor invalidates pending previews even when the next instance has the same path" {
+    provide { output.Linux, patch.Jit, host.Worker } {
+        let s = Desk { project: "" }
+        let e = PluginEditor { active: true, waiting: true, path: "lead.fx" }
+        let late = EditorResult { serial: e.serial, op: .Preview, snapshot: .Some(plugin_capture("Clap", "fx", [50])) }
+        editor_close(mut e)
+        e.active = true; e.path = "lead.fx"
+        assert !editor_accept(mut e, mut s, move late)?
+        assert e.active && !editor_dirty(e) && !adjusted(s) && take_capture(s).is_none()
+    }
+}

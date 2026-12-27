@@ -15,6 +15,10 @@ priv fn plugin_capture(format: str, class_id: str, move bytes: Vec<u8>) -> Plugi
 pub struct PluginPreview {
     path: str = ""
     captures: Map<str, PluginCapture> = Map.new<str, PluginCapture>()
+    // The editor's current sound is not a restore point or a writable
+    // preset. Discard must also restore the previously auditioned instance.
+    editing: Option<PluginCapture> = .None
+    before: str = ""
 }
 
 pub fn is_plugin(s: Desk, index: u64) -> bool {
@@ -48,11 +52,16 @@ pub fn plugin_binding(s: Desk, index: u64) -> str {
     out.finish()
 }
 
-// A capture can be heard live or recorded in memory. Neither comparison nor
-// the persistent mix inherits it. State stays private to this session.
+priv fn plugin_snapshot(preview: PluginPreview) -> Option<view PluginCapture> from { preview } {
+    if preview.path.is_empty() { return .None }
+    if preview.editing is .Some(current) { return .Some(current) }
+    preview.captures.get_view(preview.path)
+}
+
+// Listen, monitor and memory-only recording must agree on the same bytes.
+// Neither comparison nor the persistent mix inherits this state.
 priv fn plugin_options(s: Desk, mut opts: sound.Options) {
-    if s.plugin_preview.path.is_empty() { return }
-    if s.plugin_preview.captures.get_view(s.plugin_preview.path) is .Some(snapshot) {
+    if plugin_snapshot(s.plugin_preview) is .Some(snapshot) {
         opts.plugin_path = s.plugin_preview.path.clone()
         opts.plugin_class = snapshot.class_id.clone()
         opts.plugin_state = snapshot.bytes.clone()
@@ -62,12 +71,34 @@ priv fn plugin_options(s: Desk, mut opts: sound.Options) {
 priv fn plugin_listen(mut s: Desk, index: u64, use_capture: bool) needs { patch.Jit, output.Linux, host.Worker } {
     stop(mut s)
     forget_comparison(mut s)
+    s.plugin_preview.editing = .None
+    s.plugin_preview.before = ""
     s.plugin_preview.path = if use_capture { s.devices[index].path.clone() } else { "" }
     s.recorder.mode = .Live
     s.recorder.active = ""
     s.recorder.stale = false
     s.preview = adjusted(s)
     record_changed(mut s)
+}
+
+priv fn plugin_edit(mut s: Desk, path: str, move state: PluginCapture)
+        needs { patch.Jit, output.Linux, host.Worker } fails { Error } {
+    if s.plugin_preview.path == path && plugin_snapshot(s.plugin_preview) is .Some(current) && current.identity == state.identity { return }
+    if s.plugin_preview.editing.is_none() { s.plugin_preview.before = std.mem.take(mut s.plugin_preview.path) }
+    s.plugin_preview.path = path.clone()
+    s.plugin_preview.editing = .Some(move state)
+    // Rebuild on the ordinary setup worker and crossfade at the consumed
+    // playhead. Never stop the transport or mark this audition as a take.
+    mix_changed(mut s, true)?
+    if s.history_playing.is_empty() {
+        s.status = if updating(s) { "Editor change · live mix requested" } else { "Editor change · Space auditions the live mix" }
+    }
+}
+
+pub fn editor_discard(mut s: Desk) needs { patch.Jit, output.Linux, host.Worker } {
+    if s.plugin_preview.editing.take().is_none() { return }
+    s.plugin_preview.path = std.mem.take(mut s.plugin_preview.before)
+    try { mix_changed(mut s, true)? } catch { err => s.status = err.message.clone() }
 }
 
 pub fn plugin_write(mut s: Desk, index: u64, path: str) needs { std.sys.Fs } fails { Error } {

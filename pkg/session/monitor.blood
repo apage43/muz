@@ -45,26 +45,30 @@ priv fn perform_key(mut s: Desk, pitch: u64, velocity: u64, preview: bool, midi:
     // reuse an untouched loop checkpoint after an attack.
     s.touched = true
     s.cached_loop = .None
+    let slot = if midi { 256 + pitch } else if preview { 128 + pitch } else { pitch }
+    s.monitors.latest[slot] = 0
     let changes = s.moves
-    let ok = if monitor(p, s.selected, changes) is .Some(mix) {
+    let muted_master = s.strips.any({ strip => strip.kind == "master" && strip.mute })
+    let ok = if !muted_master && monitor(p, s.selected, changes) is .Some(mix) {
         if midi { output.midi_note(mut s.player, pitch, velocity, mix) }
         else { output.note(mut s.player, pitch, velocity, preview, silent, mix) }
     } else {
-        let hold = RATE / 2
-        let opts = sound.Options { live: true, changes: changes.clone() }
-        plugin_options(s, mut opts)
-        let pcm = try {
-            sound.key_with_options(p.music, p.rig, s.selected, s.frame, pitch, velocity, hold, RATE, move opts)?
-        } catch {
-            e => {
-                s.status = "Keys · ${p.music.routing.tracks[s.selected].id} · ${e.code}: ${e.message}"
-                return
-            }
-        }
         let source = p.rig.devices[p.rig.routes[s.selected].source]
-        let sustain = !(source.id is "synth.drums" | "synth.kit")
-        if midi { output.midi_prepared(mut s.player, pitch, velocity, pcm, hold, sustain) }
-        else { output.prepared(mut s.player, pitch, velocity, preview, silent, pcm, hold, sustain) }
+        if source.unavailable is .Some(e) {
+            s.status = "Keys · ${p.music.routing.tracks[s.selected].id} · ${e.code}: ${e.message}"
+            return
+        }
+        // A Studio-only project can first need the graph after a live
+        // control change. Unlike sample projects it has no banks to copy.
+        if !s.monitors.submitted && s.monitors.graph.is_none() {
+            s.monitors.graph = .Some(PlaybackGraph { music: score.playback_setup(p.music), rig: sound.playback_setup(p.rig) })
+        }
+        let id = output.stream_note(mut s.player, pitch, velocity, preview, midi, silent)
+        if id != 0 {
+            s.monitors.latest[slot] = id
+            s.monitors.pending.push(MonitorKey { id, slot, pitch, velocity, track: s.selected, frame: s.frame })
+        }
+        id != 0
     }
     if !ok { refresh(mut s) } else { s.active = true }
 }

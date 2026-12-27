@@ -108,7 +108,6 @@ pub struct Desk {
     worker_failed: bool = false
     active: bool = false
     output_name: str = ""
-    missing: u64 = 0
     left: f32 = 0.0
     right: f32 = 0.0
     writing: Option<Draft> = .None
@@ -116,6 +115,7 @@ pub struct Desk {
     priv comparing: bool = false
     priv review_generation: u64 = 0
     priv player: output.Player = output.idle()
+    priv monitors: Monitors = Monitors {}
     priv meters: Vec<Vec<f32>> = []
     priv meter_offset: u64 = 0
     priv comparison: Option<Pair> = .None
@@ -206,6 +206,7 @@ priv fn projection(mut s: Desk, p: Project) needs { dsp.Math } fails { Error } {
     }
     s.candidate_db = s.tracks[0].db
     s.playable = true
+    prepare_monitors(mut s.monitors, p)
     let caption = if music.isolated { "Isolated part" } else { "Saved" }
     let tracks = if s.tracks.len() == 1 { "1 track" } else { "${s.tracks.len()} tracks" }
     s.status = "$caption · $tracks"
@@ -332,7 +333,6 @@ priv fn refresh(mut s: Desk) needs { output.Linux } {
     s.telemetry = current
     confirm_output(mut s, current)
     s.active = current.active
-    s.missing = current.missing
     s.playing = current.playing && !current.pending && !current.blending && !current.stale && !current.failed && s.requested
     s.left = current.left
     s.right = current.right

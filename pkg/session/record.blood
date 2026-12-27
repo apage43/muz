@@ -40,14 +40,14 @@ pub struct Recorder {
     priv request: TakeRequest = TakeRequest { span: TakeSpan {} }
     priv invalidated: bool = false
     priv work: Option<TakeWork> = .None
-    priv missing: u64 = 0, priv last_gap: u64 = 0, priv prior_gap: u64 = 0
+    priv underruns: u64 = 0, priv last_gap: u64 = 0, priv prior_gap: u64 = 0
 }
 
 priv fn take_capture(s: Desk) -> Option<TakeCapture> {
-    if s.plugin_preview.path.is_empty() { return .None }
-    let .Some(state) = s.plugin_preview.captures.get_view(s.plugin_preview.path) else { return .None }
+    let .Some(state) = plugin_snapshot(s.plugin_preview) else { return .None }
     .Some(TakeCapture { path: s.plugin_preview.path.clone(), format: state.format.clone(),
-        class_id: state.class_id.clone(), digest: state.identity.clone(), size: state.bytes.len() })
+        class_id: state.class_id.clone(), digest: state.identity.clone(), size: state.bytes.len(),
+        editor_preview: s.plugin_preview.editing.is_some() })
 }
 
 priv fn take_mix(p: Project, opts: sound.Options, cuts: [sound.Cut], capture: Option<TakeCapture>) -> str {
@@ -163,16 +163,21 @@ priv fn take_dismiss(mut r: Recorder) {
     r.prior_gap = 0
 }
 
-priv fn take_gaps(mut r: Recorder, missing: u64, live: bool, now: u64) {
-    let gap = missing > r.missing
-    r.missing = missing
-    if !live { r.last_gap = 0; r.prior_gap = 0; return }
-    if !gap || r.dropout { return }
-    // `missing` counts frames; each observed increase is one underrun, not
-    // one incident per frame of silence.
-    if r.prior_gap != 0 && now - r.prior_gap <= 5000000000 { r.dropout = true }
-    r.prior_gap = r.last_gap
-    r.last_gap = now
+priv fn take_gaps(mut r: Recorder, t: output.Status, live: bool, now: u64) {
+    let before = r.underruns
+    r.underruns = t.underruns
+    if !live || t.sink_missing.is_none() || t.underruns < before {
+        r.last_gap = 0; r.prior_gap = 0
+        return
+    }
+    if r.dropout { return }
+    // A receipt can cover several short periods. Never count producer
+    // refills or turn the number of missing frames into an incident count.
+    for _ in 0..std.num.min(t.underruns - before, 3u64) {
+        if r.prior_gap != 0 && now - r.prior_gap <= 5_000_000_000 { r.dropout = true }
+        r.prior_gap = r.last_gap
+        r.last_gap = now
+    }
 }
 
 pub fn record_command(mut s: Desk, move cmd: RecordCommand)

@@ -1,113 +1,152 @@
 namespace session
 
-// The session owns the IPC endpoint. The native window and all ABI objects
-// stay in the child; only an acknowledged capture crosses into the mixer.
+// One controller task owns the socket; even startup, state serialization,
+// shutdown and a hung plugin's timeout stay off the window and audio threads.
+@derive(Copy, Eq)
+priv enum EditorOp { Load, Restore, Show, Hide, Stop, Capture, Preview, Status, Close }
+
+priv struct EditorLoad { device: sound.Device, bytes: Vec<u8> = [], class_id: str = "" }
+
+pub struct EditorRequest {
+    priv serial: u64, priv op: EditorOp, priv parent: u64 = 0
+    priv load: Option<EditorLoad> = .None
+}
+
+@derive(Copy, Eq)
+pub struct EditorStatus {
+    visible: bool = false, dirty: bool = false
+    latency: u64 = 0, tail: u64 = 0, lost: u64 = 0, restarts: u64 = 0
+}
+
+pub struct EditorResult {
+    priv serial: u64, priv op: EditorOp
+    priv worker: EditorStatus = EditorStatus {}
+    priv descriptor: Option<plugs.Descriptor> = .None
+    priv snapshot: Option<PluginCapture> = .None
+    priv stopped: bool = false, priv failed: bool = false, priv error: str = ""
+}
+
 pub struct PluginEditor {
-    worker: host.Session = host.session()
+    worker: EditorStatus = EditorStatus {}
     descriptor: Option<plugs.Descriptor> = .None
-    path: str = "", revision: str = "", format: str = ""
+    path: str = "", revision: str = ""
     active: bool = false, stopped: bool = false, failed: bool = false
-    uncertain: bool = false
+    uncertain: bool = false, busy: bool = false, preview_error: str = ""
+    priv index: u64 = 0, priv serial: u64 = 0, priv waiting: bool = false
+    priv shown: bool = false
+    priv pending: Option<EditorRequest> = .None
+}
+
+pub fn plugin_editor() -> PluginEditor { PluginEditor {} }
+
+priv struct EditorHost {
+    session: host.Session = host.session(), stopped: bool = false, format: str = ""
+}
+
+priv fn editor_run(mut h: EditorHost, r: EditorRequest, mut reply: EditorResult) needs { host.Worker } fails { Error } {
+    let ok = match r.op {
+        .Load | .Restore => {
+            host.close(mut h.session)
+            let .Some(load) = r.load else { fail conflict("Missing editor input") }
+            try { sound.open_plugin(mut h.session, load.device, RATE, false, load.bytes, load.class_id)? }
+                catch { err => fail conflict(err.message) }
+            h.stopped = false
+            h.format = sound.host_settings(load.device).format.clone()
+            true
+        }
+        .Show => {
+            if h.stopped {
+                if !host.restart(mut h.session) { fail conflict(h.session.error) }
+                h.stopped = false
+            }
+            host.editor(mut h.session, r.parent)
+        }
+        .Hide => host.hide(mut h.session)
+        .Stop => {
+            if h.session.visible && !host.hide(mut h.session) { fail conflict(h.session.error) }
+            if !h.stopped && !host.stop(mut h.session) { fail conflict(h.session.error) }
+            h.stopped = true
+            true
+        }
+        .Capture => host.capture(mut h.session)
+        .Preview => host.preview(mut h.session)
+        .Status => host.status(mut h.session)
+        .Close => { host.close(mut h.session); return }
+    }
+    if !ok { fail conflict(h.session.error) }
+    if r.op == .Capture && h.session.state.is_empty() { fail conflict("Plugin returned no restorable state · previous capture retained") }
+    if (r.op is .Load | .Restore) || !h.session.state.is_empty() {
+        let info = try { plugs.describe(h.session.info)? } catch { err => fail conflict(err.message) }
+        if !h.session.state.is_empty() {
+            reply.snapshot = .Some(plugin_capture(h.format, info.id, std.mem.take(mut h.session.state)))
+        }
+        reply.descriptor = .Some(move info)
+    }
+}
+
+pub fn editor_worker(inbox: std.sync.Channel<EditorRequest>, outbox: std.sync.Channel<EditorResult>) needs { host.Worker } {
+    let h = EditorHost {}
+    defer host.close(mut h.session)
+    loop {
+        let r = inbox.recv() ?? break
+        let reply = EditorResult { serial: r.serial, op: r.op }
+        try { editor_run(mut h, r, mut reply)? } catch { err => {
+            reply.error = err.message.clone()
+            h.session.state.clear()
+            // An unsupported operation is not a crash. Preserve the open
+            // editor and its edits unless the channel itself has failed.
+            if (r.op is .Load | .Restore | .Stop) || !host.status(mut h.session) {
+                host.close(mut h.session)
+                reply.failed = true
+            }
+        } }
+        let w = h.session
+        reply.worker = EditorStatus { visible: w.visible, dirty: w.dirty, latency: w.latency,
+            tail: w.tail, lost: w.lost, restarts: w.restarts }
+        reply.stopped = h.stopped
+        if outbox.send(move reply) is .Err(_) { break }
+    }
 }
 
 pub fn editor_dirty(e: PluginEditor) -> bool { e.worker.dirty || e.uncertain }
 
-pub fn editor_close(mut e: PluginEditor) needs { host.Worker } {
-    if e.active {
-        if e.worker.visible { let _ = host.hide(mut e.worker) }
-        if !e.stopped { let _ = host.stop(mut e.worker) }
-    }
-    host.close(mut e.worker)
-    e = PluginEditor {}
+// A close retires every in-flight reply, including one for the same path
+// and revision. A subsequent Load also closes any previous child first.
+pub fn editor_close(mut e: PluginEditor) {
+    let serial = e.serial + 1
+    let pending: Option<EditorRequest> = if e.active || e.pending.is_some() { .Some(EditorRequest { serial, op: .Close }) } else { .None }
+    e = PluginEditor { serial, waiting: e.waiting, pending: move pending }
 }
 
 priv fn editor_lost(mut e: PluginEditor, mut s: Desk, move message: str)
         needs { host.Worker, output.Linux, patch.Jit } {
     stop(mut s)
     forget_comparison(mut s)
-    host.close(mut e.worker)
-    e.active = false
-    e.failed = true
-    e.uncertain = true
+    editor_discard(mut s)
+    e.uncertain = e.descriptor.is_some() || e.worker.dirty
+    e.active = false; e.busy = false; e.failed = true
+    e.pending = .None
     s.status = "$message · stopped · reload score state or restore a capture"
 }
 
-// A rejected operation (for example an unsupported editor) must not discard
-// an otherwise healthy processor or its uncaptured changes.
-priv fn editor_error(mut e: PluginEditor, mut s: Desk) -> Error needs { host.Worker, output.Linux, patch.Jit } {
-    let message = e.worker.error.clone()
-    if !host.status(mut e.worker) {
-        editor_lost(mut e, mut s, move message)
-        return conflict(s.status)
-    }
-    conflict(message)
-}
-
-pub fn editor_poll(mut e: PluginEditor, mut s: Desk) -> bool needs { host.Worker, output.Linux, patch.Jit } {
-    if !e.active { return false }
-    let visible = e.worker.visible
-    let dirty = e.worker.dirty
-    let lost = e.worker.lost
-    let restarts = e.worker.restarts
-    if !host.status(mut e.worker) {
-        let message = e.worker.error.clone()
-        editor_lost(mut e, mut s, move message)
-        return true
-    }
-    visible != e.worker.visible || dirty != e.worker.dirty || lost != e.worker.lost || restarts != e.worker.restarts
-}
-
-pub fn editor_hide(mut e: PluginEditor, mut s: Desk) needs { host.Worker, output.Linux, patch.Jit } fails { Error } {
-    if e.active && e.worker.visible && !host.hide(mut e.worker) { fail editor_error(mut e, mut s) }
-}
-
-priv fn editor_info(mut e: PluginEditor) fails { Error } {
-    let info = try { plugs.describe(e.worker.info)? } catch { err => fail conflict(err.message) }
-    e.descriptor = .Some(move info)
-}
-
-priv fn editor_launch(mut e: PluginEditor, s: Desk, index: u64, restore: bool)
-        needs { host.Worker } fails { Error } {
-    let .Some(p) = s.saved else { fail conflict("No score loaded") }
-    let d = p.rig.devices[index]
-    let cfg = sound.host_settings(d)
-    if restore {
-        let .Some(capture) = s.plugin_preview.captures.get_view(d.path) else { fail conflict("No capture for this instance") }
-        if capture.format != cfg.format { fail conflict("Capture belongs to another plugin format") }
-        try { sound.open_plugin(mut e.worker, d, RATE, false, capture.bytes, capture.class_id)? }
-            catch { err => fail conflict(err.message) }
-    } else {
-        try { sound.open_plugin(mut e.worker, d, RATE, false, [], "")? }
-            catch { err => fail conflict(err.message) }
-    }
-    e.active = true
-    e.path = d.path.clone()
-    e.revision = s.revision.clone()
-    e.format = cfg.format.clone()
-    editor_info(mut e)?
-}
-
-pub fn editor_open(mut e: PluginEditor, mut s: Desk, index: u64, restore: bool)
-        needs { host.Worker, output.Linux, patch.Jit } fails { Error } {
+pub fn editor_open(mut e: PluginEditor, mut s: Desk, index: u64, restore: bool) fails { Error } {
     if !is_plugin(s, index) { fail conflict("Select an external device") }
     if e.active || editor_dirty(e) { fail conflict("Close the current plugin session first") }
-    if restore { require_open(s, s.devices[index].strip, false)? }
-    let next = PluginEditor {}
-    try { editor_launch(mut next, s, index, restore)? } catch { err => {
-        editor_close(mut next)
-        stop(mut s)
-        forget_comparison(mut s)
-        e.failed = true
-        fail move err
-    } }
-    e = move next
+    let .Some(p) = s.saved else { fail conflict("No score loaded") }
+    let d = p.rig.devices[index]
+    if d.unavailable is .Some(err) { fail conflict(err.message) }
+    let load = EditorLoad { device: d.clone() }
     if restore {
-        plugin_listen(mut s, index, true)
-        s.status = "Restored capture · Space auditions it · editor closed"
-    } else {
-        if s.plugin_preview.path == e.path { plugin_listen(mut s, index, false) }
-        s.status = "Loaded score state in isolated host · editor closed"
+        require_open(s, s.devices[index].strip, false)?
+        let .Some(capture) = s.plugin_preview.captures.get_view(d.path) else { fail conflict("No capture for this instance") }
+        if capture.format != sound.host_settings(d).format { fail conflict("Capture belongs to another plugin format") }
+        load.bytes = capture.bytes.clone(); load.class_id = capture.class_id.clone()
     }
+    let serial = e.serial + 1
+    let op = if restore { EditorOp.Restore } else { EditorOp.Load }
+    e = PluginEditor { serial, index, waiting: e.waiting, active: true, busy: true,
+        path: d.path.clone(), revision: s.revision.clone(), pending: .Some(EditorRequest { serial, op, load: .Some(move load) }) }
+    s.status = "Loading isolated plugin host"
 }
 
 @derive(Copy)
@@ -118,42 +157,108 @@ pub fn editor_command(mut e: PluginEditor, mut s: Desk, index: u64, command: Edi
     if !e.active || !is_plugin(s, index) || e.path != s.devices[index].path || e.revision != s.revision {
         fail conflict("Load this device first")
     }
+    if e.busy && !(command is .Stop) { fail conflict("Waiting for the plugin host") }
+    let request = EditorRequest { serial: e.serial, op: .Stop }
     match command {
         .Show(parent) => {
-            if e.stopped {
-                if !host.restart(mut e.worker) { fail editor_error(mut e, mut s) }
-                e.stopped = false
+            require_open(s, s.devices[index].strip, false)?
+            if !s.history_playing.is_empty() || s.comparing || s.review.active || auto_preparing(s) {
+                fail conflict("Return to live playback before opening the editor")
             }
-            if !host.editor(mut e.worker, parent) { fail editor_error(mut e, mut s) }
-            s.status = "Editor open · stop and hide before capturing changes for playback"
+            request.op = .Show; request.parent = parent
         }
-        .Hide => {
-            editor_hide(mut e, mut s)?
-            s.status = "Editor hidden · plugin session retained"
-        }
+        .Hide => request.op = .Hide
         .Stop => {
             stop(mut s)
-            editor_hide(mut e, mut s)?
-            if !e.stopped && !host.stop(mut e.worker) { fail editor_error(mut e, mut s) }
-            e.stopped = true
-            s.status = "Stopped · capture now or reopen the editor"
+            if e.descriptor.is_none() { editor_close(mut e); s.status = "Plugin load cancelled"; return }
         }
         .Capture => {
             if s.requested || s.playing || updating(s) || e.worker.visible || !e.stopped {
                 fail conflict("Stop playback and hide the editor before capturing")
             }
             require_open(s, s.devices[index].strip, false)?
-            let .Some(info) = e.descriptor else { fail conflict("No plugin descriptor") }
-            if !host.capture(mut e.worker) { fail editor_error(mut e, mut s) }
-            if e.worker.state.is_empty() {
-                e.uncertain = true
-                fail conflict("Plugin returned no restorable state · previous capture retained")
-            }
-            let snapshot = plugin_capture(e.format, info.id, std.mem.take(mut e.worker.state))
-            s.plugin_preview.captures.insert(e.path.clone(), move snapshot)
-            e.uncertain = false
-            plugin_listen(mut s, index, true)
-            s.status = "Session capture only · Space auditions it · write a preset to keep it"
+            request.op = .Capture
         }
     }
+    e.busy = true
+    e.pending = .Some(move request)
+    s.status = "Waiting for the plugin host"
+}
+
+priv fn editor_accept(mut e: PluginEditor, mut s: Desk, move reply: EditorResult) -> bool
+        needs { host.Worker, output.Linux, patch.Jit } fails { Error } {
+    if reply.serial != e.serial || !e.active { return false }
+    if e.revision != s.revision || !is_plugin(s, e.index) || s.devices[e.index].path != e.path {
+        editor_close(mut e)
+        return false
+    }
+    if reply.failed { editor_lost(mut e, mut s, move reply.error); return true }
+    let changed = e.worker != reply.worker || e.stopped != reply.stopped
+    e.worker = reply.worker; e.stopped = reply.stopped
+    if !(reply.op is .Preview | .Status) { e.busy = e.pending.is_some() }
+    if !reply.error.is_empty() {
+        if reply.op == .Capture { e.uncertain = true }
+        if reply.op == .Preview { e.preview_error = reply.error.clone() }
+        s.status = move reply.error
+        return true
+    }
+    if reply.descriptor.is_some() { e.descriptor = reply.descriptor.take() }
+    match reply.op {
+        .Load => {
+            if s.plugin_preview.path == e.path { plugin_listen(mut s, e.index, false) }
+            s.status = "Loaded score state in isolated host · editor closed"
+        }
+        .Restore => {
+            plugin_listen(mut s, e.index, true)
+            s.status = "Restored capture · Space auditions it · editor closed"
+        }
+        .Show => {
+            s.recorder.mode = .Live
+            e.shown = true
+            s.status = "Editor open · changes update the live mix · Capture is separate"
+        }
+        .Hide => s.status = "Editor hidden · plugin session retained"
+        .Stop => s.status = "Stopped · capture now or reopen the editor"
+        .Capture => {
+            let .Some(snapshot) = reply.snapshot.take() else { fail conflict("No session state returned") }
+            s.plugin_preview.captures.insert(e.path.clone(), move snapshot)
+            e.uncertain = false; e.preview_error = ""
+            plugin_listen(mut s, e.index, true)
+            s.status = "Session capture only · Space auditions it · write a preset to keep it"
+        }
+        .Preview => {
+            let .Some(snapshot) = reply.snapshot.take() else { return changed }
+            require_open(s, s.devices[e.index].strip, false)?
+            e.preview_error = ""
+            plugin_edit(mut s, e.path, move snapshot)?
+        }
+        .Status | .Close => return changed
+    }
+    true
+}
+
+// One request in flight and one queued user action. During a replacement,
+// coalesce gestures in the child rather than repeatedly cancelling the mix.
+pub fn editor_poll(mut e: PluginEditor, mut s: Desk, inbox: std.sync.Channel<EditorRequest>, outbox: std.sync.Channel<EditorResult>)
+        -> bool needs { host.Worker, output.Linux, patch.Jit } {
+    let changed = false
+    if e.waiting {
+        let .Ok(reply) = outbox.try_recv() else { return false }
+        e.waiting = false
+        changed = try { editor_accept(mut e, mut s, move reply)? } catch { err => { s.status = err.message.clone(); true } }
+    }
+    let request = match e.pending.take() {
+        .Some(next) => move next
+        .None => {
+            if !e.active { return changed }
+            let hold = !e.shown || e.stopped || (updating(s) && s.plugin_preview.editing.is_some())
+            EditorRequest { serial: e.serial, op: if hold { .Status } else { .Preview } }
+        }
+    }
+    if inbox.try_send(move request) is .Err(_) {
+        editor_lost(mut e, mut s, "Plugin controller unavailable")
+        return true
+    }
+    e.waiting = true
+    changed
 }

@@ -37,6 +37,8 @@ priv struct EngineReport {
     master_peak: f64 = 0.0
     strip_peak: f64 = 0.0
     noodle_peak: f64 = 0.0
+    chord_peak: f64 = 0.0
+    survivor_peak: f64 = 0.0
     sink_peak: f64 = 0.0
     paced_frames: u64 = 0
     pad_frames: u64 = 0
@@ -88,7 +90,7 @@ priv fn engine_summary(r: EngineReport) -> Reply {
         return Reply { text, json: std.json.encode(r), exit: 4 }
     }
     let text = "desk check-engine ok: piece=`${r.piece}` profile=${r.profile} frames=${r.frames} rate=${r.rate} period=${r.period} periods=${r.periods} paced_frames=${r.paced_frames} pad_frames=${r.pad_frames} replayed_frames=${r.replayed_frames}"
-    text.push("\nmaster_peak=${r.master_peak} strip_peak=${r.strip_peak} sink_peak=${r.sink_peak} noodle_peak=${r.noodle_peak} loop_wrap=${r.loop_wraps > 0} loop_wraps=${r.loop_wraps} seeks=${r.seeks} mix_changes=${r.mix_changes} paused_periods=${r.paused_periods} recovery_ns=${r.recovery_ns}")
+    text.push("\nmaster_peak=${r.master_peak} strip_peak=${r.strip_peak} sink_peak=${r.sink_peak} noodle_peak=${r.noodle_peak} chord_peak=${r.chord_peak} survivor_peak=${r.survivor_peak} loop_wrap=${r.loop_wraps > 0} loop_wraps=${r.loop_wraps} seeks=${r.seeks} mix_changes=${r.mix_changes} paused_periods=${r.paused_periods} recovery_ns=${r.recovery_ns}")
     text.push("\nblocks=${r.blocks} mean_ns=${r.mean_ns} p50_ns=${r.p50_ns} p95_ns=${r.p95_ns} p99_ns=${r.p99_ns} max_ns=${r.max_ns} overruns=${r.overruns} blocks_with_node_sum_over_budget=${r.blocks_with_node_sum_over_budget}")
     text.push("\ncpu_ns=${r.cpu_ns} peak_ns=${r.peak_ns} sink_underruns=${r.sink_underruns} missing_frames=${r.missing_frames} live_checkpoints_held=${r.live_checkpoints_held} live_checkpoints_skipped=${r.live_checkpoints_skipped} warm_s=${r.warm_ns.to_f64() / 1000000000.0} cached_blocks=${r.cached_blocks} pcm_blake3=${r.pcm_blake3}")
     if !r.reference_blake3.is_empty() { text.push(" reference_blake3=${r.reference_blake3}") }

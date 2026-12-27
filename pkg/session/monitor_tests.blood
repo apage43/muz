@@ -64,3 +64,203 @@ track lost = line -> sampler.sfz("absent.sfz") -> master
         assert (try sound.key(p.music, p.rig, 2, 0, 60, 110, 4800, 960, [])).is_err()
     }
 }
+
+test "held patch ages past a second and releases from the heard state through the selected live bus" {
+    provide { std.sys.Host, Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-monitor-hold")?
+        defer dir.close_quiet()
+        let path = dir.join("held.mz")?
+        let source = r#"piece held
+form a:2
+patch growing() : Instrument {
+  node amp = env.adsr(0ms, 1ms, 100%, 120ms)
+  out stereo(note.velocity * amp, note.age * 1Hz * amp)
+}
+track other = note(G5, 4beats) -> synth.studio() -> master @ 0dB
+track solo = note(C4, 2beats) -> growing() -> group @ 0dB
+bus group = [fx.gain(-6dB)] -> master
+"#
+        std.sys.write_text(path, source)?
+        let p = from_snapshot(book.load(path)?, 0, .None)?
+        let edits: Vec<sound.Change> = [sound.Change { path: "group.gain_db", value: -6.0 }]
+        let opts = sound.Options { changes: edits.clone() }
+        let held = 113u64
+        let expected = sound.key(p.music, p.rig, 1, 913, 64, 71, held * 480, 15 * 480, edits)?
+        let e = sound.monitor_key(p.music, p.rig, 1, 913, 64, 71, 1, move opts)?
+        defer sound.close(mut e)
+        let block = [0f32; 960]
+        for i in 0..held + 15 {
+            if i == held { sound.monitor_lift(mut e, p.rig, 1) }
+            sound.monitor_period(p.music, p.rig, mut e, mut block)?
+            for j in 0..block.len() { assert block[j] == expected[i * 960 + j] }
+            if i == held - 1 {
+                // Includes both the written insert and live bus fader. The
+                // independent right channel exposes a looping or reset age.
+                assert block[0] > 0.13 && block[0] < 0.15
+                assert block[1] > 0.27 && block[1] < 0.30
+            }
+            if i == held { assert block[1] > 0.27 && block[959] < block[1] }
+            if i == held + 14 { for sample in block { assert sample == 0.0 } }
+        }
+    }
+}
+
+test "live keys share a nonlinear return, delayed history and one final tail" {
+    provide { std.sys.Host, Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-monitor-bus")?
+        defer dir.close_quiet()
+        let path = dir.join("chord.mz")?
+        std.sys.write_text(path, r#"piece chord
+form a:1
+patch strike() { out stereo(note.velocity * 0.25) }
+patch memory() : Fx {
+  node echo = delay.read(13ms, max_s = 30ms)
+  delay.write(echo, audio.in_l, feedback = 0, damping = 0)
+  out stereo(audio.in_l * audio.in_l, echo)
+}
+track solo = note(C4) -> strike() -> group @ 0dB
+bus group = [memory()] -> master
+"#)?
+        let p = from_snapshot(book.load(path)?, 0, .None)?
+        let e = sound.monitor_key(p.music, p.rig, 0, 913, 60, 127, 19, sound.Options {})?
+        defer sound.close(mut e)
+        let block = [0f32; 960]
+        let a = 0.25f32
+        let b = a * 64.0 / 127.0
+        sound.monitor_period(p.music, p.rig, mut e, mut block)?
+        assert block[0] == a * a && block[959] == 0.0
+        sound.monitor_press(p.music, p.rig, mut e, 64, 64, 7)?
+        sound.monitor_period(p.music, p.rig, mut e, mut block)?
+        // The return squares the sum, not each voice independently.
+        assert (block[0] - (a + b) * (a + b)).abs() < 0.000001
+        assert (block[959] - a).abs() < 0.000001
+        sound.monitor_lift(mut e, p.rig, 19)
+        sound.monitor_period(p.music, p.rig, mut e, mut block)?
+        assert (block[0] - b * b).abs() < 0.000001
+        assert (block[959] - (a + b)).abs() < 0.000001
+        sound.monitor_lift(mut e, p.rig, 7)
+        sound.monitor_period(p.music, p.rig, mut e, mut block)?
+        assert block[0] == 0.0 && (block[959] - b).abs() < 0.000001
+        // Resume while the previous chord is still in the delay line.
+        sound.monitor_press(p.music, p.rig, mut e, 60, 127, 20)?
+        sound.monitor_period(p.music, p.rig, mut e, mut block)?
+        assert block[0] == a * a && (block[1] - b).abs() < 0.000001
+        sound.monitor_lift(mut e, p.rig, 20)
+        for i in 0..60 {
+            if e.done { break }
+            sound.monitor_period(p.music, p.rig, mut e, mut block)?
+        }
+        assert e.done && block[959] == 0.0
+        let resumed = e.at
+        sound.monitor_press(p.music, p.rig, mut e, 67, 127, 21)?
+        sound.monitor_period(p.music, p.rig, mut e, mut block)?
+        assert !e.done && e.at == resumed + 480 && block[0] == a * a
+    }
+}
+
+test "live mono restores the last held key across same-pitch strikes and recycled slots" {
+    provide { std.sys.Host, Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-monitor-mono")?
+        defer dir.close_quiet()
+        let path = dir.join("mono.mz")?
+        std.sys.write_text(path, r#"piece foreground
+form a:1
+part line in a : Mono { score { | c4:w | } }
+patch key() { out stereo(note.velocity) }
+track solo = line -> key() -> master @ 0dB
+"#)?
+        let p = from_snapshot(book.load(path)?, 0, .None)?
+        let e = sound.monitor_key(p.music, p.rig, 0, 0, 60, 32, 999, sound.Options {})?
+        defer sound.close(mut e)
+        let block = [0f32; 960]
+        sound.monitor_period(p.music, p.rig, mut e, mut block)?
+        let background = 32.0f32 / 127.0
+        assert block[0] == background
+        for i in 1..113 {
+            sound.monitor_press(p.music, p.rig, mut e, 60, 100, i)?
+            sound.monitor_lift(mut e, p.rig, i - 1)
+            sound.monitor_period(p.music, p.rig, mut e, mut block)?
+            assert block[0] == 100.0f32 / 127.0
+            sound.monitor_lift(mut e, p.rig, i)
+            sound.monitor_period(p.music, p.rig, mut e, mut block)?
+            assert block[0] == background && !e.done
+        }
+        sound.monitor_lift(mut e, p.rig, 999)
+        sound.monitor_period(p.music, p.rig, mut e, mut block)?
+        assert block[0] == 0.0
+    }
+}
+
+test "a full live chord steals by press age and ignores stale lifts after reuse" {
+    provide { std.sys.Host, Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-monitor-steal")?
+        defer dir.close_quiet()
+        let path = dir.join("poly.mz")?
+        std.sys.write_text(path, r#"piece polyphony
+form a:1
+patch key() { out stereo(note.gate * 0.03125) }
+track solo = note(C4) -> key() -> master @ 0dB
+"#)?
+        let p = from_snapshot(book.load(path)?, 0, .None)?
+        let e = sound.monitor_key(p.music, p.rig, 0, 0, 60, 127, 99, sound.Options {})?
+        defer sound.close(mut e)
+        let block = [0f32; 960]
+        for id in 1..16 { sound.monitor_press(p.music, p.rig, mut e, 60, 127, id)? }
+        sound.monitor_period(p.music, p.rig, mut e, mut block)?
+        assert block[0] == 0.5
+        sound.monitor_press(p.music, p.rig, mut e, 60, 127, 16)?
+        sound.monitor_lift(mut e, p.rig, 99)
+        sound.monitor_period(p.music, p.rig, mut e, mut block)?
+        assert block[0] == 0.5
+        // Reuse a just-lifted slot before its note-off reaches the player.
+        sound.monitor_lift(mut e, p.rig, 9)
+        sound.monitor_press(p.music, p.rig, mut e, 60, 127, 17)?
+        sound.monitor_period(p.music, p.rig, mut e, mut block)?
+        assert block[0] == 0.5
+        for id in 1..17 { sound.monitor_lift(mut e, p.rig, id) }
+        sound.monitor_period(p.music, p.rig, mut e, mut block)?
+        assert block[0] == 0.03125
+        sound.monitor_lift(mut e, p.rig, 17)
+        sound.monitor_period(p.music, p.rig, mut e, mut block)?
+        assert block[0] == 0.0
+    }
+}
+
+test "a later hit reaches its own compact or split pad and chokes the first" {
+    provide { std.sys.Host, Rendering, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-monitor-pads")?
+        defer dir.close_quiet()
+        let path = dir.join("pads.mz")?
+        std.sys.write_text(path, r#"piece pads
+form a:1
+patch low() { out stereo(note.gate * 0.25, 0) }
+patch high() { out stereo(0, note.gate * 0.25) }
+part line in a : Poly { score { | c4:w | } }
+track compact = line -> kit({
+  tap: {source: low(), midi_note: 60, choke_group: 1},
+  snap: {source: high(), midi_note: 61, choke_group: 1}
+}) -> master @ 0dB
+track split = line -> kit({
+  tap: {source: low(), midi_note: 60, choke_group: 1, fx: [fx.gain(-6dB)]},
+  snap: {source: high(), midi_note: 61, choke_group: 1}
+}) -> master @ 0dB
+"#)?
+        let p = from_snapshot(book.load(path)?, 0, .None)?
+        for track in 0..2 {
+            let e = sound.monitor_key(p.music, p.rig, track, 0, 60, 127, 1, sound.Options {})?
+            defer sound.close(mut e)
+            let block = [0f32; 960]
+            sound.monitor_period(p.music, p.rig, mut e, mut block)?
+            assert block[958] > 0.0 && block[959] == 0.0
+            sound.monitor_press(p.music, p.rig, mut e, 61, 127, 2)?
+            sound.monitor_period(p.music, p.rig, mut e, mut block)?
+            assert block[958] == 0.0 && block[959] > 0.0
+            sound.monitor_lift(mut e, p.rig, 1)
+            sound.monitor_period(p.music, p.rig, mut e, mut block)?
+            assert block[958] == 0.0 && block[959] > 0.0
+            sound.monitor_lift(mut e, p.rig, 2)
+            sound.monitor_period(p.music, p.rig, mut e, mut block)?
+            assert block[958] == 0.0 && block[959] == 0.0
+        }
+    }
+}

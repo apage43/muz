@@ -48,3 +48,108 @@ test "coverage checks implicit studio tracks without routing otherwise unplayed 
         assert !explicit.checks.warnings.any({ w => w.code is "W0351" | "W0352" })
     }
 }
+
+test "rendered coverage names the failed switch and only the unanswered attacks in the requested passage" {
+    provide { std.sys.Host, waves.Codec, Rendering } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-played-coverage")?
+        defer dir.close_quiet()
+        let path = dir.join("switch.mz")?
+        let tone = Audio { pcm: Vec.filled<f32>(256, 0.25), start: 0, end: 128, peak: 0.25, rms: 0.25 }
+        std.sys.Fs.write(dir.join("tone.wav")?, wav(tone).into_vec())?
+        std.sys.write_text(dir.join("keys.sfz")?, r#"<global> sw_lokey=24 sw_hikey=29 sw_default=24
+<group> sw_last=25
+<region> sample=tone.wav lokey=48 hikey=84 pitch_keycenter=60
+<group> sw_last=24
+<region> sample=tone.wav lokey=48 hikey=84 pitch_keycenter=60
+"#)?
+        std.sys.write_text(path, r#"piece switches
+meter 4/4
+tempo 120bpm
+form a:1
+tail 0s
+let phrase = score { | c4:q c4:q r:h | }
+part bad in a : Poly = phrase.map_notes(fn(n) => {ks: 27})
+part low in a : Poly = score { | c2:q c4:q r:h | }
+part good in a : Poly = phrase.map_notes(fn(n) => {ks: 25})
+track wrong = bad -> sampler.sfz("keys.sfz") -> master
+track gap = low -> sampler.sfz("keys.sfz") -> master
+track valid = good -> sampler.sfz("keys.sfz") -> master
+"#)?
+        let p = from_snapshot(book.load(path)?, 0, .None)?
+        assert p.checks.warnings.any({ w => w.code == "W0353" && w.message.contains("MIDI 36") })
+        let opts = sound.Options { end: 24576 }
+        let audio = collect(p, opts.clone(), [])?
+        let proof = evidence(p, audio, "", "", "")
+        assert !proof.warnings.any({ w => w.starts_with("W0353") })
+        let misses = proof.warnings.filter { w => w.starts_with("W0369") }
+        assert misses.len() == 2
+        assert misses[0].contains("wrong.instrument") && misses[0].contains("2 notes")
+        assert misses[0].contains("MIDI 60 is mapped") && misses[0].contains("keyswitch 27") && misses[0].contains("are 24, 25")
+        assert misses[1].contains("gap.instrument") && misses[1].contains("1 note") && misses[1].contains("MIDI 36")
+        assert !misses[1].contains("keyswitch")
+
+        let key = digest("played-coverage")
+        let slot = cache_open(dir.path(), key.clone(), opts, true)
+        let signal: Vec<sound.Signal> = [sound.Signal { id: "master", pcm: std.mem.take(mut audio.pcm) }]
+        slot.unanswered = std.mem.take(mut audio.unanswered)
+        let _ = cache_block(mut slot, mut signal)
+        cache_finish(mut slot, audio.end, audio.latency)
+        assert slot.proof.stored
+        cache_close(move slot)
+        opts.first = 24000
+        let replay = cache_open(dir.path(), key, opts, false)
+        defer cache_close(move replay)
+        assert replay.hit
+        let warm: Vec<str> = []
+        performance_warnings(mut warm, p, replay.unanswered, opts.first, opts.end)
+        let cold = collect(p, opts.clone(), [])?
+        let fresh = evidence(p, cold, "", "", "")
+        assert warm == fresh.warnings
+        let one = warm.filter { w => w.starts_with("W0369") }
+        assert one.len() == 1 && one[0].contains("1 note") && one[0].contains("keyswitch 27")
+        opts.only = ["valid"]
+        let solo = collect(p, move opts, [])?
+        assert solo.unanswered.is_empty() && solo.peak > 0.0
+    }
+}
+
+test "a captured sampler stem carries its own misses, not the adjacent compact kit's" {
+    provide { std.sys.Host, waves.Codec, Rendering } {
+        let dir = std.r#test.TempDir.with_prefix("bmz-stem-coverage")?
+        defer dir.close_quiet()
+        let path = dir.join("gaps.mz")?
+        let tone = Audio { pcm: Vec.filled<f32>(64, 0.25), start: 0, end: 32, peak: 0.25, rms: 0.25 }
+        std.sys.Fs.write(dir.join("tone.wav")?, wav(tone).into_vec())?
+        std.sys.write_text(path, r#"piece gaps
+form a:1
+tail 0s
+part line = note(C4)
+track narrow = line -> sampler.zones([{path: "tone.wav", root: "D4", key: "D4"}]) -> master
+track pads = line -> kit({kick: {path: "tone.wav", midi_note: 36}}) -> master
+"#)?
+        let p = from_snapshot(book.load(path)?, 0, .None)?
+        let opts = sound.Options { end: 512 }
+        let engine = take_engine(p, opts.clone(), [])?
+        defer sound.close(mut engine)
+        let .Some(index) = sound.route(p.rig, "narrow") else { assert false; return }
+        let tap = sound.Options { pre: true, outputs: ["narrow"] }
+        let capture = StemCapture { index, decision: 0, last: 0, scope: stem_selected(p, tap, [])? }
+        while !engine.done {
+            let n = sound.step(p.music, p.rig, mut engine, [])?
+            sound.cache_tap(engine, index, n, mut capture.pcm)
+        }
+        let reports = sound.take_unanswered(mut engine)
+        let warnings: Vec<str> = []
+        performance_warnings(mut warnings, p, reports, 0, opts.end)
+        assert warnings.any({ w => w.starts_with("W0369") && w.contains("pads.instrument") && w.contains("MIDI 60") })
+        let row = StemDecision { path: "narrow", kind: "native_stem", status: "miss", key: digest("narrow") }
+        stem_publish(dir.path(), mut row, capture, engine, p, reports)
+        assert row.stored
+        let replay = StemWork { root: dir.path().clone(), end: opts.end }
+        assert stem_lookup(mut replay, mut row, opts.rate, opts.block, false)
+        let warm: Vec<str> = []
+        performance_warnings(mut warm, p, replay.unanswered, 0, opts.end)
+        let misses = warm.filter { w => w.starts_with("W0369") }
+        assert misses.len() == 1 && misses[0].contains("narrow.instrument") && misses[0].contains("MIDI 60")
+    }
+}

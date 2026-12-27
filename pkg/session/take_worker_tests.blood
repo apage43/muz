@@ -32,7 +32,7 @@ track quiet = line -> synth.studio() -> master
         defer sound.close(mut engine)
         let w = TakeWork {}
         while !engine.done { take_step(p, cuts, mut w, mut engine)? }
-        let result = take_result(w, mut engine, job.mix)?
+        let result = take_result(w, mut engine, job.mix, p)?
         assert reference.peak > 0.0 && w.samples == reference.pcm
         let packed = std.bytes.Bytes.new()
         take_pack(mut packed, reference.pcm)

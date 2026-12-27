@@ -87,8 +87,58 @@ priv struct Receipt {
     warnings: Vec<str> = []
 }
 
+priv fn midi_names(keys: [bool]) -> str {
+    let text = ""
+    for i in 0..keys.len() {
+        if !keys[i] { continue }
+        if !text.is_empty() { text.push(", ") }
+        text.push("$i")
+    }
+    text
+}
+
+// The static profile is an upper bound. A render instead reports attacks
+// that selected no voice, once per device, excluding pre-roll and drain.
+// Use plan order so live execution, bus cuts and checkpoint hits agree.
+priv fn performance_warnings(mut warnings: Vec<str>, p: Project, reports: [sound.Unanswered], first: u64, end: u64) {
+    for w in p.checks.warnings {
+        if w.code != "W0353" { warnings.push("${w.code}: ${w.message}") }
+    }
+    if reports.is_empty() { return }
+    for d in p.rig.devices {
+        if d.definition || !d.instrument { continue }
+        let .Some(i) = reports.find_index({ row => row.path == d.path }) else { continue }
+        let keys = [false; 128]
+        let mapped = [false; 128]
+        let switches = [false; 128]
+        let count = 0u64
+        let mapped_count = 0u64
+        let switch_count = 0u64
+        for n in reports[i].notes {
+            if n.frame < first || n.frame >= end { continue }
+            count += 1
+            keys[n.key] = true
+            if n.switch < 0 { continue }
+            if !mapped[n.key] { mapped[n.key] = true; mapped_count += 1 }
+            let k = n.switch.to_u64()
+            if !switches[k] { switches[k] = true; switch_count += 1 }
+        }
+        if count == 0 { continue }
+        let phrase = if count == 1 { "1 note, so it is" } else { "$count notes, so they are" }
+        let message = "W0369: `${d.path}` has no sample for $phrase silent (MIDI ${midi_names(keys)})"
+        if switch_count > 0 && d.bank is .Some(bank) {
+            let verb = if mapped_count == 1 { "is" } else { "are" }
+            let noun = if switch_count == 1 { "keyswitch" } else { "keyswitches" }
+            let select = if switch_count == 1 { "selects" } else { "select" }
+            message.push(": MIDI ${midi_names(mapped)} $verb mapped, but struck after $noun ${midi_names(switches)}, which $select no articulation (the program's keyswitches are ${midi_names(bank.program.switch_keys)})")
+        }
+        warnings.push(move message)
+    }
+}
+
 priv fn export_receipt(p: Project, req: Request, base: str, name: str, start: u64, end: u64, latency: u64,
-        move files: Vec<ExportFile>, move profiles: Vec<sound.Profile>, move cache: CacheProof, shape: CacheShape) -> Receipt needs { dsp.Math } {
+        move files: Vec<ExportFile>, move profiles: Vec<sound.Profile>, move cache: CacheProof, shape: CacheShape,
+        unanswered: [sound.Unanswered]) -> Receipt needs { dsp.Math } {
     let origin = if req.preview { sound.preview_origin(start, req.rate) } else { 0u64 }
     let exactness = exact_or_preview(req.preview, origin, cache.from_checkpoint)
     let master = req.job is .Render
@@ -153,7 +203,7 @@ priv fn export_receipt(p: Project, req: Request, base: str, name: str, start: u6
         }
         for warning in d.warnings { proof.warnings.push("${d.path}: $warning") }
     }
-    for w in p.checks.warnings { proof.warnings.push("${w.code}: ${w.message}") }
+    performance_warnings(mut proof.warnings, p, unanswered, start, end)
     if proof.repeatability == "opaque_execution" {
         proof.warnings.push("Opaque processor ran from the start; another performance may differ even with the same declared inputs")
     } else if proof.repeatability == "captured_stem" {

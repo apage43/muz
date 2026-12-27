@@ -86,10 +86,26 @@ priv fn engine_pause(mut player: output.Player, span: EngineLoop, mut r: EngineR
 
 priv fn engine_gesture(mut s: Desk, frozen: output.Status, pitch: u64, mut r: EngineReport)
         needs { output.Linux, Rendering } fails { Error } {
+    let queue = monitor_queue()
+    defer monitor_release(move queue)
+    let port = monitor_port(queue)
+    scope(max_concurrency = 2) {
+        let producer = fork { monitor_worker(port) }
+        defer std.tasks.Task.join_ok(move producer)
+        defer monitor_shutdown(queue)
+        engine_key(mut s, frozen, pitch, mut r, queue)?
+    }
+}
+
+priv fn engine_key(mut s: Desk, frozen: output.Status, pitch: u64, mut r: EngineReport, queue: MonitorQueue)
+        needs { output.Linux, Rendering } fails { Error } {
+    let routes = monitor_routes()
+    defer monitor_retire(move routes)
     perform_key(mut s, pitch, 110, false, false)
     if !s.status.is_empty() { fail engine_problem(s.status) }
     let until = std.perf.now_ns() + ENGINE_TIMEOUT
     let heard = loop {
+        if monitor_pump(mut s, queue, mut routes) { fail engine_problem(s.status) }
         let st = engine_wait(mut s.player, r, until)?
         if !st.paused || st.playing || st.consumed != frozen.consumed || st.frame != frozen.frame {
             fail engine_problem("paused key advanced the song")
@@ -97,13 +113,29 @@ priv fn engine_gesture(mut s: Desk, frozen: output.Status, pitch: u64, mut r: En
         let peak = st.left.max(st.right)
         if peak > 0.0 { r.noodle_peak = peak.to_f64(); break st.periods }
     }
-    perform_key(mut s, pitch, 0, false, false)
+    // A second owner can press the same pitch. Observe both the overlapping
+    // return and the survivor after the keyboard releases its own strike.
+    perform_key(mut s, pitch, 64, true, false)
+    let until_release = std.perf.now_ns() + ENGINE_TIMEOUT
+    for i in 1..3 {
+        loop {
+            if monitor_pump(mut s, queue, mut routes) { fail engine_problem(s.status) }
+            let st = engine_wait(mut s.player, r, until_release)?
+            if !st.paused || st.playing || st.consumed != frozen.consumed || st.frame != frozen.frame {
+                fail engine_problem("chord advanced the song")
+            }
+            let peak = st.left.max(st.right).to_f64()
+            if i == 1 { r.chord_peak = peak.max(r.chord_peak) } else { r.survivor_peak = peak }
+            if st.periods >= heard + 12 * i { break }
+        }
+        perform_key(mut s, pitch, 0, i == 2, false)
+    }
     let sent = output.panic(mut s.player)
     engine_send(mut s.player, sent)?
     loop {
-        let st = engine_wait(mut s.player, r, until)?
+        let st = engine_wait(mut s.player, r, until_release)?
         if st.consumed != frozen.consumed { fail engine_problem("key release advanced the song") }
-        if st.periods >= heard + 3 && st.left == 0.0 && st.right == 0.0 { break }
+        if st.periods >= heard + 27 && st.left == 0.0 && st.right == 0.0 { break }
     }
 }
 

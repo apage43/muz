@@ -16,6 +16,7 @@ priv struct Audio {
     rms: f64
     meters: Vec<Vec<f32>> = []
     profiles: Vec<sound.Profile> = []
+    unanswered: Vec<sound.Unanswered> = []
     latency: u64 = 0
 }
 
@@ -66,7 +67,9 @@ priv struct Collection {
 }
 
 priv fn collect_begin(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> Collection needs { Rendering } fails { Error } {
+    let reporting = !opts.live
     let engine: sound.Engine = try { sound.begin(p.music, p.rig, move opts, cuts)? } catch { e => fail export_error(p, e) }
+    if reporting { sound.report_unanswered(mut engine, p.music, p.rig) }
     collect_engine(move engine)?
 }
 
@@ -96,8 +99,9 @@ priv fn collect_block(mut work: Collection, p: Project, cuts: [sound.Cut]) needs
 priv fn collect_finish(mut work: Collection) -> Audio fails { Error } {
     if work.pcm.len() != 2 * (work.engine.end - work.engine.first) { fail conflict("Incomplete audio passage") }
     let rms = (work.levels.energy / work.pcm.len().to_f64()).sqrt()
+    let unanswered = sound.take_unanswered(mut work.engine)
     Audio { pcm: std.mem.take(mut work.pcm), start: work.engine.first, end: work.engine.end,
-        peak: work.levels.peak, rms, meters: std.mem.take(mut work.meters),
+        peak: work.levels.peak, rms, meters: std.mem.take(mut work.meters), unanswered,
         profiles: std.mem.take(mut work.engine.profiles), latency: work.engine.latency }
 }
 
@@ -106,12 +110,6 @@ priv fn collect(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> Audi
     defer sound.close(mut work.engine)
     while !work.engine.done { collect_block(mut work, p, cuts)? }
     collect_finish(mut work)?
-}
-
-priv fn trim(mut audio: Audio, target: f64) {
-    if audio.rms <= target || target <= 0.0 { return }
-    let scale = (target / audio.rms).to_f32()
-    for sample in mut audio.pcm { sample *= scale }
 }
 
 // IEEE float WAVE. Preserve the untrimmed samples exactly, including values
@@ -154,7 +152,7 @@ priv fn evidence(p: Project, audio: Audio, name: str, base: str, id: str) -> Rec
         _ => { assert false; Vec.new<bool>() }
     }
     let shape = cache_shape(p, opts, move active)
-    export_receipt(p, req, base, name, audio.start, audio.end, audio.latency, [file], [], CacheProof {}, shape)
+    export_receipt(p, req, base, name, audio.start, audio.end, audio.latency, [file], [], CacheProof {}, shape, audio.unanswered)
 }
 
 priv fn cache_evidence(proof: Receipt) -> bool {

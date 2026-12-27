@@ -93,16 +93,37 @@ track one = line -> synth.studio(waveform = "sine") -> master
 
 test "recording prompt counts distinct live dropouts in a rolling five-second window" {
     let r = Recorder {}
-    take_gaps(mut r, 256, true, 1)
-    take_gaps(mut r, 512, true, 4000000000)
-    take_gaps(mut r, 768, true, 5100000000)
+    let t = output.Status { sink_missing: .Some(256), underruns: 1 }
+    take_gaps(mut r, t, true, 1)
+    t.underruns = 2
+    take_gaps(mut r, t, true, 4000000000)
+    t.underruns = 3
+    take_gaps(mut r, t, true, 5100000000)
     assert !r.dropout
-    take_gaps(mut r, 1024, true, 6000000000)
+    t.underruns = 4
+    take_gaps(mut r, t, true, 6000000000)
     assert r.dropout
     take_dismiss(mut r)
-    take_gaps(mut r, 1280, true, 6200000000)
-    take_gaps(mut r, 1536, false, 6400000000)
-    take_gaps(mut r, 1792, true, 6600000000)
+    t.underruns = 5
+    take_gaps(mut r, t, true, 6200000000)
+    t.underruns = 6
+    take_gaps(mut r, t, false, 6400000000)
+    t.underruns = 7
+    take_gaps(mut r, t, true, 6600000000)
+    assert !r.dropout
+    t.underruns = 9
+    take_gaps(mut r, t, true, 6900000000)
+    assert r.dropout
+}
+
+test "producer refill silence never counts as a live sink dropout" {
+    let r = Recorder {}
+    let t = output.Status {}
+    for i in 1..7 {
+        if i == 4 { t.sink_missing = .Some(0) }
+        t.starved += 480; t.missing = t.starved
+        take_gaps(mut r, t, true, i * 10000000)
+    }
     assert !r.dropout
 }
 

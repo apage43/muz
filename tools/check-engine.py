@@ -285,12 +285,12 @@ def main(root):
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4)
     assert result.returncode == 2 and 'BMZ_SEEK_AT' in result.stdout + result.stderr, result
     assert source.read_text() == SCORE
-    # No explicit tail: the graph discovers silence right at the form,
-    # beyond the initial lead and exactly on a page boundary.
+    # Silence inside the form never spends the half-second release hold.
+    # The final frame still lands exactly on a page boundary.
     source.write_text(SCORE.replace('answer:1', 'answer:7').replace('tail 0.031s\n', ''))
-    play(root, env, 480, end=96_000, silence=6_000)
+    play(root, env, 480, end=96_000, tail=24_000, silence=6_000)
     source.write_text(SILENT_RETURN)
-    play(root, env, 512, end=24_000)
+    play(root, env, 512, end=24_000, tail=24_000)
     source.write_text(SEEK_SCORE)
     check(root, env, 'seek', 512, interrupt=True)
     seek = check(root, env, 'seek', 480)

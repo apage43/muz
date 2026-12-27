@@ -86,7 +86,7 @@ priv struct Project {
     source: str
     revision: str
     music: score.Score
-    rig: sound.Plan = sound.Plan {}
+    rig: sound.Plan = sound.empty_plan()
     checks: gate.Report
     engine: str = ""
     members: Option<Vec<str>> = .None

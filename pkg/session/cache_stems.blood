@@ -13,12 +13,14 @@ priv struct StemDecision {
 
 priv struct StemCapture {
     index: u64, decision: u64, last: u64, reserved: bool = false, pcm: Vec<f32> = []
+    scope: Vec<bool>
 }
 
 priv struct StemWork {
     root: str = "", end: u64 = 0, remaining: u64 = STEM_RAM
     cuts: Vec<sound.Cut> = [], captures: Vec<StemCapture> = []
     rows: Vec<StemDecision> = []
+    unanswered: Vec<sound.Unanswered> = []
 }
 
 priv fn stem_store(kind: str) -> str { if kind == "plugin_stem" { "plugin-stems" } else { "native-stems" } }
@@ -82,6 +84,8 @@ priv fn stem_lookup(mut work: StemWork, mut row: StemDecision, rate: u64, block:
     row.latency = c.latency
     row.pcm_sha256 = c.proof.pcm_sha256.clone()
     work.remaining -= row.frames * 8
+    let reports = std.mem.take(mut c.unanswered)
+    for report in move reports { work.unanswered.push(move report) }
     work.cuts.push(sound.Cut { id: row.path.clone(), digest: row.pcm_sha256.clone(), cached: true,
         latency: c.latency, history: c.history, last: c.last, pcm })
     true
@@ -127,7 +131,7 @@ priv fn stem_plan(p: Project, opts: sound.Options, shape: CacheShape, checkpoint
         if stem_lookup(mut work, mut row, opts.rate, opts.block, fresh) {
             active = stem_selected(p, opts, work.cuts)?
         } else if work.end <= work.remaining / 8 && (row.kind == "plugin_stem" || opts.end == 0) {
-            work.captures.push(StemCapture { index: i, decision: work.rows.len(), last: upstream.last })
+            work.captures.push(StemCapture { index: i, decision: work.rows.len(), last: upstream.last, scope: move upstream.active })
         } else if work.end > work.remaining / 8 { row.issue = "stem exceeds in-flight allowance" }
         work.rows.push(move row)
     }
@@ -144,6 +148,7 @@ priv fn stem_begin(p: Project, move opts: sound.Options, mut work: StemWork) -> 
         // block ran, so discard the plan before any mixed-generation audio.
         sound.close(mut trial)
         work.cuts.clear()
+        work.unanswered.clear()
         work.captures.clear()
         for row in mut work.rows {
             row.status = "bypass"
@@ -175,7 +180,8 @@ priv fn stem_block(mut work: StemWork, e: sound.Engine, count: u64) {
     for capture in mut work.captures { sound.cache_tap(e, capture.index, count, mut capture.pcm) }
 }
 
-priv fn stem_publish(root: str, mut row: StemDecision, capture: StemCapture, e: sound.Engine) needs { std.sys.Fs } {
+priv fn stem_publish(root: str, mut row: StemDecision, capture: StemCapture, e: sound.Engine,
+                     p: Project, unanswered: [sound.Unanswered]) needs { std.sys.Fs } {
     let (latency, history) = sound.cache_timing(e, capture.index)
     row.frames = capture.pcm.len() / 2
     row.latency = latency
@@ -186,13 +192,25 @@ priv fn stem_publish(root: str, mut row: StemDecision, capture: StemCapture, e: 
     c.graph_latency = e.latency
     c.history = history
     c.last = capture.last
+    // A bus capture covers its upstream instruments, including any replayed
+    // from other slots, but never an unrelated track in the same render.
+    let notes = ""
+    if !unanswered.is_empty() {
+        let w = std.json.Writer.new()
+        w.begin_array()
+        for report in unanswered {
+            if p.rig.devices.any({ d => !d.definition && d.path == report.path && capture.scope[d.strip] }) { w.value(report) }
+        }
+        w.end_array()
+        notes = w.finish()
+    }
     try {
         for sample in capture.pcm {
             c.buffer.push_u32_le(sample.to_bits())
             if c.buffer.len() == c.chunk { cache_flush(mut c)? }
         }
         c.at = row.frames
-        cache_publish(mut c, latency)?
+        cache_publish(mut c, latency, notes)?
     } catch { err => { row.issue = io_error(err).message; return } }
     row.pcm_sha256 = c.proof.pcm_sha256.clone()
     row.stored = true
