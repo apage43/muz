@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BMZ Desk · One passage, four views</title>
+<style>
+* {box-sizing:border-box}
+:root {--paper:#ecebe4;--ink:#1a2322;--base:#171d1e;--plane:#202829;--raised:#293334;--edge:#384243;--hair:#303a3b;--type:#eff2ea;--dim:#acb9b7;--lime:#d2ef86;--blue:#8bc7db;--reed:#98d5ba;--rose:#e3a9aa;--amber:#f5cb79;--play:#ff875d;--mono:ui-monospace,'Liberation Mono',monospace}
+body {margin:0;background:var(--paper);color:var(--ink);font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main {width:min(1340px,94%);margin:clamp(16px,3.1vh,46px) auto 30px}
+h1,h2,h3,p,figure,dl,dd,pre {margin:0}
+.intro,.caption {display:flex;align-items:center;justify-content:space-between;gap:16px}
+.intro {margin-bottom:18px}.intro h1 {font-size:clamp(19px,2vw,29px);letter-spacing:-.045em;font-weight:620}.intro h1 span {color:#667371;font-weight:450}
+.intro p {text-align:right;color:#4e5d5a;font-size:13px}.intro strong {color:var(--ink)}
+.scroll {overflow:auto;border-radius:8px;box-shadow:0 12px 32px #121e211a,0 1px 2px #19232733}
+.sheet {container-type:inline-size;min-width:900px;background:var(--base);color:var(--type)}
+.studio {font-size:clamp(11.5px,1.19cqw,16px);line-height:1.35}
+.row,.spread,.modes,.track,.readout,.option,.bar {display:flex;align-items:center}.row,.spread,.bar {gap:.83em}.spread {justify-content:space-between}
+.push {margin-left:auto}.dim,dt {color:var(--dim)}.lime {color:var(--lime)}.gold {color:var(--amber)}.spot {color:var(--play)}.cool {color:var(--blue)}
+.mono,code,.num,.time,.count {font-family:var(--mono);font-weight:400}.num {font-size:.92em}.small {font-size:.88em}.micro {font-size:.78em}.cap {text-transform:uppercase;font-size:.72em;letter-spacing:.12em;font-weight:650;color:var(--dim)}
+.top {display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding:0 1.3em;border-bottom:1px solid var(--edge);height:3.65em}
+.mark {display:flex;gap:3px;align-items:center;height:1.5em}.mark b {display:block;width:4px;background:var(--lime);border-radius:1px;height:45%}.mark b:nth-child(2){height:90%}.mark b:nth-child(3){height:65%}.mark b:nth-child(4){height:28%}
+.project {font-weight:600;letter-spacing:-.02em}.project .small {font-weight:400;margin-left:.15em}.modes {gap:.4em;height:100%}
+input[type=radio] {width:1px;height:1px;position:absolute;clip-path:inset(50%);overflow:hidden;white-space:nowrap}
+label {cursor:pointer;display:flex;align-items:center;gap:.55em;align-self:stretch;padding:0 1.23em;font-weight:540;color:var(--dim);border-bottom:.2em solid transparent;border-top:.2em solid transparent}
+label:hover {color:white;background:var(--raised)}label span {font: .79em var(--mono);opacity:.76}
+#arrange:checked~.scroll [for=arrange],#write:checked~.scroll [for=write],#mix:checked~.scroll [for=mix],#review:checked~.scroll [for=review] {color:var(--lime);border-bottom-color:var(--lime)}
+#arrange:focus-visible~.scroll [for=arrange],#write:focus-visible~.scroll [for=write],#mix:focus-visible~.scroll [for=mix],#review:focus-visible~.scroll [for=review] {outline:2px solid var(--type);outline-offset:-5px}
+.plate,.caption,.comparison {display:none}
+#arrange:checked~.scroll .plate.a,#write:checked~.scroll .plate.w,#mix:checked~.scroll .plate.m,#review:checked~.scroll .plate.r {display:grid}
+#arrange:checked~.caption.a,#write:checked~.caption.w,#mix:checked~.caption.m,#review:checked~.caption.r {display:flex}
+#review:checked~.scroll .live {display:none}#review:checked~.scroll .comparison {display:inline}
+main.inspecting #mix:checked~.scroll .plate.m,main.inspecting #mix:checked~.caption.m {display:none}
+main.inspecting #mix:checked~.scroll .plate.p {display:grid}
+main.inspecting #mix:checked~.caption.p {display:flex}
+.output {font-size:.88em;justify-self:end;color:var(--reed)}.output:before {content:'';display:inline-block;width:.5em;height:.5em;margin-right:.55em;background:currentColor;border-radius:50%;vertical-align:.12em}
+.transport {height:4.6em;background:var(--plane);padding:0 1.3em;gap:1.28em}.transport svg {height:1.25em;width:1.25em;display:block}.transport .pause {background:var(--lime);padding:.6em;border-radius:4px;color:var(--base)}.split {width:1px;height:2.2em;background:var(--edge)}
+.time {font-size:1.75em;letter-spacing:-.06em;line-height:1.15}.readout {gap:.77em}.context {font-size:.93em}.context strong {font-weight:580}
+.meter {display:grid;gap:3px;width:8.5em}.meter i {height:5px;background:linear-gradient(to right,var(--reed) 0 76%,var(--amber) 76% 84%,var(--edge) 84%);mask:repeating-linear-gradient(to right,#000 0 5px,transparent 5px 7px)}.meter i+i {background:linear-gradient(to right,var(--reed) 0 72%,var(--edge) 72%)}
+.map {display:grid;grid-template-columns:repeat(6,1fr);gap:2px;margin:.95em 1.3em 1.1em}.map div {position:relative;background:var(--raised);padding:.65em .85em;color:var(--dim);font-size:.87em}.map div:first-child{border-radius:3px 0 0 3px}.map div:last-child{border-radius:0 3px 3px 0}.map .current {background:var(--lime);color:var(--base);font-weight:700}.map .current:after {content:'';position:absolute;bottom:0;left:37.5%;transform:translateX(-50%);border:solid .38em transparent;border-bottom-color:var(--base)}.map span {font: .88em var(--mono);margin-right:.75em;opacity:.85}
+.plate {height:27.6em;border-top:1px solid var(--edge);grid-template-columns:minmax(0,1fr) 22em;grid-template-rows:minmax(0,1fr)}
+.bar {height:3.2em;padding:0 1.2em;border-bottom:1px solid var(--edge)}.bar strong {font-size:.95em}.bar .small {color:var(--dim)}.bar .picked {color:var(--lime)}
+.side {background:var(--plane);padding:1.22em 1.3em;display:flex;flex-direction:column;gap:1em;border-left:1px solid var(--edge)}
+h2 {font-size:1.45em;letter-spacing:-.035em;line-height:1.22;font-weight:580}h3 {font-size:1.02em;font-weight:600}p {line-height:1.48}
+.line {border-top:1px solid var(--edge);padding-top:.95em}.end {margin-top:auto}.detail {display:grid;grid-template-columns:auto 1fr;font-size:.93em;gap:.65em .75em}.detail dd {text-align:right}.detail code {font-size:.91em}
+.tab {background:var(--raised);padding:.34em .72em;border-radius:3px;border:1px solid #495555;display:inline-block;color:var(--type);font-size:.88em;font-weight:550}.primary {background:var(--lime);color:var(--ink);border-color:var(--lime)}
+.lanes {height:100%;display:grid;grid-template-columns:12.8em 1fr;position:relative}.names,.grid {display:grid;grid-template-rows:2.6em repeat(6,1fr)}.names {border-right:1px solid var(--edge)}.track {gap:.8em;padding:0 1.1em;border-bottom:1px solid var(--hair)}.track:last-child,.grid svg:last-child {border:0}.track .count {font-size:.78em;color:var(--dim)}.track b {font-weight:540}.track .gain {margin-left:auto;color:var(--dim);font: .86em var(--mono)}.track.selected {background:#304339;box-shadow:inset .23em 0 var(--lime)}.track.selected b,.track.selected .gain {color:var(--lime)}
+.grid,.names,.roll {min-height:0;min-width:0}.grid svg,.roll svg {min-width:0}
+.grid {position:relative;background:linear-gradient(90deg,var(--edge) 1px,transparent 1px) 0 0 / 25% 100%,linear-gradient(90deg,#ffffff0a 1px,transparent 1px) 0 0 / 6.25% 100%}
+.ticks {display:grid;grid-template-columns:repeat(4,1fr);border-bottom:1px solid var(--edge);align-items:center}.ticks span {font:.84em var(--mono);padding-left:.7em;color:var(--dim)}
+.grid svg {display:block;width:100%;height:100%;min-height:0;border-bottom:1px solid var(--hair);stroke:currentColor;stroke-width:4;fill:none}.grid .selected {color:var(--lime);background:#d2ef8610}.grid svg:nth-of-type(2) {color:var(--reed)}.grid svg:nth-of-type(3),.grid svg:nth-of-type(4){color:var(--blue)}.grid svg:nth-of-type(5){color:var(--rose)}.grid svg:nth-of-type(6){color:var(--amber)}
+.cursor:after {content:'';position:absolute;top:0;bottom:0;width:1.5px;background:var(--play);left:37.5%}.cursor:before {content:'';position:absolute;top:0;left:37.5%;transform:translateX(-45%);border:.39em solid transparent;border-top:.55em solid var(--play)}
+.why {border-left:2px solid var(--lime);padding-left:.85em}.why h3 {margin-bottom:.3em}.why p {color:var(--dim);font-size:.91em}
+.editor,.mixing,.listen {min-width:0}.edit-body {display:grid;grid-template-columns:6em 1fr;height:14.9em;border-bottom:1px solid var(--edge)}.axis {padding:0 .9em;border-right:1px solid var(--edge);display:grid;align-items:center;grid-template-rows:2.6em repeat(3,1fr);text-align:right}
+.roll {position:relative;display:grid;grid-template-rows:2.6em 1fr;background:linear-gradient(90deg,var(--edge) 1px,transparent 1px) 0 0 / 25% 100%,linear-gradient(90deg,#ffffff0b 1px,transparent 1px) 0 0 / 6.25% 100%}
+.roll svg {width:100%;height:100%;min-height:0;background:repeating-linear-gradient(to bottom,#283031 0,#283031 1px,transparent 1px,transparent 10%)}
+.source {padding:.88em 1.3em;background:#141a1c;height:9.4em}.source pre {font: .91em/1.72 var(--mono);margin-top:.46em}.source em {color:var(--blue);font-style:normal}.ln {color:#90a09f;margin-right:1.1em}mark {background:var(--lime);color:var(--ink);border-radius:2px;padding:1px 3px}
+.trace {counter-reset:t;list-style:none;padding:0;margin:0}.trace li {position:relative;display:grid;grid-template-columns:2em 1fr auto;align-items:center;min-height:3.6em;border-bottom:1px solid var(--edge);font-size:.93em}.trace li:before {counter-increment:t;content:counter(t,decimal-leading-zero);font:.82em var(--mono);color:var(--dim)}.trace code {font-size:.88em;color:var(--dim)}.trace li.active,.trace li.active code {color:var(--lime)}
+.strips {display:grid;grid-template-columns:repeat(6,1fr);height:24.25em}.strip {padding:1em .8em .8em;border-right:1px solid var(--edge);display:flex;flex-direction:column;align-items:center;gap:.5em;position:relative}.strip:before {content:'';width:62%;height:.2em;background:var(--color);border-radius:2px}.strip b {font-size:1.03em;font-weight:570}.strip .small {font-size:.8em;color:var(--dim)}.strip.hot {background:#26352f}.strip.master {background:#252e30;border-left:2px solid #4f595a}.slider {display:flex;gap:1.75em;margin:.45em 0;flex:1;width:4em;position:relative;justify-content:center}.fader {width:4px;background:#0c1212;position:relative;box-shadow:0 1px 0 #566260;border-radius:3px}.fader:before,.ghost {content:'';position:absolute;top:var(--f);left:50%;transform:translate(-50%,-50%);width:2.2em;height:1.05em;border-radius:2px;background:linear-gradient(var(--type) 44%,#475351 45% 55%,var(--type) 56%);box-shadow:0 2px 3px #0006}.ghost {background:none;border:1.5px dashed var(--amber);top:23%;height:.95em}.fader:after {position:absolute;content:'';top:0;bottom:0;left:1.4em;width:.42em;background:repeating-linear-gradient(to bottom,#7c8b87 0 1px,transparent 1px 10%)}
+.vu {width:.75em;background:linear-gradient(to top,var(--reed) var(--level),var(--edge) var(--level));mask:repeating-linear-gradient(to top,#000 0 4px,transparent 4px 6px);position:relative}.vu:after{content:'';position:absolute;left:43%;width:14%;height:100%;background:var(--base)}.ms {display:flex;gap:.38em}.ms i {background:var(--raised);border:1px solid #485453;border-radius:3px;padding:.1em .59em;font:.84em var(--mono);color:var(--dim)}
+.option {border:1px solid #53605c;padding:.73em .85em;border-radius:4px;gap:.58em;line-height:1.4;font-size:.92em}.option .glyph {width:.85em;height:.85em;border-radius:50%;border:1px solid var(--dim);flex-shrink:0}.option small {font-size:.92em;color:var(--dim);display:block;margin-top:.17em}.m .side {gap:.85em}.move {color:var(--amber);font:1.22em var(--mono)}
+.listen-body {padding:1.38em 1.6em}.choices {display:grid;grid-template-columns:1fr 1fr .68fr;gap:.8em;margin:1.3em 0 1.45em}.choice {border:1px solid #4c5959;border-radius:5px;background:var(--plane);padding:1.05em 1.1em;min-height:8em;display:flex;flex-direction:column;gap:.65em}.choice b {font:1.8em/1 var(--mono);letter-spacing:-.05em}.choice.active {border-color:var(--lime);background:#2a382f}.choice.active b {color:var(--lime)}.choice p {font-size:.9em}.choice .small {font-size:.8em}
+.scrub {height:1.6em;position:relative;margin-bottom:.65em;background:linear-gradient(90deg,var(--lime) 37.5%,#485654 37.5%) center / 100% 4px no-repeat}.scrub:before{top:12%}.scrub:after{top:15%;bottom:15%}
+.diff {font:.89em/1.7 var(--mono);background:#131b1b;padding:.8em .9em;border-radius:3px}.diff .minus {color:#f2b7a6}.diff .plus {color:var(--lime)}
+.status {height:3.12em;border-top:1px solid var(--edge);padding:0 1.35em;color:var(--dim);font-size:.88em;gap:1.2em}.status .mono {font-size:.96em}.caption {align-items:baseline;justify-content:flex-start;gap:1.15em;padding:1.5em 0}.caption h2 {font-size:1.09em;white-space:nowrap}.caption p {max-width:75ch;font-size:.96em;color:#455450}.caption .index {font:600 .92em var(--mono);color:#50625b}
+button {font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+button:focus-visible {outline:2px solid currentColor;outline-offset:3px}
+.intro button {color:#285c50;font-weight:650;text-decoration:underline;text-underline-offset:3px}
+.patch-action {color:var(--lime);font-size:.9em;font-weight:600}
+.patch-action:hover,.intro button:hover {text-decoration:underline;text-underline-offset:3px}
+.patch-view {display:grid;grid-template-rows:3.2em 1fr auto;min-width:0;min-height:0}
+.patch-view .bar {gap:1em}.bar .crumb {border-left:1px solid var(--edge);padding-left:1em}
+.board {display:grid;position:relative;isolation:isolate;grid-template-columns:14% 11% 22% 13% 22% 8% 10%;grid-template-rows:repeat(3,1fr);align-items:center;margin:.4em 1.3em .9em;background:radial-gradient(#ffffff10 1px,transparent 1px) 0 0 / 1em 1em}
+.wires {position:absolute;inset:0;width:100%;height:100%;z-index:-1;stroke:#71928d;fill:none;stroke-width:1.6}
+.wires path {vector-effect:non-scaling-stroke}.wires .control {stroke:var(--blue);stroke-dasharray:4 4}
+.wires .lit {stroke:var(--lime);stroke-width:2.25}
+.port {text-align:center;font:.82em var(--mono);color:var(--dim)}
+.node {min-width:0;line-height:1.25;padding:.58em .35em;background:var(--plane);border:1px solid #576969;border-radius:4px;display:grid;gap:.28em}
+.node b {font:600 .96em var(--mono)}.node span {font-size:.84em;color:var(--dim)}
+.node.param {border-style:dashed;color:var(--blue)}.node:hover {background:var(--raised);border-color:var(--type)}
+.node[aria-pressed=true] {color:var(--lime);background:#29372f;border:1px solid var(--lime);box-shadow:inset 0 0 0 1px var(--lime)}
+.node[aria-pressed=true] span {color:var(--type)}
+.patch-source {background:#141a1c;padding:1em 1.25em;display:grid;grid-template-columns:auto minmax(0,1fr);gap:.75em 1.2em;align-items:baseline;border-top:1px solid var(--edge);font:.89em/1.45 var(--mono)}
+.patch-source code {overflow-wrap:anywhere}.patch-source .origin {color:var(--lime)}
+.p .side {gap:1.1em}.p .why {margin-top:auto}.p .detail {gap:.85em .7em}
+.wire-key {display:flex;gap:1.5em;color:var(--dim);font-size:.81em}
+.wire-key span:before {content:'';display:inline-block;width:1.9em;border-top:2px solid var(--reed);margin-right:.55em;vertical-align:middle}
+.wire-key span+span:before {border-top:dashed 2px var(--blue)}
+@media (max-width:970px) {main{width:96%}.intro,.caption{flex-wrap:wrap;gap:6px 12px}.intro p{text-align:left}.caption h2{white-space:normal}.caption p{flex-basis:100%}}
+@media screen and (max-width:938px) {
+  .sheet {min-width:0}.studio {font-size:clamp(13px,1.8cqw,15px)}
+  .top {height:auto;grid-template-columns:1fr auto;padding:0 1em}.project,.output {padding:.95em 0}.output {grid-area:1/2}
+  .modes {grid-area:2/1/3/-1;height:3.25em;justify-content:center}.modes label {justify-content:center;flex:1;padding:0 .4em}
+  .plate {height:auto;grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto}
+  .side {border:0;border-top:1px solid var(--edge)}.lanes {height:23em}.strips {height:21em}
+  .transport {gap:.9em;padding:0 1em}.map {margin:.7em 1em .95em}.map div {padding:.7em}.map span {display:block}
+  .status {height:auto;min-height:3.12em;flex-wrap:wrap;padding:.7em 1em;gap:.7em 1em}
+  .patch-view {grid-template-rows:3.2em 17em auto}
+}
+@media screen and (max-width:670px) {
+  .transport {justify-content:space-between;gap:.5em}.split,.transport>.push,.transport>div:last-child {display:none}
+  .readout {flex-direction:column;gap:0}.readout .mono {font-size:.83em}.time {font-size:1.4em}
+  .lanes {grid-template-columns:7.5em 1fr;height:19.5em}.track {padding:0 .7em;gap:.5em}.track .gain {display:none}
+  .bar {padding:0 .85em;gap:.63em}.edit-body {grid-template-columns:4em 1fr;height:12.5em}.axis {padding:0 .5em}
+  .source {height:auto;padding:.95em}.source pre {overflow-x:auto}
+  .strip {min-width:0;padding:.8em .15em;gap:.4em}.strip b {font-size:.96em}.strip .small:last-child {display:none}
+  .ms {gap:.2em}.ms i {padding:.12em .36em}.slider {width:3.5em;gap:1.5em}.strip .mono {font-size:.89em}
+  .listen-body {padding:1em}.choices {gap:.45em}.choice {padding:.72em .6em}.choice .spread {gap:.25em;flex-wrap:wrap}
+  .status .mono:not(:first-child),.status .push,.status span:nth-last-child(2) {display:none}.status span:nth-last-child(4) {margin-left:auto}
+  .board {margin:.35em .7em .65em}.patch-view .bar {gap:.6em}.bar .crumb {padding-left:.6em}
+  .patch-source {grid-template-columns:1fr;gap:.3em}.patch-source code+span {margin-top:.55em}
+  .node {padding:.58em .1em}.node b {font-size:.88em}.node span,.port {font-size:.77em}
+}
+@media screen and (max-width:525px) {
+  .intro p {font-size:12px}.modes label span,.editor .bar span:nth-child(4),.editor .bar span:last-child {display:none}
+  .source .route:before {content:"\A       "}
+  .map div {font-size:0;padding:9px 0;text-align:center}.map span {font-size:12px;margin:0}.map .current:after {border-width:4px}
+  .strips {grid-template-columns:repeat(6,minmax(0,1fr));height:18em}.strip .small {font-size:.72em}
+  .bar strong {font-size:.9em}.listen-body h2 {font-size:1.18em}.listen-body .spread.mono {font-size:.8em}
+  .mixing .bar .small:not(.picked),.patch-view .bar .push {display:none}
+  .patch-view .bar {white-space:nowrap}.patch-view .bar strong {font-size:.86em}
+  .patch-view {grid-template-rows:3.2em 16em auto}.port {white-space:normal}
+}
+@media screen and (max-width:360px) {
+  .modes,.status,.bar,.strips {font-size:.9em}.modes {gap:0}.transport {font-size:.9em}.strip .small {display:none}
+}
+@media print {main{width:100%}.scroll{overflow:visible}.sheet{min-width:0}.studio{font-size:1.2cqw}body{print-color-adjust:exact}.plate.a,.plate.w,.plate.m,.plate.r{display:grid;break-inside:avoid}.intro p{display:none}}
+</style>
+</head>
+<body>
+<main id="patch" aria-label="BMZ Desk visual proposal">
+  <header class="intro">
+    <h1>BMZ Desk <span>/ One passage, four views</span></h1>
+    <p><strong>Choose a view or <button type="button" data-inspect>inspect the Air patch</button>.</strong><br>Illustrative session · no audio</p>
+  </header>
+  <input type="radio" name="plate" id="arrange" checked>
+  <input type="radio" name="plate" id="write">
+  <input type="radio" name="plate" id="mix">
+  <input type="radio" name="plate" id="review">
+  <div class="scroll" tabindex="0" aria-label="Studio drawing">
+    <div class="sheet"><div class="studio">
+      <div class="top">
+        <div class="row project"><span class="mark" aria-hidden="true"><b></b><b></b><b></b><b></b></span>Study 04 <span class="small dim">/ main</span></div>
+        <div class="modes"><label for="arrange"><span>1</span>Arrange</label><label for="write"><span>2</span>Write</label><label for="mix"><span>3</span>Mix</label><label for="review"><span>4</span>Review</label></div>
+        <div class="output"><span class="live">Output · Live 42</span><span class="comparison">Output · Pair 03 / B</span></div>
+      </div>
+      <div class="transport row">
+        <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M4 3h2v14H4z M7 10l9-7v14z"/></svg>
+        <div class="pause"><svg viewBox="0 0 20 20" fill="currentColor" aria-label="Playing"><path d="M4 3h4v14H4z M12 3h4v14h-4z"/></svg></div>
+        <svg viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="1.8" class="lime" aria-label="Loop enabled"><path d="M2 11V9q0-4 4-4h11m-3-3 3 3-3 3m6 3v2q0 4-4 4H5m3-3-3 3 3 3"/></svg>
+        <div class="split"></div><div class="readout"><span class="time">018:03</span><span class="mono dim">00:35.000</span></div>
+        <div class="split"></div><div class="context"><strong>Refrain 2</strong><br><span class="small dim">Loop · bars 17–20</span></div>
+        <div class="row push mono small"><span>4/4</span><span class="dim">120 BPM</span></div><div class="split"></div>
+        <div><div class="cap">Master</div><div class="meter"><i></i><i></i></div></div>
+      </div>
+      <div class="map"><div><span>01</span>Opening</div><div><span>05</span>Refrain 1</div><div><span>09</span>Turn</div><div><span>13</span>Bridge</div><div class="current"><span>17</span>Refrain 2</div><div><span>21</span>Close</div></div>
+      <section class="plate a" aria-label="Arrange: hear the reply under the strings">
+        <div class="lanes">
+          <div class="names"><div class="track"><span class="cap">Tracks · 6</span></div>
+            <div class="track selected"><span class="count">01</span><b>Reed</b><span class="gain">−12.0</span></div>
+            <div class="track"><span class="count">02</span><b>Flute</b><span class="gain">−12.0</span></div>
+            <div class="track"><span class="count">03</span><b>Viola</b><span class="gain">−8.0</span></div>
+            <div class="track"><span class="count">04</span><b>Cello</b><span class="gain">−6.0</span></div>
+            <div class="track"><span class="count">05</span><b>Keys</b><span class="gain">−15.0</span></div>
+            <div class="track"><span class="count">06</span><b>Shaker</b><span class="gain">−18.0</span></div>
+          </div>
+          <div class="grid cursor" aria-label="Illustrative event density, bars 17 through 20">
+            <div class="ticks"><span>17</span><span>18</span><span>19</span><span>20</span></div>
+            <svg class="selected" viewBox="0 0 640 54" preserveAspectRatio="none"><path d="M8 33h57m4-9h26m5-5h55m38 10h22m5-7h54m6 5h32m44 6h35m6-6h31m5-6h44m18 6h36m5 6h35m5-6h57"/><rect x="216" y="16" width="62" height="12" stroke-width="1.4" rx="2"/></svg>
+            <svg viewBox="0 0 640 54" preserveAspectRatio="none"><path d="M1 20h80m4 6h39m9 6h52m122-3h69m7-6h13m4-4h33m7 5h37m104 5h51"/></svg>
+            <svg viewBox="0 0 640 54" preserveAspectRatio="none"><path d="M1 28h117m8 5h97m9-11h86m6 5h74m8-6h70m8 6h75m5 4h76"/></svg>
+            <svg viewBox="0 0 640 54" preserveAspectRatio="none"><path d="M2 30h150m10-7h62m6 4h82m11 5h147m14-9h150"/></svg>
+            <svg viewBox="0 0 640 54" preserveAspectRatio="none"><path d="M1 20h58m-58 7h58m-58 7h58m23-8h38m-38 7h38m42-14h57m-57 7h57m-57 7h57m63-2h33m8-10h54m-54 7h54m-54 7h54m25-8h37m-37 7h37m44-14h54m-54 7h54m-54 7h54m69-7h31"/></svg>
+            <svg viewBox="0 0 640 54" preserveAspectRatio="none"><path stroke-width="7" stroke-dasharray="6 14" d="M2 27h640"/><path stroke-width="12" stroke-dasharray="6 74" d="M2 27h640"/></svg>
+          </div>
+        </div>
+        <aside class="side"><div class="spread"><span class="cap">Selection</span><span class="mono small lime">01 / 06</span></div>
+          <div><h2>Reed</h2><p class="dim small">Clarinet · Air bus → Master</p></div>
+          <dl class="detail line"><dt>Written in</dt><dd><code>winds.mz:24</code></dd><dt>Part</dt><dd>reply</dd><dt>Performance</dt><dd>Solo woodwind</dd><dt>Occurrence</dt><dd>2 of 2</dd></dl>
+          <div class="why"><h3>Listening note</h3><p>Does the reply come through when the strings enter?</p></div>
+          <div class="spread end"><span class="tab">Trace to source</span><span class="dim small">Solo in loop</span></div>
+        </aside>
+      </section>
+      <section class="plate w" aria-label="Write: trace the note to its score and level binding">
+        <div class="editor"><div class="bar"><strong>Reed</strong><span class="dim">/</span><span class="small picked">Sketch</span><span class="small">Performance</span><span class="push small">Chord guide</span><span class="mono small">1/16</span><span class="small">Keys · off</span></div>
+          <div class="edit-body"><div class="axis dim mono"><span class="micro">GRID</span><span>5</span><span>3</span><span>1</span></div><div class="roll cursor">
+            <div class="ticks"><span>17</span><span>18</span><span>19</span><span>20</span></div>
+            <svg viewBox="0 0 640 150" preserveAspectRatio="none" aria-label="Illustrative sketch with one selected event">
+              <path d="M0 37h640M0 82h640M0 112h640" stroke="var(--reed)" opacity=".08" stroke-width="14"/>
+              <path d="M8 112h57m4-30h26m5-30h55m38 45h22m65-15h32m44 30h35m6-30h31m5-30h44m18 30h36m5 30h35m5-30h57" stroke="var(--reed)" stroke-width="10" fill="none"/>
+              <rect x="220" y="47" width="54" height="10" fill="var(--lime)"/><rect x="217" y="44" width="60" height="16" fill="none" stroke="var(--lime)" rx="2"/>
+            </svg></div></div>
+          <div class="source"><div class="spread"><span class="small">winds.mz <span class="dim">/ Track binding</span></span><span class="cap">Source · saved</span></div>
+            <pre><span class="ln">29</span><em>let</em> winds = <span class="gold">-12dB</span>
+<span class="ln">30</span><em>track</em> reed  = reply  -> clarinet() <span class="route">-&gt; air @ <mark>winds</mark></span>
+<span class="ln">31</span><em>track</em> flute = answer -> flute()    <span class="route">-&gt; air @ <span class="gold">winds</span></span></pre></div>
+        </div>
+        <aside class="side"><span class="cap">Trace · Reed at 18:03</span><h2>Where it came from</h2>
+          <ol class="trace"><li>Written event <code>:24</code></li><li>Part · reply <code>:22</code></li><li>Breath shaping <code>:26</code></li><li class="active">Track · reed <code>:30</code></li></ol>
+          <div class="why end"><h3>One value, two faders</h3><p>Reed and Flute both read <code>winds</code>. Follow the binding or adjust the Reed strip.</p></div>
+        </aside>
+      </section>
+      <section class="plate m" aria-label="Mix: decide which controls follow the move">
+        <div class="mixing"><div class="bar"><strong>Air &amp; Strings</strong><span class="small picked">Strips</span><span class="small">Flow</span><span class="small">Devices</span><button type="button" class="push patch-action" data-inspect>Inspect Air patch →</button></div>
+          <div class="strips">
+            <div class="strip hot" style="--color:var(--lime);--f:35%;--level:61%"><b class="lime">Reed</b><span class="small">Clarinet</span><div class="ms"><i>M</i><i>S</i></div><div class="slider"><i class="fader"><i class="ghost"></i></i><i class="vu"></i></div><span class="mono">−12.0</span><span class="small">→ Air</span></div>
+            <div class="strip" style="--color:var(--reed);--f:35%;--level:39%"><b>Flute</b><span class="small">Flute</span><div class="ms"><i>M</i><i>S</i></div><div class="slider"><i class="fader"></i><i class="vu"></i></div><span class="mono">−12.0</span><span class="small">→ Air</span></div>
+            <div class="strip" style="--color:var(--blue);--f:27%;--level:72%"><b>Viola</b><span class="small">Strings</span><div class="ms"><i>M</i><i>S</i></div><div class="slider"><i class="fader"></i><i class="vu"></i></div><span class="mono">−8.0</span><span class="small">→ Strings</span></div>
+            <div class="strip" style="--color:var(--blue);--f:23%;--level:67%"><b>Cello</b><span class="small">Strings</span><div class="ms"><i>M</i><i>S</i></div><div class="slider"><i class="fader"></i><i class="vu"></i></div><span class="mono">−6.0</span><span class="small">→ Strings</span></div>
+            <div class="strip" style="--color:var(--reed);--f:16%;--level:76%"><b>Air</b><span class="small">Bus</span><div class="ms"><i>M</i><i>S</i></div><div class="slider"><i class="fader"></i><i class="vu"></i></div><span class="mono">−2.5</span><span class="small">→ Master</span></div>
+            <div class="strip master" style="--color:var(--type);--f:11%;--level:85%"><b>Master</b><span class="small">Output</span><div class="ms"><i>L</i><i>R</i></div><div class="slider"><i class="fader"></i><i class="vu"></i></div><span class="mono">0.0</span><span class="small">Stereo</span></div>
+          </div>
+        </div>
+        <aside class="side"><span class="cap">Reed · shared level</span><h2>Which faders move?</h2><div class="move">−12 → −9 dB</div><p class="small dim">The loop is four bars. A fader changes the <strong class="gold">whole piece</strong>.</p>
+          <div class="option"><span class="glyph"></span><div>Reed only<small>Detach Reed. Flute stays at −12 dB.</small></div></div>
+          <div class="option"><span class="glyph"></span><div>Reed and Flute<small>Change <code>winds</code> for both tracks.</small></div></div>
+          <div class="spread end"><span class="small dim">Back at saved levels</span><span class="tab">Cancel</span></div>
+        </aside>
+      </section>
+      <section class="plate p" aria-label="Mix: inspect the Air bus patch">
+        <div class="patch-view">
+          <div class="bar"><button type="button" class="patch-action" id="to-strips">← Strips</button><span class="crumb small">Air / 01</span><strong class="mono">tape_warmth</strong><span class="push small">Stereo FX · 2× oversampling</span></div>
+          <div class="board" role="group" aria-label="Patch signal path. Select a control or processing node.">
+            <svg class="wires" viewBox="0 0 1000 300" preserveAspectRatio="none" aria-hidden="true">
+              <path data-edge="lpf_l" d="M140 150H250m-10-6 10 6-10 6"/>
+              <path data-edge="lpf_r" d="M140 250H250m-10-6 10 6-10 6"/>
+              <path data-edge="lpf_l clip_l" d="M470 150H600m-10-6 10 6-10 6"/>
+              <path data-edge="lpf_r clip_r" d="M470 250H600m-10-6 10 6-10 6"/>
+              <path data-edge="clip_l" d="M820 150H900m-10-6 10 6-10 6"/>
+              <path data-edge="clip_r" d="M820 250H900m-10-6 10 6-10 6"/>
+              <path data-edge="tone lpf_l lpf_r" class="control" d="M250 50H196V132"/>
+              <path data-edge="tone lpf_l" class="control" d="M196 132H250"/>
+              <path data-edge="tone lpf_r" class="control" d="M196 132V142m0 16V232H250"/>
+              <path data-edge="drive clip_l clip_r" class="control" d="M600 50H535V132"/>
+              <path data-edge="drive clip_l" class="control" d="M535 132H600"/>
+              <path data-edge="drive clip_r" class="control" d="M535 132V142m0 16V232H600"/>
+            </svg>
+            <button type="button" class="node param" style="grid-area:1/3" data-node="tone"><b>Tone</b><span>8 kHz</span></button>
+            <button type="button" class="node param" style="grid-area:1/5" data-node="drive"><b>Drive</b><span>22%</span></button>
+            <span class="port" style="grid-area:2/1">L in</span>
+            <button type="button" class="node" style="grid-area:2/3" data-node="lpf_l"><b>lpf_l</b><span>Low-pass</span></button>
+            <button type="button" class="node" style="grid-area:2/5" data-node="clip_l"><b>tanh · L</b><span>Soft clip</span></button>
+            <span class="port" style="grid-area:2/7">L out</span>
+            <span class="port" style="grid-area:3/1">R in</span>
+            <button type="button" class="node" style="grid-area:3/3" data-node="lpf_r"><b>lpf_r</b><span>Low-pass</span></button>
+            <button type="button" class="node" style="grid-area:3/5" data-node="clip_r"><b>tanh · R</b><span>Soft clip</span></button>
+            <span class="port" style="grid-area:3/7">R out</span>
+          </div>
+          <div class="patch-source"><span class="origin" id="patch-origin"></span><code id="patch-expression"></code><span class="dim">air.mz:12</span><code>mix.tape_warmth(tone = <span class="gold">8kHz</span>)</code></div>
+        </div>
+        <aside class="side">
+          <div class="spread"><span class="cap">Patch inspector</span><span class="small dim">Read only · r12</span></div>
+          <div aria-live="polite" aria-atomic="true"><h2 id="patch-name"></h2><p class="dim small" id="patch-kind"></p></div>
+          <dl class="detail line" id="patch-info"></dl>
+          <div class="why"><h3>Shared by Reed and Flute</h3><p>Both tracks feed Air. Changing this insert affects both, even with separate faders.</p></div>
+          <div class="wire-key"><span>Audio</span><span>Control</span></div>
+        </aside>
+      </section>
+      <section class="plate r" aria-label="Review: compare the saved sound with one proposed change">
+        <div class="listen"><div class="bar"><strong>Review</strong><span class="small picked">Changes · 1</span><span class="small">Requests</span><span class="small">Notes</span><span class="push small">Pair 03</span></div>
+          <div class="listen-body"><div class="spread"><h2>Can you hear the reply?</h2><span class="small lime">Level matched</span></div>
+            <div class="choices">
+              <div class="choice"><b>A</b><p>Saved mix</p><span class="end dim small">Played · ref.</span></div>
+              <div class="choice active"><div class="spread"><b>B</b><span class="cap lime">Output</span></div><p>Reed +3 dB</p><span class="end dim small">Played · trim −0.6 dB</span></div>
+              <div class="choice"><b>X</b><p>Blind trial</p><span class="end dim small">Not started</span></div>
+            </div>
+            <div class="scrub cursor"></div><div class="spread mono small"><span>00:03.000</span><span class="dim">Refrain 2 · exact</span><span>00:08.000</span></div>
+            <p class="small dim line" style="margin-top:1.25em">Switch in place with A / B. Matching adjusts playback only. X tests recognition, not preference.</p>
+          </div>
+        </div>
+        <aside class="side"><div class="spread"><span class="cap">Staged · 1 edit</span><span class="small gold">Not applied</span></div><h2>Reed only</h2>
+          <dl class="detail"><dt>Scope</dt><dd>Whole piece</dd><dt>Flute</dt><dd>Unchanged</dd><dt>Source</dt><dd><code>winds.mz:30</code></dd></dl>
+          <div class="diff"><div class="minus">- -&gt; air @ winds</div><div class="plus">+ -&gt; air @ -9dB</div></div>
+          <p class="small dim">Apply writes this value to the Reed track. The shared definition stays intact.</p>
+          <div class="spread end"><span class="tab">Discard</span><span class="tab primary">Apply to source</span></div>
+        </aside>
+      </section>
+      <div class="status row"><span class="mono">Saved · r12</span><span class="live">No staged edits</span><span class="comparison gold">1 staged edit</span><span class="push">Keys off</span><span>Checks · saved source</span><span class="mono">48 kHz</span><span>Engine</span><span class="mono">?</span></div>
+    </div></div>
+  </div>
+  <div class="caption a"><span class="index">01</span><h2>Start with a listening question.</h2><p>The map shows where the loop sits in the whole piece. The lanes show only those four bars. Select the Reed entrance and follow it into Write without moving the playhead.</p></div>
+  <div class="caption w"><span class="index">02</span><h2>Trace a sound, not just a file.</h2><p>Step from the sounding event through its performance to the track. The source reveals why turning up a single player could also bring up the Flute.</p></div>
+  <div class="caption m"><span class="index">03</span><h2>Make the scope explicit.</h2><p>The dashed thumb remembers the audition. On release, the saved mix returns while the listener chooses whether to break the link. This story follows “Reed only”.</p></div>
+  <div class="caption p"><span class="index">03b</span><h2>Look inside the insert.</h2><p>Select Tone to trace both channels, then a filter to see its own state and source. The definition comes from the shipped library; the Air bus call is illustrative. Choose Strips to go back.</p></div>
+  <div class="caption r"><span class="index">04</span><h2>Listen locally. Decide globally.</h2><p>The output label now identifies the recording, not the live score. The diff names the lasting change. Switching recordings, guessing X and applying a source edit are separate actions.</p></div>
+</main>
+<script>
+  const studio = document.querySelector('main');
+  const mix = document.getElementById('mix');
+  const nodes = [...document.querySelectorAll('[data-node]')];
+  const descriptions = {
+    tone: {
+      name: 'Tone', kind: 'Cutoff frequency · automatable', line: 327, expression: 'tone: Freq = 11.5kHz',
+      fields: {Default: '11.5 kHz', 'Air override': '8 kHz', Feeds: 'lpf_l and lpf_r', Scope: 'Both channels'}
+    },
+    drive: {
+      name: 'Drive', kind: 'Pre-clip gain control · automatable', line: 327, expression: 'drive: Ratio = 22%',
+      fields: {Default: '22%', 'Air override': 'None', Multiplier: '1.44×', Feeds: 'Both soft clips'}
+    }
+  };
+  for (const [key, channel] of [['l', 'Left'], ['r', 'Right']]) {
+    const filter = `lpf_${key}`;
+    descriptions[filter] = {
+      name: filter, kind: `${channel} channel · one-pole low-pass`, line: key === 'l' ? 329 : 330,
+      expression: `node ${filter} = filter.one_pole_lp(audio.in_${key}, tone)`,
+      fields: {Input: `audio.in_${key}`, Cutoff: 'Tone · 8 kHz', State: `${channel} only`, Feeds: `${channel} soft clip`}
+    };
+    descriptions[`clip_${key}`] = {
+      name: `${channel} soft clip`, kind: 'Inline expression · stereo output', line: 331,
+      expression: `tanh(${filter} * (1.0 + drive * 2.0))`,
+      fields: {Input: filter, Drive: '22% · 1.44×', State: 'Stateless', Feeds: `${channel} output`}
+    };
+  }
+  function selectNode(button) {
+    const key = button.dataset.node;
+    const info = descriptions[key];
+    for (const node of nodes) node.setAttribute('aria-pressed', String(node === button));
+    for (const edge of document.querySelectorAll('[data-edge]')) {
+      edge.classList.toggle('lit', edge.dataset.edge.split(' ').includes(key));
+    }
+    document.getElementById('patch-name').textContent = info.name;
+    document.getElementById('patch-kind').textContent = info.kind;
+    document.getElementById('patch-origin').textContent = `std/mix.mz:${info.line}`;
+    document.getElementById('patch-expression').textContent = info.expression;
+    const fields = document.getElementById('patch-info');
+    fields.replaceChildren();
+    for (const [label, value] of Object.entries(info.fields)) {
+      fields.append(document.createElement('dt'), document.createElement('dd'));
+      fields.lastElementChild.previousElementSibling.textContent = label;
+      fields.lastElementChild.textContent = value;
+    }
+  }
+  for (const node of nodes) node.addEventListener('click', () => selectNode(node));
+  selectNode(document.querySelector('[data-node="lpf_l"]'));
+  function inspect() {
+    mix.checked = true;
+    studio.classList.add('inspecting');
+    document.querySelector('.node[aria-pressed=true]').focus({preventScroll:true});
+  }
+  for (const trigger of document.querySelectorAll('[data-inspect]')) trigger.addEventListener('click', inspect);
+  document.getElementById('to-strips').addEventListener('click', () => {
+    studio.classList.remove('inspecting');
+    document.querySelector('.mixing [data-inspect]').focus({preventScroll:true});
+  });
+  if (location.hash === '#patch') inspect();
+</script>
+</body>
+</html>
