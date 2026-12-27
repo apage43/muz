@@ -8,7 +8,18 @@ priv fn copy_block(mut dest: Planes, src: Planes, n: u64) {
 }
 
 priv struct Delay { ring: Vec<Pair> = [], cursor: u64 = 0 }
-priv fn delay(n: u64) -> Delay { Delay { ring: Vec.filled<Pair>(n, Pair {}) } }
+
+// A shorter line keeps the newest frames. A longer one plays the queued
+// history after the additional lead-in. Unchanged paths keep their cursor.
+priv fn resize_delay(mut line: Delay, n: u64) {
+    let old = line.ring.len()
+    if old == n { return }
+    let ring = Vec.filled<Pair>(n, Pair {})
+    let keep = std.num.min(old, n)
+    for i in 0..keep { ring[n - keep + i] = line.ring[(line.cursor + old - keep + i) % old] }
+    line = Delay { ring: move ring }
+}
+
 priv fn aligned(mut line: Delay, x: Pair) -> Pair {
     if line.ring.is_empty() { return x }
     let y = line.ring[line.cursor]
@@ -18,7 +29,10 @@ priv fn aligned(mut line: Delay, x: Pair) -> Pair {
     y
 }
 
-priv struct Bus { input: Planes = Planes {}, insert: Planes = Planes {}, output: Planes = Planes {} }
+priv struct Bus {
+    input: Planes = Planes {}, insert: Planes = Planes {}, output: Planes = Planes {}
+    offset: u64 = 0, latency: u64 = 0
+}
 
 @derive(Copy, Eq)
 priv enum Algorithm { Dynamics, TimeFx, Space, Color, Patch, Rack, Hosted }
@@ -80,8 +94,8 @@ priv struct Processor {
     device: u64
     algorithm: Algorithm
     params: Bank
-    offset: u64
-    prime: u64
+    offset: u64 = 0
+    prime: u64 = 0
     latency: u64 = 0
     tail: u64 = 0
     sync: u64 = std.u64.MAX
@@ -112,25 +126,24 @@ priv fn algorithm(d: Device) -> Algorithm fails { roll.Error } {
     }
 }
 
-priv fn processor(m: score.Score, p: Plan, opts: Options, index: u64, offset: u64, inputs: [Feed],
-                  latencies: [u64], mut kernels: Vec<patch.State>, mut hosts: Vec<Hosted>, mut profiles: Vec<Profile>, mut stages: Vec<Processor>) -> u64
+priv fn processor(m: score.Score, p: Plan, opts: Options, index: u64, origin: u64, inputs: [Feed],
+                  mut kernels: Vec<patch.State>, mut hosts: Vec<Hosted>, mut profiles: Vec<Profile>, mut stages: Vec<Processor>) -> u64
         needs { patch.Jit, host.Worker } fails { roll.Error } {
     let d = p.devices[index]
     if d.unavailable is .Some(e) { fail e.clone() }
-    let state = Processor { device: index, algorithm: algorithm(d)?, params: controls(m, opts, d), offset, prime: offset }
+    let state = Processor { device: index, algorithm: algorithm(d)?, params: controls(m, opts, d) }
     let rate = opts.rate
     for link in inputs {
         let e = m.routing.edges[link.edge]
         if link.key && e.stage == d.path {
             state.key = link.source
-            state.key_delay = delay(offset - latencies[link.source])
             state.key_gain = link_gain(e.db)
         }
     }
     if d.synced { state.sync = if d.id == "fx.stutter" { 1u64 } else { 0u64 } }
     match state.algorithm {
         .Hosted => {
-            state.kernel = launch(mut hosts, d, opts, state.key != std.u64.MAX, mut state.params, mut profiles[index])?
+            state.kernel = launch(mut hosts, d, opts, m.env.clock, origin, state.key != std.u64.MAX, mut state.params, mut profiles[index])?
             state.latency = profiles[index].latency
             state.tail = profiles[index].tail
         }
@@ -173,8 +186,7 @@ priv fn processor(m: score.Score, p: Plan, opts: Options, index: u64, offset: u6
                 let leg = Leg { dry: planes(opts.block), levels: [b.db, b.pan, 0.0, 0.0] }
                 let tail = 0u64
                 for sub in b.chain {
-                    let slot = processor(m, p, opts, sub, offset + leg.latency, inputs, latencies, mut kernels, mut hosts, mut profiles, mut stages)?
-                    leg.latency += stages[slot].latency
+                    let slot = processor(m, p, opts, sub, origin, inputs, mut kernels, mut hosts, mut profiles, mut stages)?
                     tail = tail.saturating_add(stages[slot].tail)
                     leg.processors.push(slot)
                 }
@@ -191,12 +203,9 @@ priv fn processor(m: score.Score, p: Plan, opts: Options, index: u64, offset: u6
                         }
                     }
                 }
-                state.latency = std.num.max(state.latency, leg.latency)
                 state.tail = std.num.max(state.tail, tail)
                 state.legs.push(move leg)
             }
-            for leg in mut state.legs { leg.delay = delay(state.latency - leg.latency) }
-            state.dry = delay(state.latency)
         }
     }
     profiles[index].latency = state.latency
@@ -204,6 +213,33 @@ priv fn processor(m: score.Score, p: Plan, opts: Options, index: u64, offset: u6
     let slot = stages.len()
     stages.push(move state)
     slot
+}
+
+priv fn align_insert(mut stages: Vec<Processor>, slot: u64, offset: u64, elapsed: u64, buses: [Bus], mut profiles: Vec<Profile>) -> u64 {
+    let index = stages[slot].device
+    stages[slot].offset = offset
+    stages[slot].prime = offset.saturating_sub(elapsed)
+    let key = stages[slot].key
+    if key != std.u64.MAX { resize_delay(mut stages[slot].key_delay, offset - buses[key].latency) }
+    if stages[slot].algorithm == .Hosted {
+        stages[slot].latency = profiles[index].latency
+    } else if stages[slot].algorithm == .Rack {
+        let legs = std.mem.take(mut stages[slot].legs)
+        let longest = 0u64
+        for leg in mut legs {
+            leg.latency = 0
+            for child in leg.processors {
+                leg.latency += align_insert(mut stages, child, offset + leg.latency, elapsed, buses, mut profiles)
+            }
+            longest = std.num.max(longest, leg.latency)
+        }
+        for leg in mut legs { resize_delay(mut leg.delay, longest - leg.latency) }
+        resize_delay(mut stages[slot].dry, longest)
+        stages[slot].legs = move legs
+        stages[slot].latency = longest
+        profiles[index].latency = longest
+    }
+    stages[slot].latency
 }
 
 priv fn clock_at(clock: conductor.Clock, times: [Time], i: u64, slot: u64, rate: u64) -> Time needs { dsp.Math } {

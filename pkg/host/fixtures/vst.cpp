@@ -137,12 +137,16 @@ public:
     }
     tresult getBusArrangement(BusDirection, int32, SpeakerArrangement &arr) override { arr = SpeakerArr::kStereo; return kResultOk; }
     tresult canProcessSampleSize(int32 size) override { return size == kSample32 ? kResultOk : kResultFalse; }
-    uint32 getLatencySamples() override { return probe::fault("latency") ? 19 : 0; }
+    uint32 getLatencySamples() override { return probe::fault("latency") ? 19 : latency; }
     uint32 getTailSamples() override { return 32; }
     tresult setupProcessing(ProcessSetup &setup) override {
         rate = setup.sampleRate; offline = setup.processMode == kOffline; return canProcessSampleSize(setup.symbolicSampleSize);
     }
-    tresult setProcessing(TBool enabled) override { processing = enabled; return active ? kResultOk : kResultFalse; }
+    tresult setProcessing(TBool enabled) override {
+        processing = enabled;
+        if (!enabled) reset();
+        return active ? kResultOk : kResultFalse;
+    }
     tresult process(ProcessData &b) override {
         if (probe::fault("process")) abort();
         if (probe::fault("hang")) for (;;) pause();
@@ -176,10 +180,12 @@ public:
             }
             if (!b.numSamples) break;
             float output = instrument ? sample() : 0;
-            for (int ch = 0; ch < 2; ++ch) b.outputs[0].channelBuffers32[ch][i] = instrument ? output :
-                effect(b.inputs[0].channelBuffers32[ch][i], b.inputs[1].channelBuffers32[ch][i]);
+            for (int ch = 0; ch < 2; ++ch) b.outputs[0].channelBuffers32[ch][i] = delayed(ch, instrument ? output :
+                effect(b.inputs[0].channelBuffers32[ch][i], b.inputs[1].channelBuffers32[ch][i]));
         }
         if (events && next != events->getEventCount()) return kResultFalse;
+        if (b.numSamples && timing(clock->state & ProcessContext::kPlaying) && handler)
+            handler->restartComponent(kLatencyChanged);
         return kResultOk;
     }
     int32 getParameterCount() override { return instrument ? 4 : 2; }

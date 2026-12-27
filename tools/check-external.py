@@ -117,6 +117,16 @@ def qualify(cli, build, fmt):
     delayed, data = cli.export('aligned', *flags)
     assert delayed['latency'] == 38 and delayed['frames'] == report['frames']
     assert data.cast('f')[0:100:2] == samples[76:176:2]
+    # The instrument grows from zero to three frames; the insert falls
+    # from 39 to six after its second stationary block. Both really delay
+    # their audio, so the entire automated, sidechained mix must null.
+    cli.env['BMZ_PROBE_FAULT'] = 'settle'
+    for block in (127, 5003):
+        settled, actual = cli.export(f'settled-{block}', *flags, f'--block-size={block}')
+        assert settled['latency'] == 9 and settled['frames'] == report['frames'], settled
+        record['same'](actual, first, 'startup delay compensation')
+    rejected(cli, fault='unsettled', words=['plugin', 'did not settle'])
+    rejected(cli, fault='live-change', words=['lead.room', 'latency changed', 'exact rendering'])
     cli.env['BMZ_PROBE_FAULT'] = 'restart'
     restarted, _ = cli.export('restart', *flags)
     assert restarted['restarts'] >= 2, restarted['profiles']

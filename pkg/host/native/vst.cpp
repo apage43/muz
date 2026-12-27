@@ -254,10 +254,23 @@ public:
             offline = false;
         }
         require(component->setActive(true) == kResultOk, "VST3 activation failed");
+        start_audio();
+        update_timing();
+    }
+    void start_audio() {
         active = true;
         auto result = audio->setProcessing(true);
         require(result == kResultOk || result == kNotImplemented, "VST3 processing failed to start");
         processing = true;
+    }
+    void reset_audio() override {
+        auto result = audio->setProcessing(false);
+        require(result == kResultOk || result == kNotImplemented, "VST3 processing failed to stop");
+        processing = false;
+        steady = 0;
+        start_audio();
+    }
+    void update_timing() override {
         latency = audio->getLatencySamples(); tail = audio->getTailSamples();
     }
     void stop() override {

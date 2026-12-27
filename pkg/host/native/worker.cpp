@@ -163,6 +163,33 @@ void Plugin::run(const ClockData &clock, const Events &events, std::vector<float
     }
 }
 
+// Activation can still describe the factory patch. Let the configured DSP
+// choose its oversampling and service deferred callbacks before the graph
+// allocates any delays. No score events, audio or transport time are consumed.
+static void settle(Plugin &p, ClockData clock, std::vector<float> &pcm) {
+    clock.playing = 0;
+    unsigned stable = 0;
+    for (unsigned pass = 0; pass < 8; ++pass) {
+        auto before = p.latency;
+        pcm.assign(2 * 256, 0.f);
+        p.run(clock, {}, pcm, {});
+        p.idle();
+        p.update_timing();
+        if (p.restart_requested || p.latency != before) {
+            stable = 0;
+            continue;
+        }
+        if (++stable < 2) continue;
+        // Do not deactivate: that can restore the provisional latency.
+        p.reset_audio();
+        p.idle();
+        p.update_timing();
+        if (!p.restart_requested && p.latency == before) return;
+        stable = 0;
+    }
+    throw std::runtime_error("Plugin latency did not settle during startup");
+}
+
 WindowHost::~WindowHost() { close(); }
 void WindowHost::open(uint64_t parent, const string &name, unsigned w, unsigned h) {
     require(w && h && w <= 16384 && h <= 16384, "Invalid editor size");
@@ -389,7 +416,16 @@ int main() {
                         require(result.size() <= MAX_STATE, "Plugin state too large");
                         p.dirty = false;
                         break;
-                    case Block: p.run(m.clock, events, pcm, side); r.frames = m.frames; break;
+                    case Settle:
+                        settle(p, m.clock, pcm);
+                        p.refresh();
+                        text = p.info();
+                        break;
+                    case Block:
+                        p.run(m.clock, events, pcm, side);
+                        if (p.restart_requested) p.restart();
+                        r.frames = m.frames;
+                        break;
                     case Stop: p.stop(); break;
                     case Restart: p.restart(); p.refresh(); text = p.info(); break;
                     case Show:

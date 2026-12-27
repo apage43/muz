@@ -18,7 +18,7 @@ WIRE = 0x424D5A4800000002
 COMMAND = struct.Struct('<5QdQ3d9Q')
 REPLY = struct.Struct('<10Q')
 EVENT = struct.Struct('<3Qq2Qd')
-SCAN, OPEN, SET, LOAD, CAPTURE, BLOCK, STOP, RESTART, SHOW, HIDE, STATUS, CLOSE, PIN, OPEN_PINNED = range(1, 15)
+SCAN, OPEN, SET, LOAD, CAPTURE, BLOCK, STOP, RESTART, SHOW, HIDE, STATUS, CLOSE, PIN, OPEN_PINNED, SETTLE = range(1, 16)
 
 
 def receive(sock, count):
@@ -180,6 +180,16 @@ def effect(binary, plugin, cid):
         c.call(OPEN, plugin, cid, state=state)
         c.call(CAPTURE)
         assert c.state == state
+    with worker(binary, 'settle') as c:
+        assert c.call(OPEN, plugin, cid)['latency'] == 39
+        c.call(SET, key='Gain', value=.75)
+        info = c.call(SETTLE)
+        assert c.latency == info['latency'] == 6 and info['params'][0]['value'] == .75
+        impulse = c.call(BLOCK, samples=[1., -.5] + [0.] * 30)
+        assert impulse == (0.,) * 12 + (.75, -.375) + (0.,) * 18, impulse
+    with worker(binary, 'unsettled') as c:
+        c.call(OPEN, plugin, cid)
+        c.call(SETTLE, reject='did not settle')
 
 
 def editor(binary, plugin):

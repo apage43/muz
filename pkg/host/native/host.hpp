@@ -77,6 +77,8 @@ struct Plugin {
     virtual void show(uint64_t) = 0;
     virtual void hide() = 0;
     virtual void idle() = 0;
+    virtual void update_timing() = 0;
+    virtual void reset_audio() = 0;
     void run(const ClockData &, const Events &, std::vector<float> &, const std::vector<float> &);
     void restart();
     void index();

@@ -12,7 +12,7 @@
 
 // Pin: path is the selected file, parent is its expected byte count. Reply
 // streams that many sealed bytes in state. Only OpenPinned approves loading.
-enum Operation { Scan = 1, Open, Set, Load, Capture, Block, Stop, Restart, Show, Hide, StatusQuery, Close, Pin, OpenPinned };
+enum Operation { Scan = 1, Open, Set, Load, Capture, Block, Stop, Restart, Show, Hide, StatusQuery, Close, Pin, OpenPinned, Settle };
 enum EventKind { On = 1, Off, Parameter, CC, Bend, Tune, Volume, Pan, Vibrato, Expression, Brightness, Pressure };
 struct EventData {
     uint64_t kind, offset, key;

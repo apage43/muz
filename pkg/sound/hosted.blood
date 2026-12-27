@@ -5,6 +5,10 @@ namespace sound
 priv struct Hosted {
     session: host.Session = host.session()
     initial_tail: u64 = 0
+    latency_limit: u64 = 0
+    live: bool = false
+    retime: bool = false
+    padding: Delay = Delay {}
     expression: bool = false
     wheel: bool = false
     events: Vec<host.Event> = []
@@ -53,12 +57,13 @@ pub fn open_plugin(mut session: host.Session, d: Device, rate: u64, offline: boo
     }
 }
 
-priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, side: bool, mut bank: Bank, mut profile: Profile)
+priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, transport: host.Transport, side: bool, mut bank: Bank, mut profile: Profile)
         needs { host.Worker } fails { roll.Error } {
     let offline = !opts.live && (d.offline ?? true)
     if opts.live && opts.plugin_path == d.path {
         open_plugin(mut h.session, d, opts.rate, offline, opts.plugin_state, opts.plugin_class)?
     } else { open_plugin(mut h.session, d, opts.rate, offline, [], "")? }
+    if !host.settle(mut h.session, transport) { fail plugin_error(d, h.session.error) }
     let info = try { plugs.describe(h.session.info)? } catch {
         plugs.Error { message } => fail plugin_error(d, message)
     }
@@ -66,13 +71,16 @@ priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, side: bool, mut ban
         fail plugin_error(d, "${info.name} has no compatible input/output ports for this route")
     }
     if side && info.sidechains == 0 { fail plugin_error(d, "${info.name} has no sidechain input") }
-    if h.session.latency > 60 * opts.rate { fail plugin_error(d, "reported latency exceeds one minute") }
+    h.latency_limit = 60 * opts.rate
+    h.live = opts.live
+    if h.session.latency > h.latency_limit { fail plugin_error(d, "reported latency exceeds one minute") }
     h.expression = info.note_expression
     h.wheel = info.wheel ?? info.midi
     h.initial_tail = h.session.tail
     profile.backend = info.format.clone()
     profile.latency = h.session.latency
     profile.tail = h.session.tail
+    profile.restarts = h.session.restarts
     let samples = 2 * std.num.min(4096u64, opts.block)
     h.pcm = Vec.with_capacity<f32>(samples)
     if side { h.side = Vec.with_capacity<f32>(samples) }
@@ -105,11 +113,12 @@ priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, side: bool, mut ban
     }
 }
 
-priv fn launch(mut all: Vec<Hosted>, d: Device, opts: Options, side: bool, mut bank: Bank, mut profile: Profile)
-        -> u64 needs { host.Worker } fails { roll.Error } {
+priv fn launch(mut all: Vec<Hosted>, d: Device, opts: Options, clock: conductor.Clock, origin: u64,
+               side: bool, mut bank: Bank, mut profile: Profile) -> u64 needs { dsp.Math, host.Worker } fails { roll.Error } {
+    let (transport, _) = quantum(clock, position(clock, origin, opts.rate), opts.rate, opts.block)
     let slot = all.len()
     all.push(Hosted {})
-    bind_plugin(mut all[slot], d, opts, side, mut bank, mut profile)?
+    bind_plugin(mut all[slot], d, opts, transport, side, mut bank, mut profile)?
     slot
 }
 
@@ -161,12 +170,31 @@ priv fn submit(mut h: Hosted, d: Device, transport: host.Transport, mut block: P
     profile.lost = h.session.lost
     profile.restarts = h.session.restarts
     profile.tail = h.session.tail
-    if h.session.latency != profile.latency {
-        fail plugin_error(d, "latency changed during playback (${profile.latency} to ${h.session.latency} frames); restart to realign routes")
+    let expected = profile.latency - h.padding.ring.len()
+    if h.padding.ring.is_empty() {
+        for i in 0..h.pcm.len() / 2 {
+            block.left[base + i] = h.pcm[2 * i]
+            block.right[base + i] = h.pcm[2 * i + 1]
+        }
+    } else {
+        for i in 0..h.pcm.len() / 2 {
+            let y = aligned(mut h.padding, Pair { l: h.pcm[2 * i], r: h.pcm[2 * i + 1] })
+            block.left[base + i] = y.l
+            block.right[base + i] = y.r
+        }
     }
-    for i in 0..h.pcm.len() / 2 {
-        block.left[base + i] = h.pcm[2 * i]
-        block.right[base + i] = h.pcm[2 * i + 1]
+    if h.session.latency != expected {
+        if h.session.latency > h.latency_limit { fail plugin_error(d, "reported latency exceeds one minute") }
+        if !h.live {
+            fail plugin_error(d, "latency changed at frame ${transport.frame} ($expected to ${h.session.latency} frames); keep latency-changing settings fixed for exact rendering")
+        }
+        // Hold each live path at its high-water mark. A shorter delay only
+        // affects this plugin, never the dry mix or the delivery clock.
+        if h.session.latency > profile.latency {
+            profile.latency = h.session.latency
+            h.retime = true
+        }
+        resize_delay(mut h.padding, profile.latency - h.session.latency)
     }
     h.events.clear()
     h.pcm.clear()

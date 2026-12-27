@@ -108,6 +108,9 @@ priv fn dial(mut c: Curve, t: Time) -> f64 {
         if t.frame >= c.end { return c.to }
         return c.from + (c.to - c.from) * (t.frame - c.start).to_f64() / (c.end - c.start).to_f64()
     }
+    // A live upstream delay increase can put this insert before the last
+    // waypoint or back inside a ramp. Re-chase it from the authored values.
+    if t.frame < c.frame { c.next = 0; c.frame = 0 }
     while c.next < c.points.len() && c.points[c.next].at <= t.frame {
         c.current = c.points[c.next].value.to_f32()
         c.frame = c.points[c.next].at

@@ -74,8 +74,43 @@ struct Voice {
     double rate = 48000, phase = 0, velocity = 0, tuning = 0, bend = 0, pressure = 1, volume = 1, mod = 1;
     int key = 0, id = -1;
     bool offline = false;
-    explicit Voice(bool instrument) : instrument(instrument) {}
-    void reset() { velocity = phase = tuning = bend = 0; pressure = volume = mod = 1; }
+    // The changing-latency modes delay actual samples, unlike the metadata-
+    // only "latency" probe. Both formats exercise the same processor.
+    unsigned latency = 0, blocks = 0, cursor = 0;
+    float history[2][39]{};
+    explicit Voice(bool instrument) : instrument(instrument) {
+        if (!instrument && fault("settle")) latency = 39;
+    }
+    void reset() {
+        velocity = phase = tuning = bend = 0; pressure = volume = mod = 1;
+        cursor = 0;
+        memset(history, 0, sizeof history);
+    }
+    float delayed(int ch, float sample) {
+        if (!latency) return sample;
+        float out = history[ch][cursor];
+        history[ch][cursor] = sample;
+        if (ch && ++cursor == latency) cursor = 0;
+        return out;
+    }
+    bool timing(bool playing) {
+        auto next = latency;
+        if (fault("settle") && !playing) {
+            // The first probe can finish before the DSP chooses its delay.
+            if (++blocks >= 2) next = instrument ? 3 : offline ? 6 : 5;
+            // A frame of leftover internal audio must not reach the song.
+            history[0][0] = 1.f;
+        }
+        if (fault("unsettled")) next = latency ? 0 : 1;
+        if (!instrument && fault("live-change") && playing) {
+            if (++blocks == 4) next = 39;
+            if (blocks == 14) next = 5;
+        }
+        if (next == latency) return false;
+        latency = next;
+        cursor = 0;
+        return true;
+    }
     void note(bool down, int pitch, int note_id, double v) {
         if (down) {
             key = pitch; id = note_id; velocity = v;

@@ -66,11 +66,13 @@ clap_process_status process(P plug, const clap_process_t *block) {
                 block->out_events->try_push(block->out_events, event);
         }
         float sample = p.instrument ? p.sample() : 0;
-        for (int ch = 0; ch < 2; ++ch) block->audio_outputs[0].data32[ch][i] = p.instrument ? sample :
-            p.effect(block->audio_inputs[0].data32[ch][i], block->audio_inputs[1].data32[ch][i]);
+        for (int ch = 0; ch < 2; ++ch) block->audio_outputs[0].data32[ch][i] = p.delayed(ch, p.instrument ? sample :
+            p.effect(block->audio_inputs[0].data32[ch][i], block->audio_inputs[1].data32[ch][i]));
     }
     p.trace.begin(0, 0);
     if (at != events->size(events)) return CLAP_PROCESS_ERROR;
+    if (p.timing(block->transport->flags & CLAP_TRANSPORT_IS_PLAYING))
+        p.ext<clap_host_latency_t>(CLAP_EXT_LATENCY)->changed(p.host);
     return CLAP_PROCESS_CONTINUE;
 }
 const clap_plugin_audio_ports_t ports{
@@ -137,7 +139,7 @@ const clap_plugin_gui_t gui{
     [](P p) { return get(p).editor.child != 0; },
     [](P p) { auto &e = get(p).editor; XUnmapWindow(e.display, e.child); return true; }};
 const void *extension(P, const char *id) {
-    static const clap_plugin_latency_t latency{[](P) { return probe::fault("latency") ? 19u : 0u; }};
+    static const clap_plugin_latency_t latency{[](P p) { return probe::fault("latency") ? 19u : get(p).latency; }};
     static const clap_plugin_tail_t tail{[](P) { return 32u; }};
     static const clap_plugin_render_t render{[](P) { return false; }, [](P p, int32_t mode) {
         get(p).offline = mode == CLAP_RENDER_OFFLINE; return true;

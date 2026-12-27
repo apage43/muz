@@ -29,21 +29,19 @@ priv fn engine_reference(p: Project) -> str needs { patch.Jit, host.Worker } fai
     std.enc.hex_32(hash.finish())
 }
 
-// Run only after the paced observation. At the head compare to a fresh
-// offline graph; an interior cue instead reconstructs Desk's live pre-roll.
-// Never turn the observation boundary into a graph end or hash packet pad.
+// Compare unpaged audio after the paced observation. Hosted devices can
+// deliberately select different oversampling and latency for offline export.
 priv fn play_reference(s: Desk, q: SeekStats, pcm: [f32], mut r: EngineReport) needs { patch.Jit, host.Worker } fails { Error } {
     let .Some(p) = s.saved else { fail engine_problem("no score at playback verification") }
     let opts = live_options(s)
     plugin_options(s, mut opts)
     opts.first = q.cue
-    opts.live = q.cue != 0
+    opts.live = q.reference != "offline"
     opts.live_seek = q.cue != 0
     let e = seek_engine(p, move opts, s.cuts)?
     defer sound.close(mut e)
-    if e.first - e.at != q.chase_frames || e.latency != q.latency_frames {
-        fail engine_problem("playback and reference have different origins or latency")
-    }
+    let origin = e.at
+    if e.first - origin != q.chase_frames { fail engine_problem("playback and reference have different origins") }
     let reference = std.hash.Blake3.new()
     let accepted = std.hash.Blake3.new()
     let bytes = std.bytes.Bytes.with_capacity(ENGINE_BLOCK * 8)
@@ -63,6 +61,12 @@ priv fn play_reference(s: Desk, q: SeekStats, pcm: [f32], mut r: EngineReport) n
     if at != r.frames || (e.done && e.end == q.cue + at) != q.finished {
         fail engine_problem("playback ended at a different frame from the reference")
     }
+    // The producer may already have seen a latency change in the lookahead
+    // page beyond the comparison window. Compare at the same input boundary.
+    while e.latency < q.latency_frames && e.at - origin < q.rendered_frames && !e.done {
+        let _ = try { sound.step(p.music, p.rig, mut e, s.cuts)? } catch { err => fail export_error(p, err) }
+    }
+    if e.latency != q.latency_frames { fail engine_problem("playback and reference have different latency") }
     r.reference_blake3 = std.enc.hex_32(reference.finish())
     r.pcm_blake3 = std.enc.hex_32(accepted.finish())
     if r.pcm_blake3 != r.reference_blake3 { fail engine_problem("playback differs from the unpaged ${q.reference} reference") }

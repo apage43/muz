@@ -29,10 +29,12 @@ priv fn check_play(mut s: Desk, move p: Project, mut r: EngineReport, launched: 
         needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } fails { Error } {
     projection(mut s, p)?
     if !s.playable { fail engine_problem(s.status) }
+    let hosted = p.rig.devices.any({ d => d.hosted })
     s.saved = .Some(move p)
     s.sink = "null"
     defer stop(mut s)
-    let q = SeekStats { start: 0, cue: 0, end: s.sections[s.sections.len() - 1].end, reference: "offline" }
+    let q = SeekStats { start: 0, cue: 0, end: s.sections[s.sections.len() - 1].end,
+        reference: if hosted { "live" } else { "offline" } }
     if std.sys.Env.var_non_empty("BMZ_SEEK_AT") is .Some(value) {
         q.cue = std.num.parse_u64(value) ?? std.u64.MAX
         if q.cue >= q.end { fail Error { code: 2, message: "BMZ_SEEK_AT expects a frame inside the score (0 <= frame < ${q.end})" } }

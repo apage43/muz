@@ -25,11 +25,7 @@ pub fn cache_tap(e: Engine, route_index: u64, count: u64, mut pcm: Vec<f32>) {
 }
 
 pub fn cache_timing(e: Engine, index: u64) -> (u64, u64) {
-    for c in e.channels {
-        if c.route == index { return (c.latency, e.cache_history[index]) }
-    }
-    assert false
-    (0, 0)
+    (e.buses[index].latency, e.cache_history[index])
 }
 
 // If the listeners reached silence before the configured tail ran out, the

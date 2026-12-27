@@ -232,6 +232,32 @@ def play(root, env, period, *, end, cue=0, tail=0, silence=0):
     return r['pcm_blake3']
 
 
+def plugin_latency(root, env):
+    # Keep a dry voice sounding through both changes. The parallel rack
+    # starts later, exposing a misplaced branch, duplicated attack or lost
+    # frame even when the same mistake affects both playback passes.
+    (root / 'spine.mz').write_text('''piece shifting
+meter 1/4
+tempo 240bpm
+form verse:1
+tail 0s
+track bed = note(C4, 1beats) -> synth.studio() -> master @ -12dB
+track echo = note(E4, 0.5beats).shift(0.5beats) -> synth.studio() -> rack([[rack([[plugin("aux")], [fx.gain()]])]], mix = 75%) -> master @ -12dB
+''')
+    for fmt in ('clap', 'vst3'):
+        module = (BMZ.parent / 'host/fixtures' / f'Probe.{fmt}').resolve(strict=True)
+        (root / 'plugins.json').write_text(json.dumps({'aux': {'path': str(module), 'class': 'Probe Effect'}}))
+        reference = check(root, env, 'play', 480)
+        assert reference['master_peak'] > 0 and reference['seek']['latency_frames'] == 0
+        for fault, latency in [('settle', 5), ('live-change', 39)]:
+            r = check(root, dict(env, BMZ_PROBE_FAULT=fault), 'play', 480)
+            q = r['seek']
+            assert q['reference'] == 'live' and q['finished'] and q['latency_frames'] == latency, r
+            assert r['frames'] == r['paced_frames'] == 12000 and q['rendered_frames'] == 12000 + latency, r
+            assert not r['missing_frames'] and not r['sink_underruns'], r
+            assert r['pcm_blake3'] == reference['pcm_blake3'], (fmt, fault, r)
+
+
 def main(root):
     env = environment(root)
     source = root / 'spine.mz'
@@ -273,6 +299,7 @@ def main(root):
     check(root, {**env, 'BMZ_SEEK_AT': '0', 'BMZ_SEEK_HEAD': '1'}, 'seek', 512)
     assert source.read_text() == SEEK_RISE
     assert not list(root.rglob('*.receipt.json')) and not list(root.rglob('*.wav'))
+    plugin_latency(root, env)
 
 
 if __name__ == '__main__':

@@ -6,24 +6,23 @@ priv enum Tap { Input, Insert, Output }
 priv struct Link {
     source: u64
     tap: Tap
-    lag: Delay
+    lag: Delay = Delay {}
     gain: EdgeGain
-    offset: u64
+    offset: u64 = 0
 }
 
 priv struct Channel {
     route: u64
     cut: u64
     feeds: Vec<Link> = []
+    detectors: Vec<u64> = []
     player: Player = Player {}
     compensate: Delay = Delay {}
     effects: Vec<u64> = []
     level: Fader
-    offset: u64 = 0
-    latency: u64 = 0
 }
 
-priv struct Reader { source: u64, lag: Delay, active: bool }
+priv struct Reader { source: u64, lag: Delay = Delay {}, active: bool }
 
 /// Holds only mutable state. The immutable score, prepared assets and frozen
 /// audio are borrowed on each step, not cloned into the render job.
@@ -39,6 +38,7 @@ pub struct Engine {
     priv rate: u64
     priv block: u64
     priv prime_end: u64 = 0
+    priv emit_from: u64 = 0
     priv pre: bool
     priv profiling: bool
     priv auto_tail: bool
@@ -71,11 +71,11 @@ priv fn tap_of(edge: wire.Edge) -> Tap {
 }
 
 priv fn wire_channel(mut e: Engine, m: score.Score, p: Plan, opts: Options, choice: Selection,
-                     i: u64, offsets: [u64], latencies: [u64], cuts: [Cut]) -> Channel needs { patch.Jit, host.Worker } fails { roll.Error } {
+                     i: u64, cuts: [Cut]) -> Channel needs { patch.Jit, host.Worker } fails { roll.Error } {
     let r = p.routes[i]
     let c = Channel { route: i, cut: choice.frozen[i], level: fader(m, opts, r) }
     if e.key_plan.is_some() { c.level.windows = false }
-    if c.cut != std.u64.MAX { c.latency = cuts[c.cut].latency; return c }
+    if c.cut != std.u64.MAX { e.buses[i].latency = cuts[c.cut].latency; return c }
     if r.source != std.u64.MAX {
         if e.key_plan is .Some(single) {
             if r.track == e.key_track {
@@ -89,38 +89,64 @@ priv fn wire_channel(mut e: Engine, m: score.Score, p: Plan, opts: Options, choi
                 if feed.key && edge.stage == d.path {
                     c.player.detector = feed.source
                     c.player.detector_gain = link_gain(edge.db)
-                    c.player.offset = latencies[feed.source]
-                    c.player.prime = c.player.offset
                 }
             }
-            c.player.plugin = launch(mut e.hosts, d, opts, c.player.detector != std.u64.MAX, mut c.player.bank, mut e.profiles[r.source])?
-            c.player.latency = c.player.offset + e.profiles[r.source].latency
+            c.player.plugin = launch(mut e.hosts, d, opts, m.env.clock, e.at, c.player.detector != std.u64.MAX, mut c.player.bank, mut e.profiles[r.source])?
         } else if c.player.kind == .Sung { e.profiles[r.source].backend = p.devices[r.source].realization.clone() }
-        c.offset = c.player.latency
-        if c.player.kind != .Hosted { e.profiles[r.source].latency = c.offset }
+        if c.player.kind != .Hosted { e.profiles[r.source].latency = c.player.latency }
         if c.player.kind == .Program { e.profiles[r.source].backend = if opts.interpreted { "interpreter" } else { "llvm" } }
     }
     for feed in choice.through[i] {
-        let edge = m.routing.edges[feed.edge]
-        let latency = if tap_of(edge) == .Input { offsets[feed.source] } else { latencies[feed.source] }
-        c.offset = std.num.max(c.offset, latency)
-    }
-    if c.player.kind != .Kit && c.player.kind != .None { c.compensate = delay(c.offset - c.player.latency) }
-    for feed in choice.through[i] {
-        if feed.key { continue }
+        if feed.key { c.detectors.push(feed.source); continue }
         let edge = m.routing.edges[feed.edge]
         let tap = tap_of(edge)
         let gain = edge_gain(m, opts, edge)
-        let offset = if tap == .Input { offsets[feed.source] } else { latencies[feed.source] }
-        c.feeds.push(Link { source: feed.source, tap, offset, lag: delay(c.offset - offset), gain: move gain })
+        c.feeds.push(Link { source: feed.source, tap, gain: move gain })
     }
-    c.latency = c.offset
     for index in r.chain {
-        let slot = processor(m, p, opts, index, c.latency, choice.through[i], latencies, mut e.kernels, mut e.hosts, mut e.profiles, mut e.stages)?
-        c.latency += e.stages[slot].latency
+        let slot = processor(m, p, opts, index, e.at, choice.through[i], mut e.kernels, mut e.hosts, mut e.profiles, mut e.stages)?
         c.effects.push(slot)
     }
     c
+}
+
+// The same topological pass wires the initial graph and handles a live
+// increase between blocks. Never reload a plugin, replay notes or rewind
+// the delivery clock. Only the additional lead-in is withheld from output.
+priv fn align_routes(mut e: Engine) {
+    let previous = e.latency
+    let elapsed = e.at - (e.prime_end - previous)
+    for c in mut e.channels {
+        if c.cut == std.u64.MAX {
+            if c.player.kind == .Hosted {
+                if c.player.detector != std.u64.MAX {
+                    let next = e.buses[c.player.detector].latency
+                    c.player.prime += next - c.player.offset
+                    c.player.offset = next
+                }
+                c.player.latency = c.player.offset + e.profiles[c.player.device].latency
+            }
+            let offset = c.player.latency
+            for key in c.detectors { offset = std.num.max(offset, e.buses[key].latency) }
+            for f in mut c.feeds {
+                f.offset = if f.tap == .Input { e.buses[f.source].offset } else { e.buses[f.source].latency }
+                offset = std.num.max(offset, f.offset)
+            }
+            if c.player.kind != .Kit && c.player.kind != .None { resize_delay(mut c.compensate, offset - c.player.latency) }
+            for f in mut c.feeds { resize_delay(mut f.lag, offset - f.offset) }
+            e.buses[c.route].offset = offset
+            let total = offset
+            for slot in c.effects { total += align_insert(mut e.stages, slot, total, elapsed, e.buses, mut e.profiles) }
+            e.buses[c.route].latency = total
+        }
+        e.latency = std.num.max(e.latency, e.buses[c.route].latency)
+    }
+    for r in mut e.readers {
+        if r.active { resize_delay(mut r.lag, e.latency - e.buses[r.source].latency) }
+    }
+    let extra = e.latency - previous
+    e.prime_end += extra
+    e.emit_from = std.num.max(e.emit_from, e.at) + extra
 }
 
 priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [Cut]) needs { patch.Jit, host.Worker } fails { roll.Error } {
@@ -129,8 +155,6 @@ priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [
     // Resolve meters after selecting dependencies. In particular, a meter
     // upstream of a frozen bus must not bring the live instrument back.
     for id in opts.meters { choice.outputs.push(require_route(p, id)?) }
-    let offsets = Vec.filled<u64>(p.routes.len(), 0)
-    let latencies = Vec.filled<u64>(p.routes.len(), 0)
     let tails = Vec.filled<u64>(p.routes.len(), 0)
     for d in p.devices { e.profiles.push(Profile { path: d.path.clone() }) }
     for i in 0..p.routes.len() { e.buses.push(Bus {}) }
@@ -138,10 +162,7 @@ priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [
     let history = 0u64
     for i in p.order {
         if !choice.active[i] { continue }
-        let c = wire_channel(mut e, m, p, opts, choice, i, offsets, latencies, cuts)?
-        offsets[i] = c.offset
-        latencies[i] = c.latency
-        e.latency = std.num.max(e.latency, c.latency)
+        let c = wire_channel(mut e, m, p, opts, choice, i, cuts)?
         let r = p.routes[i]
         let cached = c.cut != std.u64.MAX && cuts[c.cut].cached
         if cached {
@@ -175,8 +196,7 @@ priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [
     e.cache_history = move tails
     e.minimum = std.num.min(e.end, std.num.max(e.form, last.saturating_add(history)))
     for i in choice.outputs {
-        let lag = if choice.active[i] { e.latency - latencies[i] } else { 0u64 }
-        e.readers.push(Reader { source: i, active: choice.active[i], lag: delay(lag) })
+        e.readers.push(Reader { source: i, active: choice.active[i] })
         e.signals.push(Signal { id: p.routes[i].id.clone(), pcm: Vec.with_capacity<f32>(e.block * 2) })
     }
 }
@@ -206,7 +226,9 @@ priv fn start_engine(m: score.Score, p: Plan, opts: Options, cuts: [Cut], track:
         pre: opts.pre, profiling: opts.profile, times: Vec.filled<Time>(opts.block, Time {}), work: planes(opts.block),
         key_track: track, key_plan: move note }
     try { configure(mut e, m, p, opts, cuts)? } catch { err => { close(mut e); fail err } }
-    e.prime_end = at + e.latency
+    e.prime_end = at
+    e.emit_from = opts.first
+    align_routes(mut e)
     move e
 }
 
@@ -282,7 +304,7 @@ priv fn run_channel(m: score.Score, p: Plan, mut e: Engine, j: u64, cuts: [Cut],
     }
     std.mem.swap(mut e.buses[index].insert, mut e.work)
     let pre = e.buses[index].insert
-    let latency = e.channels[j].latency
+    let latency = e.buses[index].latency
     let lead = latency.saturating_sub(elapsed)
     let fixed = e.channels[j].level.fixed && !e.channels[j].level.windows
     for i in 0..n {
@@ -310,15 +332,15 @@ pub fn step(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut]) -> u64 needs { 
     let changed = patch.NativeCode.audio_begin()
     defer patch.NativeCode.audio_end(changed)
     for j in 0..e.channels.len() { run_channel(m, p, mut e, j, cuts, n)? }
-    if e.auto_tail {
-        for h in e.hosts {
-            if h.session.tail > h.initial_tail { e.minimum = e.end; break }
-        }
+    let retime = false
+    for h in mut e.hosts {
+        if h.retime { retime = true; h.retime = false }
+        if e.auto_tail && h.session.tail > h.initial_tail { e.minimum = e.end }
     }
     let count = 0u64
     for i in 0..n {
         let at = e.at + i
-        let emit = at >= e.first + e.latency
+        let emit = at >= e.emit_from
         let loud = false
         for j in 0..e.readers.len() {
             let x = Pair {}
@@ -334,7 +356,7 @@ pub fn step(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut]) -> u64 needs { 
         if e.auto_tail && at >= e.latency {
             e.quiet = if loud { 0u64 } else { e.quiet + 1 }
             let next = at + 1 - e.latency
-            if next > e.first && next >= e.minimum && e.quiet >= e.rate / 8 {
+            if emit && next >= e.minimum && e.quiet >= e.rate / 8 {
                 e.end = next
                 break
             }
@@ -342,6 +364,7 @@ pub fn step(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut]) -> u64 needs { 
     }
     e.at += n
     e.done = e.at >= e.end + e.latency
+    if retime && !e.done { align_routes(mut e) }
     count
 }
 

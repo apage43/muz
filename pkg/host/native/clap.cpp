@@ -102,7 +102,7 @@ class Clap final : public Plugin {
         ++p.lost;
         return false;
     }};
-    void update_timing() {
+    void update_timing() override {
         if (auto *l = ext<clap_plugin_latency_t>(CLAP_EXT_LATENCY)) latency = l->get(plug);
         if (auto *t = ext<clap_plugin_tail_t>(CLAP_EXT_TAIL)) tail = t->get(plug);
     }
@@ -260,6 +260,12 @@ public:
         require(processing, "CLAP processing failed to start");
         refresh();
     }
+    void reset_audio() override {
+        audio = true;
+        plug->reset(plug);
+        audio = false;
+        steady = 0;
+    }
     void stop() override {
         if (!active) return;
         audio = true;
@@ -310,6 +316,9 @@ public:
         audio = false;
         require(status != CLAP_PROCESS_ERROR, "CLAP processor failed");
         steady += frames;
+        // Some adapters announce a new delay from process, not activate.
+        // Report it at this boundary, before the next block is scheduled.
+        if (timing.exchange(false)) update_timing();
     }
     void load(const Bytes &bytes) override {
         struct Reader { const Bytes &data; size_t offset; } r{bytes, 0};

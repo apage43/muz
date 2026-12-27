@@ -196,6 +196,12 @@ pub fn editor(mut s: Session, parent: u64) -> bool needs { Worker } { command(mu
 pub fn hide(mut s: Session) -> bool needs { Worker } { command(mut s, 10, "", 0.0, [], 0) }
 pub fn status(mut s: Session) -> bool needs { Worker } { command(mut s, 11, "", 0.0, [], 0) }
 
+/// After restoring the patch and its parameters, before wiring audio routes.
+pub fn settle(mut s: Session, clock: Transport) -> bool needs { Worker } {
+    let empty = Vec.new<f32>()
+    request(mut s, [15u64, 0u64, 0u64, 0u64, 0u64], clock, "", "", [], [], mut empty, [])
+}
+
 /// In-place stereo main bus, optional stereo auxiliary bus, 1..4096 frames.
 pub fn process(mut s: Session, clock: Transport, events: [Event], mut pcm: [f32], sidechain: [f32]) -> bool needs { Worker } {
     request(mut s, [6u64, 0u64, 0u64, 0u64, 0u64], clock, "", "", [], events, mut pcm, sidechain)
