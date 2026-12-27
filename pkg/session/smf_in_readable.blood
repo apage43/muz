@@ -1,0 +1,113 @@
+namespace session
+
+priv fn in_refuse(reason: str) -> Error {
+    Error { message: "cannot reconstruct readable notation because $reason. Omit `--readable` to keep performed lengths." }
+}
+
+priv fn in_distance(a: u64, b: u64) -> u64 { if a < b { b - a } else { a - b } }
+
+// Lengths in thirty-seconds: t, s, s., e, e., q, q., h, h., w, w.
+// A tied release is only a prediction here. Verification uses the compiled
+// performance, where the gate applies to the final segment of the tie.
+priv const IN_LENGTHS: [u64; 11] = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48]
+
+priv fn in_choose(g: InGroup, gate: u64) -> (u64, u64) {
+    let best = std.u64.MAX
+    let length = 0u64
+    for n in IN_LENGTHS {
+        let ticks = n * (roll.PPQ / 8)
+        if ticks > g.stop - g.at { break }
+        let error = in_distance(g.at + ticks * gate / 100, g.end)
+        if error < best { best = error; length = ticks }
+        else { break }
+    }
+    (best, length)
+}
+
+priv fn in_worst(voices: [Vec<InGroup>], gate: u64, limit: u64) -> u64 {
+    let worst = 0u64
+    for voice in voices {
+        for g in voice {
+            let (error, _) = in_choose(g, gate)
+            if error > limit { return std.u64.MAX }
+            worst = std.num.max(worst, error)
+        }
+    }
+    worst
+}
+
+priv fn in_infer(sec: conductor.Section, mut voices: Vec<Vec<InGroup>>, limit: u64) -> u64 fails { Error } {
+    for voice in mut voices {
+        for g in mut voice {
+            let snapped = sketch.snap(g.at, sec.start, roll.PPQ / 8)
+            if snapped >= sec.end || in_distance(snapped, g.at) > limit {
+                fail in_refuse("onset at tick ${g.at} cannot fit the grid within $limit ticks")
+            }
+            g.at = snapped
+        }
+        for i in 0..voice.len() {
+            let stop = if i + 1 == voice.len() { sec.end } else { voice[i + 1].at }
+            voice[i].stop = stop
+        }
+    }
+    // Minimize the maximum release error; descending order prefers the
+    // larger gate when two gates fit equally well.
+    let best = std.u64.MAX
+    let gate = 0u64
+    for i in 0..100 {
+        let candidate = 100u64 - i
+        let worst = in_worst(voices, candidate, std.num.min(limit, best))
+        if worst < best { best = worst; gate = candidate }
+        if best == 0 { break }
+    }
+    if gate == 0 { fail in_refuse("no common gate and named durations fit section `${sec.id}` within $limit ticks") }
+    for voice in mut voices {
+        for g in mut voice {
+            let (_, length) = in_choose(g, gate)
+            g.end = g.at + length
+        }
+    }
+    gate
+}
+
+priv fn in_failed(opt: MidiImport, reason: str) -> Error {
+    if opt.readable.is_some() { return in_refuse(reason) }
+    Error { message: "written part failed playback verification: $reason" }
+}
+
+priv fn in_signed(ticks: i64) -> str { if ticks < 0 { "$ticks" } else { "+$ticks" } }
+
+// Compare successive attacks of each pitch. Across pitches the order can
+// change when nearby onsets snap into a chord. Ordinary import is checked
+// against the retained, section-clipped edges with an exact (zero) budget.
+priv fn in_verify(compiled: score.Score, opt: MidiImport, input: [InNote], mut timing: Vec<MidiEdge>) needs { dsp.Math } fails { Error } {
+    let .Some(plan) = x_generic(compiled, opt.part) else { fail in_failed(opt, "the written part has no generic performance") }
+    let played = x_notes(compiled.env.clock, plan)
+    if played.len() != input.len() { fail in_failed(opt, "expected ${input.len()} sounding notes, reconstructed ${played.len()}") }
+    played.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else { a.end.cmp(b.end) } }
+    let by_key = Vec.filled<Vec<u64>>(128, [])
+    for i in 0..played.len() {
+        let actual = played[i]
+        let pitch = plan.tones[actual.tones[0]].pitch
+        if pitch < 0.0 || pitch > 127.0 || pitch != pitch.round() { fail in_failed(opt, "reconstruction changed a sounding pitch") }
+        by_key[pitch.to_u64()].push(i)
+    }
+    let next = [0u64; 128]
+    let limit = opt.readable ?? 0
+    for n in input {
+        let pos = next[n.key]
+        if pos >= by_key[n.key].len() { fail in_failed(opt, "reconstruction changed the pitch of MIDI ${n.key} at tick ${n.start}") }
+        next[n.key] += 1
+        let actual = played[by_key[n.key][pos]]
+        let onset = actual.start.to_i64() - n.start.to_i64()
+        let release = actual.end.to_i64() - n.end.to_i64()
+        let changed = false
+        for j in actual.tones { if plan.tones[j].pitch != n.key.to_f64() { changed = true; break } }
+        if changed || in_distance(actual.start, n.start) > limit || in_distance(actual.end, n.end) > limit {
+            fail in_failed(opt, "MIDI ${n.key} at tick ${n.start} failed playback verification (onset ${in_signed(onset)}, release ${in_signed(release)}, budget $limit ticks)")
+        }
+        if opt.readable.is_some() {
+            timing.push(MidiEdge { key: n.key, start: n.start, gate_percent: n.gate, onset_error: onset, release_error: release })
+        }
+    }
+}

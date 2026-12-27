@@ -1,0 +1,185 @@
+namespace session
+
+priv fn dl_beats(tick: u64) -> f64 { tick.to_f64() / roll.PPQ.to_f64() }
+
+priv fn dl_point(mut xml: str, tick: u64, value: f64, ramp: bool) {
+    xml.push("<RealPoint time=\"")
+    std.text.push_f64_shortest(mut xml, dl_beats(tick))
+    xml.push("\" value=\"")
+    std.text.push_f64_shortest(mut xml, value)
+    xml.push(if ramp { "\" interpolation=\"linear\"/>" } else { "\" interpolation=\"hold\"/>" })
+}
+
+// The host feeds tuning to a pitch glide unless the instrument itself reads
+// the tuning slot. Hosted third-party plugins receive channel and note data
+// directly; do not apply the native plug-in's MIDI resolution policy to them.
+@derive(Copy)
+priv struct DlTarget { native: bool, tuning: bool, lanes: u64 }
+
+priv fn dl_target(d: sound.Device) -> DlTarget {
+    if d.hosted { return DlTarget { native: false, tuning: false, lanes: 0 } }
+    let lanes: u64 = if d.graph is .Some(g) { g.expression_reads | 0x13 } else {
+        match d.id {
+            "sampler.sfz" | "sampler.dir" | "sampler.zones" => 0x1f,
+            "synth.studio" | "vocal.synth" | "sampler.clean_strat" => 1,
+            "synth.waveguide" => 0x11,
+            "synth.string_instrument" | "synth.woodwind" => 0xff,
+            "synth.kit" => 0x13,
+            "synth.drums" => 0,
+            _ => return DlTarget { native: true, tuning: false, lanes: 0xff },
+        }
+    }
+    DlTarget { native: true, tuning: (lanes & 8) != 0, lanes }
+}
+
+priv struct DlExpression { name: str, unit: str, owner: str = "", points: str = "" }
+
+// Keep the last endpoint pending: another tied attack can interrupt its
+// glide. In that case the new ramp starts at the pitch actually reached.
+priv fn dl_pitch(c: conductor.Clock, plan: perform.Plan, note: XNote, key: f64, target: DlTarget,
+                 mut report: Fidelity) -> DlExpression needs { dsp.Math } {
+    let lane = DlExpression { name: "transpose", unit: "semitones" }
+    let start = note.start
+    let end = start
+    let from = plan.tones[note.tones[0]].pitch - key
+    let to = from
+    let mapped = target.tuning || from != 0.0
+    for i in 1..note.tones.len() {
+        let t = plan.tones[note.tones[i]]
+        let at = x_tick(c, t.onset)
+        let finish = if t.glide_s > 0.0 { x_tick(c, t.onset + t.glide_s) } else { at }
+        let interrupted = at < end
+        if interrupted {
+            from += (to - from) * (at - start).to_f64() / (end - start).to_f64()
+        } else {
+            dl_point(mut lane.points, end - note.start, to, false)
+            from = to
+        }
+        if interrupted || finish > at { dl_point(mut lane.points, at - note.start, from, finish > at) }
+        if finish > at { mapped = true }
+        start = at
+        end = std.num.max(at, finish)
+        to = t.pitch - key
+    }
+    dl_point(mut lane.points, end - note.start, to, false)
+    if target.native && mapped { x_record(mut report, "note.glide_mapped", plan.part, "Approximated") }
+    lane
+}
+
+priv fn dl_expression(mut lanes: Vec<DlExpression>, c: conductor.Clock, part: str, t: perform.Tone, arg: roll.Arg,
+                      start: u64, limit: u64, target: DlTarget, mut report: Fidelity) needs { dsp.Math } {
+    let (slot, name, unit): (u64, str, str) = match arg.name {
+        "volume" => (0, "gain", "linear"),
+        "pan" => (1, "pan", "normalized"),
+        "pitch" | "tuning" => (3, "transpose", "semitones"),
+        "level" => (4, "gain", "linear"),
+        "brightness" | "timbre" => (6, "timbre", "normalized"),
+        "pressure" | "aftertouch" => (7, "pressure", "normalized"),
+        "expression" | "expr" | "vibrato" => {
+            x_record(mut report, "note.expression_unmapped", part, "Dropped")
+            return
+        }
+        _ => return,
+    }
+    if target.native && slot == 3 && !target.tuning { return }
+    if target.native && slot == 4 { x_record(mut report, "note.expression_mapped", part, "Approximated") }
+    // Use the written breakpoints, not the stepped samples a particular
+    // renderer consumes. Phase is relative to the performed segment in seconds.
+    let count = arg.list.len() / 2
+    if count > 1 && (target.lanes & (1u64 << slot)) != 0 {
+        for j in 1..count {
+            if arg.list[j * 2 + 1].to_f32() != arg.list[1].to_f32() {
+                x_record(mut report, "note.expression_ramped", part, "Approximated")
+                break
+            }
+        }
+    }
+    let index = lanes.find_index({ lane => lane.name == name }) ?? lanes.len()
+    if index == lanes.len() { lanes.push(DlExpression { name, unit, owner: arg.name.clone() }) }
+    let conflict = lanes[index].owner != arg.name
+    let prepend = count != 0 && arg.list[0].to_f32() > 0.0
+    let size = if count == 0 { 1u64 } else if prepend { count + 1 } else { count }
+    let span = (t.release - t.onset).max(0.0)
+    for i in 0..size {
+        let j = if prepend && i > 0 { i - 1 } else { i }
+        let phase = if count == 0 || (i == 0 && prepend) { 0.0 } else { arg.list[2 * j].to_f32().to_f64().clamp(0.0, 1.0) }
+        let at = x_tick(c, t.onset + span * phase)
+        if at >= limit { break }
+        let raw = if count == 0 { arg.value } else { arg.list[2 * j + 1] }
+        let value = raw.to_f32().to_f64()
+        if slot == 1 {
+            if !value.is_finite() || value < -1.0 || value > 1.0 {
+                x_record(mut report, "note.pan_out_of_range", part, "Approximated")
+            }
+            value = if value.is_finite() { (value.clamp(-1.0, 1.0) + 1.0) * 0.5 } else { 0.5 }
+        }
+        if !conflict { dl_point(mut lanes[index].points, at - start, value, i + 1 < size) }
+    }
+    if conflict { x_record(mut report, "note.expression_conflict", part, "Approximated") }
+}
+
+priv fn dl_note(mut xml: str, c: conductor.Clock, plan: perform.Plan, pattern: roll.Pattern, note: XNote,
+                target: DlTarget, mut next: u64, mut report: Fidelity) needs { dsp.Math } {
+    let first = plan.tones[note.tones[0]]
+    let rounded = first.pitch.round()
+    let key = rounded.clamp(0.0, 127.0)
+    if rounded != key { x_record(mut report, "note.pitch_out_of_range", plan.part, "Approximated") }
+    let gain = false
+    for i in note.tones {
+        let velocity = plan.tones[i].velocity
+        if !velocity.is_finite() || velocity < 0.0 || velocity > 1.0 {
+            x_record(mut report, "note.velocity_out_of_range", plan.part, "Approximated")
+        }
+        if velocity != first.velocity { gain = true }
+    }
+    xml.push("<Note time=\"")
+    std.text.push_f64_shortest(mut xml, dl_beats(note.start))
+    xml.push("\" duration=\"")
+    std.text.push_f64_shortest(mut xml, dl_beats(note.end - note.start))
+    xml.push("\" channel=\"0\" key=\"${key.to_u64()}\" vel=\"")
+    std.text.push_f32_shortest(mut xml, if first.velocity.is_finite() { first.velocity.clamp(0.0, 1.0).to_f32() } else { 0.0 })
+    let lanes = Vec.new<DlExpression>()
+    if note.tones.len() > 1 || first.pitch != key {
+        lanes.push(dl_pitch(c, plan, note, key, target, mut report))
+    }
+    if gain {
+        x_record(mut report, "note.tie_velocity_gain", plan.part, "Approximated")
+        let lane = DlExpression { name: "gain", unit: "linear" }
+        let base = first.velocity.max(std.f32.MIN_POSITIVE.to_f64())
+        for i in note.tones {
+            let t = plan.tones[i]
+            dl_point(mut lane.points, x_tick(c, t.onset) - note.start, t.velocity / base, false)
+        }
+        lanes.push(move lane)
+    }
+    for i in 0..note.tones.len() {
+        let t = plan.tones[note.tones[i]]
+        if !t.extra.is_empty() { continue }
+        let args = pattern.notes[t.index].express
+        if args.is_empty() { continue }
+        let limit = if i + 1 < note.tones.len() { x_tick(c, plan.tones[note.tones[i + 1]].onset) } else { std.u64.MAX }
+        let order = Vec.new<u64>()
+        if args.len() > 1 {
+            for j in 0..args.len() { order.push(j) }
+            order.sort_by { a, b => args[a].name.cmp(args[b].name) }
+        }
+        for j in 0..args.len() {
+            let arg = args[if order.is_empty() { j } else { order[j] }]
+            dl_expression(mut lanes, c, plan.part, t, arg, note.start, limit, target, mut report)
+        }
+    }
+    if lanes.is_empty() { xml.push("\"/>"); return }
+    xml.push("\">")
+    if lanes.len() > 1 {
+        let id = x_id(mut next)
+        xml.push("<Lanes id=\"$id\">")
+    }
+    for lane in lanes {
+        let id = x_id(mut next)
+        xml.push("<Points id=\"$id\" unit=\"${lane.unit}\"><Target expression=\"${lane.name}\"/>")
+        xml.push(lane.points)
+        xml.push("</Points>")
+    }
+    if lanes.len() > 1 { xml.push("</Lanes>") }
+    xml.push("</Note>")
+}

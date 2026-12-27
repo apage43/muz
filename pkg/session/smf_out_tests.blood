@@ -1,0 +1,41 @@
+namespace session
+
+test "SMF reports a solo as a performance loss even though channel mix stays outside MIDI" {
+    provide { dsp.Math } {
+        let song = r#"piece layers
+meter 4/4
+tempo 120bpm
+form a:1
+part line in a : Poly { score { | c4:w | } }
+track first = line -> synth.studio() -> master @ -3dB, pan = 0.25
+track second = line -> synth.studio() -> master
+"#
+        let source = roll.Source { path: "song.mz", text: song.clone(), decls: syntax.declarations(song, 0)? }
+        let music = score.compile([move source], 0, false, [], .None)?
+        let p = Project { root: ".", file: "song.mz", generation: 0, source: move song, revision: "layers",
+                          music: move music, checks: gate.Report {} }
+        let report = Fidelity {}
+        let bytes = x_smf(p, mut report, ["second"])?
+        assert report.issues.len() == 1
+        assert report.issues[0].code == "channel.mute_solo_not_midi" && report.issues[0].node_path == "second"
+        assert report.issues[0].severity == "Dropped"
+        assert report.outside_format.any({ issue => issue.code == "channel.mix_not_midi" && issue.node_path == "first" })
+        // The file still carries both layers, which is why solo is a loss.
+        assert bytes.byte(10) == 0 && bytes.byte(11) == 3
+    }
+}
+
+test "SMF grades half-grid offsets against elapsed time, and keeps a zero velocity LSB unambiguous" {
+    provide { dsp.Math } {
+        let report = Fidelity {}
+        let c = conductor.Clock { tempo: [conductor.Tempo { end: roll.PPQ, end_seconds: 2.0, bpm: 30.0, last: 30.0 }], end: roll.PPQ }
+        // At 30 bpm a canonical tick is a tenth of a 48 kHz sample.
+        assert smf_place(c, 10, conductor.seconds(c, 10), "hit", mut report) == 0
+        assert report.issues.is_empty()
+        assert smf_place(c, 16, conductor.seconds(c, 16), "hit", mut report) == 1
+        assert report.issues.len() == 1 && report.issues[0].code == "timing.quantized"
+        let (msb, lsb) = smf_velocity(0.5, "hit", mut report)
+        assert msb == 64 && lsb == 1
+        assert report.issues.len() == 1
+    }
+}

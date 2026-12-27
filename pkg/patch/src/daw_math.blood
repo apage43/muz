@@ -1,0 +1,110 @@
+namespace patch
+
+// Serde's externally tagged PatchOp uses strings for unit variants, a
+// scalar for newtypes, arrays for tuples and objects for named operands.
+priv fn daw_unit(mut s: DawOps, name: str) -> u64 {
+    s.w.str(name)
+    s.count += 1
+    s.count - 1
+}
+
+priv fn daw_const(mut s: DawOps, value: f32) -> u64 {
+    s.w.begin_object()
+    s.w.field_f64("Const", value.to_f64())
+    s.w.end_object()
+    s.count += 1
+    s.count - 1
+}
+
+priv fn daw_ref(mut s: DawOps, name: str, x: u64) -> u64 {
+    s.w.begin_object()
+    s.w.field_u64(name, x)
+    s.w.end_object()
+    s.count += 1
+    s.count - 1
+}
+
+priv fn daw_pair(mut s: DawOps, name: str, x: u64, y: u64) -> u64 {
+    s.w.begin_object()
+    s.w.key(name)
+    s.w.begin_array()
+    s.w.u64(x)
+    s.w.u64(y)
+    s.w.end_array()
+    s.w.end_object()
+    s.count += 1
+    s.count - 1
+}
+
+priv fn daw_begin(mut s: DawOps, name: str) {
+    s.w.begin_object()
+    s.w.key(name)
+    s.w.begin_object()
+}
+
+priv fn daw_state(mut s: DawOps, name: str, state: u64) {
+    daw_begin(mut s, name)
+    s.w.field_u64("state_slot", state)
+}
+
+priv fn daw_end(mut s: DawOps) -> u64 {
+    s.w.end_object()
+    s.w.end_object()
+    s.count += 1
+    s.count - 1
+}
+
+priv fn daw_clamp(mut s: DawOps, src: u64, lo: u64, hi: u64) -> u64 {
+    daw_begin(mut s, "Clamp")
+    s.w.field_u64("src", src)
+    s.w.field_u64("min", lo)
+    s.w.field_u64("max", hi)
+    daw_end(mut s)
+}
+
+priv fn daw_osc(mut s: DawOps, state: u64, wave: u64, freq: u64, duty: u64, fm: u64, phase: u64) -> u64 {
+    daw_state(mut s, "Osc", state)
+    s.w.field_u64("waveform", wave)
+    s.w.field_u64("freq", freq)
+    s.w.field_u64("duty", duty)
+    s.w.field_u64("fm", fm)
+    s.w.field_u64("phase", phase)
+    daw_end(mut s)
+}
+
+priv fn daw_scale(mut s: DawOps, x: u64, factor: f32) -> u64 {
+    let k = daw_const(mut s, factor)
+    daw_pair(mut s, "Mul", x, k)
+}
+
+priv fn daw_shift(mut s: DawOps, x: u64, offset: f32) -> u64 {
+    let k = daw_const(mut s, offset)
+    daw_pair(mut s, "Add", x, k)
+}
+
+// Both trig and tempo-synced oscillation drive phase directly. A triangle
+// at zero frequency would freeze the native integrator, so fold a saw.
+priv fn daw_phase(mut s: DawOps, state: u64, wave: u64, phase: u64) -> u64 {
+    let zero = daw_const(mut s, 0.0)
+    let duty = daw_const(mut s, 0.5)
+    if wave != 3 { return daw_osc(mut s, state, wave, zero, duty, zero, phase) }
+    let shifted = daw_shift(mut s, phase, 0.25)
+    let saw = daw_osc(mut s, state, 1, zero, duty, zero, shifted)
+    let magnitude = daw_ref(mut s, "Abs", saw)
+    let two = daw_const(mut s, 2.0)
+    let twice = daw_pair(mut s, "Mul", two, magnitude)
+    let one = daw_const(mut s, 1.0)
+    daw_pair(mut s, "Sub", one, twice)
+}
+
+priv fn daw_lfo(mut s: DawOps, state: u64, wave: u64, period: u64, offset: u64) -> u64 {
+    let beats = daw_unit(mut s, "SongBeats")
+    let lo = daw_const(mut s, 1.0)
+    let hi = daw_const(mut s, std.f32.MAX)
+    let ticks = daw_clamp(mut s, period, lo, hi)
+    let ppq = daw_const(mut s, roll.PPQ.to_f32())
+    let duration = daw_pair(mut s, "Div", ticks, ppq)
+    let cycles = daw_pair(mut s, "Div", beats, duration)
+    let phase = daw_pair(mut s, "Add", cycles, offset)
+    daw_phase(mut s, state, wave, phase)
+}

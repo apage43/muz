@@ -8,7 +8,7 @@ BUILD := $(CURDIR)/build
 BC := $(BLOOD) --db $(BUILD)/db
 GUI := BLOOD_CC="$(CURDIR)/tools/cc"
 
-.PHONY: bootstrap load worker headless desk studio check plugin test-dsp test-session test-decision test-desk test-writing test-language test-sound test-record test-studio test-windows test-compat
+.PHONY: bootstrap load worker headless desk studio check plugin test-dsp test-session test-decision test-desk test-writing test-language test-sound test-record test-interchange test-studio test-windows test-compat
 bootstrap:
 	@tools/bootstrap $(if $(filter desk studio test-desk test-studio test-windows check,$(MAKECMDGOALS)),desk)
 
@@ -64,6 +64,9 @@ test-record: headless
 	python3 tools/check-record.py "$(BUILD)/bmz"
 	python3 tools/check-acoustic.py "$(BUILD)/bmz"
 
+test-interchange: headless
+	python3 tools/check-interchange.py "$(BUILD)/bmz"
+
 # The Rust reference binaries are test inputs, never product dependencies.
 test-compat: headless
 	@test -x "$(MZ)" && test -x "$(MZ_EVENTS)" || { echo 'Set MZ and MZ_EVENTS to the reference CLI and scheduler.' >&2; exit 2; }
@@ -88,4 +91,4 @@ test-studio: studio
 test-windows: studio
 	python3 tools/check-windows.py "$(BUILD)/bmz"
 
-check: test-session test-decision test-desk test-dsp test-language test-writing test-sound test-record test-studio
+check: test-session test-decision test-desk test-writing test-language test-sound test-record test-interchange test-studio

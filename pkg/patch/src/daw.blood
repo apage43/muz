@@ -1,0 +1,133 @@
+namespace patch
+
+// The native program has separate address spaces for scalar state, delay
+// lines, shapes and wave banks. Split the shared Blood arenas once, retaining
+// sharing between all users of each table or bank.
+priv struct DawLayout {
+    delay: Vec<u64>
+    delay_count: u64 = 0
+    table: Vec<u64>
+    shapes: Vec<u64> = []
+    waves: Vec<u64> = []
+    first_zone: Vec<u64> = []
+    period: Vec<bool>
+}
+
+priv fn daw_layout(c: Lower) -> DawLayout fails { roll.Error } {
+    let layout = DawLayout {
+        delay: Vec.filled<u64>(c.p.slots, 0), table: Vec.filled<u64>(c.p.tables.len(), NO_REG),
+        period: Vec.filled<bool>(c.p.code.len(), false),
+    }
+    for i in c.p.code {
+        if i.op is .String | .DelayRead {
+            layout.delay[i.slot.to_u64()] = layout.delay_count
+            layout.delay_count += 1
+        } else if i.op == .Shape && layout.table[i.index] == NO_REG {
+            layout.table[i.index] = layout.shapes.len()
+            layout.shapes.push(i.index)
+        } else if i.op == .Wavetable && layout.table[i.index] == NO_REG {
+            layout.table[i.index] = layout.waves.len()
+            layout.waves.push(i.index)
+        } else if i.op == .Lfo {
+            let id = i.args[0]
+            // The unit conversion and its private PPQ literal are emitted
+            // together by wired_signal. Neither is a native instruction.
+            let period = c.p.code[id]
+            if period.op == .Mul {
+                layout.period[id] = true
+                layout.period[period.args[1]] = true
+            }
+        }
+    }
+    let first = 0u64
+    for bank in c.zones {
+        layout.first_zone.push(first)
+        first += bank.items.len()
+        if first > std.u32.MAX.to_u64() { fail muse.problem(c.p.graph.site, "E0247", "too many native patch sample zones") }
+    }
+    move layout
+}
+
+// The index of an emitted op is its destination register. Some Blood ops
+// expand to multiple native ops; output nodes are aliases, not instructions.
+priv struct DawOps {
+    w: std.json.Writer
+    count: u64 = 0
+}
+
+priv fn daw_instructions(mut s: DawOps, c: Lower, layout: DawLayout) -> Vec<u64> fails { roll.Error } {
+    let addresses = Vec.with_capacity<u64>(c.p.code.len())
+    let state = 0u64
+    s.w.begin_array()
+    for n in 0..c.p.code.len() {
+        let i = c.p.code[n]
+        // wired_signal converts a supplied LFO period from beats to ticks.
+        // Native score-time constants and parameter lanes already use ticks.
+        if layout.period[n] {
+            addresses.push(if i.op == .Mul { addresses[i.args[0]] } else { NO_REG })
+            continue
+        }
+        if i.op == .Number {
+            if c.facts[n].dim == "beats" { i.value *= roll.PPQ.to_f64() }
+            if !i.value.to_f32().is_finite() { fail op_error(c.p, n, "native patch literal exceeds f32 range") }
+        }
+        for v in i.constants {
+            if !v.to_f32().is_finite() { fail op_error(c.p, n, "native patch operand exceeds f32 range") }
+        }
+        for k in 0..i.count { i.args[k] = addresses[i.args[k]] }
+        let address = daw_instruction(mut s, c, layout, i, state)
+        if s.count > 65536 { fail op_error(c.p, n, "native patch exceeds 65536 instructions") }
+        addresses.push(address)
+        state += state_width(i.op)
+    }
+    s.w.end_array()
+    move addresses
+}
+
+/// Encode the instance graph carried in a Muz2 CLAP preset. Resolve sample
+/// names, but never prepare DSP assets, load recordings or instantiate a voice.
+pub fn daw_program(mut env: muse.Env, definition: roll.Site, device: muse.Value, root: str, scope: str, revision: str) -> str
+        needs { dsp.Math, std.sys.Fs, std.sys.Env } fails { roll.Error } {
+    let c = lower_patch(mut env, definition, device, scope, revision)?
+    let layout = daw_layout(c)?
+    let s = DawOps { w: std.json.Writer.new() }
+    s.w.begin_object()
+    s.w.field_str("name", c.p.graph.name)
+    s.w.field_u64("state_f32_slots", c.state_offset)
+    s.w.field_u64("delay_line_slots", layout.delay_count)
+    s.w.key("ops")
+    let addresses = daw_instructions(mut s, c, layout)?
+    s.w.field_u64("out_left", addresses[c.p.left])
+    s.w.field_u64("out_right", addresses[c.p.right])
+    s.w.field_bool("is_fx", !c.p.graph.instrument)
+    s.w.field_u64("oversample", c.p.factor)
+    s.w.key("feedback_edges")
+    s.w.begin_array()
+    for n in 0..c.p.code.len() {
+        let i = c.p.code[n]
+        if i.op != .DelayWrite { continue }
+        s.w.begin_array()
+        s.w.u64(addresses[n])
+        s.w.u64(addresses[i.index])
+        s.w.end_array()
+    }
+    s.w.end_array()
+    s.w.key("shape_tables")
+    s.w.begin_array()
+    for id in layout.shapes { s.w.value(c.p.tables[id].rows) }
+    s.w.end_array()
+    s.w.key("wavetables")
+    s.w.begin_array()
+    for id in layout.waves { s.w.value(c.p.tables[id].rows) }
+    s.w.end_array()
+    s.w.key("sample_zones")
+    s.w.begin_array()
+    for n in 0..c.zones.len() {
+        let site = c.zone_sites[n]
+        let literal = env.sources[site.file].text[site.start..site.end].starts_with("[")
+        for z in c.zones[n].items { daw_zone(mut s.w, z, root, site, literal)? }
+    }
+    s.w.end_array()
+    s.w.end_object()
+    s.w.finish()
+}

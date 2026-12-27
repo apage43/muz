@@ -1,0 +1,68 @@
+namespace plugs
+
+// An interchange reference may already be the plugin's class ID, even on a
+// machine that has no matching registry entry or installed plugin binary.
+pub fn daw_reference(root: str, reference: str, kind: str) -> Resolved needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    if reference.is_empty() || reference.contains("\0") { fail invalid("invalid plugin reference") }
+    let format = canonical(extension(reference))
+    if format == "" || !reference.contains("/") {
+        for path in config_paths(root) {
+            let data = try { bounded(path, MAX_CONFIG)? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                std.sys.IoError { kind, .. } => fail Error { message: "cannot read plugin configuration $path ($kind)" },
+                _ => ?
+            }
+            let found = try { lookup(data, path, reference)? } catch {
+                std.json.Bad { at, expected, .. } => fail Error { message: "invalid plugin configuration $path at byte $at: expected $expected" },
+                _ => ?
+            }
+            if found is .Some(r) { return r }
+        }
+    }
+    if format == "" { format = if kind == "vst3" { "Vst3" } else { "Clap" } }
+    Resolved { reference: reference.clone(), path: reference.clone(), format }
+}
+
+pub struct DawPreset {
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    plugin_id: str = ""
+    // A saved host stream and a DAW preset have different envelopes. A
+    // verified preset of the right type can go into the archive verbatim.
+    wrapped: bool = false
+    loss: str = ""
+}
+
+priv fn daw_stream(move data: std.bytes.Bytes, path: str, format: str, required: str) -> DawPreset fails { Error } {
+    let magic = tag(data)
+    if magic == 0x636c6170 || extension(path) == "clap-preset" {
+        if format != "Clap" { fail invalid("CLAP preset for non-CLAP device") }
+        let (_, id) = clap_header(data, "")?
+        return DawPreset { data, plugin_id: move id, wrapped: true }
+    }
+    if magic == 0x56535433 {
+        if format != "Vst3" { fail invalid("VST3 preset for non-VST3 device") }
+        let chunks = preset(data, "")?
+        return DawPreset { data, plugin_id: move chunks.id, wrapped: true }
+    }
+    // Decode saved component/controller frames and tagged JSON exactly as
+    // playback does. A raw component is not itself a .vstpreset.
+    let id = ""
+    let stream = decode(move data, path, format, mut id)?
+    if !required.is_empty() && !id.is_empty() && !same_id(id, required, format) {
+        return DawPreset { loss: "device.external_state_id_mismatch" }
+    }
+    if format == "Clap" { return DawPreset { data: move stream, plugin_id: move id } }
+    if id.is_empty() { id = required.clone() }
+    if id.is_empty() { return DawPreset { loss: "device.external_state_class_missing" } }
+    DawPreset { data: vst_preset(stream, id)?, plugin_id: move id, wrapped: true }
+}
+
+pub fn daw_preset(path: str, inline: str, format: str, required: str) -> DawPreset needs { std.sys.Fs } {
+    let data = if inline.is_empty() {
+        try { read_state(path)? } catch { Error { .. } => return DawPreset { loss: "device.external_state_unreadable" } }
+    } else {
+        try { nih(inline)? } catch { Error { .. } => return DawPreset { loss: "device.external_state_malformed" } }
+    }
+    try { daw_stream(move data, path, format, required)? }
+    catch { Error { .. } => DawPreset { loss: "device.external_state_malformed" } }
+}

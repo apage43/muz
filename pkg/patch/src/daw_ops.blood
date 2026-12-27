@@ -1,0 +1,210 @@
+namespace patch
+
+// Signal arguments have already been translated to native addresses. Fixed
+// controls feed the baked operands but still retain their own Param indices.
+priv fn daw_instruction(mut s: DawOps, c: Lower, layout: DawLayout, i: Instruction, state: u64) -> u64 {
+    let x = i.args[0]
+    let y = i.args[1]
+    let z = i.args[2]
+    let a = i.constants[0]
+    let b = i.constants[1]
+    match i.op {
+        .Number => return daw_const(mut s, i.value.to_f32()),
+        .Param => return daw_ref(mut s, "Param", i.index),
+        .Output => return x,
+        .Left => return daw_unit(mut s, "AudioInL"),
+        .Right => return daw_unit(mut s, "AudioInR"),
+        .Rate => return daw_unit(mut s, "SampleRate"),
+        .Freq => return daw_unit(mut s, "NoteFreq"),
+        .TargetFreq => return daw_unit(mut s, "TargetFreq"),
+        .Velocity => return daw_unit(mut s, "NoteVelocity"),
+        .Gate => return daw_unit(mut s, "NoteGate"),
+        .Age => return daw_unit(mut s, "NoteAge"),
+        .Beats => return daw_unit(mut s, "SongBeats"),
+        .Seconds => return daw_unit(mut s, "SongSeconds"),
+        .Tempo => return daw_unit(mut s, "Tempo"),
+        .Brightness | .Pressure | .Expression | .Tuning | .Expr => {
+            let slot = match i.op { .Brightness => 6u64, .Pressure => 7u64, .Expression => 2u64, .Tuning => 3u64, _ => a.to_u64() }
+            daw_begin(mut s, "NoteExpr")
+            s.w.field_u64("slot", slot)
+        },
+        .KeysHeld => {
+            daw_begin(mut s, "KeysHeld")
+            s.w.field_f64("gap_s", a.to_f32().to_f64())
+        },
+        .Detune => {
+            daw_begin(mut s, "DetuneRatio")
+            s.w.field_f64("cents", a.to_f32().to_f64())
+        },
+        .Add => return daw_pair(mut s, "Add", x, y),
+        .Sub => return daw_pair(mut s, "Sub", x, y),
+        .Mul => return daw_pair(mut s, "Mul", x, y),
+        .Div => return daw_pair(mut s, "Div", x, y),
+        .Pow => return daw_pair(mut s, "Pow", x, y),
+        .Neg => {
+            let zero = daw_const(mut s, 0.0)
+            return daw_pair(mut s, "Sub", zero, x)
+        },
+        .Sin | .Cos => {
+            let phase = daw_scale(mut s, x, 1.0f32 / std.f32.TAU)
+            if i.op == .Cos { phase = daw_shift(mut s, phase, 0.25) }
+            return daw_phase(mut s, state, 0, phase)
+        },
+        .Tanh => return daw_ref(mut s, "Tanh", x),
+        .Min => {
+            let lo = daw_const(mut s, std.f32.MIN)
+            return daw_clamp(mut s, x, lo, y)
+        },
+        .Max => {
+            let hi = daw_const(mut s, std.f32.MAX)
+            return daw_clamp(mut s, x, y, hi)
+        },
+        .Clamp => return daw_clamp(mut s, x, y, z),
+        .Clip => {
+            daw_begin(mut s, "Clip")
+            s.w.field_u64("src", x)
+            s.w.field_f64("min", a.to_f32().to_f64())
+            s.w.field_f64("max", b.to_f32().to_f64())
+        },
+        .Abs => return daw_ref(mut s, "Abs", x),
+        .Recip => return daw_ref(mut s, "Recip", x),
+        .Exp2 => return daw_ref(mut s, "Exp2", x),
+        .Log2 => return daw_ref(mut s, "Log2", x),
+        .Sqrt => return daw_ref(mut s, "Sqrt", x),
+        .Exp | .DbToLin => {
+            let k = if i.op == .Exp { 1.4426950408889634f32 } else { 3.321928094887362f32 / 20.0 }
+            let scaled = daw_scale(mut s, x, k)
+            return daw_ref(mut s, "Exp2", scaled)
+        },
+        .Log | .LinToDb => {
+            let k = if i.op == .Log { 0.6931471805599453f32 } else { 20.0f32 / 3.321928094887362f32 }
+            let l2 = daw_ref(mut s, "Log2", x)
+            return daw_scale(mut s, l2, k)
+        },
+        .MidiToHz => {
+            let middle = daw_const(mut s, 69.0)
+            let diff = daw_pair(mut s, "Sub", x, middle)
+            let octaves = daw_scale(mut s, diff, 1.0f32 / 12.0)
+            let ratio = daw_ref(mut s, "Exp2", octaves)
+            let concert = daw_const(mut s, 440.0)
+            return daw_pair(mut s, "Mul", concert, ratio)
+        },
+        .HzToMidi => {
+            let ratio = daw_scale(mut s, x, 1.0f32 / 440.0)
+            let octaves = daw_ref(mut s, "Log2", ratio)
+            let semitones = daw_scale(mut s, octaves, 12.0)
+            let middle = daw_const(mut s, 69.0)
+            return daw_pair(mut s, "Add", middle, semitones)
+        },
+        .Lfo => return daw_lfo(mut s, state, a.to_u64(), x, y),
+        .Osc => {
+            if i.count == 4 { return daw_osc(mut s, state, a.to_u64(), x, y, z, i.args[3]) }
+            let name = if a == 0.0 { "OscSine" } else if a == 1.0 { "OscSaw" } else { "OscSquare" }
+            daw_state(mut s, name, state)
+            s.w.field_u64("freq", x)
+            if i.count == 2 { s.w.field_u64("duty", y) }
+        },
+        .Noise => daw_state(mut s, "NoiseWhite", state),
+        .Wavetable => {
+            daw_state(mut s, "Wavetable", state)
+            s.w.field_u64("table_idx", layout.table[i.index])
+            s.w.field_u64("freq", x)
+            s.w.field_u64("position", y)
+            s.w.field_u64("warp_mode", a.to_u64())
+            s.w.field_u64("warp", z)
+        },
+        .Shape => {
+            daw_state(mut s, "Shape", state)
+            s.w.field_u64("table_idx", layout.table[i.index])
+            s.w.field_u64("src", x)
+            s.w.field_bool("adaa", a != 0.0 && b != 0.0)
+        },
+        .Bow => {
+            daw_state(mut s, "BowJunction", state)
+            s.w.field_u64("v_h", x)
+            s.w.field_u64("v_bow", y)
+            s.w.field_u64("force", z)
+            s.w.field_u64("v_hr", i.args[3])
+            s.w.field_u64("z_eff", i.args[4])
+            s.w.field_f64("mu_s", a.to_f32().to_f64())
+            s.w.field_f64("mu_d", b.to_f32().to_f64())
+            s.w.field_f64("v0", i.constants[2].to_f32().to_f64())
+            s.w.field_f64("noise", i.constants[3].to_f32().to_f64())
+        },
+        .Resonator => {
+            daw_state(mut s, "Resonator", state)
+            s.w.field_u64("input", x)
+            s.w.field_u64("freq_hz", y)
+            s.w.field_u64("decay_s", z)
+        },
+        .String => {
+            daw_begin(mut s, "WaveguideString")
+            s.w.field_u64("delay_slot", layout.delay[i.slot.to_u64()])
+            s.w.field_u64("excite", x)
+            s.w.field_u64("freq_hz", y)
+            s.w.field_u64("feedback", z)
+            s.w.field_u64("damping", i.args[3])
+        },
+        .DelayRead => {
+            daw_begin(mut s, "DelayRead")
+            s.w.field_u64("delay_slot", layout.delay[i.slot.to_u64()])
+            s.w.field_u64("delay_s", x)
+            s.w.field_f64("max_s", a.to_f32().to_f64())
+            s.w.field_u64("interp", b.to_u64())
+        },
+        .DelayWrite => {
+            daw_begin(mut s, "DelayWrite")
+            s.w.field_u64("delay_slot", layout.delay[i.slot.to_u64()])
+            s.w.field_u64("input", x)
+            s.w.field_u64("feedback", y)
+            s.w.field_u64("damping", z)
+        },
+        .SvfLp | .SvfHp | .SvfBp | .Notch => {
+            let name = match i.op { .SvfLp => "FilterSvfLp", .SvfHp => "FilterSvfHp", .SvfBp => "FilterSvfBp", _ => "FilterNotch" }
+            daw_state(mut s, name, state)
+            s.w.field_u64("input", x)
+            s.w.field_u64("cutoff_hz", y)
+            s.w.field_u64("q", z)
+        },
+        .OnePoleLp | .OnePoleHp | .Allpass => {
+            let name = match i.op { .OnePoleLp => "OnePoleLp", .OnePoleHp => "OnePoleHp", _ => "Allpass1" }
+            daw_state(mut s, name, state)
+            s.w.field_u64("input", x)
+            s.w.field_u64(if i.op == .Allpass { "freq_hz" } else { "cutoff_hz" }, y)
+        },
+        .Adsr => {
+            daw_state(mut s, "EnvAdsr", state)
+            s.w.field_f64("attack_s", a.to_f32().to_f64())
+            s.w.field_f64("decay_s", b.to_f32().to_f64())
+            s.w.field_f64("sustain", i.constants[2].to_f32().to_f64())
+            s.w.field_f64("release_s", i.constants[3].to_f32().to_f64())
+            s.w.field_bool("one_shot", i.constants[4] != 0.0)
+        },
+        .Mseg => {
+            daw_state(mut s, "Mseg", state)
+            s.w.field("attack", c.p.tables[i.index].rows)
+            s.w.field("release", c.p.tables[i.second].rows)
+            s.w.field_f64("sustain", a.to_f32().to_f64())
+            s.w.field_bool("one_shot", b != 0.0)
+        },
+        .Slew => {
+            daw_state(mut s, "Slew", state)
+            s.w.field_u64("input", x)
+            s.w.field_u64("rise_s", y)
+            s.w.field_u64("fall_s", z)
+        },
+        .Hold => {
+            daw_state(mut s, "Hold", state)
+            s.w.field_u64("input", x)
+            s.w.field_u64("rate_hz", y)
+        },
+        .ZoneReader => {
+            daw_state(mut s, "ZoneReader", state)
+            s.w.field_u64("first_zone", layout.first_zone[i.index])
+            s.w.field_u64("zone_count", c.zones[i.index].items.len())
+            s.w.field_u64("channel", a.to_u64())
+            s.w.field_u64("speed", x)
+        },
+    }
+    daw_end(mut s)
+}

@@ -1,0 +1,162 @@
+namespace session
+
+priv const DL_HEADER: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+priv const DL_APP: str = "<Application name=\"bmz\" version=\"0.1.0\"/>"
+
+priv fn dl_transport(mut xml: str, c: conductor.Clock, tempo: str, signature: str) {
+    let bpm = conductor.bpm(c, 0)
+    let bar = conductor.bar(c, "", 0)
+    xml.push("<Transport><Tempo id=\"$tempo\" name=\"Tempo\" unit=\"bpm\" value=\"")
+    std.text.push_f64_shortest(mut xml, bpm)
+    xml.push("\" min=\"${bpm.min(20.0)}\" max=\"${bpm.max(666.0)}\"/>")
+    xml.push("<TimeSignature id=\"$signature\" numerator=\"${bar.num}\" denominator=\"${bar.den}\"/></Transport>")
+}
+
+priv fn dl_conductor(mut xml: str, c: conductor.Clock, tempo: str, signature: str, mut next: u64, mut report: Fidelity) {
+    if !c.sections.is_empty() {
+        let markers = x_id(mut next)
+        xml.push("<Markers id=\"$markers\">")
+        for section in c.sections {
+            xml.push("<Marker time=\"")
+            std.text.push_f64_shortest(mut xml, dl_beats(section.start))
+            xml.push("\" name=\"${x_xml(section.id)}\"/>")
+        }
+        xml.push("</Markers>")
+    }
+    let tempo_id = x_id(mut next)
+    xml.push("<TempoAutomation id=\"$tempo_id\" unit=\"bpm\"><Target parameter=\"$tempo\"/>")
+    let section = 0u64
+    for i in 0..c.tempo.len() {
+        let seg = c.tempo[i]
+        while section + 1 < c.sections.len() && seg.start >= c.sections[section].end { section += 1 }
+        let path = c.sections[section].id
+        if !seg.bpm.is_finite() || seg.bpm <= 0.0 || !seg.last.is_finite() || seg.last <= 0.0 {
+            x_record(mut report, "transport.tempo_invalid", path, "Dropped")
+            continue
+        }
+        let ramp = seg.bpm != seg.last || seg.line.is_some()
+        if ramp { x_record(mut report, "transport.tempo_ramp", path, "Approximated") }
+        dl_point(mut xml, seg.start, seg.bpm, ramp)
+        // A continuous next segment supplies this endpoint. Preserve the
+        // left limit as well when the tempo jumps at the same tick.
+        let last = i + 1 == c.tempo.len()
+        if ramp && (last || c.tempo[i + 1].bpm != seg.last) { dl_point(mut xml, seg.end, seg.last, false) }
+        if seg.step_at_end is .Some(step) && (last || c.tempo[i + 1].bpm != step) {
+            dl_point(mut xml, seg.end, step, false)
+        }
+    }
+    let meter_id = x_id(mut next)
+    xml.push("</TempoAutomation><TimeSignatureAutomation id=\"$meter_id\"><Target parameter=\"$signature\"/>")
+    let num = 0u64
+    let den = 0u64
+    for bar in c.bars {
+        if bar.num == num && bar.den == den { continue }
+        num = bar.num
+        den = bar.den
+        xml.push("<TimeSignaturePoint time=\"")
+        std.text.push_f64_shortest(mut xml, dl_beats(bar.start))
+        xml.push("\" numerator=\"$num\" denominator=\"$den\"/>")
+    }
+    xml.push("</TimeSignatureAutomation>")
+    for scope in c.locals {
+        if !scope.bars.is_empty() {
+            x_record(mut report, "transport.local_meter", "${c.sections[scope.section].id}/${scope.part}", "Approximated")
+        }
+    }
+}
+
+// Stems are muted, routed to the master, and use seconds inside a beat-based
+// clip. The recording can continue after the written form's last tempo point.
+priv fn dl_stem(mut structure: str, mut lanes: str, c: conductor.Clock, stem: DawStem, master: str, mut next: u64) needs { dsp.Math } {
+    let track = x_id(mut next)
+    let channel = x_id(mut next)
+    let mute = x_id(mut next)
+    structure.push("<Track id=\"$track\" name=\"${x_xml(stem.id)}.stem\" contentType=\"audio\" loaded=\"true\">")
+    structure.push("<Channel id=\"$channel\" role=\"regular\" audioChannels=\"2\" solo=\"false\" destination=\"$master\">")
+    structure.push("<Mute id=\"$mute\" name=\"Mute\" value=\"true\"/></Channel></Track>")
+    let lane = x_id(mut next)
+    let clips = x_id(mut next)
+    let audio = x_id(mut next)
+    let seconds = stem.frames.to_f64() / 48000.0
+    lanes.push("<Lanes id=\"$lane\" track=\"$track\"><Clips id=\"$clips\"><Clip time=\"0\" duration=\"")
+    std.text.push_f64_shortest(mut lanes, dl_beats(x_tick(c, seconds)))
+    lanes.push("\" contentTimeUnit=\"seconds\" playStart=\"0\"><Audio id=\"$audio\" timeUnit=\"seconds\" channels=\"2\" sampleRate=\"48000\" duration=\"")
+    std.text.push_f64_shortest(mut lanes, seconds)
+    lanes.push("\"><File path=\"${x_xml(stem.path)}\"/></Audio></Clip></Clips></Lanes>")
+}
+
+priv fn dl_parts(p: Project, layout: DlLayout, mut clips: Vec<DlClip>, mut next: u64, mut report: Fidelity) -> u64
+        needs { dsp.Math } fails { Error } {
+    let end = p.music.env.clock.end
+    let bound = Set.new<str>()
+    for i in layout.order {
+        let strip = layout.strips[i]
+        if strip.part.is_empty() { continue }
+        let r = p.rig.routes[i]
+        let .Some(plan) = x_generic(p.music, strip.part) else {
+            x_record(mut report, "track.part_missing", r.id, "Dropped")
+            continue
+        }
+        bound.insert(strip.part.clone())
+        let target = dl_target(p.rig.devices[r.source])
+        dl_performance(mut clips[i], p.music, plan, target, mut end, mut next, mut report)?
+    }
+    let unbound = Vec.new<str>()
+    for part in p.music.parts {
+        if !bound.contains(part.part) && !part.written_ids.is_empty() { unbound.push(part.part.clone()) }
+    }
+    unbound.sort()
+    for part in unbound { x_record(mut report, "part.unbound", part, "Dropped") }
+    end
+}
+
+priv fn x_daw(p: Project, patches: Map<str, str>, mut report: Fidelity) -> DawBundle
+        needs { dsp.Math, std.sys.Fs, std.sys.Env } fails { Error } {
+    let result = DawBundle {}
+    let next = 1u64
+    let layout = dl_layout(p, mut next, mut report)
+    let c = p.music.env.clock
+    let tempo = x_id(mut next)
+    let signature = x_id(mut next)
+    result.metadata = "${DL_HEADER}<MetaData><Title>${x_xml(p.music.piece)}</Title>${DL_APP}</MetaData>\n"
+    let xml = "${DL_HEADER}<Project version=\"1.0\">${DL_APP}"
+    dl_transport(mut xml, c, tempo, signature)
+    xml.push("<Structure>")
+    let clips = Vec.filled<DlClip>(p.rig.routes.len(), DlClip {})
+    result.master = layout.strips[p.rig.master].channel.clone()
+    for i in layout.order {
+        let devices = x_devices(p, patches, i, mut next, mut result.files, mut report)?
+        if i == p.rig.master { dl_track(mut result.master_track, p, layout, i, devices.xml, mut next) }
+        else { dl_track(mut xml, p, layout, i, devices.xml, mut next) }
+        clips[i].automation = move devices.automation
+    }
+    // Device fragments also contain parameter timelines. Keep their fidelity
+    // records in the same order as the handoff: graph, devices, notes, lanes.
+    let automation = Vec.new<FidelityIssue>()
+    let issues = std.mem.take(mut report.issues)
+    for issue in move issues {
+        if issue.code.starts_with("automation.") { automation.push(move issue) }
+        else { report.issues.push(move issue) }
+    }
+    let end = dl_parts(p, layout, mut clips, mut next, mut report)?
+    for issue in move automation { report.issues.push(move issue) }
+    let arrangement = x_id(mut next)
+    let root = x_id(mut next)
+    result.lanes = "</Structure><Arrangement id=\"$arrangement\"><Lanes id=\"$root\" timeUnit=\"beats\">"
+    for i in layout.order { dl_lane(mut result.lanes, layout.strips[i].track, clips[i], end, mut next) }
+    result.conductor = "</Lanes>"
+    dl_conductor(mut result.conductor, c, tempo, signature, mut next, mut report)
+    result.next = next
+    result.project = move xml
+    result
+}
+
+priv fn dl_finish(mut bundle: DawBundle, c: conductor.Clock, stems: [DawStem]) needs { dsp.Math } {
+    for stem in stems {
+        dl_stem(mut bundle.project, mut bundle.lanes, c, stem, bundle.master, mut bundle.next)
+    }
+    bundle.project.push(bundle.master_track)
+    bundle.project.push(bundle.lanes)
+    bundle.project.push(bundle.conductor)
+    bundle.project.push("</Arrangement></Project>\n")
+}

@@ -1,0 +1,58 @@
+namespace session
+
+// Keep the structure and lane streams open until strict preflight passes.
+// Only then do we need to render and discover the actual release duration.
+priv struct DawBundle {
+    project: str = ""
+    metadata: str = ""
+    files: Vec<DawFile> = []
+    master: str = ""
+    master_track: str = ""
+    lanes: str = ""
+    conductor: str = ""
+    next: u64 = 1
+}
+priv struct DawFile { path: str, data: std.bytes.Bytes }
+priv struct DawStem { id: str, path: str, frames: u64 }
+priv struct DawDevices { xml: str = "", automation: str = "" }
+
+priv fn x_id(mut next: u64) -> str {
+    let id = "id$next"
+    next += 1
+    id
+}
+
+// Escape both element text and quoted attributes. Literal tab/newline in an
+// attribute would otherwise round-trip as a space under XML normalization.
+priv fn x_xml(text: str) -> str {
+    let result = ""
+    for c in text.chars() {
+        match c {
+            38 => result.push("&amp;")
+            60 => result.push("&lt;")
+            62 => result.push("&gt;")
+            34 => result.push("&quot;")
+            39 => result.push("&apos;")
+            9 => result.push("&#9;")
+            10 => result.push("&#10;")
+            13 => result.push("&#13;")
+            _ => std.text.push_scalar(mut result, if c < 32 || c == 65534 || c == 65535 { 65533 } else { c })
+        }
+    }
+    result
+}
+
+priv fn x_stem_path(id: str, mut used: Set<str>) -> str {
+    let safe = ""
+    for c in id.chars() {
+        let ok = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 45 || c == 35
+        std.text.push_scalar(mut safe, if ok { c } else { 95 })
+    }
+    let path = "audio/$safe.wav"
+    let index = 1u64
+    while !used.insert(std.text.ascii_lower_str(path)) {
+        index += 1
+        path = "audio/$safe-$index.wav"
+    }
+    path
+}

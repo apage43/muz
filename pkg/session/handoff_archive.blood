@@ -1,0 +1,121 @@
+namespace session
+
+// DAWProject is a flat sequence of known-size ZIP members. Only the central
+// directory stays in memory. Store the WAVs directly from their mappings;
+// a project can exceed 4 GiB even though each individual stem fits RIFF.
+priv struct XZip {
+    directory: std.bytes.Bytes = std.bytes.Bytes.new()
+    offset: u64 = 0
+    count: u64 = 0
+}
+
+priv fn zip_extra(mut b: std.bytes.Bytes, size: u64, packed: u64, offset: u64) {
+    let large = size >= 0xffffffff || packed >= 0xffffffff
+    let far = offset >= 0xffffffff
+    if !large && !far { return }
+    b.push_u16_le(1)
+    b.push_u16_le(if large && far { 24u16 } else if large { 16u16 } else { 8u16 })
+    if large { b.push_u64_le(size); b.push_u64_le(packed) }
+    if far { b.push_u64_le(offset) }
+}
+
+priv fn zip_entry(file: std.sys.AtomicFile, mut z: XZip, name: str, data: [u8], method: u16, size: u64, crc: u32)
+        needs { std.sys.Fs } fails { std.sys.IoError } {
+    let packed = data.len()
+    let large = size >= 0xffffffff || packed >= 0xffffffff
+    let far = z.offset >= 0xffffffff
+    let extra = if large { 20u16 } else { 0u16 }
+    let h = std.bytes.Bytes.with_capacity(30 + name.len() + extra.to_u64())
+    h.push_u32_le(0x04034b50)
+    h.push_u16_le(if large || far { 45u16 } else { 20u16 })
+    h.push_u16_le(0x0800) // UTF-8 names, no encryption or data descriptor.
+    h.push_u16_le(method)
+    h.push_u16_le(0)
+    h.push_u16_le(33) // 1980-01-01, independent of timezone and wall time.
+    h.push_u32_le(crc)
+    h.push_u32_le(if large { 0xffffffffu32 } else { packed.to_u32() })
+    h.push_u32_le(if large { 0xffffffffu32 } else { size.to_u32() })
+    h.push_u16_le(name.len().to_u16())
+    h.push_u16_le(extra)
+    h.push_str(name)
+    zip_extra(mut h, size, packed, 0)
+    file.write_all(h)?
+    file.write_all(data)?
+    z.directory.push_u32_le(0x02014b50)
+    z.directory.push_u16_le(0x032d)
+    z.directory.push_bytes(h.view_of()[4..28])
+    z.directory.push_u16_le(if far && large { 28u16 } else if far { 12u16 } else { extra })
+    z.directory.push_u16_le(0)
+    z.directory.push_u16_le(0)
+    z.directory.push_u16_le(0)
+    z.directory.push_u32_le(0x81a40000)
+    z.directory.push_u32_le(std.num.min(z.offset, 0xffffffffu64).to_u32())
+    z.directory.push_str(name)
+    zip_extra(mut z.directory, size, packed, z.offset)
+    z.offset += h.len() + packed
+    z.count += 1
+}
+
+priv fn zip_data(file: std.sys.AtomicFile, mut z: XZip, name: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let crc = std.hash.crc32(bytes)
+    let packed = std.compress.deflate.deflate(bytes)
+    if packed.len() < bytes.len() { zip_entry(file, mut z, name, packed, 8, bytes.len(), crc)? }
+    else { zip_entry(file, mut z, name, bytes, 0, bytes.len(), crc)? }
+}
+
+priv fn zip_end(mut z: XZip) {
+    let size = z.directory.len()
+    let wide = z.count >= 65535 || z.offset >= 0xffffffff || size >= 0xffffffff
+    if wide {
+        z.directory.push_u32_le(0x06064b50)
+        z.directory.push_u64_le(44)
+        z.directory.push_u16_le(0x032d)
+        z.directory.push_u16_le(45)
+        z.directory.push_u64_le(0)
+        z.directory.push_u64_le(z.count)
+        z.directory.push_u64_le(z.count)
+        z.directory.push_u64_le(size)
+        z.directory.push_u64_le(z.offset)
+        z.directory.push_u32_le(0x07064b50)
+        z.directory.push_u32_le(0)
+        z.directory.push_u64_le(z.offset + size)
+        z.directory.push_u32_le(1)
+    }
+    z.directory.push_u32_le(0x06054b50)
+    z.directory.push_u32_le(0)
+    let count = std.num.min(z.count, 65535u64).to_u16()
+    z.directory.push_u16_le(count)
+    z.directory.push_u16_le(count)
+    z.directory.push_u32_le(std.num.min(size, 0xffffffffu64).to_u32())
+    z.directory.push_u32_le(std.num.min(z.offset, 0xffffffffu64).to_u32())
+    z.directory.push_u16_le(0)
+}
+
+priv fn x_members(file: std.sys.AtomicFile, bundle: DawBundle, stems: [DawStem], sinks: [Sink]) needs { std.sys.Fs } fails { Error } {
+    let z = XZip {}
+    try {
+        zip_data(file, mut z, "metadata.xml", bundle.metadata)?
+        zip_data(file, mut z, "project.xml", bundle.project)?
+        for preset in bundle.files { zip_data(file, mut z, preset.path, preset.data)? }
+        for i in 0..stems.len() {
+            let wav = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(sinks[i].path))?
+            defer wav.close()?
+            let bytes = wav.view_of()
+            zip_entry(file, mut z, stems[i].path, bytes, 0, bytes.len(), std.hash.crc32(bytes))?
+        }
+        zip_end(mut z)
+        file.write_all(z.directory)?
+    } catch {
+        std.os.Errno { .. } => fail conflict("cannot release mapped DAWProject stem")
+        e => fail io_error(e)
+    }
+}
+
+priv fn x_archive(path: str, bundle: DawBundle, stems: [DawStem], sinks: [Sink]) needs { std.sys.Fs } fails { Error } {
+    let file = try { std.sys.AtomicFile.create(path, 420u32)? } catch { e => fail io_error(e) }
+    try { x_members(file, bundle, stems, sinks)? } catch { e => {
+        std.sys.AtomicFile.abort(move file)
+        fail move e
+    } }
+    try { std.sys.AtomicFile.commit(move file)? } catch { e => fail io_error(e) }
+}

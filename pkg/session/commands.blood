@@ -58,7 +58,7 @@ priv fn inspect(mut p: Project, req: Request, base: str) -> Reply
         if req.inventory { return inventory(p, req)? }
         if !req.resources.is_empty() {
             let report = inventory(p, req)?
-            save_baseline(req.resources, report.json)?
+            write_new(req.resources, report.json)?
         }
         if req.audio || !req.section.is_empty() || !req.references.is_empty() || !req.baseline.is_empty() || !req.save_baseline.is_empty() {
             playable(mut p)?
@@ -75,7 +75,7 @@ priv fn inspect(mut p: Project, req: Request, base: str) -> Reply
     playable(mut p)?
     let opts = export_options(p, req)?
     prepare_delivery(mut p, req, opts)?
-    deliver(p, req, base)?
+    deliver(p, req, base, move opts)?
 }
 
 pub fn execute(req: Request) -> Reply

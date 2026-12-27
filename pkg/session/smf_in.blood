@@ -1,0 +1,236 @@
+namespace session
+
+// One-based links form a FIFO per (channel, key). A repeated attack must not
+// replace the earlier attack, even when their note-offs share the same tick.
+@derive(Copy)
+priv struct InOpen { head: u64 = 0, tail: u64 = 0 }
+
+@derive(Copy)
+priv struct InNote {
+    start: u64
+    end: u64 = 0
+    key: u64
+    velocity: f32
+    next: u64 = 0
+    independent: bool = false
+    gate: u64 = 100
+}
+
+priv struct InTrack {
+    index: u64 = 0
+    channels: u64 = 0
+    notes: Vec<InNote> = []
+    issues: Vec<str> = []
+    controls: u64 = 0
+    bends: u64 = 0
+}
+
+priv struct InState {
+    open: Vec<InOpen> = []
+    // Zero means no pending CC88, otherwise store the low seven bits plus one.
+    prefix: [u64; 16] = [0; 16]
+    tick: u64 = 0
+    first: u64 = 0
+    rounded: u64 = 0
+}
+
+@derive(Copy)
+priv struct InChange { at: u64, micros: u64 = 0, num: u64 = 0, den: u64 = 0 }
+
+priv fn in_bad(reason: str) -> Error { Error { message: "malformed MIDI file: $reason" } }
+
+priv fn in_number(value: f64) -> str {
+    let text = ""
+    std.text.push_f64_shortest_compact(mut text, value)
+    text
+}
+
+priv fn in_beats(at: u64) -> str { "${in_number(at.to_f64() / roll.PPQ.to_f64())}beats" }
+
+priv fn in_vlq(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let value = 0u64
+    for _ in 0..4 {
+        let b = r.u8() ?? fail in_bad("truncated variable-length number")
+        value = (value << 7) | (b & 127).to_u64()
+        if b < 128 { return value }
+    }
+    fail in_bad("variable-length number exceeds four bytes")
+}
+
+// Convert absolute positions, not deltas. Splitting at the whole beat also
+// keeps the intermediate product bounded for long streams of large deltas.
+priv fn in_at(mut state: InState, delta: u64, ppq: u64) -> u64 fails { Error } {
+    state.tick += delta
+    let scaled = (state.tick % ppq) * roll.PPQ
+    if scaled % ppq != 0 {
+        if state.rounded == 0 { state.first = state.tick }
+        state.rounded += 1
+    }
+    let fraction = (scaled + ppq / 2) / ppq
+    let beats = state.tick / ppq
+    if beats > (9223372036854775807u64 - fraction) / roll.PPQ { fail in_bad("position exceeds the score clock") }
+    beats * roll.PPQ + fraction
+}
+
+priv fn in_data(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let b = r.u8() ?? fail in_bad("truncated channel event")
+    if b >= 128 { fail in_bad("expected a seven-bit channel data byte") }
+    b.to_u64()
+}
+
+priv fn in_channel(mut t: InTrack, mut state: InState, at: u64, status: u64, a: u64, b: u64, keep: bool, channel: Option<u64>) {
+    let kind = status & 240
+    let ch = status & 15
+    let attack = kind == 144 && b != 0
+    if attack { t.channels |= 1u64 << ch }
+    if !keep || (channel is .Some(selected) && selected != ch + 1) { return }
+    if kind == 176 {
+        if a == 88 { state.prefix[ch] = b + 1 } else { t.controls += 1 }
+        return
+    }
+    if kind == 224 { t.bends += 1; return }
+    if kind != 128 && kind != 144 { return }
+    let pos = ch * 128 + a
+    if state.open.is_empty() { state.open = Vec.filled<InOpen>(2048, InOpen {}) }
+    let head = state.open[pos].head
+    if attack {
+        let low = state.prefix[ch]
+        state.prefix[ch] = 0
+        let velocity = if low == 0 { b.to_f32() / 127.0f32 } else { (b * 128 + low - 1).to_f32() / 16383.0f32 }
+        let link = t.notes.len() + 1
+        if head == 0 { state.open[pos].head = link } else {
+            t.issues.push("MIDI $a (channel ${ch + 1}) of track ${t.index} starts again at ${in_beats(at)} while it still sounds; pairing releases in attack order")
+            let prior = state.open[pos].tail - 1
+            t.notes[prior].next = link
+            t.notes[prior].independent = true
+        }
+        t.notes.push(InNote { start: at, key: a, velocity, independent: head != 0 })
+        state.open[pos].tail = link
+    } else if head == 0 {
+        t.issues.push("a note-off for MIDI $a (channel ${ch + 1}) of track ${t.index} at ${in_beats(at)} ends no note and is ignored")
+    } else {
+        t.notes[head - 1].end = at
+        state.open[pos].head = t.notes[head - 1].next
+    }
+}
+
+priv fn in_meta(mut r: std.bytes.Reader, at: u64, mut changes: Vec<InChange>) -> bool fails { Error } {
+    let kind = r.u8() ?? fail in_bad("truncated meta event")
+    if kind >= 128 { fail in_bad("invalid meta event type") }
+    let size = in_vlq(mut r)?
+    let body = r.take(size) ?? fail in_bad("truncated meta event")
+    if kind == 47 {
+        if size != 0 { fail in_bad("invalid end-of-track event") }
+        return true
+    }
+    if kind == 81 {
+        if size != 3 { fail in_bad("invalid tempo event") }
+        let micros = body[0].to_u64() * 65536 + body[1].to_u64() * 256 + body[2].to_u64()
+        if micros == 0 { fail in_bad("zero microseconds per beat") }
+        changes.push(InChange { at, micros })
+    } else if kind == 88 {
+        if size != 4 { fail in_bad("invalid time signature event") }
+        let power = body[1].to_u64()
+        let den = if power < 16 { 1u64 << power } else { 0u64 }
+        changes.push(InChange { at, num: body[0].to_u64(), den })
+    }
+    false
+}
+
+priv fn in_track(bytes: [u8], index: u64, ppq: u64, keep: bool, channel: Option<u64>, mut changes: Vec<InChange>) -> InTrack fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let t = InTrack { index }
+    let state = InState {}
+    let running = 0u64
+    let at = 0u64
+    let ended = false
+    while !r.is_empty() {
+        if ended { fail in_bad("data after end of track $index") }
+        let delta = in_vlq(mut r)?
+        at = in_at(mut state, delta, ppq)?
+        let first = r.peek_u8() ?? fail in_bad("missing event in track $index")
+        let status = running
+        if first >= 128 {
+            let byte = r.u8() ?? fail in_bad("missing event in track $index")
+            status = byte.to_u64()
+            running = if status < 240 { status } else { 0u64 }
+        } else if running == 0 { fail in_bad("missing running status in track $index") }
+        if status == 255 { ended = in_meta(mut r, at, mut changes)? }
+        else if status == 240 || status == 247 {
+            let size = in_vlq(mut r)?
+            if r.skip(size).is_none() { fail in_bad("truncated system-exclusive event") }
+        } else if status < 240 {
+            let a = in_data(mut r)?
+            let b = if status >= 192 && status < 224 { 0u64 } else { in_data(mut r)? }
+            in_channel(mut t, mut state, at, status, a, b, keep, channel)
+        } else { fail in_bad("invalid event status in track $index") }
+    }
+    if !ended { fail in_bad("missing end-of-track event in track $index") }
+    for pos in 0..state.open.len() {
+        let link = state.open[pos].head
+        while link != 0 {
+            let n = t.notes[link - 1]
+            t.issues.push("the note MIDI ${n.key} (channel ${pos / 128 + 1}) of track $index at ${in_beats(n.start)} has no note-off; it ends with the track")
+            t.notes[link - 1].end = at
+            link = n.next
+        }
+    }
+    if keep && state.rounded > 0 {
+        t.issues.push("${state.rounded} position(s) in track $index fall between canonical ticks and were rounded (the first at file tick ${state.first})")
+    }
+    t
+}
+
+priv fn in_empty(index: u64) -> Error { Error { message: "track $index holds no notes" } }
+
+// Even when one track is requested, conductor events in other chunks and
+// malformed chunk boundaries still matter. Only retain one candidate's notes.
+priv fn in_read(data: [u8], opt: MidiImport, mut changes: Vec<InChange>) -> InTrack fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    if (r.u32_be() ?? 0) != 0x4d546864 { fail in_bad("expected MThd header") }
+    let header = r.u32_be() ?? fail in_bad("truncated MThd length")
+    if header < 6 { fail in_bad("short MThd header") }
+    let format = r.u16_be() ?? fail in_bad("missing format")
+    let count = r.u16_be() ?? fail in_bad("missing track count")
+    let division = r.u16_be() ?? fail in_bad("missing time division")
+    if r.skip(header.to_u64() - 6).is_none() { fail in_bad("truncated MThd header") }
+    if format > 2 || count == 0 || (format == 0 && count != 1) { fail in_bad("invalid format or track count") }
+    if division >= 32768 { fail Error { message: "MIDI file uses SMPTE timecode timing, which has no beat grid" } }
+    if division == 0 { fail Error { message: "MIDI file header specifies zero ticks per beat" } }
+    let candidates = Vec.new<str>()
+    let selected = InTrack {}
+    let tracks = 0u64
+    while !r.is_empty() {
+        let id = r.u32_be() ?? fail in_bad("truncated chunk identifier")
+        let size = r.u32_be() ?? fail in_bad("truncated chunk length")
+        let bytes = r.take(size.to_u64()) ?? fail in_bad("truncated chunk payload")
+        if id == 0x4d546864 { fail in_bad("duplicate MThd header") }
+        if id != 0x4d54726b { continue }
+        if tracks >= count.to_u64() { fail in_bad("more tracks than declared") }
+        let keep = if opt.track is .Some(index) { index == tracks } else { candidates.is_empty() }
+        let t = in_track(bytes, tracks, division.to_u64(), keep, opt.channel, mut changes)?
+        if t.channels != 0 && opt.track.is_none() { candidates.push("$tracks") }
+        if keep { selected = move t }
+        tracks += 1
+    }
+    if tracks != count.to_u64() { fail in_bad("expected $count tracks, found $tracks") }
+    if opt.track is .Some(index) {
+        if index >= tracks { fail Error { message: "the file has no track $index (it has $tracks)" } }
+        if selected.channels == 0 { fail in_empty(index) }
+    } else {
+        if candidates.is_empty() { fail Error { message: "the file holds no notes" } }
+        if candidates.len() > 1 { fail Error { message: "several tracks hold notes (${std.text.join(candidates, ", ")}); choose one with `--track`" } }
+    }
+    if opt.channel is .Some(channel) {
+        if selected.notes.is_empty() { fail Error { message: "track ${selected.index} holds no notes on channel $channel" } }
+    } else if (selected.channels & (selected.channels - 1)) != 0 {
+        let channels = Vec.new<str>()
+        for ch in 0..16 { if (selected.channels & (1u64 << ch)) != 0 { channels.push("${ch + 1}") } }
+        fail Error { message: "track ${selected.index} holds notes on several channels (${std.text.join(channels, ", ")}); choose one with `--channel`" }
+    }
+    selected.notes.sort_by { a, b =>
+        if a.start != b.start { a.start.cmp(b.start) }
+        else if a.key != b.key { a.key.cmp(b.key) } else { a.end.cmp(b.end) }
+    }
+    selected
+}

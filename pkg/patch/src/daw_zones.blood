@@ -1,0 +1,59 @@
+namespace patch
+
+priv fn daw_zone_field(z: muse.Value, names: [str]) -> Option<view muse.Value> {
+    for name in names {
+        for j in 0..z.keys.len() { if z.keys[j] == name { return .Some(z.items[j]) } }
+    }
+    .None
+}
+
+priv fn daw_zone_number(z: muse.Value, names: [str], fallback: f64) -> f64 {
+    if daw_zone_field(z, names) is .Some(v) { return v.n }
+    fallback
+}
+
+// zone_records has checked the list and normalized inline MIDI bounds.
+// Computed records use the native score's SampleZoneSpec conversion instead
+// of inline-literal rules for slice times and choke groups.
+priv fn daw_zone(mut w: std.json.Writer, z: muse.Value, root: str, site: roll.Site, literal: bool)
+        needs { std.sys.Fs, std.sys.Env } fails { roll.Error } {
+    let raw = muse.field(z, "path").text
+    if raw.contains("\0") { fail muse.problem(site, "E0247", "invalid native patch sample path") }
+    let gain = daw_zone_number(z, ["gain_db", "gain"], 0.0).to_f32()
+    if !gain.is_finite() { fail muse.problem(site, "E0247", "native patch sample gain exceeds f32 range") }
+    let offset = daw_zone_number(z, ["offset_s", "offset_seconds", "offset"], 0.0)
+    let warp = match std.text.ascii_lower_str(muse.field(z, "warp").text) {
+        "beats" | "wsola" | "beats_wsola" => "BeatsWsola", "spectral" => "Spectral", _ => "None",
+    }
+    w.begin_object()
+    w.field_str("path", book.recording(root, raw))
+    w.field_f64("gain_db", gain.to_f64())
+    w.field_f64("pan", daw_zone_number(z, ["pan"], 0.0).clamp(-1.0, 1.0).to_f32().to_f64())
+    w.field_f64("root_midi", daw_zone_number(z, ["root_midi", "root"], 60.0))
+    w.field_u64("lokey", daw_zone_number(z, ["lokey"], 0.0).to_u64())
+    w.field_u64("hikey", daw_zone_number(z, ["hikey"], 127.0).to_u64())
+    w.field_u64("lovel", daw_zone_number(z, ["lovel"], 0.0).to_u64())
+    w.field_u64("hivel", daw_zone_number(z, ["hivel"], 127.0).to_u64())
+    w.field_f64("offset_s", if literal { offset } else { offset.max(0.0) })
+    if daw_zone_field(z, ["end_s", "end_seconds", "end"]) is .Some(v) {
+        w.field_f64("end_s", if literal { v.n } else { v.n.max(0.0) })
+    } else { w.field_null("end_s") }
+    if daw_zone_field(z, ["loop_bounds_s", "loop_seconds", "loop"]) is .Some(bounds) {
+        w.key("loop_bounds_s")
+        w.begin_array()
+        w.f64(bounds.items[0].n)
+        w.f64(bounds.items[1].n)
+        w.end_array()
+    } else { w.field_null("loop_bounds_s") }
+    w.field_bool("one_shot", daw_zone_number(z, ["one_shot"], 0.0) != 0.0)
+    w.field_bool("reverse", daw_zone_number(z, ["reverse"], 0.0) != 0.0)
+    if daw_zone_field(z, ["choke_group"]) is .Some(v) {
+        let group = if literal { v.n } else { v.n.round().clamp(1.0, 16.0) }
+        w.field_u64("choke_group", group.to_u64())
+    } else { w.field_null("choke_group") }
+    w.field_f64("stretch", daw_zone_number(z, ["stretch"], 1.0).max(0.01))
+    w.field_str("warp", warp)
+    if daw_zone_field(z, ["song_seconds"]) is .Some(v) { w.field_f64("song_seconds", v.n) }
+    else { w.field_null("song_seconds") }
+    w.end_object()
+}

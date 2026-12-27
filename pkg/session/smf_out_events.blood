@@ -1,0 +1,169 @@
+namespace session
+
+// Channel messages only. `other` is the opposite edge of a note. Keeping
+// the CC88 prefix on the attack makes it inseparable from that attack.
+@derive(Copy)
+priv struct SmfEvent {
+    at: u64
+    other: u64 = 0
+    status: u8
+    first: u8
+    second: u8
+    prefix: u8 = 0
+}
+
+priv fn smf_cc(mut events: Vec<SmfEvent>, at: u64, number: u8, value: u8) {
+    events.push(SmfEvent { at, status: 0xb0, first: number, second: value })
+}
+
+priv fn smf_gestures(mut events: Vec<SmfEvent>, c: conductor.Clock, plan: perform.Plan, mut report: Fidelity) needs { dsp.Math } {
+    let gestures = x_gestures(plan)
+    let range = 0.0f64
+    for i in gestures {
+        let g = plan.controls[i]
+        if g.kind == "bend" && g.value.is_finite() { range = range.max(g.value.abs().ceil()).max(2.0) }
+    }
+    if range > 96.0 {
+        x_record(mut report, "gesture.pitch_bend_out_of_range", plan.part, "Approximated")
+        range = 96.0
+    }
+    if range > 0.0 {
+        // Select RPN 0, set semitones and cents, then deselect the RPN.
+        smf_cc(mut events, 0, 101, 0)
+        smf_cc(mut events, 0, 100, 0)
+        smf_cc(mut events, 0, 6, range.to_u8())
+        smf_cc(mut events, 0, 38, 0)
+        smf_cc(mut events, 0, 101, 127)
+        smf_cc(mut events, 0, 100, 127)
+    }
+    for i in gestures {
+        let g = plan.controls[i]
+        let value = g.value.to_f32().to_f64()
+        if g.kind == "cc" {
+            if g.number < 0 || g.number > 127 {
+                x_record(mut report, "gesture.cc_invalid", plan.part, "Dropped")
+                continue
+            }
+            if g.number == 88 { x_record(mut report, "gesture.cc_reserved", plan.part, "Approximated") }
+            let at = smf_place(c, x_tick(c, g.at), g.at, plan.part, mut report)
+            if !value.is_finite() || value < 0.0 || value > 1.0 {
+                x_record(mut report, "gesture.cc_out_of_range", plan.part, "Approximated")
+            }
+            let scaled = if value.is_finite() { value.clamp(0.0, 1.0) * 127.0 } else { 0.0 }
+            if (scaled - scaled.round()).abs() > 0.001 { x_record(mut report, "gesture.cc_quantized", plan.part, "Approximated") }
+            smf_cc(mut events, at, g.number.to_u8(), scaled.round().to_u8())
+        } else if g.kind == "bend" {
+            if !value.is_finite() {
+                x_record(mut report, "gesture.pitch_bend_invalid", plan.part, "Dropped")
+                continue
+            }
+            let at = smf_place(c, x_tick(c, g.at), g.at, plan.part, mut report)
+            let wheel = (8192.0 + value / range * 8192.0).round().clamp(0.0, 16383.0)
+            if ((wheel - 8192.0) / 8192.0 * range - value).abs() > 0.001 {
+                x_record(mut report, "gesture.pitch_bend_quantized", plan.part, "Approximated")
+            }
+            let bits = wheel.to_u64()
+            events.push(SmfEvent { at, status: 0xe0, first: (bits & 127).to_u8(), second: (bits >> 7).to_u8() })
+        } else if g.kind == "ks" {
+            x_record(mut report, "gesture.keyswitch", plan.part, "Dropped")
+        } else {
+            x_record(mut report, "gesture.unsupported", plan.part, "Dropped")
+        }
+    }
+}
+
+priv fn smf_velocity(source: f64, part: str, mut report: Fidelity) -> (u8, u8) {
+    let seven = (source * 127.0).round()
+    if seven >= 1.0 && seven <= 127.0 && (source * 127.0 - seven).abs() < 1e-4 {
+        return (seven.to_u8(), 0u8)
+    }
+    // A zero MSB is a note-off; a zero LSB would be decoded as seven bits.
+    let value = if source.is_finite() { (source * 16383.0).round().clamp(128.0, 16383.0).to_u64() } else { 128u64 }
+    if (value & 127) == 0 { value += 1 }
+    if !source.is_finite() || (value.to_f64() / 16383.0 - source).abs() > 1e-4 {
+        x_record(mut report, "note.velocity_quantized", part, "Approximated")
+    }
+    ((value >> 7).to_u8(), (value & 127).to_u8())
+}
+
+priv fn smf_pair(mut events: Vec<SmfEvent>, attack: SmfEvent, release: u64) {
+    let off = std.num.max(release, attack.at + 1)
+    events.push(SmfEvent { at: off, other: attack.at, status: 0x80, first: attack.first, second: 0 })
+    events.push(SmfEvent { at: attack.at, other: off, status: 0x90, first: attack.first, second: attack.second, prefix: attack.prefix })
+}
+
+priv fn smf_notes(mut events: Vec<SmfEvent>, c: conductor.Clock, plan: perform.Plan, mut report: Fidelity) needs { dsp.Math } {
+    let collapsed = false
+    for note in x_notes(c, plan) {
+        let attack = SmfEvent { at: 0, status: 0x90, first: 0, second: 0 }
+        let previous = note.tones[0]
+        for j in 0..note.tones.len() {
+            let i = note.tones[j]
+            let t = plan.tones[i]
+            let tick = if j == 0 { note.start } else { x_tick(c, t.onset) }
+            let at = smf_place(c, tick, t.onset, plan.part, mut report)
+            let pitch = t.pitch.round()
+            if (t.pitch - pitch).abs() > 1e-6 { x_record(mut report, "note.microtonal", plan.part, "Approximated") }
+            let key = pitch.clamp(0.0, 127.0)
+            if key != pitch { x_record(mut report, "note.pitch_out_of_range", plan.part, "Approximated") }
+            let velocity = t.velocity.to_f32()
+            let (msb, lsb) = smf_velocity(velocity.to_f64(), plan.part, mut report)
+            if j != 0 {
+                let prior = plan.tones[previous]
+                if t.pitch == prior.pitch && velocity == prior.velocity.to_f32() { continue }
+                x_record(mut report, "note.tie_glide", plan.part, "Approximated")
+                if at <= attack.at { collapsed = true }
+                smf_pair(mut events, attack, at)
+            }
+            attack = SmfEvent { at, status: 0x90, first: key.to_u8(), second: msb, prefix: lsb }
+            previous = i
+        }
+        // A plain tie still adopts the final segment's performed release.
+        let last = plan.tones[note.tones[note.tones.len() - 1]]
+        let off = smf_place(c, note.end, last.release, plan.part, mut report)
+        if off <= attack.at { collapsed = true }
+        smf_pair(mut events, attack, off)
+    }
+    if collapsed { x_record(mut report, "timing.quantized", plan.part, "Approximated") }
+}
+
+priv fn smf_priority(status: u8) -> u8 {
+    if status == 0x90 { 2 } else if status == 0x80 { 1 } else { 0 }
+}
+
+priv fn smf_message(mut out: std.bytes.Bytes, mut track: SmfTrack, status: u8, a: u8, b: u8) {
+    if track.status != status { out.push_byte(status); track.status = status }
+    out.push_byte(a)
+    out.push_byte(b)
+}
+
+priv fn smf_performance(mut out: std.bytes.Bytes, c: conductor.Clock, plan: perform.Plan, name: str, channel: u8, mut report: Fidelity) needs { dsp.Math } fails { Error } {
+    let track = smf_begin(mut out, name)?
+    let events = Vec.with_capacity<SmfEvent>(2 * plan.tones.len())
+    smf_gestures(mut events, c, plan, mut report)
+    smf_notes(mut events, c, plan, mut report)
+    // Stable for controls. Both note edges inherit the ordering of the
+    // source note list (attack, key, release), even on a shared release.
+    events.sort_by { a, b =>
+        if a.at != b.at { a.at.cmp(b.at) }
+        else if a.status != b.status { smf_priority(a.status).cmp(smf_priority(b.status)) }
+        else if a.status == 0x80 { a.other.cmp(b.other).then(a.first.cmp(b.first)) }
+        else if a.status == 0x90 { a.first.cmp(b.first).then(a.other.cmp(b.other)) }
+        else { .Equal }
+    }
+    let until = Vec.filled<u64>(128, 0)
+    for e in events {
+        smf_delta(mut out, mut track, e.at)
+        if e.status == 0x90 {
+            let key = e.first.to_u64()
+            if e.at < until[key] { x_record(mut report, "note.overlap_same_key", plan.part, "Approximated") }
+            until[key] = std.num.max(until[key], e.other)
+            if e.prefix != 0 {
+                smf_message(mut out, mut track, 0xb0 | channel, 88, e.prefix)
+                smf_delta(mut out, mut track, e.at)
+            }
+        }
+        smf_message(mut out, mut track, e.status | channel, e.first, e.second)
+    }
+    smf_finish(mut out, track, name, mut report)?
+}

@@ -1,0 +1,106 @@
+namespace session
+
+priv struct DlClip { notes: str = "", gestures: str = "", automation: str = "" }
+
+// Pitch wheel first, then CC number. Within a timeline the generic
+// performance's order matters, including steps at exactly the same time.
+priv fn dl_gestures(mut xml: str, c: conductor.Clock, plan: perform.Plan, gestures: [u64], target: DlTarget,
+                    mut end: u64, mut next: u64, mut report: Fidelity) needs { dsp.Math } {
+    let index = [std.u64.MAX; 129]
+    let lanes = Vec.new<str>()
+    for i in gestures {
+        let g = plan.controls[i]
+        let value = g.value.to_f32().to_f64()
+        let slot = 0u64
+        match g.kind {
+            "cc" => {
+                if g.number < 0 || g.number > 127 {
+                    x_record(mut report, "gesture.cc_invalid", plan.part, "Dropped")
+                    continue
+                }
+                if !value.is_finite() || value < 0.0 || value > 1.0 {
+                    x_record(mut report, "gesture.cc_out_of_range", plan.part, "Approximated")
+                    value = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 }
+                }
+                if target.native {
+                    if g.number is 6 | 38 | 96 | 97 | 98 | 99 | 100 | 101 {
+                        x_record(mut report, "gesture.cc_reserved", plan.part, "Approximated")
+                    }
+                    let step = (value * 127.0).round()
+                    if (step / 127.0).to_f32() != value.to_f32() {
+                        x_record(mut report, "gesture.cc_quantized", plan.part, "Approximated")
+                    }
+                }
+                slot = g.number.to_u64() + 1
+            }
+            "bend" => {
+                if !value.is_finite() {
+                    x_record(mut report, "gesture.pitch_bend_invalid", plan.part, "Dropped")
+                    continue
+                }
+                if target.native && value.abs() > 2.0 {
+                    x_record(mut report, "gesture.pitch_bend_out_of_range", plan.part, "Approximated")
+                }
+            }
+            "ks" => { x_record(mut report, "gesture.keyswitch", plan.part, "Dropped"); continue }
+            _ => { x_record(mut report, "gesture.unsupported", plan.part, "Dropped"); continue }
+        }
+        let at = x_tick(c, g.at)
+        end = std.num.max(end, at)
+        if index[slot] == std.u64.MAX { index[slot] = lanes.len(); lanes.push("") }
+        dl_point(mut lanes[index[slot]], at, value, false)
+    }
+    for slot in 0..index.len() {
+        if index[slot] == std.u64.MAX { continue }
+        let id = x_id(mut next)
+        if slot == 0 {
+            xml.push("<Points id=\"$id\" unit=\"semitones\"><Target expression=\"pitchBend\" channel=\"0\"/>")
+        } else {
+            xml.push("<Points id=\"$id\" unit=\"normalized\"><Target expression=\"channelController\" channel=\"0\" controller=\"${slot - 1}\"/>")
+        }
+        xml.push(lanes[index[slot]])
+        xml.push("</Points>")
+    }
+}
+
+priv fn dl_performance(mut clip: DlClip, m: score.Score, plan: perform.Plan, target: DlTarget,
+                       mut end: u64, mut next: u64, mut report: Fidelity) needs { dsp.Math } fails { Error } {
+    if !plan.syllables.is_empty() { x_record(mut report, "note.lyrics", plan.part, "Dropped") }
+    let gestures = x_gestures(plan)
+    if plan.tones.is_empty() && gestures.is_empty() { return }
+    let pattern = score_pattern(m, plan.part)?
+    let c = m.env.clock
+    let notes = x_notes(c, plan)
+    let id = x_id(mut next)
+    clip.notes = "<Notes id=\"$id\">"
+    for note in notes {
+        end = std.num.max(end, note.end)
+        dl_note(mut clip.notes, c, plan, pattern, note, target, mut next, mut report)
+    }
+    clip.notes.push("</Notes>")
+    if !gestures.is_empty() { dl_gestures(mut clip.gestures, c, plan, gestures, target, mut end, mut next, mut report) }
+}
+
+priv fn dl_lane(mut xml: str, track: str, clip: DlClip, end: u64, mut next: u64) {
+    if clip.notes.is_empty() && clip.automation.is_empty() { return }
+    let id = x_id(mut next)
+    xml.push("<Lanes id=\"$id\" track=\"$track\">")
+    if !clip.notes.is_empty() {
+        let clips = x_id(mut next)
+        xml.push("<Clips id=\"$clips\"><Clip time=\"0\" duration=\"")
+        std.text.push_f64_shortest(mut xml, dl_beats(end))
+        xml.push("\" playStart=\"0\">")
+        if !clip.gestures.is_empty() {
+            let group = x_id(mut next)
+            xml.push("<Lanes id=\"$group\">")
+        }
+        xml.push(clip.notes)
+        if !clip.gestures.is_empty() {
+            xml.push(clip.gestures)
+            xml.push("</Lanes>")
+        }
+        xml.push("</Clip></Clips>")
+    }
+    xml.push(clip.automation)
+    xml.push("</Lanes>")
+}

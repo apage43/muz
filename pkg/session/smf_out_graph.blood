@@ -1,0 +1,128 @@
+namespace session
+
+// The compiler resolves automation aliases for playback. Fidelity paths for
+// explicit automation refer to the spelling in the declaration instead.
+priv fn smf_automation(m: score.Score, lane: roll.Lane) -> str {
+    let site = lane.site
+    let text = m.env.sources[site.file].text[site.start..site.end]
+    if !text.starts_with("automate") { return lane.name.clone() }
+    let path = ""
+    let field = false
+    for t in syntax.lex(text) {
+        if t.kind is "Whitespace" | "Newline" | "LineComment" | "BlockComment" { continue }
+        let word = text[t.start..t.end]
+        if t.start == 0 { field = true; continue }
+        if !field && word != "." { break }
+        path.push(word)
+        field = !field
+    }
+    path
+}
+
+// A processed bus has a summing node before the inserts. Otherwise inputs
+// go directly to the fader, or to the mute stage spliced just before it.
+priv fn smf_input(r: wire.Routing, id: str) -> str {
+    if r.buses.any({ b => b.id == id && !b.effects.is_empty() }) { return "$id.in" }
+    if r.mutes.any({ cut => cut.target == id }) { return "$id.mute" }
+    id.clone()
+}
+
+priv fn smf_strip(r: wire.Routing, owner: str, input: str, effects: [wire.Stage], sends: [wire.Send], db: f64, pan: f64,
+                  bus: bool, mut edges: Vec<str>, mut report: Fidelity) {
+    // The node path is the authored device name, not the unique address
+    // used internally to distinguish duplicate inserts on the same strip.
+    for fx in effects { x_outside(mut report, "graph.device", "$owner.${fx.id}", "Dropped") }
+    let fader = if bus { owner.clone() } else { "$owner.out" }
+    if (db != 0.0 || pan != 0.0) && (!bus || !effects.is_empty()) {
+        x_outside(mut report, "graph.device", fader, "Dropped")
+    }
+    for send in sends {
+        let path = "$owner.send.${send.bus}"
+        if wire.lookup_lane(r, "$path.gain_db", std.u64.MAX).is_some() {
+            // Only automated sends have an independent gain device.
+            x_outside(mut report, "graph.device", path, "Dropped")
+        } else if send.db != 0.0 {
+            let from = if !send.pre { fader.clone() }
+                else if bus { if effects.is_empty() { owner.clone() } else { "$owner.in" } }
+                else if effects.is_empty() { input.clone() }
+                else { "$owner.${effects[effects.len() - 1].id}" }
+            edges.push("$from->${smf_input(r, send.bus)}")
+        }
+    }
+}
+
+priv fn smf_source(mut report: Fidelity, device: muse.Value, path: str) {
+    // In the native topology an external device is a plug-in even when
+    // it occupies the instrument slot.
+    let code = if device.text is "plugin" | "clap" | "vst3" { "graph.device" } else { "graph.instrument" }
+    x_outside(mut report, code, path, "Dropped")
+}
+
+priv fn smf_mix(id: str, pan: f64, solos: [str], mut report: Fidelity) {
+    if pan != 0.0 { x_outside(mut report, "channel.mix_not_midi", id, "Dropped") }
+    for solo in solos {
+        if solo == id { x_record(mut report, "channel.mute_solo_not_midi", id, "Dropped"); break }
+    }
+}
+
+priv fn smf_graph(m: score.Score, solos: [str], mut report: Fidelity) {
+    let r = m.routing
+    // Unprocessed buses are created before the tracks, in bus-name order.
+    // Their unity, centre-pan counterparts are transparent summing nodes.
+    let bare = Vec.new<u64>()
+    for i in 0..r.buses.len() {
+        let b = r.buses[i]
+        if b.effects.is_empty() && (b.db != 0.0 || b.pan != 0.0) { bare.push(i) }
+    }
+    bare.sort_by { i, j => std.text.cmp(r.buses[i].id, r.buses[j].id) }
+    for i in bare { x_outside(mut report, "graph.device", r.buses[i].id, "Dropped") }
+    let edges = Vec.new<str>()
+    for t in r.tracks {
+        if t.automatic { continue }
+        let input = if t.expanded { "${t.id}.kit_sum" } else { wire.instrument_path(t) }
+        if t.expanded {
+            for pad in t.pads {
+                let path = "${pad.id}.instrument"
+                smf_source(mut report, pad.source, path)
+                smf_strip(r, pad.id, path, pad.effects, pad.sends, pad.db, pad.pan, false, mut edges, mut report)
+            }
+        } else { smf_source(mut report, t.instrument, input) }
+        smf_strip(r, t.id, input, t.effects, t.sends, t.db, t.pan, false, mut edges, mut report)
+    }
+    for b in r.buses {
+        smf_strip(r, b.id, b.id, b.effects, b.sends, b.db, b.pan, true, mut edges, mut report)
+    }
+    for port in r.ports {
+        if port.kind == "mute" { x_outside(mut report, "graph.device", port.path, "Dropped") }
+    }
+    for t in r.tracks {
+        if t.automatic { smf_source(mut report, t.instrument, wire.instrument_path(t)) }
+    }
+    for path in edges { x_outside(mut report, "graph.edge_gain", path, "Dropped") }
+    for edge in r.edges {
+        if edge.kind != "sidechain" { continue }
+        let from = if r.buses.any({ b => b.id == edge.from }) { edge.from.clone() } else { "${edge.from}.out" }
+        for port in r.ports {
+            if port.address == edge.stage && !port.nested {
+                x_outside(mut report, "graph.sidechain", "$from->${port.path}", "Dropped")
+                break
+            }
+        }
+    }
+    // Automatic studio tracks use a direct -3 dB edge, not a fader node.
+    for t in r.tracks {
+        if t.automatic && t.db != 0.0 {
+            x_outside(mut report, "graph.edge_gain", "${wire.instrument_path(t)}->${t.output}", "Dropped")
+        }
+    }
+    let order = Vec.filled<u64>(r.automation.len(), 0)
+    for i in 0..order.len() { order[r.automation[i].declaration] = i }
+    for i in order { x_outside(mut report, "automation.not_midi", smf_automation(m, r.automation[i]), "Dropped") }
+    for t in r.tracks {
+        if t.expanded { for pad in t.pads { smf_mix(pad.id, pad.pan, solos, mut report) } }
+        smf_mix(t.id, t.pan, solos, mut report)
+    }
+    for b in r.buses {
+        if b.db != 0.0 || b.pan != 0.0 { x_outside(mut report, "channel.mix_not_midi", b.id, "Dropped") }
+    }
+}

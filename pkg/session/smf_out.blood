@@ -1,0 +1,209 @@
+namespace session
+
+// Format 1, one conductor and one track per binding. Score ticks divide
+// evenly onto this grid. Only the final conversion rounds performed times.
+priv const SMF_PPQ: u64 = 30000
+priv const SMF_DIVISOR: u64 = roll.PPQ / SMF_PPQ
+priv const SMF_DELTA_LIMIT: u64 = 0x0fffffff
+
+priv fn smf_tick(tick: u64) -> u64 {
+    tick.saturating_add(SMF_DIVISOR / 2) / SMF_DIVISOR
+}
+
+priv fn smf_place(c: conductor.Clock, tick: u64, seconds: f64, path: str, mut report: Fidelity) -> u64 needs { dsp.Math } {
+    let at = smf_tick(tick)
+    if (x_seconds(c, at * SMF_DIVISOR) - seconds).abs() > 1.0 / 48000.0 {
+        x_record(mut report, "timing.quantized", path, "Approximated")
+    }
+    at
+}
+
+priv fn smf_vlq(mut out: std.bytes.Bytes, value: u64) {
+    if value >= 0x200000 { out.push_byte((0x80 | (value >> 21)).to_u8()) }
+    if value >= 0x4000 { out.push_byte((0x80 | ((value >> 14) & 127)).to_u8()) }
+    if value >= 0x80 { out.push_byte((0x80 | ((value >> 7) & 127)).to_u8()) }
+    out.push_byte((value & 127).to_u8())
+}
+
+priv struct SmfTrack {
+    start: u64
+    now: u64 = 0
+    overflow: bool = false
+    status: u8 = 0
+    tempo: u32 = 0
+}
+
+priv fn smf_begin(mut out: std.bytes.Bytes, name: str) -> SmfTrack fails { Error } {
+    if name.len() > SMF_DELTA_LIMIT { fail Error { message: "MIDI track name exceeds the SMF length limit" } }
+    out.push_str("MTrk")
+    out.push_u32_be(0)
+    let start = out.len()
+    out.push_u24_be(0x00ff03)
+    smf_vlq(mut out, name.len())
+    out.push_str(name)
+    SmfTrack { start }
+}
+
+priv fn smf_delta(mut out: std.bytes.Bytes, mut track: SmfTrack, at: u64) {
+    let delta = at - track.now
+    if delta > SMF_DELTA_LIMIT {
+        track.overflow = true
+        delta = SMF_DELTA_LIMIT
+    }
+    track.now += delta
+    smf_vlq(mut out, delta)
+}
+
+priv fn smf_finish(mut out: std.bytes.Bytes, track: SmfTrack, path: str, mut report: Fidelity) fails { Error } {
+    if track.overflow { x_record(mut report, "timing.delta_overflow", path, "Approximated") }
+    out.push_u32_be(0x00ff2f00)
+    let size = out.len() - track.start
+    if size > std.u32.MAX_U64 { fail Error { message: "MIDI track `$path` exceeds the SMF chunk size limit" } }
+    out.put_u32_be(track.start - 4, size.to_u32())
+}
+
+priv fn smf_tempo(mut out: std.bytes.Bytes, mut track: SmfTrack, at: u64, micros: f64, id: str, mut report: Fidelity) {
+    if !micros.is_finite() || micros <= 0.0 {
+        x_record(mut report, "transport.tempo_invalid", id, "Dropped")
+        return
+    }
+    let value = micros.round().clamp(1.0, 16777215.0)
+    if (value - micros).abs() > 1e-6 { x_record(mut report, "transport.tempo_quantized", id, "Approximated") }
+    if track.tempo == value.to_u32() { return }
+    track.tempo = value.to_u32()
+    smf_delta(mut out, mut track, at)
+    out.push_u24_be(0xff5103)
+    out.push_u24_be(track.tempo)
+}
+
+priv fn smf_conductor(mut out: std.bytes.Bytes, m: score.Score, mut report: Fidelity) needs { dsp.Math } fails { Error } {
+    let c = m.env.clock
+    let track = smf_begin(mut out, m.piece)?
+    let num = 0u64
+    let den = 0u64
+    let next = 0u64
+    for s in c.sections {
+        let start = smf_place(c, s.start, conductor.seconds(c, s.start), s.id, mut report)
+        let bar = c.bars[s.first]
+        if bar.num != num || bar.den != den {
+            num = bar.num
+            den = bar.den
+            let unit = den
+            let power = 0u8
+            while unit > 1 && unit % 2 == 0 { unit /= 2; power += 1 }
+            if unit != 1 || num > 255 {
+                x_record(mut report, "transport.meter_unrepresentable", s.id, "Dropped")
+            } else {
+                smf_delta(mut out, mut track, start)
+                out.push_u24_be(0xff5804)
+                out.push_byte(num.to_u8())
+                out.push_byte(power)
+                out.push_u16_be(0x1808)
+            }
+        }
+        let first = next
+        while next < c.tempo.len() && c.tempo[next].start < s.end { next += 1 }
+        let t = c.tempo[first]
+        if next == first + 1 && t.bpm == t.last && t.step_at_end.is_none() && t.line.is_none() {
+            smf_tempo(mut out, mut track, start, 60000000.0 / t.bpm, s.id, mut report)
+        } else {
+            // A ramp becomes quarter-note steps with the same elapsed time,
+            // including the final partial beat of an odd-length section.
+            x_record(mut report, "transport.tempo_ramp", s.id, "Approximated")
+            let left = s.start
+            let time = conductor.seconds(c, left)
+            while left < s.end {
+                let right = std.num.min(left + roll.PPQ, s.end)
+                let end = conductor.seconds(c, right)
+                let quarters = (right - left).to_f64() / roll.PPQ.to_f64()
+                smf_tempo(mut out, mut track, smf_tick(left), (end - time) * 1000000.0 / quarters, s.id, mut report)
+                left = right
+                time = end
+            }
+        }
+    }
+    let local = Vec.new<u64>()
+    for i in 0..c.locals.len() { if !c.locals[i].bars.is_empty() { local.push(i) } }
+    local.sort_by { i, j =>
+        let a = c.locals[i]
+        let b = c.locals[j]
+        std.text.cmp(c.sections[a.section].id, c.sections[b.section].id).then(std.text.cmp(a.part, b.part))
+    }
+    for i in local {
+        let scope = c.locals[i]
+        x_record(mut report, "transport.local_meter", "${c.sections[scope.section].id}/${scope.part}", "Approximated")
+    }
+    smf_finish(mut out, track, "conductor", mut report)?
+}
+
+priv struct SmfFile {
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    tracks: u64 = 1
+    melodic: u64 = 0
+    bound: Set<str> = Set.new<str>()
+}
+
+priv fn smf_expression(plan: perform.Plan, pattern: roll.Pattern) -> bool {
+    for t in plan.tones {
+        if !t.extra.is_empty() { continue }
+        for arg in pattern.notes[t.index].express {
+            if arg.name is "volume" | "pan" | "expression" | "expr" | "tuning" | "pitch" | "level" | "vibrato" |
+                "brightness" | "timbre" | "pressure" | "aftertouch" { return true }
+        }
+    }
+    false
+}
+
+priv fn smf_binding(mut file: SmfFile, m: score.Score, name: str, part: str, drums: bool, mut report: Fidelity) needs { dsp.Math } fails { Error } {
+    if part.is_empty() { return }
+    let .Some(plan) = x_generic(m, part) else {
+        x_record(mut report, "track.part_missing", name, "Dropped")
+        return
+    }
+    if file.tracks == 65535 { fail Error { message: "Too many tracks for a Standard MIDI File" } }
+    file.bound.insert(part.clone())
+    if !plan.syllables.is_empty() { x_record(mut report, "note.lyrics", part, "Dropped") }
+    let channel = 9u8
+    if !drums {
+        channel = (file.melodic % 15).to_u8()
+        if channel >= 9 { channel += 1 }
+        file.melodic += 1
+        if file.melodic > 15 { x_record(mut report, "channel.shared_midi_channel", name, "Approximated") }
+    }
+    if smf_expression(plan, score_pattern(m, part)?) { x_record(mut report, "note.expression", part, "Dropped") }
+    smf_performance(mut file.data, m.env.clock, plan, name, channel, mut report)?
+    file.tracks += 1
+}
+
+priv fn x_smf(p: Project, mut report: Fidelity, solos: [str]) -> std.bytes.Bytes needs { dsp.Math } fails { Error } {
+    let m = p.music
+    smf_graph(m, solos, mut report)
+    let file = SmfFile {}
+    file.data.push_str("MThd")
+    file.data.push_u32_be(6)
+    file.data.push_u16_be(1)
+    file.data.push_u16_be(0)
+    file.data.push_u16_be(SMF_PPQ.to_u16())
+    smf_conductor(mut file.data, m, mut report)?
+    for t in m.routing.tracks {
+        if t.expanded {
+            if t.part.is_empty() { continue }
+            for pad in t.pads { smf_binding(mut file, m, pad.id, pad.id, pad.source.text == "synth.drums", mut report)? }
+        } else {
+            smf_binding(mut file, m, t.id, t.part, t.instrument.text == "synth.drums", mut report)?
+        }
+    }
+    let unbound = Vec.new<u64>()
+    for i in 0..m.parts.len() {
+        let plan = m.parts[i]
+        if m.routing.tracks.is_empty() || (!plan.written_ids.is_empty() && !file.bound.contains(plan.part)) { unbound.push(i) }
+    }
+    unbound.sort_by { a, b => std.text.cmp(m.parts[a].part, m.parts[b].part) }
+    for i in unbound {
+        let part = m.parts[i].part
+        if m.routing.tracks.is_empty() { smf_binding(mut file, m, part, part, false, mut report)? }
+        else { x_record(mut report, "part.unbound", part, "Dropped") }
+    }
+    file.data.put_u16_be(10, file.tracks.to_u16())
+    move file.data
+}

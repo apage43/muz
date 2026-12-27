@@ -1,0 +1,113 @@
+namespace session
+
+@derive(std.Json)
+priv struct FidelityIssue { code: str, node_path: str, severity: str }
+
+// Outside-format omissions are visible, but cannot block a strict export.
+// Keep the first occurrence in traversal order, including per-node losses.
+priv struct Fidelity {
+    issues: Vec<FidelityIssue> = []
+    outside_format: Vec<FidelityIssue> = []
+}
+
+priv fn x_issue(mut rows: Vec<FidelityIssue>, code: str, path: str, severity: str) {
+    if rows.any({ row => row.code == code && row.node_path == path && row.severity == severity }) { return }
+    rows.push(FidelityIssue { code: code.clone(), node_path: path.clone(), severity: severity.clone() })
+}
+
+priv fn x_record(mut report: Fidelity, code: str, path: str, severity: str) {
+    x_issue(mut report.issues, code, path, severity)
+}
+
+priv fn x_outside(mut report: Fidelity, code: str, path: str, severity: str) {
+    x_issue(mut report.outside_format, code, path, severity)
+}
+
+priv fn x_blocked(report: Fidelity) -> bool { report.issues.any({ row => row.severity != "Exact" }) }
+
+priv fn x_reply(report: Fidelity, piece: str, path: str, format: str, strict: bool, json: bool) -> Reply needs { std.sys.Stdio } {
+    let pass = !x_blocked(report)
+    let exported = !strict || pass
+    let exit = if exported { 0u8 } else { 1u8 }
+    if json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("format", format)
+        w.field_bool("exported", exported)
+        w.field_bool("strict", strict)
+        w.field_bool("passes_strict", pass)
+        w.field("issues", report.issues)
+        w.field("outside_format", report.outside_format)
+        w.key("strict_blockers")
+        w.begin_array()
+        for row in report.issues { if row.severity != "Exact" { w.value(row) } }
+        w.end_array()
+        w.end_object()
+        return Reply { text: "", json: w.finish(), exit }
+    }
+    let count = 0u64
+    for row in report.issues {
+        if row.severity == "Exact" { continue }
+        count += 1
+        std.sys.Stdio.eprintln("strict blocker[${row.severity}:${row.code}]: ${row.node_path}")
+    }
+    for row in report.outside_format {
+        std.sys.Stdio.eprintln("outside format[${row.severity}:${row.code}]: ${row.node_path}")
+    }
+    let scope = "$count strict blocker(s), ${report.outside_format.len()} outside the format"
+    let text = if exported { "exported `$piece` -> $path (strict=$strict, $scope)" } else { "`--strict` $format export rejected ($scope)" }
+    Reply { text, json: "", exit }
+}
+
+// A repeated insert has one author-facing path but distinct rig addresses
+// and XML IDs. Never use the display name for patch or automation lookup.
+priv fn x_authored(r: wire.Routing, address: str) -> view str from { r, address } {
+    if address.contains("#") {
+        for port in r.ports { if port.address == address { return port.path } }
+    }
+    address
+}
+
+// Editable notes deliberately come from the generic reading of the part.
+// The rendered audio alone follows each particular instrument's realization.
+priv fn x_generic(m: score.Score, part: str) -> Option<view perform.Plan> from { m } {
+    for plan in m.parts { if plan.part == part { return .Some(plan) } }
+    .None
+}
+
+// These use the continuous tempo map, not the UI's form-clamped frame clock:
+// a late release or controller remains addressable beyond the last bar.
+priv fn x_tick(c: conductor.Clock, seconds: f64) -> u64 needs { dsp.Math } { conductor.tick(c, seconds) }
+priv fn x_seconds(c: conductor.Clock, tick: u64) -> f64 needs { dsp.Math } { conductor.seconds(c, tick) }
+
+priv struct XNote { tones: Vec<u64>, start: u64, end: u64 }
+
+priv fn x_notes(c: conductor.Clock, plan: perform.Plan) -> Vec<XNote> needs { dsp.Math } {
+    let notes = Vec.with_capacity<XNote>(plan.tones.len())
+    // Allocation makes a legato continuation only for a surviving voice.
+    // A stolen or reused slot therefore always starts another attack.
+    let voices = [0u64; 16]
+    for i in 0..plan.tones.len() {
+        let tone = plan.tones[i]
+        let start = x_tick(c, tone.onset)
+        let end = std.num.max(start.saturating_add(1), x_tick(c, tone.release))
+        if tone.legato {
+            let index = voices[tone.voice]
+            notes[index].tones.push(i)
+            notes[index].end = end
+        } else {
+            voices[tone.voice] = notes.len()
+            notes.push(XNote { tones: [i], start, end })
+        }
+    }
+    notes
+}
+
+priv fn x_gestures(plan: perform.Plan) -> Vec<u64> {
+    // The plan already orders keyswitches before same-time control changes.
+    let indices: Vec<u64> = []
+    for i in 0..plan.controls.len() {
+        if plan.controls[i].kind is "ks" | "cc" | "bend" { indices.push(i) }
+    }
+    indices
+}

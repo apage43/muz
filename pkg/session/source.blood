@@ -118,6 +118,19 @@ priv fn invalid(e: roll.Error) -> Error {
     Error { message: "${e.code} · file ${e.site.file} bytes ${e.site.start}..${e.site.end}: ${e.message}", code: 3, detail, path: e.path.clone() }
 }
 
+// Publish an already complete file without overwriting a part, baseline or
+// symlink, even if someone creates the name while we're writing.
+priv fn write_new(path: str, data: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        let parent = std.path.parent(path) ?? ""
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        let file = std.sys.AtomicFile.create(path, 420u32)?
+        defer std.sys.AtomicFile.abort(move file)
+        file.write_all(data)?
+        std.sys.Fs.link_os(file.temp_path(), std.path.OsPath.from_str(path))?
+    } catch { e => fail io_error(e) }
+}
+
 priv fn text(path: str) -> str needs { std.sys.Fs } fails { Error } {
     try {
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_TEXT)?

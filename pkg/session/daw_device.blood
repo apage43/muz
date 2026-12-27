@@ -1,0 +1,213 @@
+namespace session
+
+priv const DAW_INSTRUMENT: str = "com.plausiblyreliable.muz2.instrument"
+priv const DAW_EFFECT: str = "com.plausiblyreliable.muz2.fx"
+
+priv fn daw_member(mut xml: str, mut files: Vec<DawFile>, suffix: str, move data: std.bytes.Bytes) {
+    // The envelope, not just the opaque state, participates in host identity.
+    let path = "plugins/${std.enc.hex_32(std.crypto.sha256(data.view_of()))}.$suffix"
+    xml.push("<State path=\"$path\"/>")
+    if !files.any({ f => f.path == path }) { files.push(DawFile { path, data }) }
+}
+
+priv fn daw_clap_header(mut data: std.bytes.Bytes, id: str) fails { Error } {
+    if id.is_empty() || id.contains("\0") || id.len() > 4294967295 { fail Error { message: "Invalid CLAP device ID" } }
+    data.push_str("clap")
+    data.push_u32_be(id.len().to_u32())
+    data.push_str(id)
+}
+
+priv fn daw_string(mut data: std.bytes.Bytes, text: str) fails { Error } {
+    if text.len() > 4294967295 { fail Error { message: "Muz2 device state string exceeds the 32-bit limit" } }
+    data.push_u32_le(text.len().to_u32())
+    data.push_str(text)
+}
+
+priv struct DawNative {
+    id: str
+    path: str
+    instrument: bool
+    patch: bool
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    params: str = ""
+    specs: std.json.Writer = std.json.Writer.new()
+}
+
+priv fn daw_begin(path: str, type_id: str, instrument: bool, patch_device: bool, count: u64, mut next: u64) -> DawNative fails { Error } {
+    let s = DawNative { id: x_id(mut next), path: path.clone(), instrument, patch: patch_device }
+    daw_clap_header(mut s.data, if instrument { DAW_INSTRUMENT } else { DAW_EFFECT })?
+    s.data.push_str("MZDS")
+    s.data.push_u16_le(2)
+    s.data.push_u16_le(0)
+    daw_string(mut s.data, type_id)?
+    s.data.push_u32_le(count.to_u32())
+    s.specs.begin_array()
+    s
+}
+
+priv fn daw_finish(move s: DawNative, voice: str, program: str, asset: Option<str>, mut next: u64,
+                   mut files: Vec<DawFile>, mut xml: str) fails { Error } {
+    s.specs.end_array()
+    let specs = s.specs.finish()
+    let before = "{\"voice_mode\":$voice,\"patch\":"
+    let after = ",\"asset_path\":${std.json.encode(asset)},\"param_specs\":$specs}"
+    let size = before.len() + program.len() + after.len()
+    if size > 4294967295 { fail Error { message: "${s.path}: Muz2 device state exceeds the 32-bit limit" } }
+    s.data.push_u32_le(size.to_u32())
+    s.data.push_str(before)
+    s.data.push_str(program)
+    s.data.push_str(after)
+
+    let plugin = if s.instrument { DAW_INSTRUMENT } else { DAW_EFFECT }
+    let name = if s.instrument { "Muz2" } else { "Muz2 FX" }
+    let role = if s.instrument { "instrument" } else { "audioFX" }
+    xml.push("<ClapPlugin id=\"${s.id}\" name=\"${x_xml(s.path)}\" comment=\"muz2-state:")
+    let raw = s.data.view_of()[8 + plugin.len()..]
+    std.enc.push_base64(mut xml, raw, raw.len(), .Standard)
+    xml.push("\" deviceID=\"$plugin\" deviceName=\"$name\" deviceRole=\"$role\" loaded=\"true\" pluginVersion=\"0.2.0\"><Parameters>")
+    xml.push(s.params)
+    xml.push("</Parameters><Enabled id=\"${x_id(mut next)}\" name=\"On/Off\" value=\"true\"/>")
+    daw_member(mut xml, mut files, "clap-preset", move s.data)
+    xml.push("</ClapPlugin>")
+}
+
+priv fn daw_voice(m: score.Score, r: sound.Route, d: sound.Device) -> str fails { Error } {
+    let mode = muse.field(d.call, "voice_mode").text
+    if mode.is_empty() {
+        if d.id == "synth.woodwind" { mode = "MonoLegato" }
+        else if d.instrument && r.kind == "track" { mode = m.routing.tracks[r.track].role.clone() }
+    }
+    let voice = ""
+    if mode is "Melody" | "Rap" | "Spoken" | "Choir" {
+        let part = m.routing.tracks[r.track].part
+        if !part.is_empty() {
+            let pattern = score_pattern(m, part)?
+            for n in pattern.notes {
+                if !n.singer.is_empty() && !n.section_singer { voice = n.singer.clone(); break }
+            }
+        }
+    }
+    if voice.is_empty() && d.id == "vocal.synth" {
+        voice = muse.field(d.call, "voice").text
+        if voice.is_empty() { voice = muse.field(d.call, "voice_id").text }
+        if !voice.is_empty() { mode = "Melody" }
+    }
+    if mode is "Melody" | "Rap" | "Spoken" | "Choir" {
+        return "{\"Vocal\":{\"voice\":${std.json.encode(voice)},\"mode\":${std.json.encode(mode)}}}"
+    }
+    if mode is "Mono" | "MonoLegato" | "PolyLegato" { return std.json.encode(mode) }
+    "\"Poly\""
+}
+
+priv fn daw_native_asset(root: str, d: sound.Device) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    for i in 0..d.call.keys.len() {
+        if !(d.call.keys[i] is "asset" | "sfz" | "path" | "ir") { continue }
+        let v = d.call.items[i]
+        if v.kind != "str" || v.text.is_empty() { continue }
+        let path = book.asset(root, v.text)
+        if std.sys.Fs.exists(path) ?? false { return .Some(move path) }
+        return .Some(v.text.clone())
+    }
+    .None
+}
+
+priv fn daw_extra(d: sound.Device) -> bool {
+    if d.id is "fx.rack" | "synth.kit" { return true }
+    for i in 0..d.call.keys.len() {
+        let key = d.call.keys[i]
+        let v = d.call.items[i]
+        if key == "ir" && v.kind == "ir" { return true }
+        if key == "zones" && !v.items.is_empty() { return true }
+        if d.id == "sampler.sfz" && (key is "max_voices" | "defines" | "source_overlays" | "articulations" | "default_articulation") && v.kind != "null" { return true }
+    }
+    false
+}
+
+priv fn daw_native(p: Project, patches: Map<str, str>, r: sound.Route, d: sound.Device, mut next: u64,
+                   mut files: Vec<DawFile>, mut result: DawDevices, mut report: Fidelity)
+        needs { dsp.Math, std.sys.Fs, std.sys.Env } fails { Error } {
+    let voice = daw_voice(p.music, r, d)?
+    let path = x_authored(p.music.routing, d.path).to_owned()
+    if d.graph is .Some(g) {
+        let .Some(program) = patches.get_view(d.path) else { fail Error { message: "Missing patch program for ${d.path}" } }
+        let zones = false
+        if g.nodes.any({ n => n.op == "zone_reader" }) {
+            zones = try {
+                let list = std.json.Cursor.new(program).field("sample_zones")?
+                list.next_elem()?.is_some()
+            } catch { std.json.Bad { .. } => fail Error { message: "Invalid sample zones in patch ${d.path}" } }
+        }
+        if zones { x_record(mut report, "device.asset_external", path, "Approximated") }
+        else { x_record(mut report, "device.muz2_state", path, "Exact") }
+        let s = daw_begin(path, "patch.${g.name}", d.instrument, true, d.values.len(), mut next)?
+        for i in 0..d.values.len() {
+            let slot = daw_patch_slot(g.nodes[i], d.instrument)
+            daw_control(mut s, p.music, i, d.knobs[i].id, d.values[i], slot, d.knobs[i].lanes, mut next, mut result.automation, mut report)?
+        }
+        return daw_finish(move s, voice, program, .None, mut next, mut files, mut result.xml)?
+    }
+    let asset = daw_native_asset(p.root, d)
+    let catalog = device.index(d.id)
+    if catalog.is_none() { x_record(mut report, "device.unhosted_kernel", path, "Approximated") }
+    else if asset.is_some() { x_record(mut report, "device.asset_external", path, "Approximated") }
+    else if daw_extra(d) { x_record(mut report, "device.unhosted_spec", path, "Approximated") }
+    else { x_record(mut report, "device.muz2_state", path, "Exact") }
+    let s = daw_begin(path, d.id, d.instrument, false, d.values.len(), mut next)?
+    if catalog is .Some(index) {
+        for param in device.CATALOGUE[index].params {
+            let slot = daw_builtin_slot(param, d.synced, p.music.env.clock)
+            let i = param.index
+            daw_control(mut s, p.music, i, param.id, d.values[i], slot, d.knobs[i].lanes, mut next, mut result.automation, mut report)?
+        }
+    }
+    daw_finish(move s, voice, "null", asset, mut next, mut files, mut result.xml)?
+}
+
+// A processed bus has a unity summing input before its chain. Its named
+// output (or a track's .out) is a different, post-insert stereo fader.
+priv fn daw_fader(m: score.Score, r: sound.Route, path: str, unity: bool, mut next: u64, mut files: Vec<DawFile>,
+                  mut result: DawDevices, mut report: Fidelity) needs { dsp.Math } fails { Error } {
+    let .Some(index) = device.index("bus.stereo") else { fail Error { message: "Missing bus.stereo schema" } }
+    let params = device.CATALOGUE[index].params
+    let s = daw_begin(path, "bus.stereo", false, false, params.len(), mut next)?
+    x_record(mut report, "device.muz2_state", path, "Exact")
+    for param in params {
+        let value = if unity { param.default_value } else if param.id == "pan" { r.pan } else { r.db }
+        let slot = daw_builtin_slot(param, false, m.env.clock)
+        if unity { daw_control(mut s, m, param.index, param.id, value, slot, [], mut next, mut result.automation, mut report)? }
+        else {
+            let ids = if param.id == "pan" { r.balance.view_of() } else { r.gain.view_of() }
+            daw_control(mut s, m, param.index, param.id, value, slot, ids, mut next, mut result.automation, mut report)?
+        }
+    }
+    daw_finish(move s, "\"Poly\"", "null", .None, mut next, mut files, mut result.xml)?
+}
+
+priv fn daw_device(p: Project, patches: Map<str, str>, r: sound.Route, index: u64, mut next: u64,
+                   mut files: Vec<DawFile>, mut result: DawDevices, mut report: Fidelity)
+        needs { dsp.Math, std.sys.Fs, std.sys.Env } fails { Error } {
+    let d = p.rig.devices[index]
+    if d.hosted { return daw_external(p, d, mut next, mut files, mut result.xml, mut report)? }
+    daw_native(p, patches, r, d, mut next, mut files, mut result, mut report)?
+}
+
+priv fn x_devices(p: Project, patches: Map<str, str>, route_index: u64, mut next: u64, mut files: Vec<DawFile>, mut report: Fidelity)
+        -> DawDevices needs { dsp.Math, std.sys.Fs, std.sys.Env } fails { Error } {
+    let result = DawDevices {}
+    let r = p.rig.routes[route_index]
+    let bus = r.kind is "bus" | "master"
+    if bus {
+        if !r.chain.is_empty() { daw_fader(p.music, r, "${r.id}.in", true, mut next, mut files, mut result, mut report)? }
+    } else if r.kind == "track" && p.music.routing.tracks[r.track].expanded {
+        daw_fader(p.music, r, "${r.id}.kit_sum", true, mut next, mut files, mut result, mut report)?
+    } else {
+        daw_device(p, patches, r, r.source, mut next, mut files, mut result, mut report)?
+    }
+    for index in r.chain { daw_device(p, patches, r, index, mut next, mut files, mut result, mut report)? }
+    if bus { daw_fader(p.music, r, r.id, false, mut next, mut files, mut result, mut report)? }
+    else if !p.music.routing.tracks[r.track].automatic {
+        daw_fader(p.music, r, "${r.id}.out", false, mut next, mut files, mut result, mut report)?
+    }
+    daw_unmapped(p.music, r, mut report)
+    result
+}

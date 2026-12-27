@@ -71,18 +71,6 @@ priv fn checking_executable() -> str needs { std.sys.Fs, std.sys.Process } fails
     }
 }
 
-priv fn save_baseline(path: str, data: str) needs { std.sys.Fs } fails { Error } {
-    try {
-        let parent = std.path.parent(path) ?? ""
-        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
-        // Publish the completed file without replacing archived measurements.
-        let file = std.sys.AtomicFile.create(path, 420u32)?
-        defer std.sys.AtomicFile.abort(move file)
-        file.write_all(data)?
-        std.sys.Fs.link_os(file.temp_path(), std.path.OsPath.from_str(path))?
-    } catch { e => fail io_error(e) }
-}
-
 priv fn check_baselines(req: Request, piece: str, files: [roll.Source], mut checks: gate.Report)
         needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
     if !req.baseline.is_empty() {
@@ -98,7 +86,7 @@ priv fn check_baselines(req: Request, piece: str, files: [roll.Source], mut chec
     if !req.save_baseline.is_empty() {
         let source = baseline_source(files)
         let saved = gate.baseline(checks, piece, source, checking_executable()?)
-        save_baseline(req.save_baseline, saved)?
+        write_new(req.save_baseline, saved)?
     }
 }
 

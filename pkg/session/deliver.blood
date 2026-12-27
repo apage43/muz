@@ -134,16 +134,24 @@ priv fn export_summary(proof: Receipt) -> str {
     text
 }
 
-priv fn deliver(p: Project, req: Request, base: str) -> Reply
+priv fn deliver(p: Project, req: Request, base: str, move opts: sound.Options) -> Reply
         needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Rendering, waves.Codec } fails { Error } {
-    let opts = export_options(p, req)?
-    let name = scope_name(p, req)?
-    let start = opts.first
     let sinks: Vec<Sink> = []
-    // Reserve every output before processing any audio. The codec owns its
-    // .partial until finish; on a later failure undo only our publications.
     let complete = false
     defer close_exports(mut sinks, complete)
+    let proof = write_delivery(p, req, base, move opts, mut sinks)?
+    let json = std.json.encode(proof)
+    if req.receipt { publish_receipt("${sinks[0].path}.receipt.json", json)? }
+    complete = true
+    Reply { text: export_summary(proof), json }
+}
+
+// The caller owns every reserved output until publication, including while
+// temporary stems are being packed into an atomic DAWProject archive.
+priv fn write_delivery(p: Project, req: Request, base: str, move opts: sound.Options, mut sinks: Vec<Sink>) -> Receipt
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Rendering, waves.Codec } fails { Error } {
+    let name = scope_name(p, req)?
+    let start = opts.first
     destinations(p, req, opts.outputs, mut sinks)?
     let levels: Vec<Levels> = []
     for _ in opts.outputs { levels.push(Levels {}) }
@@ -209,13 +217,10 @@ priv fn deliver(p: Project, req: Request, base: str) -> Reply
     cache.proof.stems = std.mem.take(mut stems.rows)
     let decisions = std.mem.replace(mut cache.proof, CacheProof {})
     let proof = export_receipt(p, req, base, name, start, end, latency, move files, move profiles, move decisions, shape)
-    let json = std.json.encode(proof)
-    if req.receipt { publish_receipt("${sinks[0].path}.receipt.json", json)? }
-    complete = true
     for warning in proof.warnings { std.sys.Stdio.eprintln("warning: $warning") }
     if !proof.cache.issue.is_empty() { std.sys.Stdio.eprintln("warning: checkpoint store · ${proof.cache.issue}") }
     for row in proof.cache.stems {
         if !row.issue.is_empty() { std.sys.Stdio.eprintln("warning: ${row.kind} ${row.path} · ${row.issue}") }
     }
-    Reply { text: export_summary(proof), json }
+    proof
 }

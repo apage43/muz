@@ -1,0 +1,211 @@
+namespace session
+
+// Fold the file and the piece together at each change. Only the last event of
+// each kind at a given tick takes effect. A ramp is not a constant file BPM.
+priv fn in_conductor(c: conductor.Clock, mut changes: Vec<InChange>, mut issues: Vec<str>) {
+    changes.sort_by { a, b => a.at.cmp(b.at) }
+    let event = 0u64
+    let tempo = 0u64
+    let bpm = 120.0f64
+    let num = 4u64
+    let den = 4u64
+    let old_bpm = 0.0f64
+    let old_piece = 0.0f64
+    let old_num = 0u64
+    let old_den = 0u64
+    let old_bar = conductor.Bar {}
+    for sec in c.sections {
+        let first = tempo
+        while tempo < c.tempo.len() && c.tempo[tempo].start < sec.end { tempo += 1 }
+        let t = c.tempo[first]
+        let piece = if tempo == first + 1 && t.bpm == t.last && t.step_at_end.is_none() { t.bpm } else { 0.0f64 }
+        for i in sec.first..sec.first + sec.bars {
+            let bar = c.bars[i]
+            let at = bar.start
+            while at < bar.end {
+                while event < changes.len() && changes[event].at == at {
+                    let change = changes[event]
+                    if change.micros != 0 { bpm = 60000000.0 / change.micros.to_f64() }
+                    else { num = change.num; den = change.den }
+                    event += 1
+                }
+                if (piece != old_piece || bpm != old_bpm) && (piece == 0.0 || (piece - bpm).abs() > 0.001) {
+                    issues.push("the file's tempo at ${in_beats(at)} (${in_number(bpm)}bpm) differs from the piece's; the piece's tempo plays the notes")
+                }
+                if (num != old_num || den != old_den || bar.num != old_bar.num || bar.den != old_bar.den || at == 0) &&
+                    (bar.num != num || bar.den != den) {
+                    issues.push("the file's meter at ${in_beats(at)} ($num/$den) differs from the piece's; the notes follow the piece's bars")
+                }
+                old_bpm = bpm
+                old_piece = piece
+                old_num = num
+                old_den = den
+                old_bar = bar
+                if event == changes.len() { break }
+                at = changes[event].at
+            }
+        }
+    }
+}
+
+priv struct InGroup {
+    at: u64
+    end: u64
+    level: u64
+    keys: Vec<u64>
+    stop: u64 = 0
+}
+
+@derive(Copy, Eq, Hash)
+priv struct InChord { end: u64, level: u64 }
+
+priv fn in_level(v: f32) -> u64 { (v.to_f64() * 100.0).round().to_u64() }
+
+// The leaves are voices, in source order. Their subtree minima let us find
+// the first free voice without a quadratic search on dense overlapping takes.
+priv fn in_voices(notes: [InNote], mut independent: Vec<InNote>) -> Vec<Vec<InGroup>> {
+    let voices = Vec.new<Vec<InGroup>>()
+    let base = 1u64
+    while base < notes.len() { base *= 2 }
+    let ends = Vec.filled<u64>(2 * base, 0)
+    let chords = Map.new<InChord, u64>()
+    for i in 0..notes.len() {
+        let n = notes[i]
+        let same = i > 0 && notes[i - 1].start == n.start
+        if !same { chords.clear() }
+        // Ties in separate staves still resolve by pitch at a barline.
+        // Two overlapping attacks of the same key would compete for the
+        // same tie. Preserve them as unsplit events, not extra score voices.
+        if n.independent { independent.push(n); continue }
+        let level = in_level(n.velocity)
+        let simultaneous = same || (i + 1 < notes.len() && notes[i + 1].start == n.start)
+        let chord = InChord { end: n.end, level }
+        if simultaneous {
+            if chords.lookup(chord) is .Some(voice) {
+                let last = voices[voice].len() - 1
+                voices[voice][last].keys.push(n.key)
+                continue
+            }
+        }
+        let node = 1u64
+        while node < base {
+            node *= 2
+            if ends[node] > n.start { node += 1 }
+        }
+        let voice = node - base
+        if voice == voices.len() { voices.push([]) }
+        voices[voice].push(InGroup { at: n.start, end: n.end, level, keys: [n.key] })
+        if simultaneous { chords.insert(chord, voice) }
+        ends[node] = n.end
+        while node > 1 {
+            node /= 2
+            ends[node] = std.num.min(ends[2 * node], ends[2 * node + 1])
+        }
+    }
+    voices
+}
+
+priv fn in_write(mut out: str, c: conductor.Clock, sec: conductor.Section, name: str, voices: [Vec<InGroup>],
+                 independent: [InNote], gate: u64) fails { Error } {
+    let scope = sketch.Scope { part: name.clone(), occurrence: sec.id.clone(), start: sec.start, end: sec.end, bars: [sec.start] }
+    for i in sec.first..sec.first + sec.bars { scope.bars.push(c.bars[i].end) }
+    let pad = sketch.open(scope, [])
+    let stack = voices.len() > 1 || !independent.is_empty()
+    let indent = if stack { "  " } else { "" }
+    if !out.is_empty() { out.push("\n") }
+    out.push("part $name in ${sec.id} : Poly = ")
+    if stack { out.push("stack([\n") }
+    for i in 0..voices.len() {
+        pad.notes.clear()
+        for group in voices[i] {
+            for key in group.keys {
+                pad.notes.push(sketch.Note { start: group.at, end: group.end, midi: key, velocity: group.level.to_f64() / 100.0 })
+            }
+        }
+        let bars = try { sketch.render_bars(pad, 0)? } catch {
+            e => fail Error { message: "cannot write the notes of `${sec.id}`: ${e.message}" }
+        }
+        if i != 0 { out.push(",\n") }
+        out.push("${indent}score {\n")
+        for bar in bars { out.push("$indent  | $bar |\n") }
+        out.push("$indent}")
+        if out.len() > MAX_TEXT { fail Error { message: "written part exceeds the $MAX_TEXT byte source limit" } }
+    }
+    for i in 0..independent.len() {
+        let n = independent[i]
+        if !voices.is_empty() || i != 0 { out.push(",\n") }
+        out.push("  note(${n.key}, ${n.end - n.start}ticks, ${in_level(n.velocity)}%, tag = \"independent\")")
+        if n.start != sec.start { out.push(".shift(${n.start - sec.start}ticks)") }
+        if out.len() > MAX_TEXT { fail Error { message: "written part exceeds the $MAX_TEXT byte source limit" } }
+    }
+    if stack { out.push("\n])") }
+    out.push(".gate($gate%)\n")
+    if out.len() > MAX_TEXT { fail Error { message: "written part exceeds the $MAX_TEXT byte source limit" } }
+}
+
+priv fn in_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b != '_' && !std.text.is_ascii_alpha(b) && !(i > 0 && std.text.is_ascii_digit(b)) { return false }
+    }
+    true
+}
+
+priv fn x_import(p: Project, data: [u8], opt: MidiImport) -> MidiPart needs { dsp.Math } fails { Error } {
+    let changes = Vec.new<InChange>()
+    let track = in_read(data, opt, mut changes)?
+    if !in_name(opt.part) { fail Error { message: "`${opt.part}` is not a valid part name" } }
+    if p.music.env.parts.contains(opt.part) { fail Error { message: "the piece already declares part `${opt.part}`" } }
+    if opt.readable.is_some() && !track.issues.is_empty() {
+        fail in_refuse("the track contains rounded positions or ambiguous note edges")
+    }
+    let c = p.music.env.clock
+    let result = MidiPart { source: "", track: track.index, notes: 0, diagnostics: std.mem.take(mut track.issues) }
+    in_conductor(c, mut changes, mut result.diagnostics)
+    let notes = std.mem.take(mut track.notes)
+    for n in notes {
+        if n.start >= c.end {
+            fail Error { message: "a note (MIDI ${n.key}) starts at ${in_beats(n.start)}, outside the piece's form (which ends at ${in_beats(c.end)})" }
+        }
+    }
+    let total = notes.len()
+    if opt.readable.is_none() { notes.retain { n => n.end > n.start } }
+    let zero = total - notes.len()
+    if notes.is_empty() { fail in_empty(track.index) }
+    let rounded = 0u64
+    let largest = 0.0f32
+    let cursor = 0u64
+    for sec in c.sections {
+        let first = cursor
+        let cut = 0u64
+        while cursor < notes.len() && notes[cursor].start < sec.end {
+            let n = notes[cursor]
+            if opt.readable.is_some() && (n.end <= n.start || n.end > sec.end) {
+                fail in_refuse("MIDI ${n.key} at tick ${n.start} requires a cut or has no duration")
+            }
+            if n.end > sec.end { cut += 1; notes[cursor].end = sec.end }
+            let error = (in_level(n.velocity).to_f32() / 100.0f32 - n.velocity).abs()
+            if error > 0.5f32 / 127.0f32 { rounded += 1; largest = largest.max(error) }
+            cursor += 1
+        }
+        if first == cursor { continue }
+        if cut != 0 { result.diagnostics.push("$cut note(s) held past the end of `${sec.id}` stop there") }
+        let independent = Vec.new<InNote>()
+        let voices = in_voices(notes[first..cursor], mut independent)
+        let gate = if opt.readable is .Some(limit) { in_infer(sec, mut voices, limit)? } else { 100u64 }
+        for i in first..cursor { notes[i].gate = gate }
+        in_write(mut result.source, c, sec, opt.part, voices, independent, gate)?
+    }
+    result.notes = notes.len()
+    if zero > 0 { result.diagnostics.push("$zero note(s) with no length are left out") }
+    if rounded > 0 {
+        let percent = std.text.fmt_f32_fixed_ties_even(largest * 100.0f32, 2)
+        result.diagnostics.push("$rounded velocity value(s) rounded to whole percent (by up to $percent%)")
+    }
+    if track.controls > 0 { result.diagnostics.push("${track.controls} controller event(s) are not imported") }
+    if track.bends > 0 { result.diagnostics.push("${track.bends} pitch-bend event(s) are not imported") }
+    let compiled = x_recompile(p, opt.part, result.source)?
+    in_verify(compiled, opt, notes, mut result.timing)?
+    result
+}

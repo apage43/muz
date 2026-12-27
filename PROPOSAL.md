@@ -121,6 +121,22 @@ bmz check . --audio --baseline measurements.json --json
 
 `render --only` changes the mix; `stems --only` captures outputs without changing what feeds a shared processor. WAV defaults to 48 kHz stereo float; `--bit-depth 16` or `24` writes integer PCM. WavPack stems preserve float samples. Exact ranges (`--frames START:END`, end exclusive) and sections use verified cached audio or replay the necessary prefix. `--fresh` bypasses cached audio, not compiled code; `--interpreted` selects the reference patch engine. `--preview` auditions either a section or a frame range from a cold start about one second earlier, rounded down to the preceding 256-frame boundary. Held notes reattack and earlier tails may be missing. Never use it for listening approval or acoustic checks.
 
+### Move a piece between BMZ and a DAW
+
+```sh
+bmz dawproject . -o session.dawproject --stems
+bmz dawproject . -o performance.mid --json
+bmz import midi performance.mid --track 1 --part new_take --piece . -o new_take.mz
+```
+
+The extension selects editable DAWProject or Standard MIDI (`.mid`, `.midi`). DAWProject carries tracks, notes, form, automation, routing and device presets. Without `--stems` it does not open the plugins. With `--stems` it also renders muted stereo audio tracks, useful when the receiving DAW lacks a device or sample library. Unmute a stem **instead of** its instrument track. The archive does not install plugins or copy external sample libraries.
+
+BMZ resolves plugin aliases and saved states as it does for local playback. In particular, a registry alias for a VST3 instrument produces a VST3 preset, even when an older export described that alias as CLAP. A missing, malformed or mismatched preset is reported, not silently attached to the wrong device.
+
+Use `--strict` to refuse a lossy export without replacing the destination (exit 1). `--json` lists `strict_blockers` separately from `outside_format`: MIDI can't carry a mixer, for example, so that omission alone doesn't block a MIDI export.
+
+Import writes a **new** part file or prints the source if `-o` is absent. Track numbers count from zero, including the conductor; `--channel` counts from 1 to 16. Select explicitly when ambiguous. The target piece supplies tempo, meter and sections. Import keeps performed note lengths by default and reports section cuts and unsupported controls. For named durations and an inferred gate, add `--readable 9600` to allow up to a hundredth of a beat **at each onset and release**. BMZ compiles the proposal with the target piece and checks both edges before writing.
+
 ### Work together
 
 Open `bmz desk .` in the project, then use the same directory in another terminal. Transport and editing have separate owners. `--daemon` requires a compatible session; `--no-daemon` chooses standalone operation, not a way around a lease. A second client can leave feedback without taking either lease.

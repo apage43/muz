@@ -1,0 +1,77 @@
+namespace session
+
+priv fn x_parent(path: str) needs { std.sys.Fs } fails { Error } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_error(e) } }
+}
+
+priv fn x_patches(mut p: Project) -> Map<str, str> needs { dsp.Math, std.sys.Fs, std.sys.Env } fails { Error } {
+    let programs = Map.new<str, str>()
+    for d in p.rig.devices {
+        if d.definition || d.graph.is_none() { continue }
+        let program = try { patch.daw_program(mut p.music.env, d.origin, d.call, p.root, d.path, p.revision)? }
+            catch { e => fail export_error(p, e) }
+        programs.insert(d.path.clone(), move program)
+    }
+    programs
+}
+
+// Use exactly the same simultaneous post-strip taps and realization policy
+// as `stems`. Scratch outputs are never exposed under the user's stem names.
+priv fn x_stems(mut p: Project, dir: str, mut sinks: Vec<Sink>) -> Vec<DawStem>
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Rendering, waves.Codec, singer.Worker } fails { Error } {
+    let req = Request { job: .Stems, output: dir.clone(), format: "wav" }
+    let opts = export_options(p, req)?
+    prepare_delivery(mut p, req, opts)?
+    let proof = write_delivery(p, req, p.revision, move opts, mut sinks)?
+    let used = Set.new<str>()
+    let stems = Vec.with_capacity<DawStem>(proof.files.len())
+    for file in proof.files {
+        stems.push(DawStem { id: file.id.clone(), path: x_stem_path(file.id, mut used), frames: proof.frames })
+    }
+    stems
+}
+
+priv fn x_export_daw(mut p: Project, output: str, strict: bool, audio: bool, mut report: Fidelity)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Rendering, waves.Codec, singer.Worker } fails { Error } {
+    let programs = x_patches(mut p)?
+    let bundle = x_daw(p, programs, mut report)?
+    if strict && x_blocked(report) { return }
+    let scratch = ""
+    let sinks: Vec<Sink> = []
+    defer { if !scratch.is_empty() { let _ = try std.sys.Fs.remove_tree(scratch) } }
+    defer close_exports(mut sinks, false)
+    let stems: Vec<DawStem> = []
+    if audio {
+        let (pid, seed) = std.sys.Fs.temp_seed(output)
+        let dir = std.path.join(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", "bmz-stems-$pid-$seed")
+        try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch { e => fail io_error(e) }
+        scratch = move dir
+        stems = x_stems(mut p, scratch, mut sinks)?
+    }
+    dl_finish(mut bundle, p.music.env.clock, stems)
+    x_parent(output)?
+    x_archive(output, bundle, stems, sinks)?
+}
+
+/// Export the saved piece without launching a host or requiring sample banks
+/// unless the user explicitly requests audio. A strict refusal is a report,
+/// not an I/O error: callers get the same issue list as a permissive export.
+pub fn dawproject(path: str, output: str, strict: bool, stems: bool, json: bool) -> Reply
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, journal.Os, Rendering, waves.Codec, singer.Worker } fails { Error } {
+    let name = std.text.ascii_lower_str(output)
+    let midi = name.ends_with(".mid") || name.ends_with(".midi")
+    if !midi && !name.ends_with(".dawproject") { fail Error { code: 2, message: "--out must end in .dawproject, .mid or .midi" } }
+    if midi && stems { fail Error { code: 2, message: "--stems requires a .dawproject destination; MIDI cannot contain audio" } }
+    let p = read_project(path, .None)?
+    playable(mut p)?
+    let report = Fidelity {}
+    if midi {
+        let bytes = x_smf(p, mut report, [])?
+        if !strict || !x_blocked(report) {
+            x_parent(output)?
+            try { std.sys.Fs.write_atomic(output, bytes)? } catch { e => fail io_error(e) }
+        }
+    } else { x_export_daw(mut p, output, strict, stems, mut report)? }
+    x_reply(report, p.music.piece, output, if midi { "midi" } else { "dawproject" }, strict, json)
+}

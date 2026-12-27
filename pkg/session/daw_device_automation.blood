@@ -1,0 +1,84 @@
+namespace session
+
+// The routing catalogue canonicalizes aliases to control addresses. A report
+// points back to the spelling in `automate`, including implicit .gain_db.
+priv fn daw_lane_path(m: score.Score, lane: roll.Lane) -> str {
+    let site = lane.site
+    if site.end > site.start {
+        let src: view str = m.env.sources[site.file].text[site.start..site.end]
+        if src.starts_with("automate") {
+            let path = ""
+            let name = true
+            for token in syntax.lex(src) {
+                if token.kind is "Whitespace" | "Newline" | "LineComment" | "BlockComment" { continue }
+                let text: view str = src[token.start..token.end]
+                if token.start == 0 { continue }
+                if !name && text != "." { break }
+                path.push(text)
+                name = !name
+            }
+            return path
+        }
+    }
+    lane.name.clone()
+}
+
+priv fn daw_fraction(value: f64, low: f64, high: f64) -> f64 {
+    if low == high { return 0.0 }
+    ((value - low) / (high - low)).clamp(0.0, 1.0)
+}
+
+priv fn daw_automation(m: score.Score, ids: [u64], target: str, slot: DawSlot, initial: f64,
+                       mut next: u64, mut xml: str, mut report: Fidelity) needs { dsp.Math } {
+    let path = daw_lane_path(m, m.routing.automation[ids[0]])
+    let valid = Vec.with_capacity<u64>(ids.len())
+    let ticks = Map.new<u64, u64>()
+    let end = 0u64
+    for id in ids {
+        let lane = m.routing.automation[id]
+        if lane.points.any({ point => !(point.value * slot.factor).to_f32().is_finite() }) {
+            x_record(mut report, "automation.non_finite", path, "Dropped")
+            continue
+        }
+        if lane.points[0].at < end { x_record(mut report, "automation.overlap", path, "Approximated") }
+        end = std.num.max(end, lane.points[lane.points.len() - 1].at)
+        valid.push(id)
+        for point in lane.points {
+            let frame = (x_seconds(m.env.clock, point.at) * 48000.0).round().to_u64()
+            if !ticks.contains(frame) { ticks.insert(frame, point.at) }
+        }
+    }
+    if valid.is_empty() { return }
+    let points = sound.daw_curve(m, valid, initial, slot.factor)
+    let low = slot.min.min(initial).min(slot.reset)
+    let high = slot.max.max(initial).max(slot.reset)
+    if !(slot.scale is "stepped" | "boolean") && points.any({ pt => pt.value != initial }) {
+        x_record(mut report, "automation.host_smoothed", path, "Approximated")
+    }
+    if points.any({ pt => pt.value < low || pt.value > high }) {
+        x_record(mut report, "automation.out_of_range", path, "Approximated")
+    }
+    xml.push("<Points id=\"${x_id(mut next)}\" unit=\"normalized\"><Target parameter=\"$target\"/>")
+    for point in points {
+        let tick = if ticks.lookup(point.frame) is .Some(at) { at } else { x_tick(m.env.clock, point.frame.to_f64() / 48000.0) }
+        dl_point(mut xml, tick, daw_fraction(point.value, low, high), point.ramp)
+    }
+    xml.push("</Points>")
+}
+
+// A send gain or mute window is a separate graph node, not an insert on
+// either channel. A rack branch is part of its unhosted kernel specification.
+priv fn daw_unmapped(m: score.Score, route: sound.Route, mut report: Fidelity) {
+    if m.routing.automation.is_empty() { return }
+    for port in m.routing.ports {
+        if port.owner != route.id || (!port.nested && !(port.kind is "send" | "mute")) { continue }
+        let lost = false
+        let prefix = "${port.address}."
+        for lane in m.routing.automation {
+            if !lane.name.starts_with(prefix) || lane.name[prefix.len()..].contains(".") { continue }
+            if !lost && !port.nested { x_record(mut report, "device.unrouted", port.path, "Dropped") }
+            lost = true
+            x_record(mut report, "automation.unmapped_param", daw_lane_path(m, lane), "Dropped")
+        }
+    }
+}

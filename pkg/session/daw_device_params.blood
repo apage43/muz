@@ -1,0 +1,120 @@
+namespace session
+
+// CLAP ranges are the host schema, not the wider ranges of the desk's dials.
+priv struct DawSlot {
+    scale: str = "linear"
+    min: f64 = 0.0
+    max: f64 = 1.0
+    reset: f64 = 0.0
+    factor: f64 = 1.0
+    storage: str = "Scalar"
+    display: str = ""
+    sync: bool = false
+    automatable: bool = true
+    per_voice: bool = false
+}
+
+priv fn daw_builtin_slot(param: device.Param, synced: bool, clock: conductor.Clock) -> DawSlot needs { dsp.Math } {
+    let s = DawSlot { scale: param.scale.clone(), min: param.min.to_f32().to_f64(), max: param.max.to_f32().to_f64(),
+        reset: param.default_value.to_f32().to_f64(), automatable: param.automatable }
+    if synced && param.synced {
+        // DeviceState validates this against ParamSpec::in_beats, including
+        // the f32 products for the default and both ends of the range.
+        let hz = (conductor.bpm(clock, 0) / 60.0).to_f32()
+        s.reset = (param.default_value.to_f32() * hz).to_f64()
+        s.min = (param.min.to_f32() * hz).to_f64()
+        s.max = (param.max.to_f32() * hz).to_f64()
+        s.storage = "Beats"
+        s.sync = true
+    }
+    s
+}
+
+priv fn daw_patch_slot(node: patch.Node, instrument: bool) -> DawSlot {
+    let s = match node.unit {
+        "Hz" => DawSlot { storage: "Hz", scale: "log_hz", min: 0.01, max: 20000.0 },
+        "dB" => DawSlot { storage: "Db", scale: "decibel", min: -60.0, max: 24.0 },
+        "s" => DawSlot { storage: "Seconds", min: 0.0005, max: 10.0 },
+        "Ratio" => DawSlot { display: "Percent" },
+        "bool" => DawSlot { scale: "boolean" },
+        "beats" => DawSlot { storage: "Ticks", display: "Beats", min: -100.0, max: 100.0, factor: roll.PPQ.to_f64() },
+        "st" => DawSlot { storage: "Semitones", min: -100.0, max: 100.0 },
+        "pitch" => DawSlot { storage: "Pitch", min: -100.0, max: 100.0 },
+        "bpm" => DawSlot { storage: "Bpm", min: -100.0, max: 100.0 },
+        _ => DawSlot { min: -100.0, max: 100.0 },
+    }
+    s.min = s.min.to_f32().to_f64()
+    s.max = s.max.to_f32().to_f64()
+    s.reset = (node.default_value * s.factor).to_f32().to_f64()
+    s.automatable = !node.fixed
+    s.per_voice = instrument
+    s
+}
+
+priv fn daw_param_spec(mut w: std.json.Writer, i: u64, name: str, slot: DawSlot) {
+    w.begin_object()
+    w.key("domain")
+    w.begin_object()
+    w.field_str("storage", slot.storage)
+    w.field_str("display", if slot.display.is_empty() { slot.storage } else { slot.display })
+    w.field_str("time", if slot.sync { "Tempo" } else { "Absolute" })
+    w.field_str("labels", "Numeric")
+    w.end_object()
+    w.field_u64("index", i)
+    w.field_str("id", name)
+    w.field_str("label", name)
+    w.key("scale")
+    if slot.scale == "boolean" { w.str("Boolean") }
+    else {
+        let (tag, low, high) = match slot.scale {
+            "log_hz" => ("LogHz", "min_hz", "max_hz"),
+            "decibel" => ("Decibel", "min_db", "max_db"),
+            _ => ("Linear", "min", "max"),
+        }
+        w.begin_object()
+        w.key(tag)
+        w.begin_object()
+        w.field_f32(low, slot.min.to_f32())
+        w.field_f32(high, slot.max.to_f32())
+        w.end_object()
+        w.end_object()
+    }
+    w.field_f32("default_value", slot.reset.to_f32())
+    w.field_bool("automatable", slot.automatable)
+    w.field_bool("per_voice", slot.per_voice)
+    w.end_object()
+}
+
+priv fn daw_real_param(mut xml: str, target: str, i: u64, name: str, unit: str, value: f64, low: f64, high: f64) {
+    xml.push("<RealParameter id=\"$target\" name=\"${x_xml(name)}\" unit=\"$unit\" value=\"")
+    std.text.push_f64_shortest(mut xml, value)
+    xml.push("\" min=\"")
+    std.text.push_f64_shortest(mut xml, low.min(value))
+    xml.push("\" max=\"")
+    std.text.push_f64_shortest(mut xml, high.max(value))
+    xml.push("\" parameterID=\"$i\"/>")
+}
+
+priv fn daw_control(mut state: DawNative, m: score.Score, i: u64, name: str, raw: f64, slot: DawSlot, ids: [u64],
+                    mut next: u64, mut automation: str, mut report: Fidelity) needs { dsp.Math } fails { Error } {
+    if !slot.reset.is_finite() || i > 65535 { fail Error { message: "Invalid parameter schema at ${state.path}.$name" } }
+    let value = (raw * slot.factor).to_f32()
+    if !value.is_finite() {
+        x_record(mut report, "device.param_non_finite", state.path, "Dropped")
+        value = slot.reset.to_f32()
+    }
+    state.data.push_u16_le(i.to_u16())
+    daw_string(mut state.data, name)?
+    state.data.push_u32_le(value.to_bits())
+    if state.patch || slot.sync { daw_param_spec(mut state.specs, i, name, slot) }
+    let target = x_id(mut next)
+    let native = value.to_f64()
+    if ids.is_empty() {
+        let unit = match slot.scale { "log_hz" => "hertz", "decibel" => "decibel", _ => "linear" }
+        daw_real_param(mut state.params, target, i, name, unit, native, slot.min, slot.max)
+    } else {
+        let normalized = daw_fraction(native, slot.min.min(native).min(slot.reset), slot.max.max(native).max(slot.reset))
+        daw_real_param(mut state.params, target, i, name, "normalized", normalized, 0.0, 1.0)
+        daw_automation(m, ids, target, slot, native, mut next, mut automation, mut report)
+    }
+}

@@ -1,0 +1,21 @@
+namespace sound
+
+@derive(Copy)
+pub struct DawPoint { frame: u64, value: f64, ramp: bool = false }
+
+// Export the engine's lowered 48 kHz stream, not a second interpretation of
+// curve shapes. A later set can replace an endpoint or interrupt a ramp.
+pub fn daw_curve(m: score.Score, ids: [u64], initial: f64, factor: f64) -> Vec<DawPoint> needs { dsp.Math } {
+    let c = curve(m, Options { rate: 48000 }, ids, "", 0.0)
+    let out = Vec.with_capacity<DawPoint>(c.points.len() + 1)
+    for p in c.points {
+        if p.at >= 4294967295 { break }
+        if out.is_empty() && p.at > 0 { out.push(DawPoint { frame: 0, value: initial }) }
+        while !out.is_empty() && out[out.len() - 1].frame >= p.at { out.truncate(out.len() - 1) }
+        out.push(DawPoint { frame: p.at, value: (p.value * factor).to_f32().to_f64(), ramp: p.duration != 0 })
+        if p.duration != 0 {
+            out.push(DawPoint { frame: p.at + p.duration, value: (p.target * factor).to_f32().to_f64() })
+        }
+    }
+    out
+}

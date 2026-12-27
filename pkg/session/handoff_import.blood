@@ -1,0 +1,54 @@
+namespace session
+
+/// Track is a zero-based SMF chunk index. Channels are numbered 1 through 16.
+/// Readable timing limits are canonical ticks per edge, not a total error.
+pub struct MidiImport {
+    part: str
+    track: Option<u64> = .None
+    channel: Option<u64> = .None
+    readable: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct MidiEdge { key: u64, start: u64, gate_percent: u64, onset_error: i64, release_error: i64 }
+
+@derive(std.Json)
+priv struct MidiPart {
+    source: str
+    track: u64
+    notes: u64
+    diagnostics: Vec<str> = []
+    timing: Vec<MidiEdge> = []
+}
+
+// Check the proposed part in the actual target, not against a synthetic
+// clock. In particular this binds repeated form sections, pickups and scopes.
+priv fn x_recompile(p: Project, name: str, source: str) -> score.Score needs { dsp.Math } fails { Error } {
+    let i = p.music.entry
+    let files = p.music.env.sources.clone()
+    files[i].text.push("\n")
+    files[i].text.push(source)
+    files[i].decls = try { syntax.declarations(files[i].text, i)? } catch { e => fail error_at(files, e) }
+    let music = try { score.compile(move files, i, p.music.isolated, p.music.env.audio.clone(), .None)? }
+        catch { e => fail conflict("written part `$name` does not compile: ${e.code} ${e.message}") }
+    if !music.env.parts.contains(name) { fail conflict("written part `$name` did not bind in the target piece") }
+    music
+}
+
+pub fn import_midi(file: str, piece: str, opt: MidiImport, output: str, json: bool) -> Reply
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, journal.Os, waves.Codec } fails { Error } {
+    let p = read_project(piece, .None)?
+    let data = try { std.sys.Fs.read(file)? } catch { e => fail io_error(e) }
+    let part = x_import(p, data, opt)?
+    if !output.is_empty() { write_new(output, part.source)? }
+    if json { return Reply { text: "", json: std.json.encode(part) } }
+    for note in part.diagnostics { std.sys.Stdio.eprintln("note: $note") }
+    for edge in part.timing {
+        let on = in_signed(edge.onset_error)
+        let off = in_signed(edge.release_error)
+        std.sys.Stdio.eprintln("MIDI ${edge.key} at tick ${edge.start}   gate ${edge.gate_percent}%   onset $on ticks   release $off ticks")
+    }
+    let text = if output.is_empty() { move part.source }
+        else { "wrote part `${opt.part}` (${part.notes} notes from track ${part.track}) to $output" }
+    Reply { text, json: "" }
+}

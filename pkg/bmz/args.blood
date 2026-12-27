@@ -1,6 +1,21 @@
 namespace bmz
 
 @derive(cli.Command)
+priv enum ImportArgs {
+    /// Transcribe one Standard MIDI File track into a new part for the piece.
+    Midi {
+        @cli.Command(positional: true, value_name: "FILE") file: str
+        @cli.Command(help: "Name of the new part") part: str
+        @cli.Command(default: ".", help: "Target .mz file or piece directory") piece: str
+        @cli.Command(help: "Zero-based track chunk (default: only track with notes)") track: Option<u64>
+        @cli.Command(help: "Channel 1–16 (default: only channel with notes)") channel: Option<u64>
+        @cli.Command(value_name: "TICKS", help: "Infer notation and gate within this onset and release error (960000 ticks per beat)") readable: Option<u64>
+        @cli.Command(long: "out", short: "o", alias: "output", value_name: "FILE", help: "Create a new part file instead of printing the source") output: Option<str>
+        json: bool
+    }
+}
+
+@derive(cli.Command)
 priv enum ChangeArgs {
     /// List pending edits and stale bases. Include closed decisions with --all.
     List {
@@ -73,6 +88,16 @@ priv enum Args {
         summary: str
         json: bool
     }
+    /// Export editable DAWProject or Standard MIDI, reporting fidelity by item.
+    Dawproject {
+        @cli.Command(positional: true) path: str
+        @cli.Command(long: "out", alias: "output", short: "o", value_name: "FILE", help: "Write .dawproject, .mid or .midi") output: str
+        @cli.Command(help: "Reject approximations and losses in this format; never replace the destination on refusal") strict: bool
+        @cli.Command(help: "Embed muted 48 kHz track stems (.dawproject only)") stems: bool
+        @cli.Command(help: "Print the fidelity report, including on strict refusal") json: bool
+    }
+    /// Bring a performance into a piece.
+    Import(ImportArgs)
     /// Render an exact WAV mix, or audition a section or frame range with --preview.
     Render {
         @cli.Command(positional: true) path: str
@@ -240,6 +265,8 @@ priv enum Command {
     Fmt { paths: Vec<str>, check: bool }
     Project(session.Request)
     Devices(DeviceArgs)
+    Dawproject { path: str, output: str, strict: bool, stems: bool }
+    Import { file: str, piece: str, opt: session.MidiImport, output: str }
     Desk
 }
 
@@ -279,6 +306,14 @@ priv fn parse(words: [std.bytes.Bytes]) -> Command fails { cli.Usage } {
         .Fmt { paths, check } => return .Fmt { paths, check },
         .Desk => return .Desk,
         .Devices(action) => return .Devices(move action),
+        .Dawproject { path, output, strict, stems, .. } => return .Dawproject { path, output, strict, stems },
+        .Import(action) => match move action {
+            .Midi { file, piece, part, track, channel, readable, output, .. } => {
+                if channel is .Some(n) && (n < 1 || n > 16) { fail cli.refuse("--channel must be 1..16") }
+                let opt = session.MidiImport { part, track, channel, readable }
+                return .Import { file, piece, opt, output: output ?? "" }
+            }
+        },
         .Stage { path, node, param, index, local, linked, token, review_id, ack_buses, ack_bus, target, before, after, summary, .. } => {
             if !before.is_finite() || !after.is_finite() { fail cli.refuse("stage: --from and --to must be finite") }
             if token.is_some() && review_id.is_some() { fail cli.refuse("stage: supply a single linked review id") }
