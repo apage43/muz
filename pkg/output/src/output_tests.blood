@@ -28,8 +28,41 @@ test "queued samples and fractional latency are not acknowledged early" {
     assert t.consumed == 1920
 }
 
+test "Pulse latency cannot prove zero sink loss; refills stay separate from measured short periods" {
+    let t = Timeline { starved: 480 }
+    let pulse = Player { requested: 1 }
+    accepted(mut t, 10000)
+    assert acknowledge(mut pulse, report(t)) == 0
+    assert pulse.state.sink_missing.is_none() && pulse.state.starved == 480
+    for sink in ["pipewire", "alsa", "alsa:null", "null"] {
+        let p = Player { requested: 1, silent: sink == "null" }
+        assert configure(mut p, sink, "")
+        t.underruns = 0; t.missing = 0; t.starved = 480
+        assert acknowledge(mut p, report(t)) == 0
+        assert (p.state.sink_missing ?? std.u64.MAX) == 0
+        t.underruns = 1; t.missing = 240
+        assert acknowledge(mut p, report(t)) == 0
+        assert p.state.underruns == 1 && p.state.missing == 720 && p.state.starved == 480
+        assert (p.state.sink_missing ?? 0) == 240
+        t.missing = 0; t.starved += 480
+        assert acknowledge(mut p, report(t)) == PROTOCOL
+    }
+}
+
+test "a matching peak renews the CPU hold, a lower period replaces it at two seconds" {
+    let t = Timeline {}
+    let p = Player { requested: 1 }
+    sample_load(mut t, 5000000, 1)
+    sample_load(mut t, 5000000, 1000000001)
+    sample_load(mut t, 2000000, 3000000000)
+    assert acknowledge(mut p, report(t)) == 0
+    assert p.state.cpu_ns == 2000000 && p.state.peak_ns == 5000000
+    sample_load(mut t, 1000000, 3000000001)
+    assert acknowledge(mut p, report(t)) == 0 && p.state.peak_ns == 1000000
+}
+
 test "installed replacement stays pending until its first consumed stereo frame" {
-    let p = Player { frames: 1001, requested: 2 }
+    let p = Player { frames: 1001, requested: 2, silent: true }
     let t = Timeline {}
     let voices = [LiveVoice {}; 2]
     let block = [0f32; 960]

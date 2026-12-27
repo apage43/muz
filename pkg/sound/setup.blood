@@ -49,7 +49,7 @@ priv fn prepare_patch(program: patch.Program, opts: Options, meter: Setup) -> pa
 /// projection across jobs. Unlike a setup-only task it also runs step(), so
 /// its snapshot includes sample banks, prepared programs and vocal audio.
 pub fn playback_setup(p: Plan) -> Plan {
-    let setup = Plan { routes: p.routes.clone(), order: p.order.clone(), master: p.master }
+    let setup = Plan { routes: p.routes.clone(), order: p.order.clone(), master: p.master, implicit_tail: p.implicit_tail }
     for d in p.devices {
         let device = Device { id: d.id.clone(), path: d.path.clone(), strip: d.strip, site: d.site, origin: d.origin,
             instrument: d.instrument, unavailable: d.unavailable.clone(), hosted: d.hosted,
@@ -65,14 +65,6 @@ pub fn playback_setup(p: Plan) -> Plan {
 }
 
 priv fn sung_frames(d: Device) -> u64 { d.sung.len() / 2 }
-
-// An uncached frozen cut can ring past the score's end.
-priv fn cut_extent(c: Cut, form: u64) -> u64 {
-    if c.pcm.is_empty() { return c.last }
-    let k = c.pcm.len() / 2
-    while k > form && c.pcm[2 * k - 2] == 0.0 && c.pcm[2 * k - 1] == 0.0 { k -= 1 }
-    k
-}
 
 pub fn prepare_playback(m: score.Score, p: Plan, opts: Options, cuts: [Cut], meter: Setup) -> Engine
         needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {

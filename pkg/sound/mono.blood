@@ -80,23 +80,28 @@ priv fn mono_expression(mut s: Player, c: perform.Control, e: Event) -> bool {
     false
 }
 
-priv fn sample_attack(mut s: Player, bank: sampling.Bank, plan: perform.Plan, a: Attack) {
+priv fn sample_attack(mut s: Player, bank: sampling.Bank, plan: perform.Plan, a: Attack, frame: u64) {
     let t = plan.tones[a.index]
+    let before = s.samples[0].unanswered
     if s.mono {
         sampling.attack_mono(mut s.samples[0], bank, t, a.previous, a.frames.to_f64() / s.rate.to_f64(), a.retrigger)
         sampling.restore(mut s.samples[0], bank, t.id, s.held[s.held.len() - 1].expr)
     } else { sampling.attack(mut s.samples[0], bank, t) }
+    if s.report_misses && before != s.samples[0].unanswered {
+        s.misses.push(MissedNote { frame, key: t.pitch.round().clamp(0.0, 127.0).to_u64(),
+            switch: sampling.missed_switch(s.samples[0], bank, t) })
+    }
 }
 
 priv fn sample_event(mut s: Player, bank: sampling.Bank, plan: perform.Plan, e: Event) {
     if e.order == 0 {
         let .Some(a) = route_release(mut s, plan, e.index) else { return }
-        if a.legato { sample_attack(mut s, bank, plan, a) }
+        if a.legato { sample_attack(mut s, bank, plan, a, e.frame) }
         else { sampling.release(mut s.samples[0], bank, plan.tones[e.index]) }
     } else if e.order == 2 { sampling.choke(mut s.samples[0]) }
     else if e.order == 3 {
         let a = route_attack(mut s, plan, e)
-        sample_attack(mut s, bank, plan, a)
+        sample_attack(mut s, bank, plan, a, e.frame)
     } else {
         let c = plan.controls[e.index]
         if c.kind == "cc" && (c.number == 120 || c.number == 123) { s.held.clear() }

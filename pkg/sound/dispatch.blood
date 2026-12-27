@@ -88,7 +88,6 @@ priv fn execute_block(mut e: Engine, m: score.Score, p: Plan, cuts: [Cut], frame
             for stage in c.stages { publish_counts(mut e.profiles[stage.device], stage.counts) }
             for h in mut e.channels[i].hosts {
                 if h.retime { retime = true; h.retime = false }
-                if e.auto_tail && h.session.tail > h.initial_tail { e.minimum = e.end }
             }
         }
         start = end

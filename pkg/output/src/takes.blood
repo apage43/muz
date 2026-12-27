@@ -1,135 +1,139 @@
 namespace output
 
-// Monitor-only packets: never a loop replacement, freeze, render, or capture.
-// Each owner gets its own voice budget. Stealing a preview cannot release a
-// physical key, and replacing a key cannot invalidate any other mapping.
+// A strike owns a gate, not a PCM stream. Only the worker can release or
+// cancel it. Descriptors awaiting handoff still belong to the device session.
 priv const TAKE_LIMIT: u64 = 16
+pub struct KeyPipe { priv id: u64, priv fd: i32 }
+priv struct PendingKey { slot: u64, pipe: KeyPipe }
 
-@derive(Copy)
-priv struct Take {
-    frames: u64 = 0
-    hold: u64 = 0
-    repeat: u64 = 0
-    cursor: u64 = 0
-    strike: u64 = 0
+/// Stable across seeks and transport edits, never across panic or worker loss.
+pub fn stream_generation(p: Player) -> u64 { p.stream_id }
+
+priv fn open_pipe(mut p: Player, value: u64, kind: u64) -> i32 needs { Linux } {
+    let fd = Linux.monitor(p.channel, packet(p.requested, value, kind))
+    // A saturated submission queue can reject an attack without losing
+    // ownership of any existing gate. A broken channel is still fatal.
+    if fd == -1 { let _ = disconnect(mut p, SUBMIT) }
+    fd
 }
 
-priv fn valid_take(frames: u64, hold: u64) -> bool {
-    frames <= 96000 && frames % PERIOD == 0 && hold >= 6 * PERIOD && hold % PERIOD == 0 && hold < frames
+/// One independent, credit-paced audio endpoint for a live graph.
+pub fn monitor_link(mut p: Player) -> Option<KeyPipe> needs { Linux } {
+    if !p.state.active { return .None }
+    let fd = open_pipe(mut p, 0, MONITOR_LINK)
+    if fd < 0 { return .None }
+    .Some(KeyPipe { id: 0, fd })
 }
 
-// Find a quiet seam between two held periods of the same native note. Match
-// both channels together, with no resampling, pitch change or attack retrigger.
-// Search in the controller; the worker only needs the resulting frame index.
-priv fn sustain_point(samples: [f32], hold: u64) -> u64 {
-    let last = (hold - PERIOD) * 2
-    // An exhausted one-shot must not cycle back into a transient. Keep its
-    // silent gate open until key-up in case a release layer was authored.
-    let quiet = true
-    for x in samples[last - 2 * PERIOD..last + 2 * PERIOD] {
-        if x != 0.0 { quiet = false; break }
-    }
-    if quiet { return hold - 2 * PERIOD }
-    let best = hold - PERIOD * 2
-    let distance = std.f64.MAX
-    let candidate = (hold / PERIOD / 2) * PERIOD
-    // Keep enough variation for breath and other unpitched components.
-    let latest = std.num.min(hold - 2 * PERIOD, hold * 3 / 4)
-    while candidate <= latest {
-        let error = 0.0
-        for i in 0..PERIOD * 2 {
-            let delta = samples[candidate * 2 + i].to_f64() - samples[last + i].to_f64()
-            error += delta * delta
-            if error >= distance { break }
-        }
-        if error < distance { best = candidate; distance = error }
-        if distance == 0.0 { break }
-        candidate += PERIOD
-    }
-    best
+pub fn stream_note(mut p: Player, key: u64, velocity: u64, preview: bool, midi: bool, silent: bool) -> u64 needs { Linux } {
+    if velocity == 0 || (midi && (!p.state.active || p.silent || p.device.source[0] == 0)) { return 0 }
+    if !ready_key(mut p, key, velocity, silent) { return 0 }
+    let slot = if midi { MIDI_BASE + key } else if preview { 128 + key } else { key }
+    let fd = open_pipe(mut p, slot * 128 + velocity, KEY_STREAM)
+    if fd < 0 { return 0 }
+    let id = std.sync.next_unique_id()
+    // Coalesce only a superseded gate still owned by the controller. Even
+    // before handoff this bounds pending descriptors to one per owner/pitch.
+    if p.pending_keys.find_index({ k => k.slot == slot }) is .Some(i) {
+        Linux.finish(p.pending_keys[i].pipe.fd)
+        p.pending_keys[i].pipe = KeyPipe { id, fd }
+    } else { p.pending_keys.push(PendingKey { slot, pipe: KeyPipe { id, fd } }) }
+    id
 }
 
-priv fn take_event(mut voices: [LiveVoice], words: [u64], frames: u64, strike: u64) -> bool {
+pub fn take_stream(mut p: Player, id: u64) -> Option<KeyPipe> {
+    let .Some(i) = p.pending_keys.find_index({ k => k.pipe.id == id }) else { return .None }
+    let pending = p.pending_keys.swap_remove(i) ?? return .None
+    .Some(move pending.pipe)
+}
+
+pub fn discard_streams(mut p: Player) needs { Linux } {
+    for k in p.pending_keys { Linux.finish(k.pipe.fd) }
+    p.pending_keys.clear()
+}
+
+/// Nonblocking: held (1), released (2) or cancelled (-1). A release is
+/// latched even when it arrived before graph startup or between two polls.
+pub fn key_gate(k: KeyPipe) -> i32 needs { Linux } {
+    if k.id == 0 { return -1 }
+    Linux.gate(k.fd)
+}
+
+/// A link starts with one implicit period. Only a background producer may
+/// wait for another credit (1), timeout (0) or cancellation (-1).
+pub fn key_credit(k: KeyPipe) -> i32 needs { Linux } {
+    if k.id != 0 { return -1 }
+    Linux.credit(k.fd)
+}
+pub fn key_publish(k: KeyPipe, samples: [f32]) -> bool needs { Linux } {
+    k.id == 0 && samples.len() == PERIOD * 2 && Linux.publish(k.fd, samples) == 0
+}
+pub fn key_close(move k: KeyPipe) needs { Linux } { Linux.finish(k.fd) }
+
+priv fn take_event(mut voices: [LiveVoice], words: [u64], strike: u64) -> bool {
     if words.len() != 18 { return false }
     let slot = words[2] / 128
-    let hold = words[4]
-    let repeat = words[5]
-    if slot >= voices.len() || words[2] % 128 == 0 || !valid_take(frames, hold) ||
-        repeat % PERIOD != 0 || repeat > hold - 2 * PERIOD { return false }
+    if slot >= voices.len() || words[2] % 128 == 0 { return false }
+    for word in words[4..] { if word != 0 { return false } }
     let base = slot / 128 * 128
     let count = 0u64
     let oldest = slot
     for i in base..std.num.min(base + 128, voices.len()) {
-        if i == slot || voices[i].take.frames == 0 || voices[i].gate is .Idle { continue }
-        // Prefer a tail to a depressed key, then the oldest strike.
-        let tail = voices[i].gate is .Release | .Tap
-        let old_tail = voices[oldest].gate is .Release | .Tap
-        if count == 0 || (tail && !old_tail) || (tail == old_tail && voices[i].take.strike < voices[oldest].take.strike) {
+        if i == slot || voices[i].strike == 0 || voices[i].gate is .Idle { continue }
+        let tail = voices[i].gate is .Release | .Tap | .Lifted
+        let old_tail = voices[oldest].gate is .Release | .Tap | .Lifted
+        if count == 0 || (tail && !old_tail) || (tail == old_tail && voices[i].strike < voices[oldest].strike) {
             oldest = i
         }
         count += 1
     }
     if count >= TAKE_LIMIT { voices[oldest].gate = .Idle }
-    voices[slot].take = Take { frames, hold, repeat, strike }
+    voices[slot].strike = strike
     voices[slot].gate = .Attack
     true
 }
 
-@derive(Copy)
-priv struct Span { from: u64, blend: u64 = 0, fade: bool = false }
-
-// A jump uses a whole period of overlap, ending immediately before the
-// destination. This preserves the actual first key-up sample (notably SFZ
-// release triggers). A down/up pair in one batch still plays its onset.
-priv fn next_span(mut v: LiveVoice) -> Span {
-    let start = v.take.cursor
-    let span = Span { from: start }
-    if v.take.repeat != 0 {
-        if v.gate is .Release && start + PERIOD < v.take.hold {
-            span.blend = v.take.hold - PERIOD
-        } else if v.gate is .Held && start + PERIOD == v.take.hold {
-            span.blend = v.take.repeat
-        }
-    }
-    v.take.cursor = (if span.blend != 0 { span.blend } else { start }) + PERIOD
-    if v.take.cursor == v.take.frames { span.fade = true; v.gate = .Idle }
-    else if v.gate is .Tap { v.gate = .Release }
-    else if v.gate is .Attack { v.gate = .Held }
-    span
-}
-
-priv fn add_span(mut block: [f32], a: [f32], b: [f32], span: Span) {
-    if span.blend == 0 && !span.fade {
-        for i in 0..block.len() { block[i] += 0.35 * a[i] }
-        return
-    }
-    for i in 0..PERIOD {
-        let amount = i.to_f32() / (PERIOD - 1).to_f32()
-        for ch in 0..2 {
-            let j = 2 * i + ch
-            let target = if span.fade { 0f32 } else { b[j] }
-            block[j] += 0.35 * ((1.0 - amount) * a[j] + amount * target)
-        }
+// Poll for abandoned gates and notify each lift once. A released strike
+// retains its socket so a retrigger, steal or panic can still cut its tail.
+priv fn sync_gates(mut voices: [LiveVoice]) needs { Worker } {
+    for i in 0..voices.len() {
+        if voices[i].strike == 0 { continue }
+        let lift = voices[i].gate is .Tap | .Release
+        if voices[i].gate is .Idle || Worker.watch(i, if lift { 1 } else { 0 }) != 0 {
+            Worker.retire(i)
+            voices[i].strike = 0
+            voices[i].gate = .Idle
+        } else if lift { voices[i].gate = .Lifted }
+        else if voices[i].gate is .Attack { voices[i].gate = .Held }
     }
 }
 
-priv fn mix_takes(mut voices: [LiveVoice], mut block: [f32]) -> i32 needs { Worker } {
-    let live = 0i32
-    for slot in 0..voices.len() {
-        if voices[slot].take.frames == 0 { continue }
-        if !(voices[slot].gate is .Idle) {
-            let span = next_span(mut voices[slot])
-            let a = [0f32; 960]
-            let b = [0f32; 960]
-            if Worker.copy(slot, 2 * span.from, mut a) != 0 { return -1 }
-            if span.blend != 0 && Worker.copy(slot, 2 * span.blend, mut b) != 0 { return -1 }
-            add_span(mut block, a, b, span)
-            live = 1
-        }
-        if voices[slot].gate is .Idle {
-            Worker.retire(slot)
-            voices[slot].take = Take {}
-        }
+// Use a free slot first. At capacity the newest attack replaces the oldest
+// link; Worker.install closes its socket, cancelling only that producer.
+priv fn claim_link(mut links: [u64], strike: u64) -> u64 {
+    let oldest = 0u64
+    for i in 0..links.len() {
+        if links[i] == 0 { oldest = i; break }
+        if links[i] < links[oldest] { oldest = i }
     }
-    live
+    links[oldest] = strike
+    LINK_BASE + oldest
+}
+
+priv fn add_key(mut block: [f32], samples: [f32]) -> bool {
+    for i in 0..block.len() { if !(block[i] + 0.35 * samples[i]).is_finite() { return false } }
+    for i in 0..block.len() { block[i] += 0.35 * samples[i] }
+    true
+}
+
+priv fn mix_links(mut links: [u64], mut block: [f32]) needs { Worker } {
+    let samples = [0f32; 960]
+    for i in 0..links.len() {
+        if links[i] == 0 { continue }
+        let count = Worker.pull(LINK_BASE + i, mut samples)
+        // An empty socket contributes nothing; never repeat a prior period.
+        if count == 0 || (count > 0 && add_key(mut block, samples)) { continue }
+        Worker.retire(LINK_BASE + i)
+        links[i] = 0
+    }
 }

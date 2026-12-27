@@ -14,12 +14,18 @@ priv struct Zone {
 }
 
 priv fn field(v: muse.Value, key: str) -> Option<view muse.Value> {
-    for i in 0..v.keys.len() { if v.keys[i] == key { return .Some(v.items[i]) } }
+    for i in 0..v.keys.len() { if v.keys[i] == key && v.items[i].kind != "null" { return .Some(v.items[i]) } }
     .None
 }
 
+// Validated zone records retain quoted scientific pitches as strings. Read
+// them like the playback bank, without narrowing fractional tuning roots.
+priv fn zone_number(v: muse.Value) -> f64 {
+    if v.kind == "str" { samples.sfz_midi(v.text).to_f64() } else { v.n }
+}
+
 priv fn parameter(v: muse.Value, keys: [str], fallback: f64) -> f64 {
-    for k in keys { if field(v, k) is .Some(x) { return x.n } }
+    for k in keys { if field(v, k) is .Some(x) { return zone_number(x) } }
     fallback
 }
 
@@ -29,16 +35,16 @@ priv fn zone(v: muse.Value) -> Zone {
     let lo = 0.0
     let hi = 127.0
     if field(v, "keys") is .Some(keys) {
-        if !keys.items.is_empty() { lo = keys.items[0].n }
-        if keys.items.len() > 1 { hi = keys.items[1].n }
+        if !keys.items.is_empty() { lo = zone_number(keys.items[0]) }
+        if keys.items.len() > 1 { hi = zone_number(keys.items[1]) }
     }
-    if field(v, "key") is .Some(key) { lo = key.n; hi = key.n }
+    if field(v, "key") is .Some(key) { lo = zone_number(key); hi = lo }
     let soft = 0.0
     let loud = 127.0
     for name in ["velocity", "vel"] {
         if field(v, name) is .Some(vel) {
-            if !vel.items.is_empty() { soft = vel.items[0].n }
-            if vel.items.len() > 1 { loud = vel.items[1].n }
+            if !vel.items.is_empty() { soft = zone_number(vel.items[0]) }
+            if vel.items.len() > 1 { loud = zone_number(vel.items[1]) }
             break
         }
     }
@@ -61,7 +67,7 @@ priv fn table(device: muse.Value) -> Vec<Zone> {
     let rows: Vec<Zone> = []
     if field(device, "zones") is .Some(list) {
         for v in list.items {
-            if !muse.has_field(v, "song_seconds") { rows.push(zone(v)) }
+            if field(v, "song_seconds").is_none() { rows.push(zone(v)) }
         }
     }
     rows

@@ -181,6 +181,38 @@ test "zone readers wrap offsets, respect gate and speed, and never substitute mi
     }
 }
 
+test "SFZ counts an unstarted attack, not a keyswitch, release region, or CC event" {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("sample-misses")?
+        defer dir.close_quiet()
+        player_wave(dir.join("tone.wav")?, 8000, [0.5, 0.5])?
+        std.sys.write_text(dir.join("keys.sfz")?, r#"<global> sample=tone.wav sw_default=24
+<region> key=60 sw_last=24 locc1=64
+<region> key=61 trigger=release
+<region> key=62 trigger=release_key
+<region> key=63 lovel=120
+<region> key=-1 on_locc4=90
+"#)?
+        let b = load(dir.path(), player_program("sampler.sfz", "keys.sfz"), roll.Site {})?
+        let p = start(b, 8000)
+        attack(mut p, b, player_note(24.0, 1))
+        attack(mut p, b, player_note(61.0, 2))
+        attack(mut p, b, player_note(62.0, 3))
+        control(mut p, b, perform.Control { kind: "cc", at: 0.0, number: 4, value: 0.5, site: roll.Site {} })
+        assert p.unanswered == 0
+        let t = player_note(60.0, 4)
+        attack(mut p, b, t)
+        assert p.unanswered == 1 && missed_switch(p, b, t) == -1
+        control(mut p, b, perform.Control { kind: "ks", at: 0.0, number: 27, value: 1.0, site: roll.Site {} })
+        let soft = player_note(63.0, 5)
+        soft.velocity = 0.5
+        attack(mut p, b, soft)
+        assert p.unanswered == 2 && missed_switch(p, b, soft) == -1
+        reset(mut p, b)
+        assert p.unanswered == 0
+    }
+}
+
 test "SFZ articulation, scope round robin, layered attacks, release_key and pedal-up release" {
     provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-art")?

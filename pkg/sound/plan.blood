@@ -7,8 +7,11 @@ pub struct Plan {
     devices: Vec<Device> = []
     order: Vec<u64> = []
     master: u64 = std.u64.MAX
+    priv implicit_tail: bool = false
     digest: str = ""
 }
+
+pub fn empty_plan() -> Plan { Plan {} }
 
 pub struct Route {
     id: str

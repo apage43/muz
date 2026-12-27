@@ -5,24 +5,53 @@ import contextlib
 import fcntl
 import os
 from pathlib import Path
+import select
 import socket
 import struct
 import sys
 import tempfile
 import time
 
-WIRE = 0x424D5A000000000A
+WIRE = 0x424D5A000000000C
 COMMAND = struct.Struct('<18Q')
 STATUS = struct.Struct('<24Q')
-AUDIBLE, SILENT, KEYS_AUDIBLE, PAUSE, KEY, KEY_PCM, INPUT, CHANGE = 0, 1, 3, 6, 7, 9, 10, 11
+AUDIBLE, SILENT, KEYS_AUDIBLE, PAUSE, KEY, KEY_STREAM, INPUT, CHANGE = 0, 1, 3, 6, 7, 9, 10, 11
 SWAP, KEYS_SILENT, SEEK, MORE = 2, 4, 12, 13
-PLAY_ONCE, SEEK_ONCE = 14, 15
+PANIC, PLAY_ONCE, SEEK_ONCE, MONITOR_LINK = 8, 14, 15, 16
 ALSA_NULL, LOOPBACK = 3, 4
 PCM = struct.pack('<ff', .5, -.25) * 8192
+LEFT = struct.pack('<ff', .5, 0) * 480
+RIGHT = struct.pack('<ff', 0, .75) * 480
 
 
 def peak(r, index):
     return struct.unpack('<f', struct.pack('<I', r[index]))[0]
+
+
+def expect_gate(pipe, expected):
+    # The worker half-closes once for key-up and fully closes on cancellation.
+    # A latched lift must not mask a later retrigger, steal or panic.
+    poll = select.poll()
+    poll.register(pipe, 0 if expected < 0 else select.POLLRDHUP | select.POLLIN)
+    events = poll.poll(0 if expected == 1 else 2000)
+    flags = events[0][1] if events else 0
+    if expected < 0:
+        assert flags & select.POLLHUP, flags
+    elif expected == 2:
+        assert flags & select.POLLRDHUP and not (flags & select.POLLHUP), flags
+    else:
+        assert not flags, flags
+
+
+def play_period(w, link, pcm):
+    link.sendall(pcm)
+    assert link.recv(2) == b'\x01'
+    if pcm == LEFT:
+        r = w.until(lambda r: peak(r, 9) > .17 and not r[10])
+    else:
+        r = w.until(lambda r: peak(r, 10) > .26 and not r[9])
+    assert not any(r[6:9]), r
+    return r
 
 
 class Channel:
@@ -44,6 +73,20 @@ class Channel:
             assert self.sock.sendmsg([data], rights) == len(data)
         finally:
             os.close(fd)
+
+    @contextlib.contextmanager
+    def pipe(self, generation, mode, value=0):
+        producer, consumer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with producer:
+            producer.settimeout(2)
+            with consumer:
+                data = COMMAND.pack(WIRE, generation, value, mode, *([0] * 14))
+                rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [consumer.fileno()]))]
+                assert self.sock.sendmsg([data], rights) == len(data)
+            yield producer
+
+    def gate(self, generation, slot, velocity=100):
+        return self.pipe(generation, KEY_STREAM, slot * 128 + velocity)
 
     def until(self, condition, *, error=0):
         end = time.monotonic() + 2
@@ -203,8 +246,11 @@ def check(exe, config):
         r = w.until(lambda r: r[13] >= changed[13] + 4)
         delta = r[2] - changed[2]
         assert abs(delta - (r[13] - changed[13]) * 512 * 48000 / 44100) < 1, r
-        w.send(2, 0, CHANGE, 0, 0)  # Unplug the loopback device.
-        w.until(lambda r: True, error=7)
+        with w.gate(2, 41) as held, w.pipe(2, MONITOR_LINK) as mix:
+            w.send(2, 0, CHANGE, 0, 0)  # Unplug the loopback device.
+            w.until(lambda r: True, error=7)
+            expect_gate(held, -1)
+            expect_gate(mix, -1)
 
     with worker(exe, config) as w:
         # Explicit recovery: seek from the last confirmed cursor, no attacks.
@@ -219,23 +265,97 @@ def check(exe, config):
             w.send(1, packet, INPUT)
         w.until(lambda r: r[20] == 2)
         assert w.notes == [(60, 100)], w.notes
-        # Deliver the same pitch to two distinct prepared monitors. Their
-        # channel-separated output makes accidental stealing observable.
-        for bank, frame in ((0, (.5, 0)), (256, (0, .75))):
-            w.send(1, (bank + 60) * 128 + 100, KEY_PCM, 2880, 480, pcm=struct.pack('<ff', *frame) * 3840)
-        w.until(lambda r: peak(r, 9) > .17 and peak(r, 10) > .26)
-        w.send(1, 0xB04000, INPUT)
-        w.until(lambda r: len(w.notes) == 2)
-        assert w.notes[-1] == (60, 0)
-        # Even a stalled Desk must not strand the MIDI voice after pedal-up.
-        w.until(lambda r: peak(r, 9) > .17 and not r[10])
-        for packet in (0x904560, 0xB0407F, 0x904500, 0, 0x904F60):
-            w.send(1, packet, INPUT)
-        w.until(lambda r: r[19] and not r[18])
-        assert w.notes == [(60, 100), (60, 0), (69, 96), (69, 0)], w.notes
-        w.send(1, 60 * 128, KEY)
-        w.until(lambda r: not (r[9] or r[10]))
+        idle_fds = len(list(Path(f'/proc/{w.pid}/fd').iterdir()))
+        # Three owners of one pitch share a graph. None sends periodic PCM.
+        with (w.gate(1, 60) as keys, w.gate(1, 128 + 60) as preview,
+              w.gate(1, 256 + 60) as midi, w.pipe(1, MONITOR_LINK) as mix):
+            played = play_period(w, mix, LEFT)
+            gap = w.until(lambda r: r[13] >= played[13] + 3)
+            assert not any(gap[6:11]), gap  # No replay or song progress.
+            for pipe in (keys, preview, midi, mix):
+                expect_gate(pipe, 1)
+            w.send(1, 60 * 128, KEY)
+            expect_gate(keys, 2)
+            play_period(w, mix, RIGHT)
+            expect_gate(keys, 2)
+            expect_gate(midi, 1)
+            expect_gate(preview, 1)
+            with w.gate(1, 60) as again:
+                expect_gate(keys, -1)
+                play_period(w, mix, LEFT)
+                # The pedal acts in the worker, without another Desk lift.
+                w.send(1, 0xB04000, INPUT)
+                expect_gate(midi, 2)
+                w.until(lambda r: len(w.notes) == 2)
+                assert w.notes[-1] == (60, 0)
+                expect_gate(again, 1)
+                expect_gate(preview, 1)
+                w.send(1, (128 + 60) * 128, KEY)
+                expect_gate(preview, 2)
+                play_period(w, mix, RIGHT)
+                with contextlib.ExitStack() as bank:
+                    others = [bank.enter_context(w.gate(1, i)) for i in range(16)]
+                    expect_gate(again, -1)  # Oldest held Keys strike stolen.
+                    expect_gate(midi, 2)
+                    expect_gate(preview, 2)
+                    play_period(w, mix, LEFT)
+                    w.send(1, 3 * 128, KEY)
+                    expect_gate(others[3], 2)
+                    with w.gate(1, 42) as newest:
+                        expect_gate(others[3], -1)  # Steal tails before held keys.
+                        expect_gate(others[0], 1)
+                        expect_gate(newest, 1)
+                        play_period(w, mix, RIGHT)
+            # A MIDI lift can precede the delayed graph attack. Preserve a tap.
+            with w.gate(1, 256 + 60) as tap:
+                expect_gate(midi, -1)
+                expect_gate(tap, 2)
+                play_period(w, mix, LEFT)
+                expect_gate(tap, 2)
+            for packet in (0x904560, 0xB0407F, 0x904500):
+                w.send(1, packet, INPUT)
+            with w.gate(1, 256 + 69) as sustained:
+                play_period(w, mix, RIGHT)
+                expect_gate(sustained, 1)
+                for packet in (0, 0x904F60):
+                    w.send(1, packet, INPUT)
+                expect_gate(sustained, 2)
+                w.until(lambda r: r[19] and not r[18])
+                assert w.notes == [(60, 100), (60, 0), (69, 96), (69, 0)], w.notes
+                play_period(w, mix, LEFT)
+            # Publish the last release block and close before reading credit.
+            mix.sendall(RIGHT)
+        final = w.until(lambda r: peak(r, 10) > .26)
+        quiet = w.until(lambda r: r[13] >= final[13] + 3)
+        assert not any(quiet[6:11]), quiet
+        assert len(list(Path(f'/proc/{w.pid}/fd').iterdir())) == idle_fds
         w.isolated()
+
+    with worker(exe, config) as w, contextlib.ExitStack() as stack:
+        w.send(1, 0, KEYS_AUDIBLE, LOOPBACK, 480)
+        w.until(lambda r: r[13] > 0)
+        held = stack.enter_context(w.gate(1, 48))
+        links = [stack.enter_context(w.pipe(1, MONITOR_LINK)) for _ in range(49)]
+        expect_gate(links[0], -1)
+        play_period(w, links[1], LEFT)
+        play_period(w, links[-1], RIGHT)
+        for link in links[1:]:
+            expect_gate(link, 1)
+        expect_gate(held, 1)
+        w.send(1, 0, PANIC)
+        with w.gate(1, 48) as next_key, w.pipe(1, MONITOR_LINK) as next_mix:
+            expect_gate(held, -1)
+            for link in links[1:]:
+                expect_gate(link, -1)
+            play_period(w, next_mix, LEFT)
+            expect_gate(next_key, 1)
+            # A shortage during idle periods is not a missed live note.
+            w.until(lambda r: not any(r[9:11]))
+            w.send(1, 48000, CHANGE, 480, 240)
+            next_mix.sendall(bytes(480 * 8))
+            assert next_mix.recv(2) == b'\x01'
+            gap = w.until(lambda r: r[2] % 480 == 240)
+            assert not any(gap[6:11]) and not gap[4] and not gap[14], gap
 
     for version, source, error in ((WIRE - 1, 0, 5), (WIRE, 1, 14)):
         with worker(exe, config) as w:
@@ -248,4 +368,4 @@ if __name__ == '__main__':
         conf = Path(root, 'alsa.conf')
         conf.write_text('pcm.null { type null }\n')
         check(str(Path(sys.argv[1]).resolve()), conf)
-    print('output: paced 480/512, ALSA null, partial shortage, pause, rate, loss/recovery, MIDI ownership and protocol passed')
+    print('output: paced 480/512, ALSA null, partial shortage, pause, rate, loss/recovery, shared graph gates and protocol passed')

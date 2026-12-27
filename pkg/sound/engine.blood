@@ -30,6 +30,8 @@ priv struct Channel {
 
 priv struct Reader { source: u64, lag: Delay = Delay {}, active: bool }
 
+priv const TAIL_PEAK: f32 = 0.000031622777 // -90 dBFS
+
 /// Holds only mutable state. The immutable score, prepared assets and frozen
 /// audio are borrowed on each step, not cloned into the render job.
 pub struct Engine {
@@ -48,10 +50,9 @@ pub struct Engine {
     priv pre: bool
     priv profiling: bool
     priv auto_tail: bool
-    priv tail_outputs: u64
-    priv form: u64
+    priv tail_reader: u64 = std.u64.MAX
+    priv quiet_from: u64 = 0
     priv quiet: u64 = 0
-    priv minimum: u64 = 0
     priv channels: Vec<Channel> = []
     priv waves: Vec<u64> = []
     priv parallel: bool = false
@@ -61,6 +62,8 @@ pub struct Engine {
     priv times: Vec<Time>
     priv key_plan: Option<perform.Plan> = .None
     priv key_track: u64 = std.u64.MAX
+    priv live_keys: Vec<LiveKey> = []
+    priv live_serial: u64 = 0
 }
 
 priv fn close_channel(mut c: Channel) needs { patch.Jit, host.Worker } {
@@ -72,6 +75,31 @@ priv fn close_channel(mut c: Channel) needs { patch.Jit, host.Worker } {
 
 pub fn close(mut e: Engine) needs { patch.Jit, host.Worker } {
     for c in mut e.channels { close_channel(mut c) }
+}
+
+/// Only recording jobs need per-attack history. In particular a live
+/// instrument or MIDI monitor must never grow a log on its audio thread.
+pub fn report_unanswered(mut e: Engine, m: score.Score, p: Plan) {
+    for c in mut e.channels {
+        if c.level.muted { continue }
+        if c.player.kind == .Kit {
+            let track = m.routing.tracks[p.routes[c.route].track]
+            if track.expanded { continue }
+            for pad in track.pads { let _ = c.player.kit_keys.set(pad.midi_note) }
+        } else if c.player.kind != .Sample { continue }
+        c.player.report_misses = true
+    }
+}
+
+/// Drain only the attacks actually dispatched by this engine. Cached cuts
+/// supply their own evidence, and live MIDI players keep no event history.
+pub fn take_unanswered(mut e: Engine) -> Vec<Unanswered> {
+    let rows: Vec<Unanswered> = []
+    for c in mut e.channels {
+        if c.player.misses.is_empty() { continue }
+        rows.push(Unanswered { path: e.profiles[c.player.device].path.clone(), notes: std.mem.take(mut c.player.misses) })
+    }
+    rows
 }
 
 priv fn tap_of(edge: wire.Edge) -> Tap {
@@ -156,6 +184,43 @@ priv fn align_routes(mut e: Engine) {
     e.emit_from = std.num.max(e.emit_from, e.at) + extra
 }
 
+// Use the score's schedule, not the subset of players left after a stem
+// hit or freeze. A held transition has no note-off, and a ramp is a single
+// event at its start. Keep the frame containing the last gesture.
+priv fn after_gestures(plan: perform.Plan, rate: u64, from: u64) -> u64 {
+    let stop = from
+    for t in plan.tones {
+        let on = sample_at(t.onset, rate)
+        let last = if t.sustained { on } else { std.num.max(on + 1, sample_at(t.release, rate)) }
+        stop = std.num.max(stop, last.saturating_add(1))
+    }
+    let i = plan.controls.len()
+    while i > 0 {
+        i -= 1
+        let c = plan.controls[i]
+        let at = sample_at(c.at, rate)
+        if at < stop { break }
+        if c.kind == "lane" || (c.kind == "expression" && perform.sampled(c, rate).is_none()) { continue }
+        stop = at.saturating_add(1)
+        break
+    }
+    stop
+}
+
+priv fn quiet_start(m: score.Score, rate: u64, form: u64) -> u64 needs { dsp.Math } {
+    let from = form
+    for i in 0..m.tracks.len() {
+        if !m.routing.tracks[i].expanded { from = after_gestures(m.tracks[i], rate, from) }
+    }
+    for pad in m.pads.values_view() { from = after_gestures(pad, rate, from) }
+    for lane in m.routing.automation {
+        let tick = lane.points[lane.points.len() - 1].at
+        let at = sample_at(conductor.seconds(m.env.clock, tick), rate)
+        from = std.num.max(from, at.saturating_add(1))
+    }
+    from
+}
+
 priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [Cut], meter: Setup)
         needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
     let choice = select(m.routing, p, opts, cuts)?
@@ -166,8 +231,6 @@ priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [
     let tails = Vec.filled<u64>(p.routes.len(), 0)
     for d in p.devices { e.profiles.push(Profile { path: d.path.clone() }) }
     for i in 0..p.routes.len() { e.buses.push(Bus {}) }
-    let last = 0u64
-    let history = 0u64
     e.channels = prepare_channels(m, p, opts, choice, e.at, e.key_plan, e.key_track, meter)
     if setup_cancelled(meter) { fail issue(roll.Site {}, "E0381", "Playback cancelled") }
     for j in 0..e.channels.len() {
@@ -183,19 +246,7 @@ priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [
         for stage in c.stages {
             initialize_profile(mut e.profiles[stage.device], p.devices[stage.device], opts, stage.counts)
         }
-        let r = p.routes[i]
         let cached = c.cut != std.u64.MAX && cuts[c.cut].cached
-        if cached {
-            last = std.num.max(last, cuts[c.cut].last)
-        } else if c.cut != std.u64.MAX && e.auto_tail {
-            last = std.num.max(last, cut_extent(cuts[c.cut], e.form))
-        }
-        if r.source != std.u64.MAX && e.auto_tail && !cached {
-            if c.player.kind == .Sung {
-                last = std.num.max(last, (sung_frames(p.devices[r.source]) * e.rate + 47999) / 48000)
-            }
-            for t in score.playing(m, r.track, r.id).tones { last = std.num.max(last, sample_at(t.release, e.rate)) }
-        }
         let tail = if cached { cuts[c.cut].history } else { c.counts.tail }
         for feed in choice.through[i] {
             tail = std.num.max(tail, tails[feed.source])
@@ -205,16 +256,20 @@ priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [
         }
         for slot in c.effects { tail = tail.saturating_add(c.stages[slot].tail) }
         tails[i] = tail
-        history = std.num.max(history, tail)
         e.buses[i].insert = planes(e.block)
         e.buses[i].output = planes(e.block)
     }
     plan_waves(mut e, choice)
     e.cache_history = move tails
-    e.minimum = std.num.min(e.end, std.num.max(e.form, last.saturating_add(history)))
     for i in choice.outputs {
         e.readers.push(Reader { source: i, active: choice.active[i] })
         e.signals.push(Signal { id: p.routes[i].id.clone(), pcm: Vec.with_capacity<f32>(e.block * 2) })
+    }
+    if e.auto_tail {
+        e.tail_reader = choice.outputs.find_index({ i => i == p.master }) ?? e.readers.len()
+        if e.tail_reader == e.readers.len() {
+            e.readers.push(Reader { source: p.master, active: choice.active[p.master] })
+        }
     }
 }
 
@@ -237,9 +292,9 @@ priv fn start_engine(m: score.Score, p: Plan, opts: Options, cuts: [Cut], track:
     if opts.first >= end { fail issue(roll.Site {}, "E0381", "The render range is empty") }
     let at = if note.is_some() { opts.first } else if opts.live_seek { behind(opts.first, 4 * opts.rate) }
         else if opts.preview { preview_origin(opts.first, opts.rate) } else { 0u64 }
-    let e = Engine { at, first: opts.first, end, form, rate: opts.rate, block: opts.block,
-        auto_tail: opts.end == 0 && opts.tail.is_none() && !clock.tail_explicit,
-        tail_outputs: opts.outputs.len(),
+    let auto_tail = until_silent(p, opts)
+    let e = Engine { at, first: opts.first, end, rate: opts.rate, block: opts.block, auto_tail,
+        quiet_from: if auto_tail { quiet_start(m, opts.rate, form) } else { 0u64 },
         pre: opts.pre, profiling: opts.profile, times: Vec.filled<Time>(opts.block, Time {}),
         key_track: track, key_plan: move note }
     try { configure(mut e, m, p, opts, cuts, meter)? } catch { err => { close(mut e); fail err } }
@@ -352,7 +407,8 @@ pub fn step(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut]) -> u64
     for i in 0..n {
         let at = e.at + i
         let emit = at >= e.emit_from
-        let loud = false
+        let listening = e.auto_tail && at >= e.latency && at - e.latency >= e.quiet_from
+        let quiet = false
         for j in 0..e.readers.len() {
             let x = Pair {}
             if e.readers[j].active {
@@ -360,15 +416,15 @@ pub fn step(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut]) -> u64
                 let src = if e.pre { bus.insert } else { bus.output }
                 x = aligned(mut e.readers[j].lag, Pair { l: src.left[i], r: src.right[i] })
             }
-            if emit { e.signals[j].pcm.push(x.l); e.signals[j].pcm.push(x.r) }
-            if e.auto_tail && j < e.tail_outputs && (x.l.abs() > 0.00001 || x.r.abs() > 0.00001) { loud = true }
+            if emit && j < e.signals.len() { e.signals[j].pcm.push(x.l); e.signals[j].pcm.push(x.r) }
+            if listening && j == e.tail_reader { quiet = x.l.abs() < TAIL_PEAK && x.r.abs() < TAIL_PEAK }
         }
         if emit { count += 1 }
-        if e.auto_tail && at >= e.latency {
-            e.quiet = if loud { 0u64 } else { e.quiet + 1 }
-            let next = at + 1 - e.latency
-            if emit && next >= e.minimum && e.quiet >= e.rate / 8 {
-                e.end = next
+        if listening {
+            e.quiet = if quiet { e.quiet + 1 } else { 0u64 }
+            if emit && e.quiet >= e.rate / 2 {
+                // Keep the stopping frame, not the rest of its DSP block.
+                e.end = at + 1 - e.latency
                 break
             }
         }
@@ -392,21 +448,7 @@ pub fn key(m: score.Score, p: Plan, track: u64, frame: u64, pitch: u64, velocity
 pub fn key_with_options(m: score.Score, p: Plan, track: u64, frame: u64, pitch: u64, velocity: u64,
                         hold: u64, release: u64, move opts: Options) -> Vec<f32>
         needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
-    let base = m.tracks[track]
-    let start = conductor.tick(m.env.clock, frame.to_f64() / 48000.0)
-    let end = conductor.tick(m.env.clock, (frame + hold).to_f64() / 48000.0)
-    let pattern = roll.Pattern { span: end, notes: [roll.Note { pitch: pitch.to_i32(), velocity: velocity.to_f64() / 127.0,
-        at: start, dur: std.num.max(1u64, end - start) }] }
-    let performance = perform.configured(base.part, base.mode, base.instrument, m.env.clock, pattern, base.player)?
-    for t in mut performance.tones { t.onset = frame.to_f64() / 48000.0; t.release = (frame + hold).to_f64() / 48000.0 }
-    opts.first = frame
-    opts.end = frame + hold + release
-    opts.rate = 48000
-    opts.live = true
-    opts.interpreted = true
-    opts.only = [p.routes[track].id.clone()]
-    opts.outputs = ["master"]
-    let e: Engine = start_engine(m, p, opts, [], track, .Some(move performance), Setup {})?
+    let e: Engine = start_key(m, p, track, frame, pitch, velocity, hold, release, move opts)?
     defer close(mut e)
     let pcm = Vec.with_capacity<f32>((hold + release) * 2)
     while !e.done {

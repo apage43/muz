@@ -40,6 +40,14 @@ priv struct Voice {
     velocity: f64 = 0.0
 }
 
+// Sparse performance evidence, in absolute score frames. A cached full
+// performance can be replayed for many different half-open passages.
+@derive(Copy, std.Json)
+pub struct MissedNote { frame: u64, key: u64, switch: i32 = -1 }
+
+@derive(std.Json)
+pub struct Unanswered { path: str, notes: Vec<MissedNote> }
+
 priv struct Player {
     kind: Source = .None
     device: u64 = std.u64.MAX
@@ -70,6 +78,9 @@ priv struct Player {
     mono: bool = false
     retrigger: bool = false
     kit_pad: bool = false
+    report_misses: bool = false
+    misses: Vec<MissedNote> = []
+    kit_keys: std.BitSet128 = std.BitSet128.empty()
     held: Vec<HeldNote> = []
     keys: Vec<PlayedKey> = []
     key_cursor: u64 = 0
@@ -97,11 +108,18 @@ priv fn player(m: score.Score, plan: perform.Plan, p: Plan, r: Route, opts: Opti
     out.kind = if d.hosted { Source.Hosted } else if !keys && sung_frames(d) != 0 { Source.Sung }
         else { native_source(d)? }
     if out.kind == .Kit || out.kind == .Sung { return out }
-    if keys && r.note != std.u64.MAX && !out.kit_pad && plan.tones[0].pitch.round() != r.note.to_f64() {
-        out.kind = .None
-        return out
+    if keys && plan.tones.is_empty() {
+        // The live keyboard can address any pad after setup. Wire every
+        // source once; reserve its first voice and grow on actual attacks.
+        voice_policy(mut out, m.routing, r)
+        out.voices.push(Voice {})
+    } else {
+        if keys && r.note != std.u64.MAX && !out.kit_pad && plan.tones[0].pitch.round() != r.note.to_f64() {
+            out.kind = .None
+            return out
+        }
+        schedule(mut out, plan, m.routing, r, start)
     }
-    schedule(mut out, plan, m.routing, r, start)
     if out.kind == .Hosted { return out }
     if d.bank is .Some(bank) {
         let sampler = sampling.start(bank, opts.rate)
@@ -305,6 +323,20 @@ priv fn play_block(mut s: Player, p: Plan, plan: perform.Plan, mut kernels: Vec<
             bus.left[i] = frame.l; bus.right[i] = frame.r
         }
         return
+    }
+    // Compact kits route each matching note to all pads. An unmatched note
+    // reaches none of those child players, so count it once at the parent.
+    if s.kind == .Kit && s.report_misses {
+        let stop = times[0].frame + count
+        while s.cursor < plan.tones.len() {
+            let t = plan.tones[s.cursor]
+            let frame = sample_at(t.onset, s.rate)
+            if frame >= stop { break }
+            s.cursor += 1
+            if frame < times[0].frame { continue }
+            let key = t.pitch.round().clamp(0.0, 127.0).to_u64()
+            if !s.kit_keys.get(key) { s.misses.push(MissedNote { frame, key }) }
+        }
     }
     let moving = !s.bank.moves.is_empty()
     for i in 0..count {

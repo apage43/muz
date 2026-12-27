@@ -160,6 +160,19 @@ priv fn sample_trigger(r: Region, p: Player, kind: Trigger, legato: bool, veloci
         (r.down < 0 || p.down[r.down.to_u64()] != 0) && (r.up < 0 || p.down[r.up.to_u64()] == 0) && sample_gates(r.gates, p.cc)
 }
 
+// Attribute a dropped attack to an unknown switch only if this key and
+// velocity actually have a switched layer. A hole in the map is independent
+// of the current switch, and a valid switch can still miss a CC gate.
+pub fn missed_switch(p: Player, b: Bank, tone: perform.Tone) -> i32 {
+    if b.zones || p.switch < 0 || b.program.switch_keys[p.switch.to_u64()] { return -1 }
+    let velocity = sample_midi(tone.velocity * 127.0)
+    for i in b.keys[sample_midi(tone.pitch)] {
+        let r = b.program.regions[i]
+        if r.switch >= 0 && b.program.switch_keys[r.switch.to_u64()] && velocity_match(r, velocity) { return p.switch }
+    }
+    -1
+}
+
 priv fn sample_slot(p: Player) -> u64 {
     let oldest = 0u64
     for i in 0..p.voices.len() {

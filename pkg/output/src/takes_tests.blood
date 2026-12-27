@@ -1,91 +1,100 @@
 namespace output
 
 priv fn strike_packet(ticket: u64, slot: u64) -> [u64; 18] {
-    let words = packet(ticket, slot * 128 + 97, KEY_PCM)
-    words[4] = 8 * PERIOD
-    words[5] = 4 * PERIOD
-    words
+    packet(ticket, slot * 128 + 97, KEY_STREAM)
 }
 
-test "native held and preview notes splice into their own gate-off without seeking the song" {
+test "streamed preview, Keys and MIDI own their gates across transport changes" {
     let t = Timeline {}
-    let voices = [LiveVoice {}; 256]
+    let voices = [LiveVoice {}; 384]
     assert initial(mut t, [WIRE, 1, 17, SILENT], 73)
-    assert update(mut t, mut voices, strike_packet(1, 61), 5760)
-    assert update(mut t, mut voices, strike_packet(1, 189), 5760)
+    for i in [61u64, 189, 317] { assert update(mut t, mut voices, strike_packet(1, i), PIPE) }
     assert update(mut t, mut voices, packet(1, 189 * 128, KEY), CONTROL)
-    assert next_span(mut voices[189]).from == 0
-    let jump = next_span(mut voices[189])
-    assert jump.from == PERIOD && jump.blend == 7 * PERIOD
-    let dry = [0.125f32; 960]
-    let a = [0.25f32; 960]
-    let b = [-0.5f32; 960]
-    add_span(mut dry, a, b, jump)
-    assert dry[0] == 0.125f32 + 0.35f32 * a[0]
-    assert dry[959] == 0.125f32 + 0.35f32 * b[959]
-    for i in 8..12 { assert next_span(mut voices[189]).from == i * PERIOD }
-    assert voices[189].gate is .Idle
-    for _ in 0..30 {
-        let span = next_span(mut voices[61])
-        assert span.from < 8 * PERIOD
-        assert span.blend == 0 || span.blend == 4 * PERIOD
-    }
+    assert voices[189].gate is .Tap && voices[61].gate is .Attack && voices[317].gate is .Attack
+    voices[61].gate = .Held
+    voices[317].gate = .Held
     assert t.song.cursor == 17 && t.installed == 1 && t.song.elapsed == 0
     assert update(mut t, mut voices, [WIRE, 2, 0, PAUSE], CONTROL)
     assert update(mut t, mut voices, [WIRE, 3, 5, PLAY], 13)
+    release_midi(mut voices, 61)
+    assert voices[317].gate is .Release && voices[61].gate is .Held
     assert update(mut t, mut voices, packet(3, 61 * 128, KEY), CONTROL)
-    let _ = next_span(mut voices[61])
-    assert next_span(mut voices[61]).from == 8 * PERIOD
-    assert t.song.cursor == 5 && t.song.frames == 13 && t.installed == 3
+    assert voices[61].gate is .Release && t.song.cursor == 5 && t.song.frames == 13 && t.installed == 3
 }
 
 test "native bank steals releasing notes before held notes and never crosses owners" {
     let t = Timeline {}
     let voices = [LiveVoice {}; 256]
-    assert update(mut t, mut voices, strike_packet(1, 128), 5760)
-    for i in 0..TAKE_LIMIT { assert update(mut t, mut voices, strike_packet(1, i), 5760) }
+    assert update(mut t, mut voices, strike_packet(1, 128), PIPE)
+    for i in 0..TAKE_LIMIT { assert update(mut t, mut voices, strike_packet(1, i), PIPE) }
     assert update(mut t, mut voices, packet(1, 2 * 128, KEY), CONTROL)
-    assert update(mut t, mut voices, strike_packet(1, 100), 5760)
+    assert update(mut t, mut voices, strike_packet(1, 100), PIPE)
     assert voices[2].gate is .Idle && voices[0].gate is .Attack
-    assert update(mut t, mut voices, strike_packet(1, 101), 5760)
+    assert update(mut t, mut voices, strike_packet(1, 101), PIPE)
     assert voices[0].gate is .Idle && voices[128].gate is .Attack
     assert update(mut t, mut voices, key_packet(1, 101, 125, false, monitor_example(0.0)), CONTROL)
     let dry = [0f32; 960]
     assert mix_keys(mut voices, mut dry) && key_peak(dry) > 0.05
-    assert update(mut t, mut voices, strike_packet(1, 101), 5760)
+    assert update(mut t, mut voices, strike_packet(1, 101), PIPE)
     assert !mix_keys(mut voices, mut dry)
     assert update(mut t, mut voices, [WIRE, 1, 0, PANIC], CONTROL)
     for v in voices { assert v.gate is .Idle }
 }
 
-test "native note seam matches stereo and malformed mappings cannot start a key" {
-    let t = Timeline {}
-    let voices = [LiveVoice {}; 256]
-    let data = [0f32; 7680]
-    data[2 * 4 * PERIOD + 1] = 0.5
-    data[2 * 5 * PERIOD + 1] = 0.25
-    data[2 * 7 * PERIOD + 1] = 0.25
-    assert sustain_point(data, 8 * PERIOD) == 5 * PERIOD
-    data[2 * 7 * PERIOD + 1] = 0.0
-    assert sustain_point(data, 8 * PERIOD) == 6 * PERIOD
-    let words = strike_packet(1, 60)
-    assert !update(mut t, mut voices, words, CONTROL)
-    assert !update(mut t, mut voices, words, 3840)
-    assert !update(mut t, mut voices, words, 5759)
-    assert !update(mut t, mut voices, strike_packet(2, 60), 5760)
-    words[5] = 7 * PERIOD
-    assert !update(mut t, mut voices, words, 5760)
-    assert voices[60].gate is .Idle
+test "panic, disconnect and stop invalidate graph identity even without a transport ticket" {
+    provide { Linux } {
+        let p = idle()
+        let first = stream_generation(p)
+        assert first != 0 && monitor_link(mut p).is_none()
+        assert panic(mut p)
+        let next = stream_generation(p)
+        assert next != 0 && next != first
+        assert !lift(mut p, 128, false)
+        let lost = stream_generation(p)
+        assert lost != 0 && lost != next
+        stop(mut p)
+        assert stream_generation(p) != 0 && stream_generation(p) != lost
+    }
 }
 
-test "key-up at a sustained loop boundary plays the first release sample once" {
+test "monitor links cannot carry a key, a transport mapping or a stale ticket" {
+    let t = Timeline {}
+    let voices = [LiveVoice {}; 384]
+    let words = packet(1, 0, MONITOR_LINK)
+    assert !update(mut t, mut voices, words, CONTROL)
+    assert !update(mut t, mut voices, words, 480)
+    assert !update(mut t, mut voices, packet(2, 0, MONITOR_LINK), PIPE)
+    assert !update(mut t, mut voices, packet(1, 60 * 128 + 1, MONITOR_LINK), PIPE)
+    assert update(mut t, mut voices, words, PIPE)
+    assert t.installed == 1 && !t.song.playing && voices[0].gate is .Idle
+    words[17] = 1
+    assert !update(mut t, mut voices, words, PIPE)
+}
+
+test "a freed graph slot is reused before stealing the oldest surviving graph" {
+    let links = [7u64, 0, 2, 9]
+    assert claim_link(mut links, 11) == LINK_BASE + 1
+    assert claim_link(mut links, 12) == LINK_BASE + 2
+    assert links[0] == 7 && links[1] == 11 && links[2] == 12 && links[3] == 9
+}
+
+test "a stale or buffered key cannot start a stream, and corrupt voice audio leaves the dry mix intact" {
     let t = Timeline {}
     let voices = [LiveVoice {}; 256]
-    assert update(mut t, mut voices, strike_packet(1, 60), 5760)
-    for _ in 0..307 { let _ = next_span(mut voices[60]) }
-    assert update(mut t, mut voices, packet(1, 60 * 128, KEY), CONTROL)
-    let last = next_span(mut voices[60])
-    assert last.from == 7 * PERIOD && last.blend == 0
-    for i in 8..12 { assert next_span(mut voices[60]).from == i * PERIOD }
+    let words = strike_packet(1, 60)
+    assert !update(mut t, mut voices, words, CONTROL)
+    assert !update(mut t, mut voices, words, 5760)
+    assert !update(mut t, mut voices, strike_packet(2, 60), PIPE)
+    words[5] = 7 * PERIOD
+    assert !update(mut t, mut voices, words, PIPE)
     assert voices[60].gate is .Idle
+    let dry = [0.125f32; 960]
+    let samples = [0.25f32; 960]
+    samples[959] = std.f32.NAN
+    assert !add_key(mut dry, samples)
+    for x in dry { assert x == 0.125 }
+    samples[959] = -0.5
+    assert add_key(mut dry, samples)
+    assert dry[0] == 0.125f32 + 0.35f32 * 0.25f32
+    assert dry[959] == 0.125f32 - 0.35f32 * 0.5f32
 }

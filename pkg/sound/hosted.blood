@@ -4,7 +4,6 @@ namespace sound
 // every process even if wiring fails partway through a nested insert.
 priv struct Hosted {
     session: host.Session = host.session()
-    initial_tail: u64 = 0
     latency_limit: u64 = 0
     live: bool = false
     retime: bool = false
@@ -76,7 +75,6 @@ priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, transport: host.Tra
     if h.session.latency > h.latency_limit { fail plugin_error(d, "reported latency exceeds one minute") }
     h.expression = info.note_expression
     h.wheel = info.wheel ?? info.midi
-    h.initial_tail = h.session.tail
     profile.latency = h.session.latency
     profile.tail = h.session.tail
     profile.restarts = h.session.restarts

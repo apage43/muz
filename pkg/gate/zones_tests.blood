@@ -32,6 +32,30 @@ test "zone coverage distinguishes an attack from a glide, and ignores timeline z
     }
 }
 
+test "quoted zone roots and selector overrides use scientific pitch in coverage and overrun" {
+    provide { dsp.Math, std.sys.Host, waves.Codec } {
+        let dir = std.r#test.TempDir.with_prefix("gate-pitch")?
+        defer dir.close_quiet()
+        std.sys.Fs.write(dir.join("quarter.wav")?, short_wave())?
+        let env = environment("")?
+        let dev = muse.probe(mut env, 0, r#"sampler.zones([
+            {path: "quarter.wav", keys: ["B3", "C#4"], root: "C5"},
+            {path: "quarter.wav", key: "Eb4", root_midi: "D#4"},
+            {path: "quarter.wav", keys: ["A0", "G9"], key: "G4", lokey: "F#4", hikey: "Ab4"}
+        ])"#)?
+        let zones = table(dev)
+        let line = perform_notes([roll.Note { pitch: 60 }, roll.Note { at: roll.PPQ, pitch: 63 },
+            roll.Note { at: 2 * roll.PPQ, pitch: 66 }, roll.Note { at: 3 * roll.PPQ, pitch: 69 }])?
+        let result = Finding {}
+        coverage(mut result, zones, line.tones)
+        assert result.value == 1.0 && result.notes[0].pitch_midi == 69.0
+        let cache = Map.new<str, f64>()
+        let lengths = Finding {}
+        overrun(mut lengths, dir.path(), zones, line.tones[0..2], mut cache)
+        assert lengths.value == 1.0 && lengths.notes[0].pitch_midi == 63.0
+    }
+}
+
 test "gliding playback conserves the original recording and integrates the pitch ramp" {
     let state = Playback { root: 60.0, available: 2.0, pitch: 60.0 }
     consume(mut state, 60.0, 0.5, 0.0)

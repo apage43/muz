@@ -86,6 +86,17 @@ priv fn attack_pitch(plan: perform.Plan, index: u64, frame: u64, rate: u64) -> G
     g
 }
 
+priv fn voice_policy(mut out: Player, routing: wire.Routing, r: Route) {
+    // The score allocator owns logical slots. Only the physical instrument can
+    // collapse these to a single held-note stack or move a note across strings.
+    if out.kind == .Program || out.kind == .Sample {
+        let mode = route_mode(routing, r)
+        out.mono = mode is "Mono" | "MonoLegato"
+        out.retrigger = mode == "Mono"
+        if out.mono { out.held = Vec.with_capacity<HeldNote>(32) }
+    }
+}
+
 priv fn schedule(mut out: Player, plan: perform.Plan, routing: wire.Routing, r: Route, start: u64) {
     schedule_edges(mut out, plan, routing, r, start)
     order_events(mut out.events, plan, false)
@@ -99,14 +110,7 @@ priv fn schedule_edges(mut out: Player, plan: perform.Plan, routing: wire.Routin
             if other.choke_group == r.choke { chokes[other.midi_note] = true }
         }
     }
-    // The score allocator owns logical slots. Only the physical instrument can
-    // collapse these to a single held-note stack or move a note across strings.
-    if out.kind == .Program || out.kind == .Sample {
-        let mode = route_mode(routing, r)
-        out.mono = mode is "Mono" | "MonoLegato"
-        out.retrigger = mode == "Mono"
-        if out.mono { out.held = Vec.with_capacity<HeldNote>(32) }
-    }
+    voice_policy(mut out, routing, r)
     let owners = [std.u64.MAX; 16]
     let held = Map.new<u64, u64>()
     if start > 0 {

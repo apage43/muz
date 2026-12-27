@@ -1,0 +1,223 @@
+namespace sound
+
+// Finite auditions and the live producer use the same device graph, player,
+// automation origin and captured plugin options, never the written notes.
+priv fn key_performance(m: score.Score, track: u64, frame: u64, pitch: u64, velocity: u64, hold: u64)
+        -> perform.Plan needs { dsp.Math } fails { roll.Error } {
+    let base = m.tracks[track]
+    let start = conductor.tick(m.env.clock, frame.to_f64() / 48000.0)
+    let end = conductor.tick(m.env.clock, (frame + hold).to_f64() / 48000.0)
+    let pattern = roll.Pattern { span: end, notes: [roll.Note { pitch: pitch.to_i32(), velocity: velocity.to_f64() / 127.0,
+        at: start, dur: std.num.max(1u64, end - start) }] }
+    let performance = perform.configured(base.part, base.mode, base.instrument, m.env.clock, pattern, base.player)?
+    for t in mut performance.tones {
+        t.onset = frame.to_f64() / 48000.0
+        t.release = (frame + hold).to_f64() / 48000.0
+    }
+    move performance
+}
+
+priv fn key_engine(m: score.Score, p: Plan, track: u64, frame: u64, duration: u64, move opts: Options,
+                   move performance: perform.Plan) -> Engine needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
+    opts.first = frame
+    opts.end = frame + duration
+    opts.rate = 48000
+    opts.live = true
+    opts.interpreted = true
+    opts.only = [p.routes[track].id.clone()]
+    opts.outputs = ["master"]
+    start_engine(m, p, opts, [], track, .Some(move performance), Setup {})?
+}
+
+priv fn start_key(m: score.Score, p: Plan, track: u64, frame: u64, pitch: u64, velocity: u64,
+                  hold: u64, release: u64, move opts: Options) -> Engine
+        needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
+    let performance = key_performance(m, track, frame, pitch, velocity, hold)?
+    key_engine(m, p, track, frame, hold + release, move opts, move performance)?
+}
+
+// Ordered by last edge: take an unused slot, then the oldest release, then
+// the oldest held key. External strike IDs are opaque, not a playing order.
+// Two records per slot suffice even when an off and its replacement attack
+// are both queued for the next sample. A mono stack can still read the old
+// record until that off is dispatched.
+@derive(Copy)
+priv struct LiveKey {
+    id: u64
+    pitch: u64
+    slot: u64
+    frame: u64
+    index: u64 = std.u64.MAX
+    spare: u64 = std.u64.MAX
+    held: bool = true
+}
+
+pub fn monitor_key(m: score.Score, p: Plan, track: u64, frame: u64, pitch: u64, velocity: u64, id: u64, move opts: Options)
+        -> Engine needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
+    opts.block = 480
+    let base = m.tracks[track]
+    let plan = perform.Plan { part: base.part.clone(), mode: base.mode.clone(), instrument: base.instrument.clone(),
+        player: base.player.clone() }
+    let e = key_engine(m, p, track, frame, 48000, move opts, move plan)?
+    errdefer close(mut e)
+    e.live_keys = Vec.with_capacity<LiveKey>(base.player.max_voices)
+    monitor_press(m, p, mut e, pitch, velocity, id)?
+    move e
+}
+
+priv fn live_source(s: Player) -> bool { !(s.kind is .None | .Kit) }
+
+priv fn live_release(mut c: Channel, now: u64, key: LiveKey) {
+    // A burst larger than the available slots can steal a strike before it
+    // sounds. Drop that attack and its associated pad choke, not its prior
+    // owner's note-off (which still points at the other tone record).
+    if c.player.events.any({ a => a.index == key.index }) {
+        c.player.events.retain { a => a.index != key.index || a.order == 0 }
+        return
+    }
+    let slot = if c.player.mono { 0u64 } else { key.slot }
+    if c.player.prime != 0 {
+        // A hosted detector can gain enough latency to suspend input for
+        // several periods. Save the plugin note ID in its next packet now,
+        // before the producer is allowed to recycle the tone record.
+        release_slot(mut c.hosts[c.player.plugin], slot, 0)
+    } else {
+        c.player.events.push(Event { frame: now - c.player.offset, order: 0, index: key.index, slot })
+    }
+}
+
+priv fn live_off(mut e: Engine, p: Plan, key: LiveKey) {
+    for c in mut e.channels {
+        if !live_source(c.player) { continue }
+        let r = p.routes[c.route]
+        if r.note == std.u64.MAX || r.note == key.pitch { live_release(mut c, e.at, key) }
+        else if c.player.kit_pad && key.frame == e.at { c.player.events.retain { a => a.index != key.index } }
+    }
+}
+
+pub fn monitor_lift(mut e: Engine, p: Plan, id: u64) {
+    let .Some(i) = e.live_keys.find_index({ k => k.held && k.id == id }) else { return }
+    let key = e.live_keys.remove(i) ?? return
+    live_off(mut e, p, key)
+    key.held = false
+    e.live_keys.push(key)
+    if e.live_keys.any({ k => k.held }) { return }
+    // Drain real releases and downstream delay, without keeping a self-
+    // oscillating processor alive indefinitely after the last key has gone up.
+    e.auto_tail = true
+    e.tail_reader = 0
+    e.end = e.at + 60 * e.rate
+    e.quiet_from = e.at + std.num.min(60 * e.rate, e.cache_history[p.master])
+}
+
+// Prepare only slots actually reached by a key, including late kit hits.
+// A fork of a running patch needs fresh voice memory, not a reset of its
+// parent's shared decimator. The existing channel owns all new kernels.
+priv fn live_voice(mut c: Channel, d: Device, slot: u64) needs { patch.Jit } {
+    while c.player.voices.len() <= slot {
+        c.player.voices.push(Voice {})
+        match c.player.kind {
+            .Program => {
+                let state = patch.fork(c.kernels[c.player.programs[0]])
+                patch.silence(mut state)
+                c.player.programs.push(c.kernels.len())
+                c.kernels.push(move state)
+            }
+            .Wind => c.player.wind.push(voices.wind_new(d.id, c.player.rate, d.values)),
+            .Basic => c.player.basic.push(voices.basic_new(d.id, c.player.rate, d.values)),
+            _ => {},
+        }
+    }
+}
+
+priv fn live_attack(m: score.Score, p: Plan, mut e: Engine, key: LiveKey) needs { patch.Jit } {
+    let chokes = [false; 17]
+    for pad in m.routing.tracks[e.key_track].pads {
+        if pad.midi_note == key.pitch { chokes[pad.choke_group] = true }
+    }
+    for c in mut e.channels {
+        if !live_source(c.player) { continue }
+        let r = p.routes[c.route]
+        let frame = e.at + c.player.prime - c.player.offset
+        if r.choke != 0 && chokes[r.choke] {
+            if c.player.kit_pad { c.player.events.push(Event { frame, order: 2, index: key.index }) }
+            else {
+                // Split pads normally have their written duration shortened
+                // at the next strictly later hit in the choke group.
+                for old in e.live_keys {
+                    if old.held && old.frame < e.at && old.pitch == r.note { live_release(mut c, e.at, old) }
+                }
+            }
+        }
+        if r.note != std.u64.MAX && r.note != key.pitch { continue }
+        let slot = if c.player.mono { 0u64 } else { key.slot }
+        live_voice(mut c, p.devices[r.source], slot)
+        c.player.events.push(Event { frame, order: 3, index: key.index, slot })
+    }
+}
+
+pub fn monitor_press(m: score.Score, p: Plan, mut e: Engine, pitch: u64, velocity: u64, id: u64)
+        needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
+    // The written duration is only a hint for the physical player. The
+    // producer clock, not the end of the written form, owns the actual gate.
+    let gesture = key_performance(m, e.key_track, e.first, pitch, velocity, e.rate)?
+    let key = LiveKey { id, pitch, frame: e.at, slot: e.live_keys.len() }
+    if key.slot == gesture.player.max_voices {
+        let i = e.live_keys.find_index({ k => !k.held }) ?? 0u64
+        let old = e.live_keys.remove(i) ?? return
+        if old.held { live_off(mut e, p, old) }
+        key.slot = old.slot
+        if old.frame == e.at { key.index = old.index; key.spare = old.spare }
+        else { key.index = old.spare; key.spare = old.index }
+    }
+    let .Some(plan) = e.key_plan.take() else { return }
+    if key.index == std.u64.MAX { key.index = plan.tones.len() }
+    e.live_serial += 1
+    for t in move gesture.tones {
+        t.id = e.live_serial
+        t.group = t.id
+        t.voice = key.slot
+        t.onset = e.at.to_f64() / e.rate.to_f64()
+        t.release = t.onset + 1.0
+        t.sustained = true
+        if key.index == plan.tones.len() { plan.tones.push(move t) } else { plan.tones[key.index] = move t }
+    }
+    for f in move gesture.strings {
+        f.tone = e.live_serial
+        if key.index == plan.strings.len() { plan.strings.push(move f) } else { plan.strings[key.index] = move f }
+    }
+    for w in move gesture.winds {
+        w.tone = e.live_serial
+        if key.index == plan.winds.len() { plan.winds.push(move w) } else { plan.winds[key.index] = move w }
+    }
+    e.key_plan = .Some(move plan)
+    e.live_keys.push(key)
+    // A completed tail stops delivery, not ownership of the graph. A new
+    // strike can arrive before the producer closes that same engine.
+    e.done = false
+    e.end = e.at + e.rate
+    e.auto_tail = false
+    e.quiet = 0
+    live_attack(m, p, mut e, key)
+}
+
+/// Produce one aligned device period without rewinding or re-priming the
+/// graph. Release timing follows acknowledged consumption on the producer.
+pub fn monitor_period(m: score.Score, p: Plan, mut e: Engine, mut dst: [f32; 960])
+        needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
+    let filled = 0u64
+    while filled < 480 && !e.done {
+        if !e.auto_tail { e.end = e.at + e.rate }
+        e.block = 480 - filled
+        let count = step(m, p, mut e, [])?
+        for i in 0..2 * count { dst[2 * filled + i] = e.signals[0].pcm[i] }
+        filled += count
+    }
+    for c in mut e.channels {
+        if c.player.cursor == 0 { continue }
+        c.player.events.clear()
+        c.player.cursor = 0
+    }
+    if e.profiles.any({ row => row.lost != 0 }) { fail issue(roll.Site {}, "E0374", "Plugin dropped a live key event") }
+    if filled < 480 { std.slice.fill(mut dst[2 * filled..], 0f32) }
+}

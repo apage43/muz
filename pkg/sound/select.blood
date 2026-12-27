@@ -56,6 +56,13 @@ priv fn solo_paths(r: wire.Routing, p: Plan, only: [str], mut through: Vec<Vec<F
     mix
 }
 
+// Raw pre-fader cache and freeze taps need only the selected upstream
+// graph. Public stems share the master's stopping frame even without a
+// master file, so preparation, cache identity and execution all need it.
+priv fn until_silent(p: Plan, opts: Options) -> bool {
+    p.implicit_tail && opts.end == 0 && opts.tail.is_none() && !opts.pre
+}
+
 /// First find the ordinary signal paths, then take the dependency closure
 /// backwards. A sidechain-only source may feed its own subgraph, never a
 /// summing node already on the selected path. A frozen node cuts the walk.
@@ -77,6 +84,7 @@ priv fn select(r: wire.Routing, p: Plan, opts: Options, cuts: [Cut]) -> Selectio
         s.outputs.push(i)
         s.active[i] = main.is_empty() || main[i]
     }
+    if until_silent(p, opts) { s.active[p.master] = main.is_empty() || main[p.master] }
     let j = p.order.len()
     while j > 0 {
         j -= 1
@@ -91,6 +99,26 @@ priv fn select(r: wire.Routing, p: Plan, opts: Options, cuts: [Cut]) -> Selectio
 pub fn active_routes(r: wire.Routing, p: Plan, opts: Options) -> Vec<bool> fails { roll.Error } {
     let chosen = select(r, p, opts, [])?
     move chosen.active
+}
+
+/// Strips with a path to the listening mix, not just a processing dependency.
+/// A meter fed only as a detector is intentionally not a sounding track.
+pub fn audible_routes(r: wire.Routing, p: Plan, opts: Options) -> Vec<bool> fails { roll.Error } {
+    let chosen = select(r, p, opts, [])?
+    let heard = Vec.filled<bool>(p.routes.len(), false)
+    for i in chosen.outputs { heard[i] = chosen.active[i] && !muted_channel(r, opts, p.routes[i]) }
+    let j = p.order.len()
+    while j > 0 {
+        j -= 1
+        let b = p.order[j]
+        if !heard[b] { continue }
+        for f in chosen.through[b] {
+            if f.key || heard[f.source] { continue }
+            // Pre-fader sends can still reach a return with the dry path closed.
+            heard[f.source] = tap_of(r.edges[f.edge]) != .Output || !muted_channel(r, opts, p.routes[f.source])
+        }
+    }
+    heard
 }
 
 // With no solo, a muted group closes its members' post-fader sends too.

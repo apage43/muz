@@ -20,6 +20,74 @@ priv fn listen_to(m: score.Score, rig: Plan, move options: Options) -> Vec<f32> 
     pcm
 }
 
+test "the last note-off and half a second of quiet master determine every final capture" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
+        let m = input_score(r#"piece decay
+meter 1/4
+tempo 240bpm
+form a:1 b:1
+patch resonance() : Instrument {
+  node ring = env.adsr(1ms, 5ms, 100%, 1500ms)
+  out stereo(osc.sine(note.freq) * ring * 0.20)
+}
+patch null_return() : Fx { out stereo(audio.in_l * 0, audio.in_r * 0) }
+track wash = note(C4, 2beats, gate = 1.0) -> resonance() -> muted @ 0dB
+bus muted = [null_return()] -> master
+bus master = [fx.limiter(lookahead_ms = 3ms)]
+"#)?
+        let rig = prepare(mut m, "decay")?
+        let opts = Options { rate: 8000, block: 127, outputs: ["wash"] }
+        load(mut m, mut rig, ".", "decay", opts)?
+        let full = listen_to(m, rig, opts.clone())?
+        // The note-off is at 4000, so the first countable frame is 4001.
+        assert full.len() == 2 * 8001 && full[2 * 7900..].any({ x => x.abs() > 0.01 })
+        opts.first = 2000
+        opts.outputs.push("master")
+        let section = listen_to(m, rig, opts.clone())?
+        assert section.len() == 2 * 6001
+        for i in 0..section.len() { assert section[i] == full[4000 + i] }
+        opts.outputs = ["master"]
+        opts.meters = ["wash"]
+        let master = listen_to(m, rig, opts.clone())?
+        assert master.len() == section.len() && !master.any({ x => x != 0.0 })
+        opts.tail = .Some(0.0)
+        let dry = listen_to(m, rig, move opts)?
+        assert dry.len() == 2 * 2000
+    }
+}
+
+test "cached audio uses the same late gestures, strict stereo threshold, hold and hard cap" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
+        let m = input_score(r#"piece delayed
+meter 1/4
+tempo 240bpm
+form a:1
+track voice = note(C4, 0.25beats) -> synth.studio() -> master @ 0dB
+"#)?
+        let rig = prepare(mut m, "delayed")?
+        let opts = Options { rate: 8001, block: 127 }
+        load(mut m, mut rig, ".", "delayed", opts)?
+        m.tracks[0].controls = [perform.Control { kind: "cc", at: 0.5, number: 64, value: 0.0, site: roll.Site {} }]
+        let cold = listen_to(m, rig, opts.clone())?
+        // Form ceil(2000.25), CC round(4000.5), hold floor(4000.5).
+        assert cold.len() == 2 * 8002
+        let cuts = [Cut { id: "voice", digest: "delayed", cached: true, history: 36005,
+            pcm: Vec.filled<f32>(2 * 38006, 0.00002) }]
+        for expected in [8002u64, 11322, 38006] {
+            if expected == 11322 { cuts[0].pcm[2 * 7321 + 1] = -0.000031622777 }
+            if expected == 38006 {
+                for i in 0..38006u64 { cuts[0].pcm[2 * i] = 0.00004 }
+            }
+            let e = begin(m, rig, opts.clone(), cuts)?
+            defer close(mut e)
+            let frames = 0u64
+            while !e.done { frames += step(m, rig, mut e, cuts)? }
+            assert frames == expected && e.end == frames
+            assert e.at == std.num.min(38006u64, (frames + 126) / 127 * 127)
+        }
+    }
+}
+
 test "strip meters observe a frozen return without reactivating its instrument; an explicit stem still renders" {
     provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
         let m = input_score(r#"piece observed

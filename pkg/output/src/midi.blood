@@ -57,12 +57,6 @@ pub fn midi_note(mut p: Player, key: u64, velocity: u64, mix: Monitor) -> bool n
     control(mut p, key_packet(p.requested, MIDI_BASE + key, velocity, false, mix))
 }
 
-pub fn midi_prepared(mut p: Player, key: u64, velocity: u64, samples: [f32], hold: u64, sustain: bool) -> bool needs { Linux } {
-    if velocity == 0 { return midi_lift(mut p, key) }
-    if !p.state.active || p.silent || p.device.source[0] == 0 { return false }
-    send_take(mut p, key, velocity, MIDI_BASE, false, samples, hold, sustain)
-}
-
 // The monitor has one voice per MIDI pitch. Its lifetime is the union of
 // all channels' pressed and sustained owners. A pedal affects only its own
 // channel; a retrigger cancels its previous deferred release.

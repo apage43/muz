@@ -2,7 +2,7 @@ namespace output
 
 // Independent 128-pitch banks for Keys, preview and hardware MIDI.
 @derive(Copy)
-priv enum Gate { Idle, Attack, Held, Tap, Release }
+priv enum Gate { Idle, Attack, Held, Tap, Release, Lifted }
 
 @derive(Copy)
 pub struct Monitor { sound: dsp.Studio, left: f32, right: f32 }
@@ -13,7 +13,7 @@ priv struct LiveVoice {
     voice: dsp.StudioVoice = dsp.studio_voice()
     left: f32 = 0.0
     right: f32 = 0.0
-    take: Take = Take {}
+    strike: u64 = 0
 }
 
 priv fn packet(ticket: u64, value: u64, kind: u64) -> [u64; 18] {
@@ -51,7 +51,7 @@ priv fn key_event(mut voices: [LiveVoice], words: [u64]) -> bool {
             if params[i].scale == "stepped" && x != x.trunc() { return false }
             bank.values[i] = x
         }
-        voices[slot].take = Take {}
+        voices[slot].strike = 0
         dsp.attack(mut voices[slot].voice, bank, 48000.0, (slot % 128).to_f64(), velocity.to_f32() / 127.0)
         voices[slot].left = left; voices[slot].right = right
         voices[slot].gate = .Attack
@@ -59,7 +59,7 @@ priv fn key_event(mut voices: [LiveVoice], words: [u64]) -> bool {
         // A quick down/up can be in the same batch. Preserve the attack.
         voices[slot].gate = .Tap
     } else if voices[slot].gate is .Held {
-        if voices[slot].take.frames == 0 { dsp.release(mut voices[slot].voice) }
+        if voices[slot].strike == 0 { dsp.release(mut voices[slot].voice) }
         voices[slot].gate = .Release
     }
     true
@@ -86,12 +86,12 @@ priv fn voice_period(mut v: LiveVoice, mut l: [f32], mut r: [f32]) {
 // zero and out-of-range float samples. Mapped transport data is read-only.
 priv fn mix_keys(mut voices: [LiveVoice], mut block: [f32]) -> bool {
     let first: u64 = 0
-    while first < voices.len() && (voices[first].gate is .Idle || voices[first].take.frames != 0) { first += 1 }
+    while first < voices.len() && (voices[first].gate is .Idle || voices[first].strike != 0) { first += 1 }
     if first == voices.len() { return false }
     let l = [0f32; 480]
     let r = [0f32; 480]
     for i in first..voices.len() {
-        if !(voices[i].gate is .Idle) && voices[i].take.frames == 0 { voice_period(mut voices[i], mut l, mut r) }
+        if !(voices[i].gate is .Idle) && voices[i].strike == 0 { voice_period(mut voices[i], mut l, mut r) }
     }
     for i in 0..PERIOD {
         block[i * 2] += l[i]

@@ -87,6 +87,66 @@ void bmz_output_terminate(const struct channel *c) {
 #define SEALED (F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL)
 union rights { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; };
 
+static int send_fd(int socket, int file, const uint64_t *command, size_t words) {
+    union rights control = {0};
+    struct iovec io = {(void *)command, words * sizeof *command};
+    struct msghdr msg = {.msg_iov = &io, .msg_iovlen = 1,
+                          .msg_control = control.bytes, .msg_controllen = sizeof control.bytes};
+    struct cmsghdr *hdr = CMSG_FIRSTHDR(&msg);
+    hdr->cmsg_level = SOL_SOCKET;
+    hdr->cmsg_type = SCM_RIGHTS;
+    hdr->cmsg_len = CMSG_LEN(sizeof file);
+    memcpy(CMSG_DATA(hdr), &file, sizeof file);
+    ssize_t sent;
+    do { sent = sendmsg(socket, &msg, MSG_DONTWAIT | MSG_NOSIGNAL); } while (sent < 0 && errno == EINTR);
+    return sent == (ssize_t)io.iov_len ? 0 : -1;
+}
+
+// Transfer the consumer end in the same ordered queue as note-offs. The
+// producer cannot control the playback channel or open a device.
+int32_t bmz_output_monitor(const struct channel *c, const uint64_t *command, size_t words) {
+    int fd[2];
+    if (!c->cookie || cookie(c->socket) != c->cookie) return -1;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, fd)) return -2;
+    int result = send_fd(c->socket, fd[1], command, words);
+    int error = errno;
+    close(fd[1]);
+    if (result == 0) return fd[0];
+    close(fd[0]);
+    return error == EAGAIN || error == ENOBUFS || error == ETOOMANYREFS ? -2 : -1;
+}
+
+// A half-close is a latched release, a full close is cancellation. No gate
+// packets are queued or consumed, even if the producer was slow to start.
+int32_t bmz_output_gate(int32_t fd) {
+    struct pollfd p = {.fd = fd, .events = POLLRDHUP};
+    int ready;
+    do { ready = poll(&p, 1, 0); } while (ready < 0 && errno == EINTR);
+    if (ready < 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL))) return -1;
+    return (p.revents & POLLRDHUP) ? 2 : 1;
+}
+
+// Only a background graph calls this bounded wait. A closed consumer
+// cancels rendering, even if credit from its last period is still queued.
+int32_t bmz_output_credit(int32_t fd) {
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    int ready = poll(&p, 1, 20);
+    if (!ready || (ready < 0 && errno == EINTR)) return 0;
+    if (ready < 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL))) return -1;
+    uint8_t credit;
+    ssize_t n = recv(fd, &credit, sizeof credit, MSG_DONTWAIT | MSG_TRUNC);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN)) return 0;
+    return n == 1 && credit == 1 ? 1 : -1;
+}
+
+int32_t bmz_output_publish(int32_t fd, const float *pcm, size_t count) {
+    ssize_t n;
+    do { n = send(fd, pcm, count * sizeof *pcm, MSG_DONTWAIT | MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+    return n == (ssize_t)(count * sizeof *pcm) ? 0 : -1;
+}
+
+void bmz_output_finish(int32_t fd) { close(fd); }
+
 int32_t bmz_output_submit(const struct channel *c, const float *samples, size_t count,
                           const uint64_t *command, size_t words) {
     if (!c->cookie || cookie(c->socket) != c->cookie) return -1;
@@ -113,16 +173,7 @@ int32_t bmz_output_submit(const struct channel *c, const float *samples, size_t 
         bytes -= n;
     }
     if (fcntl(file, F_ADD_SEALS, SEALED) < 0) goto done;
-    union rights control = {0};
-    struct iovec io = {(void *)command, words * sizeof *command};
-    struct msghdr msg = {.msg_iov = &io, .msg_iovlen = 1,
-                          .msg_control = control.bytes, .msg_controllen = sizeof control.bytes};
-    struct cmsghdr *hdr = CMSG_FIRSTHDR(&msg);
-    hdr->cmsg_level = SOL_SOCKET;
-    hdr->cmsg_type = SCM_RIGHTS;
-    hdr->cmsg_len = CMSG_LEN(sizeof file);
-    memcpy(CMSG_DATA(hdr), &file, sizeof file);
-    if (sendmsg(c->socket, &msg, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)io.iov_len) result = 0;
+    result = send_fd(c->socket, file, command, words);
 done:
     close(file);
     return result;
@@ -145,11 +196,12 @@ int32_t bmz_output_receive(const struct channel *c, uint64_t *receipt, size_t wo
 // Worker-only state. Attach before receiving any command, accounting for the
 // race in which the launching thread dies before PR_SET_PDEATHSIG is armed.
 // One staging descriptor: Blood validates the command and chooses its owner
-// before a mapping can replace either transport or a live key.
+// before it can replace a mapping, gate or graph audio socket.
 struct region { const float *data; size_t samples; };
-// 384 key owners, one complete loop, and at most two five-minute
-// traversals in half-second sealed pages (cursor suffix + repeated loop).
-static struct region incoming, regions[385 + 1200];
+enum { GATES = 384, PIPES = GATES + 48 };
+static int incoming_pipe = -1;
+static int sockets[PIPES]; // stored as fd + 1, zero means unassigned
+static struct region incoming, regions[1 + 1200];
 
 int32_t bmz_output_attach(void) {
     struct ucred peer;
@@ -160,8 +212,8 @@ int32_t bmz_output_attach(void) {
     return fcntl(CONTROL, F_SETFD, FD_CLOEXEC);
 }
 
-// Return stereo frames for a mapping, -2 for a control without a descriptor,
-// 0 for an empty queue, -1 for a broken channel or malformed packet.
+// Stereo frames for a sealed mapping, -3 for a live stream socket, -2 for a
+// control, 0 for an empty queue, -1 for a broken channel or malformed packet.
 int64_t bmz_output_accept(uint64_t *command, size_t words, int32_t initial) {
     union rights control;
     struct iovec io = {command, words * sizeof *command};
@@ -180,10 +232,20 @@ int64_t bmz_output_accept(uint64_t *command, size_t words, int32_t initial) {
         hdr->cmsg_len != CMSG_LEN(sizeof(int))) return -1;
     int file;
     memcpy(&file, CMSG_DATA(hdr), sizeof file);
+    if ((size_t)n != io.iov_len || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+        incoming.data || incoming_pipe != -1) { close(file); return -1; }
+    int kind, domain;
+    socklen_t len = sizeof kind;
+    if (getsockopt(file, SOL_SOCKET, SO_TYPE, &kind, &len) == 0) {
+        len = sizeof domain;
+        if (kind != SOCK_SEQPACKET || getsockopt(file, SOL_SOCKET, SO_DOMAIN, &domain, &len) ||
+            domain != AF_UNIX) { close(file); return -1; }
+        incoming_pipe = file;
+        return -3;
+    }
     struct stat st;
     int seals = fcntl(file, F_GET_SEALS);
-    if ((size_t)n != io.iov_len || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
-        seals < 0 || (seals & SEALED) != SEALED || fstat(file, &st) ||
+    if (seals < 0 || (seals & SEALED) != SEALED || fstat(file, &st) ||
         st.st_size <= 0 || st.st_size % (2 * sizeof(float))) {
         close(file);
         return -1;
@@ -191,10 +253,6 @@ int64_t bmz_output_accept(uint64_t *command, size_t words, int32_t initial) {
     const float *next = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, file, 0);
     close(file);
     if (next == MAP_FAILED) return -1;
-    if (incoming.data) {
-        munmap((void *)next, st.st_size);
-        return -1;
-    }
     incoming = (struct region){next, st.st_size / sizeof *next};
     return (int64_t)(incoming.samples / 2);
 }
@@ -205,10 +263,21 @@ static void dispose(struct region *p) {
 }
 
 void bmz_output_retire(uint64_t id) {
-    if (id < sizeof regions / sizeof *regions) dispose(&regions[id]);
+    if (id < PIPES) {
+        if (sockets[id]) close(sockets[id] - 1);
+        sockets[id] = 0;
+    } else if (id - PIPES < sizeof regions / sizeof *regions) dispose(&regions[id - PIPES]);
 }
 
 int32_t bmz_output_install(uint64_t id) {
+    if (id < PIPES) {
+        if (incoming_pipe < 0) return -1;
+        bmz_output_retire(id);
+        sockets[id] = incoming_pipe + 1;
+        incoming_pipe = -1;
+        return 0;
+    }
+    id -= PIPES;
     if (id >= sizeof regions / sizeof *regions || !incoming.data) return -1;
     dispose(&regions[id]);
     regions[id] = incoming;
@@ -216,7 +285,29 @@ int32_t bmz_output_install(uint64_t id) {
     return 0;
 }
 
+int32_t bmz_output_watch(uint64_t id, int32_t lift) {
+    if (id >= GATES || !sockets[id]) return -1;
+    int fd = sockets[id] - 1;
+    if (bmz_output_gate(fd) != 1) return -1;
+    return lift ? shutdown(fd, SHUT_WR) : 0;
+}
+
+int32_t bmz_output_pull(uint64_t id, float *pcm, size_t count) {
+    if (id < GATES || id >= PIPES || !sockets[id]) return -1;
+    int fd = sockets[id] - 1;
+    ssize_t n = recv(fd, pcm, count * sizeof *pcm, MSG_DONTWAIT | MSG_TRUNC);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
+    if (n != (ssize_t)(count * sizeof *pcm)) return -1;
+    uint8_t credit = 1;
+    do { n = send(fd, &credit, 1, MSG_DONTWAIT | MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+    // The final period remains valid even if its producer already exited.
+    if (n != 1) bmz_output_retire(id);
+    return 1;
+}
+
 int32_t bmz_output_copy(uint64_t id, uint64_t offset, float *dst, size_t count) {
+    if (id < PIPES) return -1;
+    id -= PIPES;
     if (id >= sizeof regions / sizeof *regions) return -1;
     const struct region *p = &regions[id];
     if (offset > p->samples || count > p->samples - offset) return -1;
@@ -280,6 +371,8 @@ void bmz_output_release(void) {
     if (stream) pulse_free(stream);
     if (library) dlclose(library);
     dispose(&incoming);
+    if (incoming_pipe != -1) close(incoming_pipe);
+    for (size_t i = 0; i < PIPES; i++) bmz_output_retire(i);
     for (size_t i = 0; i < sizeof regions / sizeof *regions; i++) dispose(&regions[i]);
     close(CONTROL);
 }

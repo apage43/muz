@@ -95,7 +95,7 @@ priv fn inserts(mut p: Plan, mut env: muse.Env, r: wire.Routing, revision: str, 
 }
 
 priv fn bind_routes(mut env: muse.Env, r: wire.Routing, revision: str) -> Plan needs { dsp.Math } fails { roll.Error } {
-    let p = Plan {}
+    let p = Plan { implicit_tail: !env.clock.tail_explicit }
     for i in 0..r.tracks.len() {
         let t = r.tracks[i]
         p.routes.push(Route { id: t.id.clone(), kind: "track", track: i, site: t.site, db: t.db, pan: t.pan, output: t.output.clone() })

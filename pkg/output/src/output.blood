@@ -20,8 +20,9 @@ pub struct Status {
     meter_frame: u64 = 0
     // Song frames only: paused Keys periods don't advance this counter.
     consumed: u64 = 0
+    // Total known silence: producer refills plus measured sink shortages.
     missing: u64 = 0
-    // Of the missing sink frames, silence spent holding the score clock for
+    // Of the known silence, frames spent holding the score clock for
     // a refill. These are not device drops, and no score samples were skipped.
     starved: u64 = 0
     left: f32 = 0.0
@@ -32,6 +33,9 @@ pub struct Status {
     rate: u64 = 0
     period: u64 = 0
     periods: u64 = 0
+    // None until the first receipt, or on Pulse Simple: write latency is
+    // not an underrun counter. Only a measured sink can report short periods.
+    sink_missing: Option<u64> = .None
     underruns: u64 = 0
     cpu_ns: u64 = 0
     peak_ns: u64 = 0
@@ -65,20 +69,29 @@ pub struct Player {
     priv state: Status = Status {}
     priv device: Device = Device {}
     priv inbox: MidiQueue = MidiQueue {}
+    priv stream_id: u64 = std.sync.next_unique_id()
+    priv pending_keys: Vec<PendingKey> = []
 }
 
 pub fn idle() -> Player { Player {} }
 
-pub extern service Linux {
+// Client calls use the caller's channel, a gate or a graph audio socket.
+// Device state lives exclusively in the separate output worker.
+pub shareable extern service Linux {
     fn spawn(mut channel: Channel) -> i32 = "bmz_output_spawn"
     fn terminate(channel: Channel) = "bmz_output_terminate"
     fn submit(channel: Channel, samples: [f32], command: [u64]) -> i32 = "bmz_output_submit"
     fn receive(channel: Channel, mut receipt: [u64]) -> i32 = "bmz_output_receive"
     fn wait(channel: Channel, ms: u64) = "bmz_output_wait"
+    fn monitor(channel: Channel, command: [u64]) -> i32 = "bmz_output_monitor"
+    fn gate(fd: i32) -> i32 = "bmz_output_gate"
+    fn credit(fd: i32) -> i32 = "bmz_output_credit"
+    fn publish(fd: i32, samples: [f32]) -> i32 = "bmz_output_publish"
+    fn finish(fd: i32) = "bmz_output_finish"
 }
 
 // Private ABI. Bump on any change to the wire layout or audio contract.
-priv const WIRE: u64 = 0x424d5a000000000a
+priv const WIRE: u64 = 0x424d5a000000000c
 priv const AUDIBLE: u64 = 0
 priv const SILENT: u64 = 1
 priv const SWAP: u64 = 2
@@ -88,11 +101,12 @@ priv const PLAY: u64 = 5
 priv const PAUSE: u64 = 6
 priv const KEY: u64 = 7
 priv const PANIC: u64 = 8
-priv const KEY_PCM: u64 = 9
+priv const KEY_STREAM: u64 = 9
 priv const SEEK: u64 = 12
 priv const MORE: u64 = 13
 priv const PLAY_ONCE: u64 = 14
 priv const SEEK_ONCE: u64 = 15
+priv const MONITOR_LINK: u64 = 16
 pub const PAGE_FRAMES: u64 = 24000
 // The clocked full-song driver queues consecutive 10 ms packets, not
 // competing live edits. Bound that lead separately from interactive changes.
@@ -109,7 +123,6 @@ priv const STALLED: u64 = 8
 priv const PACER: u64 = 9
 priv const BAD_NOTE: u64 = 10
 priv const SINK_CHANGED: u64 = 11
-priv const BAD_VOICE: u64 = 12
 
 priv const MIDI_OVERFLOW: u64 = 13
 priv const CONFIG: u64 = 14
@@ -127,7 +140,6 @@ pub fn describe(code: u64) -> str {
     if code == PACER { return "Silent playback clock failed" }
     if code == BAD_NOTE { return "Expected a MIDI pitch and velocity in 0..127" }
     if code == SINK_CHANGED { return "Stop playback before changing the output device" }
-    if code == BAD_VOICE { return "Invalid stereo key monitor packet" }
     if code == MIDI_OVERFLOW { return "MIDI input overflow · stopped to release held notes" }
     if code == CONFIG { return "Invalid audio output or MIDI input unavailable in silent mode" }
     if code == STARVED { return "Live seek ran out of rendered audio" }
@@ -135,6 +147,7 @@ pub fn describe(code: u64) -> str {
 }
 
 pub fn stop(mut p: Player) needs { Linux } {
+    discard_streams(mut p)
     if p.channel.socket >= 0 { Linux.terminate(p.channel) }
     let device = p.device
     p = idle()
@@ -142,8 +155,10 @@ pub fn stop(mut p: Player) needs { Linux } {
 }
 
 priv fn disconnect(mut p: Player, code: u64) -> bool needs { Linux } {
+    discard_streams(mut p)
     if p.channel.socket >= 0 { Linux.terminate(p.channel) }
     p.channel = Channel {}
+    p.stream_id = std.sync.next_unique_id()
     p.state.active = false
     p.state.paused = false
     p.state.left = 0.0
@@ -185,6 +200,7 @@ priv fn launch(mut p: Player, samples: [f32], offset: u64, silent: bool) -> bool
     p.state.frame = offset
     p.state.meter_frame = offset
     if Linux.spawn(mut p.channel) != 0 { return disconnect(mut p, SPAWN) }
+    p.stream_id = std.sync.next_unique_id()
     p.ack_ns = std.perf.now_ns()
     p.state.active = true
     p.state.paused = p.frames == 0
@@ -306,30 +322,12 @@ pub fn note(mut p: Player, key: u64, velocity: u64, preview: bool, silent: bool,
     control(mut p, key_packet(p.requested, key, velocity, preview, mix))
 }
 
-/// One isolated native attack, held audio, and its real gate-off response.
-/// The sealed data belongs to a key, never a new transport generation.
-pub fn prepared(mut p: Player, key: u64, velocity: u64, preview: bool, silent: bool,
-                samples: [f32], hold: u64, sustain: bool) -> bool needs { Linux } {
-    if velocity == 0 { return lift(mut p, key, preview) }
-    send_take(mut p, key, velocity, if preview { 128 } else { 0 }, silent, samples, hold, sustain)
-}
-
-priv fn send_take(mut p: Player, key: u64, velocity: u64, base: u64, silent: bool,
-                  samples: [f32], hold: u64, sustain: bool) -> bool needs { Linux } {
-    if samples.len() % 2 != 0 || !valid_take(samples.len() / 2, hold) { return disconnect(mut p, BAD_VOICE) }
-    if !ready_key(mut p, key, velocity, silent) { return false }
-    let slot = base + key
-    let words = packet(p.requested, slot * 128 + velocity, KEY_PCM)
-    words[4] = hold
-    if sustain { words[5] = sustain_point(samples, hold) }
-    if Linux.submit(p.channel, samples, words) != 0 { return disconnect(mut p, SUBMIT) }
-    true
-}
-
 /// Silence all live banks immediately at the next block, not the loop.
 pub fn panic(mut p: Player) -> bool needs { Linux } {
     if poll(mut p).failed { return false }
+    p.stream_id = std.sync.next_unique_id()
     if !p.state.active { return true }
+    discard_streams(mut p)
     release_inbox(mut p.inbox)
     control(mut p, packet(p.requested, 0, PANIC))
 }
@@ -344,8 +342,11 @@ priv fn acknowledge(mut p: Player, receipt: [u64]) -> u64 {
     // same last two words for refill time and backing PCM position.
     if installed == 0 && receipt[22] != 0 { return queue_midi(mut p.inbox, receipt) }
     if receipt[22] < p.state.starved || receipt[22] > receipt[4] { return PROTOCOL }
+    let measured = p.silent || p.device.backend != PULSE
+    let dropped = receipt[4] - receipt[22]
+    if (!measured && (dropped != 0 || receipt[14] != 0)) || dropped < (p.state.sink_missing ?? 0) { return PROTOCOL }
     if installed < p.installed || installed > p.requested || installed == 0 ||
-        consumed < p.sink_frames || receipt[4] < p.state.missing ||
+        consumed < p.sink_frames ||
         receipt[6] < p.state.consumed || receipt[6] > consumed || receipt[8] > 1 ||
         receipt[9] > 0x7f7fffff || receipt[10] > 0x7f7fffff ||
         receipt[11] == 0 || receipt[12] == 0 || receipt[13] < p.state.periods ||
@@ -369,6 +370,7 @@ priv fn acknowledge(mut p: Player, receipt: [u64]) -> u64 {
     p.state.rate = receipt[11]
     p.state.period = receipt[12]
     p.state.periods = receipt[13]
+    p.state.sink_missing = if measured { .Some(dropped) } else { .None }
     p.state.underruns = receipt[14]
     p.state.cpu_ns = receipt[15]
     p.state.peak_ns = receipt[16]

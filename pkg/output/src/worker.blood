@@ -8,6 +8,8 @@ priv extern service Worker {
     fn install(id: u64) -> i32 = "bmz_output_install"
     fn retire(id: u64) = "bmz_output_retire"
     fn copy(id: u64, offset: u64, mut dst: [f32]) -> i32 = "bmz_output_copy"
+    fn watch(id: u64, lift: i32) -> i32 = "bmz_output_watch"
+    fn pull(id: u64, mut dst: [f32]) -> i32 = "bmz_output_pull"
     fn reply(receipt: [u64]) -> i32 = "bmz_output_reply"
     fn release() = "bmz_output_release"
     fn now() -> u64 = "bmz_output_now"
@@ -26,7 +28,9 @@ priv extern service Worker {
 priv const PERIOD: u64 = 480
 priv const PERIOD_NS: u64 = 10_000_000
 priv const CONTROL: i64 = -2
-priv const TRANSPORT: u64 = 384
+priv const PIPE: i64 = -3
+priv const LINK_BASE: u64 = 384
+priv const TRANSPORT: u64 = LINK_BASE + 48
 priv const INPUT_PACKET: u64 = 10
 priv const DEVICE_CHANGE: u64 = 11
 
@@ -101,6 +105,7 @@ priv struct Timeline {
     underruns: u64 = 0
     cpu_ns: u64 = 0
     peak_ns: u64 = 0
+    peak_until: u64 = 0
     fallback: bool = false
     audible: bool = false
     signal_at: u64 = 0
@@ -112,6 +117,14 @@ priv struct Timeline {
     // Map sink progress back through pauses, loop changes and seeks. Keep
     // just over the five-second stall limit; never assume constant latency.
     history: [Moment; 512] = [Moment {}; 512]
+}
+
+priv fn sample_load(mut t: Timeline, cpu_ns: u64, now: u64) {
+    t.cpu_ns = cpu_ns
+    if cpu_ns >= t.peak_ns || now >= t.peak_until {
+        t.peak_ns = cpu_ns
+        t.peak_until = now + 2_000_000_000
+    }
 }
 
 priv fn paced(mut t: Timeline, now: u64, serving: bool) {
@@ -193,10 +206,15 @@ priv fn update(mut t: Timeline, mut voices: [LiveVoice], command: [u64], size: i
     if command[0] != WIRE { return false }
     let mode = command[3]
     let value = command[2]
-    if mode == KEY_PCM {
-        if size <= 0 || command[1] != t.installed { return false }
+    if mode == KEY_STREAM || mode == MONITOR_LINK {
+        if size != PIPE || command[1] != t.installed { return false }
         t.strikes += 1
-        return take_event(mut voices, command, size.to_u64(), t.strikes)
+        if mode == MONITOR_LINK {
+            if value != 0 || command.len() != 18 { return false }
+            for word in command[4..] { if word != 0 { return false } }
+            return true
+        }
+        return take_event(mut voices, command, t.strikes)
     }
     if mode == KEY || mode == PANIC {
         if size != CONTROL || command[1] != t.installed { return false }
@@ -299,8 +317,10 @@ priv fn stream() -> u64 needs { Worker } {
     let blend = Blend {}
     let pages = Pages {}
     let voices = [LiveVoice {}; 384]
+    let links = [0u64; 48]
     let stats = [0u64; 6]
-    if silent && !loopback { t.deadline = Worker.now() + PERIOD_NS }
+    let clocked = silent && !loopback
+    if clocked { t.deadline = Worker.now() + PERIOD_NS }
     while true {
         let began = Worker.cpu()
         // Drain a chord together, but give each requested PCM generation a
@@ -326,7 +346,13 @@ priv fn stream() -> u64 needs { Worker } {
                 if !append_page(mut pages, mut t, command, next) { return PROTOCOL }
                 continue
             }
-            if command[3] == PANIC { router = Router {} }
+            if command[3] == PANIC {
+                router = Router {}
+                // Close these before accepting a fresh graph in this same batch.
+                for i in 0..links.len() {
+                    if links[i] != 0 { Worker.retire(LINK_BASE + i); links[i] = 0 }
+                }
+            }
             let installed = t.installed
             if !update(mut t, mut voices, command, next) { return PROTOCOL }
             if installed != t.installed {
@@ -345,16 +371,18 @@ priv fn stream() -> u64 needs { Worker } {
             }
             if command[3] == SEEK || command[3] == SEEK_ONCE {
                 if !install_page(mut pages, next.to_u64()) { return PROTOCOL }
-            } else if next > 0 {
-                let id = if command[3] == KEY_PCM { command[2] / 128 } else { TRANSPORT }
+            } else if next > 0 || next == PIPE {
+                let id = if command[3] == KEY_STREAM { command[2] / 128 }
+                    else if command[3] == MONITOR_LINK { claim_link(mut links, t.strikes) }
+                    else { TRANSPORT }
                 if Worker.install(id) != 0 { return PROTOCOL }
             } else if command[3] == KEY && command[2] % 128 != 0 {
-                // A Studio retrigger may steal a prepared note at this pitch.
+                // A Studio retrigger also closes the old gate at this pitch.
                 Worker.retire(command[2] / 128)
             }
-            // A selected-instrument attack prepared by Desk can arrive after
-            // its gate-off. Keep the tap but never leave a delayed key held.
-            if (command[3] == KEY || command[3] == KEY_PCM) && command[2] % 128 != 0 {
+            // The device may have already delivered the pedal/key-up before
+            // Desk sent the corresponding attack. Preserve only its onset.
+            if (command[3] == KEY || command[3] == KEY_STREAM) && command[2] % 128 != 0 {
                 let slot = command[2] / 128
                 if slot >= MIDI_BASE && router.sounding[slot - MIDI_BASE] == 0 {
                     release_midi(mut voices, slot - MIDI_BASE)
@@ -389,16 +417,18 @@ priv fn stream() -> u64 needs { Worker } {
         } else {
             std.slice.fill(mut block, 0f32)
         }
-        let live = mix_keys(mut voices, mut block)
-        let prepared_audio = mix_takes(mut voices, mut block)
-        if prepared_audio < 0 { return PROTOCOL }
-        let serving = t.song.playing || live || prepared_audio > 0
+        sync_gates(mut voices)
+        let playing = t.song.playing
+        let _ = mix_keys(mut voices, mut block)
+        mix_links(mut links, mut block)
         if !mark(mut t, block) { return STALLED }
+        // Idle gates, late producers and silent tails are not sink demand.
+        let mixed = t.history[t.queued / PERIOD % t.history.len()]
+        let serving = playing || mixed.left != 0.0 || mixed.right != 0.0
         if waiting { t.song.playing = true }
         retire_pages(mut pages, t.song)
-        if silent && !loopback {
+        if clocked {
             if Worker.until(t.deadline) != 0 { return PACER }
-            paced(mut t, Worker.now(), serving)
         } else if backend == PULSE {
             let latency = Worker.write(block)
             if latency < 0 { return WRITE }
@@ -413,8 +443,9 @@ priv fn stream() -> u64 needs { Worker } {
             t.rate = stats[4]
             t.period = stats[5]
         }
-        t.cpu_ns = Worker.cpu() - began
-        t.peak_ns = std.num.max(t.peak_ns, t.cpu_ns)
+        let now = Worker.now()
+        if clocked { paced(mut t, now, serving) }
+        sample_load(mut t, Worker.cpu() - began, now)
         if Worker.reply(report(t)) < 0 { return LOST }
     }
     LOST
