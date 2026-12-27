@@ -47,7 +47,7 @@ priv fn start_comparison(mut s: Desk, move input: ComparisonInput) needs { relay
 }
 
 priv fn same_comparison(s: Desk, input: ComparisonInput) -> bool {
-    if s.project != input.path || s.revision != input.revision || s.trust != input.trust || s.unsaved != input.unsaved ||
+    if s.project != input.path || s.revision != input.revision || s.unsaved != input.unsaved ||
             s.change != input.change || s.staged != input.staged || s.section != input.section { return false }
     if s.section < s.sections.len() {
         let section = s.sections[s.section]

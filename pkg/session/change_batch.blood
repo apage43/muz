@@ -170,7 +170,6 @@ priv fn apply_checked(p: Project, id: str, receipt: Receipt, move verified: Opti
     }
     if receipt.base != p.revision { fail conflict("receipt is for a different base") }
     let next = resolve(p, id)?
-    authorize_review(mut next, p.trust)
     let proof = match move verified {
         .Some(check) => {
             if check.base != p.revision || check.change != id || check.revision != next.revision ||

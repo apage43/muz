@@ -106,10 +106,6 @@ priv fn plugin_action(mut s: Studio, move action: PluginAction)
         .Exit(intent) => {
             if intent == .None { s.plugin.confirm = .None; s.live.status = "Session kept"; return }
             if intent == .Leave && s.plugin.confirm != .Leave { return }
-            if (!s.trust || !s.live.trust) && (intent is .Score | .Restore) {
-                s.live.status = "Relaunch Desk with --trust-external first"
-                return
-            }
             if !plugin_guard(mut s, intent) { return }
             session.editor_close(mut s.plugin.editor)
             s.plugin.tab = .Source
@@ -119,12 +115,10 @@ priv fn plugin_action(mut s: Studio, move action: PluginAction)
                 catch { e => s.live.status = e.message.clone() }
         }
         .Write => {
-            if !s.trust { s.live.status = "Preset writing requires a trusted session"; return }
             try { session.plugin_write(mut s.live, s.device, s.plugin.destination.trim())? }
                 catch { e => s.live.status = e.message.clone() }
         }
         command => {
-            if !s.trust { s.live.status = "Relaunch Desk with --trust-external first"; return }
             let operation: session.EditorCommand = match command {
                 .Show => {
                     let .Some(id) = plugin_xid(s.plugin.parent) else {
@@ -149,7 +143,6 @@ priv fn plugin_keys(mut v: ui.View<Msg>, s: Studio) {
     let m = ui.Mods {}
     let d = s.live.devices[s.device]
     inspect_source_key(mut v, s, .Char('g'), d.site)
-    if !s.trust { return }
     let e = s.plugin.editor
     v.key(.Char('l'), m, .Plugin(.Exit(.Score)))
     if s.live.plugin_preview.captures.get_view(d.path).is_some() {

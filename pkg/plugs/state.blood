@@ -213,7 +213,7 @@ priv fn read_state(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Er
 }
 
 /// Keep the required ID with the verified bytes for callers that cannot know
-/// the actual plugin until after a trusted host selects a class by name.
+/// the actual plugin until the host selects a class by name.
 pub fn instrument_state(path: str, format: str) -> (std.bytes.Bytes, str) needs { std.sys.Fs } fails { Error } {
     let required = ""
     let state = decode(read_state(path)?, path, format, mut required)?

@@ -89,7 +89,6 @@ priv fn editor_launch(mut e: PluginEditor, s: Desk, index: u64, restore: bool)
 
 pub fn editor_open(mut e: PluginEditor, mut s: Desk, index: u64, restore: bool)
         needs { host.Worker, output.Linux, patch.Jit } fails { Error } {
-    if !s.trust { fail conflict("External code disabled · relaunch Desk with --trust-external") }
     if !is_plugin(s, index) { fail conflict("Select an external device") }
     if e.active || editor_dirty(e) { fail conflict("Close the current plugin session first") }
     if restore { require_open(s, s.devices[index].strip, false)? }
@@ -116,8 +115,8 @@ pub enum EditorCommand { Show { parent: u64 }, Hide, Stop, Capture }
 
 pub fn editor_command(mut e: PluginEditor, mut s: Desk, index: u64, command: EditorCommand)
         needs { host.Worker, output.Linux, patch.Jit } fails { Error } {
-    if !s.trust || !e.active || !is_plugin(s, index) || e.path != s.devices[index].path || e.revision != s.revision {
-        fail conflict("Load this device in a trusted session first")
+    if !e.active || !is_plugin(s, index) || e.path != s.devices[index].path || e.revision != s.revision {
+        fail conflict("Load this device first")
     }
     match command {
         .Show(parent) => {

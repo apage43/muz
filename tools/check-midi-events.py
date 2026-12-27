@@ -239,7 +239,7 @@ track lead = line -> {fmt}("probe"{settings}) -> master @ 0dB
         for block in ((64, 127, 4000) if name == 'boundary' else (127, 5003)):
             path = root / f'{name}-{block}.events'
             cli.env['BMZ_PROBE_EVENTS'] = str(path)
-            report, _ = cli.export(f'{name}-{block}', *FLAGS, *section, '--trust-external', '--profile', f'--block-size={block}')
+            report, _ = cli.export(f'{name}-{block}', *FLAGS, *section, '--profile', f'--block-size={block}')
             assert report['lost'] == 0 and path.exists(), (label, block, report['profiles'])
             if section:
                 assert report['pre_roll_origin'] == ORIGIN, (label, block, report['pre_roll_origin'])

@@ -35,7 +35,6 @@ priv fn desk_feedback(s: Desk, move req: Request) -> Request fails { Error } {
     if s.unsaved || s.saved.is_none() { fail conflict("save the score before adding feedback") }
     req.path = s.project.clone()
     req.expected = s.revision.clone()
-    req.trust = s.trust
     if req.job is .Note {
         if s.selected < s.tracks.len() { req.part = s.tracks[s.selected].part.clone() }
         if s.loop_end > s.loop_start {

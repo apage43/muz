@@ -14,7 +14,7 @@ import tempfile
 
 record = runpy.run_path(str(Path(__file__).with_name('check-record.py')))
 Cli = record['Cli']
-FLAGS = ('--trust-external', '--no-daemon', '--fresh', '--profile', '--sample-rate=8000')
+FLAGS = ('--no-daemon', '--fresh', '--profile', '--sample-rate=8000')
 SCORE = '''piece outside
 meter 7/4
 tempo 97bpm
@@ -28,14 +28,14 @@ automate lead.room.Gain = curve([[0, 0.25], [0.25beats, 0.75]], "step")
 '''
 
 
-def rejected(cli, *args, fault='', words):
+def rejected(cli, *, fault='', words):
     output = cli.root / 'rejected.wav'
     output.unlink(missing_ok=True)
-    result = subprocess.run([cli.exe, 'render', 'song.mz', '--no-daemon', '--fresh', '--json', '-o', output, *args],
+    result = subprocess.run([cli.exe, 'render', 'song.mz', '--no-daemon', '--fresh', '--json', '-o', output],
                             cwd=cli.root, env=cli.env | {'BMZ_PROBE_FAULT': fault}, input=b'',
                             capture_output=True, timeout=20)
     detail = (result.stdout + result.stderr).decode().lower()
-    assert 0 < result.returncode < 128 and not output.exists(), (args, result.returncode, detail)
+    assert 0 < result.returncode < 128 and not output.exists(), (fault, result.returncode, detail)
     assert all(word in detail for word in words), detail
 
 
@@ -60,11 +60,11 @@ def swapped_module(cli, module, config, settings):
         worker.write_text('#!/bin/sh\nset -eu\n' + shlex.join(['mv', str(replacement), str(target)]) +
                           '\nexec ' + shlex.quote(str(real)) + '\n')
         worker.chmod(0o700)
-        rejected(cli, '--trust-external', words=['plugin', 'module changed'])
+        rejected(cli, words=['plugin', 'module changed'])
         assert not replacement.exists() and not witness.exists(), 'replacement executed before verification'
     finally:
         real.replace(worker)
-    # A fresh preparation now authorizes the new image and proves the
+    # A fresh preparation now fingerprints the new image and proves the
     # constructor witness works, including the noncanonical VST3 file name.
     cli.export('reloaded', *FLAGS)
     assert witness.read_text().count('loaded') >= 2
@@ -81,11 +81,16 @@ def qualify(cli, build, fmt):
     config.write_text(json.dumps(settings))
     score = SCORE.replace('{fmt}', fmt)
     cli.score(score)
-    # No worker present: structural inspection and dependency checking must
-    # work, while listening without consent must refuse before spawning.
+    # Neither structural checks nor inventory may start a host or load a module.
+    worker = cli.root / 'bmz-host'
+    witness = cli.root / 'loaded'
+    cli.env['BMZ_PROBE_LOADED'] = str(witness)
+    worker.write_text('#!/bin/sh\ntouch "$BMZ_PROBE_LOADED"\nexit 1\n')
+    worker.chmod(0o700)
     cli.run('check', '--no-daemon')
-    rejected(cli, words=['trust-external'])
-    shutil.copy2(build / 'bmz-host', cli.root / 'bmz-host')
+    cli.run('check', '--inventory', '--no-daemon')
+    assert not witness.exists()
+    shutil.copy2(build / 'bmz-host', worker)
     swapped_module(cli, module, config, settings)
     cli.env['BMZ_PROBE_FAULT'] = 'transport'
     flags = (*FLAGS, '--only=lead')
@@ -116,12 +121,12 @@ def qualify(cli, build, fmt):
     restarted, _ = cli.export('restart', *flags)
     assert restarted['restarts'] >= 2, restarted['profiles']
     del cli.env['BMZ_PROBE_FAULT']
-    cli.run('check', '--audio', '--no-daemon', '--trust-external')
+    cli.run('check', '--audio', '--no-daemon')
     _, stems = cli.export('stems', *flags, '--format=wav', stems=True)
     assert len(stems) == 1 and next(iter(stems.values())) == first
-    rejected(cli, '--trust-external', fault='process', words=['plugin', 'crash'])
+    rejected(cli, fault='process', words=['plugin', 'crash'])
     cli.score(score.replace('room.Gain', 'room.Unknown'))
-    rejected(cli, '--trust-external', words=['unknown', 'room'])
+    rejected(cli, words=['unknown', 'room'])
     expresser = score.replace('track lead = line', 'track lead = note(C4, 2beats).express(pressure = 0.25)')
     cli.score(expresser)
     clean, pressure = cli.export('pressure', *flags)
@@ -166,9 +171,9 @@ def qualify(cli, build, fmt):
     assert max(map(abs, quiet)) > .01
     assert max(abs(2 * a - b) for a, b in zip(quiet, loud.cast('f')[::2], strict=True)) < 1e-6
     state.write_bytes(b'invalid component')
-    rejected(cli, '--trust-external', words=['plugin', 'state'])
+    rejected(cli, words=['plugin', 'state'])
     state.unlink()
-    rejected(cli, '--trust-external', words=['plugin', 'voice.raw'])
+    rejected(cli, words=['plugin', 'voice.raw'])
     _, selected = cli.export('independent', '--no-daemon', '--sample-rate=8000', '--only=key')
     assert selected.cast('f')[1] == .25
 

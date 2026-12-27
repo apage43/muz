@@ -61,7 +61,7 @@ test "saved and staged inputs remain distinct" {
 test "event inspection is a JSON-only frame window, not an audio render or an expression" {
     let q = parse(words(["eval", ".", "--json", "--events", "--sample-rate=44100", "--block-size=127", "--frames=98:311"]))?
     assert q is .Project(r) && r.job is .Eval && r.action == "events" && r.rate == 44100 && r.block == 127 &&
-        r.span_start == 98 && r.span_end == 311 && !r.audio && !r.trust
+        r.span_start == 98 && r.span_end == 311 && !r.audio
     assert refused(["eval", ".", "--events"])
     assert refused(["eval", ".", "42", "--json", "--events"])
     assert refused(["eval", ".", "--json", "--frames=0:1"])

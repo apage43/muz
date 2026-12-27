@@ -51,7 +51,7 @@ pub fn plugin_binding(s: Desk, index: u64) -> str {
 // A capture can be heard live or recorded in memory. Neither comparison nor
 // the persistent mix inherits it. State stays private to this session.
 priv fn plugin_options(s: Desk, mut opts: sound.Options) {
-    if !s.trust || s.plugin_preview.path.is_empty() { return }
+    if s.plugin_preview.path.is_empty() { return }
     if s.plugin_preview.captures.get_view(s.plugin_preview.path) is .Some(snapshot) {
         opts.plugin_path = s.plugin_preview.path.clone()
         opts.plugin_class = snapshot.class_id.clone()
@@ -71,7 +71,6 @@ priv fn plugin_listen(mut s: Desk, index: u64, use_capture: bool) needs { patch.
 }
 
 pub fn plugin_write(mut s: Desk, index: u64, path: str) needs { std.sys.Fs } fails { Error } {
-    if !s.trust { fail conflict("Preset writing requires a trusted session") }
     if !is_plugin(s, index) { fail conflict("Select an external device") }
     if !std.path.is_abs(path) || path.contains("\0") { fail conflict("Enter an absolute path for a new preset") }
     let key = s.devices[index].path

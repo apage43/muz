@@ -262,7 +262,7 @@ def installed_packs(cli, available=False):
 
 
 def installed_plugins(cli):
-    # No hosting or discovery scan. Actual activation is a separate trusted host qualification.
+    # No hosting or discovery scan. Actual activation is a separate host qualification.
     env = {k: os.environ[k] for k in ('BMZ_PLUGIN_CONFIG', 'MZ_PLUGIN_CONFIG') if k in os.environ}
     env['XDG_CONFIG_HOME'] = os.environ.get('XDG_CONFIG_HOME') or str(Path(os.environ['HOME']) / '.config')
     body = ''.join(f'track unit{i} = note(C4) -> ' + ('synth.studio() -> ' if i >= 3 else '') +

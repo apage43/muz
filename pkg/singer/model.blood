@@ -4,7 +4,6 @@ pub struct Error { message: str, cancelled: bool = false }
 
 pub struct Policy {
     backend: str = ""
-    trust: bool = false
     fresh: bool = false
     preview: bool = false
     fallback: bool = false

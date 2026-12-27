@@ -184,8 +184,7 @@ priv fn adopt(mut s: Studio, ticket: u64, move next: session.Desk) needs { std.s
             if !occupied.is_empty() { relay.close(mut incoming); rejected(mut s, ticket, occupied); return }
         }
     }
-    let trust = !s.trusted_root.is_empty() && next.project == s.trusted_root
-    let _ = session.configure(mut next, s.live.sink, s.live.midi_source, trust, s.live.daemon)
+    let _ = session.configure(mut next, s.live.sink, s.live.midi_source, s.live.daemon)
     let camera = s.timeline.camera
     let follow = s.timeline.follow
     let snap = s.timeline.snap
@@ -203,7 +202,6 @@ priv fn adopt(mut s: Studio, ticket: u64, move next: session.Desk) needs { std.s
         s.client = move incoming
         s.disconnected = false
     }
-    s.trust = trust
     if !s.live.active { start_input(mut s) }
     let _ = catalog.finish_form(mut s.library, ticket, "", edges, signature)
     s.shelf.error = ""
@@ -321,7 +319,6 @@ priv fn request_split(mut s: Studio, path: str) needs { std.sys.Fs, std.sys.Env,
         return
     } }
     disconnect(mut s)
-    s.trust = false
     let attached = if s.managed { connect_project(mut s) } else {
         let error = relay.connect(mut s.client, s.live.project, "forbidden", "desk")
         s.disconnected = !error.is_empty()

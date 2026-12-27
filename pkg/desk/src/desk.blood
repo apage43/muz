@@ -1,6 +1,6 @@
 namespace desk
 
-priv const USAGE: str = "Usage: bmz desk [PROJECT] [--root DIR]… [--change ID[,ID...]] [--size WxH] [--silent] [--midi-in [SOURCE]] [--daemon | --no-daemon] [--trust-external]\n  [--scene NAME] [--check-render PNG | --check-engine [--period 480|512] [--json]]\nScenes: default, auto-lanes, playing-meters, mix-view, signal-flow, flow-devices, signal-flow-graph, sketch-keys, review-abx, source-view, switcher, patch, health, vocals, record, review, keys, sketch, library.\nHardware MIDI cannot be combined with silent, engine or image checks. External workers require explicit trust."
+priv const USAGE: str = "Usage: bmz desk [PROJECT] [--library] [--root DIR]… [--change ID[,ID...]] [--size WxH] [--silent] [--midi-in [SOURCE]] [--daemon | --no-daemon]\n  [--scene NAME] [--check-render PNG | --check-engine [--period 480|512] [--json]]\nScenes: default, auto-lanes, playing-meters, mix-view, signal-flow, flow-devices, signal-flow-graph, sketch-keys, review-abx, source-view, switcher, patch, health, vocals, record, review, keys, sketch, library.\nHardware MIDI cannot be combined with silent, engine or image checks."
 
 priv struct Args {
     dense: bool = false
@@ -21,7 +21,6 @@ priv struct Args {
     engine: bool = false
     period: u64 = 512
     daemon: str = "auto"
-    trust: bool = false
     json: bool = false
     width: f32 = 1440.0
     height: f32 = 900.0
@@ -44,7 +43,6 @@ priv fn parse_args(args: Vec<str>) -> Option<Args> {
         else if arg == "--sketch" { opts.sketch = true }
         else if arg == "--source" { opts.source = true }
         else if arg == "--silent" { opts.silent = true }
-        else if arg == "--trust-external" { opts.trust = true }
         else if arg == "--json" { opts.json = true }
         else if arg == "--check-engine" { opts.engine = true }
         else if arg == "--daemon" || arg == "--no-daemon" {

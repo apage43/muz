@@ -38,26 +38,21 @@ priv fn plugin_tools(mut v: ui.View<Msg>, s: Studio, wide: bool) {
     let d = s.live.devices[s.device]
     let style = surface(mut v, PLANE)
     let pad = ui.Insets.xy(10.0, 0.0)
-    let trusted = s.trust && s.live.trust
     let preview = s.live.plugin_preview
     v.row("worker", ui.Box { h: .Fixed(38.0), pad, gap: 6.0, align: .Center, style }) { mut v =>
-        if !trusted {
-            inspect_line(mut v, "trust", "Read only   /   Relaunch with --trust-external to load a plug-in from a trusted project.", 13.0, AMBER, ui.FACE_MEDIUM)
-        } else {
-            plugin_button(mut v, "score", if e.active || e.failed { "Reload score  L" } else { "Load score  L" }, !e.active, .Exit(.Score))
-            if preview.captures.get_view(d.path).is_some() { plugin_button(mut v, "restore", "Restore  R", false, .Exit(.Restore)) }
-            if e.active {
-                plugin_button(mut v, "stop", "Stop + hide  T", false, .Stop)
-                plugin_button(mut v, "capture", "Capture  C", e.stopped && !e.worker.visible, .Capture)
-                plugin_button(mut v, "close", "Close host  X", false, .Exit(.Close))
-            }
-            let state = if e.failed { "HOST FAILED" } else if !e.active { "NOT LOADED" }
-                else if e.worker.visible { "EDITOR OPEN" } else if e.stopped { "STOPPED" } else { "EDITOR CLOSED" }
-            v.space()
-            label(mut v, "state", state, 11.5, if e.failed { ROSE } else if e.active { MINT } else { DIM }, ui.FACE_SEMIBOLD)
+        plugin_button(mut v, "score", if e.active || e.failed { "Reload score  L" } else { "Load score  L" }, !e.active, .Exit(.Score))
+        if preview.captures.get_view(d.path).is_some() { plugin_button(mut v, "restore", "Restore  R", false, .Exit(.Restore)) }
+        if e.active {
+            plugin_button(mut v, "stop", "Stop + hide  T", false, .Stop)
+            plugin_button(mut v, "capture", "Capture  C", e.stopped && !e.worker.visible, .Capture)
+            plugin_button(mut v, "close", "Close host  X", false, .Exit(.Close))
         }
+        let state = if e.failed { "HOST FAILED" } else if !e.active { "NOT LOADED" }
+            else if e.worker.visible { "EDITOR OPEN" } else if e.stopped { "STOPPED" } else { "EDITOR CLOSED" }
+        v.space()
+        label(mut v, "state", state, 11.5, if e.failed { ROSE } else if e.active { MINT } else { DIM }, ui.FACE_SEMIBOLD)
     }
-    if trusted && e.active {
+    if e.active {
         v.row("window", ui.Box { h: .Fixed(36.0), pad, gap: 8.0, align: .Center, style }) { mut v =>
             if e.descriptor is .Some(info) && info.editor {
                 if e.worker.visible {
@@ -71,7 +66,7 @@ priv fn plugin_tools(mut v: ui.View<Msg>, s: Studio, wide: bool) {
             } else { inspect_line(mut v, "none", "This class reports no native editor.", 12.5, DIM, ui.FACE_MEDIUM) }
         }
     }
-    if trusted && preview.captures.get_view(d.path) is .Some(snapshot) {
+    if preview.captures.get_view(d.path) is .Some(snapshot) {
         v.row("preset", ui.Box { h: .Fixed(40.0), pad, gap: 7.0, align: .Center, style }) { mut v =>
             let suffix = if snapshot.format == "Clap" { ".clap-preset" } else { ".vstpreset" }
             let mode = if preview.path == d.path { "AUDITION" } else { "CAPTURE" }

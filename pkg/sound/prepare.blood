@@ -236,7 +236,6 @@ pub fn load(mut m: score.Score, mut p: Plan, root: str, revision: str, options: 
     sha.update(revision)
     for d in mut p.devices {
         if d.definition || !selection.active[d.strip] { continue }
-        if d.hosted { d.authorized = options.trust }
         load_device(mut d, mut m.env, root, revision, true)
         if d.hosted { pressure_warning(mut d, p.routes[d.strip], m) }
         resource_identity(d, mut sha)
@@ -244,9 +243,9 @@ pub fn load(mut m: score.Score, mut p: Plan, root: str, revision: str, options: 
     p.digest = std.enc.hex_32(sha.finish())
 }
 
-/// Reuse a staged native rig. Re-resolve external dependencies before granting
-/// permission, rejecting a changed binary, alias or preset under a pinned plan.
-pub fn authorize(mut m: score.Score, mut p: Plan, root: str, revision: str, opts: Options)
+/// Re-resolve external dependencies before reusing a staged native rig.
+/// Reject a changed binary, alias or preset under a pinned plan.
+pub fn revalidate(mut m: score.Score, mut p: Plan, root: str, revision: str, opts: Options)
         needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { roll.Error } {
     let active = active_routes(m.routing, p, opts)?
     let sha = std.crypto.Sha256.new()
@@ -254,14 +253,12 @@ pub fn authorize(mut m: score.Score, mut p: Plan, root: str, revision: str, opts
     for d in mut p.devices {
         if d.definition || !active[d.strip] { continue }
         if d.hosted {
-            d.authorized = false
             let pinned = d.digest.clone()
             load_device(mut d, mut m.env, root, revision, true)
             pressure_warning(mut d, p.routes[d.strip], m)
             if d.unavailable.is_none() && !pinned.is_empty() && d.digest != pinned {
                 d.unavailable = .Some(issue(d.site, "E0374", "Plugin inputs changed for `${d.path}`; reopen the project"))
             }
-            d.authorized = opts.trust && d.unavailable.is_none()
         } else if d.id == "vocal.synth" || d.digest.is_empty() {
             load_device(mut d, mut m.env, root, revision, true)
         }

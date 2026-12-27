@@ -52,7 +52,6 @@ pub struct Device {
     unavailable: Option<roll.Error> = .None
     digest: str = ""
     hosted: bool = false
-    authorized: bool = false
     realization: str = ""
     fallback: bool = false
     warnings: Vec<str> = []
@@ -112,7 +111,6 @@ pub struct Options {
     preview: bool = false
     live_seek: bool = false
     live: bool = false
-    trust: bool = false
     plugin_path: str = ""
     plugin_class: str = ""
     plugin_state: Vec<u8> = []

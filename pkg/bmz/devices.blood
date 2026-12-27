@@ -4,17 +4,15 @@ namespace bmz
 priv enum DeviceArgs {
     /// List built-in IDs, categories, channel layouts and parameter names.
     List {
-        @cli.Command(value_name: "PLUGIN", help: "Scan one trusted CLAP file or VST3 bundle instead of native devices") scan: Option<str>
-        @cli.Command(long: "trust-external", alias: "trust", help: "Allow loading this external module in a worker") trust: bool
+        @cli.Command(value_name: "PLUGIN", help: "Scan one CLAP file or VST3 bundle instead of native devices") scan: Option<str>
         @cli.Command(conflicts: "no_daemon") daemon: bool
         no_daemon: bool
         json: bool
     }
-    /// Inspect a built-in ID or a trusted CLAP/VST3 alias, file or bundle.
+    /// Inspect a built-in ID or a CLAP/VST3 alias, file or bundle.
     Inspect {
         @cli.Command(positional: true, value_name: "ID") id: str
         @cli.Command(long: "class", value_name: "ID") class_id: Option<str>
-        @cli.Command(long: "trust-external", alias: "trust", help: "Allow loading this external module in a worker") trust: bool
         @cli.Command(conflicts: "no_daemon") daemon: bool
         no_daemon: bool
         json: bool
@@ -25,7 +23,6 @@ priv enum DeviceArgs {
         @cli.Command(long: "class", value_name: "ID", help: "Select a CLAP plugin ID or VST3 class ID") class_id: Option<str>
         @cli.Command(value_name: "FILE", help: "Load after the alias's defaults and parameters") load: Option<str>
         @cli.Command(long: "out", short: "o", value_name: "FILE", help: "Save raw state, .vstpreset or .clap-preset") dest: str
-        @cli.Command(long: "trust-external", alias: "trust", help: "Allow loading this external module in a worker") trust: bool
         @cli.Command(conflicts: "no_daemon") daemon: bool
         no_daemon: bool
         json: bool
@@ -218,9 +215,8 @@ priv fn probe(r: plugs.Resolved, scan: bool, load: str, dest: str, json: bool) -
     w.finish()
 }
 
-priv fn external(id: str, class_id: Option<str>, scan: bool, load: str, dest: str, json: bool, mode: str, trust: bool) -> u8
+priv fn external(id: str, class_id: Option<str>, scan: bool, load: str, dest: str, json: bool, mode: str) -> u8
         needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Worker, relay.Os } fails { cli.Usage } {
-    if !trust { fail cli.refuse("external plugin '$id' requires --trust-external; see 'bmz devices list' for built-ins") }
     if supervise_job(".", mode, "scan", false, json) is .Some(rc) { return rc }
     try {
         let r = plugs.resolve(".", id)?
@@ -239,28 +235,28 @@ priv fn devices_command(action: DeviceArgs) -> u8
         needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, host.Worker, relay.Os } fails { cli.Usage } {
     let w = std.json.Writer.new()
     match action {
-        .List { json, scan, daemon, no_daemon, trust } => {
+        .List { json, scan, daemon, no_daemon } => {
             let mode = device_mode(daemon, no_daemon)
-            if scan is .Some(id) { return external(id, .None, true, "", "", json, mode, trust)? }
+            if scan is .Some(id) { return external(id, .None, true, "", "", json, mode)? }
             if daemon && supervise_job(".", mode, "scan", false, json) is .Some(rc) { return rc }
             if !json { return output(device_table()) }
             w.begin_array()
             for d in device.CATALOGUE { device_json(mut w, d) }
             w.end_array()
         },
-        .Inspect { id, class_id, json, daemon, no_daemon, trust } => {
+        .Inspect { id, class_id, json, daemon, no_daemon } => {
             let mode = device_mode(daemon, no_daemon)
-            let .Some(i) = device.index(id) else { return external(id, class_id, false, "", "", json, mode, trust)? }
+            let .Some(i) = device.index(id) else { return external(id, class_id, false, "", "", json, mode)? }
             if class_id.is_some() { fail cli.refuse("--class applies to external plugins only") }
             if daemon && supervise_job(".", mode, "scan", false, json) is .Some(rc) { return rc }
             if !json { return output(device_details(device.CATALOGUE[i])) }
             device_json(mut w, device.CATALOGUE[i])
         },
-        .State { id, class_id, load, dest, json, daemon, no_daemon, trust } => {
+        .State { id, class_id, load, dest, json, daemon, no_daemon } => {
             if device.index(id).is_some() { fail cli.refuse("'$id' is a built-in device; write its settings in the .mz source") }
             if dest.is_empty() { fail cli.refuse("--out requires a state file") }
             if load is .Some(path) && path.is_empty() { fail cli.refuse("--load requires a state file") }
-            return external(id, class_id, false, load ?? "", dest, json, device_mode(daemon, no_daemon), trust)?
+            return external(id, class_id, false, load ?? "", dest, json, device_mode(daemon, no_daemon))?
         }
     }
     output(w.finish())

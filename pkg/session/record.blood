@@ -43,7 +43,7 @@ pub struct Recorder {
 }
 
 priv fn take_capture(s: Desk) -> Option<TakeCapture> {
-    if !s.trust || s.plugin_preview.path.is_empty() { return .None }
+    if s.plugin_preview.path.is_empty() { return .None }
     let .Some(state) = s.plugin_preview.captures.get_view(s.plugin_preview.path) else { return .None }
     .Some(TakeCapture { path: s.plugin_preview.path.clone(), format: state.format.clone(),
         class_id: state.class_id.clone(), digest: state.identity.clone(), size: state.bytes.len() })

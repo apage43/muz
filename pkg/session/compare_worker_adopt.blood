@@ -103,7 +103,7 @@ priv fn finish_comparison(mut s: Desk, mut client: relay.Client, mut job: Compar
 }
 
 priv fn comparison_current(s: Desk, job: ComparisonJob) -> bool {
-    if job.invalid || !s.supervised || job.input.path != s.project || job.input.revision != s.revision || job.input.trust != s.trust { return false }
+    if job.invalid || !s.supervised || job.input.path != s.project || job.input.revision != s.revision { return false }
     let .Some(p) = s.saved else { return false }
     if p.generation != job.input.installed { return false }
     if job.input.mode == "invite" { return true }

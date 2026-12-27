@@ -8,12 +8,9 @@ priv fn initial(args: Args) -> Studio needs { std.sys.Fs, std.sys.Env, std.sys.P
     let launch = if index.launch.is_empty() && !index.library { primary.clone() } else { index.launch.clone() }
     let live = session.open(launch)
     let sink = if !args.render.is_empty() || args.silent { "null" } else { live.sink.clone() }
-    let trust = args.trust && !args.path.is_empty() && !launch.is_empty()
-    let _ = session.configure(mut live, sink, args.midi, trust, args.daemon)
+    let _ = session.configure(mut live, sink, args.midi, args.daemon)
     if !args.change.is_empty() && live.playable { session.resume(mut live, args.change) }
     let app = studio(move live, args.patch || args.scene == "patch")
-    app.trust = trust
-    if trust { app.trusted_root = app.live.project.clone() }
     app.primary = move primary
     app.roots = move roots
     app.library = catalog.browse(move index)

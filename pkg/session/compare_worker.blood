@@ -5,7 +5,7 @@ namespace session
 @derive(std.Json)
 priv struct ComparisonInput {
     mode: str, path: str, revision: str, installed: u64, generation: u64
-    trust: bool, unsaved: bool, change: str, staged: bool, section: u64
+    unsaved: bool, change: str, staged: bool, section: u64
     name: str = "", start: u64 = 0, end: u64 = 0
     draft: Option<Draft> = .None, row: Option<RequestRecord> = .None
     a: u64 = 0, b: u64 = 0, stamp: str = "", ask: Option<Request> = .None
@@ -22,7 +22,7 @@ priv fn comparison_input(s: Desk, mode: str) -> ComparisonInput needs { journal.
     let .Some(p) = s.saved else { fail conflict("Open a score first") }
     let generation = if s.unsaved { p.generation } else { recover(p.root)? }
     let input = ComparisonInput { mode: mode.clone(), path: s.project.clone(), revision: s.revision.clone(),
-        generation, installed: p.generation, trust: s.trust, unsaved: s.unsaved, change: s.change.clone(),
+        generation, installed: p.generation, unsaved: s.unsaved, change: s.change.clone(),
         staged: s.staged, section: s.section }
     if s.section < s.sections.len() {
         let part = s.sections[s.section]
@@ -52,7 +52,7 @@ priv fn attachment_stamp(root: str, row: RequestRecord, a: u64, b: u64) -> str n
 }
 
 priv fn check_comparison_inputs(p: Project, input: ComparisonInput) needs { std.sys.Fs, journal.Os } fails { Error } {
-    if p.revision != input.revision || p.trust != input.trust { fail conflict("Score or execution permission changed · compare again") }
+    if p.revision != input.revision { fail conflict("Score changed · compare again") }
     if !input.unsaved {
         try { journal.check_base(p.root, input.generation, guards(p))? } catch { e => fail conflict("${e.path}: ${e.reason}") }
     }
@@ -92,7 +92,7 @@ priv fn comparison_worker(move p: Project, extra: str) -> Reply
     std.sys.Stdio.eprintln("BMZ_PROGRESS 5")
     if input.mode == "invite" {
         let .Some(req) = input.ask else { fail conflict("Missing listening request") }
-        if input.unsaved || !(req.job is .Request) || req.path != input.path || req.expected != p.revision || req.trust != p.trust {
+        if input.unsaved || !(req.job is .Request) || req.path != input.path || req.expected != p.revision {
             fail conflict("Invalid listening request snapshot")
         }
         check_comparison_inputs(p, input)?
@@ -104,7 +104,6 @@ priv fn comparison_worker(move p: Project, extra: str) -> Reply
     } else if input.mode == "verify" {
         check_comparison_inputs(p, input)?
         let next = resolve(p, input.change)?
-        authorize_review(mut next, p.trust)
         let audio = render(next, input.name)?
         report.receipt = .Some(evidence(next, audio, input.name, p.revision, input.change))
         check_comparison_inputs(p, input)?

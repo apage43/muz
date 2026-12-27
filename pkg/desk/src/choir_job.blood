@@ -3,7 +3,7 @@ namespace desk
 // A warm is an explicit run of the snapshot command, never a side effect of
 // opening the score, moving the playhead or reading the cache inventory.
 priv fn choir_allowed(s: Studio, index: u64) -> bool {
-    if !s.trust || index >= s.live.voices.len() || !s.library.pending.is_empty() { return false }
+    if index >= s.live.voices.len() || !s.library.pending.is_empty() { return false }
     let voice = s.live.voices[index]
     voice.external && !voice.input.is_empty() && !voice.phrases.is_empty() &&
         session.captured(s.live, voice.track, false).is_none() && !s.live.unsaved
@@ -17,7 +17,7 @@ priv fn choir_launch(mut s: Studio, fresh: bool) needs { relay.Os } {
     let job = ChoirJob { generation: s.library.generation, project: s.live.project.clone(),
         revision: s.live.revision.clone(), voice: index, name: name.clone(), input: voice.input.clone() }
     let req = session.Request { job: .Vocals, path: job.project.clone(), track: name.clone(), warm: true,
-        trust: s.trust, fresh_vocals: fresh, expected: voice.input.clone(), daemon: s.live.daemon.clone() }
+        fresh_vocals: fresh, expected: voice.input.clone(), daemon: s.live.daemon.clone() }
     let err = relay.start(mut job.task, job.project, s.live.daemon, session.snapshot_job(s.live, move req))
     if !err.is_empty() { s.live.status = "Cannot start the voice job · live take unchanged"; return }
     s.choir.job = .Some(move job)

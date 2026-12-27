@@ -49,8 +49,8 @@ priv fn inventory_plugin(mut w: std.json.Writer, mut text: std.text.Builder, p: 
     if state.is_empty() && inline.is_empty() { w.field_null("state") }
     else {
         let sha: Option<str> = try {
-            // A configured selector may be a display name. Only the trusted
-            // host can compare the selected class ID with a preset's ID.
+            // A configured selector may be a display name. Only the host
+            // can compare the selected class ID with a preset's ID.
             let (data, required) = if !inline.is_empty() { (plugs.nih(inline)?, "") }
                 else { plugs.instrument_state(state, format)? }
             if !required.is_empty() { required_class = .Some(std.enc.hex_32(std.crypto.sha256(required))) }

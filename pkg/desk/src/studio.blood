@@ -50,8 +50,6 @@ priv struct Studio {
     client: relay.Client = relay.client()
     managed: bool = false
     disconnected: bool = false
-    trust: bool = false
-    trusted_root: str = ""
     approval: Approval = Approval {}
     health: Health = Health {}
     discussion: Discussion = Discussion {}

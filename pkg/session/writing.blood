@@ -63,7 +63,7 @@ priv fn activate(mut s: Desk, move next: Desk, compatible: bool, published: str)
     cancel_comparison(mut s)
     if next.saved.is_none() { fail conflict(next.status) }
     if !published.is_empty() {
-        let _ = configure(mut next, s.sink, s.midi_source, s.trust && s.project == next.project, s.daemon)
+        let _ = configure(mut next, s.sink, s.midi_source, s.daemon)
     }
     next.fast_seek = s.fast_seek
     if s.review.active || s.comparing { stop(mut s) }

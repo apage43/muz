@@ -55,7 +55,7 @@ pub fn automation_site(s: Desk, index: u64, param: u64) -> Option<roll.Site> nee
 }
 
 priv fn live_options(s: Desk) -> sound.Options {
-    let opts = sound.Options { changes: s.moves.clone(), trust: s.trust }
+    let opts = sound.Options { changes: s.moves.clone() }
     for t in s.strips {
         if t.solo { opts.only.push(t.id.clone()) }
         if t.mute { opts.muted.push(t.id.clone()) }

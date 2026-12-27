@@ -65,11 +65,11 @@ priv fn take_cuts(p: Project, pins: [TakeCut]) -> Vec<sound.Cut> needs { std.sys
 
 priv fn take_options(mut job: TakeJob, p: Project) -> sound.Options needs { relay.Os } fails { Error } {
     let opts = sound.Options { first: job.first, end: job.end, rate: job.rate, block: job.block,
-        interpreted: job.interpreted, trust: p.trust, profile: true, changes: std.mem.take(mut job.changes),
+        interpreted: job.interpreted, profile: true, changes: std.mem.take(mut job.changes),
         only: std.mem.take(mut job.only), muted: std.mem.take(mut job.muted) }
     if job.capture is .Some(c) {
-        if !p.trust || c.size == 0 || c.size > plugs.MAX_STATE || !p.rig.devices.any({ d => d.hosted && d.path == c.path && sound.host_settings(d).format == c.format }) {
-            fail conflict("Session capture does not belong to a trusted device in this mix")
+        if c.size == 0 || c.size > plugs.MAX_STATE || !p.rig.devices.any({ d => d.hosted && d.path == c.path && sound.host_settings(d).format == c.format }) {
+            fail conflict("Session capture does not belong to a device in this mix")
         }
         opts.plugin_state = Vec.filled<u8>(c.size, 0)
         if !relay.read_state(mut opts.plugin_state) || digest(opts.plugin_state) != c.digest { fail conflict("Session capture changed before recording") }

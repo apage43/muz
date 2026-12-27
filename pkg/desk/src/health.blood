@@ -89,7 +89,7 @@ priv fn health_start(mut s: Studio, audio: bool) needs { relay.Os } {
     s.health.tab = .Jobs
     s.health.row = 0
     let job = HealthJob { id: s.health.sequence, generation: s.library.generation, revision: s.live.revision.clone(), audio, phase: .Running }
-    let req = session.Request { job: .Check, audio, path: s.live.project.clone(), trust: s.trust, daemon: s.live.daemon.clone() }
+    let req = session.Request { job: .Check, audio, path: s.live.project.clone(), daemon: s.live.daemon.clone() }
     let error = relay.start(mut job.task, s.live.project, s.live.daemon, session.snapshot_job(s.live, move req))
     if !error.is_empty() {
         job.phase = .Failed

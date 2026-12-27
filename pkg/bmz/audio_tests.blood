@@ -80,16 +80,11 @@ test "device inspection resolves aliases, discloses port layout and retains slot
     assert refused(["devices", "inspect"])
     assert refused(["devices", "list", "--json", "--json"])
     assert refused(["devices", "state", "fx.comp"])
-    let unknown = try { let _ = device_output(["devices", "inspect", "not.a.device"])?; false }
-        catch { cli.Usage { code, message, .. } => code == 2 && message.contains("not.a.device"), _ => ? }
-    assert unknown
     assert refused(["devices", "inspect", "probe", "--daemon", "--no-daemon"])
     let native = try { let _ = device_output(["devices", "state", "comp", "-o", "state"])?; false }
         catch { cli.Usage { message, .. } => message.contains("built-in device"), _ => ? }
     assert native
-    let untrusted = try { let _ = device_output(["devices", "state", "file.clap", "--out", "state"])?; false }
-        catch { cli.Usage { message, .. } => message.contains("--trust-external"), _ => ? }
-    assert untrusted
+    assert refused(["devices", "state", "file.clap", "--load=", "--out", "state"])
     }
 }
 

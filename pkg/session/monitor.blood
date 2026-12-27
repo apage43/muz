@@ -51,7 +51,7 @@ priv fn perform_key(mut s: Desk, pitch: u64, velocity: u64, preview: bool, midi:
         else { output.note(mut s.player, pitch, velocity, preview, silent, mix) }
     } else {
         let hold = RATE / 2
-        let opts = sound.Options { live: true, trust: s.trust, changes: changes.clone() }
+        let opts = sound.Options { live: true, changes: changes.clone() }
         plugin_options(s, mut opts)
         let pcm = try {
             sound.key_with_options(p.music, p.rig, s.selected, s.frame, pitch, velocity, hold, RATE, move opts)?

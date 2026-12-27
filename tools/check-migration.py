@@ -51,8 +51,8 @@ def make_store(root, marker):
             out.writeframes(b'\x03\x00\x02\x00' * 128)
     (root / 'patch.bin').write_bytes(b'\x00\xffstate\x80\x00')
     (root / 'plugins.json').write_text(json.dumps({'pad': {'path': '../synth.clap', 'state': 'patch.bin'}}))
-    (root / 'vocals.json').write_text(json.dumps({'default_backend': 'untrusted', 'backends': {
-        'untrusted': {'command': ['/usr/bin/touch', str(marker)], 'extra_args': ['PRIVATE-COMMAND-ARG']}},
+    (root / 'vocals.json').write_text(json.dumps({'default_backend': 'probe', 'backends': {
+        'probe': {'command': ['/usr/bin/touch', str(marker)], 'extra_args': ['PRIVATE-COMMAND-ARG']}},
         'voices': {'alto': {'prompt_wav': 'takes/voice.wav'}}}))
     desk = root / '.muzdesk'
     (desk / 'state.toml').write_text(f'''revision = 9

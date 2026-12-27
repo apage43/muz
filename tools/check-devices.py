@@ -19,10 +19,8 @@ class Devices:
             path.mkdir(mode=0o700)
             self.env[key] = str(path)
 
-    def command(self, *args, trust=True, reject=False, json_output=True):
+    def command(self, *args, reject=False, json_output=True):
         cmd = [self.exe, 'devices', *args, '--no-daemon']
-        if trust:
-            cmd.append('--trust-external')
         if json_output:
             cmd.append('--json')
         p = subprocess.run(cmd, input=b'', cwd=self.root, env=self.env,
@@ -54,7 +52,6 @@ def qualify(cli, plugin, kind, synth, effect):
     config = root / 'config' / 'aliases.json'
     config.parent.mkdir(exist_ok=True)
     cli.env['MZ_PLUGIN_CONFIG'] = str(config)
-    assert 'trust-external' in cli.command('inspect', plugin, trust=False, reject=True)
     classes = cli.command('list', '--scan', plugin)
     assert {row['id'] for row in classes} == {synth, effect}, classes
     assert {row['name'] for row in classes} == {'Probe Synth', 'Probe Effect'}, classes
@@ -131,9 +128,12 @@ def main():
     fixtures = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) > 2 else exe.parent / 'host/fixtures'
     with tempfile.TemporaryDirectory(prefix='bmz-devices-') as tmp:
         cli = Devices(exe, Path(tmp))
-        native = cli.command('list', trust=False)
+        native = cli.command('list')
         assert any(d['type_id'] == 'fx.comp' and d['kind'] == 'builtin' for d in native)
-        assert cli.command('inspect', 'comp', trust=False)['sidechain_in_channels'] == 2
+        assert cli.command('inspect', 'comp')['sidechain_in_channels'] == 2
+        # Unknown IDs resolve as plugin aliases in the isolated scan worker.
+        unknown = json.loads(cli.command('inspect', 'not.a.device', reject=True))['error']
+        assert unknown['code'] == 2 and "unknown external plugin alias 'not.a.device'" in unknown['message'], unknown
         qualify(cli, (fixtures / 'Probe.clap').resolve(strict=True), 'Clap',
                 'org.bmz.probe.synth', 'org.bmz.probe.effect')
         qualify(cli, (fixtures / 'Probe.vst3').resolve(strict=True), 'Vst3',

@@ -1,13 +1,7 @@
 namespace session
 
-priv fn authorize_review(mut p: Project, trust: bool) {
-    p.trust = trust
-    for device in mut p.rig.devices { if device.hosted { device.authorized = trust && device.unavailable.is_none() } }
-}
-
-pub fn configure(mut s: Desk, sink: str, source: str, trust: bool, mode: str) -> bool {
-    s.sink = sink.clone(); s.midi_source = source.clone(); s.trust = trust; s.daemon = mode.clone()
-    if s.saved.take() is .Some(p) { authorize_review(mut p, trust); s.saved = .Some(move p) }
+pub fn configure(mut s: Desk, sink: str, source: str, mode: str) -> bool {
+    s.sink = sink.clone(); s.midi_source = source.clone(); s.daemon = mode.clone()
     if !output.configure(mut s.player, sink, source) {
         s.silent = .None; s.output_name = "Unavailable"
         s.status = "Use BMZ_OUTPUT=pulse, pipewire, alsa, alsa:null or null · MIDI requires a live output"

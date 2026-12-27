@@ -146,9 +146,8 @@ priv fn choir_job_view(mut v: ui.View<Msg>, s: Studio, voice: session.ChoirVoice
                 else if voice.phrases.is_empty() { "No vocal events on this track." }
                 else if voice.input.is_empty() { "Singer inputs unavailable · check the voice configuration and dependencies." }
                 else if !voice.external { "Built-in formant voice · no external singer configured." }
-                else if !s.trust { "External synthesis is off. Only open trusted projects with --trust-external to enable it." }
                 else { "Waiting for the next score to open…" }
-            mix_label(mut v, "hint", note, if frozen || (voice.external && !s.trust) { AMBER } else { DIM })
+            mix_label(mut v, "hint", note, if frozen { AMBER } else { DIM })
         }
     }
 }

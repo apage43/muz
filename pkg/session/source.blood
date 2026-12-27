@@ -32,7 +32,6 @@ pub struct Request {
     plan: bool = false
     inventory: bool = false
     resources: str = ""
-    trust: bool = false
     fallback: bool = false
     fresh_vocals: bool = false
     track: str = ""
@@ -94,7 +93,6 @@ priv struct Project {
     siblings: Vec<book.Sibling> = []
     operation: journal.Operation = journal.Operation {}
     voices: Vec<ChoirVoice> = []
-    trust: bool = false
 }
 
 priv fn io_error(e: std.sys.IoError) -> Error {

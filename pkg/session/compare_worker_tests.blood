@@ -10,11 +10,11 @@ test "comparison replies reject incomplete stereo pairs, unrelated snapshots and
     assert (try comparison_report(reply, 4, "one", "pair", 12)).is_err()
 }
 
-test "a late listening result cannot cross a reordered pair, batch, section, revision or trust decision" {
+test "a late listening result cannot cross a reordered pair, batch, section or revision" {
     let s = Desk { project: "song.mz", revision: "base", change: "first,second", staged: true,
         sections: [Section { name: "a", start: 0, end: 20 }], review: test_preference() }
     let input = ComparisonInput { mode: "pair", path: "song.mz", revision: "base", change: "first,second", staged: true,
-        installed: 4, generation: 7, section: 0, name: "a", end: 20, unsaved: false, trust: false,
+        installed: 4, generation: 7, section: 0, name: "a", end: 20, unsaved: false,
         row: .Some(s.review.requests[0].clone()), a: 0, b: 2 }
     assert same_comparison(s, input)
     s.review.requests[0].candidates.swap(0, 2)
@@ -25,8 +25,6 @@ test "a late listening result cannot cross a reordered pair, batch, section, rev
     s.change = "first,second"; s.sections[0].end = 19
     assert !same_comparison(s, input)
     s.sections[0].end = 20; s.revision = "new"
-    assert !same_comparison(s, input)
-    s.revision = "base"; s.trust = true
     assert !same_comparison(s, input)
 }
 

@@ -25,9 +25,8 @@ priv fn plugin_error(d: Device, reason: str) -> roll.Error {
     issue(d.site, "E0374", "Plugin `${d.path}`: $reason")
 }
 
-/// The caller obtains the operator's permission before an editor or audio
-/// session is opened. A class name in an alias is not a preset identity:
-/// compare the wrapped ID to the actual selected class before restoring it.
+/// A class name in an alias is not a preset identity: compare the wrapped ID
+/// to the actual selected class before restoring it.
 pub fn open_plugin(mut session: host.Session, d: Device, rate: u64, offline: bool, preview: [u8], expected_class: str)
         needs { host.Worker } fails { roll.Error } {
     let spec = d.plugin
@@ -108,7 +107,6 @@ priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, side: bool, mut ban
 
 priv fn launch(mut all: Vec<Hosted>, d: Device, opts: Options, side: bool, mut bank: Bank, mut profile: Profile)
         -> u64 needs { host.Worker } fails { roll.Error } {
-    if !d.authorized && !opts.trust { fail plugin_error(d, "external audio requires explicit --trust-external") }
     let slot = all.len()
     all.push(Hosted {})
     bind_plugin(mut all[slot], d, opts, side, mut bank, mut profile)?

@@ -102,7 +102,7 @@ track lead = line -> vocal.synth() -> master @ 0dB
         assert result[0] == 0.5 && result[1] == -0.25 && result[2] == 0.25 && result[3] == 0.25
         assert result[4] == 0.0 && result[5] == 0.75 && result[8] == 0.0 && result[9] == 0.0
         p.devices[0].sung[3] = 0.5
-        authorize(mut m, mut p, ".", "test", opts)?
+        revalidate(mut m, mut p, ".", "test", opts)?
         assert before != p.digest
     }
 }

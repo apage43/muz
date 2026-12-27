@@ -16,7 +16,7 @@ priv fn scope_name(p: Project, req: Request) -> str fails { Error } {
 priv fn options(p: Project, req: Request) -> sound.Options needs { dsp.Math } fails { Error } {
     let c = p.music.env.clock
     let opts = sound.Options { rate: req.rate, block: req.block, tail: req.tail, preview: req.preview,
-        interpreted: req.interpreted, profile: req.profile, trust: req.trust }
+        interpreted: req.interpreted, profile: req.profile }
     if req.preview && req.section.is_empty() && req.span_end == 0 {
         fail Error { code: 2, message: "--preview requires --section or --frames" }
     }
@@ -32,13 +32,13 @@ priv fn options(p: Project, req: Request) -> sound.Options needs { dsp.Math } fa
     opts
 }
 
-// Only an explicit audio operation may launch a configured singer or authorize
-// a processor. Re-bind the realized inputs even for an already-loaded draft.
+// Re-bind the realized inputs even for an already-loaded draft. Only an
+// audio operation may launch the configured singer.
 priv fn prepare_delivery(mut p: Project, req: Request, opts: sound.Options)
         needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Stdio, waves.Codec, singer.Worker } fails { Error } {
     let notice = prepare_singing(mut p, req, opts)?
     if !notice.is_empty() { std.sys.Stdio.eprintln(notice) }
-    try { sound.authorize(mut p.music, mut p.rig, p.root, p.revision, opts)? }
+    try { sound.revalidate(mut p.music, mut p.rig, p.root, p.revision, opts)? }
     catch { e => fail error_at(p.music.env.sources, e) }
 }
 
@@ -93,12 +93,11 @@ pub fn execute(req: Request) -> Reply
         .Changes => changes(p, req)?
         .Vocals => vocals(mut p, req)?
         .Apply => {
-            authorize_review(mut p, req.trust)
             let proof = verified_receipt(req.reviewed)?
             // A retry compares the installed project, not just its source.
             if p.revision == proof.revision {
                 cached_singing(mut p)
-                prepare_audio(mut p, sound.Options { trust: req.trust })?
+                prepare_audio(mut p, sound.Options {})?
             }
             apply(p, req.change, proof)?
         }

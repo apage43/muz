@@ -49,8 +49,7 @@ tail 0s
 track lead = note(C4, 2beats) -> clap("probe", p7 = 0.5) -> master
 '''
     cli.score(score)
-    flags = ('--trust-external', '--receipt')
-    take, pcm = cli.export('opaque', *flags, hz=48000)
+    take, pcm = cli.export('opaque', '--receipt', hz=48000)
     stem = decision(take, 'lead')
     assert stem['kind'] == 'plugin_stem' and stem['stored'] and any(pcm), take
     assert take['repeatability'] == 'opaque_execution' and not take['reviewable']
@@ -58,22 +57,19 @@ track lead = note(C4, 2beats) -> clap("probe", p7 = 0.5) -> master
     path = cache_file(cli, stem, 'plugin-stems')
     assert path.exists() and stem['frames'] == take['frames'] + take['latency']
     selected = '--frames=12001:24703'
-    replay, data = cli.export('opaque-replay', *flags, selected, hz=48000)
+    replay, data = cli.export('opaque-replay', '--receipt', selected, hz=48000)
     assert replay['repeatability'] == 'captured_stem' and not replay['reviewable']
     assert decision(replay, 'lead')['pcm_sha256'] == stem['pcm_sha256']
     same(data, pcm[12001 * 8:24703 * 8], 'identical opaque capture')
-    # A warm cache is evidence, not authorization for an untrusted score.
-    cli.run('render', selected, '-o', 'untrusted.wav', status=4)
-    assert not (cli.root / 'untrusted.wav').exists()
     corrupt(path, 8)
-    restored, _ = cli.export('opaque-damaged', *flags, selected, hz=48000)
+    restored, _ = cli.export('opaque-damaged', '--receipt', selected, hz=48000)
     assert decision(restored, 'lead')['status'] == 'damaged'
     assert restored['repeatability'] == 'opaque_execution'
     assert decision(restored, 'lead')['stored'] and decision(restored, 'lead')['frames'] == stem['frames']
-    fresh, _ = cli.export('opaque-fresh', *flags, '--fresh', hz=48000)
+    fresh, _ = cli.export('opaque-fresh', '--receipt', '--fresh', hz=48000)
     assert decision(fresh, 'lead')['status'] == 'fresh' and fresh['repeatability'] == 'opaque_execution'
     cli.score(score.replace('0.5', '0.75'))
-    different, _ = cli.export('opaque-new-settings', *flags, hz=48000)
+    different, _ = cli.export('opaque-new-settings', '--receipt', hz=48000)
     assert decision(different, 'lead')['key'] != stem['key'] and different['repeatability'] == 'opaque_execution'
 
 

@@ -38,7 +38,7 @@ priv fn prepare_singing(mut p: Project, req: Request, opts: sound.Options) -> st
     let active = try { sound.active_routes(p.music.routing, p.rig, opts)? } catch { e => fail export_error(p, e) }
     let notices: Vec<str> = []
     let substitutions = 0u64
-    let policy = singer.Policy { backend: req.backend.clone(), trust: req.trust, fresh: req.fresh_vocals,
+    let policy = singer.Policy { backend: req.backend.clone(), fresh: req.fresh_vocals,
         fallback: req.fallback && (req.job is .Render | .Stems || (req.job is .Check && req.audio)) }
     for i in 0..p.rig.routes.len() {
         if !active[i] || !vocal_source(p, i) { continue }
@@ -114,7 +114,7 @@ priv fn vocals(mut p: Project, req: Request) -> Reply
         needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, singer.Worker } fails { Error } {
     let parts = vocal_parts(p, req)?
     let report = VocalResult { revision: p.revision.clone(), warm: req.warm }
-    let policy = singer.Policy { backend: req.backend.clone(), trust: req.trust, fresh: req.fresh_vocals || req.fresh,
+    let policy = singer.Policy { backend: req.backend.clone(), fresh: req.fresh_vocals || req.fresh,
         expected: req.expected.clone(), report: req.warm }
     let verb = if req.warm { "warmed" } else { "synthesized" }
     let text = "$verb ${parts.len()} vocal part(s)"

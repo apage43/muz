@@ -112,8 +112,7 @@ priv fn cache_shape(p: Project, opts: sound.Options, move active: Vec<bool>) -> 
             cache_inputs(mut graph, d)
             if d.hosted { shape.opaque = true }
             if d.fallback { shape.fallback = true }
-            if d.unavailable.is_some() || (d.hosted && !d.authorized) ||
-                    ((d.hosted || !d.sung.is_empty()) && d.digest.is_empty()) { shape.covered = false }
+            if d.unavailable.is_some() || ((d.hosted || !d.sung.is_empty()) && d.digest.is_empty()) { shape.covered = false }
         }
     }
     for edge in p.music.routing.edges {

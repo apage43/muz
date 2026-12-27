@@ -38,9 +38,9 @@ test "an unresolved external call is inspectable without execution or source cha
         draw_fake(mut scene, s)
         assert geometry_ok(scene)
         let panel = ui.key("desk").child("body").child("plugin")
-        assert scene.rect_of(panel.child("worker").child("score")).is_none()
+        assert scene.rect_of(panel.child("worker").child("score")).is_some()
         plugin_action(mut s, .Exit(.Score))
-        assert s.live.status.contains("--trust-external") && !plugin_active(s)
+        assert s.live.status.contains("missing.clap") && !plugin_active(s)
         assert plugin_leave(mut s)
         assert !s.live.requested && !s.live.staged && std.sys.Fs.read(path)? == original
     }

@@ -67,7 +67,7 @@ priv fn migration_file(path: str, name: str, cache: bool) -> MigrationFile {
     if migration_config(name) {
         f.kind = "configuration"; f.status = "review"
         f.write = ".bmz/legacy/config/$path"
-        f.detail = "inert evidence; paths relative to original config; trust required before use"
+        f.detail = "archived only; paths relative to original config"
     } else if desk && name.ends_with(".toml") { f.kind = "record" }
     else if !desk && name.ends_with(".mz") { f.kind = "source" }
     else if migration_media(name) { f.kind = if desk { "review audio" } else { "media" } }
@@ -204,7 +204,7 @@ priv fn migration_source(mut m: Migration, name: str, data: str) needs { std.sys
             if (before is "state" | "state_path" | "default_state_path") && prev == "=" {
                 migration_asset(mut m, name, "plugin state", raw, "", "")
             } else if (before is "plugin" | "clap" | "vst3") && prev == "(" {
-                migration_missing(mut m, name, "plugin", raw, "resolve against trusted settings; not loaded")
+                migration_missing(mut m, name, "plugin", raw, "resolve against local settings; not loaded")
             } else if migration_media(raw) && prev != "asset" {
                 migration_asset(mut m, name, "media", raw, "", "")
             }
@@ -243,7 +243,7 @@ priv fn migration_relocate(mut report: MigrationReport, fd: i32)
 
 priv fn migration_settings(mut m: Migration, source: str, base: str, key: str, value: std.json.Value) {
     if key is "command" | "program" | "executable" {
-        migration_missing(mut m, source, "worker", "[redacted]", "disabled; explicit trust required")
+        migration_missing(mut m, source, "worker", "[redacted]", "not run during migration")
         return
     }
     if key is "extra_args" | "args" | "env" | "environment" | "prompt_text" { return }
@@ -275,7 +275,7 @@ priv fn migration_user_configs(mut m: Migration) needs { std.sys.Env, std.sys.Fs
         base = if std.path.is_abs(home) { "$home/.config" } else { "" }
     }
     if (std.sys.Env.var("MZ_VOCAL_BACKEND") ?? "") != "" {
-        migration_missing(mut m, "MZ_VOCAL_BACKEND", "worker", "[redacted]", "disabled; explicit trust required")
+        migration_missing(mut m, "MZ_VOCAL_BACKEND", "worker", "[redacted]", "not run during migration")
     }
     for name in ["plugins.json", "vocals.json", "voices.json"] {
         let env = if name == "plugins.json" { "MZ_PLUGIN_CONFIG" } else { "MZ_VOCAL_CONFIG" }

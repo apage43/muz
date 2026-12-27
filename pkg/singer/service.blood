@@ -164,7 +164,6 @@ pub fn cached(m: score.Score, root: str, plan: perform.Plan, device: muse.Value)
 
 priv fn external(work: Session, policy: Policy, epoch: u64, mut pending: Map<str, Vec<u64>>, mut out: Audio)
         needs { Worker, std.sys.Fs, waves.Codec } fails { Error } {
-    if !policy.trust { fail problem("external singer not trusted; review its configuration and pass --trust-external") }
     if work.info.status == "missing" { fail problem("external singer executable, model, prompt or dependency is unavailable") }
     let progress = Progress { total: pending.len(), emit: policy.report }
     Worker.update(0)

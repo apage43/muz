@@ -100,7 +100,6 @@ priv fn select_review_pair(p: Project, r: RequestRecord, a: u64, b: u64) -> List
 priv fn pending_review_pair(saved: Project, input: ComparisonInput) -> ListeningPair
         needs { std.sys.Fs, std.sys.Env, patch.Jit, host.Worker, waves.Codec } fails { Error } {
     let pending = if input.draft is .Some(d) { candidate_score(saved, d)? } else { resolve(saved, input.change)? }
-    authorize_review(mut pending, saved.trust)
     let left = render(saved, input.name)?
     let right = render(pending, input.name)?
     if left.start != right.start || left.end != right.end { fail conflict("pending edits changed the comparison interval") }

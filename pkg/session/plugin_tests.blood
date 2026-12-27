@@ -1,17 +1,14 @@
 namespace session
 
-test "an editor capture follows its instance only for trusted listening, never the stored mix" {
+test "an editor capture follows its instance only for audition, never the stored mix" {
     let s = Desk { project: "" }
     s.plugin_preview.captures.insert("a.room", plugin_capture("Clap", "room", [42]))
     s.plugin_preview.captures.insert("b.room", plugin_capture("Clap", "far-room", [52]))
     s.plugin_preview.path = "b.room"
-    assert listen_options(s).plugin_state.is_empty()
-    assert take_capture(s).is_none()
-    s.trust = true
     let opts = listen_options(s)
     assert opts.plugin_state.len() == 1 && opts.plugin_state[0] == 52 && opts.plugin_path == "b.room"
     assert opts.plugin_class == "far-room"
-    assert opts.live && opts.trust && adjusted(s)
+    assert opts.live && adjusted(s)
     assert live_options(s).plugin_state.is_empty()
     let .Some(capture) = take_capture(s) else { assert false; return }
     assert capture.path == "b.room" && capture.class_id == "far-room" && capture.digest == digest([52u8])

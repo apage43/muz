@@ -65,7 +65,6 @@ priv fn checked_take(p: Project, path: str) -> (Receipt, Audio) needs { std.sys.
         a
     } else {
         let staged = resolve(p, receipt.change)?
-        authorize_review(mut staged, p.trust)
         let a = render(staged, receipt.section)?
         let r = evidence(staged, a, receipt.section, p.revision, receipt.change)
         if !matches_review(move r, receipt) { fail conflict("staged receipt mismatch: $path") }
@@ -239,10 +238,7 @@ priv fn create_request(mut p: Project, req: Request) -> Reply
         section: move anchor.section, part_id: move anchor.part_id, span: move anchor.span, attached_changes: move anchor.attached_changes,
         blind: req.blind, prompt: req.prompt.clone(), candidates: request_options(req)?, unverified: req.unverified }
     if req.blind && r.candidates.len() == 2 && r.candidates[0].audio_path.is_some() && r.candidates[1].audio_path.is_some() {
-        if !req.unverified {
-            prepare_audio(mut p, sound.Options {})?
-            authorize_review(mut p, req.trust)
-        }
+        if !req.unverified { prepare_audio(mut p, sound.Options {})? }
         return invitation(p, move r)?
     }
     r.ulid = digest(std.json.encode(r))

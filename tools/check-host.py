@@ -233,7 +233,7 @@ def editor(binary, plugin):
 def cli(exe, plugin, root, fault='', witness=''):
     env = {'HOME': root, 'PATH': os.defpath, 'XDG_CONFIG_HOME': root, 'XDG_CACHE_HOME': root,
            'LC_ALL': 'C.UTF-8', 'BMZ_PROBE_FAULT': fault, 'BMZ_PROBE_WITNESS': witness}
-    cmd = [exe, 'devices', 'inspect', plugin, '--trust-external', '--json', '--no-daemon']
+    cmd = [exe, 'devices', 'inspect', plugin, '--json', '--no-daemon']
     p = subprocess.run(cmd, cwd=root, env=env, capture_output=True, timeout=15)
     if fault:
         assert 0 < p.returncode < 128, (fault, p)

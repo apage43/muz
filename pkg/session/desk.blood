@@ -43,7 +43,6 @@ pub struct Desk {
     telemetry: output.Status = output.Status {}
     skipped_checkpoints: u64 = 0
     fast_seek: bool = true
-    trust: bool = false
     daemon: str = "auto"
     sink: str = ""
     midi_source: str = ""
@@ -217,7 +216,6 @@ priv fn fresh(s: Desk) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, std
     if p.revision != s.revision { fail conflict("Source changed on disk · reopen to review; draft retained") }
     if s.saved is .Some(base) && p.rig.digest != base.rig.digest { fail conflict("Audio inputs changed on disk · reopen to review") }
     try { journal.check_base(p.root, p.generation, guards(p))? } catch { e => fail conflict("${e.path}: ${e.reason}") }
-    authorize_review(mut p, s.trust)
     p
 }
 
@@ -252,7 +250,7 @@ priv fn discover(mut s: Desk, p: Project) needs { dsp.Math, std.sys.Fs, std.sys.
 priv fn shell(path: str) -> Desk needs { std.sys.Env } {
     let sink = std.sys.Env.var("BMZ_OUTPUT") ?? "pulse"
     let s = Desk { project: path.clone() }
-    let _ = configure(mut s, sink, "", false, "auto")
+    let _ = configure(mut s, sink, "", "auto")
     s
 }
 

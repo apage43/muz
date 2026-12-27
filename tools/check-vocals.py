@@ -174,7 +174,7 @@ def qualify(binary, root):
         return p
 
     def invoke(*args, **kwargs):
-        p = run('vocals', '--json', '--trust-external', *args, **kwargs)
+        p = run('vocals', '--json', *args, **kwargs)
         return json.loads(p.stdout)['tracks'][0] if not p.returncode else p
 
     def requests():
@@ -187,11 +187,11 @@ def qualify(binary, root):
     assert plain['realization'] == 'formant' and 'W0363' in plain['disclosure']
     assert 'no singer configured' in plain['disclosure'] and not calls.exists()
     configure()
-    inventory = run('check', '--inventory', '--json', '--trust-external').stdout
+    inventory = run('check', '--inventory', '--json').stdout
     assert b'quiet passage' not in inventory and b'hold1' not in inventory and bytes(root) not in inventory
     assert b'worker' in inventory and not calls.exists()
-    denied = run('vocals', '--warm', ok=False)
-    assert b'trust' in denied.stderr and not calls.exists()
+    run('check')
+    assert not calls.exists()
     path.write_text(SCORE + 'track echo = lead -> vocal.synth() -> master\n')
     assert b'--track' in invoke('--warm', ok=False).stdout and not calls.exists()
     path.write_text(SCORE)
@@ -255,20 +255,20 @@ def qualify(binary, root):
         if mode == 'interrupted':
             assert b'BMZ_SINGER_PROGRESS' in result.stderr
     configure('rejected')
-    run('render', '--trust-external', '-o', root / 'strict.wav', ok=False)
+    run('render', '-o', root / 'strict.wav', ok=False)
     assert not (root / 'strict.wav').exists()
-    recovered = run('render', '--trust-external', '--allow-vocal-fallback', '-o', root / 'fallback.wav')
+    recovered = run('render', '--allow-vocal-fallback', '-o', root / 'fallback.wav')
     assert b'W0364' in recovered.stderr and b'substituted' in recovered.stderr and (root / 'fallback.wav').is_file()
-    report = run('check', '--audio', '--json', '--trust-external', '--allow-vocal-fallback')
+    report = run('check', '--audio', '--json', '--allow-vocal-fallback')
     assert any(r['gate_id'] == 'render.vocal_fallback' and r['target'] == 'master' and r['severity'] == 'Warn'
                for r in json.loads(report.stdout))
     assert b'E0522' in invoke('--warm', ok=False).stdout
     n = len(requests())
-    run('vocals', '--warm', '--trust-external', '--allow-vocal-fallback', ok=False)
+    run('vocals', '--warm', '--allow-vocal-fallback', ok=False)
     assert len(requests()) == n
     configure('cancel')
     before = records()
-    argv = [binary, 'vocals', path, '--warm', '--trust-external', '--fresh', '--no-daemon']
+    argv = [binary, 'vocals', path, '--warm', '--fresh', '--no-daemon']
     with subprocess.Popen(argv, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as job:
         try:
             assert select.select([job.stderr], [], [], 8)[0] and b'BMZ_SINGER_PROGRESS' in job.stderr.readline()
@@ -293,7 +293,7 @@ def qualify(binary, root):
     assert sum(p.stat().st_size for p in records()) <= 950000
     assert list(root.glob('XDG_CACHE_HOME/bmz/vocals/*/formants/*.sung'))
     assert not list(root.glob('XDG_CACHE_HOME/mz/*'))
-    print('H3–5: timed phoneme synthesis, trust, identity, progress, interruptions, fallback, eviction and serialization passed')
+    print('H3–5: timed phoneme synthesis, passive checks, identity, progress, interruptions, fallback, eviction and serialization passed')
 
 
 if __name__ == '__main__':

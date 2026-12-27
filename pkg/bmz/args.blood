@@ -90,7 +90,6 @@ priv enum Args {
         @cli.Command(alias: "fresh-stems", help: "Bypass cached stem reads") fresh: bool
         fresh_vocals: bool
         @cli.Command(help: "Permit a disclosed formant substitute when a configured singer fails") allow_vocal_fallback: bool
-        @cli.Command(help: "Authorize configured plugin and singer workers for this invocation") trust_external: bool
         daemon: bool
         no_daemon: bool
         @cli.Command(help: "Include render timings") profile: bool
@@ -115,7 +114,6 @@ priv enum Args {
         @cli.Command(alias: "fresh-stems", help: "Bypass cached stem reads") fresh: bool
         fresh_vocals: bool
         allow_vocal_fallback: bool
-        trust_external: bool
         daemon: bool
         no_daemon: bool
         @cli.Command(help: "Include render timings") profile: bool
@@ -130,7 +128,6 @@ priv enum Args {
         @cli.Command(help: "Only inventory resources; never launch external processors") inventory: bool
         fresh_vocals: bool
         allow_vocal_fallback: bool
-        trust_external: bool
         daemon: bool
         no_daemon: bool
         @cli.Command(help: "Run acoustic rules on an exact render") audio: bool
@@ -150,7 +147,6 @@ priv enum Args {
         track: Option<str>
         backend: Option<str>
         fresh: bool
-        trust_external: bool
         daemon: bool
         no_daemon: bool
         json: bool
@@ -160,7 +156,6 @@ priv enum Args {
         @cli.Command(positional: true, value_name: "ID[,ID...]") change: str
         @cli.Command(default: ".") path: str
         @cli.Command(value_name: "RECEIPT") as_reviewed: str
-        trust_external: bool
         op_id: Option<str>
         expected_revision: Option<str>
         daemon: bool
@@ -189,7 +184,6 @@ priv enum Args {
         @cli.Command(positional: true) path: Option<str>
         @cli.Command(help: "Conceal candidate identities") blind: bool
         @cli.Command(help: "Allow foreign blind audio without matching receipts; never treat it as aligned") unverified: bool
-        trust_external: bool
         prompt: Option<str>
         @cli.Command(long: "candidate", value_name: "ID:LABEL[:WAV][:recommended|false]", help: "Repeat for each candidate") candidates: Vec<str>
         recommend: Option<str>
@@ -359,7 +353,6 @@ priv fn parse(words: [std.bytes.Bytes]) -> Command fails { cli.Usage } {
         match m.spec.field(hit.arg) {
             "op_id" => req.operation = hit.text.clone() ?? "",
             "expected_revision" => req.expected = hit.text.clone() ?? "",
-            "trust_external" => req.trust = true,
             "allow_vocal_fallback" => req.fallback = true,
             "fresh_vocals" => req.fresh_vocals = true,
             "daemon" | "no_daemon" => {
@@ -373,7 +366,6 @@ priv fn parse(words: [std.bytes.Bytes]) -> Command fails { cli.Usage } {
         fail cli.refuse("operation identity and expected revision require a mutation")
     }
     if req.inventory && (req.fresh_vocals || req.fallback) { fail cli.refuse("inventory never launches a worker; remove audio policy options") }
-    if req.inventory { req.trust = false }
     .Project(move req)
 }
 
