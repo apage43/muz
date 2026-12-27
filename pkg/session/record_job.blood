@@ -301,6 +301,13 @@ priv fn take_pump(mut s: Desk, mut w: TakeWork) -> bool
 
 pub fn record_pump(mut s: Desk)
         needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } fails { Error } {
+    // A transport release can arrive outside the command dispatcher. Never
+    // let its automatic job finish or start playback behind the next owner.
+    if s.recorder.busy && s.recorder.mode == .Auto && !s.recorder.request.play {
+        record_close(mut s)
+        s.recorder.notice = "Playback cancelled"
+        return
+    }
     let live = s.playing && s.history_playing.is_empty() && !s.comparing && s.recorder.mode != .Bounce
     if !live || s.missing != s.recorder.missing {
         take_gaps(mut s.recorder, s.missing, live, if live { std.sys.Clock.now() } else { 0 })

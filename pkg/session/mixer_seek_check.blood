@@ -14,6 +14,7 @@ priv struct SeekStats {
     intro_blocks: u64 = 0, loop_blocks: u64 = 0, streamed_blocks: u64 = 0
     cancelled: bool = false, stopped: bool = false
     finished: bool = false, emitted_frames: u64 = 0, reference: str = "loop_chase"
+    outcome: str = "live", render_ratio: f64 = 0.0, decision_ns: u64 = 0, bounce_seconds: u64 = 0
 }
 
 // Empty vectors allocate nothing in the normal UI. Only the probe stores
@@ -22,6 +23,7 @@ priv struct SeekProbe {
     active: bool = false, began: u64 = 0, cue: u64 = 0
     setup_ns: u64 = 0, repeat_setup_ns: u64 = 0, first_page_ns: u64 = 0, prepared_ns: u64 = 0
     ready_pages: u64 = 0, required_pages: u64 = 0, prepared_frames: u64 = 0
+    bounce_seconds: u64 = 0
     intro_blocks: u64 = 0, streamed_blocks: u64 = 0, work: u64 = 0, emitted: u64 = 0, chase: u64 = 0
     node_ns: u64 = 0, overruns: u64 = 0, node_overruns: u64 = 0, total_ns: u64 = 0
     times: Vec<EngineBlock> = [], samples: Vec<f32> = []
@@ -62,6 +64,8 @@ priv fn seek_profile(mut probe: SeekProbe, mut q: SeekStats, mut r: EngineReport
     q.required_pages = probe.required_pages
     q.prepared_frames = probe.prepared_frames
     q.rendered_frames = probe.work
+    q.render_ratio = probe.total_ns.to_f64() * RATE.to_f64() / (probe.work.to_f64() * 1_000_000_000.0)
+    q.bounce_seconds = probe.bounce_seconds
     q.emitted_frames = probe.emitted
     q.chase_frames = probe.chase
     q.latency_frames = probe.work - probe.emitted - probe.chase
@@ -200,6 +204,8 @@ priv fn check_seek(mut s: Desk, move p: Project, mut r: EngineReport, launched: 
     if !s.playable { fail engine_problem(s.status) }
     s.saved = .Some(move p)
     s.sink = "null"
+    // This probe specifically stresses the live loop producer, not Auto.
+    s.recorder.mode = .Live
     defer stop(mut s)
     let q = seek_window(s)?
     let span = EngineLoop { start: 0, offset: q.cue - q.start, frames: q.end - q.start }

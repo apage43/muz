@@ -83,6 +83,12 @@ priv fn engine_wait(mut player: output.Player, r: EngineReport, until: u64) -> o
 }
 
 priv fn engine_summary(r: EngineReport) -> Reply {
+    if r.seek is .Some(q) && q.outcome != "live" {
+        let reason = if q.outcome == "auto_bounce" { "Auto needs a recording (estimated ${q.bounce_seconds}s)" }
+            else { "still preparing after the probe window" }
+        let text = "desk check-engine: $reason · DSP ${std.text.fmt_f64_fixed(q.render_ratio, 2)}× real-time budget · no playback or PCM comparison"
+        return Reply { text, json: std.json.encode(r), exit: 4 }
+    }
     let text = "desk check-engine ok: piece=`${r.piece}` profile=${r.profile} frames=${r.frames} rate=${r.rate} period=${r.period} periods=${r.periods} paced_frames=${r.paced_frames} pad_frames=${r.pad_frames} replayed_frames=${r.replayed_frames}"
     text.push("\nmaster_peak=${r.master_peak} strip_peak=${r.strip_peak} sink_peak=${r.sink_peak} noodle_peak=${r.noodle_peak} loop_wrap=${r.loop_wraps > 0} loop_wraps=${r.loop_wraps} seeks=${r.seeks} mix_changes=${r.mix_changes} paused_periods=${r.paused_periods} recovery_ns=${r.recovery_ns}")
     text.push("\nblocks=${r.blocks} mean_ns=${r.mean_ns} p50_ns=${r.p50_ns} p95_ns=${r.p95_ns} p99_ns=${r.p99_ns} max_ns=${r.max_ns} overruns=${r.overruns} blocks_with_node_sum_over_budget=${r.blocks_with_node_sum_over_budget}")
@@ -93,7 +99,7 @@ priv fn engine_summary(r: EngineReport) -> Reply {
         text.push("\nstartup_ns=${q.startup_ns} setup_ns=${q.setup_ns} repeat_setup_ns=${q.repeat_setup_ns} first_page_ns=${q.first_page_ns} prepared_ns=${q.prepared_ns} first_consumed_ns=${q.first_consumed_ns} first_signal_ns=${q.first_signal_ns}")
         text.push("\nrequired_pages=${q.required_pages} ready_pages=${q.ready_pages} rendered_frames=${q.rendered_frames} chase_frames=${q.chase_frames} starved_frames=${q.starved_frames}")
         if r.profile == "play" {
-            text.push("\nreference=${q.reference} finished=${q.finished} first_signal_frame=${q.first_signal_frame} latency_frames=${q.latency_frames} emitted_frames=${q.emitted_frames}")
+            text.push("\noutcome=${q.outcome} render_ratio=${q.render_ratio} reference=${q.reference} finished=${q.finished} first_signal_frame=${q.first_signal_frame} latency_frames=${q.latency_frames} emitted_frames=${q.emitted_frames}")
         }
     }
     for i in 0..std.num.min(20u64, r.nodes.len()) {

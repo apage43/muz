@@ -59,6 +59,21 @@ priv fn check_play(mut s: Desk, move p: Project, mut r: EngineReport, launched: 
         if !q.finished && mix_ready(s) && probe.samples.len() / 2 < lead {
             drive_mix(mut s, mut probe)?
             q.pumps += 1
+            // A slow graph can need minutes of lead. Report an unplayed
+            // window, never a zero-dropout pass, and cancel via Desk's own
+            // transport before starting an offline job or creating a take.
+            if !s.requested && (auto_preparing(s) || probe.emitted >= lead) {
+                q.outcome = if auto_preparing(s) { "auto_bounce" } else { "preparing" }
+                q.reference = "none"
+                q.decision_ns = std.perf.now_ns() - probe.began
+                decide(mut s, .Play)?
+                q.cancelled = !updating(s) && !s.recorder.busy && !s.requested
+                q.stopped = !s.active && !output.poll(mut s.player).active
+                if !q.cancelled || !q.stopped || !probe.samples.is_empty() { fail engine_problem("unfinished playback survived cancellation") }
+                seek_profile(mut probe, mut q, mut r)?
+                r.seek = .Some(move q)
+                return
+            }
             if !s.requested { continue }
             if q.lead_frames == 0 {
                 q.lead_frames = probe.samples.len() / 2

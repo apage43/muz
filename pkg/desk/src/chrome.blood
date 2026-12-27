@@ -123,6 +123,7 @@ priv fn desk_minutes(frames: u64) -> str {
 
 priv fn output_state(live: session.Desk, updating: bool, preparing: bool, wide: bool) -> str {
     if live.worker_failed { "Offline" }
+    else if session.auto_preparing(live) { "Auto ${bounce_percent(live.recorder)}" }
     else if live.telemetry.stale { "No receipt" }
     else if live.reconciling || live.telemetry.pending || live.telemetry.blending { "Updating" }
     else if live.playing && !live.consumed_mix.is_empty() { mix_abbrev(live.consumed_mix, if wide { 28u64 } else { 17u64 }) }
@@ -150,7 +151,7 @@ priv fn transport(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math }
     let bar = conductor.bar(live.clock, "", tick)
     let beat = 1 + (tick - bar.start) / (4 * roll.PPQ / bar.den)
     let tempo = conductor.bpm(live.clock, tick).round().to_u64()
-    let pending = session.updating(live)
+    let pending = session.updating(live) || session.auto_preparing(live)
     let preparing = pending && !live.requested
     let wide = width >= 1110.0
     let looped = tl_looped(s)
@@ -171,7 +172,7 @@ priv fn transport(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math }
         v.row("clock", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 8.0, pad: ui.Insets.xy(11.0, 0.0), align: .Center, style: well }) { mut v =>
             label(mut v, "bar", "${two(bar.number)}:${two(beat)}", 19.0, PLAYHEAD, ui.FACE_MONO)
             chrome_rule(mut v, "rule")
-            let elapsed = desk_minutes(live.frame)
+            let elapsed = desk_minutes(if live.post_roll != 0 { total } else { live.frame })
             label(mut v, "elapsed", if wide { "$elapsed / ${desk_minutes(total)}" } else { elapsed }, 12.5, DIM, ui.FACE_MONO)
         }
         let section = live.sections[bar.section]
@@ -218,7 +219,7 @@ priv fn status_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
         if width >= 1180.0 && !live.revision.is_empty() && !live.unsaved {
             label(mut v, "revision", "rev ${short_id(live.revision)}", 11.5, DIM, ui.FACE_MONO)
         }
-        if width > 1070.0 && live.playable && s.page != .Record { bounce_badge(mut v, live) }
+        if width > 1070.0 && live.playable && s.page != .Record && !session.auto_preparing(live) { bounce_badge(mut v, live) }
         if live.playable { button(mut v, "choir", if width > 980.0 { "Ctrl 0   Vocals" } else { "Vocals" }, s.page == .Choir, .View(.Choir)) }
         let state = if s.disconnected { "Offline" } else if live.worker_failed { "Recovery" } else { "Health" }
         button(mut v, "health", "9   $state", s.page == .Health, .View(.Health))

@@ -120,6 +120,67 @@ test "startup covers UI gaps, another chase and sustained slower-than-real-time 
     assert seek_required(slow, []) <= 26
 }
 
+test "Auto needs sustained late DSP and an unfunded lead, not one long stall or an expensive finish" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-pace")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("pace.mz")?, "piece pace\ntempo 120bpm\nform a:12\ntail 0s\ntrack voice = note(C4) -> synth.studio() -> master\n")?
+        s.frame = 3 * RATE
+        let q = begin_seek(mut s)?
+        defer close_seek(mut q)
+        for _ in 0..2 {
+            observe_pace(mut q.pace, 256, 200_000_000)
+            for _ in 0..15 { observe_pace(mut q.pace, 256, 1_000_000) }
+        }
+        assert auto_bounce(s, q, 0) == 0
+        for _ in 0..16 { observe_pace(mut q.pace, 256, 12_000_000) }
+        assert auto_bounce(s, q, 0) == 0
+        for _ in 0..16 { observe_pace(mut q.pace, 256, 15_000_000) }
+        // The faster 2.25x window over the exact 24s, including the prefix.
+        assert auto_bounce(s, q, 0) == 54
+        assert auto_bounce(s, q, q.total - RATE) == 0
+        s.recorder.mode = .Live
+        assert auto_bounce(s, q, 0) == 0
+        s.recorder.mode = .Auto
+        s.recorder.busy = true
+        assert auto_bounce(s, q, 0) == 0
+        s.recorder.busy = false
+        q.sent = output.PAGE_FRAMES
+        assert auto_bounce(s, q, q.sent) == 0
+    }
+}
+
+test "cancelling, seeking, releasing transport or changing the mix retires automatic playback before publication" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-auto")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("auto.mz")?, "piece slow\nform a:1 b:1\ntail 0s\ntrack voice = note(C4) -> synth.studio() -> master\n")?
+        defer record_close(mut s)
+        defer stop(mut s)
+        s.silent = .Some(true)
+        for action in [Action.Play, Action.Seek(1001), Action.Stop, Action.Loop(1)] {
+            let span = take_loop(s)
+            start_take(mut s, TakeRequest { span, play: true, resume: true })
+            record_pump(mut s)?
+            assert auto_preparing(s) && !s.requested
+            decide(mut s, action)?
+            assert !s.recorder.busy && !s.active && !s.requested && !updating(s)
+            if action is .Seek(_) { assert s.frame == 1001 }
+        }
+        assert s.playback == .Loop && s.loop_start == s.sections[1].start
+        let section = take_loop(s)
+        start_take(mut s, TakeRequest { span: section, play: true, resume: true })
+        stop(mut s)
+        record_pump(mut s)?
+        assert !s.recorder.busy && !s.active
+        start_take(mut s, TakeRequest { span: section, play: true, resume: true })
+        record_pump(mut s)?
+        decide(mut s, .Mute(0))?
+        assert (try record_pump(mut s)).is_err()
+        assert !s.recorder.busy && !s.requested && !s.active && s.recorder.history.is_empty()
+    }
+}
+
 test "the displayed knob and its source follow the latest waypoint after a seek" {
     provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-seek-automation")?

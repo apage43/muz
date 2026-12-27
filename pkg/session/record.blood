@@ -88,6 +88,10 @@ priv fn record_open(mut s: Desk) needs { std.sys.Fs, std.sys.Env } {
 
 priv fn record_stop(mut s: Desk) { s.recorder.request.play = false }
 
+pub fn auto_preparing(s: Desk) -> bool {
+    s.recorder.mode == .Auto && s.recorder.busy && s.recorder.request.play
+}
+
 pub fn record_waiting(s: Desk) -> bool {
     if s.recorder.work is .Some(w) { return w.stage is .Worker }
     false
@@ -133,14 +137,23 @@ priv fn take_queue(mut s: Desk, move req: TakeRequest) needs { std.sys.Fs, patch
     if req.span.end != 0 && req.span.end <= req.span.first { fail conflict("Choose a nonempty recording loop") }
     if req.play && !s.requested { cancel_remix(mut s) }
     record_close(mut s)
+    start_take(mut s, move req)
+}
+
+// The live producer may hand off an unstarted transport, but must never
+// preempt a recording or a performance that already owns the output.
+priv fn start_take(mut s: Desk, move req: TakeRequest) {
+    assert !s.recorder.busy
     record_changed(mut s)
     s.recorder.request = move req
     s.recorder.invalidated = false
     s.recorder.busy = true
+    s.recorder.progress = 0.0
     s.recorder.retry = false
     s.recorder.dropout = false
     s.recorder.notice = if s.recorder.request.id.is_empty() { "Checking recording inputs" } else { "Checking recording identity" }
     s.recorder.work = .Some(TakeWork {})
+    if auto_preparing(s) { s.status = "Checking recording · Space to cancel" }
 }
 
 priv fn take_dismiss(mut r: Recorder) {
@@ -167,6 +180,8 @@ pub fn record_command(mut s: Desk, move cmd: RecordCommand)
         .Select(i) => { if i < s.recorder.history.len() { s.recorder.selected = i } }
         .Dismiss => take_dismiss(mut s.recorder)
         .Cancel => {
+            if auto_preparing(s) { s.status = "Playback cancelled" }
+            record_stop(mut s)
             record_close(mut s)
             s.recorder.retry = false
             s.recorder.notice = "Recording cancelled · previous takes unchanged"
@@ -182,7 +197,8 @@ pub fn record_command(mut s: Desk, move cmd: RecordCommand)
             } else {
                 s.recorder.active = ""
                 s.recorder.stale = false
-                s.recorder.notice = if mode == .Live { "Live playback" } else { "Auto · matching takes or live playback" }
+                s.recorder.notice = if mode == .Live { "Live playback" } else { "Auto · live when possible, verified recording otherwise" }
+                s.status = s.recorder.notice.clone()
                 if !s.history_playing.is_empty() {
                     let resume = s.requested
                     stop(mut s)
@@ -230,8 +246,9 @@ pub fn record_command(mut s: Desk, move cmd: RecordCommand)
 priv fn record_play(mut s: Desk) -> bool
         needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, patch.Jit, host.Worker, waves.Codec, output.Linux } fails { Error } {
     if s.comparing || s.comparison.is_some() || s.recorder.mode == .Live { return false }
+    if s.recorder.mode == .Auto && s.recorder.busy && !s.recorder.request.play { record_close(mut s) }
     if s.recorder.busy { s.recorder.request.play = true; return true }
-    if !s.recorder.active.is_empty() && (s.recorder.mode == .Bounce || !s.history_playing.is_empty()) {
+    if !s.recorder.active.is_empty() && s.recorder.mode == .Bounce {
         let .Some(i) = s.recorder.history.find_index({ row => row.id == s.recorder.active }) else { fail conflict("Active recording is no longer available") }
         let row = s.recorder.history[i]
         let req = TakeRequest { span: take_span(row), play: true, id: row.id.clone(), resume: true }
@@ -239,7 +256,12 @@ priv fn record_play(mut s: Desk) -> bool
         return true
     }
     let span = take_loop(s)
-    if s.recorder.mode == .Auto && take_match(s.recorder, span).is_none() { return false }
+    if s.recorder.mode == .Auto && take_match(s.recorder, span).is_none() {
+        // Manual history is pinned. Auto Play after an edit must instead
+        // prepare the new mix, not silently resume a stale performance.
+        if !s.history_playing.is_empty() { stop(mut s); s.recorder.active = "" }
+        return false
+    }
     take_queue(mut s, TakeRequest { span, play: true, resume: true })?
     true
 }

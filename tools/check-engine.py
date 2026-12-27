@@ -195,6 +195,7 @@ def play(root, env, period, *, end, cue=0, tail=0, silence=0):
         env = {**env, 'BMZ_SEEK_AT': str(cue)}
     r = check(root, env, 'play', period)
     q = r['seek']
+    assert q['outcome'] == 'live' and q['render_ratio'] > 0 and q['bounce_seconds'] == 0, r
     assert (q['start'], q['cue'], q['end']) == (0, cue, end), r
     assert r['seeks'] == int(cue != 0) and q['reference'] == ('live_seek' if cue else 'offline'), r
     assert q['chase_frames'] == min(cue, 4 * 48_000), r

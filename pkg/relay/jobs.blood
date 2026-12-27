@@ -3,6 +3,7 @@ namespace relay
 pub struct Task {
     code: u8 = 0, reply: str = "", error: str = "", elapsed_ms: u64 = 0, progress: u64 = 0
     priv owner: Client = Client {}, priv label: str = "", priv since: u64 = 0
+    priv last_advance_ms: u64 = 0
     priv pid: i32 = 0, priv handle: i32 = -1, priv output: i32 = -1, priv events: i32 = -1
     priv audio: i32 = -1, priv state: i32 = -1, priv samples: u64 = 0
     priv body: std.bytes.Bytes = std.bytes.Bytes.new(), priv line: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -183,7 +184,10 @@ priv fn progress_bytes(mut t: Task, data: [u8]) {
                 let value = if text.starts_with("BMZ_PROGRESS ") { std.num.parse_u64(text[13..]) ?? 101 }
                     else if text.starts_with("BMZ_SINGER_PROGRESS ") { std.num.parse_u64(text[20..]) ?? 101 }
                     else { 101u64 }
-                if value <= 100 { t.progress = value }
+                if value <= 100 && (t.label != "bounce" || value > t.progress) {
+                    t.progress = value
+                    t.last_advance_ms = t.elapsed_ms
+                }
             }
             t.line = std.bytes.Bytes.new()
         } else if t.line.len() <= 128 { t.line.push_byte(b) }
@@ -211,6 +215,10 @@ priv fn drain(mut t: Task, progress: bool) -> bool needs { Os } {
     false
 }
 
+priv fn stalled(t: Task) -> bool {
+    t.label == "bounce" && t.elapsed_ms - t.last_advance_ms > 30 * 60 * 1000
+}
+
 priv fn check(mut t: Task, wait: bool) -> bool needs { Os } {
     if t.handle < 0 { return true }
     let flags = [0u8; 2]
@@ -221,6 +229,7 @@ priv fn check(mut t: Task, wait: bool) -> bool needs { Os } {
     if t.elapsed_ms > limit(t.label) { finish(mut t, "worker.timeout: job exceeded its deadline"); return true }
     let done = drain(mut t, false)
     let events = drain(mut t, true)
+    if flags[0] == 0 && stalled(t) { finish(mut t, "worker.timeout: recording stopped making progress"); return true }
     if !t.error.is_empty() {
         let error = std.mem.take(mut t.error)
         finish(mut t, error)

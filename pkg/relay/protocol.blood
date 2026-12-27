@@ -97,7 +97,9 @@ priv fn limit(label: str) -> u64 {
     match label {
         "scan" => 30000,
         "edit" | "format" => 120000,
-        // Two complete five-minute stereo renders instead of a single bounce.
+        // A full physical ensemble can need much more than six seconds
+        // per second of audio. The client also enforces a no-progress limit.
+        "bounce" => 2 * 60 * 60 * 1000,
         "compare" => 3600000,
         _ => 1800000
     }

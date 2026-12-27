@@ -70,7 +70,7 @@ pub struct Desk {
     selected: u64 = 0
     section: u64 = 0
     frame: u64 = 0
-    priv post_roll: u64 = 0
+    post_roll: u64 = 0
     loop_start: u64 = 0
     loop_end: u64 = 0
     playback: output.Playback = .Once
@@ -438,7 +438,8 @@ priv fn set_range(mut s: Desk, start: u64, end: u64, frame: u64, mode: output.Pl
     if end <= start || end > s.sections[s.sections.len() - 1].end || frame < start || frame >= end {
         fail conflict("Select a nonempty loop inside the form")
     }
-    let resume = (s.requested || updating(s)) && s.history_playing.is_empty()
+    let resume = (s.requested || updating(s)) && (s.history_playing.is_empty() ||
+        (s.recorder.mode == .Auto && !s.recorder.stale))
     if !s.history_playing.is_empty() || mode != s.playback || start != s.loop_start || end != s.loop_end { s.recorder.active = "" }
     if s.requested || !s.history_playing.is_empty() { stop(mut s) }
     else { cancel_remix(mut s) }
@@ -451,7 +452,12 @@ priv fn set_range(mut s: Desk, start: u64, end: u64, frame: u64, mode: output.Pl
     s.trace = ""
     let range = if mode == .Loop { "Loop" } else { "Whole piece" }
     s.status = "$range · ${std.text.fmt_f64_fixed((end - start).to_f64() / RATE.to_f64(), 2)} s"
-    if resume { play_saved(mut s)? }
+    if resume {
+        let span = take_loop(s)
+        if s.recorder.mode == .Auto && !s.recorder.busy && take_match(s.recorder, span).is_some() {
+            start_take(mut s, TakeRequest { span, play: true, resume: true })
+        } else { play_saved(mut s)? }
+    }
 }
 
 priv fn decide(mut s: Desk, action: Action)
@@ -462,6 +468,11 @@ priv fn decide(mut s: Desk, action: Action)
         return
     }
     if action is .Stop | .Play | .Audition(_) | .Revert | .Seek(_) | .Restart | .Unloop | .Loop(_) | .Range { .. } { cancel_comparison(mut s) }
+    if auto_preparing(s) && (action is .Play | .Stop | .Seek(_) | .Loop(_) | .Unloop | .Range { .. } |
+            .Compare | .Restart | .Audition(_) | .Revert | .Stage | .StageLinked | .Apply) {
+        record_command(mut s, .Cancel)?
+        if action is .Play { return }
+    }
     if action is .Stop { stop(mut s); s.status = "Stopped"; return }
     if !s.playable { return }
     if action is .Play && !s.requested && updating(s) {

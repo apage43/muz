@@ -15,6 +15,19 @@ test "progress survives pipe boundaries without accepting truncated or out-of-ra
     assert task.progress == 83
 }
 
+test "a slow progressing bounce may exceed half an hour but repeated progress cannot keep a stalled job alive" {
+    let minute = 60_000u64
+    let t = Task { label: "bounce", elapsed_ms: 22 * minute }
+    progress_bytes(mut t, b"BMZ_PROGRESS 44\n")
+    t.elapsed_ms = 39 * minute
+    assert !stalled(t) && t.elapsed_ms < limit(t.label)
+    progress_bytes(mut t, b"BMZ_PROGRESS 44\nBMZ_PROGRESS 13\nBMZ_PROGRESS 44\n")
+    t.elapsed_ms = 53 * minute
+    assert stalled(t) && t.progress == 44
+    progress_bytes(mut t, b"BMZ_PROGRESS 45\n")
+    assert !stalled(t)
+}
+
 test "an ambient descriptor cannot authorize audio or consume a staged host snapshot" {
     provide { Os } {
         let task = idle()
