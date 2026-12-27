@@ -78,3 +78,78 @@ bus room = -> master
         assert wet[128] > 0.0
     }
 }
+
+test "live mute and solo keep a held voice and its meter aligned across a frozen branch" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
+        let m = input_score(r#"form a:1
+tail 0s
+patch ringing() { out stereo(0, osc.sine(note.freq) * 0.25) }
+track left = note(E4, 4beats) -> ringing() -> stem @ 0dB
+track right = note(C4, 4beats) -> ringing() -> master @ 0dB
+bus stem = -> master
+"#)?
+        let rig = prepare(mut m, "warm")?
+        let opts = Options { live: true, rate: 8000, block: 37, end: 185, meters: ["right", "left", "stem"] }
+        load(mut m, mut rig, ".", "warm", opts)?
+        let pcm = Vec.filled<f32>(400, 0.0)
+        for i in 0..200u64 { pcm[2 * i] = 0.125 }
+        let cuts = [Cut { id: "stem", digest: "stem", latency: 5, pcm: move pcm }]
+        let reference = prepare_playback(m, rig, opts, cuts, Setup {})?
+        defer close(mut reference)
+        let e = prepare_playback(m, rig, opts, cuts, Setup {})?
+        defer close(mut e)
+        assert step(m, rig, mut reference, cuts)? == 0 && step(m, rig, mut e, cuts)? == 0
+        for turn in 0..5u64 {
+            if turn == 1 { assert reselect(m, rig, mut e, cuts, Options { muted: ["stem"] })? }
+            if turn == 2 { assert reselect(m, rig, mut e, cuts, Options { only: ["stem"], muted: ["stem"] })? }
+            if turn == 3 { assert reselect(m, rig, mut e, cuts, Options { only: ["right"] })? }
+            if turn == 4 { assert reselect(m, rig, mut e, cuts, Options {})? }
+            assert step(m, rig, mut reference, cuts)? == 37 && step(m, rig, mut e, cuts)? == 37
+            assert e.at == reference.at && e.latency == 5
+            assert !e.signals[2].pcm.any({ x => x != 0.0 })
+            assert reference.signals[1].pcm.any({ x => x.abs() > 0.01 })
+            for i in 0..37u64 {
+                let left = if turn == 1 || turn == 3 { 0.0f32 } else { 0.125f32 }
+                let right = if turn == 2 { 0.0f32 } else { reference.signals[0].pcm[2 * i + 1] }
+                assert e.signals[0].pcm[2 * i] == left && e.signals[3].pcm[2 * i] == left
+                assert e.signals[0].pcm[2 * i + 1] == right && e.signals[1].pcm[2 * i + 1] == right
+            }
+        }
+    }
+}
+
+test "live return solo gates independent sends and rejects a missing dry link without changing the mix" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, host.Worker, std.tasks.PoolTasks } {
+        let m = input_score(r#"form a:1
+tail 0s
+patch steady() { out stereo(0.25, 0.25) }
+track dry = note(C4, 4beats) -> steady() -> master @ 0dB, sends = {room: {gain: 0dB, pre: true}, other: 0dB}
+bus room = -> master
+bus other = -> master
+"#)?
+        let rig = prepare(mut m, "returns")?
+        let opts = Options { live: true, block: 32, end: 256 }
+        load(mut m, mut rig, ".", "returns", opts)?
+        let e = prepare_playback(m, rig, opts, [], Setup {})?
+        defer close(mut e)
+        assert step(m, rig, mut e, [])? == 32 && e.signals[0].pcm[0] == 0.75
+        assert reselect(m, rig, mut e, [], Options { muted: ["dry"] })?
+        assert step(m, rig, mut e, [])? == 32 && e.signals[0].pcm[0] == 0.25
+        assert reselect(m, rig, mut e, [], Options { only: ["other"], muted: ["dry"] })?
+        assert step(m, rig, mut e, [])? == 32 && e.signals[0].pcm[0] == 0.0
+        assert reselect(m, rig, mut e, [], Options { only: ["room"] })?
+        assert step(m, rig, mut e, [])? == 32 && e.signals[0].pcm[0] == 0.25
+        assert reselect(m, rig, mut e, [], Options {})?
+        assert step(m, rig, mut e, [])? == 32 && e.signals[0].pcm[0] == 0.75
+
+        // All four channels exist, but neither return needs dry -> master.
+        opts.only = ["room", "other"]
+        let pruned = prepare_playback(m, rig, opts, [], Setup {})?
+        defer close(mut pruned)
+        assert step(m, rig, mut pruned, [])? == 32 && pruned.signals[0].pcm[0] == 0.5
+        assert reselect(m, rig, mut pruned, [], Options { muted: ["room", "other"] })? == false
+        assert step(m, rig, mut pruned, [])? == 32 && pruned.signals[0].pcm[0] == 0.5
+        assert reselect(m, rig, mut pruned, [], Options { only: ["room"] })?
+        assert step(m, rig, mut pruned, [])? == 32 && pruned.signals[0].pcm[0] == 0.25
+    }
+}

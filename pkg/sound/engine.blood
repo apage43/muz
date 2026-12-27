@@ -4,6 +4,8 @@ namespace sound
 priv enum Tap { Input, Insert, Output }
 
 priv struct Link {
+    edge: u64
+    closed: bool = false
     source: u64
     tap: Tap
     lag: Delay = Delay {}
@@ -28,7 +30,7 @@ priv struct Channel {
     problem: Option<roll.Error> = .None
 }
 
-priv struct Reader { source: u64, lag: Delay = Delay {}, active: bool }
+priv struct Reader { source: u64, lag: Delay = Delay {}, active: bool, masked: bool = false }
 
 priv const TAIL_PEAK: f32 = 0.000031622777 // -90 dBFS
 
@@ -136,7 +138,7 @@ priv fn wire_channel(mut c: Channel, m: score.Score, p: Plan, opts: Options, inp
         let edge = m.routing.edges[feed.edge]
         let tap = tap_of(edge)
         let gain = edge_gain(m, opts, edge)
-        c.feeds.push(Link { source: feed.source, tap, gain: move gain })
+        c.feeds.push(Link { edge: feed.edge, source: feed.source, tap, gain: move gain })
     }
     for index in r.chain {
         if setup_cancelled(meter) { return }
@@ -317,6 +319,8 @@ priv fn sum_inputs(mut dest: Planes, mut feeds: [Link], buses: [Bus], clock: con
                    rate: u64, n: u64, elapsed: u64) needs { dsp.Math } {
     for i in 0..n { dest.left[i] = 0.0; dest.right[i] = 0.0 }
     for input in mut feeds {
+        // Gate after alignment so reopening a send never plays stale audio.
+        if input.closed && input.lag.ring.is_empty() && !input.gain.moving { continue }
         let src = signal(buses[input.source], input.tap)
         let lead = input.offset.saturating_sub(elapsed)
         let base = input.gain.base
@@ -326,8 +330,10 @@ priv fn sum_inputs(mut dest: Planes, mut feeds: [Link], buses: [Bus], clock: con
             } else { base }
             let sample = Pair { l: src.left[i] * level, r: src.right[i] * level }
             let step = aligned(mut input.lag, sample)
-            dest.left[i] += step.l
-            dest.right[i] += step.r
+            if !input.closed {
+                dest.left[i] += step.l
+                dest.right[i] += step.r
+            }
         }
     }
 }
@@ -415,6 +421,7 @@ pub fn step(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut]) -> u64
                 let bus = e.buses[e.readers[j].source]
                 let src = if e.pre { bus.insert } else { bus.output }
                 x = aligned(mut e.readers[j].lag, Pair { l: src.left[i], r: src.right[i] })
+                if e.readers[j].masked { x = Pair {} }
             }
             if emit && j < e.signals.len() { e.signals[j].pcm.push(x.l); e.signals[j].pcm.push(x.r) }
             if listening && j == e.tail_reader { quiet = x.l.abs() < TAIL_PEAK && x.r.abs() < TAIL_PEAK }

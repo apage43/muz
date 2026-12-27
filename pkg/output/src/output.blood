@@ -91,7 +91,7 @@ pub shareable extern service Linux {
 }
 
 // Private ABI. Bump on any change to the wire layout or audio contract.
-priv const WIRE: u64 = 0x424d5a000000000c
+priv const WIRE: u64 = 0x424d5a000000000d
 priv const AUDIBLE: u64 = 0
 priv const SILENT: u64 = 1
 priv const SWAP: u64 = 2
@@ -107,6 +107,7 @@ priv const MORE: u64 = 13
 priv const PLAY_ONCE: u64 = 14
 priv const SEEK_ONCE: u64 = 15
 priv const MONITOR_LINK: u64 = 16
+priv const REPLACE_SEEK: u64 = 17
 pub const PAGE_FRAMES: u64 = 24000
 // The clocked full-song driver queues consecutive 10 ms packets, not
 // competing live edits. Bound that lead separately from interactive changes.
@@ -177,21 +178,25 @@ priv fn disconnect(mut p: Player, code: u64) -> bool needs { Linux } {
     false
 }
 
-priv fn enqueue(mut p: Player, samples: [f32], mode: u64, offset: u64) -> bool needs { Linux } {
+priv fn send_transport(mut p: Player, samples: [f32], command: [u64]) -> bool needs { Linux } {
     // Bound the number of outstanding sealed PCM files, even if the worker
     // stops reading mid-edit. Never play stale audio after a failed switch.
     let limit = if p.device.quantum != 0 { PACED_PACKETS } else { 4u64 }
     if pending_count(p) >= limit { return disconnect(mut p, STALLED) }
-    let next = p.requested + 1
-    let command = packet(next, offset, mode)
-    if next == 1 && !select_device(p.device, mut command, p.silent) { return disconnect(mut p, CONFIG) }
-    if mode == SEEK || mode == SEEK_ONCE { command[4] = p.frames }
     if Linux.submit(p.channel, samples, command) != 0 { return disconnect(mut p, SUBMIT) }
-    p.requested = next
+    p.requested += 1
     p.state.pending = true
     p.state.finished = false
     p.state.heard = false
     true
+}
+
+priv fn enqueue(mut p: Player, samples: [f32], mode: u64, offset: u64) -> bool needs { Linux } {
+    let next = p.requested + 1
+    let command = packet(next, offset, mode)
+    if next == 1 && !select_device(p.device, mut command, p.silent) { return disconnect(mut p, CONFIG) }
+    if mode == SEEK || mode == SEEK_ONCE { command[4] = p.frames }
+    send_transport(mut p, samples, command)
 }
 
 priv fn launch(mut p: Player, samples: [f32], offset: u64, silent: bool) -> bool needs { Linux } {
@@ -238,7 +243,7 @@ pub fn play(mut p: Player, samples: [f32], offset: u64, silent: bool, mode: Play
 // paused, then install one transport generation for the entire page stream.
 pub fn seek(mut p: Player, samples: [f32], offset: u64, frames: u64, silent: bool, mode: Playback) -> bool needs { Linux } {
     if poll(mut p).failed { return false }
-    if offset >= frames || frames > stream_limit(mode) || samples.len() != 2 * std.num.min(PAGE_FRAMES, span(offset, frames, mode)) {
+    if samples.is_empty() || samples.len() != 2 * first_page(offset, frames, mode) {
         return disconnect(mut p, BAD_LOOP)
     }
     if !p.state.active && !launch(mut p, [], 0, silent) { return false }
@@ -247,6 +252,25 @@ pub fn seek(mut p: Player, samples: [f32], offset: u64, frames: u64, silent: boo
     p.mode = mode
     p.state.paused = false
     enqueue(mut p, samples, if mode == .Loop { SEEK } else { SEEK_ONCE }, offset)
+}
+
+/// Change a running mix without seeking the transport. The first page starts
+/// at offset; feed subsequent pages in that backing's coordinates, as for seek.
+pub fn replace_seek(mut p: Player, samples: [f32], offset: u64, frames: u64, glide: bool) -> bool needs { Linux } {
+    if poll(mut p).failed || !p.state.active || p.state.paused || p.frames == 0 { return false }
+    if (p.mode == .Loop && frames != p.frames) || samples.is_empty() ||
+            samples.len() != 2 * first_page(offset, frames, p.mode) { return disconnect(mut p, BAD_LOOP) }
+    let command = packet(p.requested + 1, offset, REPLACE_SEEK)
+    command[4] = frames
+    command[5] = flag(glide)
+    // The worker can cross a whole short loop while a request is in flight.
+    // A pending transport has no confirmed cursor in its own coordinates yet.
+    if p.mode == .Loop && offset != 0 {
+        command[6] = if p.state.pending { std.u64.MAX } else if p.state.frame < offset { 0u64 }
+            else { p.state.consumed + (frames - p.state.frame) }
+    }
+    p.frames = frames
+    send_transport(mut p, samples, command)
 }
 
 // Later pages are not new auditions or seeks. Like key messages, they
@@ -347,7 +371,7 @@ priv fn acknowledge(mut p: Player, receipt: [u64]) -> u64 {
     if (!measured && (dropped != 0 || receipt[14] != 0)) || dropped < (p.state.sink_missing ?? 0) { return PROTOCOL }
     if installed < p.installed || installed > p.requested || installed == 0 ||
         consumed < p.sink_frames ||
-        receipt[6] < p.state.consumed || receipt[6] > consumed || receipt[8] > 1 ||
+        receipt[6] < p.state.consumed || receipt[6] > consumed || receipt[8] > 2 ||
         receipt[9] > 0x7f7fffff || receipt[10] > 0x7f7fffff ||
         receipt[11] == 0 || receipt[12] == 0 || receipt[13] < p.state.periods ||
         receipt[14] < p.state.underruns || receipt[15] > receipt[16] ||
@@ -356,9 +380,9 @@ priv fn acknowledge(mut p: Player, receipt: [u64]) -> u64 {
     p.installed = installed
     p.state.pending = installed < p.requested || consumed <= first
     p.state.playing = receipt[8] == 1
-    // A pause or a starved page can also report !playing, but neither
-    // moves the next frame past the final sample of this generation.
-    p.state.finished = !p.state.pending && !p.state.playing && p.frames != 0 && receipt[7] == p.frames
+    // The old song can finish while a longer replacement is in flight.
+    // Only the worker knows whether this is EOF, a pause or a page hold.
+    p.state.finished = !p.state.pending && receipt[8] == 2
     p.state.missing = receipt[4]
     p.state.starved = receipt[22]
     if consumed > 0 { p.state.frame = receipt[7]; p.state.meter_frame = receipt[23] }

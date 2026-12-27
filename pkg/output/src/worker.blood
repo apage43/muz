@@ -57,16 +57,27 @@ priv fn period(mut block: [f32], cursor: u64, frames: u64, mode: Playback) -> bo
 @derive(Copy)
 priv struct Song {
     playing: bool = false
+    finished: bool = false
     mode: Playback = .Loop
     frames: u64 = 0
     cursor: u64 = 0
     elapsed: u64 = 0
-    // elapsed at installation and one-off frames before loop frame zero.
-    began: u64 = 0
+    // Only the first partial traversal comes from the chased suffix.
+    in_intro: bool = false
     intro: u64 = 0
     // A finite seek stores just the suffix, but replacements use the
     // original score coordinates and can replace it with a full mapping.
     skip: u64 = 0
+}
+
+// A shorter release may end behind the installation cursor. Neither that nor
+// a longer mix arriving after EOF may move the song clock or restart playback.
+priv fn set_end(mut song: Song, frames: u64) {
+    song.frames = frames
+    if song.mode == .Once && song.cursor >= frames {
+        song.playing = false
+        song.finished = true
+    }
 }
 
 priv fn advance(mut song: Song, count: u64) {
@@ -76,8 +87,10 @@ priv fn advance(mut song: Song, count: u64) {
         song.elapsed += n
         song.cursor += n
         song.playing = song.cursor < song.frames
+        song.finished = !song.playing
         return
     }
+    if song.in_intro && count >= song.frames - song.cursor { song.in_intro = false }
     song.cursor = (song.cursor + count) % song.frames
     song.elapsed += count
 }
@@ -183,7 +196,7 @@ priv fn report(t: Timeline) -> [u64; 24] {
         advance(mut m.song, last % PERIOD + 1)
     }
     [WIRE, t.installed, t.consumed, t.first, t.missing + t.starved, 0u64,
-     m.song.elapsed, m.song.cursor, if m.song.playing { 1u64 } else { 0u64 },
+     m.song.elapsed, m.song.cursor, if m.song.finished { 2u64 } else { flag(m.song.playing) },
      m.left.to_bits().to_u64(), m.right.to_bits().to_u64(), t.rate, t.period,
      t.periods, t.underruns, t.cpu_ns, t.peak_ns, flag(t.fallback),
      flag(t.midi_connected), flag(t.midi_lost), t.unsupported,
@@ -231,22 +244,35 @@ priv fn update(mut t: Timeline, mut voices: [LiveVoice], command: [u64], size: i
         if size <= 0 || value >= size.to_u64() { return false }
         t.song = Song { playing: true, frames: size.to_u64(), cursor: value, elapsed: t.song.elapsed,
             mode: if mode == PLAY_ONCE { .Once } else { .Loop } }
-    } else if mode == SEEK || mode == SEEK_ONCE {
+    } else if mode == SEEK || mode == SEEK_ONCE || mode == REPLACE_SEEK {
         if command.len() < 5 { return false }
         let frames = command[4]
-        let playback: Playback = if mode == SEEK_ONCE { .Once } else { .Loop }
-        if value >= frames || frames > stream_limit(playback) || size <= 0 ||
-                size.to_u64() != std.num.min(PAGE_FRAMES, span(value, frames, playback)) { return false }
-        t.song = Song { playing: true, frames, cursor: value, elapsed: t.song.elapsed, began: t.song.elapsed, mode: playback,
-            intro: if playback == .Loop && value != 0 { frames - value } else { 0u64 },
-            skip: if playback == .Once { value } else { 0u64 } }
+        let replace = mode == REPLACE_SEEK
+        let playback: Playback = if replace { t.song.mode } else if mode == SEEK_ONCE { .Once } else { .Loop }
+        if size <= 0 || size.to_u64() != first_page(value, frames, playback) { return false }
+        if replace {
+            if command.len() < 7 || command[5] > 1 || (!t.song.playing && !t.song.finished) ||
+                    (playback == .Loop && frames != t.song.frames) ||
+                    (playback == .Once && (value > t.song.cursor || command[6] != 0)) { return false }
+        } else {
+            t.song = Song { playing: true, cursor: value, elapsed: t.song.elapsed, mode: playback }
+        }
+        set_end(mut t.song, frames)
+        t.song.skip = if playback == .Once { value } else { 0u64 }
+        t.song.intro = if playback == .Loop && value != 0 { frames - value } else { 0u64 }
+        t.song.in_intro = t.song.intro != 0 && t.song.cursor >= value && (!replace || t.song.elapsed < command[6])
     } else if mode == SWAP {
         if size <= 0 || t.song.frames == 0 || (t.song.mode == .Loop && size.to_u64() != t.song.frames) || value > 1 { return false }
+        t.song.intro = 0; t.song.in_intro = false; t.song.skip = 0
+        t.song.cursor = std.num.min(t.song.cursor, size.to_u64())
+        set_end(mut t.song, size.to_u64())
     } else { return false }
     t.installed = command[1]
     t.first = t.queued
     t.signal_at = 0
-    t.glide_end = if mode == SWAP && value == 1 && t.song.playing { t.queued + 2 * PERIOD } else { 0 }
+    let glide = (mode == SWAP && value == 1) || (mode == REPLACE_SEEK && command[5] == 1 &&
+        covers(t.song, size.to_u64(), 2 * PERIOD) && (t.song.mode == .Loop || t.song.cursor + 2 * PERIOD <= t.song.frames))
+    t.glide_end = if glide && t.song.playing { t.queued + 2 * PERIOD } else { 0 }
     true
 }
 
@@ -266,6 +292,10 @@ priv fn glide_period(mut g: Blend, mut block: [f32]) {
         block[2 * i + 1] = (1.0 - t) * g.old[k + 1] + t * block[2 * i + 1]
     }
     g.offset += PERIOD
+}
+
+priv fn can_glide(prior: Song, pages: Pages) -> bool {
+    prior.playing && !pages.refilling && covers(prior, pages.loaded, 2 * PERIOD)
 }
 
 priv fn glide_start(mut g: Blend, prior: Song, pages: Pages, mut scratch: [f32]) -> bool needs { Worker } {
@@ -354,22 +384,16 @@ priv fn stream() -> u64 needs { Worker } {
                 }
             }
             let installed = t.installed
+            let prior = t.song
             if !update(mut t, mut voices, command, next) { return PROTOCOL }
             if installed != t.installed {
-                if command[3] == SWAP && command[2] == 1 && t.song.playing {
-                    if !glide_start(mut blend, t.song, pages, mut block) { return PROTOCOL }
-                } else { blend.offset = 2 * PERIOD }
-                if command[3] != PAUSE {
-                    pages.loaded = 0
-                    if command[3] == SWAP {
-                        // Capture the old glide before changing its address space.
-                        t.song.intro = 0; t.song.skip = 0
-                        t.song.frames = next.to_u64()
-                        if t.song.cursor >= t.song.frames { t.song.cursor = t.song.frames; t.song.playing = false }
-                    }
-                }
+                // Capture the outgoing mix before replacing any of its mappings.
+                if t.glide_end != 0 && can_glide(prior, pages) {
+                    if !glide_start(mut blend, prior, pages, mut block) { return PROTOCOL }
+                } else { blend.offset = 2 * PERIOD; t.glide_end = 0 }
+                if command[3] != PAUSE { pages.loaded = 0 }
             }
-            if command[3] == SEEK || command[3] == SEEK_ONCE {
+            if command[3] == SEEK || command[3] == SEEK_ONCE || command[3] == REPLACE_SEEK {
                 if !install_page(mut pages, next.to_u64()) { return PROTOCOL }
             } else if next > 0 || next == PIPE {
                 let id = if command[3] == KEY_STREAM { command[2] / 128 }
@@ -402,13 +426,10 @@ priv fn stream() -> u64 needs { Worker } {
         // as if it were a loop. Keep Keys and device servicing independent.
         let waiting = t.song.playing && !available(t.song, pages)
         if waiting {
-            t.starved += PERIOD
-            pages.refilling = true
             // Measure lack of producer progress, not time spent accumulating
             // the refill. Every accepted page resets this watchdog.
-            pages.waiting += PERIOD
+            hold(mut t, mut pages)
             if pages.waiting >= 5 * 48000 { return STARVED }
-            t.song.playing = false
         } else { pages.waiting = 0; pages.refilling = false }
         if t.song.playing {
             if !read_period(mut block, t.song, pages) { return PROTOCOL }

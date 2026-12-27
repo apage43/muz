@@ -104,3 +104,110 @@ test "a dry stream holds its exact position until a lead or the short final page
     pages.loaded = 217000
     assert available(t.song, pages)
 }
+
+test "a live suffix replaces the backing at installation, not at the last presented frame" {
+    let t = Timeline {}
+    let voices = [LiveVoice {}; 1]
+    let block = [0f32; 960]
+    let p = Player { requested: 2, frames: 90000 }
+    assert update(mut t, mut voices, [WIRE, 2, 8200, SEEK_ONCE, 90000], 24000)
+    assert mark(mut t, block)
+    accepted(mut t, 5000)
+    assert acknowledge(mut p, report(t)) == 0 && p.state.frame == 8440
+    assert can_glide(t.song, Pages { loaded: PAGE_FRAMES })
+    assert !update(mut t, mut voices, [WIRE, 3, 8681, REPLACE_SEEK, 90000, 1, 0], 24000)
+    assert update(mut t, mut voices, [WIRE, 3, 8440, REPLACE_SEEK, 90000, 1, 0], 24000)
+    p.requested = 3
+    let pages = Pages { loaded: PAGE_FRAMES }
+    assert !accepts_page(pages, t, [WIRE, 2, 24000, MORE], 24000)
+    assert !accepts_page(pages, t, [WIRE, 3, 32440, MORE], 24000)
+    assert accepts_page(pages, t, [WIRE, 3, 24000, MORE], 24000)
+    assert mark(mut t, block)
+    accepted(mut t, 10000)
+    assert acknowledge(mut p, report(t)) == 0 && p.state.pending
+    assert p.state.frame == 8680 && p.state.meter_frame == 480 && p.state.consumed == 480
+    assert mark(mut t, block)
+    accepted(mut t, 19979)
+    assert acknowledge(mut p, report(t)) == 0 && !p.state.pending && p.state.blending
+    assert p.state.frame == 8681 && p.state.meter_frame == 241 && p.state.consumed == 481
+    assert update(mut t, mut voices, [WIRE, 4, 0, SWAP], 90000)
+    assert t.song.cursor == 9640 && source_frame(t.song) == 9640
+}
+
+test "a live loop crosses the chased seam once even when installation misses a full traversal" {
+    let t = Timeline {}
+    let voices = [LiveVoice {}; 1]
+    assert initial(mut t, [WIRE, 1, 90, SILENT], 101)
+    assert !update(mut t, mut voices, [WIRE, 2, 85, REPLACE_SEEK, 102, 0, 11], 119)
+    assert !update(mut t, mut voices, [WIRE, 2, 85, REPLACE_SEEK, 101, 0, 11], 101)
+    assert !update(mut t, mut voices, [WIRE, 2, 85, REPLACE_SEEK, 101, 2, 11], 117)
+    assert update(mut t, mut voices, [WIRE, 2, 85, REPLACE_SEEK, 101, 1, 11], 117)
+    assert t.song.cursor == 90 && source_frame(t.song) == 5
+    advance(mut t.song, 11)
+    assert t.song.cursor == 0 && source_frame(t.song) == 16
+    assert update(mut t, mut voices, [WIRE, 3, 99, REPLACE_SEEK, 101, 0, 11], 103)
+    assert t.song.cursor == 0 && source_frame(t.song) == 2
+    advance(mut t.song, 90)
+    assert update(mut t, mut voices, [WIRE, 4, 85, REPLACE_SEEK, 101, 0, 11], 117)
+    assert t.song.elapsed == 101 && t.song.cursor == 90 && source_frame(t.song) == 106
+    advance(mut t.song, 101)
+    assert source_frame(t.song) == 106
+    assert update(mut t, mut voices, [WIRE, 5, 0, PAUSE], CONTROL)
+    assert !update(mut t, mut voices, [WIRE, 6, 85, REPLACE_SEEK, 101, 0, 0], 117)
+}
+
+test "an overtaken handoff holds its cursor and credit until the first covered period" {
+    let t = Timeline {}
+    let voices = [LiveVoice {}; 1]
+    let block = [0f32; 960]
+    let p = Player { requested: 3, frames: 180000 }
+    assert update(mut t, mut voices, [WIRE, 2, 70000, PLAY_ONCE], 150000)
+    assert mark(mut t, block)
+    accepted(mut t, 0)
+    assert update(mut t, mut voices, [WIRE, 3, 1000, REPLACE_SEEK, 180000, 1, 0], 24000)
+    let pages = Pages { loaded: PAGE_FRAMES }
+    for _ in 0..2 {
+        assert !available(t.song, pages) && !can_glide(t.song, pages)
+        hold(mut t, mut pages)
+        assert mark(mut t, block)
+        t.song.playing = true
+        accepted(mut t, 0)
+        assert acknowledge(mut p, report(t)) == 0 && p.state.pending && !p.state.blending
+        assert !p.state.playing && !p.state.finished && p.state.consumed == 480
+        assert p.state.frame == 70480 && p.state.meter_frame == 69480
+        pages.loaded += PAGE_FRAMES
+    }
+    assert available(t.song, pages)
+    assert mark(mut t, block)
+    accepted(mut t, 0)
+    assert acknowledge(mut p, report(t)) == 0 && !p.state.pending && p.state.playing
+    assert p.state.frame == 70960 && p.state.consumed == 960 && p.state.starved == 960
+    assert update(mut t, mut voices, [WIRE, 4, 47440, REPLACE_SEEK, 180000, 1, 0], 24000)
+    pages.loaded = PAGE_FRAMES
+    assert available(t.song, pages) && !can_glide(t.song, pages) && t.glide_end == 0
+}
+
+test "late pages and longer replacements cannot restart an ended or shortened performance" {
+    let t = Timeline {}
+    let voices = [LiveVoice {}; 1]
+    let block = [0f32; 960]
+    let p = Player { requested: 3, frames: 50000 }
+    assert update(mut t, mut voices, [WIRE, 2, 9900, PLAY_ONCE], 10000)
+    assert mark(mut t, block)
+    accepted(mut t, 10000)
+    assert update(mut t, mut voices, [WIRE, 3, 9900, REPLACE_SEEK, 50000, 1, 0], 24000)
+    assert accepts_page(Pages { loaded: 24000 }, t, [WIRE, 3, 24000, MORE], 16100)
+    assert mark(mut t, block)
+    accepted(mut t, 0)
+    assert acknowledge(mut p, report(t)) == 0 && p.state.finished && !p.state.blending
+    assert p.state.consumed == 100 && p.state.frame == 10000 && p.state.meter_frame == 100
+    assert update(mut t, mut voices, [WIRE, 4, 9900, PLAY_ONCE], 50000)
+    assert mark(mut t, block)
+    accepted(mut t, 0)
+    assert update(mut t, mut voices, [WIRE, 5, 9900, REPLACE_SEEK, 10001, 1, 0], 101)
+    p.requested = 5; p.frames = 10001
+    assert mark(mut t, block)
+    accepted(mut t, 0)
+    assert acknowledge(mut p, report(t)) == 0 && p.state.finished && !p.state.playing
+    assert p.state.consumed == 580 && p.state.frame == 10380 && p.state.meter_frame == 101
+}

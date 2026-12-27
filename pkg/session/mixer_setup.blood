@@ -12,17 +12,32 @@ pub struct SetupRequest {
     priv opts: sound.Options, priv seek: bool, priv start: u64
 }
 
+priv struct SwitchMask { ticket: u64, opts: sound.Options }
+
 pub struct SetupResult {
     priv last: bool = true
+    priv rewire: bool = false
     priv page: Option<MixPage> = .None
     priv audio: Option<Audio> = .None
     priv error: Option<roll.Error> = .None
     priv failure: Option<Error> = .None
 }
 
+// Keep the linear lock in the window scope. Both threads borrow its slot
+// through the queue, just as they borrow the request and result channels.
+pub linear struct SetupMailbox {
+    priv switches: std.sync.Mutex<Option<SwitchMask>>
+}
+
+pub fn setup_mailbox() -> SetupMailbox {
+    SetupMailbox { switches: std.sync.Mutex.new<Option<SwitchMask>>(.None) }
+}
+
 // One result slot and at most one subsequent page being rendered. Unlike a
 // blocking send, a producer awaiting credit can also be woken by shutdown.
 pub struct SetupQueue {
+    priv gate: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    priv switches: view std.sync.Mutex<Option<SwitchMask>>
     priv meter: sound.Setup = sound.setup_meter()
     priv space: std.sync.Semaphore = std.sync.Semaphore.new(1)
     priv closing: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
@@ -33,7 +48,18 @@ pub struct SetupQueue {
     priv end: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
 }
 
-pub fn setup_queue() -> SetupQueue { SetupQueue {} }
+pub fn setup_queue(mailbox: SetupMailbox) -> SetupQueue from { mailbox } {
+    SetupQueue { switches: mailbox.switches }
+}
+
+// One absolute mask, never a queue of toggle deltas. The worker takes the
+// message between blocks and does all graph work outside the mailbox lock.
+priv fn post_switches(queue: SetupQueue, s: Desk, ticket: u64) {
+    if ticket == 0 || queue.gate.load(.Relaxed) == ticket { return }
+    let next = Option.Some(SwitchMask { ticket, opts: switch_options(s) })
+    std.sync.Mutex.with(queue.switches, { mut slot => slot = next.take() })
+    queue.gate.store(ticket, .Release)
+}
 
 priv fn publish_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, move reply: SetupResult) {
     if queue.closing.load(.Acquire) { return }
@@ -64,7 +90,9 @@ pub fn setup_shutdown(queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>) 
     std.sync.Channel.close(inbox)
 }
 
-pub fn setup_release(move outbox: std.sync.Channel<SetupResult>) needs { patch.Jit, host.Worker } {
+pub fn setup_release(move mailbox: SetupMailbox, move outbox: std.sync.Channel<SetupResult>) {
+    let SetupMailbox { switches } = move mailbox
+    let _ = std.sync.Mutex.into_inner(move switches)
     std.sync.Channel.release(move outbox)
 }
 
@@ -99,7 +127,7 @@ pub fn window_mix(mut s: Desk, queue: SetupQueue, inbox: std.sync.Channel<SetupR
         return
     }
     if busy { s.remix = .Some(move job); return }
-    let seek = !s.requested && s.fast_seek
+    let seek = s.fast_seek
     if !seek && s.cached_loop.take() is .Some(audio) && reuse_exact(s, audio) {
         audio.meters = std.mem.take(mut s.meters)
         install_mix(mut s, move audio, false, false)?
@@ -122,6 +150,8 @@ pub fn window_mix(mut s: Desk, queue: SetupQueue, inbox: std.sync.Channel<SetupR
         request.cuts = .Some(s.cuts.clone())
     }
     sound.reset_setup(queue.meter)
+    queue.gate.store(0, .Release)
+    std.sync.Mutex.with(queue.switches, { mut slot => slot = .None })
     queue.loop_base.store(0, .Relaxed)
     queue.end.store(0, .Release)
     if inbox.try_send(move request) is .Err(_) { fail conflict("Playback setup worker unavailable") }
@@ -147,6 +177,16 @@ priv fn render_progress(mut job: Remix, queue: SetupQueue) {
         else if patches { .Patches } else { .Routing }
 }
 
+// Only the suffix after this DSP boundary belongs to the new mix. A
+// backward seek across it must chase fresh audio, not replay the old mask.
+priv fn accept_switch(mut s: Desk, mut job: Remix, mut q: SeekPass, from: u64) {
+    job.gate = 0
+    q.mix = s.recorder.mix.clone()
+    q.valid_from = from
+    submitted(mut s, if s.preview { "Live mix" } else { "Live" })
+    s.switch_frame = q.cue + from - s.origin
+}
+
 // The sole in-flight ticket follows its submitted prefix through Pause,
 // Stop, Home and covered seeks. Leave its next page queued while suspended:
 // this parks the producer without losing any processor or loop state.
@@ -158,7 +198,10 @@ pub fn poll_setup(mut s: Desk, queue: SetupQueue, outbox: std.sync.Channel<Setup
     let current = s.remix is .Some(job) && (job.wiring || (job.seek is .Some(q) && q.inflight))
     if !current { sound.cancel_setup(queue.meter) }
     if s.remix.take() is .Some(job) {
-        if current { render_progress(mut job, queue) } else { job.activity = .Retiring }
+        if current {
+            render_progress(mut job, queue)
+            post_switches(queue, s, job.gate)
+        } else { job.activity = .Retiring }
         s.remix = .Some(move job)
     }
     let .Ok(reply) = outbox.try_recv() else { return }
@@ -167,17 +210,26 @@ pub fn poll_setup(mut s: Desk, queue: SetupQueue, outbox: std.sync.Channel<Setup
     if !current { return }
     let .Some(job) = s.remix.take() else { return }
     if reply.error.take() is .Some(err) {
-        if job.seek.is_some() && s.requested { stop(mut s) }
+        if s.fast_seek && s.requested { stop(mut s) }
         let .Some(p) = s.saved else { fail conflict("No score loaded") }
         fail export_error(p, err)
     }
     if reply.failure.take() is .Some(err) {
-        if job.seek.is_some() && s.requested { stop(mut s) }
+        if s.fast_seek && s.requested { stop(mut s) }
         fail move err
+    }
+    // A soloed start may have elided a route, or the producer may have
+    // finished ahead of the command. Re-chase instead of losing the edit.
+    if reply.rewire || (reply.last && job.gate != 0 && !(reply.page is .Some(p) && p.gate == job.gate)) {
+        s.remix = .Some(Remix { glide: false, ready: 0 })
+        return
     }
     if reply.page.take() is .Some(page) {
         job.wiring = false
+        let changed = job.gate != 0 && page.gate == job.gate
+        let from = page.switched_at
         let q = accept_page(mut s, job.seek.take(), move page, busy)
+        if changed { accept_switch(mut s, mut job, mut q, from) }
         deliver_page(mut s, move job, move q)?
         return
     }

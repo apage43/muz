@@ -96,6 +96,36 @@ priv fn select(r: wire.Routing, p: Plan, opts: Options, cuts: [Cut]) -> Selectio
     s
 }
 
+/// Change the listening mix between playback steps without disturbing the
+/// prepared graph. A solo at setup may have omitted channels or just edges;
+/// check both before changing any fader, feed or meter.
+pub fn reselect(m: score.Score, p: Plan, mut e: Engine, cuts: [Cut], opts: Options) -> bool fails { roll.Error } {
+    let choice = select(m.routing, p, opts, cuts)?
+    let closed = Vec.filled<bool>(m.routing.edges.len(), false)
+    let available = 0u64
+    for c in e.channels {
+        if c.cut != choice.frozen[c.route] { return false }
+        if !choice.active[c.route] { continue }
+        available += 1
+        // Keep unheard branches running intact. At selected summing nodes
+        // reopen only the exact wired edges requested, never a detector.
+        for link in c.feeds { closed[link.edge] = true }
+        for feed in choice.through[c.route] {
+            if feed.key { continue }
+            if !closed[feed.edge] { return false }
+            closed[feed.edge] = false
+        }
+    }
+    if available != choice.active.count({ active => active }) { return false }
+    for c in mut e.channels {
+        c.level.muted = muted_channel(m.routing, opts, p.routes[c.route])
+        for link in mut c.feeds { link.closed = closed[link.edge] }
+    }
+    // Keep advancing reader delay lines even when a meter is silent.
+    for reader in mut e.readers { reader.masked = !choice.active[reader.source] }
+    true
+}
+
 pub fn active_routes(r: wire.Routing, p: Plan, opts: Options) -> Vec<bool> fails { roll.Error } {
     let chosen = select(r, p, opts, [])?
     move chosen.active

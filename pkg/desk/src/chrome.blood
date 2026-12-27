@@ -136,11 +136,11 @@ priv fn desk_minutes(frames: u64) -> str {
 priv fn output_state(live: session.Desk, updating: bool, wide: bool) -> str {
     if live.worker_failed { "Offline" }
     else if live.telemetry.stale { "No receipt" }
+    else if updating { "Updating mix" }
     else if live.reconciling || live.telemetry.pending || live.telemetry.blending { "Updating" }
     else if live.playing && !live.consumed_mix.is_empty() { mix_abbrev(live.consumed_mix, if wide { 28u64 } else { 17u64 }) }
     else if live.frame == live.loop_end && live.loop_end != 0 && !live.requested { "Finished" }
     else if !live.history_playing.is_empty() { "Take ${short_id(live.history_playing)}" }
-    else if updating { "Updating mix" }
     else if live.preview { if live.requested { "Audition" } else { "Live mix" } }
     else if live.trial { "Staged" } else if live.unsaved { "New" } else { "Saved" }
 }

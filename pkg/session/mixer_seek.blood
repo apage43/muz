@@ -10,6 +10,7 @@ priv struct SeekPass {
     skip: u64 = 0
     reusing: bool = false
     mix: str
+    valid_from: u64 = 0
     began: u64
     setup_ns: u64
     planned: u64
@@ -117,7 +118,7 @@ priv fn close_seek(mut q: SeekPass) needs { patch.Jit, host.Worker } {
 priv fn suspend_live(mut s: Desk, release: bool) needs { patch.Jit, host.Worker, output.Linux } {
     let keep = s.replay.take()
     if s.remix.take() is .Some(job) {
-        if !job.replace && job.seek is .Some(q) && (q.sent != 0 || q.reusing) {
+        if job.gate == 0 && job.seek is .Some(q) && (q.sent != 0 || q.reusing) {
             keep = job.seek.take()
         }
         s.remix = .Some(move job)
@@ -131,7 +132,7 @@ priv fn replay_covers(s: Desk, q: SeekPass, at: u64) -> bool {
     // The loop intro is a separate performance from its full traversal.
     // Only the same cue can reuse both without changing the wrap point.
     if !q.once { return at == q.cue }
-    at >= q.cue && at - q.cue < q.pcm.len() / 2
+    at >= q.cue + q.valid_from && at - q.cue < q.pcm.len() / 2
 }
 
 // Price jitter and the loop seam within a bounded audition horizon. A slow
@@ -221,17 +222,20 @@ priv fn fill_seek(mut q: SeekPass, p: Project, cuts: [sound.Cut], mut meters: Ve
     q.pcm.len() >= target
 }
 
-priv fn send_seek(mut s: Desk, cue: u64, total: u64, at: u64, pcm: [f32], mut probe: SeekProbe) needs { output.Linux } fails { Error } {
+priv fn send_seek(mut s: Desk, cue: u64, total: u64, at: u64, pcm: [f32], mut probe: SeekProbe, glide: bool) needs { output.Linux } fails { Error } {
     let frames = if s.playback == .Once { cue + total - s.loop_start } else { s.loop_end - s.loop_start }
     if at == 0 {
         let .Some(silent) = s.silent else { fail conflict("No output configured · check BMZ_OUTPUT") }
+        let replace = s.requested && !s.review.active && s.origin == s.loop_start
         review_leave(mut s)
-        if !output.seek(mut s.player, pcm, cue - s.loop_start, frames, silent, s.playback) {
+        let ok = if replace { output.replace_seek(mut s.player, pcm, cue - s.loop_start, frames, glide) }
+            else { output.seek(mut s.player, pcm, cue - s.loop_start, frames, silent, s.playback) }
+        if !ok {
             refresh(mut s)
             fail conflict(s.status)
         }
         s.origin = s.loop_start
-        position_playhead(mut s, cue, false)
+        if !replace { position_playhead(mut s, cue, false) }
         s.history_playing = ""
         s.requested = true; s.active = true; s.playing = false; s.pending_pause = false
         s.trial = false; s.preview = adjusted(s); s.comparing = false
@@ -247,7 +251,7 @@ priv fn send_seek(mut s: Desk, cue: u64, total: u64, at: u64, pcm: [f32], mut pr
     if probe.active { for x in pcm { probe.samples.push(x) } }
 }
 
-priv fn pump_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe) -> bool
+priv fn pump_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe, glide: bool) -> bool
         needs { Rendering, output.Linux } fails { Error } {
     let .Some(p) = s.saved else { fail conflict("No score loaded") }
     let page = output.PAGE_FRAMES
@@ -258,15 +262,17 @@ priv fn pump_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe) -> bool
     if (!q.reusing && q.sent == 0) || q.pcm.len() / 2 < std.num.min(q.total, at + need) {
         let _ = fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)?
     }
-    drain_seek(mut s, mut q, mut probe)?
+    drain_seek(mut s, mut q, mut probe, glide)?
 }
 
-priv fn drain_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe) -> bool needs { output.Linux } fails { Error } {
+priv fn drain_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe, glide: bool) -> bool needs { output.Linux } fails { Error } {
     let page = output.PAGE_FRAMES
     let at = q.skip + q.sent
     let frames = q.pcm.len() / 2
     if q.reusing && q.sent == 0 && frames < std.num.min(q.total, at + 3 * page) { return false }
-    if q.sent == 0 && !q.reusing {
+    // A live handoff runs against a moving cursor. Submit the first complete
+    // page as soon as it exists; the worker owns the installation position.
+    if q.sent == 0 && !q.reusing && !s.requested {
         let buffered = seek_frontier(q)
         if buffered == 0 { return false }
         let now = std.perf.now_ns()
@@ -297,7 +303,7 @@ priv fn drain_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe) -> bool n
         let first = q.skip + q.sent
         let end = std.num.min(q.total, first + page)
         if end > frames { break }
-        send_seek(mut s, q.cue + q.skip, q.total - q.skip, q.sent, q.pcm[first * 2..end * 2], mut probe)?
+        send_seek(mut s, q.cue + q.skip, q.total - q.skip, q.sent, q.pcm[first * 2..end * 2], mut probe, glide)?
         if q.sent == 0 {
             s.meter_offset = q.skip
             if q.reusing { s.status = "Playing prepared audio · Space to pause" }

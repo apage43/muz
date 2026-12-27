@@ -25,13 +25,14 @@ pub fn listen_midi(mut s: Desk) needs { output.Linux } {
 // three distinct events. A blend is never credited to either comparison slot.
 priv fn submitted(mut s: Desk, label: str) {
     s.sequence += 1
+    s.switch_frame = 0
     s.submitted_mix = "${s.sequence} · $label"
     s.reconciling = true
 }
 
 priv fn confirm_output(mut s: Desk, now: output.Status) {
     if now.failed || now.stale || now.pending || now.blending || !(now.playing || now.finished) || !s.requested { return }
-    if s.reconciling {
+    if s.reconciling && (s.switch_frame == 0 || now.frame > s.switch_frame) {
         s.reconciling = false
         let silent = s.sink == "null" || s.sink == "alsa:null"
         s.consumed_mix = if silent { "Paced · ${s.submitted_mix}" } else { s.submitted_mix.clone() }

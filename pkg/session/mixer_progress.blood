@@ -30,7 +30,7 @@ priv fn startup_ms(frames: u64) -> str {
 }
 
 pub fn streaming(s: Desk) -> bool {
-    s.requested && s.remix is .Some(job) && job.seek.is_some() && !job.replace
+    s.requested && s.remix is .Some(job) && job.seek is .Some(q) && q.sent != 0 && job.gate == 0
 }
 
 // A confirmed standstill between pages is neither a pause nor a fresh

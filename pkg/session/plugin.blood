@@ -89,7 +89,7 @@ priv fn plugin_edit(mut s: Desk, path: str, move state: PluginCapture)
     s.plugin_preview.editing = .Some(move state)
     // Rebuild on the ordinary setup worker and crossfade at the consumed
     // playhead. Never stop the transport or mark this audition as a take.
-    mix_changed(mut s, true)?
+    mix_changed(mut s, .Glide)?
     if s.history_playing.is_empty() {
         s.status = if updating(s) { "Editor change · live mix requested" } else { "Editor change · Space auditions the live mix" }
     }
@@ -98,7 +98,7 @@ priv fn plugin_edit(mut s: Desk, path: str, move state: PluginCapture)
 pub fn editor_discard(mut s: Desk) needs { patch.Jit, output.Linux, host.Worker } {
     if s.plugin_preview.editing.take().is_none() { return }
     s.plugin_preview.path = std.mem.take(mut s.plugin_preview.before)
-    try { mix_changed(mut s, true)? } catch { err => s.status = err.message.clone() }
+    try { mix_changed(mut s, .Glide)? } catch { err => s.status = err.message.clone() }
 }
 
 pub fn plugin_write(mut s: Desk, index: u64, path: str) needs { std.sys.Fs } fails { Error } {

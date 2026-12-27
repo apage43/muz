@@ -226,7 +226,8 @@ priv fn run_studio(args: Args) -> u8
     let inbox = std.sync.Channel.new<Load>(0)
     let outbox = std.sync.Channel.new<Loaded>(0)
     let env = std.sys.Env.snapshot()
-    let setup = session.setup_queue()
+    let mailbox = session.setup_mailbox()
+    let setup = session.setup_queue(mailbox)
     let requests = std.sync.Channel.new<session.SetupRequest>(1)
     let results = std.sync.Channel.new<session.SetupResult>(1)
     let editor_in = std.sync.Channel.new<session.EditorRequest>(1)
@@ -254,7 +255,7 @@ priv fn run_studio(args: Args) -> u8
     std.sync.Channel.release(move editor_in)
     std.sync.Channel.release(move editor_out)
     std.sync.Channel.release(move requests)
-    session.setup_release(move results)
+    session.setup_release(move mailbox, move results)
     std.sync.Channel.release(move inbox)
     std.sync.Channel.release(move outbox)
     0

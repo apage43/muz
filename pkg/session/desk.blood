@@ -118,6 +118,7 @@ pub struct Desk {
     priv monitors: Monitors = Monitors {}
     priv meters: Vec<Vec<f32>> = []
     priv meter_offset: u64 = 0
+    priv switch_frame: u64 = 0
     priv comparison: Option<Pair> = .None
     supervised: bool = false
     priv comparing_job: Option<ComparisonJob> = .None

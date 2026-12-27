@@ -149,7 +149,7 @@ priv struct Remix {
     ready: u64
     pass: Option<Collection> = .None
     seek: Option<SeekPass> = .None
-    replace: bool = false
+    gate: u64 = 0
     started: u64 = std.perf.now_ns()
     wiring: bool = false
     render_at: u64 = 0
@@ -194,8 +194,8 @@ priv fn reuse_exact(s: Desk, audio: Audio) -> bool {
     audio.start == s.loop_start && covers && !s.fast_seek && !adjusted(s) && !s.touched && s.cuts.is_empty()
 }
 
-// A full replacement preserves the active sink's cursor and glide. A fresh
-// fast seek instead starts at the cue and feeds the rest between input polls.
+// Only exact mode waits for the entire render. Chased replacements send
+// pages from the current score position, just like an ordinary audition.
 pub fn mix_pump(mut s: Desk) needs { Rendering, output.Linux } fails { Error } {
     let probe = SeekProbe {}
     drive_mix(mut s, mut probe)?
@@ -206,12 +206,12 @@ pub fn mix_pump(mut s: Desk) needs { Rendering, output.Linux } fails { Error } {
 priv fn drive_mix(mut s: Desk, mut probe: SeekProbe) needs { Rendering, output.Linux } fails { Error } {
     if s.worker_failed || s.comparing || !s.history_playing.is_empty() { cancel_remix(mut s); return }
     let .Some(job) = s.remix.take() else { return }
-    if job.seek.is_some() || (!s.requested && s.fast_seek) {
+    if s.fast_seek {
         let q = match job.seek.take() {
             .Some(pass) => move pass
             .None => begin_seek(mut s)?
         }
-        let done = try { pump_seek(mut s, mut q, mut probe)? } catch { e => {
+        let done = try { pump_seek(mut s, mut q, mut probe, job.glide)? } catch { e => {
             close_seek(mut q)
             if s.requested { stop(mut s) }
             fail move e
@@ -256,26 +256,37 @@ priv fn finish_seek(mut s: Desk, move job: Remix, move q: SeekPass, done: bool) 
         if q.sent != 0 && q.skip + q.sent < seek_frontier(q) { job.ready = std.perf.now_ns() + 1_000_000 }
         job.seek = .Some(move q)
         s.remix = .Some(move job)
-    } else if job.replace { s.remix = .Some(Remix { glide: job.glide, ready: 0 }) }
-    else if q.mix == s.recorder.mix { s.replay = .Some(move q) }
+    } else if q.mix == s.recorder.mix { s.replay = .Some(move q) }
 }
 
-priv fn mix_changed(mut s: Desk, glide: bool) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
+@derive(Copy, Eq)
+priv enum MixChange { Switch, Glide, Rebuild }
+
+priv fn mix_changed(mut s: Desk, change: MixChange) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
     s.cached_loop = .None
     s.touched = true
     forget_comparison(mut s)
     record_changed(mut s)
+    if !s.history_playing.is_empty() && s.recorder.mode == .Auto {
+        // Auto chose a verified take, not a pinned historical audition.
+        // Its printed stereo mix cannot respond to individual strip edits.
+        s.history_playing = ""
+        s.recorder.active = ""
+        s.recorder.stale = false
+    }
     if !s.history_playing.is_empty() {
-        s.status = "Live mix changed · still hearing recording ${s.history_playing[0..10]}"
+        s.status = "Still hearing recording ${s.history_playing[0..10]} · choose Live in Record to hear mixer changes"
         return
     }
     let resume = s.requested || updating(s)
-    // Do not abandon a partially delivered backing store while the sink
-    // still owns it. Coalesce edits into one swap at the actual playhead.
-    if s.requested && s.remix.take() is .Some(job) {
-        if job.seek.is_some() {
-            job.replace = true
-            job.glide = glide
+    // In a heavy, near-real-time graph the next quantum is closer than
+    // reloading its plug-ins. Never wait out a long prepared prefix. Loops
+    // need a new traversal or the old switches would return on each wrap.
+    if change == .Switch && s.requested && s.fast_seek && s.remix.take() is .Some(job) {
+        let at = s.frame + s.post_roll
+        if job.seek is .Some(q) && q.once && q.inflight && q.sent > 0 &&
+                std.num.max(job.render_at, q.cue + q.pcm.len() / 2) <= at + 2 * output.PAGE_FRAMES {
+            job.gate = std.sync.next_unique_id()
             s.remix = .Some(move job)
             s.preview = adjusted(s)
             return
@@ -286,8 +297,8 @@ priv fn mix_changed(mut s: Desk, glide: bool) needs { patch.Jit, host.Worker, ou
     s.trial = false
     s.preview = adjusted(s)
     if resume {
-        // Coalesce high-frequency pointer moves before preparing any DSP.
-        s.remix = .Some(Remix { glide, ready: std.perf.now_ns() + 25000000 })
+        let glide = change == .Glide
+        s.remix = .Some(Remix { glide, ready: if glide { std.perf.now_ns() + 25_000_000 } else { 0u64 } })
     }
 }
 
@@ -301,7 +312,7 @@ priv fn set_dial(mut s: Desk, move path: str, value: f64, saved: f64)
     if saved != value { s.moves.push(sound.Change { path: path.clone(), value }) }
     s.moves.sort_by { a, b => std.text.cmp(a.path, b.path) }
     s.status = "$path  ·  ${std.text.fmt_f64_fixed(value, 3)}  ·  live mix"
-    mix_changed(mut s, true)?
+    mix_changed(mut s, .Glide)?
 }
 
 pub fn select_track(mut s: Desk, i: u64) {
@@ -368,7 +379,7 @@ pub fn switch_group(mut s: Desk, members: [u64], solo: bool) needs { patch.Jit, 
         if i < s.tracks.len() { s.tracks[i].mute = s.strips[i].mute; s.tracks[i].solo = s.strips[i].solo }
     }
     project_switches(mut s)?
-    mix_changed(mut s, false)?
+    mix_changed(mut s, .Switch)?
 }
 
 pub fn freeze(mut s: Desk, i: u64, redo: bool)
@@ -380,7 +391,7 @@ pub fn freeze(mut s: Desk, i: u64, redo: bool)
         stop(mut s)
         play_saved(mut s)?
     }
-    mix_changed(mut s, false)?
+    mix_changed(mut s, .Rebuild)?
 }
 
 priv fn restore_mix(mut s: Desk) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {
@@ -397,5 +408,5 @@ priv fn restore_mix(mut s: Desk) needs { patch.Jit, host.Worker, output.Linux } 
     s.plugin_preview.path = ""
     s.candidate_db = s.tracks[s.selected].db
     s.status = "Saved levels and controls · mute and solo retained"
-    mix_changed(mut s, true)?
+    mix_changed(mut s, .Glide)?
 }

@@ -5,6 +5,7 @@ namespace session
 priv struct MixPage {
     cue: u64, total: u64, planned: u64, began: u64, setup_ns: u64
     work: u64 = 0, seam: bool = false
+    gate: u64 = 0, switched_at: u64 = 0
     pcm: Vec<f32> = [], meters: Vec<Vec<f32>> = [], profiles: Vec<u64> = []
 }
 
@@ -58,6 +59,8 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
     }
     let work = 0u64
     let frames = 0u64
+    let gate = 0u64
+    let switched_at = 0u64
     loop {
         let base = frames
         let target = std.num.min(total, (base / output.PAGE_FRAMES + 1) * output.PAGE_FRAMES)
@@ -66,6 +69,16 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
         for _ in 1..e.signals.len() { page.meters.push(Vec.with_capacity<f32>(size / METER_PERIOD + 2)) }
         while frames < target {
             if sound.setup_cancelled(queue.meter) { return SetupResult {} }
+            if queue.gate.load(.Acquire) != gate {
+                let next = std.sync.Mutex.with(queue.switches, { mut slot => slot.take() })
+                if next is .Some(mask) {
+                    if !sound.reselect(graph.music, graph.rig, mut e, graph.cuts, mask.opts)? {
+                        return SetupResult { rewire: true }
+                    }
+                    gate = mask.ticket
+                    switched_at = frames + e.latency
+                }
+            }
             if e.done {
                 // The intro and complete traversal are two performances. A
                 // packet can straddle the seam, even one frame before wrap.
@@ -93,6 +106,7 @@ priv fn render_mix(queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, gra
             }
         }
         page.total = total; page.planned = planned; page.work = work; page.seam = seam
+        page.gate = gate; page.switched_at = switched_at
         for profile in e.profiles { page.profiles.push(profile.ns) }
         if frames == total { return SetupResult { page: .Some(move page) } }
         publish_mix(queue, outbox, SetupResult { last: false, page: .Some(move page) })
@@ -128,7 +142,7 @@ priv fn accept_page(mut s: Desk, move previous: Option<SeekPass>, move page: Mix
 
 priv fn deliver_page(mut s: Desk, move job: Remix, move q: SeekPass) needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
     let probe = SeekProbe {}
-    let done = try { drain_seek(mut s, mut q, mut probe)? } catch { e => {
+    let done = try { drain_seek(mut s, mut q, mut probe, job.glide)? } catch { e => {
         if s.requested { stop(mut s) }
         fail move e
     } }

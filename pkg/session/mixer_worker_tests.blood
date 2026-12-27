@@ -18,11 +18,12 @@ test "window worker preserves the off-grid loop seam, meter overlaps and exact r
             }
         }
         let expected = std.mem.take(mut s.meters)
-        let queue = setup_queue()
+        let mailbox = setup_mailbox()
+        let queue = setup_queue(mailbox)
         let requests = std.sync.Channel.new<SetupRequest>(1)
         let results = std.sync.Channel.new<SetupResult>(1)
         defer std.sync.Channel.release(move requests)
-        defer setup_release(move results)
+        defer setup_release(move mailbox, move results)
         scope(max_concurrency = 2) {
             let worker = fork { setup_worker(queue, requests, results) }
             defer std.tasks.Task.join_ok(move worker)
@@ -83,11 +84,12 @@ test "window cancellation retires queued pages without submitting them to a succ
         defer tmp.close_quiet()
         let s = untitled(tmp.join("cancel.mz")?, "piece cancel\nform a:2\ntail 0s\ntrack lead = note(C4, 8beats) -> synth.studio() -> master\n")?
         s.silent = .Some(true)
-        let queue = setup_queue()
+        let mailbox = setup_mailbox()
+        let queue = setup_queue(mailbox)
         let requests = std.sync.Channel.new<SetupRequest>(1)
         let results = std.sync.Channel.new<SetupResult>(1)
         defer std.sync.Channel.release(move requests)
-        defer setup_release(move results)
+        defer setup_release(move mailbox, move results)
         scope(max_concurrency = 2) {
             let worker = fork { setup_worker(queue, requests, results) }
             defer std.tasks.Task.join_ok(move worker)
@@ -117,5 +119,92 @@ test "window cancellation retires queued pages without submitting them to a succ
             assert s.remix is .Some(job) && job.seek is .Some(q) && q.cue == RATE + 17 && q.sent == 0
             // Join without draining: shutdown must wake a backpressured producer.
         }
+    }
+}
+
+test "a running renderer hears the latest mute and solo without replaying its old prefix" {
+    provide { std.sys.Host, Rendering, waves.Codec, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-switch")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("switch.mz")?, r#"piece switches
+form a:8
+tail 0s
+part held = note(C4, 32beats)
+track one = held -> synth.studio() -> master pan = -100%
+track two = held -> synth.studio() -> master pan = 100%
+"#)?
+        s.silent = .Some(true)
+        let mailbox = setup_mailbox()
+        let queue = setup_queue(mailbox)
+        let requests = std.sync.Channel.new<SetupRequest>(1)
+        let results = std.sync.Channel.new<SetupResult>(1)
+        defer std.sync.Channel.release(move requests)
+        defer setup_release(move mailbox, move results)
+        scope(max_concurrency = 2) {
+            let worker = fork { setup_worker(queue, requests, results) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer setup_shutdown(queue, requests)
+            let busy = false
+            play_saved(mut s)?
+            window_mix(mut s, queue, requests, mut busy)?
+            let reply = results.recv()?
+            let .Some(first) = reply.page.take() else { assert false; return }
+            let pass = accept_page(mut s, .None, move first, true)
+            pass.sent = output.PAGE_FRAMES
+            s.requested = true
+            s.frame = pass.sent
+            s.remix = .Some(Remix { glide: false, ready: 0, seek: .Some(move pass) })
+            // The credit remains held until the edit is posted. The worker
+            // may have already rendered one more page, but not the song.
+            for k in 0..4u64 {
+                let solo = k >= 2
+                switch_strip(mut s, 0, solo)?
+                let .Some(job) = s.remix.take() else { assert false; return }
+                assert job.gate != 0
+                post_switches(queue, s, job.gate)
+                loop {
+                    queue.space.release(1)
+                    let next = results.recv()?
+                    let .Some(page) = next.page.take() else { assert false; return }
+                    let gate = page.gate; let from = page.switched_at
+                    let q = accept_page(mut s, job.seek.take(), move page, !next.last)
+                    let base = q.sent
+                    q.sent = q.pcm.len() / 2
+                    s.frame = q.sent
+                    if gate != job.gate || base < from { job.seek = .Some(move q); continue }
+                    let left = 0.0f32; let right = 0.0f32
+                    for i in base..q.sent {
+                        left = left.max(q.pcm[2 * i].abs())
+                        right = right.max(q.pcm[2 * i + 1].abs())
+                    }
+                    assert (left > 0.00001) == (k != 0) && (right > 0.00001) == (k != 2)
+                    accept_switch(mut s, mut job, mut q, from)
+                    assert !replay_covers(s, q, 0) && replay_covers(s, q, base)
+                    job.seek = .Some(move q)
+                    break
+                }
+                s.remix = .Some(move job)
+            }
+            // A distant warm render must not queue a toggle seconds ahead.
+            s.frame = 0
+            switch_strip(mut s, 1, true)?
+            assert s.requested && s.remix is .Some(job) && job.seek.is_none()
+        }
+    }
+}
+
+test "Auto moves from a printed take to the live mix on a switch, but explicit Bounce stays pinned" {
+    provide { std.sys.Host, Rendering, waves.Codec, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-switch-take")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("take.mz")?, "piece test\nform a:1\ntrack lead = note(C4) -> synth.studio() -> master\n")?
+        s.history_playing = "abcdef123456"
+        s.requested = true
+        s.recorder.mode = .Bounce
+        switch_strip(mut s, 0, false)?
+        assert !s.history_playing.is_empty() && !updating(s)
+        s.recorder.mode = .Auto
+        switch_strip(mut s, 0, false)?
+        assert s.history_playing.is_empty() && window_mix_ready(s, false) && s.requested
     }
 }

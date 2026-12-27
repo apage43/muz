@@ -10,10 +10,14 @@ priv fn span(offset: u64, frames: u64, mode: Playback) -> u64 {
     if offset == 0 { frames } else { frames + (frames - offset) }
 }
 
+priv fn first_page(offset: u64, frames: u64, mode: Playback) -> u64 {
+    if offset >= frames || frames > stream_limit(mode) { return 0 }
+    std.num.min(PAGE_FRAMES, span(offset, frames, mode))
+}
+
 priv fn source_frame(song: Song) -> u64 {
-    if song.mode == .Once { return song.cursor - song.skip }
-    let elapsed = song.elapsed - song.began
-    if elapsed < song.intro { elapsed } else { song.intro + song.cursor }
+    if song.mode == .Once { return std.num.min(song.cursor, song.frames) - song.skip }
+    if song.in_intro { song.cursor - (song.frames - song.intro) } else { song.intro + song.cursor }
 }
 
 priv fn backing_frames(song: Song) -> u64 { song.intro + song.frames - song.skip }
@@ -26,13 +30,25 @@ priv struct Pages {
     refilling: bool = false
 }
 
+priv fn covers(song: Song, loaded: u64, lead: u64) -> bool {
+    loaded == 0 || loaded == backing_frames(song) || source_frame(song) + lead <= loaded
+}
+
 // Once dry, collect two seconds instead of stuttering on every half-second
 // page. A partial last page always releases the held transport immediately.
 pub const REFILL_FRAMES: u64 = 4 * PAGE_FRAMES
 
 priv fn available(song: Song, pages: Pages) -> bool {
-    let lead = if pages.refilling { REFILL_FRAMES } else { PERIOD }
-    pages.loaded == 0 || pages.loaded == backing_frames(song) || source_frame(song) + lead <= pages.loaded
+    covers(song, pages.loaded, if pages.refilling { REFILL_FRAMES } else { PERIOD })
+}
+
+// A handoff can start beyond page zero. A silent hold is not the first
+// presented frame of that generation; start as soon as one period is ready.
+priv fn hold(mut t: Timeline, mut pages: Pages) {
+    if t.first == t.queued { t.first += PERIOD } else { pages.refilling = true }
+    t.starved += PERIOD
+    pages.waiting += PERIOD
+    t.song.playing = false
 }
 
 priv fn install_page(mut pages: Pages, frames: u64) -> bool needs { Worker } {
@@ -48,7 +64,7 @@ priv fn install_page(mut pages: Pages, frames: u64) -> bool needs { Worker } {
 priv fn accepts_page(pages: Pages, t: Timeline, command: [u64], size: i64) -> bool {
     let end = backing_frames(t.song)
     command[0] == WIRE && command[1] == t.installed && command[2] == pages.loaded &&
-        t.song.playing && pages.loaded != 0 && pages.loaded < end && size > 0 &&
+        (t.song.playing || t.song.finished) && pages.loaded != 0 && pages.loaded < end && size > 0 &&
         size.to_u64() == std.num.min(PAGE_FRAMES, end - pages.loaded)
 }
 
@@ -56,7 +72,8 @@ priv fn append_page(mut pages: Pages, mut t: Timeline, command: [u64], size: i64
     let end = command[4]
     if end != 0 {
         if t.song.mode != .Once || end >= t.song.frames || end <= t.song.skip + pages.loaded { return false }
-        t.song.frames = end
+        // A held installation cursor may already be past this quiet tail.
+        set_end(mut t.song, end)
     }
     accepts_page(pages, t, command, size) && install_page(mut pages, size.to_u64())
 }
@@ -69,8 +86,9 @@ priv fn retire_pages(mut pages: Pages, song: Song) needs { Worker } {
         pages.high -= 1
     }
     if pages.loaded == 0 { return }
-    let past = if song.mode == .Once { source_frame(song) } else { std.num.min(song.intro, source_frame(song)) }
-    if pages.retired < past / PAGE_FRAMES {
+    let past = if song.finished { pages.loaded } else if song.mode == .Once { source_frame(song) }
+        else { std.num.min(song.intro, source_frame(song)) }
+    if pages.retired < std.num.min(pages.loaded, past) / PAGE_FRAMES {
         Worker.retire(TRANSPORT + 1 + pages.retired)
         pages.retired += 1
     }
