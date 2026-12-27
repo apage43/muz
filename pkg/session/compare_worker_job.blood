@@ -75,8 +75,15 @@ priv fn comparison_report(data: str, code: u8, token: str, mode: str, count: u64
     if reply.exit != 0 || report.token != token || (mode == "invite") != !report.created.is_empty() ||
             (mode is "listen" | "verify") != report.receipt.is_some() || audio != (report.frames > 0) ||
             report.frames > MAX_FRAMES || count != 4 * report.frames ||
-            (audio && (report.rms <= 0.0 || !report.rms.is_finite() || report.start.saturating_add(report.frames) - report.start != report.frames)) {
+            audio != report.levels.is_some() || (audio && (report.frames < MIN_REVIEW_FRAMES ||
+                report.start.saturating_add(report.frames) - report.start != report.frames)) {
         fail conflict("Wrong or incomplete comparison result")
+    }
+    if report.levels is .Some(v) {
+        if !v.lufs.is_finite() || !v.rms_a.is_finite() || !v.rms_b.is_finite() || !v.peak_a.is_finite() ||
+                !v.peak_b.is_finite() || v.rms_a <= 0.0 || v.rms_b <= 0.0 || v.peak_a <= 0.0 || v.peak_b <= 0.0 {
+            fail conflict("Invalid comparison levels")
+        }
     }
     report
 }
@@ -111,17 +118,18 @@ priv fn transfer_comparison(mut job: ComparisonJob) -> bool needs { relay.Os } f
 
 priv fn unpack_comparison(mut job: ComparisonJob, move report: ComparisonReport) -> ListeningPair fails { Error } {
     let input = job.input
-    let left = Audio { start: report.start, end: report.start + report.frames, rms: report.rms, peak: 0.0, pcm: std.mem.take(mut job.left) }
-    let right = Audio { start: left.start, end: left.end, rms: report.rms, peak: 0.0, pcm: std.mem.take(mut job.right) }
+    let .Some(levels) = report.levels else { fail conflict("Missing comparison levels") }
+    let left = Audio { start: report.start, end: report.start + report.frames, rms: levels.rms_a, peak: levels.peak_a, pcm: std.mem.take(mut job.left) }
+    let right = Audio { start: left.start, end: left.end, rms: levels.rms_b, peak: levels.peak_b, pcm: std.mem.take(mut job.right) }
     if input.row is .Some(row) {
         if "${report.source_a.stamp}:${report.source_b.stamp}" != input.stamp ||
                 !take_hex(report.source_a.sha256) || !take_hex(report.source_b.sha256) { fail conflict("Listening files changed · reload the pair") }
         return ListeningPair { owner: row.ulid.clone(), a: row.candidates[input.a].id.clone(), b: row.candidates[input.b].id.clone(),
-            label_a: review_label(row, input.a), label_b: review_label(row, input.b), left, right, alignment: move report.alignment, rms: report.rms,
+            label_a: review_label(row, input.a), label_b: review_label(row, input.b), left, right, alignment: move report.alignment, lufs: levels.lufs,
             source_a: move report.source_a, source_b: move report.source_b }
     }
     if report.receipt is .Some(proof) && (proof.base != input.revision || proof.change != input.change || proof.section != input.name ||
             proof.start != left.start || proof.end != left.end || proof.frames != report.frames) { fail conflict("Wrong staged passage") }
     ListeningPair { owner: input.change.clone(), a: "", b: "", label_a: "Saved", label_b: "Pending edits", staged: true,
-        left, right, alignment: move report.alignment, rms: report.rms, receipt: report.receipt.take() }
+        left, right, alignment: move report.alignment, lufs: levels.lufs, receipt: report.receipt.take() }
 }

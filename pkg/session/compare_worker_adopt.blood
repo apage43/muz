@@ -10,7 +10,7 @@ priv fn play_comparison(mut s: Desk, move pair: Pair, generation: u64)
     s.meters.clear()
     s.comparison = .Some(move pair)
     s.review_generation = generation
-    s.status = if next_trial { "B · staged · RMS matched" } else { "A · saved · RMS matched" }
+    s.status = if next_trial { "B · staged · LUFS matched" } else { "A · saved · LUFS matched" }
 }
 
 priv fn accept_listen(mut s: Desk, move audio: ListeningPair, generation: u64)
@@ -70,8 +70,8 @@ priv fn approve_comparison(mut s: Desk, mut client: relay.Client, input: Compari
 
 priv fn accept_review(mut s: Desk, move pair: ListeningPair) needs { std.sys.Random } fails { Error } {
     install_review(mut s.review, move pair)?
-    s.status = if s.review.staged { "Saved vs pending · matched · local trial only" }
-        else { "Pair ready · RMS matched · ${s.review.alignment}" }
+    s.status = if s.review.staged { "Saved vs pending · LUFS matched · local trial only" }
+        else { "Pair ready · LUFS matched · ${s.review.alignment}" }
 }
 
 @derive(Copy, Eq)

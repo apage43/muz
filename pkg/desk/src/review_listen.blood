@@ -89,13 +89,13 @@ priv fn review_deck(mut v: ui.View<Msg>, r: session.Review, width: f32) {
     let limit = if width < 960.0 { 16u64 } else { 28u64 }
     let a = review_snip(r.label_a, limit)
     let b = review_snip(r.label_b, limit)
-    let rms = std.text.fmt_f64_fixed(r.rms, 4)
+    let level = std.text.fmt_f64_fixed(r.lufs, 1)
     v.row("assignments", ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
         text_block(mut v, "a", "A   $a", 13.5, MINT, ui.FACE_SEMIBOLD)
         text_block(mut v, "b", "B   $b", 13.5, BLUE, ui.FACE_SEMIBOLD)
         label(mut v, "trial", "X   #${r.trial}", 12.5, INK, ui.FACE_MONO)
     }
-    text_block(mut v, "alignment", "${r.alignment}    ·    Matched RMS  $rms", 12.5, DIM, ui.FACE_MEDIUM)
+    text_block(mut v, "alignment", "${r.alignment}    ·    Matched to $level LUFS", 12.5, DIM, ui.FACE_MEDIUM)
     v.row("play", review_bar()) { mut v =>
         review_play_button(mut v, r, "A", r.heard_a)
         review_play_button(mut v, r, "B", r.heard_b)

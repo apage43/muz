@@ -134,3 +134,17 @@ priv fn loud_result(mut m: Loudness) -> (f64, f64) {
     let hi = m.short_term[start + (last * 95 + 50) / 100]
     (integrated, 10.0 * (hi / lo).log10())
 }
+
+/// Integrated BS.1770-4 loudness of interleaved stereo PCM. A passage
+/// without a complete block is unmeasurable; no surviving block is -inf.
+pub fn integrated_lufs(pcm: [f32], rate: u64) -> f64 {
+    if rate == 0 || pcm.len() % 2 != 0 { return std.f64.NAN }
+    let meter = weighting(rate, false)
+    for i in 0..pcm.len() / 2 {
+        let l = pcm[2 * i]
+        let r = pcm[2 * i + 1]
+        if !l.is_finite() || !r.is_finite() { return std.f64.NAN }
+        loud_sample(mut meter, l.to_f64(), r.to_f64())
+    }
+    loud_result(mut meter).0
+}

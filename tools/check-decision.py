@@ -1,10 +1,10 @@
 """Exercise the public CLI in a new process per decision, without a sound device."""
 
 import json
-from math import isclose, sqrt
+from math import isclose
 from pathlib import Path
+import runpy
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -13,6 +13,7 @@ import tempfile
 BMZ = Path(sys.argv[1]).resolve()
 EXAMPLE = Path(__file__).resolve().parents[1] / 'examples' / 'decision'
 LOOP = 'refrain#2'
+lufs = runpy.run_path(str(Path(__file__).with_name('check-review.py')))['lufs']
 
 
 def run(root, *args, error=0):
@@ -29,16 +30,6 @@ def run(root, *args, error=0):
 def stage(root, scope):
     return run(root, 'stage', '.', '--node', 'reed', '--param', 'gain_db', '--from=-12',
                '--to=-9', scope, '--summary', 'Bring out the reply')
-
-
-def rms(path):
-    # Inspect the actual anonymized deliverable, not its claimed loudness.
-    data = path.read_bytes()
-    assert data[:4] == b'RIFF' and data[8:16] == b'WAVEfmt ' and data[48:52] == b'data'
-    assert struct.unpack_from('<HHIIHH', data, 20) == (3, 2, 48000, 384000, 8, 32)
-    assert len(data) == 56 + 384000 * 8
-    pcm = memoryview(data)[56:].cast('f')
-    return sqrt(sum(x * x for x in pcm) / len(pcm))
 
 
 def decision(root):
@@ -75,12 +66,23 @@ def decision(root):
     run(root, *render, '-o', 'trial.wav', error=4)
     assert trial.read_bytes() == reviewed
 
-    invite = run(root, 'request', '.', '--blind', '--prompt', 'Which balance?',
-                 '--candidate', 'A:Original:saved.wav', '--candidate', 'B:Adjusted:trial.wav')
-    left, right = (root / path for path in invite['files'])
-    assert left.read_bytes() != right.read_bytes()
-    assert isclose(rms(left), rms(right), rel_tol=1e-7)
+    request = ('request', '.', '--blind', '--prompt', 'Which balance?',
+               '--candidate', 'A:Original:saved.wav', '--candidate', 'B:Adjusted:trial.wav')
+    invite = run(root, *request)
+    assert invite['aligned'] and invite['section'] == LOOP
+    copies = [(root / path).read_bytes() for path in invite['files']]
+    assert copies[0] != copies[1] and all(len(data) == 56 + 384000 * 8 for data in copies)
+    saved = (root / 'saved.wav').read_bytes()
+    quiet = min((saved, reviewed), key=lufs)
+    assert quiet in copies  # no makeup gain, and the source file is untouched
+    assert all(isclose(lufs(data), invite['lufs'], abs_tol=0.0001) for data in copies)
     assert 'Original' not in str(invite) and 'Adjusted' not in str(invite)
+    run(root, 'render', '.', '--section', 'refrain#1', '--receipt', '-o', 'earlier.wav')
+    run(root, *request, '--candidate', 'C:Other occurrence:earlier.wav', error=4)
+    multi = run(root, *request, '--candidate', 'C:Linked:linked.wav')
+    assert not multi['unverified'] and multi['section'] == LOOP
+    assert [c['id'] for c in multi['candidates']] == ['1', '2', '3']
+    assert 'Linked' not in str(multi) and 'linked.wav' not in str(multi)
     assert source.read_bytes() == original and patch.read_bytes() == effect
 
     apply = ('apply', change, '--as-reviewed', 'trial.wav.receipt.json')

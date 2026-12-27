@@ -13,7 +13,7 @@ pub struct Review {
     notes: Vec<NoteRecord> = [], requests: Vec<RequestRecord> = [], answers: Vec<AnswerRecord> = []
     selected: u64 = 0, choice: str = "", confirm: bool = false
     ready: bool = false, active: bool = false, staged: bool = false, side: str = ""
-    a: str = "", b: str = "", label_a: str = "", label_b: str = "", alignment: str = "", rms: f64 = 0.0
+    a: str = "", b: str = "", label_a: str = "", label_b: str = "", alignment: str = "", lufs: f64 = 0.0
     frame: u64 = 0, frames: u64 = 0, trial: u64 = 0, guess: str = "", revealed: str = ""
     heard_a: bool = false, heard_b: bool = false, heard_x: bool = false
     priv owner: str = "", priv hidden_b: bool = false, priv pcm_a: Vec<f32> = [], priv pcm_b: Vec<f32> = []
@@ -44,7 +44,7 @@ priv fn review_lost(mut s: Desk) {
 
 priv fn review_forget(mut r: Review) {
     r.active = false; r.ready = false; r.staged = false; r.hidden_b = false
-    r.a = ""; r.b = ""; r.label_a = ""; r.label_b = ""; r.alignment = ""; r.rms = 0.0
+    r.a = ""; r.b = ""; r.label_a = ""; r.label_b = ""; r.alignment = ""; r.lufs = 0.0
     r.pcm_a = []; r.pcm_b = []; r.frame = 0; r.frames = 0; r.owner = ""; r.side = ""
     r.source_a = ReviewSource {}; r.source_b = ReviewSource {}
     r.guess = ""; r.revealed = ""; r.heard_a = false; r.heard_b = false; r.heard_x = false
@@ -156,7 +156,7 @@ priv fn install_review(mut r: Review, move pair: ListeningPair) needs { std.sys.
     r.ready = true; r.staged = pair.staged; r.owner = move pair.owner
     r.side = "A"; r.a = move pair.a; r.b = move pair.b
     r.label_a = move pair.label_a; r.label_b = move pair.label_b
-    r.frame = 0; r.frames = pair.left.pcm.len() / 2; r.rms = pair.rms
+    r.frame = 0; r.frames = pair.left.pcm.len() / 2; r.lufs = pair.lufs
     r.pcm_a = move pair.left.pcm; r.pcm_b = move pair.right.pcm
     r.alignment = move pair.alignment
     r.source_a = move pair.source_a; r.source_b = move pair.source_b
@@ -193,7 +193,7 @@ priv fn review_play(mut s: Desk, side: str) needs { output.Linux, patch.Jit, hos
     for t in mut s.tracks { t.peak = 0.0 }
     for t in mut s.strips { t.peak = 0.0 }
     for d in mut s.devices { d.live_ns = 0 }
-    s.status = "Review · $side · RMS matched · ${s.review.alignment}"
+    s.status = "Review · $side · LUFS matched · ${s.review.alignment}"
 }
 
 priv fn review_resume(mut s: Desk) -> bool needs { output.Linux, patch.Jit, host.Worker } fails { Error } {

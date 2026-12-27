@@ -27,17 +27,42 @@ def run(root, *args, error=0):
     return reply
 
 
-def tone(path, hz, rate, gain, frames=None):
+def tone(path, hz, rate, gain, frames=None, *, quiet_tail=False):
     with wave.open(str(path), 'wb') as w:
         w.setparams((1, 2, rate, 0, 'NONE', ''))
-        w.writeframes(b''.join(struct.pack('<h', round(gain * math.sin(2 * math.pi * hz * i / rate)))
-                               for i in range(frames or rate // 4)))
+        def sample(i):
+            amplitude = gain / 100 if quiet_tail and i >= rate // 2 else gain
+            return round(amplitude * math.sin(2 * math.pi * hz * i / rate))
+        w.writeframes(b''.join(struct.pack('<h', sample(i)) for i in range(frames or rate)))
 
 
-def rms(data):
+def lufs(data):
+    """Measure the actual stereo deliverable using the published 48 kHz biquads."""
+    assert data[:4] == b'RIFF' and data[8:16] == b'WAVEfmt ' and data[48:52] == b'data'
+    assert struct.unpack_from('<HHIIHH', data, 20) == (3, 2, 48000, 384000, 8, 32)
     pcm = memoryview(data)[56:].cast('f')
-    assert len(pcm) == 24000 and pcm[::2] == pcm[1::2]
-    return math.sqrt(sum(x * x for x in pcm) / len(pcm))
+    assert len(pcm) % 2 == 0 and all(map(math.isfinite, pcm))
+    hop = 4800
+    energy = [0.0] * (len(pcm) // (2 * hop))
+    for channel in (pcm[::2], pcm[1::2]):
+        x1 = x2 = y1 = y2 = z1 = z2 = 0.0
+        for n in range(len(energy)):
+            total = 0.0
+            for x in channel[n * hop:(n + 1) * hop]:
+                y = (1.53512485958697 * x - 2.69169618940638 * x1 + 1.19839281085285 * x2
+                     + 1.69065929318241 * y1 - 0.73248077421585 * y2)
+                z = y - 2 * y1 + y2 + 1.99004745483398 * z1 - 0.99007225036621 * z2
+                x1, x2, y1, y2, z1, z2 = x, x1, y, y1, z, z1
+                total += z * z
+            energy[n] += total
+    # Whole 400 ms blocks, 75% overlap. Only survivors of the -70 LUFS
+    # absolute gate contribute to the mean defining the relative gate.
+    blocks = [sum(energy[i:i + 4]) / (4 * hop) for i in range(len(energy) - 3)]
+    above = [p for p in blocks if p >= 10 ** ((-70 + 0.691) / 10)]
+    assert above, 'no measurable integrated loudness'
+    threshold = sum(above) / len(above) / 10
+    gated = [p for p in above if p >= threshold]
+    return -0.691 + 10 * math.log10(sum(gated) / len(gated))
 
 
 def qualify(root):
@@ -76,13 +101,15 @@ def qualify(root):
     hidden = ('request', '--prompt', 'How is the balance?', '--blind', '--op-id', 'blind-options',
               '--candidate', '3:Private first', '--candidate', 'private-room:Private room:room.wav',
               '--candidate', '1:Private third::recommended')
+    assert '--unverified' in run(root, *hidden, error=4)['error']['message']
+    hidden = (*hidden, '--unverified')
     blind = run(root, *hidden)
     assert blind == run(root, *hidden)
     assert [c['id'] for c in blind['candidates']] == ['1', '2', '3']
     assert not any(c['recommended'] or c['audio_path'] for c in blind['candidates'])
     assert 'Private' not in str(blind) and 'private-room' not in str(blind)
     answer_blind = ('request', '--answer', blind['ulid'])
-    for invalid in ('private-room', '0', '01', '4'):
+    for invalid in ('private-room', '0', '01', '4', 'X'):
         run(root, *answer_blind, '--pick', invalid, error=2)
     # A private numeric ID is not a public ordinal. Translate once, even
     # when replaying a receipt and even if the two number spaces overlap.
@@ -93,10 +120,18 @@ def qualify(root):
     assert json.loads(record.read_text())['chosen_candidate_id'] == '3'
 
     tone(root / 'blue.wav', 400, 24000, 5000)
-    tone(root / 'wide.wav', 800, 48000, 16000)
+    # Unlike an RMS or ungated match, this must account for the shelf at
+    # 6 kHz and exclude complete blocks of the 40 LU quieter ending.
+    tone(root / 'wide.wav', 6000, 48000, 16000, quiet_tail=True)
     pair = ('request', '--blind', '--prompt', 'Pick one', '--candidate', 'private-dry:Dry original:blue.wav',
             '--candidate', 'private-wet:Wet trial:wide.wav')
-    run(root, *pair, error=4)  # no receipts; an equal duration proves nothing
+    assert '--unverified' in run(root, *pair, error=4)['error']['message']
+    tone(root / 'third.wav', 200, 48000, 8000)
+    three = (*pair, '--candidate', 'private-room:Room:third.wav')
+    assert '--unverified' in run(root, *three, error=4)['error']['message']
+    multi = run(root, *three, '--unverified')
+    assert multi['unverified'] and [c['id'] for c in multi['candidates']] == ['1', '2', '3']
+    assert not list((root / '.bmz').glob('listen-*.wav'))  # match only the selected pair
     external = (*pair, '--unverified', '--op-id', 'foreign-1')
     invite = run(root, *external)
     assert not invite['aligned'] and invite == run(root, *external)
@@ -107,15 +142,28 @@ def qualify(root):
     key = json.loads((root / '.bmz' / f'listen-{invite["request"]}.json').read_text())
     record = root / '.bmz' / f'answer-{second_pick["ulid"]}.json'
     assert json.loads(record.read_text())['chosen_candidate_id'] == key['order'][1]['name']
-    first, second = [(root / path).read_bytes() for path in invite['files']]
-    assert first != second and math.isclose(rms(first), rms(second), rel_tol=1e-6)
-    assert 0.10 < rms(first) < 0.11  # attenuate the louder clip, never boost the quieter
-    tone(root / 'wide.wav', 800, 48000, 16000, 11900)
-    run(root, *pair, '--unverified', error=4)
+    copies = [(root / path).read_bytes() for path in invite['files']]
+    assert copies[0] != copies[1]
+    for data in copies:
+        pcm = memoryview(data)[56:].cast('f')
+        assert len(pcm) == 96000 and pcm[::2] == pcm[1::2]
+        assert math.isclose(lufs(data), invite['lufs'], abs_tol=0.0001)
+    dry = next(i for i, c in enumerate(key['order']) if c['name'] == 'private-dry')
+    with wave.open(str(root / 'blue.wav'), 'rb') as w:
+        original_pcm = memoryview(w.readframes(w.getnframes())).cast('h')
+    # Every source frame survives the 2x interpolation at unity gain.
+    resampled = memoryview(copies[dry])[56:].cast('f')[::4]
+    assert all(x == y / 32768 for x, y in zip(resampled, original_pcm, strict=True))
+    tone(root / 'wide.wav', 800, 48000, 16000, 47900)
+    assert 'durations' in run(root, *pair, '--unverified', error=4)['error']['message']
     tone(root / 'wide.wav', 800, 48000, 0)
-    run(root, *pair, '--unverified', error=4)
+    assert 'silent' in run(root, *pair, '--unverified', error=4)['error']['message']
+    tone(root / 'blue.wav', 400, 24000, 5000, 9599)
+    tone(root / 'wide.wav', 800, 48000, 16000, 19198)
+    assert '400 ms' in run(root, *pair, '--unverified', error=4)['error']['message']
     rows = run(root, 'request')
-    assert [r['ulid'] for r in rows['requests']] == [question['ulid'], choice['ulid'], blind['ulid'], invite['request']]
+    assert [r['ulid'] for r in rows['requests']] == [
+        question['ulid'], choice['ulid'], blind['ulid'], multi['ulid'], invite['request']]
     assert rows['answers'] == [comment, vote, first_pick, second_pick] and source.read_bytes() == original
     assert [c['id'] for c in rows['requests'][-1]['candidates']] == ['1', '2']
     plain = subprocess.check_output([BMZ, 'request', '--no-daemon'], cwd=root, text=True, timeout=15)
@@ -127,6 +175,7 @@ def qualify(root):
     assert run(root, *pick) == second_pick
 
 
-with tempfile.TemporaryDirectory(prefix='bmz-review-') as directory:
-    qualify(Path(directory))
-print('Review passed: notes, open questions, recommendations, stable answers, replay and foreign listening copies')
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory(prefix='bmz-review-') as directory:
+        qualify(Path(directory))
+    print('Review passed: notes, stable answers, blind receipt policy, gated LUFS and foreign listening copies')

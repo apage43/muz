@@ -7,7 +7,7 @@ priv struct ListeningKey { version: u64 = 1, prompt: str, order: Vec<Candidate> 
 @derive(std.Json)
 priv struct SealedKey { version: u64 = 2, prompt: str, order: Vec<Candidate>, record: RequestRecord }
 @derive(std.Json)
-priv struct Invitation { request: str, ulid: str, prompt: str, files: Vec<str>, section: str, rms: f64, aligned: bool }
+priv struct Invitation { request: str, ulid: str, prompt: str, files: Vec<str>, section: str, lufs: f64, aligned: bool }
 
 priv fn choice_index(r: RequestRecord, id: str) -> u64 fails { Error } {
     let result: Option<u64> = .None
@@ -78,13 +78,28 @@ priv fn same_review_timeline(a: Receipt, b: Receipt) -> bool {
         a.sample_rate == b.sample_rate && a.identity.timeline_sha256 == b.identity.timeline_sha256
 }
 
+priv const MIN_REVIEW_FRAMES: u64 = 4 * RATE / 10
+
+priv fn attenuate(mut audio: Audio, delta_db: f64) fails { Error } {
+    let scale = std.f64.pow(10.0, delta_db / 20.0).to_f32()
+    if scale == 0.0 { fail conflict("loudness difference is too large to match") }
+    for sample in mut audio.pcm { sample *= scale }
+    audio.peak *= scale.to_f64()
+    audio.rms *= scale.to_f64()
+}
+
 priv fn match_level(mut a: Audio, mut b: Audio) -> f64 fails { Error } {
     if a.pcm.len() != b.pcm.len() { fail conflict("candidate durations differ after resampling") }
-    let rms = a.rms.min(b.rms)
-    if rms <= 0.0 || !rms.is_finite() { fail conflict("cannot level match a silent candidate") }
-    trim(mut a, rms)
-    trim(mut b, rms)
-    rms
+    if a.pcm.len() < 2 * MIN_REVIEW_FRAMES { fail conflict("integrated LUFS needs at least 400 ms of audio") }
+    let x = gate.integrated_lufs(a.pcm, RATE)
+    let y = gate.integrated_lufs(b.pcm, RATE)
+    if x == std.f64.NEG_INFINITY || y == std.f64.NEG_INFINITY {
+        fail conflict("cannot match integrated LUFS: a candidate is silent or below the loudness gate")
+    }
+    if !x.is_finite() || !y.is_finite() { fail conflict("cannot measure integrated LUFS for invalid audio") }
+    if x > y { attenuate(mut a, y - x)? }
+    else if y > x { attenuate(mut b, x - y)? }
+    x.min(y)
 }
 
 priv fn draw_side() -> bool needs { std.sys.Random } fails { Error } {
@@ -101,11 +116,7 @@ priv fn invitation(p: Project, move r: RequestRecord) -> Reply
     let audio: Vec<Audio> = []
     for i in 0..r.candidates.len() {
         let c = r.candidates[i]
-        let .Some(path) = c.audio_path else { fail review_error("expected two listening files") }
-        let take = if r.unverified { load_review_take(p, r, i)? } else {
-            let (proof, audio) = checked_take(p, request_path(p.root, path))?
-            ReviewTake { audio, proof: .Some(move proof) }
-        }
+        let take = load_review_take(p, r, i)?
         pair.push(Candidate { name: c.id.clone(), label: c.label.clone(), receipt: move take.proof })
         audio.push(move take.audio)
     }
@@ -113,11 +124,11 @@ priv fn invitation(p: Project, move r: RequestRecord) -> Reply
     let section_name = ""
     if pair[0].receipt is .Some(x) && pair[1].receipt is .Some(y) {
         if x.pcm_blake3 == y.pcm_blake3 { fail conflict("give two candidates with different audio") }
-        if !same_review_timeline(x, y) { fail conflict("both candidates must cover the same interval") }
+        if !same_review_timeline(x, y) { fail conflict("both receipts must cover the same interval; use --unverified for external audio") }
         section_name = x.section.clone()
     } else if audio[0].pcm == audio[1].pcm { fail conflict("give two candidates with different audio") }
     let b = audio.pop() ?? fail conflict("missing second candidate")
-    let rms = match_level(mut audio[0], mut b)?
+    let lufs = match_level(mut audio[0], mut b)?
     audio.push(move b)
     if draw_side()? { pair.swap(0, 1); audio.swap(0, 1) }
     if r.section is .Some(name) && name != section_name { fail conflict("request section differs from the listening files") }
@@ -140,9 +151,10 @@ priv fn invitation(p: Project, move r: RequestRecord) -> Reply
         edits.push(journal.Edit { path, before: .None, after: move bytes })
     }
     let aligned = !key.record.unverified
-    let invite = Invitation { request: id.clone(), ulid: id.clone(), prompt: move key.prompt, files, section: section_name, rms, aligned }
+    let invite = Invitation { request: id.clone(), ulid: id.clone(), prompt: move key.prompt, files, section: section_name, lufs, aligned }
     let alignment = if aligned { "Aligned · verified receipts" } else { "Unverified alignment · duration only" }
-    let reply = Reply { text: "${invite.prompt}\n1  ${invite.files[0]}\n2  ${invite.files[1]}\nRequest $id · $alignment", json: std.json.encode(invite) }
+    let level = std.text.fmt_f64_fixed(lufs, 1)
+    let reply = Reply { text: "${invite.prompt}\n1  ${invite.files[0]}\n2  ${invite.files[1]}\nRequest $id · $alignment · Matched to $level LUFS", json: std.json.encode(invite) }
     publish_reply(p, "request:$id", mut edits, .None, move reply)?
 }
 
@@ -229,6 +241,23 @@ priv fn hide_preference(mut r: RequestRecord) {
     }
 }
 
+// Larger sets keep their originals: only the two slots chosen later are
+// ever matched. Validate every supplied recording before publishing, keeping
+// just the first receipt as a timeline reference, not a bank of decoded PCM.
+priv fn validate_blind_set(p: Project, mut r: RequestRecord)
+        needs { std.sys.Fs, std.sys.Env, Rendering, waves.Codec } fails { Error } {
+    let first: Option<Receipt> = .None
+    for i in 0..r.candidates.len() {
+        if r.candidates[i].audio_path.is_none() { continue }
+        let take = load_review_take(p, r, i)?
+        let .Some(proof) = move take.proof else { fail conflict("blind listening requires receipts or --unverified") }
+        if first is .Some(reference) {
+            if !same_review_timeline(reference, proof) { fail conflict("all receipts must cover the same interval; use --unverified for external audio") }
+        } else { first = .Some(move proof) }
+    }
+    if first is .Some(proof) { r.section = present(proof.section) }
+}
+
 priv fn create_request(mut p: Project, req: Request) -> Reply
         needs { std.sys.Fs, std.sys.Env, std.sys.Random, journal.Os, Rendering, waves.Codec } fails { Error } {
     if req.prompt.trim().is_empty() { fail review_error("a listening request needs a prompt") }
@@ -237,10 +266,12 @@ priv fn create_request(mut p: Project, req: Request) -> Reply
     let r = RequestRecord { base_revision: move anchor.base_revision, target_file: move anchor.target_file, sequence: anchor.sequence,
         section: move anchor.section, part_id: move anchor.part_id, span: move anchor.span, attached_changes: move anchor.attached_changes,
         blind: req.blind, prompt: req.prompt.clone(), candidates: request_options(req)?, unverified: req.unverified }
+    let verified = req.blind && !req.unverified && r.candidates.any({ c => c.audio_path.is_some() })
+    if verified { prepare_audio(mut p, sound.Options {})? }
     if req.blind && r.candidates.len() == 2 && r.candidates[0].audio_path.is_some() && r.candidates[1].audio_path.is_some() {
-        if !req.unverified { prepare_audio(mut p, sound.Options {})? }
         return invitation(p, move r)?
     }
+    if verified { validate_blind_set(p, mut r)? }
     r.ulid = digest(std.json.encode(r))
     let edits: Vec<journal.Edit> = [journal.create(".bmz/request-${r.ulid}.json", std.json.encode(r))]
     hide_preference(mut r)

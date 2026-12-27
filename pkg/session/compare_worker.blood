@@ -12,8 +12,11 @@ priv struct ComparisonInput {
 }
 
 @derive(std.Json)
+priv struct ComparisonLevels { lufs: f64, rms_a: f64, rms_b: f64, peak_a: f64, peak_b: f64 }
+
+@derive(std.Json)
 priv struct ComparisonReport {
-    token: str, frames: u64 = 0, start: u64 = 0, rms: f64 = 0.0
+    token: str, frames: u64 = 0, start: u64 = 0, levels: Option<ComparisonLevels> = .None
     alignment: str = "", receipt: Option<Receipt> = .None, created: str = ""
     source_a: ReviewSource = ReviewSource {}, source_b: ReviewSource = ReviewSource {}
 }
@@ -111,7 +114,9 @@ priv fn comparison_worker(move p: Project, extra: str) -> Reply
         let pair = render_comparison(p, input)?
         std.sys.Stdio.eprintln("BMZ_PROGRESS 85")
         report.frames = pair.left.pcm.len() / 2; report.start = pair.left.start
-        report.alignment = move pair.alignment; report.rms = pair.rms
+        report.alignment = move pair.alignment
+        report.levels = .Some(ComparisonLevels { lufs: pair.lufs, rms_a: pair.left.rms, rms_b: pair.right.rms,
+            peak_a: pair.left.peak, peak_b: pair.right.peak })
         report.source_a = move pair.source_a; report.source_b = move pair.source_b
         report.receipt = pair.receipt.take()
         if !relay.write_audio(pair.left.pcm) || !relay.write_audio(pair.right.pcm) { fail conflict("Comparison audio transfer failed") }

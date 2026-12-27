@@ -92,7 +92,7 @@ priv fn append_review(mut s: Desk, move req: Request)
 }
 
 priv fn blind_pair_error() -> str {
-    "Blind pair unavailable · check attachments, receipts, duration and levels"
+    "Blind pair unavailable · check receipts or opt into unverified audio, equal durations and at least 400 ms of audible material"
 }
 
 priv fn request_comparison(mut s: Desk, a: u64, b: u64)

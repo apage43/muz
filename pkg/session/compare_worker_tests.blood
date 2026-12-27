@@ -1,13 +1,17 @@
 namespace session
 
 test "comparison replies reject incomplete stereo pairs, unrelated snapshots and audio masquerading as approval" {
-    let report = ComparisonReport { token: "one", frames: 3, rms: 0.2, alignment: "Unverified alignment · duration only" }
+    let levels = ComparisonLevels { lufs: -18.0, rms_a: 0.1, rms_b: 0.2, peak_a: 0.5, peak_b: 0.7 }
+    let report = ComparisonReport { token: "one", frames: 19200, levels: .Some(levels), alignment: "Unverified alignment · duration only" }
     let reply = std.json.encode(Reply { text: "", json: std.json.encode(report) })
-    assert comparison_report(reply, 0, "one", "pair", 12)?.frames == 3
-    assert (try comparison_report(reply, 0, "one", "pair", 11)).is_err()
-    assert (try comparison_report(reply, 0, "other", "pair", 12)).is_err()
-    assert (try comparison_report(reply, 0, "one", "verify", 12)).is_err()
-    assert (try comparison_report(reply, 4, "one", "pair", 12)).is_err()
+    assert comparison_report(reply, 0, "one", "pair", 76800)?.frames == 19200
+    assert (try comparison_report(reply, 0, "one", "pair", 76799)).is_err()
+    assert (try comparison_report(reply, 0, "other", "pair", 76800)).is_err()
+    assert (try comparison_report(reply, 0, "one", "verify", 76800)).is_err()
+    assert (try comparison_report(reply, 4, "one", "pair", 76800)).is_err()
+    report.levels = .None
+    let missing = std.json.encode(Reply { text: "", json: std.json.encode(report) })
+    assert (try comparison_report(missing, 0, "one", "pair", 76800)).is_err()
 }
 
 test "a late listening result cannot cross a reordered pair, batch, section or revision" {
@@ -43,7 +47,8 @@ test "a heard louder candidate is attested before leveling, not by lab playback 
         let p = fresh(s)?
         let pair = render_comparison(p, input)?
         let .Some(proof) = pair.receipt else { assert false; return }
-        assert proof.rms > pair.rms && proof.pcm_blake3 != digest(wav(pair.right).view_of()[56..])
+        assert proof.rms > pair.right.rms && proof.pcm_blake3 != digest(wav(pair.right).view_of()[56..])
+        assert (gate.integrated_lufs(pair.right.pcm, RATE) - pair.lufs).abs() < 0.001
         let lab = comparison_input(s, "lab")?
         assert render_comparison(p, lab)?.receipt.is_none()
         let verify = comparison_input(s, "verify")?
@@ -70,8 +75,8 @@ test "replacing a chosen attachment after playback restores the unheard confirma
         for name in ["left.wav", "right.wav"] {
             let fd = std.sys.Fs.open(tmp.join(name)?, .CreateNew)?
             defer std.sys.Fs.close_quiet(move fd)
-            let pcm: Vec<f32> = if name == "left.wav" { [0.25, 0.0] } else { [0.0, 0.25] }
-            std.sys.Fs.write_all(fd, wav(Audio { pcm, start: 0, end: 1, peak: 0.25, rms: 0.0 }))?
+            let audio = review_test_audio(name == "left.wav")?
+            std.sys.Fs.write_all(fd, wav(audio))?
         }
         let s = open(path)
         assert review(mut s, .New { prompt: "Pick", blind: false, candidates: ["dry:A:left.wav", "wet:B:right.wav"] })

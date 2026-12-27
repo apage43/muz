@@ -17,6 +17,7 @@ test "a preference follows slot identity through reordering; pending, paused, si
     observe_review(mut r, output.Status { stale: true, playing: true, heard: true })
     observe_review(mut r, output.Status { blending: true, playing: true, heard: true })
     observe_review(mut r, output.Status { playing: false, heard: true })
+    observe_review(mut r, output.Status { playing: true, paused: true, heard: true })
     observe_review(mut r, output.Status { playing: true, heard: false })
     observe_review(mut r, output.Status { playing: true, heard: true, failed: true })
     assert !r.heard_b && !confirm_review(mut r, "yes")?
@@ -52,14 +53,36 @@ test "X can be revealed or guessed locally but is never a preference or a played
     assert (r.revealed is "A" | "B") && r.guess.is_empty() && r.answers.is_empty()
 }
 
-test "matched pair resamples without swapping channels, never boosts and rejects unequal durations" {
+priv fn review_test_audio(left: bool) -> Audio fails { Error } {
+    let pcm = Vec.with_capacity<f32>(38400)
+    for i in 0..19200 {
+        let x = if i % 4 < 2 { 0.25f32 } else { -0.25f32 }
+        pcm.push(if left { x } else { 0.0 })
+        pcm.push(if left { 0.0 } else { x * 2.0 })
+    }
+    review_audio(waves.Clip { rate: RATE, frames: 19200, pcm })?
+}
+
+test "matched pair resamples without swapping channels and refuses short or unequal passages" {
     let a = review_audio(waves.Clip { rate: 24000, frames: 2, pcm: [0.0, 0.25, 0.5, 0.0] })?
     let b = review_audio(waves.Clip { rate: 48000, frames: 4, pcm: [0.0, 0.5, 0.5, 0.25, 1.0, 0.0, 1.0, 0.0] })?
-    let _ = match_level(mut a, mut b)?
-    assert a.pcm == [0.0f32, 0.25f32, 0.25f32, 0.125f32, 0.5f32, 0.0f32, 0.5f32, 0.0f32] && a.pcm == b.pcm
+    assert a.pcm == [0.0f32, 0.25f32, 0.25f32, 0.125f32, 0.5f32, 0.0f32, 0.5f32, 0.0f32]
+    assert (try match_level(mut a, mut b)).is_err() && b.pcm[1] == 0.5
     let short = review_audio(waves.Clip { rate: 48000, frames: 2, pcm: [1.0, 0.0, 0.0, 1.0] })?
     let bad: Option<f64> = try match_level(mut a, mut short)
     assert bad.is_none()
+}
+
+test "one complete gate block suffices; integrated matching attenuates only and silence cannot qualify" {
+    let a = review_test_audio(true)?
+    let b = review_test_audio(false)?
+    let lufs = match_level(mut a, mut b)?
+    assert a.pcm[0] == 0.25 && b.pcm[1] == 0.25
+    assert (gate.integrated_lufs(b.pcm, RATE) - lufs).abs() < 0.0001
+    for x in mut b.pcm { x *= 0.00001 }
+    assert (try match_level(mut a, mut b)).is_err()
+    for x in mut b.pcm { x = 0.0 }
+    assert (try match_level(mut a, mut b)).is_err()
 }
 
 test "a changed or withdrawn pending edit invalidates only its own ABX pair" {
@@ -82,12 +105,18 @@ test "Desk only opens the chosen attachments and records the confirmed slot afte
         for name in ["left.wav", "right.wav"] {
             let fd = std.sys.Fs.open(tmp.join(name)?, .CreateNew)?
             defer std.sys.Fs.close_quiet(move fd)
-            let pcm: Vec<f32> = if name == "left.wav" { [0.25, 0.0, 0.0, 0.25] } else { [0.0, 0.5, 0.5, 0.0] }
-            std.sys.Fs.write_all(fd, wav(Audio { pcm, start: 0, end: 2, peak: 0.5, rms: 0.0 }))?
+            let audio = review_test_audio(name == "left.wav")?
+            std.sys.Fs.write_all(fd, wav(audio))?
         }
         let s = open(path)
-        assert review(mut s, .New { prompt: "Which?", blind: true,
-            candidates: ["A:First:left.wav", "B:Missing:not-there.wav", "C:Third:right.wav"] })
+        let options: Vec<str> = ["A:First:left.wav", "B:Missing:not-there.wav", "C:Third:right.wav"]
+        assert !review(mut s, .New { prompt: "Which?", blind: true, candidates: options.clone() })
+        assert s.review.requests.is_empty() && s.status.contains("--unverified")
+        assert review(mut s, .External { prompt: "Which?", blind: true, candidates: options })
+        let old = s.review.requests[0].clone()
+        old.unverified = false
+        let .Some(saved) = s.saved else { assert false; return }
+        assert (try select_review_pair(saved, old, 0, 2)).is_err()
         assert !review(mut s, .Pair { a: 0, b: 1 }) && !s.review.ready
         assert review(mut s, .Pair { a: 0, b: 2 }) && s.review.alignment.starts_with("Unverified")
         assert !s.review.label_b.contains("Third") && s.review.pcm_a[0] == s.review.pcm_b[1]
