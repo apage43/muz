@@ -48,7 +48,7 @@ test "instrument decimation matches direct FIR through each last phase, silent g
 }
 
 test "mixed wavetable and MSEG subframes equal full-rate ticks across checkpoint, release and retrigger" {
-    provide { std.sys.Host, waves.Codec, Jit } {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
         let src = r#"patch mixed() : Instrument {
             oversample(1)
             node wave = wavetable([[0,1,0,-1], [1,-1,1,-1]], note.freq, note.pressure)

@@ -158,7 +158,7 @@ priv fn review_key(c: Change) -> str {
 // Compile once and compare native slots, rather than counting references or
 // propagating an assumed delta down the audio graph. A derived reader may move
 // in the opposite direction, or not at all. Both endpoints belong to review.
-priv fn project_change(p: Project, mut c: Change) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+priv fn project_change(p: Project, mut c: Change) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     if !c.primary_file.is_empty() && c.primary_file != p.file {
         fail conflict("change belongs to ${c.primary_file}, not ${p.file}")
     }

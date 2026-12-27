@@ -9,7 +9,7 @@ test "invalid X11 targets never fall through to a floating editor or wrap onto a
 }
 
 test "an editor fault does not grant permission to discard, and closing cannot confirm another action" {
-    provide { std.sys.Host, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec, std.tasks.PoolTasks } {
         let s = Studio { live: session.open(""), page: .Plugin }
         s.plugin.editor.failed = true
         s.plugin.editor.uncertain = true
@@ -22,7 +22,7 @@ test "an editor fault does not grant permission to discard, and closing cannot c
 }
 
 test "an unresolved external call is inspectable without execution or source changes" {
-    provide { std.sys.Host, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } {
+    provide { std.sys.Host, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bmz-interface")?
         defer dir.close_quiet()
         let path = dir.join("loop.mz")?

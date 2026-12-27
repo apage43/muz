@@ -62,7 +62,7 @@ test "an earlier rescan does not reopen a project after another choice or delive
 }
 
 test "a narrow Health page keeps exact checks reachable and never jumps from stale diagnostics" {
-    provide { dsp.Math, std.sys.Host, journal.Os, relay.Os, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, journal.Os, relay.Os, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bmz-health-links")?
         defer dir.close_quiet()
         let path = dir.join("lead.mz")?

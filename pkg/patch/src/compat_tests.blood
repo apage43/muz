@@ -1,7 +1,7 @@
 namespace patch
 
 test "dedicated sine, square and saw reach Nyquist while the modulated oscillator caps at 0.45" {
-    provide { std.sys.Host, waves.Codec, Jit } {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
         let src = r#"patch edges() : Instrument {
             node saw = osc.saw(5kHz)
             node generic = osc("saw", 5kHz)
@@ -22,7 +22,7 @@ test "dedicated sine, square and saw reach Nyquist while the modulated oscillato
 }
 
 test "SVF feedback and triangle recursion retain f32 phase and state through checkpoints" {
-    provide { std.sys.Host, waves.Codec, Jit } {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
         let src = r#"patch recurrence() : Instrument {
             node a = osc.triangle(440Hz)
             node b = filter.svf_lp(note.velocity, 2137Hz, 0.73)
@@ -60,7 +60,7 @@ test "SVF feedback and triangle recursion retain f32 phase and state through che
 }
 
 test "noise depends on physical voice and preceding state words, not delay lines or graph node count" {
-    provide { std.sys.Host, waves.Codec, Jit } {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
         let src = r#"patch seed() : Instrument {
             node a = env.adsr()
             node b = filter.svf_lp(a)
@@ -86,7 +86,7 @@ test "noise depends on physical voice and preceding state words, not delay lines
 }
 
 test "Fx note context has MIDI zero pitch, zero velocity and a running age" {
-    provide { std.sys.Host, waves.Codec, Jit } {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
         let src = r#"patch clock() : Fx {
             out stereo(note.freq * note.gate, note.age * audio.sample_rate + note.velocity)
         }"#
@@ -104,7 +104,7 @@ test "Fx note context has MIDI zero pitch, zero velocity and a running age" {
 }
 
 test "mapped constant arithmetic narrows once, while automated parameters remain live" {
-    provide { std.sys.Host, waves.Codec, Jit } {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
         let src = r#"patch rounding(amount = 0.2) : Instrument {
             node pair = map([0.3], fn(x) => x - 0.2)
             node live = map([0.3], fn(x) => x - amount)

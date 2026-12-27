@@ -122,19 +122,27 @@ priv fn sample_bounds(v: muse.Value, clip: waves.Clip, site: roll.Site, reader: 
     span
 }
 
-priv fn add_zone(mut b: Bank, mut files: Map<str, u64>, root: str, v: muse.Value, pad: muse.Value, site: roll.Site)
-    needs { std.sys.Fs, std.sys.Env, waves.Codec, dsp.Math } fails { roll.Error } {
-    let raw = if v.kind == "str" { v.text.clone() } else { muse.field(v, "path").text }
+priv struct ZoneFile {
+    path: str = ""
+    clip: waves.Clip = waves.Clip {}
+    error: Option<roll.Error> = .None
+    sample: u64 = std.u64.MAX
+}
+
+priv fn zone_name(v: muse.Value) -> str {
+    if v.kind == "str" { v.text.clone() } else { muse.field(v, "path").text }
+}
+
+priv fn add_zone(mut b: Bank, mut file: ZoneFile, v: muse.Value, pad: muse.Value, site: roll.Site)
+        needs { dsp.Math } fails { roll.Error } {
     let root_value = sample_field(v, ["root_midi", "root"])
     let root_key = if root_value is .Some(x) { muse.sample_root_midi(x, site)? } else { 60.0 }
-    let sample = if files.lookup(raw) is .Some(index) { index } else {
-        let index = b.program.clips.len()
-        let path = sample_asset(root, raw, true, site)?
-        let clip = waves.read(path)?
-        b.program.clips.push(move clip)
-        files.insert(raw.clone(), index)
-        index
+    if file.error.take() is .Some(error) { fail move error }
+    if file.sample == std.u64.MAX {
+        file.sample = b.program.clips.len()
+        b.program.clips.push(std.mem.replace(mut file.clip, waves.Clip {}))
     }
+    let sample = file.sample
     let s = sample_bounds(v, b.program.clips[sample], site, b.reader)?
     let (lokey, hikey) = if b.kit { (0i32, 127i32) }
         else if b.reader { reader_range(v, "lokey", "hikey") }
@@ -147,7 +155,7 @@ priv fn add_zone(mut b: Bank, mut files: Map<str, u64>, root: str, v: muse.Value
     let group = setting(pad, ["choke_group"], setting(v, ["choke_group"], 0.0))
     let stretch = setting(v, ["stretch"], 1.0)
     if !((b.reader || db.abs() <= 120.0) && s.pan.abs() <= 1.0 && (b.reader || (stretch >= 0.125 && stretch <= 8.0)) &&
-        group >= 0.0 && group <= 16.0 && group == group.round()) { fail sample_error(site, "$raw: invalid zone settings") }
+        group >= 0.0 && group <= 16.0 && group == group.round()) { fail sample_error(site, "${zone_name(v)}: invalid zone settings") }
     s.gain = zone_gain(db).to_f64()
     let r = Region { sample, root: root_key, lokey, hikey, lovel: lovel.to_u64(), hivel: hivel.to_u64(),
         group: group.to_u64(), off_by: group.to_u64(), track: 1.0, sustain_cc: 64 }
@@ -161,7 +169,7 @@ priv fn add_zone(mut b: Bank, mut files: Map<str, u64>, root: str, v: muse.Value
     } else if stretch != 1.0 && (beats || warp == "spectral") {
         let source = s.start.floor()
         let frames = s.end.ceil() - source
-        if frames * stretch > 67108864.0 { fail sample_error(site, "$raw: warped slice too large") }
+        if frames * stretch > 67108864.0 { fail sample_error(site, "${zone_name(v)}: warped slice too large") }
         let warped = warp_sample(b.program.clips[sample], source.to_u64(), s.end.ceil().to_u64(), stretch, beats)
         s.end = warped.frames.to_f64()
         s.start = 0.0
@@ -179,23 +187,51 @@ priv fn add_zone(mut b: Bank, mut files: Map<str, u64>, root: str, v: muse.Value
     b.spans.push(s)
 }
 
-priv fn zone_bank(root: str, dev: muse.Value, site: roll.Site, reader: bool) -> Bank needs { std.sys.Fs, std.sys.Env, waves.Codec, dsp.Math } fails { roll.Error } {
+// Resolve names on the caller, which owns the environment. Only distinct
+// files are mapped, decoded and hashed concurrently. Publish in first-use
+// order so warped clips, region indices, bank digests and errors stay stable.
+priv fn zone_bank(root: str, dev: muse.Value, site: roll.Site, reader: bool) -> Bank
+        needs { std.sys.Fs, std.sys.Env, waves.Codec, dsp.Math, std.tasks.Tasks } fails { roll.Error } {
     let b = Bank { zones: true, reader, kit: dev.text == "synth.kit" || dev.kind == "str" || dev.kind == "record" }
     b.program.max_voices = setting(dev, ["max_voices"], 32.0).clamp(1.0, 1024.0).to_u64()
-    let files = Map.new<str, u64>()
-    if dev.kind == "str" || dev.kind == "record" {
-        add_zone(mut b, mut files, root, dev, muse.Value {}, site)?
-    } else if dev.kind == "list" {
-        for v in dev.items { add_zone(mut b, mut files, root, v, muse.Value {}, site)? }
-    } else if sample_field(dev, ["pads", "zones"]) is .Some(list) {
-        for v in list.items {
-            if b.kit {
-                let .Some(source) = sample_field(v, ["source"]) else { fail sample_error(site, "Missing kit source") }
-                add_zone(mut b, mut files, root, source, v, site)?
-            } else { add_zone(mut b, mut files, root, v, muse.Value {}, site)? }
+    let single = dev.kind is "str" | "record"
+    let pads = !single && dev.kind != "list" && b.kit
+    let rows: view muse.Value = if single || dev.kind == "list" { dev }
+        else if sample_field(dev, ["pads", "zones"]) is .Some(list) { list }
+        else { fail sample_error(site, "A sample bank must contain at least one zone") }
+    let count = if single { 1u64 } else { rows.items.len() }
+    if count == 0 { fail sample_error(site, "A sample bank must contain at least one zone") }
+    let ids = Map.new<str, u64>()
+    let files: Vec<ZoneFile> = []
+    let order = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        let row: view muse.Value = if single { dev } else { rows.items[i] }
+        let raw = if !pads { zone_name(row) }
+            else if sample_field(row, ["source"]) is .Some(source) { zone_name(source) }
+            else { break }
+        let id = ids.get(raw) ?? files.len()
+        order.push(id)
+        if id != files.len() { continue }
+        let file = ZoneFile {}
+        try { file.path = sample_asset(root, raw, true, site)? } catch { err => file.error = .Some(move err) }
+        ids.insert(move raw, id)
+        files.push(move file)
+    }
+    // Bound open mappings and temporary decoder state even on large hosts.
+    let chunk = std.num.max(1u64, (files.len() + 15) / 16)
+    std.tasks.par_for_chunks_mut(mut files, chunk) { _, mut group =>
+        for file in mut group {
+            if file.error.is_some() { continue }
+            try { file.clip = waves.read(file.path)? } catch { err => file.error = .Some(move err) }
         }
     }
-    if b.spans.is_empty() { fail sample_error(site, "A sample bank must contain at least one zone") }
+    for i in 0..order.len() {
+        let row: view muse.Value = if single { dev } else { rows.items[i] }
+        if pads && sample_field(row, ["source"]) is .Some(source) {
+            add_zone(mut b, mut files[order[i]], source, row, site)?
+        } else { add_zone(mut b, mut files[order[i]], row, muse.Value {}, site)? }
+    }
+    if order.len() < count { fail sample_error(site, "Missing kit source") }
     b
 }
 
@@ -220,17 +256,20 @@ priv fn digest_value(mut sha: std.crypto.Sha256, v: muse.Value) {
     for x in v.items { digest_value(mut sha, x) }
 }
 
-pub fn load(root: str, dev: muse.Value, site: roll.Site) -> Bank needs { std.sys.Fs, std.sys.Env, waves.Codec, dsp.Math } fails { roll.Error } {
+pub fn load(root: str, dev: muse.Value, site: roll.Site) -> Bank
+        needs { std.sys.Fs, std.sys.Env, waves.Codec, dsp.Math, std.tasks.Tasks } fails { roll.Error } {
     load_bank(root, dev, site, false)?
 }
 
 /// Patch readers traverse the original PCM at a variable rate. They never
 /// destructively warp a slice, schedule a timeline entry or use the sinc bank.
-pub fn load_reader(root: str, zones: muse.Value, site: roll.Site) -> Bank needs { std.sys.Fs, std.sys.Env, waves.Codec, dsp.Math } fails { roll.Error } {
+pub fn load_reader(root: str, zones: muse.Value, site: roll.Site) -> Bank
+        needs { std.sys.Fs, std.sys.Env, waves.Codec, dsp.Math, std.tasks.Tasks } fails { roll.Error } {
     load_bank(root, zones, site, true)?
 }
 
-priv fn load_bank(root: str, dev: muse.Value, site: roll.Site, reader: bool) -> Bank needs { std.sys.Fs, std.sys.Env, waves.Codec, dsp.Math } fails { roll.Error } {
+priv fn load_bank(root: str, dev: muse.Value, site: roll.Site, reader: bool) -> Bank
+        needs { std.sys.Fs, std.sys.Env, waves.Codec, dsp.Math, std.tasks.Tasks } fails { roll.Error } {
     let b = try {
         if dev.text is "sampler.sfz" | "sampler.dir" | "sampler.clean_strat" { program_bank(root, dev, site)? }
         else { zone_bank(root, dev, site, reader)? }

@@ -55,7 +55,7 @@ pub fn disconnected(mut s: Desk) needs { output.Linux, patch.Jit, host.Worker } 
     s.submitted_mix = ""
 }
 
-priv fn restart(mut s: Desk) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec } fails { Error } {
+priv fn restart(mut s: Desk) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, patch.Jit, host.Worker, waves.Codec, std.tasks.Tasks } fails { Error } {
     if !s.worker_failed { return }
     // A restart never opens the file as a replacement document; an unsaved
     // score belongs to this Desk even if its intended destination now exists.

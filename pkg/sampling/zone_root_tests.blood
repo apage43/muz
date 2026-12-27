@@ -5,7 +5,7 @@ priv fn root_test_env() -> muse.Env fails { roll.Error } {
 }
 
 test "sample zones retain calculated tuning roots on both sides of MIDI key bounds" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-roots")?
         defer dir.close_quiet()
         let project = dir.join("project")?
@@ -49,7 +49,7 @@ test "sample root tuning does not relax selection bounds or accept invalid value
 }
 
 test "even extreme finite zone roots advance playback without non-finite samples" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-fast-root")?
         defer dir.close_quiet()
         player_wave(dir.join("root.wav")?, 48000, [0.25, 0.25, 0.25, 0.25])?

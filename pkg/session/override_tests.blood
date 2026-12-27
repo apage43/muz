@@ -4,7 +4,7 @@ priv fn pin_song() -> str {
     "piece test\nmeter 4/4\ntempo 120bpm\nform a:1 a:1\npart line in a : Poly { score { | c4:q r:h. | } }\ntrack lead = line -> synth.studio() -> master @ -6dB\n"
 }
 
-priv fn pin_draft(p: Project, midi: u64, direct: bool) -> Draft needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+priv fn pin_draft(p: Project, midi: u64, direct: bool) -> Draft needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     let clock = p.music.env.clock
     let start = if direct { 0u64 } else { clock.sections[1].start }
     let a = try { sketch.window(clock, "line", start, clock.end, direct)? } catch { e => fail invalid(e) }
@@ -17,7 +17,7 @@ priv fn pin_draft(p: Project, midi: u64, direct: bool) -> Draft needs { dsp.Math
 }
 
 test "pinned Sketch supersedes, reopens and publishes only the previewed bytes after a safe rebase" {
-    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-pinning")?
         defer tmp.close_quiet()
         let path = tmp.join("song.mz")?
@@ -57,7 +57,7 @@ test "pinned Sketch supersedes, reopens and publishes only the previewed bytes a
 }
 
 test "rewriting a later base leaves the older passage available for explicit rebase" {
-    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-two-pins")?
         defer tmp.close_quiet()
         let path = tmp.join("song.mz")?
@@ -74,7 +74,7 @@ test "rewriting a later base leaves the older passage available for explicit reb
 }
 
 test "a changed event, a new owner and an unreviewed edit cannot ride a saved override" {
-    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-pin-conflict")?
         defer tmp.close_quiet()
         let path = tmp.join("song.mz")?
@@ -101,7 +101,7 @@ test "a changed event, a new owner and an unreviewed edit cannot ride a saved ov
 }
 
 test "direct score and fader decisions compose in either order without overwriting the other edit" {
-    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-direct")?
         defer tmp.close_quiet()
         let path = tmp.join("song.mz")?

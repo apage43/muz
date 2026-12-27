@@ -35,7 +35,7 @@ priv fn options(p: Project, req: Request) -> sound.Options needs { dsp.Math } fa
 // Re-bind the realized inputs even for an already-loaded draft. Only an
 // audio operation may launch the configured singer.
 priv fn prepare_delivery(mut p: Project, req: Request, opts: sound.Options)
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Stdio, waves.Codec, singer.Worker } fails { Error } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Stdio, waves.Codec, singer.Worker, std.tasks.Tasks } fails { Error } {
     let notice = prepare_singing(mut p, req, opts)?
     if !notice.is_empty() { std.sys.Stdio.eprintln(notice) }
     try { sound.revalidate(mut p.music, mut p.rig, p.root, p.revision, opts)? }

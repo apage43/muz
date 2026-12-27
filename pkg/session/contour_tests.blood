@@ -150,7 +150,7 @@ test "desk long held vibrato keeps all 39 periods through late viewport crops" {
 }
 
 test "desk projects routed string swell, contact and cents depth with integrated changing rate" {
-    provide { std.sys.Host, dsp.Math, waves.Codec } {
+    provide { std.sys.Host, dsp.Math, waves.Codec, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-contour")?
         defer tmp.close_quiet()
         let s = untitled(tmp.join("bow.mz")?, r#"piece bow
@@ -217,7 +217,7 @@ test "desk string legato carries the tuned stop only on the same string" {
 }
 
 test "desk string color steps respect profile defaults and half-open ownership" {
-    provide { std.sys.Host, dsp.Math, waves.Codec } {
+    provide { std.sys.Host, dsp.Math, waves.Codec, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-bow-color")?
         defer tmp.close_quiet()
         let s = untitled(tmp.join("color.mz")?, r#"piece shade

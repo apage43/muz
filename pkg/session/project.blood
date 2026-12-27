@@ -135,14 +135,14 @@ priv fn playable(mut p: Project) needs { dsp.Math } fails { Error } {
         message: "No tracks declared; playing each part on synth.studio at -3 dB." })
 }
 
-priv fn prepare_audio(mut p: Project, opts: sound.Options) needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+priv fn prepare_audio(mut p: Project, opts: sound.Options) needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     playable(mut p)?
     if !p.rig.digest.is_empty() { return }
     try { sound.load(mut p.music, mut p.rig, p.root, p.revision, opts)? } catch { e => fail error_at(p.music.env.sources, e) }
 }
 
 priv fn from_snapshot(move snap: book.Snapshot, generation: u64, prior: Option<view score.Score>) -> Project
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     let p = structural(move snap, generation, prior)?
     cached_singing(mut p)
     prepare_audio(mut p, sound.Options {})?
@@ -177,14 +177,14 @@ priv fn read_project(path: str, prior: Option<view score.Score>) -> Project
 }
 
 priv fn load_project(path: str, prior: Option<view score.Score>) -> Project
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.tasks.Tasks } fails { Error } {
     let p = read_project(path, prior)?
     cached_singing(mut p)
     prepare_audio(mut p, sound.Options {})?
     p
 }
 
-priv fn project(path: str) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+priv fn project(path: str) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.tasks.Tasks } fails { Error } {
     load_project(path, .None)?
 }
 
@@ -199,7 +199,7 @@ priv fn writable(p: Project, i: u64) -> str fails { Error } {
 
 // Only rewrite operations that cannot change imports or membership enter this
 // path. They are re-parsed and re-bound before any candidate becomes audible.
-priv fn revise(p: Project, i: u64, source: str) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+priv fn revise(p: Project, i: u64, source: str) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     let _ = writable(p, i)?
     let decls = try { syntax.declarations(source, i)? } catch { e => fail invalid(e) }
     let files = p.music.env.sources.clone()

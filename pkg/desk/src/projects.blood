@@ -14,7 +14,7 @@ priv enum Loaded {
 }
 
 priv fn loader(inbox: std.sync.Channel<Load>, outbox: std.sync.Channel<Loaded>, move env: std.sys.EnvMap)
-        needs { dsp.Math, std.sys.Fs, std.sys.Process, journal.Os, waves.Codec } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Process, journal.Os, waves.Codec, std.tasks.Tasks } {
     provide { std.sys.Env.Fixed(move env) } {
         loop {
             let job = inbox.recv() ?? break

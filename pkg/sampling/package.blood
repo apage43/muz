@@ -1,6 +1,6 @@
 Package {
     name: "sampling"
-    caps: [.Fs, .Env]
+    caps: [.Fs, .Env, .Scheduler]
     test_caps: [.Process]
     deps: [
         Dep { name: "dsp", allow_ffi: true }

@@ -15,7 +15,7 @@ priv fn unique_changes(ids: [str]) fails { Error } {
 }
 
 priv fn replay_change(p: Project, mut c: Change, old: Change) -> Project
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     if old.version == 3 { return project_override(p, mut c)? }
     let next = project_change(p, mut c)?
     check_scope(old, c)?
@@ -23,7 +23,7 @@ priv fn replay_change(p: Project, mut c: Change, old: Change) -> Project
 }
 
 priv fn step_result(p: Project, base: str, id: str) -> (Project, ChangeStep)
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     if !pending(p.root, id)? { fail conflict("change $id is no longer staged") }
     let old = load_change(p.root, id)?
     if old.base != base { fail conflict("saved score or patch changed; rebase or restage the change") }
@@ -36,7 +36,7 @@ priv fn step_result(p: Project, base: str, id: str) -> (Project, ChangeStep)
 // The CLI preview can explain every rejected item. A listening/render/apply
 // request, however, never receives a successfully resolved subset.
 priv fn ordered(p: Project, ids: [str], explain: bool) -> (Option<Project>, ChangeBatch)
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     if ids.is_empty() { fail conflict("select changes in review order") }
     unique_changes(ids)?
     let report = ChangeBatch { base: p.revision.clone() }
@@ -56,7 +56,7 @@ priv fn ordered(p: Project, ids: [str], explain: bool) -> (Option<Project>, Chan
     (move state, move report)
 }
 
-priv fn resolve(p: Project, id: str) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+priv fn resolve(p: Project, id: str) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     let (state, _) = ordered(p, std.text.split(id, ","), false)?
     let .Some(next) = move state else { fail conflict("select a pending change") }
     move next
@@ -77,7 +77,7 @@ priv fn batch_reply(report: ChangeBatch) -> Reply {
 }
 
 priv fn restage(p: Project, id: str, mut edits: Vec<journal.Edit>) -> ChangeStep
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     if !pending(p.root, id)? { fail conflict("no longer pending") }
     let old = load_change(p.root, id)?
     if old.base == p.revision { return ChangeStep { id: id.clone(), status: "current" } }
@@ -91,7 +91,7 @@ priv fn restage(p: Project, id: str, mut edits: Vec<journal.Edit>) -> ChangeStep
     ChangeStep { id: id.clone(), status: "rebased", by, diff: scope_text(c), impact: move c.impact }
 }
 
-priv fn rebase_changes(p: Project, selected: [str]) -> Reply needs { dsp.Math, std.sys.Fs, std.sys.Env, journal.Os, waves.Codec } fails { Error } {
+priv fn rebase_changes(p: Project, selected: [str]) -> Reply needs { dsp.Math, std.sys.Fs, std.sys.Env, journal.Os, waves.Codec, std.tasks.Tasks } fails { Error } {
     let ids = Vec.new<str>()
     if selected.is_empty() {
         for row in change_rows(p, false)? { if row.stale { ids.push(row.id.clone()) } }
@@ -112,7 +112,7 @@ priv fn rebase_changes(p: Project, selected: [str]) -> Reply needs { dsp.Math, s
     publish_reply(p, "rebase:${p.generation}:${digest(reply.json)}", mut edits, .None, move reply)?
 }
 
-priv fn changes(p: Project, req: Request) -> Reply needs { dsp.Math, std.sys.Fs, std.sys.Env, journal.Os, waves.Codec } fails { Error } {
+priv fn changes(p: Project, req: Request) -> Reply needs { dsp.Math, std.sys.Fs, std.sys.Env, journal.Os, waves.Codec, std.tasks.Tasks } fails { Error } {
     match req.action {
         "list" => {
             let reply = list_changes(p, req.history)?

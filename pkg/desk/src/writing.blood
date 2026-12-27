@@ -81,7 +81,7 @@ priv fn sketch_scope(mut s: Studio, mode: u64) needs { dsp.Math } {
     if file == std.u64.MAX { s.live.status = "Inline pattern · choose a named part to stage notation" }
 }
 
-priv fn stage_pad(mut s: Studio) needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, relay.Os, waves.Codec } fails { session.Error } {
+priv fn stage_pad(mut s: Studio) needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, relay.Os, waves.Codec, std.tasks.Tasks } fails { session.Error } {
     if !s.live.unsaved && !claim_edit(mut s) { return }
     let a = s.pad.scope
     if a.target != s.live.project || a.track != s.live.tracks[s.live.selected].name {
@@ -143,7 +143,7 @@ priv fn edit_proposal(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Pr
     s.page = .Sketch
 }
 
-priv fn sketch_stage(mut s: Studio) needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, relay.Os, waves.Codec } {
+priv fn sketch_stage(mut s: Studio) needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, relay.Os, waves.Codec, std.tasks.Tasks } {
     try { stage_pad(mut s)? } catch { e => s.live.status = "${e.message} · draft retained" }
 }
 

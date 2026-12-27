@@ -1,7 +1,7 @@
 namespace patch
 
 test "no envelope releases immediately; oversampled notes drain only the shared FIR" {
-    provide { std.sys.Host, waves.Codec, Jit } {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
         for factor in [1u64, 2, 4] {
             let source = "patch hit() : Instrument { oversample($factor); out note.velocity }"
             let p = fixture_program(source, "hit()", ".", "test", "a")?
@@ -31,7 +31,7 @@ test "no envelope releases immediately; oversampled notes drain only the shared 
 }
 
 test "gate tails take the longest release or remaining one-shot, not a silence threshold" {
-    provide { std.sys.Host, waves.Codec, Jit } {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
         let src = r#"patch timed() : Instrument {
             oversample(4)
             node gated = env.adsr(0ms, 0ms, 1, 0.5ms)
@@ -68,7 +68,7 @@ test "gate tails take the longest release or remaining one-shot, not a silence t
 }
 
 test "one-shot ADSR runs through attack and decay after gate falls, without adding its release" {
-    provide { std.sys.Host, waves.Codec, Jit } {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
         let src = r#"patch ping() : Instrument {
             node amp = env.adsr(0.5ms, 0.5ms, 0.25, 100ms, one_shot = true)
             out amp
@@ -91,7 +91,7 @@ test "one-shot ADSR runs through attack and decay after gate falls, without addi
 }
 
 test "glide preserves ADSR age and phase while note age and velocity change; attack resets both" {
-    provide { std.sys.Host, waves.Codec, Jit } {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
         let src = r#"patch glide() : Instrument {
             node a = env.adsr(1ms, 1ms, 0.5, 1ms)
             node sine = osc.sine(1kHz)
@@ -117,7 +117,7 @@ test "glide preserves ADSR age and phase while note age and velocity change; att
 }
 
 test "a one-shot reader runs to its cursor boundary then starts the regular gate tail" {
-    provide { std.sys.Host, waves.Codec, Jit } {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("patch-release")?
         defer dir.close_quiet()
         std.sys.Fs.write(dir.join("hit.wav")?, zone_wave())?

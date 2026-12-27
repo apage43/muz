@@ -36,7 +36,7 @@ test "flow map pages to a distant input while keeping its bus and master in view
 }
 
 test "flow graph lets a click jump directly to a sibling on the same bus at compact width" {
-    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec, std.tasks.PoolTasks } {
         let s = Studio { live: session.open("") }
         s.live.strips.push(session.StripView { id: "a", kind: "track", output: "group" })
         s.live.strips.push(session.StripView { id: "b", kind: "track", output: "group" })

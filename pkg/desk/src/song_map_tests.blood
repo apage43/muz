@@ -11,7 +11,7 @@ priv fn map_draw(s: Studio, mut v: ui.View<Msg>) needs { dsp.Math } {
 }
 
 test "zoom retains the whole form: narrow pickup and last reprise remain timed seek and loop targets" {
-    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec, std.tasks.PoolTasks } {
         let s = Studio { live: session.open("") }
         let clock = map_clock("pickup 1beats\nmeter 4/4, bridge: 7/8\ntempo ramp(90bpm -> 140bpm)\nform intro:4 verse:8 chorus:8 verse:8 chorus:8 bridge:4 chorus:8 outro:4\n")?
         for section in clock.sections {

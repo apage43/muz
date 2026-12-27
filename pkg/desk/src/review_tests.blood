@@ -9,14 +9,14 @@ priv fn review_test_request() -> session.RequestRecord {
         ] }
 }
 
-priv fn review_test_desk() -> session.Desk needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } {
+priv fn review_test_desk() -> session.Desk needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.tasks.Tasks } {
     let live = session.open("")
     live.review.requests.push(review_test_request())
     live
 }
 
 test "blind answers and slots stay anonymous and follow stored identities after a candidate reorder" {
-    let live = provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } { review_test_desk() }
+    let live = provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec, std.tasks.PoolTasks } { review_test_desk() }
     let r = move live.review
     let d = Discussion {}
     review_slots(mut d, r)
@@ -39,7 +39,7 @@ priv fn review_test_draw(s: Studio, mut v: ui.View<Msg>) {
 }
 
 test "narrow listening panel keeps confirmation reachable; typing comparison letters never starts playback" {
-    let live = provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } { review_test_desk() }
+    let live = provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec, std.tasks.PoolTasks } { review_test_desk() }
     let s = Studio { live: move live, page: .Review, discussion: Discussion { tab: .Listen } }
     s.live.review.ready = true
     s.live.review.a = "dry"; s.live.review.b = "wet"

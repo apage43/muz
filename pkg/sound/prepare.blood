@@ -159,7 +159,7 @@ pub fn prepare(mut m: score.Score, revision: str) -> Plan needs { dsp.Math } fai
 }
 
 priv fn resources(mut d: Device, mut env: muse.Env, root: str, revision: str, retain: bool)
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { roll.Error } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { roll.Error } {
     if d.hosted {
         try { resolve_plugin(mut d, root, retain)? } catch {
             plugs.Error { message } => fail issue(d.site, "E0374", "Plugin `${d.path}`: $message")
@@ -197,7 +197,7 @@ priv fn resources(mut d: Device, mut env: muse.Env, root: str, revision: str, re
 }
 
 priv fn load_device(mut d: Device, mut env: muse.Env, root: str, revision: str, retain: bool)
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } {
     if d.unavailable.is_some() { return }
     try { resources(mut d, mut env, root, revision, retain)? } catch {
         e => { if e.site.end == 0 { e.site = d.site }; d.unavailable = .Some(move e) }
@@ -207,7 +207,7 @@ priv fn load_device(mut d: Device, mut env: muse.Env, root: str, revision: str, 
 /// Check every instantiated device without running a plugin, compiling a JIT
 /// kernel, or retaining a whole project's decoded sample banks at once.
 pub fn preflight(mut m: score.Score, mut p: Plan, root: str, revision: str)
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } {
     for d in mut p.devices {
         if !d.definition { load_device(mut d, mut m.env, root, revision, false) }
     }
@@ -230,7 +230,7 @@ priv fn pressure_warning(mut d: Device, r: Route, m: score.Score) {
 /// Dependency errors attach to the exact owner. Editing, static analysis and
 /// rendering an unrelated stem remain possible when one instrument is absent.
 pub fn load(mut m: score.Score, mut p: Plan, root: str, revision: str, options: Options)
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { roll.Error } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { roll.Error } {
     let selection = select(m.routing, p, options, [])?
     let sha = std.crypto.Sha256.new()
     sha.update(revision)
@@ -246,7 +246,7 @@ pub fn load(mut m: score.Score, mut p: Plan, root: str, revision: str, options: 
 /// Re-resolve external dependencies before reusing a staged native rig.
 /// Reject a changed binary, alias or preset under a pinned plan.
 pub fn revalidate(mut m: score.Score, mut p: Plan, root: str, revision: str, opts: Options)
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { roll.Error } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { roll.Error } {
     let active = active_routes(m.routing, p, opts)?
     let sha = std.crypto.Sha256.new()
     sha.update(revision)

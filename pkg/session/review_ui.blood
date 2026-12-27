@@ -68,7 +68,7 @@ pub fn review_drafts(s: Desk, history: bool) -> Vec<ReviewDraft> needs { std.sys
 
 // Validate the entire ordered set before changing any part of the installed
 // decision. A partial preview, or the first member alone, is not this pair.
-priv fn review_attach(mut s: Desk, p: Project, id: str) needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+priv fn review_attach(mut s: Desk, p: Project, id: str) needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     let next = resolve(p, id)?
     let ids = std.text.split_views(id, ",")
     let scope = ""
@@ -97,7 +97,7 @@ priv fn review_attach(mut s: Desk, p: Project, id: str) needs { dsp.Math, std.sy
 }
 
 pub fn review_change(mut s: Desk, action: str, ids: Vec<str>) -> Reply
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.tasks.Tasks } fails { Error } {
     if ids.is_empty() { fail conflict("Select a pending change") }
     let p = fresh(s)?
     if action == "review" {

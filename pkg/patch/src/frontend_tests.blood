@@ -237,7 +237,7 @@ patch stacked(which = -1, base: Freq = 220Hz, double: Freq = base * 2) : Instrum
 }
 
 test "frontend static and prepared graph agree for shipped score patches" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         for path in ["examples/midnight_arpeggio.mz", "examples/centrifuge_band.mz", "examples/polyrhythm_etude/lead.mz", "examples/decision/tape_warmth.mz"] {
             let text = std.sys.Fs.read_text(path)?
             let decls = Vec.new<roll.Decl>()

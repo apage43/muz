@@ -39,7 +39,7 @@ priv fn rewrite_change(p: Project, move d: Draft, move projection: Projection) -
 
 // Re-project even on the original base. The embedded file is evidence of the
 // reviewed bytes, never an instruction to replace an arbitrary source file.
-priv fn project_override(p: Project, mut c: Change) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+priv fn project_override(p: Project, mut c: Change) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     if !c.primary_file.is_empty() && c.primary_file != p.file { fail conflict("Rewrite belongs to ${c.primary_file}, not ${p.file}") }
     let .Some(r) = c.rewrite.take() else { fail conflict("Missing pinned rewrite") }
     let d = move r.draft
@@ -108,7 +108,7 @@ priv fn apply_override(p: Project, draft: Draft, id: str, mut edits: Vec<journal
     publish(p, "write:${p.generation}:$id", mut edits, .Some(next))?
 }
 
-pub fn edit_rewrite(mut s: Desk, id: str) needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+pub fn edit_rewrite(mut s: Desk, id: str) needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.tasks.Tasks } fails { Error } {
     if s.writing.is_some() && s.change != id { fail conflict("Finish the current Sketch decision first") }
     let p = fresh(s)?
     let _ = resolve(p, id)?

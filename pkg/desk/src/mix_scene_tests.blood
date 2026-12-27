@@ -14,7 +14,7 @@ priv fn mix_scene_paint(mut scene: ui.Scene<Msg>, s: Studio) {
 }
 
 test "mix narrow last bank keeps master fixed and routes a drag to the correct strip, not its visible ordinal" {
-    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec, std.tasks.PoolTasks } {
         mix_scene_last(Studio { live: session.open("") })
     }
 }
@@ -48,7 +48,7 @@ priv fn mix_scene_last(move s: Studio) {
 }
 
 test "mix flow graph grows beyond one page, chain controls and inspector retain the ranked instance at minimum width" {
-    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, journal.Os, waves.Codec, std.tasks.PoolTasks } {
         mix_scene_chain(Studio { live: session.open("") })
     }
 }

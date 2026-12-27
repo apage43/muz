@@ -178,7 +178,7 @@ priv fn inspect_scene_test(mut s: Studio, width: f32, height: f32) needs { dsp.M
 }
 
 test "Inspector: changing a path cannot select a sibling channel, bank or delayed writer" {
-    provide { std.sys.Host, journal.Os, patch.Jit, waves.Codec } {
+    provide { std.sys.Host, journal.Os, patch.Jit, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bmz-inspect")?
         defer dir.close_quiet()
         let file = dir.join("spine.mz")?

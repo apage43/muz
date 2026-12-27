@@ -65,7 +65,7 @@ pub struct ControlReview {
 }
 
 pub fn control_review(s: Desk, point: ControlPoint, linked: bool) -> ControlReview
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.tasks.Tasks } fails { Error } {
     let req = control_request(s, point, linked)?
     let p = fresh(s)?
     let result = project_stage(p, req)?
@@ -95,7 +95,7 @@ pub fn control_review(s: Desk, point: ControlPoint, linked: bool) -> ControlRevi
 }
 
 pub fn control_stage(mut s: Desk, review: ControlReview, acknowledged: [str])
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.tasks.Tasks } fails { Error } {
     if s.project != review.project || s.revision != review.revision { fail conflict("Project changed · review the control again") }
     let prior = review.request
     let req = control_request(s, review.point, prior.linked)?

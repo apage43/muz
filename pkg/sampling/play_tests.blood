@@ -57,7 +57,7 @@ priv fn player_level(b: Bank, pitch: f64, hz: f64) -> f64 needs { dsp.Math } {
 }
 
 test "octave-up SFZ and zones reject the 15 kHz fold to 18 kHz by over 60 dB" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-fold")?
         defer dir.close_quiet()
         let path = dir.join("tone.wav")?
@@ -80,8 +80,40 @@ test "octave-up SFZ and zones reject the 15 kHz fold to 18 kHz by over 60 dB" {
     }
 }
 
+test "parallel zone reads preserve shared slices, warp order and the first bad zone" {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("sample-order")?
+        defer dir.close_quiet()
+        let site = roll.Site { start: 29 }
+        player_wave(dir.join("chord.wav")?, 8000, player_sine(8000, 4096, 200.0))?
+        player_wave(dir.join("tick.wav")?, 8000, [0.25, 0.5, 0.75])?
+        let chord = player_zone("chord.wav")
+        let stretch = chord.clone()
+        muse.put(mut stretch, "warp", muse.string("beats"))
+        muse.put(mut stretch, "stretch", muse.num(2.0))
+        let tick = player_zone("tick.wav")
+        let device = player_zones([move stretch, tick.clone(), chord.clone(), tick.clone()])
+        let bank = load(dir.path(), device, site)?
+        let serial = provide { std.tasks.Tasks.Deterministic } { load(dir.path(), device, site)? }
+        assert bank.digest == serial.digest
+        let files = bank.program.clips
+        assert files.len() == 3 && files[0].frames == 4096 && files[1].frames == 8192
+        assert files[2].frames == 3 && files[2].pcm[0] == 0.25
+        let ids = bank.program.regions
+        assert ids[0].sample == 1 && ids[1].sample == 2 && ids[2].sample == 0 && ids[3].sample == 2
+        muse.put(mut chord, "offset_s", muse.num(1.0))
+        let broken = player_zones([move tick, move chord, player_zone("missing.wav")])
+        let .Err(e) = try load(dir.path(), broken, site) else { assert false; return }
+        assert e.site.start == 29 && e.message.contains("chord.wav") && e.message.contains("slice")
+        let kit = muse.Value { kind: "device", text: "synth.kit" }
+        muse.put(mut kit, "pads", muse.list([muse.record()]))
+        let .Err(missing) = try load(dir.path(), kit, site) else { assert false; return }
+        assert missing.message.contains("Missing kit source")
+    }
+}
+
 test "unity, fractional roots, cubic downward interpolation, velocity bounds and note expression" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-unity")?
         defer dir.close_quiet()
         let x: [f32; 8] = [0.0, 0.25, 0.5, -0.25, -0.5, 0.0, 0.0, 0.0]
@@ -117,7 +149,7 @@ test "unity, fractional roots, cubic downward interpolation, velocity bounds and
 }
 
 test "zone readers wrap offsets, respect gate and speed, and never substitute missing or empty slices" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-loop")?
         defer dir.close_quiet()
         let site = roll.Site { start: 41 }
@@ -150,7 +182,7 @@ test "zone readers wrap offsets, respect gate and speed, and never substitute mi
 }
 
 test "SFZ articulation, scope round robin, layered attacks, release_key and pedal-up release" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-art")?
         defer dir.close_quiet()
         player_wave(dir.join("a.wav")?, 48000, Vec.filled<f32>(100, 0.25))?
@@ -197,7 +229,7 @@ test "SFZ articulation, scope round robin, layered attacks, release_key and peda
 }
 
 test "cloned SFZ checkpoint restores an evolving filtered loop and an in-flight pressure ramp bit for bit" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-mod")?
         defer dir.close_quiet()
         player_wave(dir.join("tone.wav")?, 48000, player_sine(48000, 480, 1000.0))?
@@ -236,7 +268,7 @@ test "cloned SFZ checkpoint restores an evolving filtered loop and an in-flight 
 }
 
 test "grid and onset slicing play the two transients in score order from one decoded asset" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-slice")?
         defer dir.close_quiet()
         let path = dir.join("beats.wav")?
@@ -267,7 +299,7 @@ test "grid and onset slicing play the two transients in score order from one dec
 }
 
 test "round robin directory, choke groups, kit paths and voice stealing have audible outcomes" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-rr")?
         defer dir.close_quiet()
         player_wave(dir.join("a_C4.wav")?, 48000, Vec.filled<f32>(4000, 0.25))?
@@ -317,7 +349,7 @@ test "round robin directory, choke groups, kit paths and voice stealing have aud
 }
 
 test "pitch-preserving beat and spectral warps double duration without dropping an octave" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-warp")?
         defer dir.close_quiet()
         player_wave(dir.join("tone.wav")?, 48000, player_sine(48000, 9600, 1000.0))?
@@ -333,7 +365,7 @@ test "pitch-preserving beat and spectral warps double duration without dropping 
 }
 
 test "SFZ group limits fade older notes, a CC-only trigger waits for a changed controller" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-limit")?
         defer dir.close_quiet()
         player_wave(dir.join("tap.wav")?, 48000, Vec.filled<f32>(1200, 0.125))?
@@ -363,7 +395,7 @@ test "SFZ group limits fade older notes, a CC-only trigger waits for a changed c
 }
 
 test "asset-backed clean strat runs the studio envelope and filter, and refuses a second oscillator" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-strat")?
         defer dir.close_quiet()
         player_wave(dir.join("strat.wav")?, 48000, player_sine(48000, 2048, 3000.0))?
@@ -395,7 +427,7 @@ test "asset-backed clean strat runs the studio envelope and filter, and refuses 
 }
 
 test "stereo WavPack playback follows bends, ignores a stale slur release and aligns timeline starts" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-stereo")?
         defer dir.close_quiet()
         let path = dir.join("stereo.wv")?
@@ -436,7 +468,7 @@ test "stereo WavPack playback follows bends, ignores a stale slur release and al
 }
 
 test "a mono sampler restores held expression across canonical slots, retriggering only for Mono" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-mono")?
         defer dir.close_quiet()
         player_wave(dir.join("line.wav")?, 8000, [0.125, 0.25, 0.375, 0.5, 0.625, 0.75])?
@@ -471,7 +503,7 @@ test "a mono sampler restores held expression across canonical slots, retriggeri
 }
 
 test "unmapped mono attacks leave the sounding zone and its release intact" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-mono-miss")?
         defer dir.close_quiet()
         player_wave(dir.join("held.wav")?, 8000, [0.125, 0.25, 0.375, 0.5, 0.625, 0.75])?
@@ -503,7 +535,7 @@ test "unmapped mono attacks leave the sounding zone and its release intact" {
 }
 
 test "a routed sample pad ignores source key bounds and transposition, and chokes over eight milliseconds" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-pad")?
         defer dir.close_quiet()
         let pcm = Vec.filled<f32>(100, 0.5)
@@ -532,7 +564,7 @@ test "a routed sample pad ignores source key bounds and transposition, and choke
 }
 
 test "SFZ CC receipts rotate on duplicates but only changes trigger and note velocity remains distinct from CC131" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-receipts")?
         defer dir.close_quiet()
         player_wave(dir.join("a.wav")?, 8000, [0.5])?
@@ -563,7 +595,7 @@ test "SFZ CC receipts rotate on duplicates but only changes trigger and note vel
 }
 
 test "SFZ pressure changes playback step on the event frame; glides retain trigger-key and velocity modulation" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-pressure")?
         defer dir.close_quiet()
         player_wave(dir.join("line.wav")?, 8000, [0.125, 0.25, 0.375, 0.5, 0.625, 0.75])?
@@ -589,7 +621,7 @@ test "SFZ pressure changes playback step on the event frame; glides retain trigg
 }
 
 test "SFZ timed off-by freezes the attack level, does not restart on key-up and finishes its quiet tail" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-time")?
         defer dir.close_quiet()
         player_wave(dir.join("loop.wav")?, 8000, [0.5, 0.5, 0.5, 0.5])?
@@ -616,7 +648,7 @@ test "SFZ timed off-by freezes the attack level, does not restart on key-up and 
 }
 
 test "zone slurs keep their recording across a velocity hole and CC123 releases even one-shot loops" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-hole")?
         defer dir.close_quiet()
         player_wave(dir.join("loop.wav")?, 8000, [0.5, 0.5, 0.5, 0.5])?
@@ -649,7 +681,7 @@ test "zone slurs keep their recording across a velocity hole and CC123 releases 
 }
 
 test "PolyLegato preserves chord siblings and transfers the nearest sounding layer to the new slot" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-poly")?
         defer dir.close_quiet()
         player_wave(dir.join("low.wav")?, 8000, [0.125, 0.25, 0.375])?
@@ -692,7 +724,7 @@ test "PolyLegato preserves chord siblings and transfers the nearest sounding lay
 }
 
 test "directory layers use raw linear velocity and rotate independently on either side of the midpoint" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-dir")?
         defer dir.close_quiet()
         player_wave(dir.join("a_C4.wav")?, 8000, [0.25])?
@@ -714,7 +746,7 @@ test "directory layers use raw linear velocity and rotate independently on eithe
 }
 
 test "SFZ composes key tracking, coarse and fine tuning, then exits the inclusive sustain loop on release" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-sustain")?
         defer dir.close_quiet()
         player_wave(dir.join("line.wav")?, 8000, [0.0, 0.125, 0.25, 0.375, 0.5, 0.625])?
@@ -739,7 +771,7 @@ test "SFZ composes key tracking, coarse and fine tuning, then exits the inclusiv
 }
 
 test "upward sampler reads blend out the Nyquist component and confine ringing to eight sinc lobes" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("sample-bandlimit")?
         defer dir.close_quiet()
         let wave = Vec.filled<f32>(96, 0.0)

@@ -271,7 +271,7 @@ pub fn analyze(mut env: muse.Env, definition: roll.Site, device: muse.Value, sco
 }
 
 pub fn build(mut env: muse.Env, definition: roll.Site, device: muse.Value, root: str, scope: str, revision: str,
-             compact_pad: bool = false) -> Program needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { roll.Error } {
+             compact_pad: bool = false) -> Program needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { roll.Error } {
     let c = lower_patch(mut env, definition, device, scope, revision)?
     let p = move c.p
     if device.kind != "null" {

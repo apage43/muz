@@ -11,7 +11,7 @@ priv fn budgeted_frame(p: Program, mut s: State, input: Input) -> Stereo needs {
 }
 
 test "Air recompiles arbitrary body edits, preserves separate channels and shares automated tone" {
-    provide { std.sys.Host, waves.Codec, Jit } {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
         let source = fixture()?
         let p = air_program(source)?
         let quiet = air_program(source.replace("22%", "0%"))?
@@ -48,7 +48,7 @@ test "Air recompiles arbitrary body edits, preserves separate channels and share
 }
 
 test "checkpoint identity includes revision, instance scope, binding, sample rate and program body" {
-    provide { std.sys.Host, waves.Codec, Jit } {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
         let source = fixture()?
         let p = air_program(source)?
         let saved = {
@@ -171,7 +171,7 @@ priv fn budgeted_tick(p: Program, mut s: State, params: [f64], input: Input) -> 
 }
 
 test "native and VM exchange delay and FIR history on 1-7 frames, tiled and irregular blocks" {
-    provide { std.sys.Host, waves.Codec, Jit } {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
         let fx = r#"patch matrix(mix: Ratio = 27%) : Fx {
             oversample(1)
             node previous = delay.read(0.4ms, max_s = 2ms, interp = "allpass")

@@ -67,7 +67,7 @@ priv fn add_change(c: Change, mut edits: Vec<journal.Edit>) -> str {
     id
 }
 
-priv fn project_stage(p: Project, req: Request) -> StageReport needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+priv fn project_stage(p: Project, req: Request) -> StageReport needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     let draft = Change { base: p.revision.clone(), target: "", node: req.node.clone(), param: req.param.clone(),
         index: req.index, target_file: req.target.clone(), from_db: req.before, to_db: req.after,
         linked: req.linked || req.automatic, summary: req.summary.clone() }
@@ -103,7 +103,7 @@ priv fn same_gesture(p: Project, old: Change, current: Change) -> bool fails { E
     false
 }
 
-priv fn stage(p: Project, req: Request) -> StageReport needs { dsp.Math, std.sys.Fs, std.sys.Env, journal.Os, waves.Codec } fails { Error } {
+priv fn stage(p: Project, req: Request) -> StageReport needs { dsp.Math, std.sys.Fs, std.sys.Env, journal.Os, waves.Codec, std.tasks.Tasks } fails { Error } {
     let result = project_stage(p, req)?
     if req.automatic { return result }
     result.preview = false

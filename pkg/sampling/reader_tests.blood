@@ -1,7 +1,7 @@
 namespace sampling
 
 test "patch one-shot selection checks all ranges and keeps the original reader through pitch changes" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("reader-key")?
         defer dir.close_quiet()
         player_wave(dir.join("zone.wav")?, 8000, [0.0, 1.0, -1.0, 0.0])?
@@ -29,7 +29,7 @@ test "patch one-shot selection checks all ranges and keeps the original reader t
 }
 
 test "reversed patch one-shot exits at the start, not on a silent sample or a stationary cursor" {
-    provide { dsp.Math, std.sys.Host, waves.Codec } {
+    provide { dsp.Math, std.sys.Host, waves.Codec, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("reader-reverse")?
         defer dir.close_quiet()
         player_wave(dir.join("zone.wav")?, 8000, [0.5, 0.0, 0.0])?

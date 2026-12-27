@@ -1,7 +1,7 @@
 namespace session
 
 test "Desk linked review includes computed readers, refuses partial bus approval and withdraws only an explicit move" {
-    provide { std.sys.Host, journal.Os, waves.Codec, output.Linux, patch.Jit, host.Worker } {
+    provide { std.sys.Host, journal.Os, waves.Codec, output.Linux, patch.Jit, host.Worker, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-scope")?
         defer tmp.close_quiet()
         let path = tmp.join("song.mz")?
@@ -45,7 +45,7 @@ bus hall = [] -> master @ shared
 }
 
 test "Desk stages the selected native slot, not a same-valued neighbour or an unrelated pan audition" {
-    provide { std.sys.Host, journal.Os, waves.Codec, output.Linux, patch.Jit, host.Worker } {
+    provide { std.sys.Host, journal.Os, waves.Codec, output.Linux, patch.Jit, host.Worker, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bmz-point")?
         defer tmp.close_quiet()
         let path = tmp.join("song.mz")?

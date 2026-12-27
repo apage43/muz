@@ -210,7 +210,7 @@ priv fn projection(mut s: Desk, p: Project) needs { dsp.Math } fails { Error } {
     else if warnings > 1 { s.status.push(" · $warnings warnings") }
 }
 
-priv fn fresh(s: Desk) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+priv fn fresh(s: Desk) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.tasks.Tasks } fails { Error } {
     if s.unsaved { fail conflict("Save the new score first · draft retained") }
     let p = if s.saved is .Some(base) { load_project(s.project, .Some(base.music))? } else { project(s.project)? }
     if p.revision != s.revision { fail conflict("Source changed on disk · reopen to review; draft retained") }
@@ -226,11 +226,11 @@ priv fn forget_comparison(mut s: Desk) {
     s.comparison = .None
 }
 
-priv fn attach(mut s: Desk, p: Project, id: str) needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+priv fn attach(mut s: Desk, p: Project, id: str) needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     review_attach(mut s, p, id)?
 }
 
-priv fn discover(mut s: Desk, p: Project) needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+priv fn discover(mut s: Desk, p: Project) needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     let dir = std.path.join(p.root, ".bmz")
     if !exists(dir)? { return }
     let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_error(e) }
@@ -261,7 +261,7 @@ pub fn evidence_source(mut s: Desk, path: str, message: str) needs { std.sys.Fs 
     s.status = message.clone()
 }
 
-pub fn open(path: str) -> Desk needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } {
+pub fn open(path: str) -> Desk needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.tasks.Tasks } {
     let s = shell(path)
     if path.is_empty() { s.status = "New opens an empty score · or choose a .mz file, project or library"; return s }
     try {
@@ -282,7 +282,7 @@ pub fn open(path: str) -> Desk needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sy
     s
 }
 
-pub fn resume(mut s: Desk, id: str) needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } {
+pub fn resume(mut s: Desk, id: str) needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.tasks.Tasks } {
     try { let p = fresh(s)?; attach(mut s, p, id)? } catch { e => {
         s.change = ""; s.diff = ""; s.staged = false
         forget_comparison(mut s)

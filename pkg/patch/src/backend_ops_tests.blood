@@ -54,7 +54,7 @@ priv fn has_op(p: Program, op: Op) -> bool {
 }
 
 test "every operator: compiled voice and effect exchange sample cursors, envelopes and feedback at both rates and all factors" {
-    provide { std.sys.Host, waves.Codec, Jit } {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("patch-ops")?
         defer dir.close()?
         let source = synthesis_source()

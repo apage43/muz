@@ -25,14 +25,14 @@ priv fn projected(move p: Project, path: str, unsaved: bool) -> Desk needs { dsp
     s
 }
 
-pub fn untitled(path: str, source: str) -> Desk needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+pub fn untitled(path: str, source: str) -> Desk needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     if exists(path)? { fail conflict("$path already exists · open it or choose another name") }
     resume_blank(path, source)?
 }
 
 // A parked draft still owns its in-memory score if someone else has created
 // the destination in the meantime. Journal creation still requires absence.
-pub fn resume_blank(path: str, source: str) -> Desk needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+pub fn resume_blank(path: str, source: str) -> Desk needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     let dest = std.path.normalize(path)
     let root = std.path.parent(dest) ?? "."
     if !dest.ends_with(".mz") || (std.path.file_name(dest) ?? "") == "spine.mz" {
@@ -171,7 +171,7 @@ priv fn rewrite_file(p: Project, draft: Draft) -> u64 fails { Error } {
     fail conflict("The file targeted by this draft is no longer part of the piece")
 }
 
-priv fn candidate_score(p: Project, d: Draft) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+priv fn candidate_score(p: Project, d: Draft) -> Project needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { Error } {
     let candidate = revise(p, rewrite_file(p, d)?, d.body)?
     if d.target != candidate.revision { fail conflict("The projection changed · return to Sketch and review it again") }
     candidate
@@ -198,7 +198,7 @@ pub fn restore_draft(mut s: Desk, move d: Draft) {
 }
 
 pub fn stage_score(mut s: Desk, file: u64, body: str, part: str, track_name: str, occurrence: str, start: u64, end: u64, move passage: sketch.Passage)
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.tasks.Tasks } fails { Error } {
     if s.staged { fail conflict("Finish the staged decision first · Sketch retained") }
     let current: Option<Project> = if s.unsaved { .None } else { .Some(fresh(s)?) }
     let .Some(base) = s.saved else { fail conflict("No active score") }
@@ -363,7 +363,7 @@ priv fn equivalent(a: Project, b: Project) needs { dsp.Math } fails { Error } {
 }
 
 priv fn publish_split(p: Project, dest: str, files: [roll.Source])
-        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec } fails { Error } {
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, waves.Codec, std.tasks.Tasks } fails { Error } {
     let parent = std.path.parent(dest) ?? "."
     let root = if parent.is_empty() { "." } else { parent.clone() }
     let leaf = std.path.file_name(dest) ?? ""
