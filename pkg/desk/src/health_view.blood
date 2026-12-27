@@ -94,7 +94,12 @@ priv fn health_shelf(mut v: ui.View<Msg>, s: Studio, width: f32) {
         let (summary, tone) = health_summary(j)
         text_block(mut v, "job", summary, 14.0, if tone == DIM { INK } else { tone }, ui.FACE_SEMIBOLD)
         if j.id != 0 { text_block(mut v, "identity", "Job ${j.id}  /  ${short_id(j.revision)}", 12.0, DIM, ui.FACE_MONO) }
-        if session.updating(live) { text_block(mut v, "mix", "Preparing mix · ${session.mix_percent(live)}%", 13.0, BLUE, ui.FACE_MEDIUM) }
+        if session.starting(live) {
+            let (stage, detail) = session.startup_progress(live)
+            text_block(mut v, "mix", "$stage  $detail", 13.0, BLUE, ui.FACE_MEDIUM)
+        } else if session.streaming(live) {
+            text_block(mut v, "mix", "Audio prepared · ${session.mix_percent(live)}%", 13.0, BLUE, ui.FACE_MEDIUM)
+        } else if session.updating(live) { text_block(mut v, "mix", "Updating mix · ${session.mix_percent(live)}%", 13.0, BLUE, ui.FACE_MEDIUM) }
         if live.recorder.busy {
             button(mut v, "record", "Bounce ${(live.recorder.progress * 100.0).to_u64()}% · Manage", false, .View(.Record))
         }
@@ -149,6 +154,7 @@ priv fn health_state(live: session.Desk) -> (str, u32) {
     if t.stale { return ("Stale · last receipt", AMBER) }
     if t.blending { return ("Crossfade", AMBER) }
     if t.pending || live.reconciling { return ("Awaiting consumption", AMBER) }
+    if session.streaming(live) && !t.playing { return ("Refilling · playhead held", AMBER) }
     if !t.playing { return ("Idle · sink ready", DIM) }
     if !t.heard { return ("Running · no listening credit", BLUE) }
     ("Live", LIME)
@@ -182,7 +188,12 @@ priv fn health_output(mut v: ui.View<Msg>, s: Studio, width: f32) {
         health_fact(mut v, "rate", "DEVICE", rate, INK)
         let cpu = if t.rate == 0 { "—" } else { "${health_load(t.cpu_ns)}  /  ${health_load(t.peak_ns)}" }
         health_fact(mut v, "cpu", "CPU  /  PEAK", cpu, if t.peak_ns >= 10000000 { AMBER } else { INK })
-        health_fact(mut v, "loss", "UNDERRUNS", "${t.underruns} short  ·  ${t.missing} missing frames", if t.missing > 0 { ROSE } else { INK })
+        let dropped = t.missing - t.starved
+        health_fact(mut v, "loss", "UNDERRUNS", "${t.underruns} short  ·  $dropped missing frames", if dropped > 0 { ROSE } else { INK })
+        if t.starved != 0 {
+            let tenths = t.starved / 4800
+            health_fact(mut v, "held", "REFILLS", "${tenths / 10}.${tenths % 10} s waiting for audio this session", AMBER)
+        }
         let midi = if t.midi_lost { "Lost · reconnect input" } else if t.midi_connected { "Connected" } else { "Off" }
         health_fact(mut v, "midi", "MIDI", "$midi · ${t.unsupported} unsupported", if t.midi_lost { ROSE } else if t.midi_connected { MINT } else { DIM })
         v.rect("scoreRule", ui.Box { h: .Fixed(1.0), style: surface(mut v, EDGE) })

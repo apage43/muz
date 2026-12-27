@@ -25,6 +25,35 @@ priv fn play_presented(s: Desk, q: SeekStats, pcm: [f32]) fails { Error } {
     if left != st.left || right != st.right { fail engine_problem("playback at sink differs from submitted PCM") }
 }
 
+// Re-enter through the real Play gesture after EOF, or pause and return to
+// the cue while the renderer still owns a suffix. Don't count a queued page
+// as playback: the new generation must advance at the paced sink.
+priv fn check_replay(mut s: Desk, mut q: SeekStats, expected: [f32], r: EngineReport)
+        needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, Rendering, waves.Codec } fails { Error } {
+    if !q.finished { decide(mut s, .Play)? }
+    if !q.finished || q.cue != 0 { decide(mut s, .Seek(q.cue))? }
+    let warm = SeekProbe { active: true, cue: q.cue }
+    let began = std.perf.now_ns()
+    decide(mut s, .Play)?
+    drive_mix(mut s, mut warm)?
+    if !s.requested || warm.work != 0 || warm.samples.is_empty() || warm.samples.len() > expected.len() {
+        fail engine_problem("Play rebuilt or discarded the prepared performance")
+    }
+    for i in 0..warm.samples.len() {
+        if warm.samples[i].to_bits() != expected[i].to_bits() { fail engine_problem("replay changed sample $i") }
+    }
+    loop {
+        let st = engine_wait(mut s.player, r, began + ENGINE_TIMEOUT)?
+        if st.pending { continue }
+        if st.missing != 0 || st.underruns != 0 || st.frame <= q.cue || st.frame != q.cue + st.meter_frame {
+            fail engine_problem("replay skipped the cue or lost frames")
+        }
+        q.replay_ns = std.perf.now_ns() - began
+        q.reused_frames = warm.samples.len() / 2
+        break
+    }
+}
+
 priv fn check_play(mut s: Desk, move p: Project, mut r: EngineReport, launched: u64)
         needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, relay.Os, output.Linux, Rendering, waves.Codec } fails { Error } {
     projection(mut s, p)?
@@ -61,11 +90,10 @@ priv fn check_play(mut s: Desk, move p: Project, mut r: EngineReport, launched: 
         if !q.finished && mix_ready(s) && probe.samples.len() / 2 < lead {
             drive_mix(mut s, mut probe)?
             q.pumps += 1
-            // A slow graph can need minutes of lead. Report an unplayed
-            // window, never a zero-dropout pass, and cancel via Desk's own
-            // transport before starting an offline job or creating a take.
-            if !s.requested && (auto_preparing(s) || probe.emitted >= lead) {
-                q.outcome = if auto_preparing(s) { "auto_bounce" } else { "preparing" }
+            // An underpowered graph may need more lead than this probe can
+            // sample. Never turn an unplayed window into a no-dropout pass.
+            if !s.requested && probe.emitted >= lead {
+                q.outcome = "preparing"
                 q.reference = "none"
                 q.decision_ns = std.perf.now_ns() - probe.began
                 decide(mut s, .Play)?
@@ -89,7 +117,7 @@ priv fn check_play(mut s: Desk, move p: Project, mut r: EngineReport, launched: 
         refresh(mut s)
         let st = s.telemetry
         engine_status(st, r)?
-        q.starved_frames = st.missing
+        q.starved_frames = st.starved
         if st.underruns != 0 || st.missing != 0 { fail engine_problem("paced playback lost ${st.missing} frames (${st.underruns} underruns)") }
         if q.finished {
             if !st.finished || st.pending || st.playing || st.consumed != r.paced_frames || st.frame != q.cue + r.paced_frames {
@@ -120,6 +148,7 @@ priv fn check_play(mut s: Desk, move p: Project, mut r: EngineReport, launched: 
     }
     engine_tally(mut s.player, mut r)?
     if r.sink_underruns != 0 || r.missing_frames != 0 { fail engine_problem("lost frames before stopping playback") }
+    check_replay(mut s, mut q, probe.samples, r)?
     decide(mut s, .Stop)?
     q.stopped = !s.active && !s.requested && !updating(s) && !output.poll(mut s.player).active
     if !q.stopped { fail engine_problem("playback worker remained active after stop") }

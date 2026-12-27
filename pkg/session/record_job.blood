@@ -64,6 +64,7 @@ priv fn take_playback(mut s: Desk, i: u64, samples: [f32]) needs { output.Linux 
     if !ok { refresh(mut s); fail conflict(s.status) }
     s.origin = first
     s.loop_start = first
+    s.meter_offset = 0
     s.loop_end = if row.looped { end } else { s.sections[s.sections.len() - 1].end }
     position_playhead(mut s, first + offset, false)
     s.playback = mode
@@ -125,8 +126,16 @@ priv fn take_load(mut s: Desk, mut w: TakeWork) -> bool needs { std.sys.Fs, jour
                 if !s.recorder.request.id.is_empty() {
                     fail conflict("Original audio missing or damaged · Retry or re-render the selected scope")
                 }
-                // Only an unpinned request for the current mix may recover
-                // from a miss by rendering again. Never bless damaged bytes.
+                // An ordinary audition is not permission to render a new
+                // exact take on a cache miss. Resume the live chase instead.
+                if s.recorder.mode == .Auto {
+                    s.recorder.history[i].stale = true
+                    s.recorder.active = ""
+                    s.recorder.notice = "Recording unavailable · playing live"
+                    if !s.history_playing.is_empty() { stop(mut s) }
+                    play_saved(mut s)?
+                    return true
+                }
                 w.samples.clear(); w.hash.reset()
                 take_begin(mut w, s)?
                 s.recorder.progress = 0.0

@@ -49,17 +49,19 @@ priv fn run_wave(mut channels: [Channel], m: score.Score, p: Plan, buses: [Bus],
 // on its own process's main thread. Cap simultaneous starts separately from
 // processing width: a single plugin can itself start a bank of loader threads.
 priv fn prepare_channels(m: score.Score, p: Plan, opts: Options, choice: Selection, origin: u64,
-                         key: Option<perform.Plan>, track: u64) -> Vec<Channel>
+                         key: Option<perform.Plan>, track: u64, meter: Setup) -> Vec<Channel>
         needs { patch.Jit, host.Worker, std.tasks.Tasks } {
     let order = p.order.filter { i => choice.active[i] }
+    if meter.enabled { meter.routes.store(order.len(), .Release) }
     let limit = std.num.min(std.tasks.Tasks.width(), 8u64)
     std.tasks.for_n_bounded<Channel>(order.len(), limit) { j =>
         let i = order[j]
         let c = Channel { route: i, cut: choice.frozen[i], level: fader(m, opts, p.routes[i]) }
         // Return even partially wired routes to the engine. It owns all
         // workers and kernels before propagating the first error in order.
-        try { wire_channel(mut c, m, p, opts, choice.through[i], origin, key, track)? }
+        try { wire_channel(mut c, m, p, opts, choice.through[i], origin, key, track, meter)? }
         catch { err => c.problem = .Some(move err) }
+        if meter.enabled && c.problem.is_none() && !setup_cancelled(meter) { let _ = meter.wired.fetch_add(1, .Release) }
         c
     }
 }

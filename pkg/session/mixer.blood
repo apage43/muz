@@ -103,11 +103,24 @@ priv fn install_mix(mut s: Desk, move a: Audio, keep: bool, glide: bool) needs {
 priv fn play_saved(mut s: Desk) needs { patch.Jit, host.Worker } fails { Error } {
     if s.worker_failed { fail conflict("Restart playback first · draft retained") }
     if s.silent.is_none() { fail conflict("No output configured · check BMZ_OUTPUT") }
+    let prepared = s.replay.take()
     cancel_remix(mut s)
     if s.frame == s.loop_end { s.frame = s.loop_start; s.section = 0 }
     s.pending_pause = false
     s.comparing = false
     s.trial = false
+    if prepared is .Some(q) {
+        let at = s.frame + s.post_roll
+        if replay_covers(s, q, at) {
+            q.skip = at - q.cue
+            q.sent = 0
+            q.reusing = true
+            s.remix = .Some(Remix { glide: false, ready: 0, seek: .Some(move q) })
+            s.status = "Resuming prepared audio"
+            return
+        }
+        close_seek(mut q)
+    }
     s.remix = .Some(Remix { glide: false, ready: 0 })
     s.status = if s.fast_seek { "Preparing playback · Space to cancel" }
         else { "Exact seek · replay from the start · Space to cancel" }
@@ -119,9 +132,15 @@ priv struct Remix {
     pass: Option<Collection> = .None
     seek: Option<SeekPass> = .None
     replace: bool = false
+    started: u64 = std.perf.now_ns()
+    wiring: bool = false
+    wired: u64 = 0
+    routes: u64 = 0
+    activity: SetupActivity = .Routing
 }
 
 priv fn cancel_remix(mut s: Desk) needs { patch.Jit, host.Worker } {
+    if s.replay.take() is .Some(q) { close_seek(mut q) }
     if s.remix.take() is .Some(job) {
         if job.pass.take() is .Some(work) { sound.close(mut work.engine) }
         if job.seek.take() is .Some(q) { close_seek(mut q) }
@@ -142,8 +161,13 @@ pub fn mix_percent(s: Desk) -> u64 {
 }
 
 pub fn mix_ready(s: Desk) -> bool {
-    if s.remix is .Some(job) { return std.perf.now_ns() >= job.ready }
+    if s.remix is .Some(job) { return !job.wiring && std.perf.now_ns() >= job.ready }
     false
+}
+
+priv fn reuse_exact(s: Desk, audio: Audio) -> bool {
+    let covers = if s.playback == .Once { audio.end >= s.loop_end } else { audio.end == s.loop_end }
+    audio.start == s.loop_start && covers && !s.fast_seek && !adjusted(s) && !s.touched && s.cuts.is_empty()
 }
 
 // A full replacement preserves the active sink's cursor and glide. A fresh
@@ -171,16 +195,16 @@ priv fn drive_mix(mut s: Desk, mut probe: SeekProbe) needs { Rendering, output.L
         if !done {
             // Spread an unusually large prebuffer over polls, rather than
             // flooding the transport socket with hundreds of sealed files.
-            if q.sent != 0 && !q.pages.is_empty() { job.ready = std.perf.now_ns() + 1_000_000 }
+            if q.sent != 0 && q.skip + q.sent < seek_frontier(q) { job.ready = std.perf.now_ns() + 1_000_000 }
             job.seek = .Some(move q)
             s.remix = .Some(move job)
         } else if job.replace { s.remix = .Some(Remix { glide: job.glide, ready: 0 }) }
+        else if q.mix == s.recorder.mix { s.replay = .Some(move q) }
         return
     }
     let .Some(p) = s.saved else { fail conflict("No score loaded") }
     if job.pass.is_none() && s.cached_loop.take() is .Some(loop_audio) {
-        let covers = if s.playback == .Once { loop_audio.end >= s.loop_end } else { loop_audio.end == s.loop_end }
-        if loop_audio.start == s.loop_start && covers && !s.fast_seek && !adjusted(s) && !s.touched && s.cuts.is_empty() {
+        if reuse_exact(s, loop_audio) {
             loop_audio.meters = std.mem.take(mut s.meters)
             install_mix(mut s, move loop_audio, false, false)?
             s.status = "Exact seek · reused verified audio"

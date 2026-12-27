@@ -91,11 +91,17 @@ priv fn start_button(mut v: ui.View<Msg>) {
     }
 }
 
+priv fn cancel_start(s: Studio) -> Msg {
+    if s.live.requested { return .Act(.Stop) }
+    if !session.updating(s.live) && s.live.recorder.busy { return .Record(.Cancel) }
+    .Act(.Play)
+}
+
 priv fn play_button(mut v: ui.View<Msg>, s: Studio, preparing: bool) {
     let live = s.live
     let pending = session.comparison_pending(live)
     if pending || live.worker_failed || preparing {
-        let action = if pending { Msg.CancelCheck } else if live.worker_failed { Msg.Act(.Restart) } else { Msg.Act(.Play) }
+        let action = if pending { Msg.CancelCheck } else if live.worker_failed { Msg.Act(.Restart) } else { cancel_start(s) }
         tl_button(mut v, "interrupt", if pending || preparing { "Cancel" } else { "Restart" }, 80.0, 30.0, true, move action)
         return
     }
@@ -121,15 +127,13 @@ priv fn desk_minutes(frames: u64) -> str {
     "${two(seconds / 60)}:${two(seconds % 60)}"
 }
 
-priv fn output_state(live: session.Desk, updating: bool, preparing: bool, wide: bool) -> str {
+priv fn output_state(live: session.Desk, updating: bool, wide: bool) -> str {
     if live.worker_failed { "Offline" }
-    else if session.auto_preparing(live) { "Auto ${bounce_percent(live.recorder)}" }
     else if live.telemetry.stale { "No receipt" }
     else if live.reconciling || live.telemetry.pending || live.telemetry.blending { "Updating" }
     else if live.playing && !live.consumed_mix.is_empty() { mix_abbrev(live.consumed_mix, if wide { 28u64 } else { 17u64 }) }
     else if live.frame == live.loop_end && live.loop_end != 0 && !live.requested { "Finished" }
     else if !live.history_playing.is_empty() { "Take ${short_id(live.history_playing)}" }
-    else if preparing { "Preparing ${session.mix_percent(live)}%" }
     else if updating { "Updating mix" }
     else if live.preview { if live.requested { "Audition" } else { "Live mix" } }
     else if live.trial { "Staged" } else if live.unsaved { "New" } else { "Saved" }
@@ -146,20 +150,37 @@ priv fn peak_segments(mut g: ui.canvas.Ctx, y: f32, peak: f32) {
     }
 }
 
+priv fn startup_transport(mut v: ui.View<Msg>, s: Studio, width: f32) {
+    let (stage, detail) = session.startup_progress(s.live)
+    let clock = session.startup_tenths(s.live)
+    let elapsed = "${clock / 10}.${clock % 10} s"
+    v.row("transport", ui.Box { h: .Fixed(DESK_TRANSPORT), gap: 10.0, pad: ui.Insets.xy(12.0, 0.0), align: .Center, style: surface(mut v, PLANE) }) { mut v =>
+        start_button(mut v)
+        play_button(mut v, s, true)
+        chrome_rule(mut v, "rule")
+        if width >= 1040.0 { label(mut v, "pending", "Preparing playback", 13.0, DIM, ui.FACE_MEDIUM) }
+        label(mut v, "stage", stage, 14.0, AMBER, ui.FACE_SEMIBOLD)
+        text_block(mut v, "work", detail, 12.5, INK, ui.FACE_MONO)
+        label(mut v, "elapsed", elapsed, 15.0, PLAYHEAD, ui.FACE_MONO)
+        chrome_rule(mut v, "split")
+        label(mut v, "hint", "Space to cancel", 12.5, INK, ui.FACE_MEDIUM)
+    }
+}
+
 priv fn transport(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math } {
     let live = s.live
+    if session.starting(live) { startup_transport(mut v, s, width); return }
     let tick = std.num.min(conductor.frame_tick(live.clock, live.frame, 48000), live.clock.end - 1)
     let bar = conductor.bar(live.clock, "", tick)
     let beat = 1 + (tick - bar.start) / (4 * roll.PPQ / bar.den)
     let tempo = conductor.bpm(live.clock, tick).round().to_u64()
-    let pending = session.updating(live) || session.auto_preparing(live)
-    let preparing = pending && !live.requested
+    let pending = (session.updating(live) && !session.streaming(live)) || session.auto_preparing(live)
     let wide = width >= 1110.0
     let looped = tl_looped(s)
     let total = tl_total(s)
     v.row("transport", ui.Box { h: .Fixed(DESK_TRANSPORT), gap: 7.0, pad: ui.Insets.xy(12.0, 0.0), align: .Center, style: surface(mut v, PLANE) }) { mut v =>
         start_button(mut v)
-        play_button(mut v, s, preparing)
+        play_button(mut v, s, false)
         let toggle = control_style(mut v, looped, true)
         v.row("loop", ui.Box { w: .Fixed(54.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: toggle }) { mut v =>
             v.on_click(.Timeline(.ToggleLoop))
@@ -180,10 +201,13 @@ priv fn transport(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math }
         let name = section_title(live.clock, bar.section)
         let range = if !looped { "Whole piece" } else if live.loop_start == section.start && live.loop_end == section.end { "Section loop" } else { "Range loop" }
         let context = if width >= 990.0 { "${mix_abbrev(name, if wide { 26u64 } else { 15u64 })}    ·    $range" } else { mix_abbrev(name, 12) }
-        text_block(mut v, "section", context, 13.0, if looped { BLUE } else { INK }, ui.FACE_SEMIBOLD)
+        let refill = session.refill_progress(live)
+        if refill.is_empty() { text_block(mut v, "section", context, 13.0, if looped { BLUE } else { INK }, ui.FACE_SEMIBOLD) }
+        else { text_block(mut v, "refill", refill, 13.0, AMBER, ui.FACE_SEMIBOLD) }
         label(mut v, "tempo", "${bar.num}/${bar.den}   $tempo BPM", 12.5, INK, ui.FACE_MONO)
         chrome_rule(mut v, "split")
-        if live.missing > 0 { label(mut v, "missing", "${live.missing} missing", 12.0, ROSE, ui.FACE_SEMIBOLD) }
+        let missing = live.telemetry.missing - live.telemetry.starved
+        if missing > 0 { label(mut v, "missing", "$missing missing", 12.0, ROSE, ui.FACE_SEMIBOLD) }
         else if width >= 1060.0 || live.sink == "null" {
             label(mut v, "sink", mix_abbrev(live.output_name, if wide { 24u64 } else { 15u64 }), 12.5, DIM, ui.FACE_MEDIUM)
         }
@@ -194,8 +218,8 @@ priv fn transport(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math }
             }
             v.describe(ui.READ_ONLY, "Stereo output peaks")
         }
-        let state = output_state(live, pending, preparing, wide)
-        let color = if live.worker_failed || live.telemetry.stale { ROSE } else if pending || live.trial || live.preview || !live.history_playing.is_empty() { AMBER } else { MINT }
+        let state = if !refill.is_empty() { "Held" } else { output_state(live, pending, wide) }
+        let color = if live.worker_failed || live.telemetry.stale { ROSE } else if pending || !refill.is_empty() || live.trial || live.preview || !live.history_playing.is_empty() { AMBER } else { MINT }
         label(mut v, "version", state, 13.0, color, ui.FACE_SEMIBOLD)
     }
 }
@@ -207,7 +231,12 @@ priv fn status_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
         let color = if fault { ROSE } else if s.pad.dirty { AMBER } else if live.playing { MINT } else { DIM }
         v.rect("lamp", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { radius: 3.5, bg: .Some(rgb(color)) }) })
         if s.pad.dirty { label(mut v, "draft", "Sketch draft", 12.5, AMBER, ui.FACE_SEMIBOLD) }
-        let text = if session.comparison_pending(live) { session.comparison_status(live) } else { live.status.clone() }
+        let text = if session.comparison_pending(live) { session.comparison_status(live) }
+            else if s.page == .Library && session.starting(live) {
+                let (stage, detail) = session.startup_progress(live)
+                let clock = session.startup_tenths(live)
+                "$stage · ${clock / 10}.${clock % 10} s · Space to cancel   $detail"
+            } else { live.status.clone() }
         v.row("message", ui.Box { h: .Fixed(26.0), align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             v.text_box("status", text, .Hug, .Hug, v.style(ui.Style { color: .Some(rgb(if fault { ROSE } else { INK })),
                 font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM } }))

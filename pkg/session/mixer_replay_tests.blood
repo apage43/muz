@@ -1,0 +1,84 @@
+namespace session
+
+test "Stop, Home and an off-grid resume keep the prefix and the original renderer across the frontier" {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-replay")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("replay.mz")?, "piece replay\nform a:2\ntail 0.013s\ntrack lead = note(C4, 8beats) -> synth.studio() -> master\n")?
+        defer stop(mut s)
+        s.silent = .Some(true)
+        let reference = audition(s)?
+        let q = begin_seek(mut s)?
+        let probe = SeekProbe {}
+        {
+            let .Some(p) = s.saved else { assert false; return }
+            while q.pcm.len() < 6 * output.PAGE_FRAMES {
+                let _ = fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)?
+            }
+        }
+        let prefix = q.pcm.len()
+        assert prefix < reference.pcm.len() && prefix > 6 * output.PAGE_FRAMES
+        q.sent = 3 * output.PAGE_FRAMES
+        s.remix = .Some(Remix { seek: .Some(move q), ready: 0, glide: false })
+        s.frame = 701
+        decide(mut s, .Stop)?
+        decide(mut s, .Seek(0))?
+        decide(mut s, .Play)?
+        let .Some(job) = s.remix else { assert false; return }
+        let .Some(replaying) = job.seek else { assert false; return }
+        assert replaying.reusing && replaying.skip == 0 && replaying.pcm.len() == prefix
+        // A real pause after a short traversal can land off every page grid.
+        let .Some(active) = s.remix.take() else { assert false; return }
+        let .Some(pass) = active.seek.take() else { assert false; return }
+        pass.sent = output.PAGE_FRAMES
+        s.replay = .Some(move pass)
+        decide(mut s, .Seek(9731))?
+        decide(mut s, .Play)?
+        let .Some(resumed) = s.remix.take() else { assert false; return }
+        let .Some(warm) = resumed.seek.take() else { assert false; return }
+        defer close_seek(mut warm)
+        assert warm.skip == 9731 && warm.pcm.len() == prefix
+        let .Some(p) = s.saved else { assert false; return }
+        while warm.engine.is_some() {
+            let _ = fill_seek(mut warm, p, s.cuts, mut s.meters, mut s.devices, mut probe)?
+        }
+        assert warm.pcm == reference.pcm && s.meters == reference.meters
+    }
+}
+
+test "a cancelled launch, mixer edit or explicit exact request cannot replay a chased prefix" {
+    provide { std.sys.Host, Rendering, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-replay-state")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("state.mz")?, "piece state\nform a:12\ntail 0s\ntrack lead = note(C4, 48beats) -> synth.studio() -> master\n")?
+        defer stop(mut s)
+        s.silent = .Some(true)
+        let at = 19 * RATE + 127
+        decide(mut s, .Seek(at))?
+        decide(mut s, .Play)?
+        mix_pump(mut s)?
+        decide(mut s, .Play)?
+        assert !updating(s) && s.replay.is_none() && !s.requested && !s.recorder.busy
+        for exact in [false, true] {
+            let q = begin_seek(mut s)?
+            let probe = SeekProbe {}
+            let .Some(p) = s.saved else { assert false; return }
+            while !fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? {}
+            s.replay = .Some(move q)
+            if exact { seek_mode(mut s) } else { level(mut s, 0, -25.0)? }
+            assert s.replay.is_none()
+            decide(mut s, .Play)?
+            mix_pump(mut s)?
+            let .Some(job) = s.remix else { assert false; return }
+            if exact {
+                let .Some(pass) = job.pass else { assert false; return }
+                assert pass.engine.first == 0 && pass.engine.at < RATE
+            } else {
+                let .Some(fresh) = job.seek else { assert false; return }
+                let .Some(e) = fresh.engine else { assert false; return }
+                assert !fresh.reusing && e.first == at && e.at >= at - 4 * RATE && !s.recorder.busy
+            }
+            decide(mut s, .Stop)?
+        }
+    }
+}

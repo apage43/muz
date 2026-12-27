@@ -22,6 +22,7 @@ priv struct TakeRequest {
 priv enum TakeStage { Check, Load, Render, Worker, Receive, Publish }
 
 priv struct TakeWork {
+    began: u64 = std.perf.now_ns()
     stage: TakeStage = .Check
     index: u64 = 0, row: Option<Recording> = .None
     engine: Option<sound.Engine> = .None, write: Option<TakeWrite> = .None

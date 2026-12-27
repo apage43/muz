@@ -67,6 +67,10 @@ priv struct Collection {
 
 priv fn collect_begin(p: Project, move opts: sound.Options, cuts: [sound.Cut]) -> Collection needs { Rendering } fails { Error } {
     let engine: sound.Engine = try { sound.begin(p.music, p.rig, move opts, cuts)? } catch { e => fail export_error(p, e) }
+    collect_engine(move engine)?
+}
+
+priv fn collect_engine(move engine: sound.Engine) -> Collection needs { patch.Jit, host.Worker } fails { Error } {
     let start = engine.first
     let capacity = engine.end.saturating_sub(start)
     if capacity == 0 || capacity > MAX_FRAMES {

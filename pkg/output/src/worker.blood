@@ -175,7 +175,7 @@ priv fn report(t: Timeline) -> [u64; 24] {
      t.periods, t.underruns, t.cpu_ns, t.peak_ns, flag(t.fallback),
      flag(t.midi_connected), flag(t.midi_lost), t.unsupported,
      if m.blending || (t.glide_end != 0 && t.consumed <= t.glide_end) { 2u64 }
-     else { flag(t.signal_at != 0 && t.consumed >= t.signal_at) }, 0u64, source_frame(m.song)]
+     else { flag(t.signal_at != 0 && t.consumed >= t.signal_at) }, t.starved, source_frame(m.song)]
 }
 
 priv fn initial(mut t: Timeline, command: [u64], size: i64) -> bool {
@@ -375,10 +375,13 @@ priv fn stream() -> u64 needs { Worker } {
         let waiting = t.song.playing && !available(t.song, pages)
         if waiting {
             t.starved += PERIOD
+            pages.refilling = true
+            // Measure lack of producer progress, not time spent accumulating
+            // the refill. Every accepted page resets this watchdog.
             pages.waiting += PERIOD
             if pages.waiting >= 5 * 48000 { return STARVED }
             t.song.playing = false
-        } else { pages.waiting = 0 }
+        } else { pages.waiting = 0; pages.refilling = false }
         if t.song.playing {
             if !read_period(mut block, t.song, pages) { return PROTOCOL }
             if blend.offset == 2 * PERIOD { signal(mut t, block) }

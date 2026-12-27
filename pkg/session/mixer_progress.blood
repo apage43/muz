@@ -1,0 +1,102 @@
+namespace session
+
+// Submission is not playback. Keep the same clock across the handoff to the
+// sink, then retire it on the first confirmed playback or any terminal state.
+pub fn startup_tick(mut s: Desk) {
+    if s.playing || s.worker_failed { s.starting = 0; return }
+    if s.requested { return }
+    if s.remix is .Some(job) { s.starting = job.started; return }
+    if s.recorder.busy && s.recorder.request.play && s.recorder.work is .Some(w) {
+        s.starting = w.began
+        return
+    }
+    s.starting = 0
+}
+
+pub fn starting(s: Desk) -> bool {
+    if s.worker_failed || s.playing { return false }
+    if s.requested { return s.starting != 0 }
+    updating(s) || (s.recorder.busy && s.recorder.request.play)
+}
+
+pub fn startup_tenths(s: Desk) -> u64 {
+    if s.starting == 0 { return 0 }
+    std.perf.now_ns().saturating_sub(s.starting) / 100_000_000
+}
+
+priv fn startup_ms(frames: u64) -> str {
+    let ms = frames * 1000 / RATE
+    if ms < 1000 { "${ms} ms" } else { "${ms / 1000}.${ms / 100 % 10} s" }
+}
+
+pub fn streaming(s: Desk) -> bool {
+    s.requested && s.remix is .Some(job) && job.seek.is_some() && !job.replace
+}
+
+// A confirmed standstill between pages is neither a pause nor a fresh
+// launch. Leave the normal clock and pause controls on screen while held.
+pub fn refill_progress(s: Desk) -> str {
+    let now = s.telemetry
+    if !s.requested || !now.active || now.pending || now.playing || now.stale || now.failed || now.finished || now.paused { return "" }
+    let .Some(job) = s.remix else { return "" }
+    let .Some(q) = job.seek else { return "" }
+    if job.wiring { return "Waiting for loop · ${job.wired} / ${job.routes} routes" }
+    let at = q.skip + now.meter_frame
+    let lead = startup_ms((q.pcm.len() / 2).saturating_sub(at))
+    let target = startup_ms(std.num.min(output.REFILL_FRAMES, q.total.saturating_sub(at)))
+    "Refilling · $lead / $target"
+}
+
+priv fn take_progress(w: TakeWork, r: Recorder) -> (str, str) {
+    let mode = if r.mode == .Auto { "Auto" } else { "Recording" }
+    match w.stage {
+        .Check => ("$mode · Checking inputs", "")
+        .Load => ("$mode · Verifying audio", "${(r.progress * 100.0).to_u64()}%")
+        .Worker => if w.task.progress == 0 { ("$mode · Starting render", "") }
+            else { ("$mode · Exact render", "${w.task.progress}%") }
+        .Render => ("$mode · Exact render", "${startup_ms(w.frames)} rendered")
+        .Receive => ("$mode · Verifying audio", "${startup_ms(w.samples.len() / 2)} read")
+        .Publish => ("$mode · Saving audio", "${(r.progress * 100.0).to_u64()}% overall")
+    }
+}
+
+// Per-stage measures, never a fraction of total wall time. The producer's
+// required lead can grow or shrink as measured page costs change.
+pub fn startup_progress(s: Desk) -> (str, str) {
+    if s.requested { return ("Starting output", s.output_name.clone()) }
+    let .Some(job) = s.remix else {
+        if s.recorder.work is .Some(w) { return take_progress(w, s.recorder) }
+        return ("Preparing playback", "")
+    }
+    let mode = if s.fast_seek { "Chase" } else { "Exact" }
+    if job.wiring {
+        let prefix = if job.seek.is_some() { "Loop" } else { mode }
+        let action = match job.activity {
+            .Plugins => "Loading plug-ins"
+            .Patches => "Preparing patches"
+            .Both => "Plug-ins and patches"
+            .Routing | .Retiring => "Loading graph"
+        }
+        let stage = "$prefix · $action"
+        let detail = if job.routes == 0 { "" } else { "${job.wired} / ${job.routes} routes" }
+        return (stage, detail)
+    }
+    if job.seek is .Some(q) {
+        if q.reusing { return ("Resuming audio", "${startup_ms((q.pcm.len() / 2).saturating_sub(q.skip))} ready") }
+        if q.engine is .Some(e) && e.at < e.first + e.latency {
+            return ("Chase · Pre-roll", "${startup_ms(e.first + e.latency - e.at)} left")
+        }
+        let lead = startup_ms(q.pcm.len() / 2)
+        if q.required == 0 { return ("Chase · Buffering", "$lead ready") }
+        let target = startup_ms(std.num.min(q.total, q.required * output.PAGE_FRAMES))
+        return ("Chase · Buffering", "$lead / ~$target")
+    }
+    if job.pass is .Some(work) {
+        // Exact processing includes the prefix, even for a muted region.
+        let e = work.engine
+        let what = if e.at < e.first + e.latency { "Replaying prefix" } else { "Rendering" }
+        return ("$mode · $what", "${startup_ms(e.at)} / ${startup_ms(e.end + e.latency)}")
+    }
+    if job.activity is .Retiring { return ("$mode · Waiting for previous graph", "") }
+    ("$mode · Preparing playback", "")
+}

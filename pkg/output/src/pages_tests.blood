@@ -69,3 +69,38 @@ test "a finite suffix ends on consumption, not submission, and never counts padd
     assert acknowledge(mut p, report(t)) == 0
     assert p.state.playing && !p.state.finished && p.state.frame == 480 && p.state.consumed == 482
 }
+
+test "a dry stream holds its exact position until a lead or the short final page arrives" {
+    let t = Timeline {}
+    let voices = [LiveVoice {}; 1]
+    let p = Player { requested: 2, frames: 241003 }
+    let block = [0f32; 960]
+    assert update(mut t, mut voices, [WIRE, 2, 24003, SEEK_ONCE, 241003], 24000)
+    for _ in 0..50 { assert mark(mut t, block); accepted(mut t, 0) }
+    let pages = Pages { loaded: 24000 }
+    assert !available(t.song, pages)
+    pages.refilling = true
+    for n in 2..5 {
+        pages.loaded = n * PAGE_FRAMES
+        assert !available(t.song, pages)
+        t.song.playing = false
+        t.starved += PERIOD
+        assert mark(mut t, block)
+        t.song.playing = true
+        accepted(mut t, 0)
+        assert acknowledge(mut p, report(t)) == 0
+        assert p.state.frame == 48003 && p.state.consumed == 24000 && !p.state.playing && !p.state.finished
+        assert p.state.starved == (n - 1) * PERIOD && p.state.missing == p.state.starved && p.state.underruns == 0
+    }
+    pages.loaded += PAGE_FRAMES
+    assert available(t.song, pages)
+    assert mark(mut t, block)
+    accepted(mut t, 0)
+    assert acknowledge(mut p, report(t)) == 0
+    assert p.state.frame == 48483 && p.state.consumed == 24480 && p.state.playing
+    advance(mut t.song, 216000 - 24480)
+    pages.loaded = 216000
+    assert !available(t.song, pages)
+    pages.loaded = 217000
+    assert available(t.song, pages)
+}

@@ -1,0 +1,94 @@
+namespace sound
+
+/// One scoped worker borrows this counter bank for a single request at a
+/// time. Only completed routes count, not scheduled or partially wired ones.
+pub struct Setup {
+    enabled: bool = false
+    priv cancelled: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    priv routes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    priv wired: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    priv plugins: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    priv patches: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+}
+
+pub fn setup_meter() -> Setup { Setup { enabled: true } }
+
+pub fn reset_setup(meter: Setup) {
+    meter.cancelled.store(0, .Relaxed)
+    meter.routes.store(0, .Relaxed)
+    meter.wired.store(0, .Relaxed)
+}
+
+pub fn cancel_setup(meter: Setup) { meter.cancelled.store(1, .Release) }
+
+pub fn setup_cancelled(meter: Setup) -> bool { meter.enabled && meter.cancelled.load(.Acquire) != 0 }
+
+pub fn setup_progress(meter: Setup) -> (u64, u64) {
+    (meter.wired.load(.Acquire), meter.routes.load(.Acquire))
+}
+
+pub fn setup_activity(meter: Setup) -> (bool, bool) {
+    (meter.plugins.load(.Acquire) != 0, meter.patches.load(.Acquire) != 0)
+}
+
+priv fn finish_setup_step(meter: Setup, plugin: bool) {
+    if !meter.enabled { return }
+    if plugin { let _ = meter.plugins.fetch_sub(1, .Release) }
+    else { let _ = meter.patches.fetch_sub(1, .Release) }
+}
+
+priv fn prepare_patch(program: patch.Program, opts: Options, meter: Setup) -> patch.State
+        needs { patch.Jit } fails { roll.Error } {
+    if setup_cancelled(meter) { fail issue(roll.Site {}, "E0381", "Playback cancelled") }
+    if meter.enabled { let _ = meter.patches.fetch_add(1, .Release) }
+    defer finish_setup_step(meter, false)
+    patch.start(program, opts.rate, !opts.interpreted)?
+}
+
+/// The setup graph is owned by the window or by the wiring task, never both.
+/// Runtime samples, vocal audio and editor graphs stay in the original plan.
+/// IR data is needed to construct convolution processors, not just to run them.
+pub fn playback_setup(p: Plan) -> Plan {
+    let setup = Plan { routes: p.routes.clone(), order: p.order.clone(), master: p.master }
+    for d in p.devices {
+        let device = Device { id: d.id.clone(), path: d.path.clone(), strip: d.strip, site: d.site, origin: d.origin,
+            instrument: d.instrument, unavailable: d.unavailable.clone(), hosted: d.hosted,
+            realization: d.realization.clone(), setup_sung: d.sung.len() / 2,
+            plugin: d.plugin.clone(), module: d.module.clone(), state: d.state.clone(), state_class: d.state_class.clone(),
+            legato_notes: d.legato_notes, offline: d.offline, knobs: d.knobs.clone(), values: d.values.clone(),
+            ir: d.ir.clone(), call: d.call.clone(), synced: d.synced, branches: d.branches.clone(), mods: d.mods.clone() }
+        if d.bank is .Some(bank) { device.bank = .Some(sampling.playback_setup(bank)) }
+        if d.program is .Some(program) { device.program = .Some(patch.playback_setup(program)) }
+        setup.devices.push(move device)
+    }
+    move setup
+}
+
+priv fn sung_frames(d: Device) -> u64 { std.num.max(d.setup_sung, d.sung.len() / 2) }
+
+// A cut is consulted during setup only for routing, latency and tail extent.
+// Retain the exact last non-silent frame, not a second frozen recording.
+priv fn cut_extent(c: Cut, form: u64) -> u64 {
+    if c.pcm.is_empty() { return c.last }
+    let k = c.pcm.len() / 2
+    while k > form && c.pcm[2 * k - 2] == 0.0 && c.pcm[2 * k - 1] == 0.0 { k -= 1 }
+    k
+}
+
+pub fn setup_cuts(cuts: [Cut], clock: conductor.Clock, opts: Options) -> Vec<Cut> needs { dsp.Math } {
+    let copy: Vec<Cut> = []
+    if cuts.is_empty() { return copy }
+    let tail = opts.end == 0 && opts.tail.is_none() && !clock.tail_explicit
+    let form = conductor.frame(clock, clock.end, opts.rate)
+    for c in cuts {
+        let last = if tail && !c.cached { cut_extent(c, form) } else { c.last }
+        copy.push(Cut { id: c.id.clone(), digest: c.digest.clone(), pcm: [], cached: c.cached,
+            latency: c.latency, history: c.history, last })
+    }
+    move copy
+}
+
+pub fn prepare_playback(m: score.Score, p: Plan, opts: Options, cuts: [Cut], meter: Setup) -> Engine
+        needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
+    start_engine(m, p, opts, cuts, std.u64.MAX, .None, meter)?
+}

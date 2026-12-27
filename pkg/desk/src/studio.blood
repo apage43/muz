@@ -306,6 +306,7 @@ priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
         view_keys(mut v, ctrl)
         if session.comparison_pending(live) { v.key(.Space, m, .CancelCheck) }
         else if live.worker_failed { v.key(.Char('r'), ctrl, .Act(.Restart)) }
+        else if session.starting(live) { v.key(.Space, m, cancel_start(s)) }
         else { v.key(.Space, m, if s.page == .Review { discussion_play(s) } else { Msg.Act(.Play) }) }
     }
     if s.page == .Library { browse_keys(mut v, s); return }

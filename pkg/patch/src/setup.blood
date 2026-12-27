@@ -1,0 +1,11 @@
+namespace patch
+
+/// start() needs instructions, envelope tables, graph diagnostics and the
+/// number of resolved zone readers, but never samples or playback assets.
+pub fn playback_setup(p: Program) -> Program {
+    let setup = Program { code: p.code.clone(), params: p.params.clone(), digest: p.digest.clone(),
+        graph: p.graph.clone(), factor: p.factor, slots: p.slots, left: p.left, right: p.right,
+        tables: p.tables.clone() }
+    for bank in p.banks { setup.banks.push(sampling.playback_setup(bank)) }
+    setup
+}

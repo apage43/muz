@@ -1,0 +1,146 @@
+namespace session
+
+// The native window owns one bounded, structured task. The worker never sees
+// Desk, the player or an editor. Its compact immutable graph travels with the
+// result, so repeated seeks need neither a new snapshot nor a score reload.
+priv enum SetupActivity { Retiring, Routing, Plugins, Patches, Both }
+
+priv struct SetupGraph { music: score.Score, rig: sound.Plan }
+pub struct SetupRequest { priv graph: SetupGraph, priv opts: sound.Options, priv cuts: Vec<sound.Cut>, priv seek: bool }
+pub struct SetupResult {
+    priv graph: SetupGraph, priv opts: sound.Options, priv seek: bool, priv elapsed: u64
+    priv engine: Option<sound.Engine> = .None, priv error: Option<roll.Error> = .None
+}
+
+pub struct SetupQueue { priv meter: sound.Setup }
+
+pub fn setup_queue() -> SetupQueue {
+    SetupQueue { meter: sound.setup_meter() }
+}
+
+pub fn setup_worker(queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>, outbox: std.sync.Channel<SetupResult>) needs { Rendering } {
+    loop {
+        let request = inbox.recv() ?? break
+        let start = std.perf.now_ns()
+        let result = try sound.prepare_playback(request.graph.music, request.graph.rig, request.opts, request.cuts, queue.meter)
+        let reply = SetupResult { graph: move request.graph, opts: move request.opts,
+            seek: request.seek, elapsed: std.perf.now_ns() - start }
+        match move result {
+            .Ok(engine) => {
+                if sound.setup_cancelled(queue.meter) { sound.close(mut engine) }
+                else { reply.engine = .Some(move engine) }
+            }
+            .Err(err) => reply.error = .Some(move err)
+        }
+        // Capacity one, exactly one request in flight; shutdown drains this
+        // channel only after the producer joins, including a last racing result.
+        let _ = outbox.send(move reply)
+    }
+}
+
+pub fn setup_shutdown(queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>) {
+    sound.cancel_setup(queue.meter)
+    std.sync.Channel.close(inbox)
+}
+
+pub fn setup_release(move outbox: std.sync.Channel<SetupResult>) needs { patch.Jit, host.Worker } {
+    if outbox.try_recv() is .Ok(reply) {
+        if reply.engine.take() is .Some(engine) { sound.close(mut engine) }
+    }
+    std.sync.Channel.release(move outbox)
+}
+
+priv fn needs_setup(s: Desk) -> bool {
+    let .Some(job) = s.remix else { return false }
+    if job.pass.is_some() { return false }
+    if job.seek is .Some(q) {
+        if q.engine.is_some() || q.repeat.is_none() { return false }
+        // Feed an already prepared lead before waiting for the loop engine.
+        return (!q.reusing && q.sent == 0) || q.pcm.len() / 2 < std.num.min(q.total, q.skip + q.sent + output.PAGE_FRAMES)
+    }
+    if s.cached_loop is .Some(a) && reuse_exact(s, a) { return false }
+    true
+}
+
+pub fn window_mix_ready(s: Desk, busy: bool) -> bool {
+    mix_ready(s) && (!busy || !needs_setup(s))
+}
+
+// Only the interactive path yields during construction. The paced verifier
+// uses the same engine constructor and starts timing DSP only after setup.
+pub fn window_mix(mut s: Desk, queue: SetupQueue, inbox: std.sync.Channel<SetupRequest>, mut busy: bool)
+        needs { Rendering, output.Linux } fails { Error } {
+    if s.worker_failed || s.comparing || !s.history_playing.is_empty() { cancel_remix(mut s); return }
+    if !needs_setup(s) { mix_pump(mut s)?; return }
+    if busy { return }
+    let .Some(job) = s.remix.take() else { return }
+    let .Some(p) = s.saved else { fail conflict("No score loaded") }
+    let seek = !s.requested && s.fast_seek
+    let opts = if job.seek is .Some(q) && q.repeat is .Some(repeat) {
+        // A paused continuation can be retained while setup is in flight.
+        // Do not consume the seam options until this exact job adopts it.
+        repeat.clone()
+    } else if seek { seek_options(s)? } else { listen_options(s) }
+    let graph = match s.setup.take() {
+        .Some(g) => move g
+        .None => SetupGraph { music: score.playback_setup(p.music), rig: sound.playback_setup(p.rig) }
+    }
+    let cuts = sound.setup_cuts(s.cuts, s.clock, opts)
+    sound.reset_setup(queue.meter)
+    let request = SetupRequest { graph: move graph, opts: move opts, cuts: move cuts, seek }
+    if inbox.try_send(move request) is .Err(_) { fail conflict("Playback setup worker unavailable") }
+    job.wiring = true
+    job.routes = 0; job.wired = 0
+    job.activity = .Routing
+    s.remix = .Some(move job)
+    busy = true
+}
+
+// Replacing a Remix clears its wiring bit. No successor can acquire that bit
+// before the previous reply is drained, even on Stop/Play in the same poll.
+pub fn poll_setup(mut s: Desk, queue: SetupQueue, outbox: std.sync.Channel<SetupResult>, mut busy: bool)
+        needs { Rendering, output.Linux } fails { Error } {
+    if !busy { return }
+    if s.worker_failed || s.comparing || !s.history_playing.is_empty() { cancel_remix(mut s) }
+    let current = s.remix is .Some(job) && job.wiring
+    if !current { sound.cancel_setup(queue.meter) }
+    let result = outbox.try_recv()
+    let .Ok(reply) = move result else {
+        if s.remix.take() is .Some(job) {
+            if !current {
+                job.activity = .Retiring
+                s.remix = .Some(move job)
+                return
+            }
+            let (done, total) = sound.setup_progress(queue.meter)
+            job.wired = done; job.routes = total
+            let (plugins, patches) = sound.setup_activity(queue.meter)
+            job.activity = if plugins && patches { .Both } else if plugins { .Plugins }
+                else if patches { .Patches } else { .Routing }
+            s.remix = .Some(move job)
+        }
+        return
+    }
+    busy = false
+    if !current {
+        if reply.engine.take() is .Some(engine) { sound.close(mut engine) }
+        return
+    }
+    s.setup = .Some(move reply.graph)
+    let .Some(job) = s.remix.take() else { return }
+    if reply.error.take() is .Some(err) {
+        if job.seek.is_some() && s.requested { stop(mut s) }
+        let .Some(p) = s.saved else { fail conflict("No score loaded") }
+        fail export_error(p, err)
+    }
+    let .Some(engine) = reply.engine.take() else { fail conflict("Playback cancelled") }
+    job.wiring = false
+    if job.seek.take() is .Some(q) {
+        q.repeat = .None
+        q.engine = .Some(move engine)
+        job.seek = .Some(move q)
+    } else if reply.seek {
+        job.seek = .Some(seek_pass(mut s, move engine, reply.elapsed, move reply.opts, true)?)
+    } else { job.pass = .Some(collect_engine(move engine)?) }
+    s.remix = .Some(move job)
+}

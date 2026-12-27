@@ -211,6 +211,7 @@ def play(root, env, period, *, end, cue=0, tail=0, silence=0):
     r = check(root, env, 'play', period)
     q = r['seek']
     assert q['outcome'] == 'live' and q['render_ratio'] > 0 and q['bounce_seconds'] == 0, r
+    assert q['replay_ns'] > 0 and q['reused_frames'] >= min(72_000, end + tail - cue), r
     assert (q['start'], q['cue'], q['end']) == (0, cue, end), r
     assert r['seeks'] == int(cue != 0) and q['reference'] == ('live_seek' if cue else 'offline'), r
     assert q['chase_frames'] == min(cue, 4 * 48_000), r
@@ -228,6 +229,7 @@ def play(root, env, period, *, end, cue=0, tail=0, silence=0):
     assert silence <= q['first_signal_frame'] < silence + r['block'], r
     print(f"play {period}: cue={cue} frames={r['frames']} consumed={r['paced_frames']} "
           f"finished={q['finished']} first={q['first_consumed_ns']}ns "
+          f"replay={q['replay_ns']}ns reused={q['reused_frames']} "
           f"signal={q['first_signal_ns']}ns at={q['first_signal_frame']}")
     return r['pcm_blake3']
 
@@ -253,6 +255,7 @@ track echo = note(E4, 0.5beats).shift(0.5beats) -> synth.studio() -> rack([[rack
             r = check(root, dict(env, BMZ_PROBE_FAULT=fault), 'play', 480)
             q = r['seek']
             assert q['reference'] == 'live' and q['finished'] and q['latency_frames'] == latency, r
+            assert q['reused_frames'] == 12_000 and q['replay_ns'] > 0, r
             assert r['frames'] == r['paced_frames'] == 12000 and q['rendered_frames'] == 12000 + latency, r
             assert not r['missing_frames'] and not r['sink_underruns'], r
             assert r['pcm_blake3'] == reference['pcm_blake3'], (fmt, fault, r)

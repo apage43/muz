@@ -21,6 +21,9 @@ pub struct Status {
     // Song frames only: paused Keys periods don't advance this counter.
     consumed: u64 = 0
     missing: u64 = 0
+    // Of the missing sink frames, silence spent holding the score clock for
+    // a refill. These are not device drops, and no score samples were skipped.
+    starved: u64 = 0
     left: f32 = 0.0
     right: f32 = 0.0
     pending: bool = false
@@ -75,7 +78,7 @@ pub extern service Linux {
 }
 
 // Private ABI. Bump on any change to the wire layout or audio contract.
-priv const WIRE: u64 = 0x424d5a0000000009
+priv const WIRE: u64 = 0x424d5a000000000a
 priv const AUDIBLE: u64 = 0
 priv const SILENT: u64 = 1
 priv const SWAP: u64 = 2
@@ -337,7 +340,10 @@ priv fn acknowledge(mut p: Player, receipt: [u64]) -> u64 {
     let first = receipt[3]
     if receipt[0] != WIRE { return PROTOCOL }
     if receipt[5] != 0 { return receipt[5] }
-    if receipt[22] != 0 { return queue_midi(mut p.inbox, receipt) }
+    // Generation zero is reserved for MIDI input. Normal receipts use the
+    // same last two words for refill time and backing PCM position.
+    if installed == 0 && receipt[22] != 0 { return queue_midi(mut p.inbox, receipt) }
+    if receipt[22] < p.state.starved || receipt[22] > receipt[4] { return PROTOCOL }
     if installed < p.installed || installed > p.requested || installed == 0 ||
         consumed < p.sink_frames || receipt[4] < p.state.missing ||
         receipt[6] < p.state.consumed || receipt[6] > consumed || receipt[8] > 1 ||
@@ -353,6 +359,7 @@ priv fn acknowledge(mut p: Player, receipt: [u64]) -> u64 {
     // moves the next frame past the final sample of this generation.
     p.state.finished = !p.state.pending && !p.state.playing && p.frames != 0 && receipt[7] == p.frames
     p.state.missing = receipt[4]
+    p.state.starved = receipt[22]
     if consumed > 0 { p.state.frame = receipt[7]; p.state.meter_frame = receipt[23] }
     p.state.left = std.f32.from_bits(receipt[9].to_u32())
     p.state.right = std.f32.from_bits(receipt[10].to_u32())

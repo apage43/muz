@@ -79,17 +79,19 @@ priv fn tap_of(edge: wire.Edge) -> Tap {
 }
 
 priv fn wire_channel(mut c: Channel, m: score.Score, p: Plan, opts: Options, inputs: [Feed],
-                     origin: u64, key: Option<perform.Plan>, track: u64) needs { patch.Jit, host.Worker } fails { roll.Error } {
+                     origin: u64, key: Option<perform.Plan>, track: u64, meter: Setup) needs { patch.Jit, host.Worker } fails { roll.Error } {
+    if setup_cancelled(meter) { return }
     let r = p.routes[c.route]
     if key.is_some() { c.level.windows = false }
     if c.cut != std.u64.MAX { return }
     if r.source != std.u64.MAX {
         if key is .Some(single) {
             if r.track == track {
-                c.player = player(m, single, p, r, opts, origin, true, mut c.kernels)?
+                c.player = player(m, single, p, r, opts, origin, true, mut c.kernels, meter)?
             }
-        } else { c.player = player(m, score.playing(m, r.track, r.id), p, r, opts, origin, false, mut c.kernels)? }
+        } else { c.player = player(m, score.playing(m, r.track, r.id), p, r, opts, origin, false, mut c.kernels, meter)? }
         if c.player.kind == .Hosted {
+            if setup_cancelled(meter) { return }
             let d = p.devices[r.source]
             for feed in inputs {
                 let edge = m.routing.edges[feed.edge]
@@ -98,7 +100,7 @@ priv fn wire_channel(mut c: Channel, m: score.Score, p: Plan, opts: Options, inp
                     c.player.detector_gain = link_gain(edge.db)
                 }
             }
-            c.player.plugin = launch(mut c.hosts, d, opts, m.env.clock, origin, c.player.detector != std.u64.MAX, mut c.player.bank, mut c.counts)?
+            c.player.plugin = launch(mut c.hosts, d, opts, m.env.clock, origin, c.player.detector != std.u64.MAX, mut c.player.bank, mut c.counts, meter)?
         } else { c.counts.latency = c.player.latency }
     }
     for feed in inputs {
@@ -109,7 +111,8 @@ priv fn wire_channel(mut c: Channel, m: score.Score, p: Plan, opts: Options, inp
         c.feeds.push(Link { source: feed.source, tap, gain: move gain })
     }
     for index in r.chain {
-        let slot = processor(m, p, opts, index, origin, inputs, mut c.kernels, mut c.hosts, mut c.stages)?
+        if setup_cancelled(meter) { return }
+        let slot = processor(m, p, opts, index, origin, inputs, mut c.kernels, mut c.hosts, mut c.stages, meter)?
         c.effects.push(slot)
     }
 }
@@ -153,7 +156,7 @@ priv fn align_routes(mut e: Engine) {
     e.emit_from = std.num.max(e.emit_from, e.at) + extra
 }
 
-priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [Cut])
+priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [Cut], meter: Setup)
         needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
     let choice = select(m.routing, p, opts, cuts)?
     if choice.outputs.is_empty() { fail issue(roll.Site {}, "E0320", "Rendering requires an output route") }
@@ -165,7 +168,8 @@ priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [
     for i in 0..p.routes.len() { e.buses.push(Bus {}) }
     let last = 0u64
     let history = 0u64
-    e.channels = prepare_channels(m, p, opts, choice, e.at, e.key_plan, e.key_track)
+    e.channels = prepare_channels(m, p, opts, choice, e.at, e.key_plan, e.key_track, meter)
+    if setup_cancelled(meter) { fail issue(roll.Site {}, "E0381", "Playback cancelled") }
     for j in 0..e.channels.len() {
         if e.channels[j].problem.take() is .Some(err) { fail move err }
         let c = e.channels[j]
@@ -184,14 +188,11 @@ priv fn configure(mut e: Engine, m: score.Score, p: Plan, opts: Options, cuts: [
         if cached {
             last = std.num.max(last, cuts[c.cut].last)
         } else if c.cut != std.u64.MAX && e.auto_tail {
-            let data = cuts[c.cut].pcm
-            let k = data.len() / 2
-            while k > e.form && data[2 * k - 2] == 0.0 && data[2 * k - 1] == 0.0 { k -= 1 }
-            last = std.num.max(last, k)
+            last = std.num.max(last, cut_extent(cuts[c.cut], e.form))
         }
         if r.source != std.u64.MAX && e.auto_tail && !cached {
             if c.player.kind == .Sung {
-                last = std.num.max(last, (p.devices[r.source].sung.len() / 2 * e.rate + 47999) / 48000)
+                last = std.num.max(last, (sung_frames(p.devices[r.source]) * e.rate + 47999) / 48000)
             }
             for t in score.playing(m, r.track, r.id).tones { last = std.num.max(last, sample_at(t.release, e.rate)) }
         }
@@ -223,7 +224,7 @@ pub fn preview_origin(first: u64, rate: u64) -> u64 {
     first.saturating_sub(rate) / 256 * 256
 }
 
-priv fn start_engine(m: score.Score, p: Plan, opts: Options, cuts: [Cut], track: u64, move note: Option<perform.Plan>)
+priv fn start_engine(m: score.Score, p: Plan, opts: Options, cuts: [Cut], track: u64, move note: Option<perform.Plan>, meter: Setup)
         -> Engine needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
     if opts.rate < 8000 || opts.rate > 384000 || opts.block == 0 || opts.block > 8192 {
         fail issue(roll.Site {}, "E0381", "Choose 8000–384000 Hz and blocks of 1–8192 frames")
@@ -241,7 +242,7 @@ priv fn start_engine(m: score.Score, p: Plan, opts: Options, cuts: [Cut], track:
         tail_outputs: opts.outputs.len(),
         pre: opts.pre, profiling: opts.profile, times: Vec.filled<Time>(opts.block, Time {}),
         key_track: track, key_plan: move note }
-    try { configure(mut e, m, p, opts, cuts)? } catch { err => { close(mut e); fail err } }
+    try { configure(mut e, m, p, opts, cuts, meter)? } catch { err => { close(mut e); fail err } }
     e.prime_end = at
     e.emit_from = opts.first
     align_routes(mut e)
@@ -250,7 +251,7 @@ priv fn start_engine(m: score.Score, p: Plan, opts: Options, cuts: [Cut], track:
 
 pub fn begin(m: score.Score, p: Plan, move options: Options, cuts: [Cut]) -> Engine
         needs { patch.Jit, host.Worker, std.tasks.Tasks } fails { roll.Error } {
-    start_engine(m, p, options, cuts, std.u64.MAX, .None)?
+    start_engine(m, p, options, cuts, std.u64.MAX, .None, Setup {})?
 }
 
 priv fn signal(src: Bus, tap: Tap) -> view Planes from { src } {
@@ -405,7 +406,7 @@ pub fn key_with_options(m: score.Score, p: Plan, track: u64, frame: u64, pitch: 
     opts.interpreted = true
     opts.only = [p.routes[track].id.clone()]
     opts.outputs = ["master"]
-    let e: Engine = start_engine(m, p, opts, [], track, .Some(move performance))?
+    let e: Engine = start_engine(m, p, opts, [], track, .Some(move performance), Setup {})?
     defer close(mut e)
     let pcm = Vec.with_capacity<f32>((hold + release) * 2)
     while !e.done {

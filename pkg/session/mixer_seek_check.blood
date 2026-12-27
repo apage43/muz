@@ -15,6 +15,7 @@ priv struct SeekStats {
     cancelled: bool = false, stopped: bool = false
     finished: bool = false, emitted_frames: u64 = 0, reference: str = "loop_chase"
     outcome: str = "live", render_ratio: f64 = 0.0, decision_ns: u64 = 0, bounce_seconds: u64 = 0
+    replay_ns: u64 = 0, reused_frames: u64 = 0
 }
 
 // Empty vectors allocate nothing in the normal UI. Only the probe stores
@@ -23,7 +24,6 @@ priv struct SeekProbe {
     active: bool = false, began: u64 = 0, cue: u64 = 0
     setup_ns: u64 = 0, repeat_setup_ns: u64 = 0, first_page_ns: u64 = 0, prepared_ns: u64 = 0
     ready_pages: u64 = 0, required_pages: u64 = 0, prepared_frames: u64 = 0
-    bounce_seconds: u64 = 0
     intro_blocks: u64 = 0, streamed_blocks: u64 = 0, work: u64 = 0, emitted: u64 = 0, chase: u64 = 0
     node_ns: u64 = 0, overruns: u64 = 0, node_overruns: u64 = 0, total_ns: u64 = 0
     times: Vec<EngineBlock> = [], samples: Vec<f32> = []
@@ -65,7 +65,6 @@ priv fn seek_profile(mut probe: SeekProbe, mut q: SeekStats, mut r: EngineReport
     q.prepared_frames = probe.prepared_frames
     q.rendered_frames = probe.work
     q.render_ratio = probe.total_ns.to_f64() * RATE.to_f64() / (probe.work.to_f64() * 1_000_000_000.0)
-    q.bounce_seconds = probe.bounce_seconds
     q.emitted_frames = probe.emitted
     q.chase_frames = probe.chase
     q.latency_frames = probe.work - probe.emitted - probe.chase
@@ -246,9 +245,8 @@ priv fn check_seek(mut s: Desk, move p: Project, mut r: EngineReport, launched: 
         refresh(mut s)
         let st = s.telemetry
         engine_status(st, r)?
-        // missing includes the worker's starved frames as well as sink losses.
-        if st.underruns != 0 { fail engine_problem("paced callback underrun during seek (${st.underruns})") }
-        q.starved_frames = st.missing
+        if st.underruns != 0 || st.missing != st.starved { fail engine_problem("paced callback underrun during seek (${st.underruns})") }
+        q.starved_frames = st.starved
         if q.starved_frames != 0 { fail engine_problem("paged producer starved (${q.starved_frames} frames)") }
         if st.pending || st.consumed == progress { continue }
         if !s.playing || s.frame != q.start + st.frame { fail engine_problem("Desk seek did not follow worker consumption") }
@@ -273,8 +271,9 @@ priv fn check_seek(mut s: Desk, move p: Project, mut r: EngineReport, launched: 
     seek_profile(mut probe, mut q, mut r)?
     seek_reference(s, q.cue, probe.samples, mut r)?
 
-    // Exercise cancellation after the measured cold start. In particular,
-    // never warm a patch compiler with a discarded seek before timing Play.
+    // An edit invalidates the retained traversal. Exercise a cancellable
+    // cold miss, not an intentional replay of the just-heard loop.
+    decide(mut s, .Mute(0))?
     decide(mut s, .Seek(q.cue))?
     decide(mut s, .Play)?
     if r.frames > output.PAGE_FRAMES { mix_pump(mut s)? }

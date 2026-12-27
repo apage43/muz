@@ -1,20 +1,22 @@
 namespace session
 
-// One engine and one in-progress page. Before starting the sink, retain
-// complete pages until the measured producer can meet the remaining deadlines.
+// Keep one bounded performance. The engine owns the continuation, while the
+// prefix stays readable for Pause, Home and replay without cloning DSP state.
 priv struct SeekPass {
     cue: u64
     total: u64
     once: bool
     sent: u64 = 0
-    pages: Vec<Vec<f32>> = []
+    skip: u64 = 0
+    reusing: bool = false
+    mix: str
     began: u64
     setup_ns: u64
     planned: u64
     work: u64 = 0
-    pace: RenderPace = RenderPace {}
+    required: u64 = 0
+    defer_repeat: bool = false
     load: Vec<u64>
-    page_capacity: u64
     pcm: Vec<f32>
     engine: Option<sound.Engine>
     repeat: Option<sound.Options> = .None
@@ -63,19 +65,31 @@ priv fn seek_load(s: Desk, cue: u64, total: u64) -> Vec<u64> {
     move starts
 }
 
-priv fn begin_seek(mut s: Desk) -> SeekPass needs { Rendering } fails { Error } {
-    let .Some(p) = s.saved else { fail conflict("No score loaded") }
+priv fn seek_options(s: Desk) -> sound.Options fails { Error } {
     let length = s.loop_end.saturating_sub(s.loop_start)
     if length == 0 || length > MAX_FRAMES {
         fail Error { message: "select a nonempty passage up to five minutes for in-memory playback or review", code: 3 }
     }
     let cue = if s.frame >= s.loop_start && s.frame < s.loop_end { s.frame + s.post_roll } else { s.loop_start }
     let opts = listen_options(s)
-    let repeat: Option<sound.Options> = if s.playback == .Loop && cue != s.loop_start { .Some(opts.clone()) } else { .None }
-    let size = 2 * (output.PAGE_FRAMES + opts.block)
     opts.first = cue
+    move opts
+}
+
+priv fn begin_seek(mut s: Desk) -> SeekPass needs { Rendering } fails { Error } {
+    let .Some(p) = s.saved else { fail conflict("No score loaded") }
+    let opts = seek_options(s)?
     let start = std.perf.now_ns()
-    let engine = seek_engine(p, move opts, s.cuts)?
+    let engine = try { sound.begin(p.music, p.rig, opts.clone(), s.cuts)? } catch { e => fail export_error(p, e) }
+    seek_pass(mut s, move engine, std.perf.now_ns() - start, move opts, false)?
+}
+
+priv fn seek_pass(mut s: Desk, move engine: sound.Engine, setup_ns: u64, move opts: sound.Options, background: bool)
+        -> SeekPass needs { patch.Jit, host.Worker } fails { Error } {
+    let length = s.loop_end - s.loop_start
+    let cue = engine.first
+    opts.first = s.loop_start
+    let repeat: Option<sound.Options> = if s.playback == .Loop && cue != s.loop_start { .Some(move opts) } else { .None }
     if engine.end - s.loop_start > output.MAX_STREAM {
         sound.close(mut engine)
         fail conflict("Piece and release exceed ten minutes · choose a shorter passage or use Render")
@@ -87,52 +101,45 @@ priv fn begin_seek(mut s: Desk) -> SeekPass needs { Rendering } fails { Error } 
     s.cached_loop = .None
     s.meters.clear()
     for _ in 1..engine.signals.len() { s.meters.push(Vec.with_capacity<f32>((total + METER_PERIOD - 1) / METER_PERIOD)) }
-    SeekPass { cue, total, once: s.playback == .Once, began, setup_ns: began - start, planned,
-        load: seek_load(s, cue, total), page_capacity: size, pcm: Vec.with_capacity<f32>(size), engine: .Some(move engine), repeat: move repeat }
+    SeekPass { cue, total, once: s.playback == .Once, began, setup_ns, planned, defer_repeat: background,
+        mix: s.recorder.mix.clone(), load: seek_load(s, cue, total), pcm: Vec.with_capacity<f32>(total * 2),
+        engine: .Some(move engine), repeat: move repeat }
 }
 
 priv fn close_seek(mut q: SeekPass) needs { patch.Jit, host.Worker } {
     if q.engine.take() is .Some(e) { sound.close(mut e) }
 }
 
-// Time only real DSP work, including the frames actually synthesized for a
-// chase. Setup, UI stalls, waiting for output and the cue offset are not work.
-// A spike cannot qualify: most samples in two consecutive windows must be
-// late. Use the faster window when projecting how far behind we would get.
-priv struct RenderPace {
-    frames: u64 = 0, ns: u64 = 0, late: u64 = 0
-    previous: f64 = 0.0, sustained: f64 = 0.0
+// The recording identity includes the immutable revision, resolved rig,
+// live controls, frozen cuts and plug-in capture. Only a previously submitted
+// stream can be resumed. Never expose a cancelled or failed startup.
+priv fn suspend_live(mut s: Desk, release: bool) needs { patch.Jit, host.Worker, output.Linux } {
+    let keep = s.replay.take()
+    if s.remix.take() is .Some(job) {
+        if !job.replace && !job.wiring && job.seek is .Some(q) && q.sent != 0 {
+            keep = job.seek.take()
+        }
+        s.remix = .Some(move job)
+    }
+    if release { stop(mut s) } else { cancel_remix(mut s) }
+    s.replay = move keep
 }
 
-priv fn observe_pace(mut pace: RenderPace, frames: u64, elapsed: u64) {
-    pace.frames += frames
-    pace.ns += elapsed
-    if elapsed > frames * 1_000_000_000 / RATE { pace.late += frames }
-    if pace.frames < 4096 { return }
-    let ratio = if pace.late * 4 >= pace.frames * 3 {
-        pace.ns.to_f64() * RATE.to_f64() / (pace.frames.to_f64() * 1_000_000_000.0)
-    } else { 0.0 }
-    pace = RenderPace { previous: ratio, sustained: pace.previous.min(ratio) }
+priv fn replay_covers(s: Desk, q: SeekPass, at: u64) -> bool {
+    if !s.fast_seek || q.mix != s.recorder.mix || q.once != (s.playback == .Once) { return false }
+    // The loop intro is a separate performance from its full traversal.
+    // Only the same cue can reuse both without changing the wrap point.
+    if !q.once { return at == q.cue }
+    at >= q.cue && at - q.cue < q.pcm.len() / 2
 }
 
-priv fn auto_bounce(s: Desk, q: SeekPass, buffered: u64) -> u64 {
-    if q.sent != 0 || s.requested || s.recorder.mode != .Auto || s.recorder.busy ||
-        s.comparing || s.comparison.is_some() || s.review.active || q.pace.sustained < 1.1 { return 0 }
-    // Don't replace an almost-ready performance. Credit the entire lead;
-    // only switch if the remaining deficit exceeds two seconds of music.
-    let cost = q.pace.sustained
-    if (cost - 1.0) * (q.total - buffered).to_f64() <= (buffered + 2 * RATE).to_f64() { return 0 }
-    // Exact recordings replay the prefix even when playback starts later.
-    let end = if q.once { q.cue + q.total } else { s.loop_end }
-    if q.once && end > MAX_FRAMES { return 0 }
-    (end.to_f64() * cost / RATE.to_f64()).ceil().to_u64()
-}
+// Price jitter and the loop seam within a bounded audition horizon. A slow
+// graph can need more time than the duration of the piece; waiting for the
+// projected deficit across the whole song makes Play behave like Render.
+// Look ahead eight seconds and never withhold over four seconds of audio.
+priv const SEEK_LEAD_PAGES: u64 = 8
+priv const SEEK_HORIZON_PAGES: u64 = 16
 
-// Every page is due at its FIRST sample. Price all remaining deadlines at
-// the measured wall rate across UI polls plus 25%, increasing the forecast
-// for pages denser than those measured, never discounting sparse pages.
-// Reserve two pages for jitter. A second chase is due only at the page
-// crossing the seam. Credit partial progress even during silent pre-roll.
 priv struct SeekBudget {
     buffered: u64, total: u64, work: u64, elapsed_ns: u64
     partial: u64 = 0, replay: u64 = 0, setup_ns: u64 = 0, intro: u64 = 0
@@ -150,7 +157,7 @@ priv fn seek_required(b: SeekBudget, load: [u64]) -> u64 {
     let needed = (3 * page).to_f64()
     let spent = (2 * page).to_f64()
     let replay = scale * b.setup_ns.to_f64() + cost * b.replay.to_f64()
-    for i in ready..count {
+    for i in ready..std.num.min(count, ready + SEEK_HORIZON_PAGES) {
         let first = i * page
         let end = std.num.min(b.total, first + page)
         if end > b.intro { spent += replay; replay = 0.0 }
@@ -159,11 +166,12 @@ priv fn seek_required(b: SeekBudget, load: [u64]) -> u64 {
         spent += cost * remaining.to_f64() * density.max(1.0)
         needed = needed.max(spent - (first - b.buffered).to_f64())
     }
-    std.num.min(count, (needed / page.to_f64()).ceil().to_u64())
+    std.num.min(std.num.min(count, SEEK_LEAD_PAGES), (needed / page.to_f64()).ceil().to_u64())
 }
 
 priv fn seek_frontier(q: SeekPass) -> u64 {
-    std.num.max(q.sent, q.pages.len() * output.PAGE_FRAMES)
+    let frames = q.pcm.len() / 2
+    if frames == q.total { frames } else { frames / output.PAGE_FRAMES * output.PAGE_FRAMES }
 }
 
 // Never restart a processor at a page boundary. In particular, preserve
@@ -172,9 +180,10 @@ priv fn fill_seek(mut q: SeekPass, p: Project, cuts: [sound.Cut], mut meters: Ve
         -> bool needs { Rendering } fails { Error } {
     let began = std.perf.now_ns()
     let base = seek_frontier(q)
-    let target = 2 * std.num.min(output.PAGE_FRAMES, q.total - base)
+    let target = 2 * std.num.min(q.total, base + output.PAGE_FRAMES)
     for _ in 0..128 {
         if q.pcm.len() >= target { break }
+        if q.defer_repeat && q.engine.is_none() && q.repeat.is_some() { break }
         let e = match q.engine.take() {
             .Some(engine) => move engine
             .None => {
@@ -186,8 +195,7 @@ priv fn fill_seek(mut q: SeekPass, p: Project, cuts: [sound.Cut], mut meters: Ve
             }
         }
         let before = e.at
-        let measure = probe.active || q.sent == 0
-        let step = if measure { std.perf.now_ns() } else { 0u64 }
+        let step = if probe.active { std.perf.now_ns() } else { 0u64 }
         let n = try { sound.step(p.music, p.rig, mut e, cuts)? } catch { err => {
             sound.close(mut e)
             fail export_error(p, err)
@@ -196,16 +204,14 @@ priv fn fill_seek(mut q: SeekPass, p: Project, cuts: [sound.Cut], mut meters: Ve
         if q.once && e.done && e.end < q.cue + q.total {
             q.planned -= q.cue + q.total - e.end
             q.total = e.end - q.cue
-            target = 2 * std.num.min(output.PAGE_FRAMES, q.total - base)
+            target = 2 * std.num.min(q.total, base + output.PAGE_FRAMES)
         }
         if n > 0 {
-            let at = base + q.pcm.len() / 2
+            let at = q.pcm.len() / 2
             q.pcm.append_copy(e.signals[0].pcm)
             for i in 0..meters.len() { append_meter(mut meters[i], at, e.signals[i + 1].pcm) }
         }
-        let elapsed = if measure { std.perf.now_ns() - step } else { 0u64 }
-        if q.sent == 0 && !e.done { observe_pace(mut q.pace, e.at - before, elapsed) }
-        if probe.active { seek_step(mut probe, e, before, n, elapsed) }
+        if probe.active { seek_step(mut probe, e, before, n, std.perf.now_ns() - step) }
         if e.done || q.pcm.len() >= target {
             for i in 0..devices.len() { devices[i].live_ns = e.profiles[i].ns }
         }
@@ -244,67 +250,54 @@ priv fn send_seek(mut s: Desk, cue: u64, total: u64, at: u64, pcm: [f32], mut pr
 priv fn pump_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe) -> bool
         needs { Rendering, output.Linux } fails { Error } {
     let .Some(p) = s.saved else { fail conflict("No score loaded") }
-    let base = seek_frontier(q)
-    let full = if q.sent != 0 && q.sent < base { q.pcm.len() >= 2 * std.num.min(output.PAGE_FRAMES, q.total - base) }
-        else { fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)? }
-    if q.sent == 0 {
-        if probe.active { probe.setup_ns = q.setup_ns }
-        let seconds = auto_bounce(s, q, base + q.pcm.len() / 2)
-        if seconds != 0 {
-            close_seek(mut q)
-            let span = take_loop(s)
-            start_take(mut s, TakeRequest { span, play: true, resume: true })
-            let estimate = if seconds < 60 { "${seconds}s" } else { "${(seconds + 30) / 60} min" }
-            s.status = "Live too slow · Auto bounce ~${estimate} total · Space to cancel"
-            if probe.active { probe.bounce_seconds = seconds }
-            return true
-        }
+    let page = output.PAGE_FRAMES
+    let at = q.skip + q.sent
+    // Drain an existing lead first. A resumed cue need not fall on the old
+    // page grid; each new output packet starts exactly at the requested frame.
+    let need = if q.sent == 0 { 3 * page } else { page }
+    if (!q.reusing && q.sent == 0) || q.pcm.len() / 2 < std.num.min(q.total, at + need) {
+        let _ = fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)?
     }
-    if !full && q.sent == base { return false }
-    // The engine can shorten an automatic release inside the last block.
-    let n = std.num.min(output.PAGE_FRAMES, q.total - base)
-    if q.sent == 0 {
-        if !full && base < 3 * output.PAGE_FRAMES { return false }
+    let frames = q.pcm.len() / 2
+    if q.reusing && q.sent == 0 && frames < std.num.min(q.total, at + need) { return false }
+    if q.sent == 0 && !q.reusing {
+        let buffered = seek_frontier(q)
+        if buffered == 0 { return false }
         let now = std.perf.now_ns()
-        if probe.active && probe.first_page_ns == 0 { probe.first_page_ns = now - probe.began }
-        let buffered = if full { base + n } else { base }
-        let partial = q.pcm.len() / 2 + base - buffered
-        let replay = q.planned.saturating_sub(q.work + (q.total - buffered - partial))
+        if probe.active {
+            probe.setup_ns = q.setup_ns
+            if probe.first_page_ns == 0 { probe.first_page_ns = now - probe.began }
+        }
+        if buffered < q.total && buffered < 3 * page { return false }
+        let partial = frames - buffered
+        let replay = q.planned.saturating_sub(q.work + (q.total - frames))
         let setup = if q.repeat.is_some() { q.setup_ns } else { 0u64 }
         let budget = SeekBudget { buffered, total: q.total, work: q.work, elapsed_ns: now - q.began,
             partial, replay, setup_ns: setup, intro: if q.once { 0u64 } else { q.total.saturating_sub(s.loop_end - s.loop_start) } }
         let required = seek_required(budget, q.load)
-        let ready = (buffered + output.PAGE_FRAMES - 1) / output.PAGE_FRAMES
-        if ready < required {
-            if !full { return false }
-            let next = Vec.with_capacity<f32>(q.page_capacity)
-            for x in q.pcm[2 * n..] { next.push(x) }
-            q.pcm.truncate(2 * n)
-            q.pages.push(std.mem.replace(mut q.pcm, move next))
-            return false
-        }
+        q.required = required
+        let ready = (buffered + page - 1) / page
+        if ready < required { return false }
         if probe.active {
             probe.prepared_ns = now - probe.began
             probe.required_pages = required
             probe.ready_pages = ready
-            probe.prepared_frames = base + q.pcm.len() / 2
+            probe.prepared_frames = frames
         }
     }
-    // Submit the initial lead in the same poll as SEEK. Release each page
-    // as soon as the worker owns its sealed file. Never shift a whole bank.
+    // Each page is sealed by the output worker. Bound IPC per UI poll, even
+    // when the entire piece is already resident.
     for _ in 0..4 {
-        if q.sent == base { break }
-        let page = std.mem.take(mut q.pages[q.sent / output.PAGE_FRAMES])
-        send_seek(mut s, q.cue, q.total, q.sent, page, mut probe)?
-        q.sent += output.PAGE_FRAMES
+        let first = q.skip + q.sent
+        let end = std.num.min(q.total, first + page)
+        if end > frames { break }
+        send_seek(mut s, q.cue + q.skip, q.total - q.skip, q.sent, q.pcm[first * 2..end * 2], mut probe)?
+        if q.sent == 0 {
+            s.meter_offset = q.skip
+            if q.reusing { s.status = "Playing prepared audio · Space to pause" }
+        }
+        q.sent += end - first
+        if end == q.total { return true }
     }
-    if q.sent != base { return false }
-    q.pages.clear()
-    if !full { return false }
-    send_seek(mut s, q.cue, q.total, q.sent, q.pcm[0..2 * n], mut probe)?
-    q.sent += n
-    let extra = q.pcm.len() - 2 * n
-    if extra > 0 { std.slice.copy_within(mut q.pcm, 0, 2 * n, extra) }
-    q.pcm.truncate(extra)
-    q.sent == q.total
+    false
 }

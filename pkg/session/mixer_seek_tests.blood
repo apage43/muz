@@ -98,7 +98,7 @@ test "Play drains the release, a pause resumes inside it and a whole-form loop c
     }
 }
 
-test "startup covers UI gaps, another chase and sustained slower-than-real-time rendering" {
+test "audition lead covers nearby pressure but never withholds more than four seconds" {
     let page = output.PAGE_FRAMES
     let total = 40 * page
     // A fast graph can stream; it need not wait for the full traversal.
@@ -115,39 +115,16 @@ test "startup covers UI gaps, another chase and sustained slower-than-real-time 
     b.intro = 12 * page
     assert seek_required(b, []) == 3
     let slow = SeekBudget { buffered: 6 * page, total, work: 6 * page, elapsed_ns: 6_000_000_000 }
-    assert seek_required(slow, []) > 6
-    slow.buffered = 26 * page; slow.work = slow.buffered; slow.elapsed_ns = 26_000_000_000
-    assert seek_required(slow, []) <= 26
-}
-
-test "Auto needs sustained late DSP and an unfunded lead, not one long stall or an expensive finish" {
-    provide { std.sys.Host, Rendering, waves.Codec } {
-        let tmp = std.r#test.TempDir.with_prefix("bmz-pace")?
-        defer tmp.close_quiet()
-        let s = untitled(tmp.join("pace.mz")?, "piece pace\ntempo 120bpm\nform a:12\ntail 0s\ntrack voice = note(C4) -> synth.studio() -> master\n")?
-        s.frame = 3 * RATE
-        let q = begin_seek(mut s)?
-        defer close_seek(mut q)
-        for _ in 0..2 {
-            observe_pace(mut q.pace, 256, 200_000_000)
-            for _ in 0..15 { observe_pace(mut q.pace, 256, 1_000_000) }
-        }
-        assert auto_bounce(s, q, 0) == 0
-        for _ in 0..16 { observe_pace(mut q.pace, 256, 12_000_000) }
-        assert auto_bounce(s, q, 0) == 0
-        for _ in 0..16 { observe_pace(mut q.pace, 256, 15_000_000) }
-        // The faster 2.25x window over the exact 24s, including the prefix.
-        assert auto_bounce(s, q, 0) == 54
-        assert auto_bounce(s, q, q.total - RATE) == 0
-        s.recorder.mode = .Live
-        assert auto_bounce(s, q, 0) == 0
-        s.recorder.mode = .Auto
-        s.recorder.busy = true
-        assert auto_bounce(s, q, 0) == 0
-        s.recorder.busy = false
-        q.sent = output.PAGE_FRAMES
-        assert auto_bounce(s, q, q.sent) == 0
-    }
+    assert seek_required(slow, []) == 8
+    // The length of the piece and a dense passage minutes away must not
+    // turn an ordinary deep seek into a render of the remaining song.
+    b.replay = 0; b.setup_ns = 0
+    b.total = 500 * page
+    let later = Vec.filled<u64>(500, 1)
+    for i in 200..500 { later[i] = 100 }
+    assert seek_required(b, later) == 3
+    slow.total = b.total
+    assert seek_required(slow, later) == 8
 }
 
 test "cancelling, seeking, releasing transport or changing the mix retires automatic playback before publication" {

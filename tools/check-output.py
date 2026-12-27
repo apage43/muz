@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-WIRE = 0x424D5A0000000009
+WIRE = 0x424D5A000000000A
 COMMAND = struct.Struct('<18Q')
 STATUS = struct.Struct('<24Q')
 AUDIBLE, SILENT, KEYS_AUDIBLE, PAUSE, KEY, KEY_PCM, INPUT, CHANGE = 0, 1, 3, 6, 7, 9, 10, 11
@@ -51,7 +51,7 @@ class Channel:
             r = STATUS.unpack(self.sock.recv(STATUS.size + 1))
             assert r[0] == WIRE and r[5] in (0, error), r
             assert time.monotonic() < end, (r, self.notes)
-            if r[22]:
+            if not r[1] and r[22]:
                 assert r[23] and not r[1]
                 self.notes.append(divmod(r[22] - 1, 128))
                 continue
@@ -151,6 +151,23 @@ def check(exe, config):
         w.send(2, 24000, MORE, 48000, pcm=head)
         done = w.until(lambda r: r[6] >= 48000)
         assert done[6:9] == (48000, 48000, 0) and not done[4], done
+
+    # Make a real producer run dry. Three pages cannot yet unfreeze the
+    # playhead; page four resumes on the first unheard frame, not wall time.
+    with worker(exe, config) as w:
+        w.send(1, 0, KEYS_SILENT, LOOPBACK, 480)
+        w.until(lambda r: r[13] > 0)
+        w.send(2, 17, SEEK_ONCE, 144017, pcm=head)
+        held = w.until(lambda r: r[22] and not r[8])
+        assert held[6:9] == (24000, 24017, 0) and held[4] == held[22] and not held[14], held
+        for pos in (24000, 48000, 72000):
+            w.send(2, pos, MORE, pcm=struct.pack('<ff', 0, .25) * 24000)
+        still = w.until(lambda r: r[13] >= held[13] + 5)
+        assert still[6:11] == (24000, 24017, 0, 0, 0) and still[22] > held[22], still
+        w.send(2, 96000, MORE, pcm=head)
+        back = w.until(lambda r: r[8])
+        assert back[6:9] == (24480, 24497, 1) and back[4] == back[22], back
+        assert (peak(back, 9), peak(back, 10)) == (0, .25)
 
     # A replacement can have a shorter auto release. It must not rewind.
     with worker(exe, config) as w:

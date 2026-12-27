@@ -1,0 +1,9 @@
+namespace score
+
+/// Inputs to graph setup only. Keep source, evaluator, patterns, generic
+/// readings and the incremental compiler index on the owning desk.
+pub fn playback_setup(s: Score) -> Score {
+    Score { piece: s.piece.clone(), entry: s.entry, isolated: s.isolated,
+        env: muse.Env { clock: s.env.clock.clone() }, routing: s.routing.clone(),
+        parts: [], tracks: s.tracks.clone(), pads: s.pads.clone(), index: Index {} }
+}

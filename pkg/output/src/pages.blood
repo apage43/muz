@@ -23,16 +23,23 @@ priv struct Pages {
     retired: u64 = 0
     high: u64 = 0
     waiting: u64 = 0
+    refilling: bool = false
 }
 
+// Once dry, collect two seconds instead of stuttering on every half-second
+// page. A partial last page always releases the held transport immediately.
+pub const REFILL_FRAMES: u64 = 4 * PAGE_FRAMES
+
 priv fn available(song: Song, pages: Pages) -> bool {
-    pages.loaded == 0 || pages.loaded == backing_frames(song) || source_frame(song) + PERIOD <= pages.loaded
+    let lead = if pages.refilling { REFILL_FRAMES } else { PERIOD }
+    pages.loaded == 0 || pages.loaded == backing_frames(song) || source_frame(song) + lead <= pages.loaded
 }
 
 priv fn install_page(mut pages: Pages, frames: u64) -> bool needs { Worker } {
     let index = pages.loaded / PAGE_FRAMES
     if Worker.install(TRANSPORT + 1 + index) != 0 { return false }
-    if index == 0 { pages.retired = 0; Worker.retire(TRANSPORT) }
+    if index == 0 { pages.retired = 0; pages.refilling = false; Worker.retire(TRANSPORT) }
+    pages.waiting = 0
     pages.loaded += frames
     pages.high = std.num.max(pages.high, index + 1)
     true

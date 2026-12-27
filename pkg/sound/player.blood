@@ -77,12 +77,12 @@ priv struct Player {
 }
 
 priv fn player(m: score.Score, plan: perform.Plan, p: Plan, r: Route, opts: Options, start: u64,
-               keys: bool, mut kernels: Vec<patch.State>) -> Player needs { patch.Jit } fails { roll.Error } {
+               keys: bool, mut kernels: Vec<patch.State>, meter: Setup) -> Player needs { patch.Jit } fails { roll.Error } {
     let d = p.devices[r.source]
     if d.unavailable is .Some(e) { fail e.clone() }
     let out = Player { device: r.source, rate: opts.rate, bank: controls(m, opts, d),
         kit_pad: r.note != std.u64.MAX && !m.routing.tracks[r.track].expanded }
-    out.kind = if d.hosted { Source.Hosted } else if !keys && !d.sung.is_empty() { Source.Sung }
+    out.kind = if d.hosted { Source.Hosted } else if !keys && sung_frames(d) != 0 { Source.Sung }
         else if d.bank.is_some() { Source.Sample } else if d.program.is_some() { Source.Program }
         else { match d.id {
             "synth.kit" => Source.Kit,
@@ -117,7 +117,7 @@ priv fn player(m: score.Score, plan: perform.Plan, p: Plan, r: Route, opts: Opti
             out.keys = Vec.filled<PlayedKey>(64, PlayedKey {})
         }
         for i in 0..out.voices.len() {
-            let state = if i == 0 { patch.start(program, opts.rate, !opts.interpreted)? }
+            let state = if i == 0 { prepare_patch(program, opts, meter)? }
                         else { patch.fork(kernels[out.programs[0]]) }
             out.programs.push(kernels.len())
             kernels.push(move state)

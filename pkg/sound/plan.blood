@@ -56,6 +56,7 @@ pub struct Device {
     fallback: bool = false
     warnings: Vec<str> = []
     sung: Vec<f32> = []
+    priv setup_sung: u64 = 0
     singing_key: str = ""
     vocal_phrases: u64 = 0
     vocal_hits: u64 = 0

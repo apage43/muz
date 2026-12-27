@@ -113,7 +113,10 @@ priv fn bind_plugin(mut h: Hosted, d: Device, opts: Options, transport: host.Tra
 }
 
 priv fn launch(mut all: Vec<Hosted>, d: Device, opts: Options, clock: conductor.Clock, origin: u64,
-               side: bool, mut bank: Bank, mut profile: Counts) -> u64 needs { dsp.Math, host.Worker } fails { roll.Error } {
+               side: bool, mut bank: Bank, mut profile: Counts, meter: Setup) -> u64 needs { dsp.Math, host.Worker } fails { roll.Error } {
+    if setup_cancelled(meter) { fail issue(d.site, "E0381", "Playback cancelled") }
+    if meter.enabled { let _ = meter.plugins.fetch_add(1, .Release) }
+    defer finish_setup_step(meter, true)
     let (transport, _) = quantum(clock, position(clock, origin, opts.rate), opts.rate, opts.block)
     let slot = all.len()
     all.push(Hosted {})

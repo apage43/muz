@@ -84,9 +84,7 @@ priv fn engine_wait(mut player: output.Player, r: EngineReport, until: u64) -> o
 
 priv fn engine_summary(r: EngineReport) -> Reply {
     if r.seek is .Some(q) && q.outcome != "live" {
-        let reason = if q.outcome == "auto_bounce" { "Auto needs a recording (estimated ${q.bounce_seconds}s)" }
-            else { "still preparing after the probe window" }
-        let text = "desk check-engine: $reason · DSP ${std.text.fmt_f64_fixed(q.render_ratio, 2)}× real-time budget · no playback or PCM comparison"
+        let text = "desk check-engine: still buffering after the probe window · DSP ${std.text.fmt_f64_fixed(q.render_ratio, 2)}× real-time budget · no playback or PCM comparison"
         return Reply { text, json: std.json.encode(r), exit: 4 }
     }
     let text = "desk check-engine ok: piece=`${r.piece}` profile=${r.profile} frames=${r.frames} rate=${r.rate} period=${r.period} periods=${r.periods} paced_frames=${r.paced_frames} pad_frames=${r.pad_frames} replayed_frames=${r.replayed_frames}"

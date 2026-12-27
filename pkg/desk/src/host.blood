@@ -60,25 +60,27 @@ priv fn pulse(mut s: Studio, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.
     if s.page == .Keys || s.preview_end != 0 || s.keyboard.replay.is_some() { update_notes(mut s, now) }
 }
 
-priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, inbox: std.sync.Channel<Load>, outbox: std.sync.Channel<Loaded>)
+priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, inbox: std.sync.Channel<Load>, outbox: std.sync.Channel<Loaded>,
+        setup: session.SetupQueue, requests: std.sync.Channel<session.SetupRequest>, results: std.sync.Channel<session.SetupResult>)
         needs { ui.WindowHost, ui.Titlebar, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     let next_watch = 0u64
     let next_refresh = 0u64
     let next_paint = 0u64
     let next_mix = 0u64
     let suppress = 0u64
+    let wiring = false
     let titlebar = ui.key("desk").child("top").child("titlebar")
     let registered = ui.Rect.zero()
     let viewport = scene.vp()
     let events = Vec.filled<ui.engine.HostEvent>(1, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     loop {
         if exchange(mut app, inbox, outbox) { scene.invalidate() }
+        if wiring {
+            try { session.poll_setup(mut app.live, setup, results, mut wiring)? } catch { e => app.live.status = e.message.clone() }
+            if !wiring { scene.invalidate() }
+        }
         // Drain completed audio in bounded slices. Don't spin while a
         // separate worker is still preparing the take.
-        if app.live.recorder.busy {
-            try { session.record_pump(mut app.live)? } catch { e => app.live.status = e.message.clone() }
-            if !app.live.recorder.busy { app.bounce = Bounce {}; scene.invalidate() }
-        }
         let draining = app.live.recorder.busy && !session.record_waiting(app.live)
         let active = app.live.active || app.live.requested || session.updating(app.live) ||
                      app.preview_end != 0 || app.page == .Keys || app.live.recorder.busy
@@ -97,6 +99,7 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
             next_refresh = now + (if app.page == .Keys { 12000000u64 } else { 32000000u64 })
             if now >= next_paint || requested != app.live.requested { scene.invalidate() }
         }
+        session.startup_tick(mut app.live)
         let kind = scene.step_host_with(app, mut win, studio_draw)
         if !(kind is .Idle) {
             let _ = win.present(mut scene, kind, scene.wants_frame())
@@ -126,16 +129,21 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
             if plugin_leave(mut app) { break }
             scene.quit = false; scene.invalidate()
         }
-        let mixing = session.mix_ready(app.live)
+        let mixing = session.window_mix_ready(app.live, wiring)
         let jobs = health_active(app) || choir_active(app) || plugin_active(app) || session.comparison_pending(app.live)
-        let delay = if draining || mixing { 0u64 } else if active { 8u64 }
+        let delay = if draining || mixing { 0u64 } else if active || wiring { 8u64 }
             else if !app.library.pending.is_empty() { 16u64 } else if jobs { 50u64 } else { 90u64 }
+        // Present the request before its first input check or graph setup.
+        if app.live.recorder.busy {
+            try { session.record_pump(mut app.live)? } catch { e => app.live.status = e.message.clone() }
+            if !app.live.recorder.busy { app.bounce = Bounce {}; scene.invalidate() }
+        }
         // Never depend on an empty poll. After a DSP slice allow a burst
         // of input through; dispatch any event we take before the next slice
         // so Stop and cancel also take priority at a page boundary.
         if mixing && std.perf.now_ns() >= next_mix {
             let requested = app.live.requested
-            try { session.mix_pump(mut app.live)? } catch { e => app.live.status = e.message.clone() }
+            try { session.window_mix(mut app.live, setup, requests, mut wiring)? } catch { e => app.live.status = e.message.clone() }
             next_mix = std.perf.now_ns() + 1_000_000
             if !session.updating(app.live) || requested != app.live.requested { scene.invalidate() }
         }
@@ -204,13 +212,21 @@ priv fn run_studio(args: Args) -> u8
     let inbox = std.sync.Channel.new<Load>(0)
     let outbox = std.sync.Channel.new<Loaded>(0)
     let env = std.sys.Env.snapshot()
-    scope(max_concurrency = 2) {
+    let setup = session.setup_queue()
+    let requests = std.sync.Channel.new<session.SetupRequest>(1)
+    let results = std.sync.Channel.new<session.SetupResult>(1)
+    scope(max_concurrency = 3) {
         let task = fork { loader(inbox, outbox, env.clone()) }
-        window(mut app, mut win, mut scene, inbox, outbox)
+        let producer = fork { session.setup_worker(setup, requests, results) }
+        window(mut app, mut win, mut scene, inbox, outbox, setup, requests, results)
+        session.setup_shutdown(setup, requests)
         std.sync.Channel.close(inbox)
         std.sync.Channel.close(outbox)
         std.tasks.Task.join_ok(move task)
+        std.tasks.Task.join_ok(move producer)
     }
+    std.sync.Channel.release(move requests)
+    session.setup_release(move results)
     std.sync.Channel.release(move inbox)
     std.sync.Channel.release(move outbox)
     0

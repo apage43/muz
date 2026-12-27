@@ -58,6 +58,7 @@ pub struct Desk {
     priv confirmed_playback: output.Playback = .Once
     priv confirmed_revision: str = ""
     priv cached_loop: Option<Audio> = .None
+    priv replay: Option<SeekPass> = .None
     priv touched: bool = false
     project: str
     piece: str = ""
@@ -89,6 +90,8 @@ pub struct Desk {
     cuts: Vec<sound.Cut> = []
     priv moves: Vec<sound.Change> = []
     priv remix: Option<Remix> = .None
+    priv setup: Option<SetupGraph> = .None
+    priv starting: u64 = 0
     change: str = ""
     diff: str = ""
     scope: str = ""
@@ -114,6 +117,7 @@ pub struct Desk {
     priv review_generation: u64 = 0
     priv player: output.Player = output.idle()
     priv meters: Vec<Vec<f32>> = []
+    priv meter_offset: u64 = 0
     priv comparison: Option<Pair> = .None
     supervised: bool = false
     priv comparing_job: Option<ComparisonJob> = .None
@@ -342,7 +346,7 @@ priv fn refresh(mut s: Desk) needs { output.Linux } {
         }
         if s.pending_pause { s.reconciling = false }
         s.pending_pause = false
-        let slot = current.meter_frame / METER_PERIOD
+        let slot = (s.meter_offset + current.meter_frame) / METER_PERIOD
         for i in 0..s.tracks.len() {
             s.tracks[i].peak = if s.playing && i < s.meters.len() && slot < s.meters[i].len() { s.meters[i][slot] } else { 0.0 }
         }
@@ -403,6 +407,7 @@ priv fn submit(mut s: Desk, audio: Audio, source: MixSource, keep_position: bool
         output.replace(mut s.player, audio.pcm, glide)
     } else { output.play(mut s.player, audio.pcm, offset, silent, mode) }
     s.origin = audio.start
+    s.meter_offset = 0
     s.history_playing = ""
     s.loop_start = audio.start
     if mode == .Loop { s.loop_end = audio.end }
@@ -439,8 +444,9 @@ priv fn set_range(mut s: Desk, start: u64, end: u64, frame: u64, mode: output.Pl
     let resume = (s.requested || updating(s)) && (s.history_playing.is_empty() ||
         (s.recorder.mode == .Auto && !s.recorder.stale))
     if !s.history_playing.is_empty() || mode != s.playback || start != s.loop_start || end != s.loop_end { s.recorder.active = "" }
-    if s.requested || !s.history_playing.is_empty() { stop(mut s) }
-    else { cancel_remix(mut s) }
+    let same = mode == s.playback && start == s.loop_start && end == s.loop_end
+    if same { suspend_live(mut s, s.requested || !s.history_playing.is_empty()) }
+    else { stop(mut s) }
     if s.playback != mode { s.cached_loop = .None }
     s.post_roll = 0
     s.loop_start = start; s.loop_end = end; s.frame = frame; s.pending_pause = false
@@ -462,7 +468,7 @@ priv fn decide(mut s: Desk, action: Action)
         needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, journal.Os, output.Linux, Rendering, relay.Os, waves.Codec } fails { Error } {
     if action is .Refresh {
         refresh(mut s)
-        if !s.requested && s.telemetry.finished && s.frame == s.loop_end { cancel_remix(mut s) }
+        if !s.requested && s.telemetry.finished && s.frame == s.loop_end && updating(s) { cancel_remix(mut s) }
         return
     }
     if action is .Stop | .Play | .Audition(_) | .Revert | .Seek(_) | .Restart | .Unloop | .Loop(_) | .Range { .. } { cancel_comparison(mut s) }
@@ -471,7 +477,7 @@ priv fn decide(mut s: Desk, action: Action)
         record_command(mut s, .Cancel)?
         if action is .Play { return }
     }
-    if action is .Stop { stop(mut s); s.status = "Stopped"; return }
+    if action is .Stop { suspend_live(mut s, true); s.status = "Stopped"; return }
     if !s.playable { return }
     if action is .Play && !s.requested && updating(s) {
         cancel_remix(mut s)
@@ -479,7 +485,7 @@ priv fn decide(mut s: Desk, action: Action)
         return
     }
     if action is .Play && s.requested {
-        cancel_remix(mut s)
+        suspend_live(mut s, false)
         record_stop(mut s)
         if !output.pause(mut s.player) { refresh(mut s); return }
         s.pending_pause = true; s.requested = false; s.playing = false

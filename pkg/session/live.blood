@@ -92,6 +92,7 @@ priv fn restart(mut s: Desk) needs { std.sys.Fs, std.sys.Env, std.sys.Process, j
 pub fn seek_mode(mut s: Desk) needs { output.Linux, patch.Jit, host.Worker } {
     let fast = !s.fast_seek
     if s.requested || updating(s) || auto_preparing(s) { stop(mut s) }
+    else { cancel_remix(mut s) }
     s.fast_seek = fast; s.cached_loop = .None; s.skipped_checkpoints = 0
     s.status = if fast { "Fast seek · four-second pre-roll with chased notes and controls" }
         else { "Exact seek · replay from the start for opaque processors; untouched loops can be reused" }
