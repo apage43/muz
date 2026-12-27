@@ -183,4 +183,12 @@ All **18 public command families** are in scope. Names below are the reference v
 
 Start outside either checkout, with only the packaged BMZ installation, independent user data and a migrated copy. Complete one source → sketch → review → exact render → DAW handoff session and one fully headless agent session. Reopen both. Check all durable decisions and their actual audio references. Every row needs evidence or an explicitly accepted change of requirement; missing hardware, private plugins or a singer make the relevant result **unverified**, not passed.
 
+**Unattended rehearsal.** `make test-cutover` relocates the headless and full distributions, then migrates fresh copies into independent directories. The shell session compares a repeated passage, preserves blind files without recording a vote and republishes from the exact receipt. The Desk session edits a note, protects an unsaved change on close, saves, reopens and checks the performed timing and audio in the DAWProject and MIDI exports. To verify rollback in Rust as well as the original files' hashes, run `python3 tools/check-cutover.py --reference /path/to/mz`. Use a build from the reference checkout being compared.
+
+**Attended acceptance.** Keep `mz` and the originals until all relevant checks are accepted:
+
+- Use the actual interface and MIDI controller. Play, seek, overlap keys, sustain, release and panic, then interrupt and restore the device. Check for stuck notes, missing audio, reported dropouts and unwanted restarts.
+- Import the export into the destination DAW with **BMZ** and **BMZ FX** installed. Check routing, automation, sidechains and presets; save, close, reopen and play. Compare with the muted reference stems one at a time, not both sources together.
+- Listen blind to matched passages from the migrated copy and original, including releases. Reopen the decision and both referenced recordings. Record the host, device, versions and unresolved differences. A null sink or a generated test-host session must never count as a vote.
+
 The baseline does not require a conventional multitrack audio recorder/comp editor, DAWProject import, shipping a VST3 edition of BMZ, cloud collaboration or an integrated video editor. Those are different products from rolling note capture, DAWProject export, VST3 hosting, local multi-client editing and the visualizer workflow above.

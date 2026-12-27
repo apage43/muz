@@ -2,6 +2,7 @@
 """Exercise the installed Desk/CLI together. Never send events to a user's display."""
 
 import contextlib
+import ctypes as ct
 import json
 import os
 from pathlib import Path
@@ -52,6 +53,35 @@ def display(tmp):
         os.close(reader)
         xvfb.terminate()
         xvfb.wait(timeout=5)
+
+
+def close_window(env, window):
+    # Bare Xvfb has no window manager to receive xdotool's _NET_CLOSE_WINDOW.
+    # Deliver its ICCCM request to the client; XDestroyWindow would bypass
+    # the unsaved-work prompt and all of Desk's normal shutdown handlers.
+    x = ct.CDLL('libX11.so.6')
+    x.XOpenDisplay.restype = ct.c_void_p
+    x.XInternAtom.restype = ct.c_ulong
+    con = ct.c_void_p(x.XOpenDisplay(env['DISPLAY'].encode()))
+    assert con
+    try:
+        class ClientMessage(ct.Structure):
+            _fields_ = [('type', ct.c_int), ('serial', ct.c_ulong), ('sent', ct.c_int),
+                        ('display', ct.c_void_p), ('window', ct.c_ulong), ('message_type', ct.c_ulong),
+                        ('format', ct.c_int), ('data', ct.c_long * 5)]
+
+        event = (ct.c_long * 24)()  # XEvent union
+        message = ClientMessage.from_buffer(event)
+        message.type = 33  # ClientMessage
+        message.display = con
+        message.window = int(window)
+        message.message_type = x.XInternAtom(con, b'WM_PROTOCOLS', 0)
+        message.format = 32
+        message.data[0] = x.XInternAtom(con, b'WM_DELETE_WINDOW', 0)
+        assert x.XSendEvent(con, ct.c_ulong(message.window), 0, 0, ct.byref(event))
+        x.XSync(con, 0)
+    finally:
+        x.XCloseDisplay(con)
 
 
 def kill_worker(pid, expected):
@@ -206,7 +236,7 @@ def qualify(root, env):
             keys(two, 'shift+r')
             until(lambda: client(b.pid), 'second Desk did not reconnect')
             for proc, win in ((a, one), (b, two)):
-                keys(win, 'ctrl+1', 'Escape')
+                close_window(env, win)
                 assert proc.wait(timeout=5) == 0
             until(lambda: not status()['clients'], 'client leak')
         # Drop the actual success response; retry may not publish a second change.

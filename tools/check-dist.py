@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Exercise both extracted distributions without a checkout, display, device or ambient registry."""
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = Path('share/bmz')
+
+
+def extract(source, root, profile):
+    digests = {}
+    with tarfile.open(source) as archive:
+        for member in archive:
+            rel = Path(member.name)
+            assert member.isfile() and not rel.is_absolute() and '..' not in rel.parts
+            assert member.name == rel.as_posix() and member.name not in digests
+            assert rel.parts[0] in ('bin', 'lib', 'README.txt', 'share')
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256()
+            with archive.extractfile(member) as src, target.open('xb') as dst:
+                while chunk := src.read(1 << 20):
+                    digest.update(chunk)
+                    dst.write(chunk)
+            target.chmod(member.mode)
+            digests[member.name] = digest.hexdigest()
+            if rel.parts[0] == 'share' or target.suffix in ('.txt', '.py'):
+                assert os.fsencode(ROOT) not in target.read_bytes(), 'checkout reference in release data'
+    manifest = json.loads((root / DATA / 'manifest.json').read_bytes())
+    del digests[str(DATA / 'manifest.json')]
+    assert manifest['sha256'] == digests and manifest['profile'] == profile
+    assert manifest['platform'] == 'linux-x86_64' and manifest['system_libraries']
+    assert (root / 'README.txt').is_file() and (root / DATA / 'package.lock').is_file()
+    licenses = root / DATA / 'licenses'
+    for entry in manifest['toolchain']['dependencies'].values():
+        for name in [entry['license'], *entry.get('notices', [])]:
+            assert (licenses / name).stat().st_size > 500, name
+    assert b'Carnegie Mellon' in (licenses / 'cmudict.LICENSE').read_bytes()
+    assert b'muz2 contributors' in (licenses / 'muz2.LICENSE').read_bytes()
+    assert b'Steinberg' in (licenses / 'vst3.LICENSE').read_bytes()
+    assert b'Permission is hereby granted' in (licenses / 'clap.LICENSE').read_bytes()
+    assert len(list((root / DATA / 'std').glob('*.mz'))) == 17
+    assert len(list((root / DATA / 'packs').glob('*.mz'))) == 6
+    assert len(list((root / DATA / 'examples').rglob('*.mz'))) == 16
+    skills = root / DATA / 'skills'
+    for name in ('note', 'request', 'ab', 'visualizer'):
+        assert (skills / f'bmz-{name}/SKILL.md').is_file()
+    assert (skills / 'bmz-visualizer/visualize.py').is_file()
+    bins = {'bmz', 'bmz-host', 'soulx_singer.py'}
+    libs = {'BMZ.clap'}
+    if profile == 'full':
+        bins.update(('bmz-desk', 'bmz-output'))
+        libs.add('libwgpu_native.so')
+        assert (licenses / 'wgpu.LICENSE').is_file()
+        assert manifest['native']['bin/bmz-desk']['runpath'] == ['$ORIGIN/lib:$ORIGIN/../lib']
+    else:
+        assert not any('wgpu' in lib for lib in manifest['system_libraries'])
+    assert {p.name for p in (root / 'bin').iterdir()} == bins
+    assert {p.name for p in (root / 'lib').iterdir()} == libs
+    assert all(os.access(root / 'bin' / p, os.X_OK) for p in bins)
+    assert set(manifest['native']) == {f'bin/{p}' for p in bins if not p.endswith('.py')} | {f'lib/{p}' for p in libs}
+    return manifest
+
+
+def environment(work, install):
+    env = {'PATH': str(install / 'bin') + ':' + os.defpath, 'LC_ALL': 'C.UTF-8', 'BMZ_OUTPUT': 'null',
+           'PYTHONDONTWRITEBYTECODE': '1'}
+    for key in ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR'):
+        (work / key).mkdir(mode=0o700)
+        env[key] = str(work / key)
+    return env
+
+
+def layouts(run, root, work):
+    tool = root / DATA / 'tools/package_bmz_clap.py'
+    linux = root / 'lib/BMZ.clap'
+    for platform in ('linux', 'windows', 'macos'):
+        # Non-Linux files test layout only; they are never passed to a loader.
+        source = linux if platform == 'linux' else work / ('example.dll' if platform == 'windows' else 'example.dylib')
+        if source != linux:
+            source.write_bytes(b'layout probe\0' + bytes(range(32)))
+        out = work / platform
+        cmd = (tool, '--platform', platform, '--out', out, '--cdylib', source, '--version', '2.4.1')
+        run(*cmd)
+        plugin = out / 'BMZ.clap'
+        if platform == 'macos':
+            contents = plugin / 'Contents'
+            info = plistlib.loads((contents / 'Info.plist').read_bytes())
+            assert info['CFBundlePackageType'] == 'BNDL' and info['CFBundleVersion'] == '2.4.1'
+            assert info['CFBundleIdentifier'] == 'com.plausiblyreliable.bmz'
+            assert (contents / 'PkgInfo').read_bytes() == b'BNDL????'
+            plugin = contents / 'MacOS' / info['CFBundleExecutable']
+            assert plugin.name == 'BMZ' and os.access(plugin, os.X_OK)
+        run(*cmd, reject=True)
+        assert plugin.read_bytes() == source.read_bytes()
+    run(tool, '--platform', 'linux', '--out', work / 'empty', reject=True)
+    assert not (work / 'empty/BMZ.clap').exists()
+
+
+def juce(run, tools, work):
+    tool = tools / 'juce_state.py'
+    old, new = b' <a/>\n', b'<preset value="1"/>\r\n'
+    xml, state, result = work / 'edit.xml', work / 'input.state', work / 'result.state'
+    for form, tag in [('VC2', b'VC2!'), ('VstW', b'VstW'), ('sub3', b'sub3'), ('xml', b'')]:
+        def encoded(body, reserved=bytes(range(24))):
+            if not tag:
+                return body
+            return tag + struct.pack('<I', len(body)) + (reserved if form == 'sub3' else b'') + body
+        xml.write_bytes(old)
+        run(tool, '--wrap', xml, '--magic', form, '--state', result)
+        plain = result.read_bytes()
+        assert plain == encoded(old, bytes(24)) + (b'\0' if form == 'VC2' else b'')
+        # Preserve *nonzero* reserved bytes, a vendor trailer and the controller.
+        def frame(body):
+            component = encoded(body) + (b'\0\xfftail' if tag else b'')
+            return b'MZV3' + struct.pack('<I', len(component)) + component + b'\x01control'
+        state.write_bytes(frame(old))
+        xml.unlink()
+        run(tool, '--unwrap', state, '--payload', xml, '--magic', form)
+        assert xml.read_bytes() == old
+        run(tool, '--check', state, '--xml', xml)
+        xml.write_bytes(new)
+        run(tool, '--check', state, '--xml', xml, reject=True)
+        run(tool, '--wrap', xml, '--state', result, '--template', state)
+        assert result.read_bytes() == frame(new)
+    for bad in (b'VC2!', b'sub3' + bytes(10), b'VstW\xff\xff\xff\xff', b'MZV3\x10\0\0\0'):
+        state.write_bytes(bad)
+        run(tool, '--unwrap', state, '--payload', xml, reject=True)
+        assert xml.read_bytes() == new
+
+
+def piano(run, tools, work, env, bmz):
+    tool = tools / 'pianoteq_state.py'
+    spec = importlib.util.spec_from_file_location('packaged_piano', tool)
+    p = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(p)
+    old = b'PrVK\x03\0\0\0old'
+    program = b'PrVK\x05\0\0\0probe\0\xff'
+    state = bytearray(204) + old + b'bank trailer'
+    for at, sig in ((0, b'VstW'), (16, b'CcnK'), (24, b'FBCh'), (32, b'Pt9q'), (176, bytes.fromhex('a09813fe02000000'))):
+        state[at:at + len(sig)] = sig
+    for at, value in ((20, len(state) - 24), (36, 0x00090204), (172, len(state) - 176)):
+        struct.pack_into('>I', state, at, value)
+    struct.pack_into('<I', state, 188, len(old) + 12)
+    struct.pack_into('<I', state, 200, len(old))
+    fxp = bytearray(60) + program
+    fxp[:4], fxp[8:12], fxp[16:20], fxp[28:33] = b'CcnK', b'FPCh', b'Pt9q', b'probe'
+    struct.pack_into('>I', fxp, 4, len(fxp) - 8)
+    struct.pack_into('>I', fxp, 56, len(program))
+    assert p.fxp_program(fxp) == (program, 'probe')
+    changed = p.with_program(state, program)
+    assert p.component_preset(changed) == program and p.with_program(changed, old) == state
+    saved = work / 'component.state'
+    saved.write_bytes(b'MZV3' + struct.pack('<I', len(changed)) + changed + b'controller')
+    run(tool, '--inspect', saved)
+    saved.write_bytes(p.with_program(state, program + b'\x0b\0\0\0LEAN-PRESET'))
+    run(tool, '--inspect', saved, reject=True)
+    for at in (20, 36, 172, 188, 200, 204):
+        damaged = bytearray(changed)
+        damaged[at] ^= 1
+        saved.write_bytes(damaged)
+        run(tool, '--inspect', saved, reject=True)
+
+    # Drive the exact host command used for commercial captures against the
+    # repository's VST3 probe. No proprietary installation or preset is used.
+    config = Path(env['XDG_CONFIG_HOME'])
+    probe = config / 'Probe.vst3'
+    shutil.copytree(ROOT / 'build/host/fixtures/Probe.vst3', probe)
+    cls = '112233445566778899AABBCCDDEEFF02'
+    # The fixture contains a competing project alias. Resolve in the real
+    # private working directory, not in the checkout running this test.
+    project = work / 'plugins.json'
+    project.write_text(json.dumps({'probe': {'path': str(probe), 'class': 'project'}}))
+    selected_by_tool = """import os, runpy, sys
+resolve = runpy.run_path(sys.argv[1])['resolve_plugin']
+print(resolve('probe', None, os.environ)[1])
+"""
+    assert run(sys.executable, '-c', selected_by_tool, tool).strip() == b'project'
+    for sub, field in [('mz', 'class'), ('bmz', 'plugin_id')]:
+        registry = config / sub / 'plugins.json'
+        registry.parent.mkdir()
+        registry.write_text(json.dumps({'probe': {'path': '../Probe.vst3', field: cls}}))
+        plugin, selected, used = p.resolve_plugin('probe', None, env)
+        assert plugin.resolve() == probe and selected == cls and used == registry
+        assert run(sys.executable, '-c', selected_by_tool, tool).strip() == cls.encode()
+    explicit = dict(env, BMZ_PLUGIN_CONFIG=str(config / 'mz/plugins.json'), MZ_PLUGIN_CONFIG=str(registry))
+    assert p.resolve_plugin('probe', 'override', explicit)[1:] == ('override', config / 'mz/plugins.json')
+    preset = work / 'preset.state'
+    preset.write_bytes(struct.pack('<dd', 0.625, 0))
+    restored = p.device_state(bmz, plugin, selected, env, work / 'checked.state', preset)
+    assert restored == preset.read_bytes()
+    assert p.device_state(bmz, plugin, selected, env, work / 'base.state') != restored
+    prefs = work / 'test.prefs'
+    original = '<PROPERTIES><VALUE name="user_root_folder" val="original"/></PROPERTIES>'
+    prefs.write_text(original)
+    bad = work / 'probe.fxp'
+    bad.write_bytes(fxp)
+    prior = saved.read_bytes()
+    run(tool, '--plugin', 'probe', '--fxp', bad, '--prefs', prefs, '-o', saved, reject=True)
+    assert saved.read_bytes() == prior and prefs.read_text() == original
+    assert not list(work.glob('.bmz-piano-*'))
+
+
+def qualify(archive, profile, work):
+    unpacked = work / 'unpacked'
+    manifest = extract(archive, unpacked, profile)
+    root = work / 'moved installation'
+    unpacked.rename(root)
+    env = environment(work, root)
+
+    def run(*args, reject=False, extra=None):
+        result = subprocess.run(args, cwd=work, env={**env, **(extra or {})}, input=b'', capture_output=True, timeout=30)
+        if reject:
+            assert 0 < result.returncode < 128 and b'Traceback' not in result.stderr, Path(args[0]).name
+        else:
+            assert result.returncode == 0, (Path(args[0]).name, str(args[1]), result.returncode,
+                                            result.stderr.replace(os.fsencode(work), b'<test>')[:300])
+        return result.stdout
+
+    for name in manifest['native']:
+        links = run('ldd', root / name)
+        assert b'not found' not in links and os.fsencode(ROOT) not in links, name
+        if name == 'bin/bmz-desk':
+            line = next(s for s in links.decode().splitlines() if 'libwgpu_native.so =>' in s)
+            assert Path(line.split('=> ', 1)[1].rsplit(' (', 1)[0]).resolve() == root / 'lib/libwgpu_native.so'
+    assert b'BMZ' in run('bmz', 'docs')
+    assert b'std/selftest.mz' in run('bmz', 'docs', 'std')
+    data = root / DATA
+    # This module cannot be satisfied by the compiler's embedded copy.
+    (data / 'std/install_probe.mz').write_text('let marker = 314\n')
+    source = work / 'install_test.mz'
+    source.write_text('piece install_test\nuse "std/install_probe" as probe\nform a:1\ncheck probe.marker == 314\n')
+    run('bmz', 'check', source, '--no-daemon')
+    for path in ('examples/polyrhythm_etude', 'std/selftest.mz', 'packs/plugins.mz'):
+        rows = json.loads(run('bmz', 'check', data / path, '--no-daemon', '--json'))
+        assert all(row['status'] not in ('Failed', 'Warned') for row in rows)
+    descriptors = json.loads(run('bmz', 'devices', 'list', '--scan', root / 'lib/BMZ.clap', '--no-daemon', '--json'))
+    assert {row['id'] for row in descriptors} == {'com.plausiblyreliable.bmz.instrument', 'com.plausiblyreliable.bmz.fx'}
+    if profile == 'full':
+        score = work / 'signal.mz'
+        score.write_text('piece signal\nmeter 1/4\ntempo 240bpm\nform test:1\n'
+                         'track tone = note(C4, 1beats) -> synth.studio() -> master @ -6dB\n')
+        playback = json.loads(run('bmz', 'desk', score, '--check-engine', '--period', '512', '--json',
+                                  extra={'BMZ_PROFILE': 'play'}))
+        assert playback['seek']['outcome'] == 'live' and playback['frames'] > 0
+        assert playback['reference_blake3'] == playback['pcm_blake3'] and playback['sink_peak'] > 0
+    else:
+        layouts(run, root, work)
+        juce(run, data / 'tools', work)
+        piano(run, data / 'tools', work, env, root / 'bin/bmz')
+    print(f'{profile}: moved archive, native dependencies, offline manual, score and CLAP scan passed')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dir', type=Path, default=ROOT / 'build/dist')
+    args = parser.parse_args()
+    directory = args.dir.resolve()
+    original = Path.cwd()
+    sys.dont_write_bytecode = True
+    for profile in ('headless', 'full'):
+        with tempfile.TemporaryDirectory(prefix='bmz release ') as tmp:
+            work = Path(tmp).resolve()
+            try:
+                os.chdir(work)
+                qualify(directory / f'bmz-linux-x86_64-{profile}.tar.gz', profile, work)
+            finally:
+                os.chdir(original)
+    print('JUCE, offline Pianoteq framing, probe VST3 state, paced output and CLAP layouts passed; '
+          'commercial capture, foreign runtimes and hardware not tested')
+
+
+if __name__ == '__main__':
+    main()

@@ -1,4 +1,12 @@
 #!/bin/sh
 set -eu
 prefix=$(CDPATH='' cd -- "$(dirname -- "$0")/../.tools/wgpu" && pwd)
-exec clang -DUI_LINUX_HAS_WGPU=1 -isystem "$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" -Wno-unused-command-line-argument "$@"
+# Blood runs test cohorts from temporary directories with a clean loader
+# environment. Only the shipped studio has lib/ beside its executable.
+runpath="$prefix/lib"
+if [ "${BMZ_PORTABLE_DESK:-}" = 1 ]; then
+    runpath='$ORIGIN/lib:$ORIGIN/../lib'
+fi
+exec clang -DUI_LINUX_HAS_WGPU=1 -isystem "$prefix/include" -L"$prefix/lib" \
+    "-Wl,--enable-new-dtags,-rpath,$runpath" \
+    -Wno-unused-command-line-argument "$@"

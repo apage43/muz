@@ -9,13 +9,19 @@ BC := $(BLOOD) --db $(BUILD)/db
 GUI := BLOOD_CC="$(CURDIR)/tools/cc"
 
 .PHONY: bootstrap load worker headless desk studio check plugin test-clap test-dsp test-session test-decision test-desk test-writing test-language test-sound test-record test-interchange test-studio test-windows test-compat
+.PHONY: test-docs test-examples test-physical test-dist test-cutover dist dist-full dist-headless
 bootstrap:
-	@tools/bootstrap $(if $(filter desk studio test-desk test-studio test-windows check,$(MAKECMDGOALS)),desk)
+	@tools/bootstrap $(if $(filter desk studio test-desk test-studio test-windows check dist dist-full test-dist test-cutover,$(MAKECMDGOALS)),desk)
 
 pkg/book/embedded.blood: tools/embed_book.py $(wildcard std/*.mz packs/*.mz)
 	python3 tools/embed_book.py
 
-load: bootstrap pkg/book/embedded.blood
+pkg/bmz/embedded_docs.blood: tools/embed_docs.py PROPOSAL.md $(wildcard docs/*.md std/*.mz packs/*.mz skills/*/SKILL.md) \
+		pkg/muse/builtins_signatures.blood pkg/muse/pattern_records.blood pkg/perform/lower.blood \
+		pkg/patch/src/ops.blood pkg/patch/src/expressions.blood
+	python3 tools/embed_docs.py
+
+load: bootstrap pkg/book/embedded.blood pkg/bmz/embedded_docs.blood
 	python3 tools/audio_build.py
 	@mkdir -p "$(BUILD)"
 	$(BC) load .
@@ -28,8 +34,10 @@ headless: load worker
 	$(BC) --frozen build bmz.main --release -o "$(BUILD)/bmz"
 
 desk: headless
+	install -Dm755 .tools/wgpu/lib/libwgpu_native.so "$(BUILD)/lib/libwgpu_native.so.new"
+	mv -f "$(BUILD)/lib/libwgpu_native.so.new" "$(BUILD)/lib/libwgpu_native.so"
 	$(BC) --frozen build output.main --release -o "$(BUILD)/bmz-output"
-	$(GUI) $(BC) --frozen build desk.main --release -o "$(BUILD)/bmz-desk"
+	$(GUI) BMZ_PORTABLE_DESK=1 $(BC) --frozen build desk.main --release -o "$(BUILD)/bmz-desk"
 
 studio: headless desk
 
@@ -49,7 +57,7 @@ test-decision: headless
 	python3 tools/check-decision.py "$(BUILD)/bmz"
 
 test-desk: load
-	$(GUI) $(BC) --frozen test desk
+	$(GUI) $(BC) --frozen test pkg/desk
 
 test-language: load
 	$(BC) --frozen test pkg/syntax pkg/book pkg/conductor pkg/device pkg/muse pkg/notate pkg/perform pkg/samples pkg/wire pkg/gate pkg/keys pkg/sketch pkg/catalog
@@ -87,6 +95,7 @@ test-studio: studio
 	$(MAKE) -C pkg/host fixtures
 	$(GUI) $(BC) --frozen test pkg/relay pkg/host pkg/plugs pkg/singer
 	python3 tools/check-output.py "$(BUILD)/bmz-output"
+	python3 tools/check-monitor.py "$(BUILD)/bmz"
 	@set -e; for check in journal daemon changes review migration host devices vocals external resources evidence engine; do \
 	    python3 "tools/check-$$check.py" "$(BUILD)/bmz"; \
 	done
@@ -94,4 +103,30 @@ test-studio: studio
 test-windows: studio
 	python3 tools/check-windows.py "$(BUILD)/bmz"
 
-check: test-session test-decision test-desk test-writing test-language test-sound test-record test-interchange test-studio test-clap
+test-docs: headless
+	python3 tools/embed_docs.py --check
+	python3 tools/check-docs.py "$(BUILD)/bmz"
+	python3 tools/check-skills.py "$(BUILD)/bmz"
+
+test-examples: headless
+	python3 tools/check-examples.py "$(BUILD)/bmz"
+
+test-physical: headless
+	python3 tools/check-physical.py "$(BUILD)/bmz"
+
+dist-headless: headless plugin
+	python3 tools/dist.py headless
+
+dist-full: studio plugin
+	python3 tools/dist.py full
+
+dist: dist-headless dist-full
+
+test-dist: dist
+	$(MAKE) -C pkg/host fixtures
+	python3 tools/check-dist.py
+
+test-cutover: test-dist
+	python3 tools/check-cutover.py
+
+check: test-session test-decision test-desk test-writing test-language test-sound test-record test-interchange test-studio test-clap test-docs

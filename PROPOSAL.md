@@ -18,7 +18,9 @@ bmz desk --library --root examples
 
 **Ctrl+N** opens a blank form. Choose a new `.mz` path, part, length, meter and tempo. In **6 Keys**, play the white keys with **A S D F** and the black keys with **W E**. **Z/X** change octave, **Tab** sustains, **F8** silences held notes. **Ctrl+I** changes layout. Capture works with playback stopped. Drag across the attacks to keep, replay with **Ctrl+R**, and use **Ctrl+Enter** to move the selection to Sketch. **Ctrl+Z** there returns the notes to Keys.
 
-In **5 Sketch**, draw, move or resize notes. Choose a whole part, section occurrence or whole-bar loop. **G** cycles grids, **H** cycles guides, **Alt** bypasses snapping. **Ctrl+Enter** stages a rewrite for **4 Review**. Read the diff, optionally attach a note, then save. Changing the draft after staging requires another review. Nothing is written on first creation. **Library → Split into parts** checks the performance before publishing a new directory and leaves the standalone file intact.
+Keys uses the selected instrument, its effects and its route. Overlapping keys on the same track and mix share voices and effects; releasing a preview doesn't release the same pitch held on the keyboard. A missing device is reported, not replaced with a different instrument. Live audition is mixed alongside score playback, not injected into the score's running effects.
+
+In **5 Sketch**, draw, move or resize notes. Choose a whole part, section occurrence or whole-bar loop. **G** cycles grids, **H** cycles guides, **Alt** bypasses snapping. With Keys disarmed, **Tab/Shift+Tab** select notes, the arrows move them, **Shift+Left/Right** resize and **Shift+Up/Down** adjust velocity. **Esc** frees the cursor; **I** inserts there. Use **Ctrl+Up/Down** for tracks. **Ctrl+Enter** stages a rewrite for **4 Review**. Read the diff, optionally attach a note, then save. Changing the draft after staging requires another review. Nothing is written on first creation. **Library → Split into parts** checks the performance before publishing a new directory and leaves the standalone file intact.
 
 **Ctrl+K** searches the library; **Ctrl+backtick** switches back. Use **Ctrl+1** through **Ctrl+9** while the keyboard is armed, **Ctrl+0** for Vocals. Unpublished Sketch buffers and captures stay with their target and revision in the running window, not on disk. A failed open shows source evidence without replacing the playing score. Use **2 Source** for written notes, call sites, imported modules and pending diffs.
 
@@ -91,11 +93,11 @@ While starting, Desk shows elapsed time and the current work: loading plug-ins, 
 
 In **Arrange**, click a section to seek to it. **Loop** or **B** repeats the current section; turn it off to continue from the playhead to the end. Double-click or **Shift-click** a section to loop it directly, or drag the ruler to loop a range. The map shows the whole piece even while zoomed: blue brackets mark the visible range, mint shows the loop, and the amber line follows playback.
 
-Open **Group by** (**Ctrl+G**) and check fields in nesting order. **Bus → Type** puts instrument families inside each bus. Move Type earlier with **‹** for the reverse view. You can also group by instrument, part, source file, first section, pitch register, name prefix and automation. **Bus** alone leaves direct-to-master tracks loose. **None** clears the automatic rules.
+Open **Group by** (**Ctrl+G**) and check fields in nesting order. **Bus → Type** puts instrument families inside each bus. Move Type earlier with **‹** for the reverse view. You can also group by instrument, part, source file, first section, pitch register, name prefix and automation. **Bus** alone leaves direct-to-master tracks loose. **Clear rules** removes the automatic hierarchy, not your pins or percussion setting.
 
-Use **Sort by** (**Alt+S**) independently. For example, sort by first note, then by track name. The arrows reverse individual sort directions. Folders follow their first member and ties keep score order. **Score order** clears the sort. In either menu use the arrows to move, **Space** to toggle, **Shift+Up** to promote, **R** to reverse a sort, **0** to reset and **Esc** to close.
+Use **Sort by** (**Alt+S**) independently. For example, sort by first note, then by track name. Click **Asc** or **Desc** to reverse an individual sort. Folders follow their first member and ties keep score order. **Score order** clears the sort. In either menu use the arrows to move, **Space** to toggle, **Shift+Up** to promote, **R** to reverse a sort, **0** to reset and **Esc** to close.
 
-**Collect percussion** gathers drums, cymbals and hand percussion across buses, even with **None** selected. **Edit groups** (**Shift+G**) lets you name a group, move the selected track to an existing top-level folder, or **Keep loose**. **Automatic** removes that track’s override. These choices, sorting and folds are saved locally per piece, not in the score or mixer.
+**Collect percussion** gathers drums, cymbals and hand percussion across buses, even without grouping rules. **Edit groups** (**Shift+G**) lets you name a group, move the selected track to an existing top-level folder, or **Keep loose**. **Automatic** removes that track’s override. These choices, sorting and folds are saved locally per piece, not in the score or mixer.
 
 Click a folder heading to fold that level. **G** toggles the nearest folder; **Alt+Left** collapses all groups and **Alt+Right** expands them. Click a stripe in a folded row to reveal that track. **Mute bus** and **Solo bus** control an entire bus. **Mute tracks** and **Solo tracks** affect only the listed tracks. **M** and **J** target the folded group or the individual track when expanded.
 
@@ -178,6 +180,14 @@ Use `bmz migrate OLD --plan --json` before `bmz migrate OLD --into NEW`. Use a *
 The inventory inspects CLAP and VST3 preset envelopes, MZV3 frames, tagged JSON and native MZDS v2 metadata without opening the devices. It keeps the original bytes, including damaged or opaque states marked for review. A readable envelope is not proof of matching audio. Re-export native devices from source rather than replacing the plugin in a saved DAW session.
 
 `make test-studio` runs isolated integration fixtures. `make test-windows` requires Xvfb and xdotool and exercises two real windows on a private display. Neither substitutes for an attended hardware and listening check.
+
+### Try an installation away from the checkout
+
+`make dist` writes the `headless` and `full` Linux x86-64 archives to `build/dist/`. Extract one into an empty directory and keep `bin`, `lib` and `share` together. Add `bin` to `PATH`. Run `bmz docs` for the offline manual or `bmz docs skills` for the note, listening request, A/B and visualizer workflows. Copy a score from `share/bmz/examples` before editing. Full includes Desk, the playback worker and `lib/BMZ.clap`. Dependencies, licenses, checksums and setup instructions travel with the installation.
+
+`make test-cutover` exercises both packages outside the checkout using private home directories, a virtual display and silent output. Run `python3 tools/check-cutover.py --reference /path/to/mz` after building the archives to also reopen the untouched originals in Rust. This verifies the files and audio used for handoff; it does **not** certify a DAW or sound card. Follow the [attended checks](SURFACE.md#cutover-test) before replacing an installation.
+
+Use `python3 tools/check.py --quick --list` to preview checks for changed packages and their consumers, `--acoustic --list` for the listening-quality probes, or `--release --list` for all local gates. Omit `--list` to run the selected checks. `python3 tools/install-hooks.py` installs the optional local pre-push check. The local gates do not require personal scores or commercial plugins.
 
 ## 1. What changes for a musician
 
