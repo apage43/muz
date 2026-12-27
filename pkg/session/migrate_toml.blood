@@ -95,8 +95,9 @@ priv fn mz_scalar(s: str, mut r: MzReader) -> str fails { Error } {
     s[start..r.at].clone()
 }
 
-priv fn mz_values(s: str, mut r: MzReader) -> Vec<str> fails { Error } {
+priv fn mz_values(s: str, mut r: MzReader, library_paths: bool) -> Vec<str> fails { Error } {
     mz_space(s, mut r, false)
+    if library_paths && (r.at == s.len() || s.byte(r.at) != 91) { fail mz_bad(r) }
     if r.at == s.len() || s.byte(r.at) != 91 { return [mz_scalar(s, mut r)?] }
     r.at += 1
     let result: Vec<str> = []
@@ -104,6 +105,7 @@ priv fn mz_values(s: str, mut r: MzReader) -> Vec<str> fails { Error } {
         mz_space(s, mut r, true)
         if r.at == s.len() { fail mz_bad(r) }
         if s.byte(r.at) == 93 { r.at += 1; break }
+        if library_paths && !(s.byte(r.at) is 34 | 39) { fail mz_bad(r) }
         result.push(mz_scalar(s, mut r)?)
         mz_space(s, mut r, true)
         if r.at == s.len() { fail mz_bad(r) }
@@ -114,7 +116,7 @@ priv fn mz_values(s: str, mut r: MzReader) -> Vec<str> fails { Error } {
     result
 }
 
-priv fn mz_tables(s: str) -> Vec<MzTable> fails { Error } {
+priv fn mz_parse(s: str, desk: bool) -> Vec<MzTable> fails { Error } {
     let r = MzReader {}
     let tables = [MzTable { name: "" }]
     loop {
@@ -141,13 +143,46 @@ priv fn mz_tables(s: str) -> Vec<MzTable> fails { Error } {
             let i = tables.len() - 1
             if key.is_empty() || tables[i].fields.contains(key) { fail mz_bad(r) }
             r.at += 1
-            let values = mz_values(s, mut r)?
+            if desk && i == 0 && key == "default_library" {
+                mz_space(s, mut r, false)
+                if r.at == s.len() || !(s.byte(r.at) is 34 | 39) { fail mz_bad(r) }
+            }
+            let values = mz_values(s, mut r, desk && i == 0 && key == "libraries")?
             tables[i].fields.insert(move key, move values)
         }
         mz_space(s, mut r, false)
         if r.at < s.len() && s.byte(r.at) != 10 { fail mz_bad(r) }
     }
     tables
+}
+
+priv fn mz_tables(s: str) -> Vec<MzTable> fails { Error } { mz_parse(s, false)? }
+
+/// Read only Desk's library paths. Never load session or project state from
+/// the legacy configuration directory. A present BMZ file is authoritative.
+pub fn desk_libraries() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if !std.path.is_abs(base) {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if !std.path.is_abs(home) { return [] }
+        base = std.path.join(home, ".config")
+    }
+    for app in ["bmz", "mz"] {
+        let config = try {
+            let data = std.sys.Fs.read_regular_bounded_nofollow("$base/$app/desk.toml", 1048576)?
+            mz_parse(data.to_str()?, true)?
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue
+            _ => return []
+        }
+        let roots: Vec<str> = []
+        if mz_field(config[0], "default_library") is .Some(dir) { roots.push(move dir) }
+        if config[0].fields.get_view("libraries") is .Some(dirs) {
+            for j in 0..dirs.len() { roots.push(dirs[j].clone()) }
+        }
+        return roots
+    }
+    []
 }
 
 priv fn mz_field(table: MzTable, key: str) -> Option<str> {

@@ -261,6 +261,45 @@ priv fn migration_relocate(mut report: MigrationReport, fd: i32)
     }
 }
 
+priv fn migration_voice(mut m: Migration, source: str, base: str, dir: str, row: std.json.Value) {
+    let raw = ""
+    if row.as_str_view() is .Some(value) { raw = value.trim() }
+    else {
+        for key in ["prompt_wav", "prompt"] {
+            if row.get_view(key) is .Some(v) && v.as_str_view() is .Some(value) { raw = value.trim() }
+            if !raw.is_empty() { break }
+        }
+        for key in ["prompt_meta", "depends"] {
+            if row.get_view(key) is .Some(v) { migration_settings(mut m, source, base, key, v) }
+        }
+    }
+    if raw.is_empty() { return }
+    let root = base.clone()
+    if !dir.is_empty() && !std.path.is_abs(raw) {
+        let preferred = if std.path.is_abs(dir) { dir.clone() } else { std.path.join(base, dir) }
+        if m.members.contains(std.path.normalize(std.path.join(preferred, raw))) ||
+                !m.members.contains(std.path.normalize(std.path.join(base, raw))) { root = move preferred }
+    }
+    migration_asset(mut m, source, "prompt_wav", raw, root, "")
+}
+
+priv fn migration_voices(mut m: Migration, source: str, base: str, doc: std.json.Value) {
+    let dir = ""
+    if doc.get_view("default_prompt_dir") is .Some(d) && d.as_str_view() is .Some(s) { dir = s.trim() }
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "voices" {
+                if values[i] is .Object { values: entries, .. } {
+                    for j in 0..entries.len() { migration_voice(mut m, source, base, dir, entries[j]) }
+                }
+            } else if keys[i] == "backends" { migration_settings(mut m, source, base, keys[i], values[i]) }
+            else if !(keys[i] is "default_backend" | "default_prompt_dir" | "prompt_text" | "text" | "args" | "env" | "environment" | "extra_args" | "command" | "program" | "executable") {
+                migration_voice(mut m, source, base, dir, values[i])
+            }
+        }
+    }
+}
+
 priv fn migration_settings(mut m: Migration, source: str, base: str, key: str, value: std.json.Value) {
     if key is "command" | "program" | "executable" {
         migration_missing(mut m, source, "worker", "[redacted]", "not run during migration")
@@ -273,7 +312,7 @@ priv fn migration_settings(mut m: Migration, source: str, base: str, key: str, v
         }
         .List { items } => { for i in 0..items.len() { migration_settings(mut m, source, base, key, items[i]) } }
         .Str { value: raw } => {
-            if key is "path" | "state" | "state_path" | "default_state_path" | "prompt_wav" | "fingerprint_paths" | "model_path" {
+            if key is "path" | "state" | "state_path" | "default_state_path" | "prompt_wav" | "fingerprint_paths" | "model_path" | "prompt_meta" | "depends" {
                 migration_asset(mut m, source, key, raw, base, "")
             }
         }
@@ -281,11 +320,12 @@ priv fn migration_settings(mut m: Migration, source: str, base: str, key: str, v
     }
 }
 
-priv fn migration_config_data(mut m: Migration, source: str, base: str, data: str) {
+priv fn migration_config_data(mut m: Migration, source: str, base: str, data: str, vocals: bool) {
     let value = try { std.json.decode<std.json.Value>(data)? } catch {
         _ => { migration_missing(mut m, source, "configuration", source, "invalid JSON; review manually"); return }
     }
-    migration_settings(mut m, source, base, "", value)
+    if vocals { migration_voices(mut m, source, base, value) }
+    else { migration_settings(mut m, source, base, "", value) }
 }
 
 priv fn migration_user_configs(mut m: Migration) needs { std.sys.Env, std.sys.Fs, journal.Os } {
@@ -321,6 +361,6 @@ priv fn migration_user_configs(mut m: Migration) needs { std.sys.Env, std.sys.Fs
             _ => { migration_missing(mut m, origin, "configuration", path, "cannot read bounded configuration"); continue }
         }
         let absolute = std.sys.Fs.read_link("/proc/self/fd/$fd") ?? dir.clone()
-        migration_config_data(mut m, path, absolute, std.bytes.to_str(data) ?? "")
+        migration_config_data(mut m, path, absolute, std.bytes.to_str(data) ?? "", name != "plugins.json")
     }
 }

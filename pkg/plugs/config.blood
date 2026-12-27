@@ -12,15 +12,17 @@ priv fn config_paths(root: str) -> Vec<str> needs { std.sys.Env } {
         if !path.is_empty() { return [move path] }
     }
     let paths: Vec<str> = []
-    if root != "" { paths.push(rooted(root, "plugins.json")) }
     let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
     if !std.path.is_abs(base) {
         let home = std.sys.Env.var("HOME") ?? ""
-        if !std.path.is_abs(home) { return paths }
-        base = std.path.join(home, ".config")
+        if std.path.is_abs(home) { base = std.path.join(home, ".config") }
+        else { base = "" }
     }
-    paths.push(std.path.join(base, "bmz/plugins.json"))
-    paths.push(std.path.join(base, "mz/plugins.json"))
+    if base != "" {
+        paths.push(std.path.join(base, "bmz/plugins.json"))
+        paths.push(std.path.join(base, "mz/plugins.json"))
+    }
+    if root != "" { paths.push(rooted(root, "plugins.json")) }
     paths
 }
 

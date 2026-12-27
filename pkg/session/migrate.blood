@@ -57,7 +57,10 @@ priv fn migration_plan(source: i32, root: str, req: Request) -> Migration
         if migration_hash(data) != f.sha256 { fail conflict("${f.path}: changed while planning migration") }
         let s = try { std.text.from_utf8(data)? } catch { _ => fail conflict("${f.path}: invalid UTF-8") }
         if kind == "source" { migration_source(mut m, f.path, s) }
-        else if kind == "configuration" { migration_config_data(mut m, f.path, std.path.parent(f.path) ?? "", s) }
+        else if kind == "configuration" {
+            let name = std.path.file_name(f.path) ?? ""
+            migration_config_data(mut m, f.path, std.path.parent(f.path) ?? "", s, name is "vocals.json" | "voices.json")
+        }
         else {
             try { mz_record(mut m, f, s)? } catch {
                 e => {

@@ -13,8 +13,12 @@ test "an explicit alias file is exclusive; project and XDG fallbacks use the dec
         std.sys.Env.Test.set("HOME", "/home/u")
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "relative")
         std.sys.write_text("/home/u/.config/mz/plugins.json", r#"{"lead":{"path":"legacy.clap"},"pad":{"path":"pad.clap"}}"#)?
-        std.sys.write_text("/work/plugins.json", r#"{"lead":{"path":"Lead.VST3","class_id":"two","state":"a.state","params":{"p17":0.375,"Muted":true},"bend_range":{"up":0,"down":12},"keyswitch_mode":"latched","extra_args":["one"]}}"#)?
-        let r = resolve("/work", "lead")?
+        std.sys.write_text("/work/plugins.json", r#"{"lead":{"path":"shadow.clap"},"local":{"path":"Lead.VST3","class_id":"two","state":"a.state","params":{"p17":0.375,"Muted":true},"bend_range":{"up":0,"down":12},"keyswitch_mode":"latched","extra_args":["one"]}}"#)?
+        assert resolve("/work", "lead")?.path == "/home/u/.config/mz/legacy.clap"
+        std.sys.Fs.make_dir_all("/home/u/.config/bmz")?
+        std.sys.write_text("/home/u/.config/bmz/plugins.json", r#"{"lead":{"path":"active.clap"}}"#)?
+        assert resolve("/work", "lead")?.path == "/home/u/.config/bmz/active.clap"
+        let r = resolve("/work", "local")?
         assert r.format == "Vst3" && r.path == "/work/Lead.VST3" && r.plugin_id == "two" && r.default_state_path == "/work/a.state"
         assert r.params[0].key == "p17" && r.params[0].value == 0.375 && r.params[1].value == 1.0
         assert r.bend_up == 0.0 && r.bend_down == 12.0 && r.keyswitch_mode == "latched" && r.extra_args == ["one"]

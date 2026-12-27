@@ -156,12 +156,25 @@ static int executable(char path[PATH_MAX], int desk) {
            (s.st_uid != geteuid() && s.st_uid != 0) ? -1 : 0;
 }
 
+// Only supervisory launches may be redirected. Worker children must still
+// come from the running binary; never interpret MZ_DAEMON as a BMZ path.
+static int supervisor(char path[PATH_MAX], int desk) {
+    const char *configured = getenv("BMZ_DAEMON");
+    if (!configured || !*configured) return executable(path, desk);
+    struct stat s;
+    if (*configured != '/' || strlen(configured) >= PATH_MAX ||
+        lstat(configured, &s) || !S_ISREG(s.st_mode) || (s.st_mode & 0022) ||
+        (s.st_uid != geteuid() && s.st_uid != 0) || access(configured, X_OK)) return -1;
+    strcpy(path, configured);
+    return 0;
+}
+
 // Only recover a listener served by this installation's CLI. Compare the
 // peer with the same verified sibling Desk uses to start the supervisor.
 // socket name, process name, or a different binary for a forced OS signal.
 int bmz_relay_recover(int socket, int desk) {
     char exe[PATH_MAX];
-    if (executable(exe, desk)) return -1;
+    if (supervisor(exe, desk)) return -1;
     int pid = peer(socket);
     if (pid <= 0) return -1;
     int handle = syscall(SYS_pidfd_open, pid, 0);
@@ -178,7 +191,7 @@ int bmz_relay_recover(int socket, int desk) {
 
 int bmz_relay_detach(const char *path, size_t n, int desk) {
     char root[PATH_MAX], exe[PATH_MAX];
-    if (!n || n >= sizeof root || memchr(path, 0, n) || executable(exe, desk)) return -1;
+    if (!n || n >= sizeof root || memchr(path, 0, n) || supervisor(exe, desk)) return -1;
     memcpy(root, path, n); root[n] = 0;
     char *argv[] = {"bmz", "daemon", "serve", "--root", root, NULL};
     pid_t pid = fork();

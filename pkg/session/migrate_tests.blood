@@ -1,5 +1,22 @@
 namespace session
 
+test "Desk reads library paths in order without reviving legacy roots over explicit settings" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/user")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "relative")
+        std.sys.Fs.make_dir_all("/user/.config/mz")?
+        std.sys.write_text("/user/.config/mz/desk.toml", "libraries = ['~/scores',\n '/work/parts']\ndefault_library = '/current'\n")?
+        assert desk_libraries() == ["/current", "~/scores", "/work/parts"]
+        std.sys.Fs.make_dir_all("/user/.config/bmz")?
+        std.sys.write_text("/user/.config/bmz/desk.toml", "libraries = ['/new']")?
+        assert desk_libraries() == ["/new"]
+        for malformed in ["libraries = 42", "libraries = ['invalid', true]", "default_library = ['invalid']", "libraries = ["] {
+            std.sys.write_text("/user/.config/bmz/desk.toml", malformed)?
+            assert desk_libraries().is_empty()
+        }
+    }
+}
+
 test "legacy TOML retains multiline feedback, escapes, signed ticks and links" {
     let tables = mz_tables("ulid = 'old'\nbase_revision = 17\nbody = \"\"\"\nline one # text\n\\u03bb \\t!\"\"\"\nattached_changes = [\n 'first', # a\n 'second',\n]\n[span]\nstart = -500\nend = 42\n")?
     let m = Migration { report: MigrationReport { source: ".", destination: "", plan: true } }

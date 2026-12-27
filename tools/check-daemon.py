@@ -175,6 +175,19 @@ def qualification(tmp):
     for src in EXAMPLE.glob('*.mz'):
         shutil.copyfile(src, root / src.name)
     assert not status(root)['running']
+    alternate = tmp / 'bmz-supervisor'
+    shutil.copy2(BMZ, alternate)
+    alternate.chmod(0o700)
+    os.environ['BMZ_DAEMON'] = str(alternate)
+    os.environ['MZ_DAEMON'] = '/not/a/bmz'
+    try:
+        started = invoke(root, 'daemon', 'restart')
+        assert Path(f"/proc/{started['pid']}/exe").samefile(alternate)
+    finally:
+        if status(root)['running']:
+            invoke(root, 'daemon', 'stop', '--force')
+        del os.environ['BMZ_DAEMON']
+    # All following launches must ignore the legacy override.
     invoke(root, 'check', '.', '--daemon', error='daemon.absent')
     with blocked(root, *STAGE, '--no-daemon') as proc:
         until(lambda: Path(f'/proc/{proc.pid}/task/{proc.pid}/children').read_text().strip())

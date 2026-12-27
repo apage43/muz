@@ -92,7 +92,10 @@ def make_store(root, marker):
     }))
     (root / 'vocals.json').write_text(json.dumps({'default_backend': 'probe', 'backends': {
         'probe': {'command': ['/usr/bin/touch', str(marker)], 'extra_args': ['PRIVATE-COMMAND-ARG']}},
-        'voices': {'alto': {'prompt_wav': 'takes/voice.wav'}}}))
+        'default_prompt_dir': 'takes', 'direct': 'voice.wav',
+        'voices': {'alto': {'prompt_wav': 'takes/voice.wav'}, 'soprano': 'new.wav',
+                   'bass': {'prompt': 'voice.wav', 'prompt_meta': 'note.meta', 'depends': ['tag.index'],
+                            'text': 'PRIVATE-COMMAND-ARG'}}}))
     desk = root / '.muzdesk'
     (desk / 'state.toml').write_text(f'''revision = 9
 applied = ["{DONE}"]
@@ -176,6 +179,12 @@ def qualify(temp):
     assert any(l['reference'] == LOST and l['status'] == 'missing' for l in plan['links'])
     assert any(l['reference'] == str(settings) and l['kind'] == 'configuration' for l in plan['links'])
     assert any(l['reference'] == 'patch.bin' and l['resolved'] == 'patch.bin' for l in plan['links'])
+    prompts = sorted((l['reference'], l['resolved'], l['status']) for l in plan['links'] if l['kind'] == 'prompt_wav')
+    assert ('new.wav', 'takes/new.wav', 'missing') in prompts
+    assert ('takes/voice.wav', 'takes/voice.wav', 'preserved') in prompts
+    assert prompts.count(('voice.wav', 'takes/voice.wav', 'preserved')) == 2
+    assert {'tag.index', 'note.meta'} <= {l['reference'] for l in plan['links'] if l['status'] == 'missing'}
+    assert 'PRIVATE-COMMAND-ARG' not in json.dumps(plan)
     details = {f['path']: f['detail'] for f in plan['files'] if f['kind'] == 'plugin state' and f['status'] == 'review'}
     for name in ('keys.clap-preset', 'metadata.state.json', 'user.raw'):
         assert 'MZDS v2 instrument' in details[name] and 'synth.studio' in details[name], details

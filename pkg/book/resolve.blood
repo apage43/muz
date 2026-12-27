@@ -77,6 +77,10 @@ priv fn installed(searches: Search, rel: str) -> str needs { std.sys.Fs } {
         if found == "" && rel.starts_with("std/") { found = probe(dir, rel[4..rel.len()].clone()) }
         if found != "" { return found }
     }
+    if searches.bin != "" {
+        let installed = probe(std.path.join(parent(searches.bin), "share/bmz"), rel)
+        if installed != "" { return installed }
+    }
     ancestors(searches.bin, rel, 6)
 }
 
