@@ -101,8 +101,8 @@ pub struct Modifier {
     scope: u64 = 0
 }
 
-/// Written time is never overwritten by a performance transformation. The
-/// three sites distinguish the written item, its pitch producer and its caller.
+/// Written time is never overwritten by a performance transformation.
+/// The generating path is written, then inner_calls, then the outer call.
 @derive(std.Json)
 pub struct Note {
     at: u64 = 0
@@ -132,6 +132,9 @@ pub struct Note {
     singer: str = ""
     section_singer: bool = false
     vocal_depends: Vec<str> = []
+    // Sparse synthesis settings, in canonical units. Keep them separate
+    // from note expression curves and from the rhythmic step count.
+    vocal_options: Vec<Arg> = []
     prompt: str = ""
     control: str = ""
     seed: u64 = 0
@@ -151,10 +154,21 @@ pub struct Note {
     ks: i32 = -1
     written: Site = Site {}
     pitch_site: Site = Site {}
+    inner_calls: Vec<Site> = []
     call: Site = Site {}
     placement: Site = Site {}
     occurrence: u64 = 0
     identity: u64 = 0
+}
+
+/// Calls unwind from the note constructor outwards. The same expression can
+/// be observed both as a callback result and as the enclosing splice.
+pub fn record_call(mut n: Note, site: Site) {
+    if site.start == site.end || site == n.call { return }
+    if n.call.end > n.call.start && (n.call != n.written || !n.inner_calls.is_empty()) {
+        n.inner_calls.push(n.call)
+    }
+    n.call = site
 }
 
 @derive(std.Json)

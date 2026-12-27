@@ -15,14 +15,23 @@ priv fn source_json(mut w: std.json.Writer, m: score.Score, site: roll.Site) {
 priv fn calls_json(mut w: std.json.Writer, m: score.Score, n: roll.Note) {
     w.begin_array()
     if n.written.end > n.written.start { source_json(mut w, m, n.written) }
-    if n.call != n.written && n.call.end > n.call.start { source_json(mut w, m, n.call) }
+    for site in n.inner_calls { source_json(mut w, m, site) }
+    if (n.call != n.written || !n.inner_calls.is_empty()) && n.call.end > n.call.start { source_json(mut w, m, n.call) }
     w.end_array()
+}
+
+// Only public, canonical numeric settings belong in note inspection.
+// Prompt transcripts and local dependency paths are backend inputs.
+priv fn vocal_number(key: str) -> bool {
+    key is "cfg" | "steps" | "phrase_gap_s" | "scoop_cents" | "fall_cents" |
+        "vibrato_rate_hz" | "vibrato_depth_cents" | "vibrato_delay_s"
 }
 
 priv fn has_meta(n: roll.Note, lyric: str) -> bool {
     !n.tags.is_empty() || !n.articulation.is_empty() || n.ks >= 0 || n.has_bend || n.bend != 0.0 ||
         !n.cc.is_empty() || !n.express.is_empty() || !lyric.is_empty() || !n.style.is_empty() ||
-        !n.prompt.is_empty() || !n.control.is_empty() || n.has_seed || n.has_take
+        !n.prompt.is_empty() || !n.control.is_empty() || n.has_seed || n.has_take ||
+        n.vocal_options.any({ a => vocal_number(a.name) })
 }
 
 priv fn note_meta(mut w: std.json.Writer, n: roll.Note, lyric: str) {
@@ -39,6 +48,9 @@ priv fn note_meta(mut w: std.json.Writer, n: roll.Note, lyric: str) {
         if !n.control.is_empty() { w.field_str("control", n.control) }
         if n.has_seed { w.field_u64("seed", n.seed) }
         if n.has_take { w.field_u64("take", n.take) }
+        for a in n.vocal_options {
+            if vocal_number(a.name) { w.field_f64(a.name, a.value) }
+        }
         w.end_object()
     }
     if n.ks < 0 { w.field_null("keyswitch") } else { w.field("keyswitch", n.ks) }

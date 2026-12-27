@@ -60,6 +60,7 @@ priv fn read_trace(s: Studio) -> ReadTrace needs { dsp.Math } {
         placement = hit.placement
         read_link(mut trace.stops, files, "Written", hit.written)
         read_link(mut trace.stops, files, "Pitch argument", hit.pitch_site)
+        for site in live.notes[live.selected][hit.note].inner_calls { read_link(mut trace.stops, files, "Caller", site) }
         read_link(mut trace.stops, files, "Caller", hit.call)
         if trace.event < lane.modifiers.len() {
             for site in lane.modifiers[trace.event] { read_link(mut trace.stops, files, "Modifier", site) }
@@ -120,6 +121,9 @@ priv fn read_hot(s: Studio, trace: ReadTrace, doc: ReadDoc) -> (Vec<roll.Site>, 
     for index in sounding {
         let hit = events[index]
         for site in [hit.written, hit.pitch_site, hit.call] {
+            if read_valid(live.files, site) { hits.push(site) }
+        }
+        for site in live.notes[live.selected][hit.note].inner_calls {
             if read_valid(live.files, site) { hits.push(site) }
         }
     }

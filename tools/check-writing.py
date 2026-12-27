@@ -20,30 +20,47 @@ STD = ('arrange automation checks gestures mix patterns perform physical piano s
 PACKS = 'karoryfer plugins sonatina unreal virtuosity_drums vsco2'.split()
 PROJECT = Path('examples/polyrhythm_etude')
 SELFTEST = Path('std/selftest.mz')
-# Static range rules by target. Acoustic rules are deliberately not part of this run.
+DECISION = Path('examples/decision')  # BMZ tutorial, not one of the eleven reference pieces.
+# Piece name -> expected static range targets and full-mix acoustic rules.
+EXAMPLES = {
+    'centrifuge_band.mz': (['vocal'], ['lufs', 'true_peak', 'sub_mono_corr']),
+    'chamber_miniature.mz': (['flute_trk'], ['lufs', 'true_peak', 'crest']),
+    'midnight_arpeggio.mz': ([], ['lufs', 'lra', 'true_peak', 'sub_mono_corr']),
+    PROJECT.name: (['flute_trk'], ['lufs', 'true_peak', 'sub_mono_corr']),
+    'string_etude_01_cello_one_pitch_four_ways.mz': (['cello_trk'], ['true_peak']),
+    'string_etude_02_violin_cantabile_and_shifts.mz': (['vln_trk'], ['true_peak']),
+    'string_etude_03_violin_agility_strokes.mz': (['vln_trk'], ['true_peak']),
+    'string_etude_04_cello_polyphony_and_pluck.mz': (['cello_trk'], ['true_peak']),
+    'string_etude_05_viola_elegy_and_mute.mz': (['vla_trk'], ['true_peak']),
+    'string_etude_06_contrabass_scherzo.mz': (['bass_trk'], ['true_peak']),
+    'string_etude_07_quartet_and_section_divisi.mz': (
+        ['q_vln1_trk', 'vln1_sec', 'cb_sec'], ['lufs', 'lra', 'true_peak']),
+}
 RANGES = {
-    'centrifuge_band': ['vocal'], 'chamber_miniature': ['flute_trk'], 'midnight_arpeggio': [],
-    'string_etude_01_cello_one_pitch_four_ways': ['cello_trk'],
-    'string_etude_02_violin_cantabile_and_shifts': ['vln_trk'],
-    'string_etude_03_violin_agility_strokes': ['vln_trk'],
-    'string_etude_04_cello_polyphony_and_pluck': ['cello_trk'],
-    'string_etude_05_viola_elegy_and_mute': ['vla_trk'],
-    'string_etude_06_contrabass_scherzo': ['bass_trk'],
-    'string_etude_07_quartet_and_section_divisi': ['q_vln1_trk', 'vln1_sec', 'cb_sec'],
-    'polyrhythm_etude': ['flute_trk'], 'lead': ['flute_trk'], 'bass': [], 'drums': [], 'spine': [],
+    **{Path('examples', name): ranges for name, (ranges, _) in EXAMPLES.items()},
+    PROJECT / 'lead.mz': ['flute_trk'], PROJECT / 'bass.mz': [],
+    PROJECT / 'drums.mz': [], PROJECT / 'spine.mz': [],
+    DECISION: [], DECISION / 'spine.mz': [], DECISION / 'tape_warmth.mz': [],
 }
 
 
 def inventory():
     expected = {Path(folder, name + '.mz') for folder, names in [('std', STD), ('packs', PACKS)]
                 for name in names}
-    expected.update(Path('examples', name + '.mz') for name in RANGES if name not in
-                    {'polyrhythm_etude', 'lead', 'bass', 'drums', 'spine'})
-    expected.update(PROJECT / (name + '.mz') for name in ('lead', 'bass', 'drums', 'spine'))
-    found = {p.relative_to(ROOT) for folder in ('std', 'packs', 'examples')
-             for p in (ROOT / folder).rglob('*.mz') if p.parent != ROOT / 'examples/decision'}
+    expected.update(RANGES)
+    # Include directories even when empty, and classify every part by its full
+    # relative path. A new part in the tutorial needs review just like any other.
+    found = set()
+    for folder in ('std', 'packs', 'examples'):
+        for path in (ROOT / folder).rglob('*'):
+            rel = path.relative_to(ROOT)
+            if path.suffix == '.mz' or (folder == 'examples' and path.is_dir()):
+                assert not path.is_symlink(), ('symlink in shipped sources', rel)
+                if rel in expected:
+                    assert path.is_dir() == (rel in (PROJECT, DECISION)), ('unexpected target kind', rel)
+                found.add(rel)
     assert found == expected, ('missing', sorted(expected - found), 'unclassified', sorted(found - expected))
-    return sorted(expected | {PROJECT})
+    return sorted(expected)
 
 
 def reject_constant(text):
@@ -56,7 +73,8 @@ class Cli:
         self.exe = root / 'bmz'
         shutil.copy2(binary, self.exe)  # A symlink would still find the checkout via /proc/self/exe.
         self.env = {'LC_ALL': 'C.UTF-8', 'PATH': os.defpath}
-        for key in ('HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'XDG_RUNTIME_DIR'):
+        for key in ('HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME',
+                    'XDG_STATE_HOME', 'XDG_RUNTIME_DIR'):
             folder = root / key
             folder.mkdir(mode=0o700)
             self.env[key] = str(folder)
@@ -67,10 +85,10 @@ class Cli:
         path.write_text(text, encoding='utf-8')
         return path
 
-    def run(self, *args, status=0, stdin=b'', override=None, stdout=subprocess.PIPE):
+    def run(self, *args, status=0, stdin=b'', override=None, stdout=subprocess.PIPE, timeout=15):
         env = self.env if override is None else dict(self.env, BMZ_STD_DIR=str(override))
         p = subprocess.run([self.exe, *args], cwd=self.root, env=env, input=stdin,
-                           stdout=stdout, stderr=subprocess.PIPE, timeout=15)
+                           stdout=stdout, stderr=subprocess.PIPE, timeout=timeout)
         if p.returncode != status:
             raise AssertionError((args, 'expected', status, 'got', p.returncode,
                                   (p.stdout or b'')[:1200], p.stderr[:1200]))
@@ -89,7 +107,7 @@ class Cli:
         return self.data('eval', path, *expr, '--json', **kwargs)
 
     def check(self, path, status=0, **kwargs):
-        rows = self.data('check', path, '--json', status=status, **kwargs)
+        rows = self.data('check', path, '--no-daemon', '--json', status=status, **kwargs)
         assert isinstance(rows, list), (path, rows)
         severity = {'Passed': 'Pass', 'Measured': 'Info', 'Warned': 'Warn',
                     'Unverified': 'Warn', 'Failed': 'Fail'}
@@ -116,7 +134,7 @@ def metric(rows, name):
 def corpus(cli):
     targets = inventory()
     for rel in targets:
-        if rel != PROJECT:
+        if rel.suffix == '.mz':
             dest = cli.root / 'corpus' / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / rel, dest)
@@ -127,7 +145,7 @@ def corpus(cli):
             rows = cli.check(Path('corpus') / rel, override=cli.root / 'corpus')
             assert all(r['status'] in ('Passed', 'Measured') for r in rows), rows
             ranges = [r['target'] for r in rows if r['gate_id'] == 'range' and r['status'] == 'Passed']
-            assert sorted(ranges) == sorted(RANGES.get(rel.stem, [])), rows
+            assert sorted(ranges) == sorted(RANGES.get(rel, [])), rows
             if rel.stem == 'centrifuge_band':
                 assert metric(rows, 'prosody.max_phrase')['status'] == 'Passed'
             if rel == SELFTEST:
@@ -370,6 +388,34 @@ def projects(cli):
     cli.write('cycle/b.mz', 'use "a.mz"\n')
     cli.error('check', 'cycle/a.mz', code='E0369')
 
+    # The expression borrows the entry's scope, not its diagnostic offsets.
+    module = cli.write('probe/lib.mz', '// é\nfn invoke(x) = if x { warn("in library"); fail("from lib") } else { 7 }\n')
+    target = cli.write('probe/song.mz', '''piece song
+use "lib.mz" as lib
+form a:1
+let notice = warn("compiled")
+fn wrap(x) = lib.invoke(x)
+''')
+    ok = cli.run('eval', target, '[wrap(false), warn("evaluated")]', '--json')
+    assert json.loads(ok.stdout) == [7, None]
+    assert ok.stderr.count(b'W0303') == 2 and b'song.mz:4:' in ok.stderr and b'<eval>:1:' in ok.stderr
+    for expr, code, line, span in [('1 +', 'E0114', 1, (3, 3)),
+                                   ('1 +\n missing', 'E0320', 2, (5, 12)),
+                                   ('1 / 0', 'E0334', 1, (0, 5))]:
+        failure = cli.run('eval', target, expr, '--json', status=3)
+        d = json.loads(failure.stdout)['error']['diagnostic']
+        assert failure.stderr.count(b'W0303') == 1
+        assert (d['file'], d['code'], d['line']) == ('<eval>', code, line), d
+        assert (d['site']['start'], d['site']['end']) == span, d
+    rejected = cli.run('eval', target, 'wrap(true)', '--json', status=3)
+    assert rejected.stderr.count(b'W0303') == 2 and b'lib.mz:2:' in rejected.stderr
+    assert b'related: <eval>:1 ' in rejected.stderr
+    failure = json.loads(rejected.stdout)['error']['diagnostic']
+    assert (Path(failure['file']), failure['line'], failure['code']) == (module, 2, 'E0337')
+    chain = failure['related_locations']
+    assert [(Path(row['file']).name, row['line']) for row in chain] == [('song.mz', 5), ('<eval>', 1)]
+    assert module.read_bytes()[failure['site']['start']:failure['site']['end']] == b'fail("from lib")'
+
 
 def performances(cli):
     # REF W_cli_eval: repeated equal arguments must keep distinct pitch origins, even after a roll.
@@ -378,9 +424,10 @@ meter 4/4
 tempo 120bpm
 form a:1
 fn hit(x) = note(x, 1beats)
+fn phrase(x) = hit(x)
 let pitches = [c4, c4, c4]
 part lead : Poly {
-  score { | #{seq(map(pitches, hit))} #{hit(60)} | }
+  score { | #{seq(map(pitches, phrase))} #{phrase(60)} | }
   with displace(10ms), roll(2)
 }
 track line = lead -> synth.studio() -> master
@@ -405,11 +452,13 @@ track line = lead -> synth.studio() -> master
         assert pitch['span']['start'] == positions[i // 2]
         assert snippet(pitch, path) == ('c4' if i < 6 else '60')
         calls = [snippet(c, path) for c in origins['tone_calls'][key]]
-        assert calls[0] == 'note(x, 1beats)'
-        assert ('map(pitches, hit)' if i < 6 else 'hit(60)') in calls
+        outer = ['map(pitches, phrase)', 'seq(map(pitches, phrase))'] if i < 6 else ['phrase(60)']
+        assert calls == ['note(x, 1beats)', 'hit(x)', *outer], calls
         old = original['performed']['lead']['tones'][i]
         for field in ('pitch_midi', 'onset_s', 'release_s', 'velocity', 'voice'):
             assert tone[field] == old[field], (field, tone, old)
+    traced = cli.data('trace', path, '--node', 'line', '--section', 'a#1', '--json')
+    assert traced['origins']['calls'] == origins['tone_calls'][str(traced['score_tone_id'])]
 
     # Layering changes the performance chosen by a track, never the generic score projection.
     piece = '''piece layers

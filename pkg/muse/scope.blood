@@ -96,6 +96,7 @@ priv fn dependency(mut env: Env, id: u64, slot: u64, owner: u64) {
 }
 
 priv struct Lexical {
+    module: u64
     names: Vec<str> = []
     locals: Vec<u64> = []
     functions: Vec<u64> = []
@@ -112,7 +113,7 @@ priv fn link_builtin(mut env: Env, id: u64, owner: u64, name: str) {
 priv fn link_name(mut env: Env, id: u64, scope: Lexical, called: bool) fails { roll.Error } {
     let site = env.nodes[id].site
     let name = env.nodes[id].text.clone()
-    let file = site.file
+    let file = scope.module
     if called && scope.modifier == id && pat_modifier_name(name) {
         link_builtin(mut env, id, scope.owner, name)
         return
@@ -197,7 +198,7 @@ priv fn link(mut env: Env, id: u64, mut scope: Lexical, called: bool) fails { ro
             let ns = env.nodes[base].text.clone()
             let name = "$ns.${env.nodes[id].text}"
             let site = env.nodes[id].site
-            let file = site.file
+            let file = scope.module
             let bound = scope.names.contains(ns) || (file < env.scopes.len() && (env.scopes[file].aliases.contains(ns) || global_index(env, file, ns, site)?.is_some()))
             if !bound && (builtin_known(name) || pattern_known(name)) {
                 link_builtin(mut env, id, scope.owner, name)
@@ -294,7 +295,7 @@ pub fn initialize(move sources: Vec<roll.Source>, move clock: conductor.Clock) -
     }
     env.sources = move sources
     for i in 0..env.globals.len() {
-        let scope = Lexical { owner: i }
+        let scope = Lexical { module: env.globals[i].site.file, owner: i }
         let root = env.globals[i].root
         link(mut env, root, mut scope, false)?
     }

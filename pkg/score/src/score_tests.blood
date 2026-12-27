@@ -124,12 +124,16 @@ test "multiline bars repeat without duplicating the written placement" {
 
 test "moving source and changing a computed pattern input match cold results without invalidating unrelated parts" {
     provide { dsp.Math } {
-        let src = "piece pivot\nform a:1 a:1\nlet row = [C4, F4]\nlet col = 1\nlet line = note(row[col], 1beats)\npart x in a = line\npart y in a { score { | d4:w | } }\ntrack t = x -> synth.studio() -> master @ -6dB\n"
+        let src = "piece pivot\nform a:1 a:1\nlet row = [C4, F4]\nlet col = 1\nfn hit(x) = note(x, 1beats)\nfn phrase(x) = hit(x)\nlet line = phrase(row[col])\npart x in a = line\npart y in a { score { | d4:w | } }\ntrack t = x -> synth.studio() -> master @ -6dB\n"
         let first = reading(src, .None)?
         let moved = "// étude\n$src"
         let next = reading(moved, .Some(first))?
         assert next.reused == 2
-        assert std.json.encode(next.parts) == std.json.encode(reading(moved, .None)?.parts)
+        let fresh = reading(moved, .None)?
+        assert std.json.encode(next.parts) == std.json.encode(fresh.parts)
+        let calls = pattern(next, "x")?.notes[1].inner_calls
+        assert calls == pattern(fresh, "x")?.notes[1].inner_calls
+        assert calls.len() == 1 && moved[calls[0].start..calls[0].end] == "hit(x)"
         let changed = moved.replace("col = 1", "col = 0").replace("-6dB", "-5dB")
         let warm = reading(changed, .Some(next))?
         let cold = reading(changed, .None)?

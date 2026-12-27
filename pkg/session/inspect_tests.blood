@@ -80,7 +80,30 @@ track clicks = line -> sampler.zones([{path: recording, root_midi: 60, end_s: le
         let missing = try {
             resolve_probe(mut p, r#"audio_info("assets/absent.wav")"#)?
             false
-        } catch { e => e.path == "$leaf/assets/absent.wav" && e.message.contains("cannot read audio file") }
+        } catch { e => e.path == "$leaf/assets/absent.wav" && e.message.contains("cannot read audio file") && e.message.contains("<eval>:1:") }
         assert missing
+        let broken = try { resolve_probe(mut p, "1 +\n missing")?; false } catch { e => {
+            let d = std.json.Cursor.new(e.detail)
+            e.code == 3 && e.path == "<eval>" && d.field("line")?.as_u64()? == 2 &&
+                d.field("site")?.field("start")?.as_u64()? == 5 && d.field("code")?.as_str()? == "E0320"
+        } }
+        assert broken
+        assert p.music.env.sources.len() == p.music.imported_by.len()
+        assert resolve_probe(mut p, "recording")?.json == "\"assets/probe-pulse.wav\""
     }
+}
+
+test "inspected vocal metadata keeps explicit numeric settings but not backend inputs" {
+    let n = roll.Note { vocal_options: [
+        roll.Arg { name: "steps", value: 14.0 }, roll.Arg { name: "vibrato_delay_s", value: 0.0 },
+        roll.Arg { name: "prompt_text", text: "private transcript" }, roll.Arg { name: "depends" }
+    ], vocal_depends: ["private resource"] }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    note_meta(mut w, n, "")
+    w.end_object()
+    let data = w.finish()
+    let vocal = std.json.Cursor.new(data).field("vocal")?
+    assert vocal.field("steps")?.as_f64()? == 14.0 && vocal.field("vibrato_delay_s")?.as_f64()? == 0.0
+    assert !data.contains("private") && !data.contains("prompt_text") && !data.contains("depends")
 }

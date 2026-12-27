@@ -19,7 +19,7 @@ priv fn pat_events(p: roll.Pattern) -> u64 {
     // A single written note can itself own a large nested payload. Include
     // that storage before allowing a repeat/stack to multiply it.
     for note in p.notes {
-        n += note.cc.len() + note.tags.len() + note.scopes.len() + note.meta.len() / 64
+        n += note.cc.len() + note.tags.len() + note.scopes.len() + note.inner_calls.len() + note.meta.len() / 64
         n += (note.lyric.len() + note.prompt.len() + note.style.len() + note.articulation.len()) / 64
         for tag in note.tags { n += tag.len() / 64 }
         for x in note.express { n += 1 + x.list.len() / 2 }

@@ -162,6 +162,22 @@ priv fn function_body(mut env: Env, f: Value, args: [CallArg], positional: bool,
     move result
 }
 
+priv fn pattern_origin(mut env: Env, mut result: Value, first: u64, site: roll.Site) fails { roll.Error } {
+    if result.kind != "pattern" { return }
+    result.site = site
+    if env.patterns[result.id].notes.is_empty() { return }
+    // Arguments, existing bindings and globals first forced in this call
+    // remain immutable. Fresh unshared results can be annotated in place.
+    if result.id < first || result.id < env.shared_patterns {
+        let cost = pat_events(env.patterns[result.id])
+        check_cost(mut env, cost, site)?
+        let copy = env.patterns[result.id].clone()
+        result.id = env.patterns.len()
+        env.patterns.push(move copy)
+    }
+    for n in mut env.patterns[result.id].notes { roll.record_call(mut n, site) }
+}
+
 priv fn apply_fn(mut env: Env, f: Value, args: [CallArg], positional: bool, site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
     if f.kind != "fn" { fail problem(site, "E0328", "${data_kind(f)} is not callable") }
     if env.calls >= 96 { fail problem(site, "E0357", "recursion limit reached in `${f.text}`") }
@@ -170,33 +186,25 @@ priv fn apply_fn(mut env: Env, f: Value, args: [CallArg], positional: bool, site
     defer env.calls -= 1
     let first = env.patterns.len()
     let warnings = env.warnings.len()
-    let result = try { function_body(mut env, f, args, positional, site)? } catch {
-        roll.Error { code, message, site: origin, related, recording, mono } => {
-            if origin != site && !related.contains(site) { related.push(site) }
-            let file = env.nodes[f.id].site.file
-            if code == "E0325" && file != site.file && file < env.sources.len() && env.sources[file].role == "spine" && (builtin_known(f.text) || pattern_known(f.text)) {
-                message.push("; the built-in `${f.text}` is shadowed by the declaration in ${env.sources[file].path}")
-                related.push(env.nodes[f.id].site)
+    defer {
+        for i in warnings..env.warnings.len() {
+            if env.warnings[i].site.file != site.file && !env.warnings[i].related.contains(site) {
+                env.warnings[i].related.push(site)
             }
-            fail roll.Error { code, message, site: origin, related, recording, mono }
+        }
+    }
+    let result = try { function_body(mut env, f, args, positional, site)? } catch {
+        e => {
+            if e.site != site && !e.related.contains(site) { e.related.push(site) }
+            let file = env.nodes[f.id].site.file
+            if e.code == "E0325" && file != site.file && file < env.sources.len() && env.sources[file].role == "spine" && (builtin_known(f.text) || pattern_known(f.text)) {
+                e.message.push("; the built-in `${f.text}` is shadowed by the declaration in ${env.sources[file].path}")
+                e.related.push(env.nodes[f.id].site)
+            }
+            fail move e
         },
     }
-    if result.kind == "pattern" {
-        // Reused patterns are immutable; relabelling one occurrence cannot
-        // rewrite the provenance of a cached binding or another invocation.
-        if result.id < first {
-            let copy = env.patterns[result.id].clone()
-            result.id = env.patterns.len()
-            env.patterns.push(move copy)
-        }
-        for n in mut env.patterns[result.id].notes { n.call = site }
-        result.site = site
-    }
-    for i in warnings..env.warnings.len() {
-        if env.warnings[i].site.file != site.file && !env.warnings[i].related.contains(site) {
-            env.warnings[i].related.push(site)
-        }
-    }
+    pattern_origin(mut env, mut result, first, site)?
     move result
 }
 
@@ -304,35 +312,22 @@ priv fn eval_call(mut env: Env, id: u64, move receiver: Value, mut local: Local,
         } else { evaluate(mut env, child, mut local)? }
         args.push(Arg { name: env.nodes[id].labels[i].clone(), value: move value, site: env.nodes[child].site, start: env.nodes[child].arg_start })
     }
-    if higher && lending { return lend_builtin(mut env, name, local, args, site, count_only)? }
-    if method || builtin { return dispatch(mut env, name, receiver, args, site)? }
-    user_call(mut env, f, local, args, site)?
-}
-
-priv fn global_captures(env: Env, node: Expr, mut captures: Vec<roll.Arg>) {
-    if node.kind == "global" {
-        let global = env.globals[node.slot]
-        let x = global.value
-        if global.ready && (numeric(x) || x.kind == "bool") {
-            for arg in captures { if arg.name == global.name { return } }
-            captures.push(roll.Arg { name: global.name.clone(), value: x.n, unit: x.dim.clone() })
-        }
-        return
+    if method || builtin {
+        let first = env.patterns.len()
+        let result = if higher && lending { lend_builtin(mut env, name, local, args, site, count_only)? }
+            else { dispatch(mut env, name, receiver, args, site)? }
+        pattern_origin(mut env, mut result, first, site)?
+        return move result
     }
-    for child in node.children { global_captures(env, env.nodes[child], mut captures) }
+    user_call(mut env, f, local, args, site)?
 }
 
 pub fn user_modifier(env: Env, v: Value, site: roll.Site) -> roll.Modifier fails { roll.Error } {
     if v.kind != "fn" || env.nodes[v.id].kind != "fn" { fail problem(site, "E0353", "expected a pure note function") }
-    let node = env.nodes[v.id]
-    let captures = Vec.new<roll.Arg>()
-    for i in 0..v.keys.len() {
-        let x = v.items[i]
-        if numeric(x) || x.kind == "bool" { captures.push(roll.Arg { name: v.keys[i].clone(), value: x.n, unit: x.dim.clone() }) }
-    }
-    global_captures(env, node, mut captures)
-    let src = if node.source != "" { node.source } else { env.sources[node.site.file].text }
-    perform.captured(node.text, src[node.site.start..node.site.end], site, captures)?
+    let path = Vec.new<u64>()
+    let remaining = 16384u64
+    let f = modifier_function(env, v, env.nodes[v.id].text, site, mut path, mut remaining)?
+    perform.compile(f, site)?
 }
 
 priv fn eval_notation(mut env: Env, id: u64, mut local: Local) -> Value needs { dsp.Math } fails { roll.Error } {

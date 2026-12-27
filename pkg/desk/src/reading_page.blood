@@ -295,7 +295,7 @@ priv fn read_page(mut v: ui.View<Msg>, doc: ReadDoc, files: [roll.Source], reade
         let column = if pos.left > 0 && (width >= 660.0 || !playing) { "   Col ${pos.left + 1}" } else { "" }
         label(mut v, "number", "$first / $count$column", 11.5, DIM, ui.FACE_MONO)
         if playing && !hot.is_empty() && doc.tab != .Evidence && doc.tab != .Diff {
-            label(mut v, "live", if fallback { "Live declaration" } else { "Live notes" }, 12.0, MINT, ui.FACE_SEMIBOLD)
+            label(mut v, "live", if fallback { "Playing declaration" } else { "Playing notes" }, 12.0, MINT, ui.FACE_SEMIBOLD)
         } else if width > 640.0 { caption(mut v, "hint", "Alt + arrows to pan") }
         v.space()
         button(mut v, "up", "PgUp", false, .Read(.Scroll { size, y: 1 - size.rows.to_i64(), x: 0 }))

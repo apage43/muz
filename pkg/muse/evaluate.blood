@@ -6,7 +6,8 @@ priv fn parse_one(mut reader: Reader) -> u64 fails { roll.Error } {
     root
 }
 
-priv fn input(mut env: Env, file: u64, site: roll.Site, text: str, probe_mode: bool, modifier: bool) -> u64 fails { roll.Error } {
+priv fn input(mut env: Env, module: u64, site: roll.Site, text: str, probe_mode: bool, modifier: bool) -> u64 fails { roll.Error } {
+    let file = site.file
     let src = if probe_mode { text } else { env.sources[file].text }
     let tokens = try { syntax.expression_tokens(src[site.start..site.end].clone(), file)? } catch {
         roll.Error { code, message, site: where_at, related, .. } => {
@@ -18,7 +19,7 @@ priv fn input(mut env: Env, file: u64, site: roll.Site, text: str, probe_mode: b
     let result = try parse_one(mut reader)
     env.nodes = move reader.nodes
     let root = result?
-    let scope = Lexical {}
+    let scope = Lexical { module }
     if modifier && env.nodes[root].kind == "call" { scope.modifier = env.nodes[root].children[0] }
     link(mut env, root, mut scope, false)?
     root
@@ -40,10 +41,11 @@ priv fn modifier_value(v: Value) -> bool {
     v.kind is "modifier" | "record" | "fn"
 }
 
-priv fn run_at(mut env: Env, site: roll.Site, text: str, probe_mode: bool, modifier: bool) -> Value needs { dsp.Math } fails { roll.Error } {
+priv fn run_at(mut env: Env, site: roll.Site, text: str, probe_module: Option<u64>, modifier: bool) -> Value needs { dsp.Math } fails { roll.Error } {
     // Independent score expressions get independent budgets. All lazy
     // dependencies and callbacks reached from this root remain cumulative.
     reset_cost(mut env)
+    let probe_mode = probe_module.is_some()
     let first = env.nodes.len()
     let dependencies = env.dependencies.len()
     let keep = false
@@ -51,23 +53,25 @@ priv fn run_at(mut env: Env, site: roll.Site, text: str, probe_mode: bool, modif
         if !keep { env.nodes.truncate(first) }
         if probe_mode { env.dependencies.truncate(dependencies) }
     }
-    let root = input(mut env, site.file, site, text, probe_mode, modifier)?
+    let root = input(mut env, probe_module ?? site.file, site, text, probe_mode, modifier)?
     let value = eval_root(mut env, root)?
     if modifier && !modifier_value(value) { fail problem(site, "E0353", "expected a performance modifier, found ${data_kind(value)}") }
     keep = retains_body(value, first)
     move value
 }
 
-pub fn probe(mut env: Env, file: u64, text: str) -> Value needs { dsp.Math } fails { roll.Error } {
-    run_at(mut env, roll.Site { file, end: text.len() }, text, true, false)?
+/// Resolve names in `file`, even when the expression has its own source
+/// document. Calls into a declaration keep the declaration's real location.
+pub fn probe(mut env: Env, file: u64, text: str, origin: Option<u64> = .None) -> Value needs { dsp.Math } fails { roll.Error } {
+    run_at(mut env, roll.Site { file: origin ?? file, end: text.len() }, text, .Some(file), false)?
 }
 
 pub fn eval(mut env: Env, site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
-    run_at(mut env, site, "", false, false)?
+    run_at(mut env, site, "", .None, false)?
 }
 
 pub fn eval_modifier(mut env: Env, site: roll.Site) -> Value needs { dsp.Math } fails { roll.Error } {
-    run_at(mut env, site, "", false, true)?
+    run_at(mut env, site, "", .None, true)?
 }
 
 priv fn reset_cost(mut env: Env) {
@@ -138,7 +142,9 @@ priv fn force(mut env: Env, i: u64, site: roll.Site) needs { dsp.Math } fails { 
     let start = env.start
     env.start = 0
     defer { env.part = move part; env.start = start }
+    let first = env.patterns.len()
     let value = eval_root(mut env, root)?
+    if env.patterns.len() != first { env.shared_patterns = env.patterns.len() }
     env.globals[i].value = move value
     env.globals[i].ready = true
 }

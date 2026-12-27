@@ -121,6 +121,22 @@ test "muse a memoized pattern and transformed copies retain their own notes" {
     }
 }
 
+test "first use inside a caller does not relabel a lazily captured pattern" {
+    provide { dsp.Math } {
+        let text = "fn hit(x) = note(x, 1beats)\nlet bank = [hit(C4)]\nfn phrase() = bank[0]\n"
+        let env = core_env(text)?
+        let expr = "[phrase(), phrase(), bank[0]]"
+        let result = probe(mut env, 0, expr)?
+        let original = env.patterns[result.items[2].id].notes[0]
+        assert original.inner_calls.is_empty() && text[original.call.start..original.call.end] == "hit(C4)"
+        for i in 0..2 {
+            let n = env.patterns[result.items[i].id].notes[0]
+            assert n.inner_calls == [original.call] && expr[n.call.start..n.call.end] == "phrase()"
+            assert n.call.start == 1 + 10 * i
+        }
+    }
+}
+
 test "muse checks known dimensions in uncalled bodies and defers unknown argument dimensions" {
     provide { dsp.Math } {
         let bad = try core_env("fn invalid(freq: Freq) { let t = 1ms; freq + t }\n")
@@ -312,6 +328,51 @@ test "muse notation inputs use lexical bindings and their own full source locati
         let bad = try core_env("fn error() = score { | c4:w@vel(typo) | }\n")
         assert bad.is_err()
         if move bad is .Err(e) { assert e.code == "E0320" && e.site.start == 32 }
+    }
+}
+
+test "muse pure helpers lower to performed note and scalar changes" {
+    provide { dsp.Math } {
+        let env = core_env("fn half(x) = x * 0.5\nfn soft(n) = { velocity: half(n.velocity) }\nfn again(n) = soft(n)\n")?
+        let value = probe(mut env, 0, "note(C4, 1beats, 0.8).with(soft, again)")?
+        let p = perform.plan("line", "Poly", "", env.clock, env.patterns[value.id])?
+        assert (p.tones[0].velocity - 0.2).abs() < 0.000001
+        assert env.patterns[value.id].notes[0].velocity == 0.8
+        let captured = probe(mut env, 0, "note(C4, 1beats, 0.8).with((fn(apply, enabled) => fn(n) => { velocity: if enabled { apply(n.velocity) } else { 0.0 } })(half, true))")?
+        let q = perform.plan("line", "Poly", "", env.clock, env.patterns[captured.id])?
+        assert (q.tones[0].velocity - 0.4).abs() < 0.000001
+    }
+}
+
+test "muse helper arguments use caller scope but defaults and captures use their defining scopes" {
+    provide { dsp.Math } {
+        let child = expression_source("fn shift(t: Time, amount: Time = delay): Time = t + amount\nlet delay = 12ms\n", 1)?
+        let entry = expression_source("fn scale_by(gain) = fn(x, extra = 0.05) => x * gain + extra\nfn shape(n, i, notes) { let gain = 0.25; let v = if i == 0 { adjust(n.velocity) } else { previous(notes, i) }; { velocity: v * gain, onset: timing.shift(t = n.onset) } }\nfn previous(rows, k) = adjust(extra = 0.1, x = rows[k - 1].velocity)\nlet adjust = scale_by(50%)\nlet delay = 99ms\n", 0)?
+        entry.imports.push(roll.Import { file: 1, alias: "timing", site: roll.Site {} })
+        let env = initialize([move entry, move child], conductor.Clock {})?
+        let value = probe(mut env, 0, "seq(note(C4, 1beats, 0.8), note(D4, 1beats, 0.2)).with(shape)")?
+        let p = perform.plan("line", "Poly", "", env.clock, env.patterns[value.id])?
+        assert (p.tones[0].velocity - 0.1125).abs() < 0.000001
+        assert (p.tones[1].velocity - 0.125).abs() < 0.000001
+        assert (p.tones[0].onset - 0.012).abs() < 0.000001 && (p.tones[1].onset - 0.512).abs() < 0.000001
+    }
+}
+
+test "muse helper diagnostics reject effects cycles bad units and unbounded aliases before attachment" {
+    provide { dsp.Math } {
+        let env = core_env("let phrase = note(C4, 1beats, 0.8)\nfn cycle(x) = other(x)\nfn other(x) = cycle(x)\nfn noisy(x) = if false { warn(x) } else { x }\nfn read(rows, k) = rows[k].velocity\nfn far(rows, k) = rows[k + 9].velocity\nfn seconds(t: Time) = t\nfn wrong(t): Time = t\nfn twice(x) = x * 2\n")?
+        assert expression_error(mut env, "phrase.with(fn(n) => { velocity: cycle(n.velocity) })").code == "E0552"
+        assert expression_error(mut env, "phrase.with(fn(n) => { velocity: noisy(n.velocity) })").code == "E0552"
+        assert expression_error(mut env, "phrase.with(fn(n,i,notes) => { velocity: read(notes, i + 1) })").code == "E0553"
+        assert expression_error(mut env, "phrase.with(fn(n,i,notes) => { velocity: far(notes, i) })").code == "E0553"
+        assert expression_error(mut env, "phrase.with(fn(n) => { onset: seconds(n.dur) })").code == "E0350"
+        assert expression_error(mut env, "phrase.with(fn(n) => { onset: wrong(n.dur) })").code == "E0350"
+        assert expression_error(mut env, "phrase.with(fn(n) => { velocity: twice(n.onset) })").code == "E0554"
+        assert expression_error(mut env, "phrase.with(fn(n) => { velocity: twice() })").code == "E0326"
+        assert expression_error(mut env, "phrase.with(fn(n) => { let t: Time = twice(n.dur); { onset: t } })").code == "E0350"
+        assert expression_error(mut env, "phrase.with(fn(n) => { velocity: twice(n.velocity, x = 0) })").code == "E0324"
+        let original = probe(mut env, 0, "phrase")?
+        assert env.patterns[original.id].modifiers.is_empty() && env.patterns[original.id].notes[0].velocity == 0.8
     }
 }
 

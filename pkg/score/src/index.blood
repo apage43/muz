@@ -171,6 +171,7 @@ priv fn relocate(mut p: roll.Pattern, mut r: Reading, old: Index, next: Index) -
     for n in mut p.notes {
         if !rebase(mut n.written, old, next) || !rebase(mut n.pitch_site, old, next) ||
            !rebase(mut n.call, old, next) || !rebase(mut n.placement, old, next) { return false }
+        for site in mut n.inner_calls { if !rebase(mut site, old, next) { return false } }
         for c in mut n.cc { if !rebase(mut c.site, old, next) { return false } }
     }
     for m in mut p.modifiers { if !rebase(mut m.site, old, next) { return false } }

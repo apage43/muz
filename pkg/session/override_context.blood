@@ -35,6 +35,7 @@ priv fn pinned_events(mut h: std.hash.Blake3, pattern: roll.Pattern, pad: sketch
         let event = n.clone()
         event.identity = 0; event.occurrence = 0; event.group = 0; event.scopes.clear()
         event.written = roll.Site {}; event.pitch_site = roll.Site {}; event.call = roll.Site {}; event.placement = roll.Site {}
+        event.inner_calls.clear()
         for cc in mut event.cc { cc.site = roll.Site {} }
         h.update(std.json.encode(event))
     }

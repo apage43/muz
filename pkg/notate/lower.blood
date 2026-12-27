@@ -161,7 +161,7 @@ priv fn add_pattern(mut state: Playing, p: roll.Pattern, site: roll.Site) fails 
     for source in p.notes {
         let n = source.clone()
         n.group = std.u64.wrapping_add(state.group, source.group)
-        if n.call.end == n.call.start || n.call == n.written { n.call = site }
+        roll.record_call(mut n, site)
         if n.at > std.u64.MAX - at { fail expansion(site) }
         n.at += at
         n.scopes.clear()

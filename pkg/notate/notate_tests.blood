@@ -228,7 +228,8 @@ test "preserve generator and pitch sites through a score splice" {
     let req = inputs(text, whole(text))?
     let warnings = Vec.new<roll.Error>()
     let q = block(text, whole(text), conductor.Clock {}, "", 0, [Splice { site: req[0].site, kind: "pattern", pattern: move p }], mut warnings)?
-    assert q.notes[0].call == call && q.notes[0].pitch_site == origin
+    assert q.notes[0].inner_calls == [call] && q.notes[0].call == req[0].site
+    assert q.notes[0].written == origin && q.notes[0].pitch_site == origin
 }
 
 test "annotation order, expression argument roles and onset-aligned glides" {

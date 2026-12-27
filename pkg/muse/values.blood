@@ -25,6 +25,8 @@ pub struct Env {
     sources: Vec<roll.Source> = []
     clock: conductor.Clock = conductor.Clock {}
     patterns: Vec<roll.Pattern> = []
+    // A lazy global may have captured a pattern created inside a caller.
+    shared_patterns: u64 = 0
     note_cache: Map<u64, NoteProjection> = Map.new<u64, NoteProjection>()
     parts: Map<str, Value> = Map.new<str, Value>()
     audio: Vec<roll.Audio> = []

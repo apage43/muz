@@ -32,18 +32,48 @@ priv fn identity(root: str, sources: [roll.Source], media: [roll.Audio]) -> str 
     std.enc.hex_32(hash.finish())
 }
 
-priv fn error_at(sources: [roll.Source], e: roll.Error) -> Error {
-    if e.site.file >= sources.len() { return invalid(e) }
+priv fn diagnostic_text(sources: [roll.Source], e: roll.Error, row: u64) -> str {
     let source = sources[e.site.file]
-    let row = line_at(source.text, std.num.min(e.site.start, source.text.len()))
     let message = "${source.path}:$row: ${e.code} ${e.message} [bytes ${e.site.start}..${e.site.end}]"
     for site in e.related {
         if site.file < sources.len() {
             let other = sources[site.file]
-            message.push("\n  related: ${other.path}:${line_at(other.text, std.num.min(site.start, other.text.len()))}")
+            message.push("\n  related: ${other.path}:${line_at(other.text, std.num.min(site.start, other.text.len()))} [bytes ${site.start}..${site.end}]")
         }
     }
-    let detail = "{\"file\":${std.json.encode(source.path)},\"line\":$row,\"severity\":\"error\",\"code\":${std.json.encode(e.code)},\"site\":${std.json.encode(e.site)},\"related\":${std.json.encode(e.related)}}"
+    move message
+}
+
+priv fn error_at(sources: [roll.Source], e: roll.Error) -> Error {
+    if e.site.file >= sources.len() { return invalid(e) }
+    let source = sources[e.site.file]
+    let row = line_at(source.text, std.num.min(e.site.start, source.text.len()))
+    let message = diagnostic_text(sources, e, row)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("file", source.path)
+    w.field_u64("line", row)
+    w.field_str("severity", "error")
+    w.field_str("code", e.code)
+    w.field_str("message", e.message)
+    w.field("site", e.site)
+    w.field("related", e.related)
+    if !e.related.is_empty() {
+        w.key("related_locations")
+        w.begin_array()
+        for site in e.related {
+            if site.file >= sources.len() { continue }
+            let other = sources[site.file]
+            w.begin_object()
+            w.field_str("file", other.path)
+            w.field_u64("line", line_at(other.text, std.num.min(site.start, other.text.len())))
+            w.field("site", site)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    let detail = w.finish()
     Error { code: 3, message, detail, path: source.path.clone() }
 }
 
@@ -51,34 +81,55 @@ priv fn recover(path: str) -> u64 needs { journal.Os } fails { Error } {
     try { journal.recover(path)? } catch { e => fail conflict("${e.path}: ${e.reason}") }
 }
 
-priv fn materialize(root: str, mut inputs: Vec<roll.Audio>, e: roll.Error) needs { std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+priv fn materialize(root: str, mut inputs: Vec<roll.Audio>, e: roll.Error, sources: [roll.Source]) needs { std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
     let path = book.recording(root, e.recording)
     let item = try { samples.read(path, e.mono)? } catch {
-        roll.Error { code, message, .. } => fail invalid(roll.Error {
-            code: move code, message: move message, path: path.clone(), site: e.site, related: e.related.clone()
-        })
+        roll.Error { code, message, .. } => {
+            let failure = error_at(sources, roll.Error { code, message, site: e.site, related: e.related.clone() })
+            failure.path = path.clone()
+            fail move failure
+        }
     }
     item.path = e.recording.clone()
     for a in mut inputs {
         if a.path != e.recording { continue }
         // Advancing from header to decoded samples is the only valid second
         // demand on the same resource. An unsatisfied demand is a real error.
-        if !e.mono || !a.mono.is_empty() { fail invalid(e) }
+        if !e.mono || !a.mono.is_empty() { fail error_at(sources, e) }
         a = move item
         return
     }
     inputs.push(move item)
 }
 
-priv fn resolve_probe(mut p: Project, expr: str) -> Reply needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec } fails { Error } {
+priv fn probe_warnings(env: muse.Env) needs { std.sys.Stdio } {
+    for warning in env.warnings {
+        let source = env.sources[warning.site.file]
+        let row = line_at(source.text, std.num.min(warning.site.start, source.text.len()))
+        std.sys.Stdio.eprintln("warning: ${diagnostic_text(env.sources, warning, row)}")
+    }
+}
+
+priv fn resolve_probe(mut p: Project, expr: str) -> Reply needs { dsp.Math, std.sys.Fs, std.sys.Env, std.sys.Stdio, waves.Codec } fails { Error } {
+    // The entry supplies names, not byte offsets. Retain the expression as
+    // a separate document until diagnostics from the final attempt are out.
+    let file = p.music.env.sources.len()
+    let warnings = p.music.env.warnings.len()
+    p.music.env.sources.push(roll.Source { path: "<eval>", text: expr.clone(), role: "probe" })
+    defer {
+        probe_warnings(p.music.env)
+        p.music.env.warnings.truncate(warnings)
+        p.music.env.sources.truncate(file)
+    }
     loop {
         try {
-            let v = muse.probe(mut p.music.env, p.music.entry, expr)?
+            let v = muse.probe(mut p.music.env, p.music.entry, expr, .Some(file))?
             return Reply { text: muse.render(p.music.env, v), json: muse.json(p.music.env, v) }
         } catch {
             e => {
-                if e.recording.is_empty() { fail invalid(e) }
-                materialize(p.root, mut p.music.env.audio, e)?
+                if e.recording.is_empty() { fail error_at(p.music.env.sources, e) }
+                materialize(p.root, mut p.music.env.audio, e, p.music.env.sources)?
+                p.music.env.warnings.truncate(warnings)
             }
         }
     }
@@ -105,7 +156,7 @@ priv fn structural(move snap: book.Snapshot, generation: u64, prior: Option<view
         } catch {
             e => {
                 if e.recording.is_empty() { fail error_at(snap.files, book.explain(snap, e)) }
-                materialize(snap.root, mut inputs, e)?
+                materialize(snap.root, mut inputs, e, snap.files)?
             }
         }
     }
