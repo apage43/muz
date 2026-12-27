@@ -1,0 +1,26 @@
+namespace bmz
+
+// Resolve topics locally, before submitting any project work. The manual is
+// part of this executable, including the signatures accepted by this build.
+priv fn docs_command(topic: str, json: bool) -> u8 needs { std.sys.Stdio } fails { cli.Usage } {
+    let key = std.text.ascii_lower_str(topic.trim())
+    let name = match key {
+        "" | "readme" => "index",
+        "language" | "language-reference" | "syntax" => "lang",
+        "checks" | "gates" | "cli" | "cli-and-gates" => "check",
+        "collab" | "desk-and-collaboration" => "desk",
+        "arch" => "architecture",
+        "composer-friction" => "friction",
+        "stdlib" | "library" => "std",
+        "pack" => "packs",
+        _ => move key,
+    }
+    let body = embedded_docs(name) ?? fail cli.refuse("unknown docs topic '$topic'; expected one of: index, lang, check, desk, architecture, friction, fields, std, packs, skills")
+    if !json { return output(body) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("topic", name)
+    w.field_str("markdown", body)
+    w.end_object()
+    output(w.finish())
+}

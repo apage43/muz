@@ -4,3 +4,4 @@
 .bmz/
 .bmz-freeze/
 /pkg/ui/sdk/
+/pkg/bmz/embedded_docs.blood

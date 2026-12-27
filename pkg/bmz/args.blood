@@ -11,6 +11,8 @@ priv enum ImportArgs {
         @cli.Command(help: "Channel 1–16 (default: only channel with notes)") channel: Option<u64>
         @cli.Command(value_name: "TICKS", help: "Infer notation and gate within this onset and release error (960000 ticks per beat)") readable: Option<u64>
         @cli.Command(long: "out", short: "o", alias: "output", value_name: "FILE", help: "Create a new part file instead of printing the source") output: Option<str>
+        @cli.Command(help: "Require the project's compatible daemon for import") daemon: bool
+        @cli.Command(help: "Import standalone without bypassing an active edit lease") no_daemon: bool
         json: bool
     }
 }
@@ -57,8 +59,13 @@ priv enum ChangeArgs {
 
 /// BMZ · Write, inspect, audition and publish .mz scores.
 @derive(cli.Command)
-@cli.Command(name: "bmz", version: "bmz 0.1.0", after_help: "PATH is a .mz file or project directory. Without --change, commands read saved source.\nUse 'bmz daemon [status|stop|restart] --help' for project sessions.\nUse 'bmz COMMAND --help' for options. Use --json for a machine-readable reply.")
+@cli.Command(name: "bmz", version: "bmz 0.1.0", after_help: "PATH is a .mz file or project directory. Without --change, commands read saved source.\nUse 'bmz daemon [status|stop|restart] --help' for project sessions.\nUse 'bmz COMMAND --help' for options, 'bmz docs' for the offline manual.")
 priv enum Args {
+    /// Read the offline manual, generated signatures or composer workflows.
+    Docs {
+        @cli.Command(positional: true, value_name: "TOPIC", help: "index, lang, fields, std, packs, check, desk, architecture, friction, skills") topic: Option<str>
+        @cli.Command(help: "Return the canonical topic and its Markdown text") json: bool
+    }
     /// Read a UTF-8 buffer on stdin and print lossless tokens with byte ranges.
     Tokens
     /// Canonically format .mz files or directories. No paths means the current directory.
@@ -261,6 +268,7 @@ priv fn wants_json(words: [std.bytes.Bytes]) -> bool {
 }
 
 priv enum Command {
+    Docs(str)
     Tokens
     Fmt { paths: Vec<str>, check: bool }
     Project(session.Request)
@@ -286,7 +294,7 @@ priv fn parse(words: [std.bytes.Bytes]) -> Command fails { cli.Usage } {
             // cli treats the '=' in a short assignment as part of the value.
             let short_assignment = field == "output" && std.bytes.starts_with(word, "-o=")
             let start: u64 = if short_assignment { 1 } else { 0 }
-            if std.bytes.trim_ascii(value[start..value.len()]).len() == 0 {
+            if field != "topic" && std.bytes.trim_ascii(value[start..value.len()]).len() == 0 {
                 fail cli.refuse("argument ${hit.arg_no}: $field cannot be empty")
             }
             // cli accepts any following word, even another option. A literal
@@ -302,15 +310,18 @@ priv fn parse(words: [std.bytes.Bytes]) -> Command fails { cli.Usage } {
     }
     let args = cli.Command.decode<Args>(m, cli.ROOT_CMD)?
     let req = match move args {
+        .Docs { topic, .. } => return .Docs(topic ?? "index"),
         .Tokens => return .Tokens,
         .Fmt { paths, check } => return .Fmt { paths, check },
         .Desk => return .Desk,
         .Devices(action) => return .Devices(move action),
         .Dawproject { path, output, strict, stems, .. } => return .Dawproject { path, output, strict, stems },
         .Import(action) => match move action {
-            .Midi { file, piece, part, track, channel, readable, output, .. } => {
+            .Midi { file, piece, part, track, channel, readable, output, daemon, no_daemon, .. } => {
                 if channel is .Some(n) && (n < 1 || n > 16) { fail cli.refuse("--channel must be 1..16") }
-                let opt = session.MidiImport { part, track, channel, readable }
+                if daemon && no_daemon { fail cli.refuse("choose --daemon or --no-daemon, not both") }
+                let mode = if daemon { "required" } else if no_daemon { "forbidden" } else { "auto" }
+                let opt = session.MidiImport { part, track, channel, readable, daemon: mode }
                 return .Import { file, piece, opt, output: output ?? "" }
             }
         },

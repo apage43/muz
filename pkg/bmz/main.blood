@@ -11,11 +11,12 @@ priv fn run(move raw: Vec<std.bytes.Bytes>, json: bool) -> u8
     }
     let args = parse(raw)?
     let req = match move args {
+        .Docs(topic) => return docs_command(topic, json)?,
         .Tokens => return tokens_command(),
         .Fmt { paths, check } => return if check { format_command(paths, true)? } else { supervise_format(paths, json)? },
         .Devices(action) => return devices_command(action)?,
         .Dawproject { path, output, strict, stems } => return emit_reply(session.dawproject(path, output, strict, stems, json)?, json),
-        .Import { file, piece, opt, output } => return emit_reply(session.import_midi(file, piece, opt, output, json)?, json),
+        .Import { file, piece, opt, output } => return supervise_import(file, piece, opt, output, json)?,
         .Project(request) => request,
         .Desk => return launch_desk(move raw)?
     }
