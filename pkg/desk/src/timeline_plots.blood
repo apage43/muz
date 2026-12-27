@@ -124,7 +124,11 @@ priv fn tl_auxiliary(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32) -> f32 n
             tl_field(mut v, "name", lane.name, LABEL - 20.0, 12.0, BLUE, ui.FACE_MEDIUM)
         }
         v.stack("plot", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-            tl_curve(mut v, s.live.clock, c, lane, w, h, s.timeline.auxiliary[i])
+            let stamp = ui.Stamp.stamp((s.timeline.projection, c.left, c.span, i))
+            if v.begin_memo("automation", stamp) is .Some(group) {
+                tl_curve(mut v, s.live.clock, c, lane, w, h, s.timeline.auxiliary[i])
+                v.end_memo(move group)
+            }
             v.canvas_static("cursor", ui.Size { w, h }) { mut g => tl_head(mut g, s, c, w, h) }
         }
     }

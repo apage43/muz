@@ -12,6 +12,7 @@ priv struct TimelineLane {
 priv struct TimelineGroup { members: Vec<u64> = [], folded: bool = false }
 
 priv struct Timeline {
+    projection: u64 = 0
     camera: Camera = Camera { span: 0 }
     follow: bool = true
     snap: bool = true
@@ -57,6 +58,7 @@ priv enum TimelineAction {
 // Index once per projection. Grouping does not reorder session tracks (which
 // are addressed by the source, mix and playback views as well).
 priv fn timeline_bind(mut s: Studio) {
+    s.timeline.projection = std.sync.next_unique_id()
     let group = Map.new<str, u64>()
     s.timeline.groups.clear()
     s.timeline.lanes.clear()

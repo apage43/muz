@@ -1,0 +1,121 @@
+namespace session
+
+test "window worker preserves the off-grid loop seam, meter overlaps and exact replacement" {
+    provide { std.sys.Host, Rendering, waves.Codec, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-window-mix")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("mix.mz")?, "piece mix\nform a:2\ntail 0s\ntrack lead = note(C4, 8beats) -> synth.studio() -> master\n")?
+        s.silent = .Some(true)
+        s.playback = .Loop
+        s.loop_start = 313; s.loop_end = 105713; s.frame = s.loop_end - 1
+        let reference = begin_seek(mut s)?
+        defer close_seek(mut reference)
+        let probe = SeekProbe {}
+        {
+            let .Some(p) = s.saved else { assert false; return }
+            while reference.pcm.len() < reference.total * 2 {
+                let _ = fill_seek(mut reference, p, s.cuts, mut s.meters, mut s.devices, mut probe)?
+            }
+        }
+        let expected = std.mem.take(mut s.meters)
+        let queue = setup_queue()
+        let requests = std.sync.Channel.new<SetupRequest>(1)
+        let results = std.sync.Channel.new<SetupResult>(1)
+        defer std.sync.Channel.release(move requests)
+        defer setup_release(move results)
+        scope(max_concurrency = 2) {
+            let worker = fork { setup_worker(queue, requests, results) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer setup_shutdown(queue, requests)
+            let busy = false
+            play_saved(mut s)?
+            window_mix(mut s, queue, requests, mut busy)?
+            let stream: Option<SeekPass> = .None
+            loop {
+                let result = results.recv()?
+                queue.space.release(1)
+                let .Some(page) = result.page.take() else { assert false; break }
+                stream = .Some(accept_page(mut s, stream.take(), move page, !result.last))
+                // Model the transport's submitted prefix, then park and
+                // resume without consuming another packet or restarting DSP.
+                if stream is .Some(q) && !q.reusing && q.pcm.len() >= 6 * output.PAGE_FRAMES {
+                    let .Some(pass) = stream.take() else { assert false; return }
+                    pass.sent = 3 * output.PAGE_FRAMES
+                    s.remix = .Some(Remix { glide: false, ready: 0, seek: .Some(move pass) })
+                    suspend_live(mut s, false)
+                    poll_setup(mut s, queue, results, mut busy)?
+                    play_saved(mut s)?
+                    assert window_mix_ready(s, busy)
+                    let .Some(job) = s.remix.take() else { assert false; return }
+                    stream = job.seek.take()
+                }
+                if result.last { break }
+            }
+            let .Some(q) = stream.take() else { assert false; return }
+            assert q.pcm == reference.pcm && s.meters == expected
+            assert q.total == reference.total && q.reusing && !q.inflight
+            cancel_remix(mut s)
+            busy = false
+            s.fast_seek = false
+            level(mut s, 0, -16.0)?
+            for frozen in [false, true] {
+                if frozen {
+                    let pcm = Vec.filled<f32>(s.loop_end * 2, 0.25f32)
+                    s.cuts.push(sound.Cut { id: "lead", digest: "captured", pcm })
+                }
+                let exact = audition(s)?
+                play_saved(mut s)?
+                window_mix(mut s, queue, requests, mut busy)?
+                let result = results.recv()?
+                queue.space.release(1)
+                let .Some(a) = result.audio.take() else { assert false; return }
+                assert a.pcm == exact.pcm && a.meters == exact.meters && a.peak == exact.peak && a.rms == exact.rms
+                cancel_remix(mut s)
+                busy = false
+            }
+        }
+    }
+}
+
+test "window cancellation retires queued pages without submitting them to a successor" {
+    provide { std.sys.Host, Rendering, waves.Codec, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-window-cancel")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("cancel.mz")?, "piece cancel\nform a:2\ntail 0s\ntrack lead = note(C4, 8beats) -> synth.studio() -> master\n")?
+        s.silent = .Some(true)
+        let queue = setup_queue()
+        let requests = std.sync.Channel.new<SetupRequest>(1)
+        let results = std.sync.Channel.new<SetupResult>(1)
+        defer std.sync.Channel.release(move requests)
+        defer setup_release(move results)
+        scope(max_concurrency = 2) {
+            let worker = fork { setup_worker(queue, requests, results) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer setup_shutdown(queue, requests)
+            let busy = false
+            play_saved(mut s)?
+            window_mix(mut s, queue, requests, mut busy)?
+            // One packet already accepted, another may be queued or rendering.
+            while s.remix is .Some(job) && job.seek.is_none() {
+                poll_setup(mut s, queue, results, mut busy)?
+                std.tasks.sleep(std.time.millis(1))?
+            }
+            assert !s.requested && busy && !window_mix_ready(s, busy)
+            cancel_remix(mut s)
+            s.frame = RATE + 17
+            play_saved(mut s)?
+            while busy {
+                poll_setup(mut s, queue, results, mut busy)?
+                std.tasks.sleep(std.time.millis(1))?
+            }
+            assert !s.requested && !s.active && s.frame == RATE + 17 && window_mix_ready(s, busy)
+            window_mix(mut s, queue, requests, mut busy)?
+            while s.remix is .Some(job) && job.seek.is_none() {
+                poll_setup(mut s, queue, results, mut busy)?
+                std.tasks.sleep(std.time.millis(1))?
+            }
+            assert s.remix is .Some(job) && job.seek is .Some(q) && q.cue == RATE + 17 && q.sent == 0
+            // Join without draining: shutdown must wake a backpressured producer.
+        }
+    }
+}

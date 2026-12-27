@@ -65,9 +65,8 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
         needs { ui.WindowHost, ui.Titlebar, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
     let next_watch = 0u64
     let next_refresh = 0u64
-    let next_paint = 0u64
-    let next_mix = 0u64
     let suppress = 0u64
+    let burst = 0u64
     let wiring = false
     let titlebar = ui.key("desk").child("top").child("titlebar")
     let registered = ui.Rect.zero()
@@ -76,8 +75,9 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
     loop {
         if exchange(mut app, inbox, outbox) { scene.invalidate() }
         if wiring {
+            let requested = app.live.requested
             try { session.poll_setup(mut app.live, setup, results, mut wiring)? } catch { e => app.live.status = e.message.clone() }
-            if !wiring { scene.invalidate() }
+            if !wiring && (!session.updating(app.live) || requested != app.live.requested) { scene.invalidate() }
         }
         // Drain completed audio in bounded slices. Don't spin while a
         // separate worker is still preparing the take.
@@ -93,23 +93,27 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
             if choir_tick(mut app, now) { scene.invalidate() }
             if plugin_tick(mut app, now) { scene.invalidate() }
         }
-        if active && now >= next_refresh {
-            let requested = app.live.requested
+        // Don't put a timer-forced redraw between every physical key,
+        // logical key and text event. Bound the burst so drags can't starve
+        // the transport; user changes still invalidate immediately.
+        if active && now >= next_refresh && burst == 0 {
             pulse(mut app, now)
-            next_refresh = now + (if app.page == .Keys { 12000000u64 } else { 32000000u64 })
-            if now >= next_paint || requested != app.live.requested { scene.invalidate() }
+            let interval = if app.page == .Keys { 12_000_000u64 } else if app.live.playing { 16_666_667u64 } else { 32_000_000u64 }
+            next_refresh = now + interval
+            scene.invalidate()
         }
         session.startup_tick(mut app.live)
+        // Let the producer refill while the GPU presents. Only the window
+        // publishes pages and transport transitions; intermediate progress
+        // rides the refresh clock, not one forced draw per worker response.
+        if session.window_mix_ready(app.live, wiring) {
+            let requested = app.live.requested
+            try { session.window_mix(mut app.live, setup, requests, mut wiring)? } catch { e => app.live.status = e.message.clone() }
+            if !session.updating(app.live) || requested != app.live.requested { scene.invalidate() }
+        }
         let kind = scene.step_host_with(app, mut win, studio_draw)
         if !(kind is .Idle) {
             let _ = win.present(mut scene, kind, scene.wants_frame())
-            // A presentation can outlast the refresh interval. Budget the
-            // next timer-driven draw from its completion, leaving the mixer
-            // time to run. Input, receipts and explicit redraws stay immediate.
-            if session.updating(app.live) || draining {
-                let shown = std.perf.now_ns()
-                next_paint = shown + std.num.min(150_000_000u64, 3 * (shown - now))
-            } else { next_paint = 0 }
             // Register only the noninteractive row. Native dispatch needs the
             // region before polling, while the original press grab is live.
             let rect = scene.rect_of(titlebar) ?? ui.Rect.zero()
@@ -129,29 +133,26 @@ priv fn window(mut app: Studio, mut win: ui.Window, mut scene: ui.Scene<Msg>, in
             if plugin_leave(mut app) { break }
             scene.quit = false; scene.invalidate()
         }
-        let mixing = session.window_mix_ready(app.live, wiring)
-        let jobs = health_active(app) || choir_active(app) || plugin_active(app) || session.comparison_pending(app.live)
-        let delay = if draining || mixing { 0u64 } else if active || wiring { 8u64 }
-            else if !app.library.pending.is_empty() { 16u64 } else if jobs { 50u64 } else { 90u64 }
         // Present the request before its first input check or graph setup.
         if app.live.recorder.busy {
             try { session.record_pump(mut app.live)? } catch { e => app.live.status = e.message.clone() }
             if !app.live.recorder.busy { app.bounce = Bounce {}; scene.invalidate() }
         }
-        // Never depend on an empty poll. After a DSP slice allow a burst
-        // of input through; dispatch any event we take before the next slice
-        // so Stop and cancel also take priority at a page boundary.
-        if mixing && std.perf.now_ns() >= next_mix {
-            let requested = app.live.requested
-            try { session.window_mix(mut app.live, setup, requests, mut wiring)? } catch { e => app.live.status = e.message.clone() }
-            next_mix = std.perf.now_ns() + 1_000_000
-            if !session.updating(app.live) || requested != app.live.requested { scene.invalidate() }
-        }
+        let jobs = health_active(app) || choir_active(app) || plugin_active(app) || session.comparison_pending(app.live)
+        let delay = if draining || session.window_mix_ready(app.live, wiring) { 0u64 }
+            else if active {
+                // A slow present has already paid for this interval. Always
+                // poll for input, but never add another frame's wait to it.
+                let remaining = next_refresh.saturating_sub(std.perf.now_ns())
+                std.num.min(8u64, (remaining + 999_999) / 1_000_000)
+            } else if wiring { 8u64 } else if !app.library.pending.is_empty() { 16u64 }
+            else if jobs { 50u64 } else { 90u64 }
         let n = {
             let buf = events.slice_mut(0, 1)
             win.poll_window(delay, mut buf, mut scene, ui.OutlineText {})
         }
-        if n == 0 { next_mix = 0; continue }
+        if n == 0 { burst = 0; continue }
+        burst = (burst + 1) % 8
         let ev = events[0]
         // Physical input precedes the host's logical key/text translation. Keep
         // its stamp across polls, including the one-element inbox boundary.

@@ -45,47 +45,33 @@ priv fn prepare_patch(program: patch.Program, opts: Options, meter: Setup) -> pa
     patch.start(program, opts.rate, !opts.interpreted)?
 }
 
-/// The setup graph is owned by the window or by the wiring task, never both.
-/// Runtime samples, vocal audio and editor graphs stay in the original plan.
-/// IR data is needed to construct convolution processors, not just to run them.
+/// The Desk retains the editable graph; the producer owns one playback
+/// projection across jobs. Unlike a setup-only task it also runs step(), so
+/// its snapshot includes sample banks, prepared programs and vocal audio.
 pub fn playback_setup(p: Plan) -> Plan {
     let setup = Plan { routes: p.routes.clone(), order: p.order.clone(), master: p.master }
     for d in p.devices {
         let device = Device { id: d.id.clone(), path: d.path.clone(), strip: d.strip, site: d.site, origin: d.origin,
             instrument: d.instrument, unavailable: d.unavailable.clone(), hosted: d.hosted,
-            realization: d.realization.clone(), setup_sung: d.sung.len() / 2,
+            realization: d.realization.clone(), sung: d.sung.clone(),
             plugin: d.plugin.clone(), module: d.module.clone(), state: d.state.clone(), state_class: d.state_class.clone(),
             legato_notes: d.legato_notes, offline: d.offline, knobs: d.knobs.clone(), values: d.values.clone(),
             ir: d.ir.clone(), call: d.call.clone(), synced: d.synced, branches: d.branches.clone(), mods: d.mods.clone() }
-        if d.bank is .Some(bank) { device.bank = .Some(sampling.playback_setup(bank)) }
-        if d.program is .Some(program) { device.program = .Some(patch.playback_setup(program)) }
+        device.bank = d.bank.clone()
+        device.program = d.program.clone()
         setup.devices.push(move device)
     }
     move setup
 }
 
-priv fn sung_frames(d: Device) -> u64 { std.num.max(d.setup_sung, d.sung.len() / 2) }
+priv fn sung_frames(d: Device) -> u64 { d.sung.len() / 2 }
 
-// A cut is consulted during setup only for routing, latency and tail extent.
-// Retain the exact last non-silent frame, not a second frozen recording.
+// An uncached frozen cut can ring past the score's end.
 priv fn cut_extent(c: Cut, form: u64) -> u64 {
     if c.pcm.is_empty() { return c.last }
     let k = c.pcm.len() / 2
     while k > form && c.pcm[2 * k - 2] == 0.0 && c.pcm[2 * k - 1] == 0.0 { k -= 1 }
     k
-}
-
-pub fn setup_cuts(cuts: [Cut], clock: conductor.Clock, opts: Options) -> Vec<Cut> needs { dsp.Math } {
-    let copy: Vec<Cut> = []
-    if cuts.is_empty() { return copy }
-    let tail = opts.end == 0 && opts.tail.is_none() && !clock.tail_explicit
-    let form = conductor.frame(clock, clock.end, opts.rate)
-    for c in cuts {
-        let last = if tail && !c.cached { cut_extent(c, form) } else { c.last }
-        copy.push(Cut { id: c.id.clone(), digest: c.digest.clone(), pcm: [], cached: c.cached,
-            latency: c.latency, history: c.history, last })
-    }
-    move copy
 }
 
 pub fn prepare_playback(m: score.Score, p: Plan, opts: Options, cuts: [Cut], meter: Setup) -> Engine

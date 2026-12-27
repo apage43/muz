@@ -40,7 +40,7 @@ pub fn refill_progress(s: Desk) -> str {
     if !s.requested || !now.active || now.pending || now.playing || now.stale || now.failed || now.finished || now.paused { return "" }
     let .Some(job) = s.remix else { return "" }
     let .Some(q) = job.seek else { return "" }
-    if job.wiring { return "Waiting for loop · ${job.wired} / ${job.routes} routes" }
+    if q.inflight && job.render_end == 0 { return "Waiting for loop · ${job.wired} / ${job.routes} routes" }
     let at = q.skip + now.meter_frame
     let lead = startup_ms((q.pcm.len() / 2).saturating_sub(at))
     let target = startup_ms(std.num.min(output.REFILL_FRAMES, q.total.saturating_sub(at)))
@@ -69,7 +69,15 @@ pub fn startup_progress(s: Desk) -> (str, str) {
         return ("Preparing playback", "")
     }
     let mode = if s.fast_seek { "Chase" } else { "Exact" }
-    if job.wiring {
+    if job.wiring && job.render_end != 0 {
+        if s.fast_seek {
+            if job.render_at < job.render_first { return ("Chase · Pre-roll", "${startup_ms(job.render_first - job.render_at)} left") }
+            return ("Chase · Buffering", "${startup_ms(job.render_at - job.render_first)} ready")
+        }
+        let what = if job.render_at < job.render_first { "Replaying prefix" } else { "Rendering" }
+        return ("$mode · $what", "${startup_ms(job.render_at)} / ${startup_ms(job.render_end)}")
+    }
+    if job.wiring || (job.seek is .Some(q) && q.inflight && job.render_end == 0) {
         let prefix = if job.seek.is_some() { "Loop" } else { mode }
         let action = match job.activity {
             .Plugins => "Loading plug-ins"

@@ -188,9 +188,13 @@ priv fn tl_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, he
                     tl_field(mut v, "channel", "$prefix$name", LABEL - 16.0, 11.5, BLUE, ui.FACE_MEDIUM)
                 }
                 v.stack("plot", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-                    if ix == 0 { tl_dynamics(mut v, s, c, track, window, w, extra) }
-                    else if ix <= t.automation.len() { tl_curve(mut v, s.live.clock, c, t.automation[ix - 1], w, extra, plots.scales[ix - 1]) }
-                    else { tl_note_channel(mut v, s, c, track, window, plots.expression[ix - 1 - t.automation.len()], w, extra) }
+                    let stamp = ui.stamp_mix(tl_plot_stamp(s.timeline, c, track, w, extra), ix)
+                    if v.begin_memo("curve", stamp) is .Some(group) {
+                        if ix == 0 { tl_dynamics(mut v, s, c, track, window, w, extra) }
+                        else if ix <= t.automation.len() { tl_curve(mut v, s.live.clock, c, t.automation[ix - 1], w, extra, plots.scales[ix - 1]) }
+                        else { tl_note_channel(mut v, s, c, track, window, plots.expression[ix - 1 - t.automation.len()], w, extra) }
+                        v.end_memo(move group)
+                    }
                     v.canvas_static("cursor", ui.Size { w, h: extra }) { mut g => tl_head(mut g, s, c, w, extra) }
                 }
             }

@@ -1,9 +1,0 @@
-namespace sampling
-
-/// start() allocates voices and seeds the controller and sequence state.
-/// Only sample playback needs regions, filters or decoded audio.
-pub fn playback_setup(bank: Bank) -> Bank {
-    let p = bank.program
-    Bank { zones: bank.zones, program: Sfz { max_voices: p.max_voices, cc: p.cc.clone(),
-        default_switch: p.default_switch, scopes: p.scopes } }
-}

@@ -15,7 +15,8 @@ priv struct SeekPass {
     planned: u64
     work: u64 = 0
     required: u64 = 0
-    defer_repeat: bool = false
+    inflight: bool = false
+    seam: bool = false
     load: Vec<u64>
     pcm: Vec<f32>
     engine: Option<sound.Engine>
@@ -81,10 +82,10 @@ priv fn begin_seek(mut s: Desk) -> SeekPass needs { Rendering } fails { Error } 
     let opts = seek_options(s)?
     let start = std.perf.now_ns()
     let engine = try { sound.begin(p.music, p.rig, opts.clone(), s.cuts)? } catch { e => fail export_error(p, e) }
-    seek_pass(mut s, move engine, std.perf.now_ns() - start, move opts, false)?
+    seek_pass(mut s, move engine, std.perf.now_ns() - start, move opts)?
 }
 
-priv fn seek_pass(mut s: Desk, move engine: sound.Engine, setup_ns: u64, move opts: sound.Options, background: bool)
+priv fn seek_pass(mut s: Desk, move engine: sound.Engine, setup_ns: u64, move opts: sound.Options)
         -> SeekPass needs { patch.Jit, host.Worker } fails { Error } {
     let length = s.loop_end - s.loop_start
     let cue = engine.first
@@ -101,7 +102,7 @@ priv fn seek_pass(mut s: Desk, move engine: sound.Engine, setup_ns: u64, move op
     s.cached_loop = .None
     s.meters.clear()
     for _ in 1..engine.signals.len() { s.meters.push(Vec.with_capacity<f32>((total + METER_PERIOD - 1) / METER_PERIOD)) }
-    SeekPass { cue, total, once: s.playback == .Once, began, setup_ns, planned, defer_repeat: background,
+    SeekPass { cue, total, once: s.playback == .Once, began, setup_ns, planned,
         mix: s.recorder.mix.clone(), load: seek_load(s, cue, total), pcm: Vec.with_capacity<f32>(total * 2),
         engine: .Some(move engine), repeat: move repeat }
 }
@@ -116,7 +117,7 @@ priv fn close_seek(mut q: SeekPass) needs { patch.Jit, host.Worker } {
 priv fn suspend_live(mut s: Desk, release: bool) needs { patch.Jit, host.Worker, output.Linux } {
     let keep = s.replay.take()
     if s.remix.take() is .Some(job) {
-        if !job.replace && !job.wiring && job.seek is .Some(q) && q.sent != 0 {
+        if !job.replace && job.seek is .Some(q) && (q.sent != 0 || q.reusing) {
             keep = job.seek.take()
         }
         s.remix = .Some(move job)
@@ -183,7 +184,6 @@ priv fn fill_seek(mut q: SeekPass, p: Project, cuts: [sound.Cut], mut meters: Ve
     let target = 2 * std.num.min(q.total, base + output.PAGE_FRAMES)
     for _ in 0..128 {
         if q.pcm.len() >= target { break }
-        if q.defer_repeat && q.engine.is_none() && q.repeat.is_some() { break }
         let e = match q.engine.take() {
             .Some(engine) => move engine
             .None => {
@@ -258,8 +258,14 @@ priv fn pump_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe) -> bool
     if (!q.reusing && q.sent == 0) || q.pcm.len() / 2 < std.num.min(q.total, at + need) {
         let _ = fill_seek(mut q, p, s.cuts, mut s.meters, mut s.devices, mut probe)?
     }
+    drain_seek(mut s, mut q, mut probe)?
+}
+
+priv fn drain_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe) -> bool needs { output.Linux } fails { Error } {
+    let page = output.PAGE_FRAMES
+    let at = q.skip + q.sent
     let frames = q.pcm.len() / 2
-    if q.reusing && q.sent == 0 && frames < std.num.min(q.total, at + need) { return false }
+    if q.reusing && q.sent == 0 && frames < std.num.min(q.total, at + 3 * page) { return false }
     if q.sent == 0 && !q.reusing {
         let buffered = seek_frontier(q)
         if buffered == 0 { return false }
@@ -271,7 +277,7 @@ priv fn pump_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe) -> bool
         if buffered < q.total && buffered < 3 * page { return false }
         let partial = frames - buffered
         let replay = q.planned.saturating_sub(q.work + (q.total - frames))
-        let setup = if q.repeat.is_some() { q.setup_ns } else { 0u64 }
+        let setup = if q.repeat.is_some() || q.seam { q.setup_ns } else { 0u64 }
         let budget = SeekBudget { buffered, total: q.total, work: q.work, elapsed_ns: now - q.began,
             partial, replay, setup_ns: setup, intro: if q.once { 0u64 } else { q.total.saturating_sub(s.loop_end - s.loop_start) } }
         let required = seek_required(budget, q.load)

@@ -134,6 +134,9 @@ priv struct Remix {
     replace: bool = false
     started: u64 = std.perf.now_ns()
     wiring: bool = false
+    render_at: u64 = 0
+    render_first: u64 = 0
+    render_end: u64 = 0
     wired: u64 = 0
     routes: u64 = 0
     activity: SetupActivity = .Routing
@@ -156,6 +159,9 @@ pub fn mix_percent(s: Desk) -> u64 {
     if s.remix is .Some(job) && job.pass is .Some(work) {
         let e: view sound.Engine = work.engine
         return std.num.min(99u64, e.at * 100 / (e.end + e.latency))
+    }
+    if s.remix is .Some(job) && job.render_end != 0 {
+        return std.num.min(99u64, job.render_at * 100 / job.render_end)
     }
     0
 }
@@ -192,14 +198,7 @@ priv fn drive_mix(mut s: Desk, mut probe: SeekProbe) needs { Rendering, output.L
             if s.requested { stop(mut s) }
             fail move e
         } }
-        if !done {
-            // Spread an unusually large prebuffer over polls, rather than
-            // flooding the transport socket with hundreds of sealed files.
-            if q.sent != 0 && q.skip + q.sent < seek_frontier(q) { job.ready = std.perf.now_ns() + 1_000_000 }
-            job.seek = .Some(move q)
-            s.remix = .Some(move job)
-        } else if job.replace { s.remix = .Some(Remix { glide: job.glide, ready: 0 }) }
-        else if q.mix == s.recorder.mix { s.replay = .Some(move q) }
+        finish_seek(mut s, move job, move q, done)
         return
     }
     let .Some(p) = s.saved else { fail conflict("No score loaded") }
@@ -231,6 +230,16 @@ priv fn drive_mix(mut s: Desk, mut probe: SeekProbe) needs { Rendering, output.L
     let keep = s.requested
     install_mix(mut s, move a, keep, job.glide)?
     if !keep { s.status = "Playback ready · ${s.sections[s.section].name}" }
+}
+
+priv fn finish_seek(mut s: Desk, move job: Remix, move q: SeekPass, done: bool) {
+    if !done {
+        // Bound transport IPC even when a whole performance is resident.
+        if q.sent != 0 && q.skip + q.sent < seek_frontier(q) { job.ready = std.perf.now_ns() + 1_000_000 }
+        job.seek = .Some(move q)
+        s.remix = .Some(move job)
+    } else if job.replace { s.remix = .Some(Remix { glide: job.glide, ready: 0 }) }
+    else if q.mix == s.recorder.mix { s.replay = .Some(move q) }
 }
 
 priv fn mix_changed(mut s: Desk, glide: bool) needs { patch.Jit, host.Worker, output.Linux } fails { Error } {

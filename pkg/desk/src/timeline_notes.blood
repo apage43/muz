@@ -37,6 +37,15 @@ priv fn tl_notes_input(s: Studio, c: Camera, track: u64, window: TimelineRange, 
     }
 }
 
+// One projection owns the performed notes, contours and automation. Its
+// immutable geometry changes on paging, zoom, resize or selection, not as
+// the transport moves. Keep the cursor and input outside the memo.
+priv fn tl_plot_stamp(t: Timeline, c: Camera, track: u64, w: f32, h: f32) -> u64 {
+    let source = ui.Stamp.stamp((t.projection, track, c.left, c.span))
+    let selected = if c.track == track { c.event } else { std.u64.MAX }
+    ui.Stamp.stamp((source, w, h, selected))
+}
+
 priv fn tl_notes(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, height: f32,
         marks: [TimelineLine], quiet: bool, window: TimelineRange) {
     let lane = s.live.tracks[track]
@@ -55,16 +64,20 @@ priv fn tl_notes(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, 
     let h = if annotated { lyrics - 18.0 } else { lyrics }
     let m = tl_ink(w, h, lane.low_pitch, lane.high_pitch, family(track), quiet)
     v.stack("notes", ui.Box { w: .Fixed(w), h: .Fixed(height), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        v.canvas_static("grid", ui.Size { w, h: height }) { mut g =>
-            tl_lines(mut g, marks, height)
-            if lane.percussion {
-                for band in 0..3u64 {
-                    let y = tl_drum_y(h, band)
-                    line(mut g, 0.0, y, w, y, 1.0, EDGE)
+        let stamp = ui.Stamp.stamp((tl_plot_stamp(s.timeline, c, track, w, h), height, quiet))
+        if v.begin_memo("score", stamp) is .Some(group) {
+            v.canvas_static("grid", ui.Size { w, h: height }) { mut g =>
+                tl_lines(mut g, marks, height)
+                if lane.percussion {
+                    for band in 0..3u64 {
+                        let y = tl_drum_y(h, band)
+                        line(mut g, 0.0, y, w, y, 1.0, EDGE)
+                    }
                 }
             }
+            tl_paint_ink(mut v, lane, m, c, track, window)
+            v.end_memo(move group)
         }
-        tl_paint_ink(mut v, lane, m, c, track, window)
         if annotated { tl_annotations(mut v, s, c, track, window, w, h) }
         if rows > 0 { tl_lyrics(mut v, s, c, track, window, w, lyrics, rows) }
         v.canvas_static("cursor", ui.Size { w, h: height }) { mut g => tl_head(mut g, s, c, w, height) }
