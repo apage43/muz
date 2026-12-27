@@ -53,11 +53,15 @@ priv fn tl_lines(mut g: ui.canvas.Ctx, marks: [TimelineLine], h: f32) {
     }
 }
 
+priv fn tl_position(s: Studio, c: Camera, w: f32) -> Option<f32> {
+    let frame = s.live.frame
+    if frame < c.left || frame > c.left + c.span { return .None }
+    if frame == c.left + c.span && frame != tl_total(s) { return .None }
+    .Some(std.f32.min(frame_x(c, w, frame), w - 1.0))
+}
+
 priv fn tl_head(mut g: ui.canvas.Ctx, s: Studio, c: Camera, w: f32, h: f32) {
-    if s.live.frame >= c.left && s.live.frame < c.left + c.span {
-        let x = frame_x(c, w, s.live.frame)
-        line(mut g, x, 0.0, x, h, 1.6, PLAYHEAD)
-    }
+    if tl_position(s, c, w) is .Some(x) { line(mut g, x, 0.0, x, h, 1.6, PLAYHEAD) }
 }
 
 // A real text node on the same logical frame coordinate as the canvas. Its
@@ -310,8 +314,7 @@ priv fn tl_ruler(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32, marks: [Time
                     if span.start >= c.left { line(mut g, a + 2.0, 39.0, a + 2.0, 49.0, 4.0, color) }
                     if span.end <= c.left + c.span { line(mut g, b - 2.0, 39.0, b - 2.0, 49.0, 4.0, color) }
                 }
-                if s.live.frame >= c.left && s.live.frame < c.left + c.span {
-                    let x = frame_x(c, w, s.live.frame)
+                if tl_position(s, c, w) is .Some(x) {
                     line(mut g, x, 21.0, x, TL_SCALE, 1.6, PLAYHEAD)
                 }
             }

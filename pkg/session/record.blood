@@ -119,7 +119,9 @@ priv fn take_span(row: Recording) -> TakeSpan {
     if row.looped { TakeSpan { first: row.first, end: row.first + row.frames } } else { TakeSpan {} }
 }
 
-priv fn take_loop(s: Desk) -> TakeSpan { TakeSpan { first: s.loop_start, end: s.loop_end } }
+priv fn take_loop(s: Desk) -> TakeSpan {
+    if s.playback == .Loop { TakeSpan { first: s.loop_start, end: s.loop_end } } else { TakeSpan {} }
+}
 
 priv fn take_match(r: Recorder, span: TakeSpan) -> Option<u64> {
     r.history.find_index({ row => !row.stale && row.mix == r.mix && row.first == span.first &&
@@ -193,7 +195,7 @@ pub fn record_command(mut s: Desk, move cmd: RecordCommand)
             take_queue(mut s, TakeRequest { span: TakeSpan {} })?
         }
         .Loop => {
-            if s.loop_end <= s.loop_start { fail conflict("Select a nonempty loop to record") }
+            if s.playback != .Loop { fail conflict("Select a nonempty loop to record") }
             let span = take_loop(s)
             s.recorder.mode = .Bounce
             take_queue(mut s, TakeRequest { span })?

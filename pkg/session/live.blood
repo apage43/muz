@@ -36,7 +36,7 @@ priv fn submitted(mut s: Desk, label: str) {
 }
 
 priv fn confirm_output(mut s: Desk, now: output.Status) {
-    if now.failed || now.stale || now.pending || now.blending || !now.playing || !s.requested { return }
+    if now.failed || now.stale || now.pending || now.blending || !(now.playing || now.finished) || !s.requested { return }
     if s.reconciling {
         s.reconciling = false
         let silent = s.sink == "null" || s.sink == "alsa:null"
@@ -46,6 +46,7 @@ priv fn confirm_output(mut s: Desk, now: output.Status) {
     if s.review.active || s.comparing || !s.history_playing.is_empty() { return }
     s.consumed_frame = s.origin + now.frame
     s.confirmed_start = s.loop_start; s.confirmed_end = s.loop_end
+    s.confirmed_playback = s.playback
     s.confirmed_revision = s.revision.clone()
 }
 
@@ -77,7 +78,8 @@ priv fn restart(mut s: Desk) needs { std.sys.Fs, std.sys.Env, std.sys.Process, j
     s.recorder.active = ""; s.recorder.mode = .Live
     if s.confirmed_revision == s.revision && s.confirmed_end > s.confirmed_start {
         s.loop_start = s.confirmed_start; s.loop_end = s.confirmed_end
-        s.frame = std.num.clamp(s.consumed_frame, s.loop_start, s.loop_end - 1)
+        s.playback = s.confirmed_playback
+        s.frame = std.num.clamp(s.consumed_frame, s.loop_start, s.loop_end)
         for i in 0..s.sections.len() { if s.sections[i].start <= s.frame { s.section = i } }
     }
     // Mixer edits are absolute; their current values are the single source

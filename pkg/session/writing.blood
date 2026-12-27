@@ -86,8 +86,11 @@ priv fn activate(mut s: Desk, move next: Desk, compatible: bool, published: str)
         }
     }
     next.section = std.num.min(s.section, next.sections.len() - 1)
-    next.loop_start = translate(s.clock, next.clock, s.loop_start)
-    next.loop_end = translate(s.clock, next.clock, s.loop_end)
+    next.playback = s.playback
+    if s.playback == .Loop {
+        next.loop_start = translate(s.clock, next.clock, s.loop_start)
+        next.loop_end = translate(s.clock, next.clock, s.loop_end)
+    }
     if next.loop_end <= next.loop_start {
         if published.is_empty() { fail conflict("The new clock cannot represent the current loop") }
         stop(mut s)
@@ -112,7 +115,8 @@ priv fn activate(mut s: Desk, move next: Desk, compatible: bool, published: str)
         } }
         if s.requested { refresh(mut s) }
     }
-    next.frame = std.num.clamp(translate(s.clock, next.clock, s.frame), next.loop_start, next.loop_end - 1)
+    next.frame = if s.frame == s.loop_end && s.playback == .Once { next.loop_end }
+        else { std.num.clamp(translate(s.clock, next.clock, s.frame), next.loop_start, next.loop_end - 1) }
     cancel_remix(mut s)
     record_close(mut s)
     next.player = std.mem.replace(mut s.player, output.idle())
@@ -123,6 +127,7 @@ priv fn activate(mut s: Desk, move next: Desk, compatible: bool, published: str)
     next.consumed_revision = std.mem.take(mut s.consumed_revision)
     next.consumed_frame = s.consumed_frame
     next.confirmed_start = s.confirmed_start; next.confirmed_end = s.confirmed_end
+    next.confirmed_playback = s.confirmed_playback
     next.confirmed_revision = std.mem.take(mut s.confirmed_revision)
     next.telemetry = s.telemetry
     if s.worker_failed { next.status.push(" · playback unavailable · R to restart") }
@@ -134,7 +139,7 @@ priv fn activate(mut s: Desk, move next: Desk, compatible: bool, published: str)
     // failure. Never tell a caller to restore the old graph or retry a save.
     if s.requested && audio.take() is .Some(a) {
         let installed = s.status.clone()
-        try { submit(mut s, a, false, false, same_length, false)? } catch { e => {
+        try { submit(mut s, a, .Live, same_length, false)? } catch { e => {
             stop(mut s)
             s.worker_failed = true
             s.status = "$installed · playback stopped: ${e.message}"

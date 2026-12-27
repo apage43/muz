@@ -58,6 +58,7 @@ test "a completed bounce cannot be installed after its live mix changes" {
         let s = untitled(path, "form a:1\ntrack lead = note(C4) -> synth.studio() -> master\n")?
         defer record_close(mut s)
         s.loop_start = 17; s.loop_end = 1403
+        s.playback = .Loop
         record_command(mut s, .Loop)?
         while s.recorder.busy && s.recorder.progress < 0.9 { record_pump(mut s)? }
         assert s.recorder.busy && s.recorder.history.is_empty()

@@ -292,6 +292,11 @@ priv fn view_keys(mut v: ui.View<Msg>, mods: ui.Mods) {
     v.key(.Char('9'), mods, .View(.Health))
 }
 
+priv fn section_step(live: session.Desk, delta: i64) -> Msg {
+    let i = offset(live.section, delta, live.sections.len())
+    if live.playback == .Loop { .Act(.Loop(i)) } else { .Timeline(.Seek(live.sections[i].start)) }
+}
+
 priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     let m = ui.Mods {}
     let ctrl = ui.Mods { cmd: true }
@@ -343,8 +348,8 @@ priv fn studio_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     if s.page == .Record { bounce_keys(mut v, s); return }
     if s.page != .Source && !live.devices.is_empty() { v.key(.Char('p'), m, .View(.Patch)) }
     if live.worker_failed { v.key(.Char('r'), m, .Act(.Restart)) }
-    v.key(.Char('['), m, .Act(.Loop(offset(live.section, -1, live.sections.len()))))
-    v.key(.Char(']'), m, .Act(.Loop(offset(live.section, 1, live.sections.len()))))
+    v.key(.Char('['), m, section_step(live, -1))
+    v.key(.Char(']'), m, section_step(live, 1))
     if s.page == .Source { return }
     v.key(.Up, m, .Act(.Select(offset(live.selected, -1, live.tracks.len()))))
     v.key(.Down, m, .Act(.Select(offset(live.selected, 1, live.tracks.len()))))

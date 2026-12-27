@@ -16,6 +16,7 @@ test "a deep Desk seek starts four seconds behind the cursor, not behind its con
         let .Some(e) = q.engine else { assert false; return }
         assert e.first == cue && e.at > cue - 4 * RATE && e.at <= cue - 4 * RATE + 128 * 256
         assert s.frame == cue && s.loop_start == 0 && s.loop_end == 128 * RATE
+        assert s.playback == .Once && q.total == s.loop_end - cue && q.repeat.is_none()
         assert !s.active && s.cached_loop.is_none()
         act(mut s, .Play)
         seek_mode(mut s)
@@ -32,6 +33,7 @@ test "a seek one frame before wrap primes both sides and repeats from the loop h
         let tmp = std.r#test.TempDir.with_prefix("bmz-seam")?
         defer tmp.close_quiet()
         let s = untitled(tmp.join("seam.mz")?, "piece seam\nform a:1\ntrack lead = note(C4) -> synth.studio() -> master\n")?
+        s.playback = .Loop
         s.loop_start = 317; s.loop_end = 2413; s.frame = 2412
         let q = begin_seek(mut s)?
         defer close_seek(mut q)
@@ -43,6 +45,30 @@ test "a seek one frame before wrap primes both sides and repeats from the loop h
         for i in 0..2 { assert q.pcm[i] == looped.pcm[4190 + i] }
         for i in 0..4192 { assert q.pcm[i + 2] == looped.pcm[i] }
         assert q.engine.is_none() && s.cached_loop.is_none()
+    }
+}
+
+test "a one-section score only repeats by choice; releasing it preserves the cue and replay starts at zero" {
+    provide { std.sys.Host, patch.Jit, host.Worker, waves.Codec, journal.Os, relay.Os, output.Linux } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-once")?
+        defer tmp.close_quiet()
+        let s = untitled(tmp.join("one.mz")?, "piece one\nform solo:1\ntrack lead = note(C4) -> synth.studio() -> master\n")?
+        defer stop(mut s)
+        s.silent = .Some(true)
+        let end = s.loop_end
+        assert s.playback == .Once && take_loop(s).end == 0
+        decide(mut s, .Loop(0))?
+        assert s.playback == .Loop && take_loop(s).end == end
+        decide(mut s, .Seek(end - 1))?
+        assert s.playback == .Loop
+        decide(mut s, .Unloop)?
+        assert s.frame == end - 1 && s.playback == .Once
+        let q = begin_seek(mut s)?
+        assert q.total == 1 && q.repeat.is_none()
+        close_seek(mut q)
+        s.frame = end
+        decide(mut s, .Play)?
+        assert s.frame == 0 && s.playback == .Once && updating(s)
     }
 }
 

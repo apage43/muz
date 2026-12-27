@@ -126,6 +126,7 @@ priv fn output_state(live: session.Desk, updating: bool, preparing: bool, wide: 
     else if live.telemetry.stale { "No receipt" }
     else if live.reconciling || live.telemetry.pending || live.telemetry.blending { "Updating" }
     else if live.playing && !live.consumed_mix.is_empty() { mix_abbrev(live.consumed_mix, if wide { 28u64 } else { 17u64 }) }
+    else if live.frame == live.loop_end && live.loop_end != 0 && !live.requested { "Finished" }
     else if !live.history_playing.is_empty() { "Take ${short_id(live.history_playing)}" }
     else if preparing { "Preparing ${session.mix_percent(live)}%" }
     else if updating { "Updating mix" } else if live.preview { "Audition" }
@@ -145,7 +146,7 @@ priv fn peak_segments(mut g: ui.canvas.Ctx, y: f32, peak: f32) {
 
 priv fn transport(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math } {
     let live = s.live
-    let tick = conductor.frame_tick(live.clock, live.frame, 48000)
+    let tick = std.num.min(conductor.frame_tick(live.clock, live.frame, 48000), live.clock.end - 1)
     let bar = conductor.bar(live.clock, "", tick)
     let beat = 1 + (tick - bar.start) / (4 * roll.PPQ / bar.den)
     let tempo = conductor.bpm(live.clock, tick).round().to_u64()
@@ -161,7 +162,7 @@ priv fn transport(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math }
         v.row("loop", ui.Box { w: .Fixed(54.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: toggle }) { mut v =>
             v.on_click(.Timeline(.ToggleLoop))
             v.on_key(.Enter, ui.Mods {}, .Timeline(.ToggleLoop))
-            v.describe(if looped { ui.SELECTED } else { ui.SELECTABLE }, "Loop · B")
+            v.describe(if looped { ui.SELECTED } else { ui.SELECTABLE }, if looped { "Stop looping · B" } else { "Loop this section · B" })
             v.text_box("label", "Loop", .Hug, .Hug, v.style(ui.Style {
                 font: ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM }, color: .Some(rgb(if looped { 0xc2e5ff } else { INK }))
             }))

@@ -5,12 +5,10 @@ namespace session
 priv fn play_comparison(mut s: Desk, move pair: Pair, generation: u64)
         needs { output.Linux, patch.Jit, host.Worker } fails { Error } {
     let next_trial = !s.comparing || !s.trial
-    if next_trial { submit(mut s, pair.staged, true, false, true, false)? }
-    else { submit(mut s, pair.saved, false, false, true, false)? }
+    if next_trial { submit(mut s, pair.staged, .StagedB, true, false)? }
+    else { submit(mut s, pair.saved, .SavedA, true, false)? }
     s.meters.clear()
     s.comparison = .Some(move pair)
-    s.comparing = true
-    s.submitted_mix = if next_trial { "${s.sequence} · Staged B" } else { "${s.sequence} · Saved A" }
     s.review_generation = generation
     s.status = if next_trial { "B · staged · RMS matched" } else { "A · saved · RMS matched" }
 }

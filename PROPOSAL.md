@@ -79,7 +79,9 @@ In **2 Source**, choose Piece or Modules. The file panel names the selected devi
 
 **Esc** leaves the inspector. **1** opens Arrange, **T** traces a note and **[** and **]** switch occurrences. In **3 Mix**, select a strip with **Up/Down**. On this piece, start on Reed and move down twice to Air. **K** opens its chain, **P** inspects the selected device and **T** opens its source. **X** returns to strips, **G** follows routing, **I** lists routes and **D** ranks devices by cost. **F** freezes or unfreezes the cut; **Shift+F** refreshes it. The cut’s gain, pan, mute and solo stay live. Unfreeze to edit captured inputs.
 
-Drag the **BMZ title or blank space beside it** to move the window. Desk opens at the beginning with the whole piece selected. **Home** or the start button returns there. When there’s a long lead-in, use **First note** to skip it. In **Arrange**, click a section to seek, double-click or **Shift-click** to loop that occurrence, or drag the ruler to loop a range. **B** toggles looping. The map shows the whole piece even while zoomed: blue brackets mark the visible range, mint shows the loop, and the amber line follows playback.
+Drag the **BMZ title or blank space beside it** to move the window. Desk opens at the beginning with Loop off. **Play** or **Space** plays once to the end; press it again there to replay. **Home** or the start button returns to the beginning. **First note** skips a long lead-in.
+
+In **Arrange**, click a section to seek to it. **Loop** or **B** repeats the current section; turn it off to continue from the playhead to the end. Double-click or **Shift-click** a section to loop it directly, or drag the ruler to loop a range. The map shows the whole piece even while zoomed: blue brackets mark the visible range, mint shows the loop, and the amber line follows playback.
 
 Pitch rises up the lane. Curved notes show bends, slides and vibrato; thickness and brightness follow expression. **D** opens Curves. Click a lane label or press **E** to cycle the selected track through velocity, automation, MIDI controllers and note expression. **Shift+E** cycles bus automation. **5 Sketch** keeps the performed shapes visible while you select, move and resize notes.
 
@@ -295,6 +297,8 @@ A migration report reconciles every input as preserved, converted, regenerated, 
 ## 6. Build order and release gates
 
 **Each gate ends in a user journey.** Numbers indicate acceptance order, not a calendar estimate. The [matrix](SURFACE.md) defines the surface each gate must close. Start expensive investigations at G0; once the shared contracts work, language, audio, studio and host integration can proceed in parallel. One owner per shared schema and one integrated demonstration per gate.
+
+**Desk design review stays part of each change.** For an affected screen, compare native before/after frames at 800×560 and a normal desktop size on the same piece. Complete the musician’s task with pointer and keyboard. Have one independent reviewer check what is audible, what is selected, where the next action takes you and what disappears at the smaller size. Fix misleading state, lost information and blocked interactions before the milestone; keep cosmetic refinements separate.
 
 | Gate | Deliverable and exit condition |
 | --- | --- |

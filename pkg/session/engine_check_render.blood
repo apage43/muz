@@ -45,7 +45,7 @@ priv fn engine_packets(mut player: output.Player, mut r: EngineReport, pcm: [f32
     let at = 0u64
     while at < pcm.len() {
         engine_credit(mut player, mut r)?
-        let sent = output.play(mut player, pcm[at..at + 2 * ENGINE_PACKET], 0, true)
+        let sent = output.play(mut player, pcm[at..at + 2 * ENGINE_PACKET], 0, true, .Loop)
         engine_send(mut player, sent)?
         r.paced_frames += ENGINE_PACKET
         at += 2 * ENGINE_PACKET

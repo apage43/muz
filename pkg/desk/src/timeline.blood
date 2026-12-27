@@ -98,7 +98,7 @@ priv fn tl_current(s: Studio) -> Camera {
     c
 }
 
-priv fn tl_looped(s: Studio) -> bool { s.live.loop_start > 0 || s.live.loop_end < tl_total(s) }
+priv fn tl_looped(s: Studio) -> bool { s.live.playback == .Loop }
 
 priv fn tl_loop(s: Studio) -> TimelineRange {
     if s.timeline.drag is .Some(d) && d.moved { return tl_range(d.anchor, d.focus) }
@@ -144,9 +144,12 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
             if span.start < span.end { timeline_loop(mut s, span.start, span.end) }
         }
         .ToggleLoop => {
-            if tl_looped(s) { let end = tl_total(s); timeline_loop(mut s, 0, end) }
+            if tl_looped(s) {
+                session.act(mut s.live, .Unloop)
+                seek_selection(mut s)
+            }
             else {
-                let span = tl_cell(s.live.clock, s.live.frame, s.timeline.unit)
+                let span = tl_cell(s.live.clock, s.live.frame, .Section)
                 timeline_loop(mut s, span.start, span.end)
             }
         }

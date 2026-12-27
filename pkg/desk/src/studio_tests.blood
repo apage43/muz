@@ -35,8 +35,17 @@ test "trace and inspect the second occurrence without changing source, transport
         let .Some(home) = scene.rect_of(desk_id.child("transport").child("start")) else { assert false; return }
         assert title.w >= 100.0 && title.x + title.w <= tab.x && title.y + title.h <= home.y
         assert s.live.frame == 0 && s.live.section == 0 && !tl_looped(s) && !s.live.requested
+        key_in(mut scene, mut s, .Char('b'))
+        assert tl_looped(s) && s.live.loop_end == s.live.sections[0].end
+        key_in(mut scene, mut s, .Char('b'))
+        assert !tl_looped(s) && s.live.loop_end == tl_total(s)
         key_in(mut scene, mut s, .Char(']'))
-        assert s.live.frame == s.live.sections[1].start && s.live.loop_end == s.live.sections[1].end
+        assert s.live.frame == s.live.sections[1].start && !tl_looped(s)
+        key_in(mut scene, mut s, .Char('b'))
+        key_in(mut scene, mut s, .Char('['))
+        assert s.live.frame == 0 && tl_looped(s) && s.live.loop_end == s.live.sections[0].end
+        key_in(mut scene, mut s, .Char(']'))
+        assert tl_looped(s) && s.live.loop_start == s.live.sections[1].start
         scene.input_with(mut s, .Down { x: home.x + 8.0, y: home.y + 8.0 }, studio_draw, enqueue)
         scene.input_with(mut s, .Up { x: home.x + 8.0, y: home.y + 8.0 }, studio_draw, enqueue)
         dispatch(mut s)
@@ -124,7 +133,7 @@ track two = line -> solo(amount = 60%) -> master @ -6dB
         assert s.live.playable
         let scene = ui.Scene.open<Msg>(512, 1024.0, 700.0)
         draw_fake(mut scene, s)
-        let sequence: [ui.KeyIn; 6] = [.Char(']'), .Char('3'), .Char('='), .Char('s'), .Enter, .Char('3')]
+        let sequence: [ui.KeyIn; 7] = [.Char(']'), .Char('b'), .Char('3'), .Char('='), .Char('s'), .Enter, .Char('3')]
         for key in sequence { key_in(mut scene, mut s, key) }
         assert s.page == .Mix && s.live.staged
         let event = s.event
@@ -209,6 +218,10 @@ track early = quick -> synth.studio() -> master
         scene.input_with(mut s, .Up { x, y }, studio_draw, enqueue)
         dispatch(mut s)
         assert s.live.frame == 120000 && s.live.section == 1 && !tl_looped(s)
+        key_in(mut scene, mut s, .Char('b'))
+        assert tl_looped(s) && s.live.frame == s.live.sections[1].start
+        key_in(mut scene, mut s, .Char('b'))
+        assert !tl_looped(s) && s.live.frame == s.live.sections[1].start
         assert !s.live.requested && s.client.edit == 0 && s.client.transport == 0
     }
 }

@@ -32,24 +32,25 @@ priv fn seek_load(s: Desk, cue: u64, total: u64) -> Vec<u64> {
     let count = (total + page - 1) / page
     let starts = Vec.filled<u64>(count, 0)
     let ends = Vec.filled<u64>(count + 1, 0)
-    let intro = total - (s.loop_end - s.loop_start)
+    let start = if s.playback == .Loop { s.loop_start } else { cue }
+    let intro = total - (s.loop_end - start)
     for t in s.tracks {
         let lo = 0u64
         let hi = t.events.len()
         while lo < hi {
             let mid = (lo + hi) / 2
-            if t.events[mid].through <= s.loop_start { lo = mid + 1 } else { hi = mid }
+            if t.events[mid].through <= start { lo = mid + 1 } else { hi = mid }
         }
         for event in t.events[lo..] {
             if event.start >= s.loop_end { break }
-            if event.end <= s.loop_start { continue }
+            if event.end <= start { continue }
             let stop = std.num.min(event.end, s.loop_end)
             if intro != 0 && stop > cue {
                 starts[event.start.saturating_sub(cue) / page] += 1
                 ends[(stop - cue + page - 1) / page] += 1
             }
-            starts[(intro + event.start.saturating_sub(s.loop_start)) / page] += 1
-            ends[(intro + stop - s.loop_start + page - 1) / page] += 1
+            starts[(intro + event.start.saturating_sub(start)) / page] += 1
+            ends[(intro + stop - start + page - 1) / page] += 1
         }
     }
     let voices = std.num.max(1u64, s.tracks.len())
@@ -68,8 +69,8 @@ priv fn begin_seek(mut s: Desk) -> SeekPass needs { patch.Jit, host.Worker } fai
     }
     let cue = if s.frame >= s.loop_start && s.frame < s.loop_end { s.frame } else { s.loop_start }
     let opts = listen_options(s)
-    let repeat: Option<sound.Options> = if cue == s.loop_start { .None } else { .Some(opts.clone()) }
-    let total = length + (if cue == s.loop_start { 0u64 } else { s.loop_end - cue })
+    let repeat: Option<sound.Options> = if s.playback == .Loop && cue != s.loop_start { .Some(opts.clone()) } else { .None }
+    let total = s.loop_end - cue + (if repeat.is_some() { length } else { 0u64 })
     let size = 2 * (output.PAGE_FRAMES + opts.block)
     opts.first = cue
     let start = std.perf.now_ns()
@@ -171,7 +172,7 @@ priv fn send_seek(mut s: Desk, cue: u64, at: u64, pcm: [f32], mut probe: SeekPro
     if at == 0 {
         let .Some(silent) = s.silent else { fail conflict("No output configured · check BMZ_OUTPUT") }
         review_leave(mut s)
-        if !output.seek(mut s.player, pcm, cue - s.loop_start, s.loop_end - s.loop_start, silent) {
+        if !output.seek(mut s.player, pcm, cue - s.loop_start, s.loop_end - s.loop_start, silent, s.playback) {
             refresh(mut s)
             fail conflict(s.status)
         }
@@ -180,8 +181,10 @@ priv fn send_seek(mut s: Desk, cue: u64, at: u64, pcm: [f32], mut probe: SeekPro
         s.history_playing = ""
         s.requested = true; s.active = true; s.playing = false; s.pending_pause = false
         s.trial = false; s.preview = adjusted(s); s.comparing = false
-        submitted(mut s, if s.preview { "Live mix · chase" } else { "Live · chase" })
-        s.status = "Live seek · four-second pre-roll · ${s.sections[s.section].name}"
+        let chased = cue > 4 * RATE
+        submitted(mut s, if s.preview { "Live mix" } else if chased { "Live · chase" } else { "Live" })
+        let action = if s.playback == .Loop { "Looping" } else { "Playing once" }
+        s.status = if chased { "$action · four-second pre-roll · Space to pause" } else { "$action · Space to pause" }
     } else if !output.feed(mut s.player, pcm, at) {
         refresh(mut s)
         fail conflict(s.status)
@@ -206,7 +209,7 @@ priv fn pump_seek(mut s: Desk, mut q: SeekPass, mut probe: SeekProbe) -> bool
         let replay = q.planned.saturating_sub(q.work + (q.total - buffered - partial))
         let setup = if q.repeat.is_some() { q.setup_ns } else { 0u64 }
         let budget = SeekBudget { buffered, total: q.total, work: q.work, elapsed_ns: now - q.began,
-            partial, replay, setup_ns: setup, intro: q.total - (s.loop_end - s.loop_start) }
+            partial, replay, setup_ns: setup, intro: q.total.saturating_sub(s.loop_end - s.loop_start) }
         let required = seek_required(budget, q.load)
         let ready = (buffered + output.PAGE_FRAMES - 1) / output.PAGE_FRAMES
         if ready < required {

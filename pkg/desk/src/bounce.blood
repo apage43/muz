@@ -35,7 +35,7 @@ priv fn bounce_keys(mut v: ui.View<Msg>, s: Studio) {
         v.key(.Char('l'), m, .Record(.Mode(.Live)))
         v.key(.Char('b'), m, .Record(.Mode(.Bounce)))
         v.key(.Char('w'), m, .Record(.Whole))
-        if s.live.loop_end > s.live.loop_start { v.key(.Char('j'), m, .Record(.Loop)) }
+        if tl_looped(s) { v.key(.Char('j'), m, .Record(.Loop)) }
         if r.retry { v.key(.Char('t'), m, .Record(.Retry)) }
         if r.stale { v.key(.Char('u'), m, .Record(.Update)) }
         else if r.dropout { v.key(.Char('d'), m, .Record(.Dismiss)) }
@@ -75,7 +75,7 @@ priv fn bounce_tools(mut v: ui.View<Msg>, live: session.Desk, width: f32) {
             v.spacer("divider", .Fixed(12.0), .Fixed(1.0))
             if width >= 900.0 { caption(mut v, "render", "RECORD") }
             tl_button(mut v, "whole", "W  Whole piece", 118.0, 28.0, false, .Record(.Whole))
-            if live.loop_end > live.loop_start {
+            if live.playback == .Loop {
                 tl_button(mut v, "loop", "J  Current loop", 118.0, 28.0, false, .Record(.Loop))
             }
         }
@@ -182,7 +182,7 @@ priv fn bounce_time(frame: u64) -> str {
 priv fn bounce_source(mut v: ui.View<Msg>, s: Studio, width: f32) {
     let live = s.live
     let total = tl_total(s)
-    let looped = live.loop_end > live.loop_start
+    let looped = live.playback == .Loop
     v.col("source", ui.Box { w: .Fixed(width), gap: 9.0 }) { mut v =>
         caption(mut v, "scope", "CURRENT MIX    /    ${short_id(live.revision)}")
         text_block(mut v, "piece", live.piece, 18.0, INK, ui.FACE_SEMIBOLD)
@@ -237,7 +237,7 @@ priv fn bounce(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
                 label(mut v, "title", if r.busy { "Preparing recording" } else { "No recordings yet" }, 17.0, INK, ui.FACE_SEMIBOLD)
                 v.describe_heading()
                 let hint = if r.busy { "Completed takes appear here with their receipts." }
-                    else if s.live.loop_end > s.live.loop_start { "Choose Whole piece or Current loop above to record the mix." }
+                    else if tl_looped(s) { "Choose Whole piece or Current loop above to record the mix." }
                     else { "Choose Whole piece above to record the mix, or set a loop in Arrange." }
                 text_block(mut v, "start", hint, 13.5, DIM, ui.FACE_REGULAR)
             }

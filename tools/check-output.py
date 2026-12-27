@@ -11,11 +11,12 @@ import sys
 import tempfile
 import time
 
-WIRE = 0x424D5A0000000007
+WIRE = 0x424D5A0000000008
 COMMAND = struct.Struct('<18Q')
 STATUS = struct.Struct('<24Q')
 AUDIBLE, SILENT, KEYS_AUDIBLE, PAUSE, KEY, KEY_PCM, INPUT, CHANGE = 0, 1, 3, 6, 7, 9, 10, 11
 KEYS_SILENT, SEEK, MORE = 4, 12, 13
+PLAY_ONCE, SEEK_ONCE = 14, 15
 ALSA_NULL, LOOPBACK = 3, 4
 PCM = struct.pack('<ff', .5, -.25) * 8192
 
@@ -118,6 +119,29 @@ def check(exe, config):
             assert r[23] == (r[6] if r[6] < intro else intro + r[7]), r
             assert (peak(r, 9), peak(r, 10)) == ((.5, 0) if n < intro else (0, .25)), r
         w.isolated()
+
+    # Only the last frame is on the right. A wrap into either the first
+    # page or the start of a materialized take would leak left-channel PCM.
+    for quantum in (480, 512):
+        with worker(exe, config) as w:
+            w.send(1, 0, KEYS_SILENT, LOOPBACK, quantum)
+            w.until(lambda r: r[13] > 0)
+            head = struct.pack('<ff', .5, 0) * 24000
+            tail = struct.pack('<ff', 0, .25)
+            w.send(2, 1000, SEEK_ONCE, 25001, pcm=head)
+            w.send(2, 24000, MORE, pcm=tail)
+            r = w.until(lambda r: r[6] >= 24001)
+            assert r[6:9] == (24001, 25001, 0) and r[23] == 24001, r
+            if quantum == 480:
+                assert (peak(r, 9), peak(r, 10)) == (0, .25), r
+            held = w.until(lambda h: h[13] >= r[13] + 3)
+            assert held[6:11] == (24001, 25001, 0, 0, 0) and not (held[4] or held[14]), held
+            w.send(3, 24000, PLAY_ONCE, pcm=head + tail)
+            r = w.until(lambda r: r[6] >= 24002)
+            assert r[6:9] == (24002, 24001, 0), r
+            if quantum == 480:
+                assert (peak(r, 9), peak(r, 10)) == (0, .25), r
+            w.isolated()
 
     # The literal null PCM is defined in a private ALSA configuration; do not
     # consult the user's default output or let an alias resolve to hardware.

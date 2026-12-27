@@ -17,7 +17,7 @@ priv fn engine_loop(mut player: output.Player, pcm: [f32], offset: u64, mut r: E
     let before = output.poll(mut player)
     let span = EngineLoop { start: before.consumed, offset, frames: pcm.len() / 2 }
     let until = std.perf.now_ns() + ENGINE_TIMEOUT
-    let sent = output.play(mut player, pcm, offset, true)
+    let sent = output.play(mut player, pcm, offset, true, .Loop)
     engine_send(mut player, sent)?
     let peak = 0f32
     loop {

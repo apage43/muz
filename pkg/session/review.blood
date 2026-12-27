@@ -183,7 +183,7 @@ priv fn review_play(mut s: Desk, side: str) needs { output.Linux, patch.Jit, hos
     let use_b = side == "B" || (side == "X" && s.review.hidden_b)
     let pcm = if use_b { s.review.pcm_b[0..] } else { s.review.pcm_a[0..] }
     let ok = if replace { output.replace(mut s.player, pcm, false) }
-        else { output.play(mut s.player, pcm, s.review.frame, silent) }
+        else { output.play(mut s.player, pcm, s.review.frame, silent, .Loop) }
     if !ok { refresh(mut s); fail conflict(s.status) }
     s.review.side = side.clone(); s.review.active = true
     submitted(mut s, "Review · $side")

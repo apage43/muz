@@ -32,9 +32,13 @@ priv const DEVICE_CHANGE: u64 = 11
 
 // Fill at most one traversal from the mapping, then double the prefix for
 // tiny loops. In particular a one-frame loop needs only one boundary call.
-priv fn period(mut block: [f32], cursor: u64, frames: u64) -> bool needs { Worker } {
+priv fn period(mut block: [f32], cursor: u64, frames: u64, mode: Playback) -> bool needs { Worker } {
     let first = std.num.min(frames - cursor, PERIOD)
     if Worker.copy(TRANSPORT, cursor * 2, mut block[0..first * 2]) != 0 { return false }
+    if mode == .Once {
+        if first < PERIOD { std.slice.fill(mut block[first * 2..], 0f32) }
+        return true
+    }
     let second = std.num.min(cursor, PERIOD - first)
     if second > 0 && Worker.copy(TRANSPORT, 0, mut block[first * 2..(first + second) * 2]) != 0 { return false }
     let filled = (first + second) * 2
@@ -49,16 +53,27 @@ priv fn period(mut block: [f32], cursor: u64, frames: u64) -> bool needs { Worke
 @derive(Copy)
 priv struct Song {
     playing: bool = false
+    mode: Playback = .Loop
     frames: u64 = 0
     cursor: u64 = 0
     elapsed: u64 = 0
     // elapsed at installation and one-off frames before loop frame zero.
     began: u64 = 0
     intro: u64 = 0
+    // A finite seek stores just the suffix, but replacements use the
+    // original score coordinates and can replace it with a full mapping.
+    skip: u64 = 0
 }
 
 priv fn advance(mut song: Song, count: u64) {
     if !song.playing { return }
+    if song.mode == .Once {
+        let n = std.num.min(count, song.frames - song.cursor)
+        song.elapsed += n
+        song.cursor += n
+        song.playing = song.cursor < song.frames
+        return
+    }
     song.cursor = (song.cursor + count) % song.frames
     song.elapsed += count
 }
@@ -194,16 +209,19 @@ priv fn update(mut t: Timeline, mut voices: [LiveVoice], command: [u64], size: i
     if mode == PAUSE {
         if size != CONTROL || value != 0 { return false }
         t.song.playing = false
-    } else if mode == PLAY {
+    } else if mode == PLAY || mode == PLAY_ONCE {
         if size <= 0 || value >= size.to_u64() { return false }
-        t.song = Song { playing: true, frames: size.to_u64(), cursor: value, elapsed: t.song.elapsed }
-    } else if mode == SEEK {
+        t.song = Song { playing: true, frames: size.to_u64(), cursor: value, elapsed: t.song.elapsed,
+            mode: if mode == PLAY_ONCE { .Once } else { .Loop } }
+    } else if mode == SEEK || mode == SEEK_ONCE {
         if command.len() < 5 { return false }
         let frames = command[4]
+        let playback: Playback = if mode == SEEK_ONCE { .Once } else { .Loop }
         if value >= frames || frames > PAGE_FRAMES * MAX_PAGES / 2 || size <= 0 ||
-                size.to_u64() != std.num.min(PAGE_FRAMES, span(value, frames)) { return false }
-        t.song = Song { playing: true, frames, cursor: value, elapsed: t.song.elapsed, began: t.song.elapsed,
-            intro: span(value, frames) - frames }
+                size.to_u64() != std.num.min(PAGE_FRAMES, span(value, frames, playback)) { return false }
+        t.song = Song { playing: true, frames, cursor: value, elapsed: t.song.elapsed, began: t.song.elapsed, mode: playback,
+            intro: if playback == .Loop && value != 0 { frames - value } else { 0u64 },
+            skip: if playback == .Once { value } else { 0u64 } }
     } else if mode == SWAP {
         if size <= 0 || size.to_u64() != t.song.frames || value > 1 { return false }
     } else { return false }
@@ -317,10 +335,10 @@ priv fn stream() -> u64 needs { Worker } {
                 } else { blend.offset = 2 * PERIOD }
                 if command[3] != PAUSE {
                     pages.loaded = 0
-                    if command[3] != SEEK { t.song.intro = 0 }
+                    if command[3] == SWAP { t.song.intro = 0; t.song.skip = 0 }
                 }
             }
-            if command[3] == SEEK {
+            if command[3] == SEEK || command[3] == SEEK_ONCE {
                 if !install_page(mut pages, next.to_u64()) { return PROTOCOL }
             } else if next > 0 {
                 let id = if command[3] == KEY_PCM { command[2] / 128 } else { TRANSPORT }
@@ -366,8 +384,8 @@ priv fn stream() -> u64 needs { Worker } {
         let live = mix_keys(mut voices, mut block)
         let prepared_audio = mix_takes(mut voices, mut block)
         if prepared_audio < 0 { return PROTOCOL }
-        if !mark(mut t, block) { return STALLED }
         let serving = t.song.playing || live || prepared_audio > 0
+        if !mark(mut t, block) { return STALLED }
         if waiting { t.song.playing = true }
         retire_pages(mut pages, t.song)
         if silent && !loopback {

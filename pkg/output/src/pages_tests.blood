@@ -42,3 +42,30 @@ test "seeking to the loop head needs no duplicate traversal or partial first pag
     assert t.song.cursor == 3 && source_frame(t.song) == 3
     assert available(t.song, Pages { loaded: 23999 })
 }
+
+test "a finite suffix ends on consumption, not submission, and never counts padding" {
+    let t = Timeline {}
+    let voices = [LiveVoice {}; 1]
+    let block = [0f32; 960]
+    let p = Player { requested: 2, frames: 50003 }
+    assert initial(mut t, [WIRE, 1, 0, KEYS_SILENT], CONTROL)
+    assert !update(mut t, mut voices, [WIRE, 2, 50001, SEEK_ONCE, 50003], 24000)
+    assert update(mut t, mut voices, [WIRE, 2, 50001, SEEK_ONCE, 50003], 2)
+    let pages = Pages { loaded: 2 }
+    assert available(t.song, pages) && source_frame(t.song) == 0
+    assert mark(mut t, block) && !t.song.playing
+    accepted(mut t, 9979)
+    assert acknowledge(mut p, report(t)) == 0
+    assert p.state.consumed == 1 && p.state.frame == 50002 && !p.state.finished && p.state.playing
+    assert mark(mut t, block)
+    accepted(mut t, 0)
+    assert acknowledge(mut p, report(t)) == 0
+    assert p.state.consumed == 2 && p.state.frame == 50003 && p.state.meter_frame == 2
+    assert p.state.finished && !p.state.playing && !p.state.paused
+    assert update(mut t, mut voices, [WIRE, 3, 0, PLAY_ONCE], 50003)
+    p.requested = 3
+    assert mark(mut t, block)
+    accepted(mut t, 0)
+    assert acknowledge(mut p, report(t)) == 0
+    assert p.state.playing && !p.state.finished && p.state.frame == 480 && p.state.consumed == 482
+}

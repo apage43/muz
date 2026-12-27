@@ -2,14 +2,18 @@ namespace output
 
 // Unroll only the first partial traversal. Subsequent loops read a single
 // continuous performance from the loop head, never splice at the seek cue.
-priv fn span(offset: u64, frames: u64) -> u64 {
+priv fn span(offset: u64, frames: u64, mode: Playback) -> u64 {
+    if mode == .Once { return frames - offset }
     if offset == 0 { frames } else { frames + (frames - offset) }
 }
 
 priv fn source_frame(song: Song) -> u64 {
+    if song.mode == .Once { return song.cursor - song.skip }
     let elapsed = song.elapsed - song.began
     if elapsed < song.intro { elapsed } else { song.intro + song.cursor }
 }
+
+priv fn backing_frames(song: Song) -> u64 { song.intro + song.frames - song.skip }
 
 priv struct Pages {
     loaded: u64 = 0
@@ -19,7 +23,7 @@ priv struct Pages {
 }
 
 priv fn available(song: Song, pages: Pages) -> bool {
-    pages.loaded == 0 || pages.loaded == song.intro + song.frames || source_frame(song) + PERIOD <= pages.loaded
+    pages.loaded == 0 || pages.loaded == backing_frames(song) || source_frame(song) + PERIOD <= pages.loaded
 }
 
 priv fn install_page(mut pages: Pages, frames: u64) -> bool needs { Worker } {
@@ -32,7 +36,7 @@ priv fn install_page(mut pages: Pages, frames: u64) -> bool needs { Worker } {
 }
 
 priv fn accepts_page(pages: Pages, t: Timeline, command: [u64], size: i64) -> bool {
-    let end = t.song.intro + t.song.frames
+    let end = backing_frames(t.song)
     command[0] == WIRE && command[1] == t.installed && command[2] == pages.loaded &&
         t.song.playing && pages.loaded != 0 && pages.loaded < end && size > 0 &&
         size.to_u64() == std.num.min(PAGE_FRAMES, end - pages.loaded)
@@ -49,16 +53,20 @@ priv fn retire_pages(mut pages: Pages, song: Song) needs { Worker } {
         Worker.retire(TRANSPORT + pages.high)
         pages.high -= 1
     }
-    if pages.loaded != 0 && pages.retired < std.num.min(song.intro, source_frame(song)) / PAGE_FRAMES {
+    if pages.loaded == 0 { return }
+    let past = if song.mode == .Once { source_frame(song) } else { std.num.min(song.intro, source_frame(song)) }
+    if pages.retired < past / PAGE_FRAMES {
         Worker.retire(TRANSPORT + 1 + pages.retired)
         pages.retired += 1
     }
 }
 
 priv fn read_period(mut block: [f32], song: Song, pages: Pages) -> bool needs { Worker } {
-    if pages.loaded == 0 { return period(mut block, song.cursor, song.frames) }
+    // A glide may read one period beyond a short outgoing performance.
+    if !song.playing { std.slice.fill(mut block, 0f32); return true }
+    if pages.loaded == 0 { return period(mut block, song.cursor, song.frames, song.mode) }
     let at = source_frame(song)
-    let end = song.intro + song.frames
+    let end = backing_frames(song)
     let filled = 0u64
     while filled < PERIOD {
         let offset = at % PAGE_FRAMES
@@ -67,6 +75,10 @@ priv fn read_period(mut block: [f32], song: Song, pages: Pages) -> bool needs { 
         filled += n
         at += n
         if at == end {
+            if song.mode == .Once {
+                if filled < PERIOD { std.slice.fill(mut block[filled * 2..], 0f32) }
+                return true
+            }
             at = song.intro
             // A tiny loop should not need one OS call per frame.
             while filled >= song.frames && filled < PERIOD {

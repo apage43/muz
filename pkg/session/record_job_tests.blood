@@ -55,6 +55,7 @@ track one = line -> synth.studio(waveform = "sine") -> master
         let s = untitled(path, source)?
         defer record_close(mut s)
         s.loop_start = 317; s.loop_end = 2413
+        s.playback = .Loop
         record_command(mut s, .Whole)?
         record_pump(mut s)?
         assert s.recorder.busy
@@ -129,6 +130,7 @@ track voice = line -> pair(amount = 18%) -> memory() -> master @ -6dB
         let s = untitled(path, source)?
         defer record_close(mut s)
         s.loop_start = 317; s.loop_end = 2413
+        s.playback = .Loop
         let before = audition(s)?
         level(mut s, 0, -12.0)?
         assert s.preview && !s.requested
