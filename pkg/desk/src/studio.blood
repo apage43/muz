@@ -151,6 +151,7 @@ priv fn select_hit(mut s: Studio, track: u64, event: u64) needs { std.sys.Fs, st
 priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, journal.Os, output.Linux, session.Rendering, relay.Os, waves.Codec } {
     let msg = match s.pending.take() { .Some(m) => move m, .None => return }
     let page = s.page
+    let selected = s.live.selected
     if page == .Plugin && (msg is .View(_) | .Device(_) | .Browse(_) | .Expression(_) | .Reopen | .Save | .Return) {
         if !plugin_leave(mut s) { return }
     }
@@ -207,6 +208,7 @@ priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
             if (action is .Play | .Compare | .Audition(_) | .Restart) && !claim_transport(mut s) { return }
             let i = s.live.selected
             if action is .Audition(_) { approval_before(mut s, .Level(i)) }
+            if action is .Select(_) { s.timeline.browsing = false }
             session.act(mut s.live, action)
             if action is .Audition(_) { approval_touch(mut s, .Level(i)) }
             if action is .Revert { s.approval = Approval {} }
@@ -218,6 +220,7 @@ priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
                 let _ = relay.release(mut s.client, false)
             }
             if action is .Select(_) | .Loop(_) {
+                if action is .Select(_) { s.timeline.browsing = false }
                 if action is .Select(i) { select_strip(mut s, i) }
                 seek_selection(mut s)
                 if s.page == .Source { session.act(mut s.live, .Trace(s.event)) }
@@ -268,6 +271,7 @@ priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
         .Save => request_save(mut s)
         .Unstage => edit_proposal(mut s)
     }
+    if selected != s.live.selected { s.timeline.browsing = false }
     if s.page != page {
         s.health.confirm_restart = false
         if page == .Review { session.cancel_comparison(mut s.live) }
@@ -279,6 +283,7 @@ priv fn dispatch(mut s: Studio) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
         s.timeline.drag = .None
         s.timeline.menu = .Closed
         s.console.drag = .None
+        if s.page == .Mix { s.console.scroll.clear() }
         if page == .Source && s.link.take() is .Some(link) { s.reader = move link.previous }
         if (page is .Patch | .Plugin) && s.page == .Source && s.link.is_none() { s.link = s.patch_link.take() }
         if !(s.page is .Source | .Patch | .Plugin) { s.patch_link = .None }

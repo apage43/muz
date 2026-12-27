@@ -6,6 +6,8 @@ priv struct TimelineLane {
     visible_group: u64 = 0
     family: TrackFamily = .Unknown
     row: u64 = 0
+    top: f32 = 0.0
+    slot: u64 = 0
     height: f32 = 0.0
     vocal: bool = false
     control: u64 = 0
@@ -22,6 +24,11 @@ priv struct Timeline {
     details: bool = false
     first_note: u64 = std.u64.MAX
     resize_origin: f32 = 0.0
+    scroll_y: f32 = 0.0
+    thumb_grab: f32 = 0.0
+    browsing: bool = false
+    content: f32 = 0.0
+    slots: u64 = 0
     layout: TrackLayout = TrackLayout {}
     layout_owner: str = ""
     layout_path: str = ""
@@ -50,6 +57,7 @@ priv enum TimelineAction {
     ToggleLoop
     Fit
     Pan { forward: bool }
+    Scroll { y: f32, grab: f32 }
     Zoom { inward: bool, pivot: u64 }
     Follow
     Snap
@@ -160,6 +168,11 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
             }
         }
         .Fit => { s.timeline.camera = Camera { span: 0 }; s.timeline.drag = .None }
+        .Scroll { y, grab } => {
+            s.timeline.browsing = true
+            s.timeline.scroll_y = y
+            s.timeline.thumb_grab = grab
+        }
         .Pan(forward) => {
             pan(mut c, tl_total(s), forward)
             s.timeline.follow = false
@@ -184,6 +197,7 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
         }
         .FoldAll(expand) => {
             for i in 0..s.timeline.groups.len() { tl_fold(mut s.timeline, i, !expand) }
+            s.timeline.browsing = false
             tl_reorder(mut s.timeline)
             tl_save_layout(mut s)
         }
@@ -196,7 +210,10 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
             s.timeline.aux_index = offset(s.timeline.aux_index, 1, s.timeline.auxiliary.len())
         }
         .ResizeStart(height) => s.timeline.resize_origin = height
-        .Resize { track, height } => s.timeline.lanes[track].height = std.f32.clamp(height, 56.0, 400.0)
+        .Resize { track, height } => {
+            s.timeline.lanes[track].height = std.f32.clamp(height, 56.0, 400.0)
+            tl_measure_rows(mut s.timeline)
+        }
         .Trace { track, event } => {
             if track != s.live.selected { session.act(mut s.live, .Select(track)) }
             if track == s.live.selected {

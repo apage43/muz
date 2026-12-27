@@ -26,6 +26,7 @@ priv fn tl_reorder(mut t: Timeline) {
     for i in 0..t.groups.len() {
         if t.groups[i].parent == std.u64.MAX { tl_visit(mut t, i) }
     }
+    tl_measure_rows(mut t)
 }
 
 priv const TL_FOLDER: f32 = 30.0
@@ -45,6 +46,26 @@ priv fn tl_track(t: Timeline, selected: u64, row: u64) -> u64 {
 }
 
 priv const TL_CURVE: f32 = 34.0
+priv const TL_RAIL: f32 = 14.0
+
+// The order is immutable between grouping and resize edits. Index the
+// minimum row tops once; Curves adds the same height to every visible row.
+priv fn tl_measure_rows(mut t: Timeline) {
+    let top = 0.0f32
+    let slot = 0u64
+    let previous = std.u64.MAX
+    for k in 0..t.order.len() {
+        let i = t.order[k]
+        if tl_header_space(t, i, previous) > 0.0 { top += TL_FOLDER; slot += 1 }
+        t.lanes[i].top = top
+        t.lanes[i].slot = slot
+        top += t.lanes[i].height.max(56.0)
+        slot += 1
+        previous = i
+    }
+    t.content = top
+    t.slots = slot
+}
 
 @derive(Copy)
 priv struct TimelineLayout {
@@ -52,6 +73,8 @@ priv struct TimelineLayout {
     first: u64
     last: u64
     room: f32
+    offset: f32 = 0.0
+    limit: f32 = 0.0
     base: f32 = 56.0
     extra: f32
     lyrics: f32 = 0.0
@@ -59,55 +82,57 @@ priv struct TimelineLayout {
 }
 
 priv fn tl_height(t: Timeline, layout: TimelineLayout, track: u64) -> f32 {
-    let lane = t.lanes[track]
-    let room = layout.room - tl_header_space(t, track, std.u64.MAX)
-    if lane.height > 0.0 { return std.f32.min(room, lane.height + layout.extra) }
+    let lane = t.lanes[t.order[t.lanes[track].row]]
+    if lane.height > 0.0 { return lane.height + layout.extra }
     let h = layout.base + layout.extra
     if lane.vocal { h += layout.lyrics }
     if track == layout.stretch { h += layout.remainder }
-    std.f32.min(room, h)
+    h
+}
+
+priv fn tl_top(t: Timeline, page: TimelineLayout, row: u64) -> f32 {
+    t.lanes[t.order[row]].top + page.extra * row.to_f32()
+}
+
+priv fn tl_bottom(t: Timeline, page: TimelineLayout, row: u64) -> f32 {
+    tl_top(t, page, row) + tl_height(t, page, t.order[row])
 }
 
 priv fn tl_layout(t: Timeline, selected: u64, room: f32) -> TimelineLayout {
-    let target = t.lanes[selected].row
     let extra = if t.details { TL_CURVE } else { 0.0f32 }
-    // Admit rows at their minimum before distributing spare height. A tall
-    // resized lane must not evict a neighbour that could still fit.
-    let page = TimelineLayout { stretch: selected, first: target, last: target + 1, room, extra }
-    let spare = room - tl_header_space(t, selected, std.u64.MAX) - tl_height(t, page, selected)
-    // Finish a selected folder before admitting unrelated rows. Otherwise
-    // a compact window can appear to lose members on expansion.
-    let focus = t.lanes[selected].visible_group
-    loop {
-        let before = if page.first > 0 {
-            let prev = t.order[page.first - 1]
-            tl_height(t, page, prev) + tl_header_space(t, prev, t.order[page.first])
-        } else { room + 1.0 }
-        let after = if page.last < t.order.len() {
-            let next = t.order[page.last]
-            tl_height(t, page, next) + tl_header_space(t, next, t.order[page.last - 1])
-        } else { room + 1.0 }
-        if before > spare && after > spare { break }
-        let same_before = before <= spare && t.lanes[t.order[page.first - 1]].visible_group == focus
-        let same_after = after <= spare && t.lanes[t.order[page.last]].visible_group == focus
-        if before <= spare && (after > spare || (same_before && !same_after) ||
-                (same_before == same_after && target - page.first < page.last - target)) {
-            page.first -= 1
-            spare -= before
-        } else {
-            page.last += 1
-            spare -= after
+    let count = t.order.len()
+    let page = TimelineLayout { stretch: selected, first: 0, last: count, room, extra }
+    let spare = room - t.content - extra * count.to_f32()
+    if spare < 0.0 {
+        page.limit = -spare
+        let y = t.scroll_y.clamp(0.0, page.limit)
+        // Only explicit navigation reveals selection. A wheel or thumb drag
+        // owns the viewport even while the transport follows the playhead.
+        if !t.browsing {
+            let row = t.lanes[selected].row
+            let start = tl_top(t, page, row) - tl_header_space(t, selected, std.u64.MAX)
+            y = y.max(tl_bottom(t, page, row) - room).min(start)
         }
+        page.offset = y
+        let end = count
+        while page.first < end {
+            let mid = (page.first + end) / 2
+            if tl_bottom(t, page, mid) <= y { page.first = mid + 1 } else { end = mid }
+        }
+        page.last = page.first + 1
+        while page.last < count && tl_bottom(t, page, page.last - 1) < y + room { page.last += 1 }
+        return page
     }
+    // When everything fits, retain the extra lyric space and fill the pane.
     let automatic = 0u64
     let vocals = 0u64
     for row in page.first..page.last {
-        let track = tl_track(t, selected, row)
+        let track = t.order[row]
         let lane = t.lanes[track]
         if lane.height > 0.0 { continue }
         automatic += 1
         if lane.vocal { vocals += 1 }
-        page.stretch = track
+        page.stretch = tl_track(t, selected, row)
     }
     if vocals > 0 {
         page.lyrics = std.f32.min(18.0, (spare / vocals.to_f32()).floor())
@@ -120,4 +145,22 @@ priv fn tl_layout(t: Timeline, selected: u64, room: f32) -> TimelineLayout {
         page.remainder = spare - grow * automatic.to_f32()
     }
     page
+}
+
+// A list has a slot per track and per folder heading. Declare just the
+// intersecting tracks and pin the first heading until its group scrolls out.
+priv fn tl_list(t: Timeline, page: TimelineLayout) -> ui.ListAt {
+    let track = t.order[page.first]
+    let first = t.lanes[track].slot
+    let end = t.lanes[t.order[page.last - 1]].slot + 1
+    let top = tl_top(t, page, page.first) - page.offset
+    let sticky: Option<ui.Sticky> = .None
+    if tl_has_header(t, track) {
+        let group = t.groups[t.lanes[track].visible_group]
+        let head = t.lanes[group.members[0]].row
+        let last = if group.folded { head } else { head + group.members.len() - 1 }
+        let y = (tl_bottom(t, page, last) - page.offset - TL_FOLDER).min(0.0)
+        sticky = .Some(ui.Sticky { row: t.lanes[t.order[head]].slot - 1, y })
+    }
+    ui.ListAt { first, end, anchor: first, top, sticky, count: t.slots }
 }

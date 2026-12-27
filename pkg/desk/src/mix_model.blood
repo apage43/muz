@@ -27,6 +27,8 @@ priv struct Console {
     control: u64 = 0
     edge: u64 = 0
     trail: Vec<FlowVisit> = []
+    graph_panel: Option<bool> = .None
+    scroll: Map<u64, f32> = Map.new<u64, f32>()
     drag: Option<MixDrag> = .None
     details: bool = false
 }
@@ -37,8 +39,10 @@ priv enum MixAction {
     Filter { filter: MixFilter }
     Sort
     Step { delta: i64 }
+    Browse { column: u64, at: f32 }
     Follow { strip: u64 }
     Back
+    GraphPanel { show: bool }
     Chain { strip: u64 }
     Focus { device: u64 }
     Control { index: u64 }
@@ -160,6 +164,34 @@ priv fn mix_devices(strips: [session.StripView], devices: [session.DeviceView], 
 priv fn mix_position(rows: [MixRow], index: u64) -> u64 {
     for i in 0..rows.len() { if rows[i].index == index { return i } }
     rows.len()
+}
+
+// Browsing doesn't move selection, take a transport lease, or change the
+// target of a keyboard edit. The flat banks share one key; routing columns
+// scroll independently. Fractional rows accumulate across trackpad events.
+@derive(Copy)
+priv struct MixWindow {
+    column: u64 = std.u64.MAX
+    at: f32 = 0.0
+    limit: f32 = 0.0
+    pitch: f32 = 36.0
+}
+
+priv fn mix_window(c: Console, column: u64, first: u64, count: u64, page: u64, pitch: f32) -> MixWindow {
+    let limit = count.saturating_sub(page).to_f32()
+    // A keyboard-selected partial bank stays on its page boundary: moving
+    // it left would shift the rail when a drag selects its first strip.
+    let at = if c.scroll.lookup(column) is .Some(value) { value.min(limit) } else { first.to_f32() }
+    MixWindow { column, at, limit, pitch }
+}
+
+priv fn mix_wheel(bank: MixWindow, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let .Wheel { dx, dy, precise } = e.kind else { return .Pass }
+    let distance = if dx.abs() > dy.abs() { dx } else { dy }
+    if bank.limit == 0.0 || distance == 0.0 || (distance > 0.0 && bank.at >= bank.limit) { return .Pass }
+    let delta = if precise { distance / bank.pitch } else if distance < 0.0 { -1.0f32 } else { 1.0f32 }
+    let at = (bank.at + delta).clamp(0.0, bank.limit)
+    .Send(.Console(.Browse { column: bank.column, at }))
 }
 
 // Pages, not centered windows: selecting a different visible strip during a

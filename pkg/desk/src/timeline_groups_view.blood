@@ -174,8 +174,8 @@ priv fn tl_folder(mut v: ui.View<Msg>, s: Studio, index: u64, width: f32, layout
         if count > 1 {
             let scope = if group.bus == std.u64.MAX { "tracks" } else { "bus" }
             v.canvas_static("peak", ui.Size { w: 48.0, h: 12.0 }) { mut g => tl_meter(mut g, 48.0, 6.0, peak) }
-            tl_button(mut v, "mute", "Mute $scope", 82.0, 22.0, mute, .Timeline(.Group(.Switch { group: index, solo: false })))
-            tl_button(mut v, "solo", "Solo $scope", 82.0, 22.0, solo, .Timeline(.Group(.Switch { group: index, solo: true })))
+            mix_switch(mut v, "Mute $scope", 82.0, 22.0, false, mute, .Timeline(.Group(.Switch { group: index, solo: false })))
+            mix_switch(mut v, "Solo $scope", 82.0, 22.0, true, solo, .Timeline(.Group(.Switch { group: index, solo: true })))
         }
     }
 }
@@ -219,7 +219,7 @@ priv fn tl_summary(mut v: ui.View<Msg>, s: Studio, group: TimelineGroup, c: Came
     }
 }
 
-priv fn tl_folded_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, height: f32, marks: [TimelineLine]) {
+priv fn tl_folded_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, height: f32, layout: TimelineLayout, marks: [TimelineLine]) {
     let index = s.timeline.lanes[track].visible_group
     let group = s.timeline.groups[index]
     let h = height - 1.0
@@ -258,7 +258,7 @@ priv fn tl_folded_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: 
                 if e.kind is .Down { button: .Left, .. } {
                     let k = ((e.y - 4.0).max(0.0) * group.members.len().to_f32() / (h - 8.0)).to_u64()
                     .Send(.Timeline(.Group(.Reveal(group.members[std.num.min(k, group.members.len() - 1)]))))
-                } else { tl_scroll(s, c, e) }
+                } else { tl_scroll(c, layout, w, e.x, e) }
             }
         }
         v.rect("rule", ui.Box { h: .Fixed(1.0), style: surface(mut v, EDGE) })

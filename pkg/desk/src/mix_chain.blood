@@ -36,7 +36,7 @@ priv fn mix_knob(mut v: ui.View<Msg>, s: Studio, d: u64, i: u64, width: f32, act
                 line(mut g, x, 4.0, x, 16.0, 5.0, if active { INK } else { BLUE })
             }
         }
-        if allowed { mix_handle(mut v, s, .Knob { device: d, control: i }, k.value, k.saved, k.min, k.max) }
+        if allowed { mix_handle(mut v, s, .Knob { device: d, control: i }, k.value, k.saved, k.min, k.max, MixWindow {}) }
     }
 }
 

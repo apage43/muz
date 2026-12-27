@@ -61,8 +61,7 @@ priv fn mix_page(tab: MixTab, width: f32, height: f32) -> u64 {
     match tab {
         .Strips => mix_bank(width)
         .List => std.num.max(1u64, ((body - 36.0) / 36.0).to_u64())
-        // Fan-out wires take at most five strokes per visible edge.
-        .Graph => std.num.clamp((body / 46.0).to_u64(), 1u64, 50u64)
+        .Graph => std.num.clamp(((body - 28.0) / 64.0).to_u64(), 1u64, 50u64)
         .Devices => std.num.max(1u64, (body / 36.0).to_u64())
         .Chain => std.num.max(1u64, (body / 44.0).to_u64())
     }
@@ -232,14 +231,16 @@ priv fn mix(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
             let last = rows.len() - 1
             let master = mix_master(s.live.strips[rows[last].index])
             let count = if master { last } else { rows.len() }
-            let first = mix_first(pos, count, page)
+            let bank = mix_window(s.console, std.u64.MAX, mix_first(pos, count, page), count, page,
+                if tab == .Strips { 111.0f32 } else { 36.0f32 })
+            let first = bank.at.round().to_u64()
             let end = std.num.min(first + page, count)
             if tab == .Strips {
                 v.row("strips", ui.Box { h: .Fixed(body), gap: 5.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-                    for j in first..end { mix_card(mut v, s, rows[j].index, body) }
+                    for j in first..end { mix_card(mut v, s, rows[j].index, body, bank) }
                     let rest = width - 12.0 - 111.0 * (end - first).to_f32() - (if master { 111.0f32 } else { 0.0f32 })
                     if rest >= 335.0 { mix_selected(mut v, s, rest, body) } else { v.space() }
-                    if master { mix_card(mut v, s, rows[last].index, body) }
+                    if master { mix_card(mut v, s, rows[last].index, body, bank) }
                 }
             } else {
                 v.col("routes", ui.Box { h: .Fixed(body) }) { mut v =>
@@ -248,6 +249,8 @@ priv fn mix(mut v: ui.View<Msg>, s: Studio, width: f32, height: f32) {
                     if master { flow_row(mut v, s, rows[last].index, width) }
                 }
             }
+            // Keep the handler ancestry stable for the whole captured drag.
+            v.on_input() { move e => if s.console.drag.is_none() { mix_wheel(bank, e) } else { .Pass } }
         }
     }
     mix_footer(mut v, s)

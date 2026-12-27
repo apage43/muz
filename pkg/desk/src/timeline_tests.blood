@@ -72,15 +72,16 @@ test "timeline folded groups keep selection; large manual rows cannot displace i
     }
     tl_reorder(mut t)
     let frame = tl_layout(t, 2, 128.0)
-    assert frame.first == 0 && frame.last == 1
+    assert frame.first == 0 && frame.offset == 0.0
     assert tl_track(t, 2, 0) == 2 && tl_track(t, 1, 0) == 0
-    assert tl_height(t, frame, 2) == 128.0
+    assert tl_height(t, frame, 2) == tl_height(t, frame, 0)
     t.groups[0].folded = false
     tl_reorder(mut t)
     assert t.lanes[2].row == 1
     let other = tl_layout(t, 1, 128.0)
     assert other.first == 2 && other.last == 3
-    assert tl_height(t, other, 1) == 128.0
+    assert tl_top(t, other, 2) == other.offset
+    assert other.limit - other.offset == 300.0 - other.room
 }
 
 test "timeline reverse sweep includes touched cells; Shift restores exact press and release positions" {

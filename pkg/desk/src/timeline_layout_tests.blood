@@ -26,10 +26,10 @@ test "timeline compact curves leave the selected vocal and its neighbour fully v
     }
     tl_reorder(mut t)
     let page = tl_layout(t, 3, 224.0)
-    assert page.first == 2 && page.last == 4
+    assert page.last == 4 && page.limit > 0.0
     assert tl_height(t, page, 2) == 72.0 + page.extra
-    assert tl_height(t, page, 2) + tl_height(t, page, 3) == page.room
-    assert tl_height(t, page, 3) - page.extra >= 56.0
+    assert tl_top(t, page, 2) >= page.offset
+    assert tl_bottom(t, page, 3) == page.offset + page.room
 }
 
 test "arrangement bulk folds keep a selected bus member onscreen without seeking or losing individual folds" {
@@ -59,7 +59,7 @@ bus hall = [] -> master
         key_in(mut scene, mut s, .End)
         let frame = s.live.frame
         let event = s.event
-        let lanes = ui.key("desk").child("body").child("lanes")
+        let lanes = ui.key("desk").child("body").child("viewport").child("lanes")
         let alt = ui.Mods { opt: true }
         scene.input_with(mut s, .Key { key: .Left, mods: alt }, studio_draw, enqueue)
         dispatch(mut s)
@@ -82,5 +82,60 @@ bus hall = [] -> master
         assert s.timeline.lanes[0].height == 400.0 && s.timeline.lanes[4].height == 116.0
         assert s.live.selected == 4 && s.event == event && s.live.frame == frame && frame > 0
         assert !s.live.requested && s.client.edit == 0 && s.client.transport == 0
+    }
+}
+
+test "Arrange scrolls over headers and notes, captures a thumb drag and switches the offscreen track without seeking" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-viewport")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        let text = "piece scroll\nform a:2\npart line = note(C4)\n"
+        for i in 0..12u64 { text.push("track stem$i = line -> synth.studio() -> master\n") }
+        std.sys.write_text(path, text)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        let scene = ui.Scene.open<Msg>(1024, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        let viewport = ui.key("desk").child("body").child("viewport")
+        let lanes = viewport.child("lanes")
+        let .Some(frame) = scene.rect_of(lanes) else { assert false; return }
+        let cue = s.live.frame
+        let event = s.event
+        let .Some(next) = scene.rect_of(lanes.index(1)) else { assert false; return }
+        scene.input_with(mut s, .Wheel { x: 68.0, y: frame.y + 38.0, dy: 1.0 }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        let .Some(row) = scene.rect_of(lanes.index(1)) else { assert false; return }
+        assert row.y < next.y && !scene.rect_of(lanes.index(11)).is_some()
+        scene.input_with(mut s, .Wheel { x: 480.0, y: frame.y + 36.0, dy: 13.0, precise: true }, studio_draw, enqueue)
+        dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        let .Some(moved) = scene.rect_of(lanes.index(1)) else { assert false; return }
+        assert moved.y == row.y - 13.0
+        let .Some(thumb) = scene.rect_of(viewport.child("scrollbar").child("thumb")) else { assert false; return }
+        let x = thumb.x + thumb.w * 0.5
+        let y = frame.y + frame.h + 14.0
+        for input in [ui.Input.Down { x, y: thumb.y + 5.0 }, .Move { x, y }, .Up { x, y }] {
+            scene.input_with(mut s, input, studio_draw, enqueue)
+            dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+        }
+        let .Some(last) = scene.rect_of(lanes.index(11)) else { assert false; return }
+        assert last.y + last.h == frame.y + frame.h && scene.rect_of(lanes.index(0)).is_none()
+        assert s.live.selected == 0 && s.live.frame == cue && s.event == event
+        let controls = lanes.index(11).child("main").child("title").child("name")
+        for id in ["mute", "solo"] {
+            for on in [true, false] {
+                let .Some(b) = scene.rect_of(controls.child(id)) else { assert false; return }
+                let cx = b.x + b.w * 0.5; let cy = b.y + b.h * 0.5
+                scene.input_with(mut s, .Down { x: cx, y: cy }, studio_draw, enqueue)
+                scene.input_with(mut s, .Up { x: cx, y: cy }, studio_draw, enqueue)
+                dispatch(mut s); scene.invalidate(); draw_fake(mut scene, s)
+                assert s.live.strips[11].audible == !(on && id == "mute")
+                assert s.live.strips[0].audible == !(on && id == "solo")
+                assert s.live.selected == 0 && s.live.frame == cue
+            }
+        }
+        key_in(mut scene, mut s, .Down)
+        assert s.live.selected == 1 && scene.rect_of(lanes.index(1)).is_some()
+        assert scene.rect_of(lanes.index(11)).is_none() && geometry_ok(scene)
     }
 }

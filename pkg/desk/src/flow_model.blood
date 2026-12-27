@@ -43,6 +43,10 @@ priv struct FlowStage {
     members: Vec<u64> = []
     first: u64 = 0
     visible: bool = false
+    lead: u64 = std.u64.MAX
+    pinned: u64 = 0
+    inset: bool = false
+    via: u64 = 0
 }
 
 priv struct FlowMap {
@@ -103,30 +107,77 @@ priv fn flow_map(strips: [session.StripView], focus: u64, target: u64, page: u64
         let row = graph.stages[stage].members.len()
         graph.vertices[i].row = row
         graph.stages[stage].members.push(i)
-        if graph.vertices[i].path { graph.stages[stage].first = row / page * page }
+        if graph.vertices[i].path { graph.stages[stage].lead = i }
     }
-    // On a large score, never let an off-page peer or a long bypass hide
-    // either end of the keyboard cursor. Pin the output independently.
+    // First reserve the two ends of the selected edge and the output. Spend
+    // remaining width on the actual main chain before unrelated neighbours.
     let slots = capacity
     let master = strips.find_index { t => mix_master(t) } ?? focus
     for i in [focus, target, master] {
-        let stage = graph.vertices[i].stage
-        graph.stages[stage].first = graph.vertices[i].row / page * page
-        if !graph.stages[stage].visible { graph.stages[stage].visible = true; slots -= 1 }
+        let k = graph.vertices[i].stage
+        if graph.stages[k].lead == std.u64.MAX { graph.stages[k].lead = i }
+        if !graph.stages[k].visible { graph.stages[k].visible = true; slots -= 1 }
+    }
+    for stage in mut graph.stages {
+        if slots == 0 { break }
+        if stage.lead != std.u64.MAX && !stage.visible { stage.visible = true; slots -= 1 }
     }
     let center = graph.vertices[focus].stage
     for distance in 1..graph.stages.len() {
         if slots == 0 { break }
-        for stage in [center + distance, center.saturating_sub(distance)] {
-            if stage < graph.stages.len() && !graph.stages[stage].visible {
-                graph.stages[stage].visible = true
+        for k in [center + distance, center.saturating_sub(distance)] {
+            if k < graph.stages.len() && !graph.stages[k].visible {
+                graph.stages[k].visible = true
                 slots -= 1
                 if slots == 0 { break }
             }
         }
     }
-    for k in 0..graph.stages.len() { if graph.stages[k].visible { graph.columns.push(k) } }
+    // Reserve one clear horizontal lane for the highlighted route. Backfill
+    // the last bank, rather than showing a lone track at the end of a score.
+    let skipped = 0u64
+    let start = std.num.min(center, graph.vertices[target].stage)
+    for k in 0..graph.stages.len() {
+        let lead = graph.stages[k].lead
+        if !graph.stages[k].visible {
+            if lead != std.u64.MAX && graph.vertices[lead].path { skipped += 1 }
+            continue
+        }
+        graph.columns.push(k)
+        if lead == std.u64.MAX {
+            graph.stages[k].inset = k > start && page > 1
+            continue
+        }
+        if graph.vertices[lead].path { graph.stages[k].via = skipped; skipped = 0 }
+        let row = graph.vertices[lead].row
+        let first = std.num.min(row / page * page, graph.stages[k].members.len().saturating_sub(page))
+        graph.stages[k].first = first
+        flow_pin(mut graph, k, lead)
+        if graph.vertices[target].stage == k && target != lead {
+            flow_pin(mut graph, k, target)
+        }
+    }
     graph
+}
+
+// Keep the path and selected port at the head of a stage. Preserve the
+// order of all other cards so scrolling can't skip a displaced sibling.
+priv fn flow_pin(mut graph: FlowMap, k: u64, i: u64) {
+    let slot = graph.stages[k].pinned
+    graph.stages[k].pinned += 1
+    let row = graph.vertices[i].row
+    while row > slot {
+        let other = graph.stages[k].members[row - 1]
+        graph.stages[k].members[row] = other
+        graph.vertices[other].row = row
+        row -= 1
+    }
+    graph.stages[k].members[slot] = i
+    graph.vertices[i].row = slot
+}
+
+priv fn flow_member(stage: FlowStage, row: u64) -> u64 {
+    stage.members[if row < stage.pinned { row } else { stage.first + row }]
 }
 
 priv fn flow_route(strips: [session.StripView], index: u64) -> str {

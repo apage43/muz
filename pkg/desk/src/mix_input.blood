@@ -69,6 +69,7 @@ priv fn mix_change(mut s: Studio, target: session.ControlPoint, value: f64) need
 
 priv fn mix_action(mut s: Studio, move action: MixAction) needs { std.sys.Fs, std.sys.Env, std.sys.Process, journal.Os, output.Linux, session.Rendering, waves.Codec } {
     if !(action is .Begin(_) | .Change { .. }) { s.console.drag = .None }
+    if action is .Tab(_) | .Filter(_) | .Sort | .Step(_) | .Follow(_) | .Back | .Chain(_) { s.console.scroll.clear() }
     match action {
         .Tab(tab) => {
             s.console.details = false
@@ -93,6 +94,7 @@ priv fn mix_action(mut s: Studio, move action: MixAction) needs { std.sys.Fs, st
         }
         .Sort => s.console.cost_order = !s.console.cost_order
         .Step(delta) => mix_step(mut s, delta)
+        .Browse { column, at } => { s.console.scroll.insert(column, at) }
         .Focus(d) => mix_focus(mut s, d)
         .Control(i) => s.console.control = i
         .Follow(i) => {
@@ -100,6 +102,7 @@ priv fn mix_action(mut s: Studio, move action: MixAction) needs { std.sys.Fs, st
             select_strip(mut s, i)
             if s.strip != from.strip { s.console.trail.push(from); s.console.edge = 0 }
         }
+        .GraphPanel(show) => s.console.graph_panel = .Some(show)
         .Back => {
             if (try s.console.trail.pop()) is .Ok(previous) {
                 select_strip(mut s, previous.strip)

@@ -112,9 +112,9 @@ priv fn tl_aux_height(s: Studio) -> f32 {
     if s.timeline.details && !s.live.auxiliary.is_empty() { 38.0 } else { 0.0 }
 }
 
-priv fn tl_auxiliary(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32) -> f32 needs { dsp.Math } {
+priv fn tl_auxiliary(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32) needs { dsp.Math } {
     let h = tl_aux_height(s)
-    if h == 0.0 { return 0.0 }
+    if h == 0.0 { return }
     let i = s.timeline.aux_index
     let count = s.live.auxiliary.len()
     let lane = s.live.auxiliary[i]
@@ -127,7 +127,7 @@ priv fn tl_auxiliary(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32) -> f32 n
             caption(mut v, "title", title)
             tl_field(mut v, "name", lane.name, LABEL - 20.0, 12.0, BLUE, ui.FACE_MEDIUM)
         }
-        v.stack("plot", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.stack("plot", ui.Box { w: .Fixed(w), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             let stamp = ui.Stamp.stamp((s.timeline.projection, c.left, c.span, i))
             if v.begin_memo("automation", stamp) is .Some(group) {
                 tl_curve(mut v, s.live.clock, c, lane, w, h, s.timeline.auxiliary[i])
@@ -136,5 +136,4 @@ priv fn tl_auxiliary(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32) -> f32 n
             v.canvas_static("cursor", ui.Size { w, h }) { mut g => tl_head(mut g, s, c, w, h) }
         }
     }
-    h
 }

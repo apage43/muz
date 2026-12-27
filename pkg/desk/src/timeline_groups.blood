@@ -64,6 +64,8 @@ priv fn tl_bucket(mut t: Timeline, mut lookup: Map<str, u64>, track: u64, parent
 // The projection owns the ordering, not the session. A pinned track goes to
 // the named top-level folder; percussion is collected before applying rules.
 priv fn tl_group_tracks(mut t: Timeline, live: session.Desk) {
+    t.browsing = false
+    t.scroll_y = 0.0
     let lookup = Map.new<str, u64>()
     let counts = Map.new<str, u64>()
     t.groups.clear()

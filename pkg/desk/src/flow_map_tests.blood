@@ -9,7 +9,7 @@ test "flow map keeps parallel send and key distinct from the selected dry route 
     ]
     let links = flow_links(strips, 0)
     let graph = flow_map(strips, 0, 2, 4, 3)
-    let grid = FlowGrid { h: 216.0, card: 200.0, gap: 78.0, pitch: 84.0, page: 4 }
+    let grid = FlowGrid { card: 200.0, gap: 78.0, pitch: 84.0, page: 4 }
     let wires = flow_cables(graph, grid, 0, links, 1)
     assert wires.len() == 5
     assert wires.any({ c => c.kind == .Send && !c.hot })
@@ -28,11 +28,41 @@ test "flow map pages to a distant input while keeping its bus and master in view
     for i in 0..21u64 { strips.push(session.StripView { id: "layer$i", kind: "track", output: "sub" }) }
     let links = flow_links(strips, 2)
     let graph = flow_map(strips, 2, 23, 4, 3)
-    let grid = FlowGrid { h: 216.0, card: 200.0, gap: 78.0, pitch: 44.0, page: 4 }
+    let grid = FlowGrid { card: 200.0, gap: 78.0, pitch: 64.0, page: 4 }
     let wires = flow_cables(graph, grid, 2, links, 20)
     assert graph.stages[graph.vertices[0].stage].visible
-    assert wires.len() == 1 && wires[0].hot && wires[0].x < wires[0].end
-    assert graph.stages[0].members[graph.stages[0].first] == 23
+    assert wires.len() == 5 && wires.any({ c => c.hot && c.x == grid.card && c.x < c.end })
+    assert wires.any({ c => c.hot && c.collapsed }) && graph.stages[graph.vertices[0].stage].via == 1
+    assert flow_member(graph.stages[0], 0) == 23 && flow_member(graph.stages[0], 3) == 22
+}
+
+test "a deep mix keeps the selected piano path straight through unrelated stages and backfills its last bank" {
+    let strips: Vec<session.StripView> = []
+    for i in 0..27u64 { strips.push(session.StripView { id: "guitar$i", kind: "track", output: "gtr" }) }
+    strips.push(session.StripView { id: "piano", kind: "track", output: "hero" })
+    strips.push(session.StripView { id: "eye", kind: "track", output: "hero", sends: ["room"] })
+    strips.push(session.StripView { id: "hero", kind: "bus", output: "band", sidechains: ["gtr"] })
+    strips.push(session.StripView { id: "gtr", kind: "bus", output: "wall" })
+    strips.push(session.StripView { id: "wall", kind: "bus", output: "room" })
+    strips.push(session.StripView { id: "room", kind: "bus", output: "mix" })
+    strips.push(session.StripView { id: "mix", kind: "bus", output: "band" })
+    strips.push(session.StripView { id: "band", kind: "bus", output: "sum" })
+    strips.push(session.StripView { id: "sum", kind: "bus", output: "master" })
+    strips.push(session.StripView { id: "master", kind: "master" })
+    let links = flow_links(strips, 27)
+    let grid = FlowGrid { card: 156.0, gap: 46.0, pitch: 66.0, page: 15 }
+    for capacity in [5u64, 8u64] {
+        let graph = flow_map(strips, 27, 29, grid.page, capacity)
+        assert flow_count(graph.stages[0], grid) == grid.page
+        let wires = flow_cables(graph, grid, 27, links, 0)
+        let path = 0u64
+        for c in wires {
+            if c.hot { path += 1; assert !c.collapsed && c.y == c.tip && c.lane == c.y }
+            if c.bypass { assert c.lane >= c.y.min(c.tip) - grid.pitch && c.lane <= c.y.max(c.tip) + grid.pitch }
+        }
+        assert path == 4
+        if capacity == 8 { assert wires.any({ c => c.bypass && c.kind == .Send }) }
+    }
 }
 
 test "flow graph lets a click jump directly to a sibling on the same bus at compact width" {

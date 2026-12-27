@@ -83,6 +83,10 @@ In **2 Source**, choose Piece or Modules. The file panel names the selected devi
 
 **Esc** leaves the inspector. **1** opens Arrange, **T** traces a note and **[** and **]** switch occurrences. In **3 Mix**, select a strip with **Up/Down**. On this piece, start on Reed and move down twice to Air. **K** opens its chain, **P** inspects the selected device and **T** opens its source. **X** returns to strips, **G** follows routing, **I** lists routes and **D** ranks devices by cost. **F** freezes or unfreezes the cut; **Shift+F** refreshes it. The cut’s gain, pan, mute and solo stay live. Unfreeze to edit captured inputs.
 
+Use the wheel to browse **Strips**, **Flow list** or **Devices** without changing the selection. In **Mix → Graph**, scroll over a column or use its up/down buttons to browse other strips while the highlighted route to Master stays pinned. Click a strip to follow its path, or **Chain** for its devices. On wide windows, toggle **Side panel** for the device list.
+
+In **Arrange** or **Mix**, click **M** to mute (rose) or **S** to solo (amber). Click again to release. Multiple solos play together. A switch in Auto moves playback off a recorded take and onto the live mix. An explicitly selected recording stays unchanged: choose **8 Record → Live** to hear your changes.
+
 Drag the **BMZ title or blank space beside it** to move the window. Desk opens at the beginning with Loop off. **Play** or **Space** plays once through the last note and its release, then stops; press it again there to replay. During a release the cursor stays at the right edge. **Home** or the start button returns to the beginning. **First note** skips a long lead-in.
 
 Play and seek default to **Fast**. On a new cue Desk catches up at most four seconds of notes, controls and automation. Long effects and free-running voices can differ from playing through. Choose **9 Health → E Exact seek** to reconstruct the full history. Comparisons and exports remain exact unless you explicitly request an export preview.
@@ -92,6 +96,8 @@ While starting, Desk shows elapsed time and the current work: loading plug-ins, 
 **Pause**, **Stop**, **Home** and replay at the end reuse the open piece’s prepared audio. If you restart before preparation reaches the end, the same renderer continues after the buffered audio. Desk retains one performance in memory (up to five minutes of score, ten minutes including releases); changing the score, sound, mix, loop or seek mode invalidates it. Closing the piece releases it.
 
 In **Arrange**, click a section to seek to it. **Loop** or **B** repeats the current section; turn it off to continue from the playhead to the end. Double-click or **Shift-click** a section to loop it directly, or drag the ruler to loop a range. The map shows the whole piece even while zoomed: blue brackets mark the visible range, mint shows the loop, and the amber line follows playback.
+
+Scroll over track names or notes to browse tracks, or drag the scrollbar on the right. This doesn’t select a track or seek. **Up/Down** brings the selected track back into view. Use **Shift+wheel** to pan in time and **Ctrl/Cmd+wheel** to zoom around the pointer.
 
 Open **Group by** (**Ctrl+G**) and check fields in nesting order. **Bus → Type** puts instrument families inside each bus. Move Type earlier with **‹** for the reverse view. You can also group by instrument, part, source file, first section, pitch register, name prefix and automation. **Bus** alone leaves direct-to-master tracks loose. **Clear rules** removes the automatic hierarchy, not your pins or percussion setting.
 

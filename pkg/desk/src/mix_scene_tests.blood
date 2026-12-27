@@ -83,3 +83,35 @@ priv fn mix_scene_chain(move s: Studio) {
         }
     }
 }
+
+test "wheel browsing retains the mix target, graph route and master while reaching hidden tracks" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, session.Rendering, waves.Codec } {
+        let s = Studio { live: session.open("") }
+        for i in 0..14u64 { s.live.strips.push(session.StripView { id: "layer$i", kind: "track", output: "master" }) }
+        s.live.strips.push(session.StripView { id: "master", kind: "master" })
+        let scene = ui.Scene.open<Msg>(512, 800.0, 364.0)
+        let console = ui.key("console")
+        for tab in [MixTab.Strips, MixTab.List, MixTab.Graph] {
+            mix_action(mut s, .Tab(tab))
+            mix_scene_paint(mut scene, s)
+            let parent = if tab == .Graph { console.child("graph").child("map").child("stages").index(0).child("nodes") }
+                else if tab == .List { console.child("routes") } else { console.child("strips") }
+            let anchor = if tab == .Graph { 0u64 } else { 14u64 }
+            let .Some(fixed) = scene.rect_of(parent.index(anchor)) else { assert false; return }
+            let target = if tab == .Strips { parent.index(1).child("level") } else { parent.index(1) }
+            let .Some(r) = scene.rect_of(target) else { assert false; return }
+            assert scene.rect_of(parent.index(13)).is_none()
+            let x = r.x + r.w * 0.5; let y = r.y + r.h * 0.5
+            for down in [true, false] {
+                scene.input_with(mut s, .Wheel { x, y, dy: if down { 2048.0f32 } else { -2048.0f32 }, precise: true }, mix_scene_draw, enqueue)
+                let .Some(.Console(action)) = s.pending.take() else { assert false; return }
+                mix_action(mut s, action)
+                mix_scene_paint(mut scene, s)
+                assert scene.rect_of(parent.index(anchor)) is .Some(rect) && rect == fixed
+                assert scene.rect_of(parent.index(13)).is_some() == down
+                assert scene.rect_of(parent.index(1)).is_some() != down
+                assert geometry_ok(scene) && s.strip == 0 && s.live.selected == 0
+            }
+        }
+    }
+}

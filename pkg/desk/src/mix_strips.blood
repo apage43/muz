@@ -7,9 +7,22 @@ priv fn mix_text(mut v: ui.View<Msg>, id: str, text: str, size: f32, color: u32,
     }))
 }
 
-priv fn mix_handle(mut v: ui.View<Msg>, s: Studio, target: session.ControlPoint, value: f64, saved: f64, low: f64, high: f64) {
+priv fn mix_switch(mut v: ui.View<Msg>, title: str, w: f32, h: f32, solo: bool, active: bool, move msg: Msg) {
+    let id = if solo { "solo" } else { "mute" }
+    let color = if solo { AMBER } else { ROSE }
+    let style = if active {
+        v.style(ui.Style { bg: .Some(rgb(color)), color: .Some(rgb(BASE)), border: .Some(rgb(color)),
+            hover_border: .Some(rgb(INK)), pressed_bg: .Some(rgb(INK)), radius: 4.0, border_w: 1.0,
+            font: ui.Font { size_pt: 12.0, face: ui.FACE_BOLD, align: .Center }, pad: ui.Insets.xy(2.0, 1.0) })
+    } else { control_style(mut v, false, true) }
+    v.button_box(id, title, .Fixed(w), .Fixed(h), style, move msg)
+    v.describe(if active { ui.SELECTED } else { ui.SELECTABLE }, if solo { "Solo" } else { "Mute" })
+}
+
+priv fn mix_handle(mut v: ui.View<Msg>, s: Studio, target: session.ControlPoint, value: f64, saved: f64, low: f64, high: f64, bank: MixWindow) {
     let drag = s.console.drag
     v.on_input() { move e =>
+        if drag.is_none() && e.kind is .Wheel { .. } { return mix_wheel(bank, e) }
         if mix_gesture(drag, target, value, saved, low, high, e) is .Some(a) { .Send(.Console(a)) } else { .Pass }
     }
 }
@@ -28,7 +41,7 @@ priv fn mix_meter(mut g: ui.canvas.Ctx, x: f32, h: f32, peak: f32) {
     }
 }
 
-priv fn mix_rail(mut v: ui.View<Msg>, s: Studio, i: u64, h: f32) {
+priv fn mix_rail(mut v: ui.View<Msg>, s: Studio, i: u64, h: f32, bank: MixWindow) {
     let t = s.live.strips[i]
     let master = mix_master(t)
     let available = master || (s.live.history_playing.is_empty() && t.captured.is_empty())
@@ -74,7 +87,7 @@ priv fn mix_rail(mut v: ui.View<Msg>, s: Studio, i: u64, h: f32) {
             }
         }
     }
-    if changeable { mix_handle(mut v, s, .Level(i), t.db, t.saved_db, -96.0, 24.0) }
+    if changeable { mix_handle(mut v, s, .Level(i), t.db, t.saved_db, -96.0, 24.0, bank) }
     v.row("values", ui.Box { h: .Fixed(20.0), align: .Center, gap: 2.0 }) { mut v =>
         v.row("level", ui.Box { w: .Fixed(57.0), align: .Center, justify: .Center }) { mut v =>
             mix_text(mut v, "db", db(t.db), 12.0, if dirty { MINT } else { INK }, ui.FACE_SEMIBOLD)
@@ -83,7 +96,7 @@ priv fn mix_rail(mut v: ui.View<Msg>, s: Studio, i: u64, h: f32) {
     }
 }
 
-priv fn mix_balance(mut v: ui.View<Msg>, s: Studio, i: u64) {
+priv fn mix_balance(mut v: ui.View<Msg>, s: Studio, i: u64, bank: MixWindow) {
     let t = s.live.strips[i]
     let color = if t.pan != t.saved_pan { MINT } else { BLUE }
     v.row("balance", ui.Box { w: .Fixed(96.0), h: .Fixed(22.0), align: .Center, gap: 3.0,
@@ -96,10 +109,10 @@ priv fn mix_balance(mut v: ui.View<Msg>, s: Studio, i: u64) {
         }
         mix_label(mut v, "readout", mix_pan(t.pan), color)
     }
-    if t.captured.is_empty() { mix_handle(mut v, s, .Pan(i), t.pan, t.saved_pan, -1.0, 1.0) }
+    if t.captured.is_empty() { mix_handle(mut v, s, .Pan(i), t.pan, t.saved_pan, -1.0, 1.0, bank) }
 }
 
-priv fn mix_card(mut v: ui.View<Msg>, s: Studio, i: u64, h: f32) {
+priv fn mix_card(mut v: ui.View<Msg>, s: Studio, i: u64, h: f32, bank: MixWindow) {
     let t = s.live.strips[i]
     let active = i == s.strip
     let master = mix_master(t)
@@ -122,12 +135,12 @@ priv fn mix_card(mut v: ui.View<Msg>, s: Studio, i: u64, h: f32) {
         let name = if !t.captured.is_empty() { "Captured" } else if t.frozen { "Frozen" }
             else if t.devices.is_empty() { "Route" } else { mix_short_device(s.live.devices[t.devices[0]].id) }
         tl_button(mut v, "chain", "$name  ›", 96.0, 22.0, false, .Console(.Chain(i)))
-        mix_balance(mut v, s, i)
-        mix_rail(mut v, s, i, h - head - 108.0)
+        mix_balance(mut v, s, i, bank)
+        mix_rail(mut v, s, i, h - head - 108.0, bank)
         v.row("switch", ui.Box { h: .Fixed(24.0), gap: 4.0, align: .Center }) { mut v =>
             if t.captured.is_empty() {
-                tl_button(mut v, "mute", "M", 46.0, 24.0, t.mute, .Switch { strip: i, solo: false })
-                tl_button(mut v, "solo", "S", 46.0, 24.0, t.solo, .Switch { strip: i, solo: true })
+                mix_switch(mut v, "M", 46.0, 24.0, false, t.mute, .Switch { strip: i, solo: false })
+                mix_switch(mut v, "S", 46.0, 24.0, true, t.solo, .Switch { strip: i, solo: true })
             } else {
                 tl_button(mut v, "thaw", "Unfreeze bus", 96.0, 24.0, false, .Freeze { strip: mix_freeze_target(s.live.strips, i), redo: false })
             }
