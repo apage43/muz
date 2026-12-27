@@ -18,17 +18,20 @@ priv fn tl_menu_count(which: TrackMenu) -> u64 {
     if which == .Group { GROUP_FIELDS.len() } else { SORT_FIELDS.len() }
 }
 
-priv fn tl_summary_text(layout: TrackLayout, which: TrackMenu) -> str {
+priv fn tl_summary_text(layout: TrackLayout, which: TrackMenu, limit: u64) -> str {
     let grouped = which == .Group
     let n = if grouped { layout.levels.len() } else { layout.sort.len() }
-    if n == 0 { return if grouped { "None" } else { "Score order" } }
+    if n == 0 {
+        if !grouped { return "Score order" }
+        return if layout.percussion || layout.overrides.len() != 0 { "No rules" } else { "None" }
+    }
     let text = ""
-    let shown = if grouped { std.num.min(n, 2u64) } else { 1u64 }
+    let shown = std.num.min(n, limit)
     for i in 0..shown {
         let field = if grouped { layout.levels[i] } else { layout.sort[i].field }
         let title = match field { .Name => "Name", .Count => "Notes", .Pitch => "Pitch", .Gain => "Level", .Pan => "Pan", _ => tl_field_name(field) }
         let arrow = if grouped { "" } else if layout.sort[i].descending { " desc" } else { " asc" }
-        if i != 0 { text = "$text  ›  " }
+        if i != 0 { text = "$text › " }
         text = "$text$title$arrow"
     }
     if n > shown { "$text  +${n - shown}" } else { text }
@@ -37,7 +40,10 @@ priv fn tl_summary_text(layout: TrackLayout, which: TrackMenu) -> str {
 priv fn tl_dropdown(mut v: ui.View<Msg>, t: Timeline, which: TrackMenu, id: str, w: f32) {
     let grouping = which == .Group
     let title = if grouping { "Group by" } else { "Sort by" }
-    let value = tl_summary_text(t.layout, which)
+    let room = w - if grouping { 96.0 } else { 85.0 }
+    let value = tl_summary_text(t.layout, which, 2)
+    let font = ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD, tabular_digits: true }
+    if v.measure_text(value, font) > room - 2.0 { value = tl_summary_text(t.layout, which, 1) }
     let active = t.menu == which
     let style = v.style(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(rgb(if active { ACCENT } else { EDGE })),
         bg: .Some(rgb(if active { ACTIVE } else { RAISED })), hover_bg: .Some(rgb(EDGE)) })
@@ -46,7 +52,7 @@ priv fn tl_dropdown(mut v: ui.View<Msg>, t: Timeline, which: TrackMenu, id: str,
         let shortcut = if grouping { "Ctrl+G" } else { "Alt+S" }
         v.describe(0, "$title $value · $shortcut")
         caption(mut v, "label", title)
-        tl_field(mut v, "value", value, w - if grouping { 96.0 } else { 85.0 }, 12.5, INK, ui.FACE_SEMIBOLD)
+        tl_field(mut v, "value", value, room, 12.5, INK, ui.FACE_SEMIBOLD)
         v.canvas_static("expand", ui.Size { w: 10.0, h: 10.0 }) { mut g =>
             line(mut g, 1.0, 3.0, 5.0, 7.0, 1.5, DIM)
             line(mut g, 5.0, 7.0, 9.0, 3.0, 1.5, DIM)
@@ -134,11 +140,13 @@ priv fn tl_menu(mut v: ui.View<Msg>, t: Timeline, width: f32, height: f32, ancho
             v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 5.0, pad: ui.Insets.all(10.0), style }) { mut v =>
                 v.row("top", ui.Box { h: .Fixed(26.0), align: .Center, gap: 6.0 }) { mut v =>
                     label(mut v, "title", if group { "Group by" } else { "Sort by" }, 14.0, INK, ui.FACE_SEMIBOLD)
-                    let hint = if group { "Check in order · ‹ moves a level up" } else { "Click Asc or Desc to reverse" }
-                    caption(mut v, "hint", hint)
+                    let hint = if group && t.layout.levels.is_empty() { "Check in order · pins and percussion stay" }
+                        else if !group && t.layout.sort.is_empty() { "Click Asc or Desc to reverse" }
+                        else { tl_summary_text(t.layout, which, tl_menu_count(which)) }
+                    tl_field(mut v, "hint", hint, 362.0, 12.0, DIM, ui.FACE_MEDIUM)
                     v.space()
                     let clear = if group { t.layout.levels.is_empty() } else { t.layout.sort.is_empty() }
-                    tl_group_button(mut v, "reset", if group { "None" } else { "Score order" }, 90.0, clear, .Clear(which))
+                    tl_group_button(mut v, "reset", if group { "Clear rules" } else { "Score order" }, 90.0, clear, .Clear(which))
                     tl_group_button(mut v, "close", "Done", 58.0, true, .Menu(.Closed))
                 }
                 for r in 0..rows {
@@ -147,7 +155,7 @@ priv fn tl_menu(mut v: ui.View<Msg>, t: Timeline, width: f32, height: f32, ancho
                     }
                 }
                 v.row("help", ui.Box { h: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                    let hint = if group { "Space   Toggle     Shift+Up   Earlier     0   None" } else { "Space   Toggle     Shift+Up   Earlier     R   Reverse     0   Reset" }
+                    let hint = if group { "Space   Toggle     Shift+Up   Earlier     0   Clear rules" } else { "Space   Toggle     Shift+Up   Earlier     R   Reverse     0   Reset" }
                     caption(mut v, "keys", hint)
                     v.space()
                     label(mut v, "saved", "View only · routing unchanged", 11.5, DIM, ui.FACE_MEDIUM)

@@ -31,6 +31,7 @@ priv struct Timeline {
     group_text: str = ""
     group_page: u64 = 0
     groups: Vec<TimelineGroup> = []
+    folded_groups: u64 = 0
     lanes: Vec<TimelineLane> = []
     plots: Vec<TimelinePlots> = []
     auxiliary: Vec<TimelineScale> = []

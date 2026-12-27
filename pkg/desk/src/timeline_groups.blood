@@ -51,6 +51,11 @@ priv fn tl_bucket(mut t: Timeline, mut lookup: Map<str, u64>, track: u64, parent
         let path = if parent == std.u64.MAX { segment.clone() } else { "${t.groups[parent].key}/$segment" }
         if parent != std.u64.MAX { t.groups[parent].children.push(index) }
         t.groups.push(TimelineGroup { name: move name, kind: kind.clone(), parent, key: move path })
+    } else if t.groups[index].kind == "Manual" && kind != "Manual" {
+        // A pin can sort before its automatic namesake. The folder's
+        // identity and fold state must not depend on which member came first.
+        t.groups[index].kind = kind.clone()
+        t.groups[index].key = "${kind}:${name.len()}:$name"
     }
     t.groups[index].members.push(track)
     index

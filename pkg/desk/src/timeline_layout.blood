@@ -11,6 +11,7 @@ priv fn tl_visit(mut t: Timeline, index: u64) {
         return
     }
     let g = t.groups[index]
+    if g.folded { t.folded_groups += 1 }
     let start = t.order.len()
     for i in g.members {
         t.lanes[i].visible_group = index
@@ -21,6 +22,7 @@ priv fn tl_visit(mut t: Timeline, index: u64) {
 
 priv fn tl_reorder(mut t: Timeline) {
     t.order.clear()
+    t.folded_groups = 0
     for i in 0..t.groups.len() {
         if t.groups[i].parent == std.u64.MAX { tl_visit(mut t, i) }
     }
@@ -73,7 +75,9 @@ priv fn tl_layout(t: Timeline, selected: u64, room: f32) -> TimelineLayout {
     // resized lane must not evict a neighbour that could still fit.
     let page = TimelineLayout { stretch: selected, first: target, last: target + 1, room, extra }
     let spare = room - tl_header_space(t, selected, std.u64.MAX) - tl_height(t, page, selected)
-    // Alternate sides while whole rows fit. Selection wins over a tall neighbour.
+    // Finish a selected folder before admitting unrelated rows. Otherwise
+    // a compact window can appear to lose members on expansion.
+    let focus = t.lanes[selected].visible_group
     loop {
         let before = if page.first > 0 {
             let prev = t.order[page.first - 1]
@@ -84,7 +88,10 @@ priv fn tl_layout(t: Timeline, selected: u64, room: f32) -> TimelineLayout {
             tl_height(t, page, next) + tl_header_space(t, next, t.order[page.last - 1])
         } else { room + 1.0 }
         if before > spare && after > spare { break }
-        if before <= spare && (after > spare || target - page.first < page.last - target) {
+        let same_before = before <= spare && t.lanes[t.order[page.first - 1]].visible_group == focus
+        let same_after = after <= spare && t.lanes[t.order[page.last]].visible_group == focus
+        if before <= spare && (after > spare || (same_before && !same_after) ||
+                (same_before == same_after && target - page.first < page.last - target)) {
             page.first -= 1
             spare -= before
         } else {

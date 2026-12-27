@@ -117,7 +117,7 @@ priv fn tl_title(mut v: ui.View<Msg>, s: Studio, track: u64, h: f32, quiet: bool
             v.row("sound", ui.Box { h: .Fixed(18.0), pad: ui.Insets { left: 10.0 }, gap: 4.0, align: .Center }) { mut v =>
                 let end = std.text.find_byte_in(t.instrument, 0, t.instrument.len(), '(')
                 let start = if std.bytes.rfind_byte(t.instrument[0..end], '.') is .Some(k) { k + 1 } else { 0u64 }
-                let kind: view str = if t.mute { "Muted" } else if quiet { "Solo elsewhere" } else if t.solo { "Solo" }
+                let kind: view str = if quiet && t.mute { "Muted" } else if quiet { "Routed out" } else if t.solo { "Solo" }
                     else if lane.vocal { "Vocal" } else { t.instrument[start..end] }
                 tl_field(mut v, "instrument", kind, 86.0, 11.5, if quiet { ROSE } else { DIM }, ui.FACE_MEDIUM)
                 label(mut v, "level", db(gain), 11.5, if gain == t.db { DIM } else { LIME }, ui.FACE_MEDIUM)
@@ -126,7 +126,7 @@ priv fn tl_title(mut v: ui.View<Msg>, s: Studio, track: u64, h: f32, quiet: bool
         }
         v.row("routing", ui.Box { h: .Fixed(20.0), gap: 5.0, align: .Center }) { mut v =>
             let route: view str = if t.output.is_empty() { "master" } else { t.output }
-            let target = if t.mute { "Muted" } else if quiet { "Not audible" } else { "Out · $route" }
+            let target = if quiet && t.mute { "Muted" } else if quiet { "Not audible" } else { "Out · $route" }
             tl_field(mut v, "route", target, w - 61.0 - inset, 11.5, if quiet { ROSE } else { DIM }, ui.FACE_MEDIUM)
             v.describe(0, "Output · $route")
             v.canvas_static("peak", ui.Size { w: 48.0, h: 12.0 }) { mut g => tl_meter(mut g, 48.0, 6.0, t.peak) }
@@ -135,11 +135,11 @@ priv fn tl_title(mut v: ui.View<Msg>, s: Studio, track: u64, h: f32, quiet: bool
 }
 
 priv fn tl_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: f32, height: f32, extra: f32,
-        marks: [TimelineLine], solo: bool) needs { dsp.Math } {
+        marks: [TimelineLine]) needs { dsp.Math } {
     let lane = s.timeline.lanes[track]
     let t = s.live.tracks[track]
     let active = track == c.track
-    let quiet = t.mute || (solo && !t.solo)
+    let quiet = !s.live.strips[track].audible
     let window = tl_window(t.events, c)
     let h = height - 6.0 - extra
     let bg = if active { PANEL } else { BASE }
@@ -261,18 +261,16 @@ priv fn tl_selection(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Mat
 
 priv fn tl_rows(mut v: ui.View<Msg>, s: Studio, c: Camera, w: f32, room: f32, marks: [TimelineLine]) needs { dsp.Math } {
     let layout = tl_layout(s.timeline, c.track, room)
-    let solo = false
-    for t in s.live.tracks { if t.solo { solo = true; break } }
     v.col("lanes", ui.Box { h: .Fixed(room) }) { mut v =>
         for k in layout.first..layout.last {
             let track = tl_track(s.timeline, c.track, k)
             let h = tl_height(s.timeline, layout, track)
             let index = s.timeline.lanes[track].visible_group
             let prev = if k == layout.first { std.u64.MAX } else { s.timeline.order[k - 1] }
-            if tl_header_space(s.timeline, track, prev) > 0.0 { tl_folder(mut v, s, index, w + LABEL) }
+            if tl_header_space(s.timeline, track, prev) > 0.0 { tl_folder(mut v, s, index, w + LABEL, layout) }
             if s.timeline.groups[index].folded {
                 tl_folded_row(mut v, s, c, track, w, h, marks)
-            } else { tl_row(mut v, s, c, track, w, h, layout.extra, marks, solo) }
+            } else { tl_row(mut v, s, c, track, w, h, layout.extra, marks) }
         }
     }
 }

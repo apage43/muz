@@ -13,7 +13,7 @@ priv fn tl_group_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
     let menu_width = if compact { 188.0f32 } else { 224.0f32 }
     v.row("groupBar", ui.Box { h: .Fixed(TL_GROUP_BAR), gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: surface(mut v, PLANE) }) { mut v =>
         tl_dropdown(mut v, t, .Group, "group", menu_width)
-        tl_dropdown(mut v, t, .Sort, "sort", menu_width)
+        tl_dropdown(mut v, t, .Sort, "sort", if width >= 1180.0 { 264.0 } else { menu_width })
         tl_divider(mut v, "percussionRule")
         tl_group_button(mut v, "drums", if compact { "Percussion" } else { "Collect percussion" }, if compact { 86.0 } else { 138.0 }, t.layout.percussion, .Percussion)
         v.describe(0, "Gather drums and percussion across buses · manual choices take precedence")
@@ -21,9 +21,10 @@ priv fn tl_group_bar(mut v: ui.View<Msg>, s: Studio, width: f32) {
         v.describe(0, "Assign the selected track to a named group or leave it loose · Shift+G")
         if width >= 1140.0 {
             let manual = t.layout.overrides.len()
-            let count = t.lanes.len() - t.order.len()
-            let text = if manual != 0 { "$manual pinned  ·  $count hidden" }
-                else if count != 0 { "$count tracks in folded groups" } else { "View only · routing unchanged" }
+            let count = t.folded_groups
+            let folded = if count == 1 { "1 folded group" } else { "$count folded groups" }
+            let text = if manual != 0 && count != 0 { "$manual pinned  ·  $folded" }
+                else if manual != 0 { "$manual pinned" } else if count != 0 { folded.clone() } else { "View only · routing unchanged" }
             label(mut v, "status", "  $text", 11.5, DIM, ui.FACE_MEDIUM)
         }
         v.space()
@@ -112,7 +113,8 @@ priv fn tl_crumb(mut v: ui.View<Msg>, t: Timeline, index: u64, space: f32) {
     let foldable = group.members.len() > 1
     let short = space < 148.0
     let label_w = if short { 0.0f32 } else { v.measure_text(group.kind, ui.Font { size_pt: 11.0, face: ui.FACE_SEMIBOLD }) + 12.0 }
-    let title_w = v.measure_text(group.name, ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD }) + 6.0
+    let title = if !group.folded && !group.children.is_empty() && !short { "${group.name} (${group.members.len()})" } else { group.name.clone() }
+    let title_w = v.measure_text(title, ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD }) + 6.0
     let w = space.min(title_w + label_w + 40.0)
     let style = v.style(ui.Style { hover_bg: if foldable { .Some(rgb(EDGE)) } else { .None }, radius: 3.0 })
     v.row_at("crumb", index, ui.Box { w: .Fixed(w), h: .Fixed(25.0), pad: ui.Insets.xy(5.0, 0.0), gap: 4.0, align: .Center, style }) { mut v =>
@@ -131,7 +133,7 @@ priv fn tl_crumb(mut v: ui.View<Msg>, t: Timeline, index: u64, space: f32) {
             }
         }
         if !short { label(mut v, "kind", group.kind, 11.0, tint, ui.FACE_SEMIBOLD) }
-        tl_field(mut v, "title", group.name, (w - label_w - 30.0).max(16.0), 13.5, INK, ui.FACE_SEMIBOLD)
+        tl_field(mut v, "title", title, (w - label_w - 30.0).max(16.0), 13.5, INK, ui.FACE_SEMIBOLD)
     }
 }
 
@@ -148,7 +150,7 @@ priv fn tl_path(mut v: ui.View<Msg>, t: Timeline, index: u64, space: f32) {
     if !g.name.is_empty() { tl_crumb(mut v, t, index, space) }
 }
 
-priv fn tl_folder(mut v: ui.View<Msg>, s: Studio, index: u64, width: f32) {
+priv fn tl_folder(mut v: ui.View<Msg>, s: Studio, index: u64, width: f32, layout: TimelineLayout) {
     let t = s.timeline
     let group = t.groups[index]
     let tint = tl_group_tint(group)
@@ -157,11 +159,17 @@ priv fn tl_folder(mut v: ui.View<Msg>, s: Studio, index: u64, width: f32) {
     while p != std.u64.MAX { depth += 1; p = t.groups[p].parent }
     let space = (width - 278.0) / depth.to_f32() - 22.0
     let count = group.members.len()
+    let start = t.lanes[group.members[0]].row
+    let first = std.num.max(layout.first, start) - start + 1
+    let last = std.num.min(layout.last - start, count)
+    let size = if !group.folded && (first != 1 || last != count) {
+        if first == last { "$first of $count" } else { "$first–$last of $count" }
+    } else if count == 1 { "1 track" } else { "$count tracks" }
     let (mute, solo, peak) = tl_group_mix(s.live, group)
     v.row_at("folder", index, ui.Box { h: .Fixed(TL_FOLDER), gap: 4.0, align: .Center, pad: ui.Insets { right: 9.0 }, style: surface(mut v, RAISED) }) { mut v =>
         v.rect("rail", ui.Box { w: .Fixed(4.0), h: .Fill, style: surface(mut v, tint) })
         tl_path(mut v, t, index, space)
-        caption(mut v, "size", if count == 1 { "1 track" } else { "$count tracks" })
+        caption(mut v, "size", size)
         v.space()
         if count > 1 {
             let scope = if group.bus == std.u64.MAX { "tracks" } else { "bus" }
@@ -181,7 +189,7 @@ priv fn tl_summary(mut v: ui.View<Msg>, s: Studio, group: TimelineGroup, c: Came
         let i = group.members[k]
         let lane = s.live.tracks[i]
         let window = tl_window(lane.events, c)
-        let tint = if lane.mute { DIM } else { family(i) }
+        let tint = if s.live.strips[i].audible { family(i) } else { DIM }
         let y = 4.0 + (k.to_f32() + 0.5) * step
         v.stack_at("member", i, ui.Box { h: .Fill }) { mut v =>
             let start = window.start
@@ -238,7 +246,7 @@ priv fn tl_folded_row(mut v: ui.View<Msg>, s: Studio, c: Camera, track: u64, w: 
             }
             v.stack("preview", ui.Box { w: .Fixed(w), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                 let stamp = ui.stamp_mix(tl_plot_stamp(s.timeline, c, track, w, h), index)
-                for i in group.members { stamp = ui.stamp_mix(stamp, if s.live.tracks[i].mute { 1u64 } else { 0u64 }) }
+                for i in group.members { stamp = ui.stamp_mix(stamp, if s.live.strips[i].audible { 1u64 } else { 0u64 }) }
                 if v.begin_memo("summary", stamp) is .Some(memo) {
                     v.canvas_static("grid", ui.Size { w, h }) { mut g => tl_lines(mut g, marks, h) }
                     tl_summary(mut v, s, group, c, w, h)
