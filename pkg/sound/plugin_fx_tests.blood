@@ -1,0 +1,136 @@
+namespace sound
+
+priv fn plug_fx_example(id: str) -> Device fails { roll.Error } {
+    let site = roll.Site {}
+    Device { id: id.clone(), path: id.clone(), strip: 0, site, origin: site, instrument: false,
+             values: device.bind(id, [], 120.0, site)?.values }
+}
+
+test "single-device faders balance stereo without crossfeed and empty racks retain dry audio" {
+    provide { patch.Jit } {
+        let kernels: Vec<patch.State> = []
+        let x = Pair { l: 0.5, r: -0.25 }
+        let bus = plug_fx_example("bus.stereo")?
+        let f = plug_fx(bus, 48000, mut kernels)?
+        let y = plug_effect(mut f, bus, mut kernels, [6.020599913279624, -0.5], Time {}, x, .None)
+        assert y.l == 1.0 && y.r == -0.25
+        let right = plug_effect(mut f, bus, mut kernels, [0.0, 1.0], Time {}, x, .None)
+        assert right.l == 0.0 && right.r == x.r
+        let rack = plug_fx_example("fx.rack")?
+        let r = plug_fx(rack, 48000, mut kernels)?
+        let wet = plug_effect(mut r, rack, mut kernels, [1.0, 6.020599913279624], Time {}, x, .None)
+        assert wet.l == 1.0 && wet.r == -0.5
+    }
+}
+
+test "a silent host sidechain disconnects the internal detector, not the main audio" {
+    provide { patch.Jit } {
+        let kernels: Vec<patch.State> = []
+        let d = plug_fx_example("fx.comp")?
+        d.values[0] = -24.0
+        d.values[2] = 0.01
+        let s = plug_fx(d, 48000, mut kernels)?
+        let x = Pair { l: 0.5, r: 0.0 }
+        let dry = plug_effect(mut s, d, mut kernels, d.values, Time {}, x, .Some(Pair {}))
+        let internal = plug_effect(mut s, d, mut kernels, d.values, Time {}, x, .None)
+        let external = plug_effect(mut s, d, mut kernels, d.values, Time {}, x, .Some(Pair { r: 1.0 }))
+        assert dry.l == x.l && internal.l < dry.l && external.l < internal.l
+        assert external.l > 0.0 && external.r == 0.0
+    }
+}
+
+test "a host delay retimes its tap in beats and a stutter locks its slice on the trigger" {
+    provide { patch.Jit } {
+        let kernels: Vec<patch.State> = []
+        let d = plug_fx_example("fx.delay")?
+        d.synced = true
+        d.values = [0.03125, 0.0, 1.0, 0.0, 0.0]
+        let delay = plug_fx(d, 8000, mut kernels)?
+        for i in 0..251 {
+            let t = Time { frame: i, bpm: if i <= 125 { 120.0 } else { 60.0 } }
+            let x = if i == 0 { Pair { l: 1.0 } } else { Pair {} }
+            let y = plug_effect(mut delay, d, mut kernels, d.values, t, x, .None)
+            if i == 125 || i == 250 { assert y.l == 1.0 } else { assert y.l == 0.0 }
+        }
+        let slice = plug_fx_example("fx.stutter")?
+        slice.synced = true
+        slice.values[1] = 0.0625
+        let stutter = plug_fx(slice, 8000, mut kernels)?
+        for i in 0..400 {
+            let x = Pair { l: i.to_f32() }
+            let _ = plug_effect(mut stutter, slice, mut kernels, slice.values, Time { frame: i }, x, .None)
+        }
+        slice.values[0] = 1.0
+        for i in 0..100 {
+            let t = Time { frame: 400 + i, bpm: if i == 0 { 120.0 } else { 60.0 } }
+            let y = plug_effect(mut stutter, slice, mut kernels, slice.values, t, Pair {}, .None)
+            if i >= 32 { assert y.l == 150.0 + i.to_f32() }
+        }
+    }
+}
+
+test "a host drains all limiter lookahead before reporting silence" {
+    provide { patch.Jit } {
+        let kernels: Vec<patch.State> = []
+        let d = plug_fx_example("fx.limiter")?
+        d.values[2] = 1.0
+        let s = plug_fx(d, 44100, mut kernels)?
+        assert s.latency == 45 && s.tail >= s.latency
+        for i in 0..=s.latency {
+            let x = if i == 0 { Pair { r: 0.25 } } else { Pair {} }
+            let y = plug_effect(mut s, d, mut kernels, d.values, Time { frame: i }, x, .None)
+            assert y.l == 0.0
+            if i < s.latency { assert y.r == 0.0 } else { assert y.r == 0.25 }
+        }
+    }
+}
+
+test "a plugin patch reads both input channels and the host playhead, not the sidechain or stream counter" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, std.tasks.PoolTasks } {
+        let m = input_score(r#"piece host_clock
+form a:1
+patch clocked() : Fx { out stereo(audio.in_r * song.beats, audio.in_l * song.seconds) }
+track voice = note(C4) -> synth.studio() -> [clocked()] -> master @ 0dB
+"#)?
+        let rig = prepare(mut m, "host")?
+        load(mut m, mut rig, ".", "host", Options {})?
+        let d = rig.devices[rig.routes[0].chain[0]]
+        let kernels: Vec<patch.State> = []
+        let s = plug_fx(d, 48000, mut kernels)?
+        defer patch.finish(mut kernels[0])
+        let t = Time { frame: 17, beats: 3.0, seconds: 1.5 }
+        let y = plug_effect(mut s, d, mut kernels, d.values, t, Pair { l: -0.5, r: 0.125 }, .Some(Pair {}))
+        assert y.l == 0.375 && y.r == -0.75
+    }
+}
+
+test "CLAP reset rewinds each built-in effect to its first render, including feedback, noise and partition tails" {
+    provide { patch.Jit } {
+        let kernels: Vec<patch.State> = []
+        let first = Vec.filled<Pair>(1024, Pair {})
+        for row in device.CATALOGUE {
+            if !(row.category is "InsertFx" | "BusFx") { continue }
+            let d = plug_fx_example(row.id)?
+            if d.id == "fx.convolution" {
+                d.ir = waves.Clip { frames: 197, rate: 8000, pcm: Vec.filled<f32>(394, 0.0) }
+                d.ir.pcm[0] = 1.0
+                d.ir.pcm[137] = -0.5
+                d.ir.pcm[392] = 0.125
+            }
+            if d.id == "fx.stage" { d.values[7] = 0.8 }
+            if d.id == "fx.delay" { d.values[0] = 0.02 }
+            if d.id == "fx.stutter" { d.values[1] = 0.04 }
+            let s = plug_fx(d, 8000, mut kernels)?
+            for pass in 0..2 {
+                if pass != 0 { plug_fx_reset(mut s, d) }
+                for i in 0..first.len() {
+                    if d.id == "fx.stutter" { d.values[0] = if i >= 400 { 1.0 } else { 0.0 } }
+                    let x = Pair { l: (i % 23).to_f32() / 32.0, r: -(i % 11).to_f32() / 16.0 }
+                    let y = plug_effect(mut s, d, mut kernels, d.values, Time { frame: i }, x, .None)
+                    if pass == 0 { first[i] = y }
+                    else { assert y.l == first[i].l && y.r == first[i].r }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,138 @@
+namespace sound
+
+// Cursor.field returns the first match. Check membership and uniqueness before
+// looking up required fields, including differently escaped copies of a key.
+priv fn preset_mark(mut seen: u64, key: str, names: [str]) fails { roll.Error } {
+    let .Some(i) = names.find_index({ name => name == key }) else { fail preset_error("unexpected metadata field") }
+    let bit = 1u64 << i
+    if (seen & bit) != 0 { fail preset_error("duplicate metadata field") }
+    seen |= bit
+}
+
+priv fn preset_fields(v: std.json.Cursor, names: [str]) fails { std.json.Bad, roll.Error } {
+    let fields = v
+    let seen = 0u64
+    while fields.next_field()? is .Some(f) { preset_mark(mut seen, f.key_str()?, names)? }
+}
+
+priv fn preset_number(v: std.json.Cursor, key: str) -> f64 fails { std.json.Bad, roll.Error } {
+    let n = v.field(key)?.as_f64()?.to_f32()
+    if !n.is_finite() { fail preset_error("non-finite parameter schema") }
+    n.to_f64()
+}
+
+priv fn preset_unit(unit: str) -> str fails { roll.Error } {
+    match unit {
+        "Scalar" | "Pitch" => "", "Percent" => "%", "Hz" => "Hz", "KHz" => "kHz",
+        "Seconds" => "s", "Millis" => "ms", "Db" => "dB", "Semitones" => "st", "Cents" => "c",
+        "Ticks" => "ticks", "Beats" => "beats", "Bpm" => "bpm",
+        _ => fail preset_error("unknown parameter unit"),
+    }
+}
+
+priv fn preset_labels(labels: str) -> str fails { roll.Error } {
+    let (id, name) = match labels {
+        "Numeric" => return "",
+        "Waveform" => ("synth.studio", "waveform"), "Filter" => ("synth.studio", "filter_mode"),
+        "Eq" => ("fx.eq", "mode"), "DynamicEq" => ("fx.dynamic_eq", "mode"), "Detector" => ("fx.dynamic_eq", "detect_mode"),
+        "Drive" => ("fx.drive", "mode"), "Morph" => ("fx.morph_filter", "preset"),
+        "Family" => ("synth.string_instrument", "family"), "Tier" => ("synth.string_instrument", "tier"),
+        "Excitation" => ("synth.waveguide", "excitation"), "WoodwindProfile" => ("synth.woodwind", "profile"),
+        _ => fail preset_error("unknown parameter labels"),
+    }
+    let .Some(p) = device.param(id, name) else { fail preset_error("missing catalogue labels") }
+    move p.labels
+}
+
+priv fn preset_domain(mut p: PlugParam, domain: std.json.Cursor, builtin: bool) fails { std.json.Bad, roll.Error } {
+    preset_fields(domain, ["storage", "display", "time", "labels"])?
+    let storage = domain.field("storage")?.as_str()?
+    let display = domain.field("display")?.as_str()?
+    let time = domain.field("time")?.as_str()?
+    let labels = domain.field("labels")?.as_str()?
+    p.unit = preset_unit(storage)?
+    let _ = preset_unit(display)?
+    p.labels = preset_labels(labels)?
+    if !(time is "Absolute" | "Tempo") { fail preset_error("unknown parameter timing") }
+    p.synced = time == "Tempo" && storage == "Beats"
+    if builtin && (!p.synced || display != "Beats" || labels != "Numeric") { fail preset_error("invalid beat domain") }
+}
+
+priv fn preset_scale(mut p: PlugParam, scale: std.json.Cursor, builtin: bool) fails { std.json.Bad, roll.Error } {
+    if !builtin && scale.kind()? == .Str && scale.as_str()? == "Boolean" {
+        p.stepped = true
+        p.labels = "off on"
+        return
+    }
+    let variants = scale
+    let .Some(f) = variants.next_field()? else { fail preset_error("missing parameter scale") }
+    let tag = f.key_str()?
+    if builtin && tag != "Linear" { fail preset_error("invalid beat scale") }
+    if tag == "Stepped" {
+        preset_fields(f.value, ["steps"])?
+        let steps = f.value.field("steps")?.as_u64()?
+        if steps < 2 || steps > 65535 { fail preset_error("invalid parameter step count") }
+        p.high = (steps - 1).to_f64()
+        p.stepped = true
+    } else {
+        let (low, high) = match tag {
+            "Linear" => ("min", "max"), "LogHz" => ("min_hz", "max_hz"), "Decibel" => ("min_db", "max_db"),
+            _ => fail preset_error("unknown parameter scale"),
+        }
+        p.low = preset_number(f.value, low)?
+        p.high = preset_number(f.value, high)?
+        preset_fields(f.value, [low, high])?
+        if p.low >= p.high || (tag == "LogHz" && p.low <= 0.0) { fail preset_error("invalid parameter range") }
+    }
+    if variants.next_field()?.is_some() { fail preset_error("multiple parameter scales") }
+}
+
+// A built-in can carry only the catalogue's exact ParamSpec::in_beats
+// transformation. Recreate the original products at f32 precision.
+priv fn preset_binding(mut s: PlugPreset, index: u64, move p: PlugParam) fails { roll.Error } {
+    let .Some(slot) = device.param(s.id, p.name) else { fail preset_error("unknown beat binding") }
+    if !slot.synced || slot.index != index || slot.id != p.name || p.label != slot.id || !p.synced ||
+        s.params[index].synced || slot.automatable != p.automatable { fail preset_error("invalid beat binding") }
+    let hz = p.initial.to_f32() / slot.default_value.to_f32()
+    if !hz.is_finite() || hz <= 0.0 || slot.default_value.to_f32() * hz != p.initial.to_f32() ||
+        slot.min.to_f32() * hz != p.low.to_f32() || slot.max.to_f32() * hz != p.high.to_f32() {
+        fail preset_error("inconsistent beat range")
+    }
+    s.params[index] = move p
+}
+
+priv struct PresetSlot { index: u64, param: PlugParam }
+
+priv fn preset_specs(mut s: PlugPreset, mut r: std.json.Pull, patch_device: bool) fails { std.json.Bad, roll.Error } {
+    let slots: Vec<PresetSlot> = []
+    r.enter_array()?
+    while r.next_elem_kind()?.is_some() {
+        let v = std.json.Cursor.new(r.read_raw()?)
+        preset_fields(v, ["domain", "index", "id", "label", "scale", "default_value", "automatable", "per_voice"])?
+        let index = v.field("index")?.as_u64()?
+        if index >= PRESET_PARAMS || slots.len() >= PRESET_PARAMS || (!patch_device && index >= s.params.len()) {
+            fail preset_error("invalid parameter index")
+        }
+        let name = v.field("id")?.as_str()?
+        let label = v.field("label")?.as_str()?
+        let initial = preset_number(v, "default_value")?
+        let automatable = v.field("automatable")?.as_bool()?
+        let per_voice = v.field("per_voice")?.as_bool()?
+        if name.is_empty() || name.contains("\0") || label.is_empty() || label.contains("\0") || per_voice != (patch_device && s.instrument) {
+            fail preset_error("invalid parameter identity or role")
+        }
+        let p = PlugParam { name, label, initial, value: initial, low: 0.0, high: 1.0, automatable }
+        // ParamSpec.domain has a serde default: absolute scalar, numeric labels.
+        if v.get_field("domain")? is .Some(domain) { preset_domain(mut p, domain, !patch_device)? }
+        preset_scale(mut p, v.field("scale")?, !patch_device)?
+        if patch_device { slots.push(PresetSlot { index, param: move p }) }
+        else { preset_binding(mut s, index, move p)? }
+    }
+    slots.sort_by_key(|slot| slot.index)
+    for slot in move slots {
+        if slot.index != s.params.len() || s.params.any({ p => p.name == slot.param.name }) {
+            fail preset_error("duplicate or missing patch parameter")
+        }
+        s.params.push(move slot.param)
+    }
+}

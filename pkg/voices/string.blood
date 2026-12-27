@@ -215,6 +215,34 @@ pub fn string_new(id: str, rate: u64, values: [f64]) -> StringVoice needs { dsp.
     move v
 }
 
+priv fn str_seat_reset(mut s: StringSeat, rng: u64) {
+    str_player_reset(mut s.player)
+    let player = move s.player
+    s = StringSeat { player: move player, rng, late: s.late, sharp: s.sharp, place: s.place }
+}
+
+/// Rewind a live section in place. Calibration, seating and the physical
+/// delay lines are construction-time resources, not part of the performance.
+pub fn string_reset(mut v: StringVoice, values: [f64]) needs { dsp.Math } {
+    for i in 0..v.players { str_seat_reset(mut v.seats[i], string_stream(v.seed, 12 + i)) }
+    for line in mut v.lines { line = StringLine {} }
+    v.pending.clear()
+    v.turns.clear()
+    v.switches.clear()
+    v.end = 0
+    v.frame = 0
+    v.turn = 0
+    v.cursor = 0
+    v.dirty = 0
+    v.regroup = false
+    v.waiting = false
+    v.db = values[0].to_f32().to_f64()
+    let gain = dsp.Math.pow64(10.0, v.db / 20.0)
+    v.gain = StringRamp { value: gain, goal: gain }
+    v.rosin = -1.0
+    str_params(mut v, values)
+}
+
 pub fn string_active(v: StringVoice) -> bool {
     if v.end > 0 || !v.pending.is_empty() { return true }
     for s in v.seats { if s.player.performer.asleep == 0 || str_player_driven(s.player) { return true } }

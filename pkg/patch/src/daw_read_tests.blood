@@ -1,0 +1,81 @@
+namespace patch
+
+priv fn daw_fixture(source: str, call: str, root: str) -> str needs { dsp.Math, std.sys.Fs, std.sys.Env } fails { roll.Error } {
+    let file = roll.Source { path: "fixture.mz", text: source.clone(), decls: syntax.declarations(source, 0)? }
+    let decl = file.decls[0]
+    let site = roll.Site { start: decl.start, end: decl.end }
+    let env = muse.initialize([move file], conductor.Clock {})?
+    let device = muse.probe(mut env, 0, call)?
+    daw_program(mut env, site, device, root, "test", "v2")?
+}
+
+test "native DAW graph compiles expanded math, feedback, envelopes, waves and decoded PCM like the source patch" {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("patch-state")?
+        defer dir.close()?
+        std.sys.Fs.write(dir.join("voice.wav")?, zone_wave())?
+        let source = synthesis_source().replace("oversample(1)", "oversample(2)")
+        let wire = daw_fixture(source, "bow()", dir.path())?
+        let p = read_daw(wire, true, ["amount", "attack"], [0.3, 0.001], 44100)?
+        let authored = fixture_program(source, "bow()", dir.path(), "test", "v2")?
+        assert p.graph.expression_reads == authored.graph.expression_reads && p.graph.expression_reads & 8 != 0
+        let vm = start(authored, 44100, false)?
+        let native = start(p, 44100, true)?
+        defer finish(mut native)
+        let energy = 0.0
+        for n in 0..128 {
+            let x = Input { freq: 330.0, age: n.to_f64() / 44100.0, beats: 0.25, gate: n < 96, voice: 3, tuning: 0.25 }
+            let value = if n < 56 { 0.3 } else { 0.7 }
+            let a = process(authored, mut vm, [value, 0.001], x)
+            let b = process(p, mut native, [value, 0.001], x)
+            exact(b, a)
+            energy += b.left.abs() + b.right.abs()
+        }
+        assert energy > 0.01
+    }
+}
+
+test "native DAW effect reads live tick controls and keeps channels distinct" {
+    provide { std.sys.Host, waves.Codec, Jit, std.tasks.PoolTasks } {
+        let source = r#"patch cycle(period: Beats = 1beats) : Fx {
+            node modulator = lfo.sync(period, wave = "triangle")
+            out stereo(audio.in_l * modulator, audio.in_r)
+        }"#
+        let wire = daw_fixture(source, "cycle()", ".")?
+        let ppq = roll.PPQ.to_f64()
+        let p = read_daw(wire, false, ["period"], [ppq], 48000)?
+        let state = start(p, 48000, true)?
+        defer finish(mut state)
+        let x = Input { left: 0.5, right: -0.25, beats: 0.25 }
+        exact(process(p, mut state, [], x), Stereo { left: 0.5, right: -0.25 })
+        exact(process(p, mut state, [2.0 * ppq], x), Stereo { left: 0.25, right: -0.25 })
+    }
+}
+
+test "native DAW graph rejects invalid registers, state coordinates, feedback, table shapes and sample spans before execution" {
+    let wire = r#"{"name":"tap","state_f32_slots":2,"delay_line_slots":1,"ops":[{"Param":0},{"DelayRead":{"delay_slot":0,"delay_s":0,"max_s":0.5,"interp":1}},{"DelayWrite":{"delay_slot":0,"input":0,"feedback":1,"damping":0}},{"Shape":{"state_slot":0,"table_idx":0,"src":1,"adaa":true}}],"out_left":3,"out_right":1,"is_fx":true,"oversample":1,"feedback_edges":[[2,1]],"shape_tables":[[[-1,-1],[1,1]]],"wavetables":[],"sample_zones":[]}"#
+    let _ = daw_decode(wire, false, ["time"], [0.3], 48000)?
+    let wrong_role: Option<DawRead> = try daw_decode(wire, true, ["time"], [0.3], 48000)
+    let absent: Option<DawRead> = try daw_decode(wire, false, [], [], 48000)
+    assert wrong_role.is_none() && absent.is_none()
+    let large = wire.replace("\"is_fx\":true", "\"is_fx\":false").replace("\"oversample\":1", "\"oversample\":4").replace("\"max_s\":0.5", "\"max_s\":10")
+    let unbounded: Option<DawRead> = try daw_decode(large, true, ["time"], [0.3], 384000)
+    assert unbounded.is_none()
+    for bad in [wire.replace("\"Param\":0", "\"Param\":1"), wire.replace("\"Param\":0", "\"Mul\":[0]"),
+                wire.replace("\"src\":1", "\"src\":3"), wire.replace("\"input\":0", "\"input\":18446744073709551615"),
+                wire.replace("\"out_left\":3", "\"out_left\":4"), wire.replace("\"oversample\":1", "\"oversample\":3"),
+                wire.replace("\"state_slot\":0", "\"state_slot\":1"), wire.replace("\"state_f32_slots\":2", "\"state_f32_slots\":18446744073709551615"),
+                wire.replace("\"delay_slot\":0", "\"delay_slot\":1"), wire.replace("\"max_s\":0.5", "\"max_s\":1e30"),
+                wire.replace("[[2,1]]", "[]"), wire.replace("[[2,1]]", "[[2,0]]"), wire.replace("[[2,1]]", "[[2,1],[2,1]]"),
+                wire.replace("\"table_idx\":0", "\"table_idx\":1"), wire.replace("[-1,-1]", "[0]"), wire.replace("[-1,-1]", "[2,2]"),
+                wire.replace("\"Param\":0", "\"Const\":1e100"), wire.replace("\"Param\":0", "\"Const\":0,\"Const\":1"),
+                wire.replace("\"Param\":0", "\"Unknown\":0"), wire.replace("\"Param\":0", "\"Param\":0.5"),
+                wire.replace(r#""Param":0"#, r#""NoiseWhite":{"state_slot":1}"#),
+                wire.replace(r#""wavetables":[]"#, r#""wavetables":[[[]]]"#),
+                wire.replace(r#""Shape":{"state_slot":0,"table_idx":0,"src":1,"adaa":true}"#,
+                             r#""ZoneReader":{"state_slot":0,"first_zone":1,"zone_count":18446744073709551615,"channel":0,"speed":0}"#),
+                "$wire{}"] {
+        let decoded: Option<DawRead> = try daw_decode(bad, false, ["time"], [0.3], 48000)
+        assert decoded.is_none()
+    }
+}

@@ -1,0 +1,86 @@
+namespace sound
+
+priv fn preset_rejected(data: [u8], instrument: bool) -> bool {
+    try { let _ = plug_preset(data, instrument)?; false } catch { roll.Error { .. } => true }
+}
+
+test "DeviceState refuses truncation, forged lengths, non-finite values and duplicate indices" {
+    let s = plug_preset([], false)?
+    for n in 1..s.raw.len() { assert preset_rejected(s.raw[..n], false) }
+    assert preset_rejected(s.raw, true)
+    let count_at = 12 + s.id.len()
+    let value_at = s.params[0].offset
+    let buf = std.bytes.Bytes.from_vec(move s.raw)
+    buf.put_u32_le(value_at, 30.0f32.to_bits())
+    let updated = plug_preset(buf, false)?
+    assert updated.params[0].value == 30.0 && updated.params[0].high >= 30.0
+    assert updated.params[1].stepped && updated.params[1].labels == "off on"
+    buf.put_u32_le(value_at, 0x7fc00001)
+    assert preset_rejected(buf, false)
+    buf.put_u32_le(value_at, 0)
+    buf.put_u16_le(value_at + 4, 0)
+    assert preset_rejected(buf, false)
+    buf.put_u16_le(value_at + 4, 127)
+    assert preset_rejected(buf, false)
+    buf.put_u16_le(value_at + 4, 1)
+    buf.put_u32_le(count_at, 0xffffffff)
+    assert preset_rejected(buf, false)
+    buf.put_u32_le(count_at, s.params.len().to_u32())
+    buf.put_u32_le(8, 0xffffffff)
+    assert preset_rejected(buf, false)
+    buf.put_u32_le(8, s.id.len().to_u32())
+    buf.put_u16_le(6, 1)
+    assert preset_rejected(buf, false)
+    buf.put_u16_le(6, 0)
+    buf.push_byte(0)
+    assert preset_rejected(buf, false)
+}
+
+test "DeviceState validates JSON shape, strict UTF-8 and escaped duplicate keys" {
+    let s = plug_preset([], true)?
+    let restored = plug_preset(s.raw, true)?
+    assert restored.id == s.id && std.bytes.cmp(s.raw, restored.raw) == .Equal
+    s.raw[12] = 255
+    assert preset_rejected(s.raw, true)
+    for tail in [r#"{"voice_mode":"Poly","param_specs":[]}{}"#, r#"{"voice_mode":"Poly","param_specs":null}"#,
+                 r#"{"voice_mode":"Mono","voice_\u006dode":"Poly","param_specs":[]}"#,
+                 r#"{"voice_mode":{"Vocal":{"mode":"Rap","voice":"\ud800"}},"param_specs":[]}"#,
+                 r#"{"voice_mode":"Poly","param_specs":[],"patch":{}}"#] {
+        preset_pack(mut s, tail)?
+        assert preset_rejected(s.raw, true)
+    }
+}
+
+test "DeviceState expands sparse controls but accepts only the exact catalogue beat binding" {
+    let s = PlugPreset { id: "fx.delay", instrument: false }
+    let spec = r#"{"domain":{"storage":"Beats","display":"Beats","time":"Tempo","labels":"Numeric"},"index":0,"id":"time_s","label":"time_s","scale":{"Linear":{"min":0,"max":4}},"default_value":0.5,"automatable":true,"per_voice":false}"#
+    let tail = "{\"voice_mode\":\"Poly\",\"param_specs\":[$spec]}"
+    preset_pack(mut s, tail)?
+    let full = plug_preset(s.raw, false)?
+    assert full.params[0].synced && full.params[0].value == 0.5 && full.params[0].unit == "beats"
+    let saved = std.bytes.Bytes.from_vec(move full.raw)
+    saved.put_u32_le(full.params[0].offset, 0.75f32.to_bits())
+    let restored = plug_preset(saved, false)?
+    assert restored.params[0].synced && restored.params[0].value == 0.75 && !restored.params[1].synced
+    for bad in [tail.replace("max\":4", "max\":3"), tail.replace("Tempo", "Absolute"), tail.replace("time_s", "gain_db"),
+                tail.replace("true", "false"), tail.replace(spec, "$spec,$spec")] {
+        preset_pack(mut s, bad)?
+        assert preset_rejected(s.raw, false)
+    }
+}
+
+test "DeviceState preserves the exact patch subtree and rejects wrong roles and forged parameter schemas" {
+    let s = PlugPreset { id: "patch.level", instrument: false }
+    let graph = r#"{"name":"level", "is_fx":true, "ops":[{"Param":0}], "out_left":0, "out_right":0, "state_f32_slots":0, "delay_line_slots":0}"#
+    let spec = r#"{"index":0,"id":"amount","label":"Level","scale":{"Linear":{"min":0,"max":1}},"default_value":0.25,"automatable":true,"per_voice":false}"#
+    let tail = "{\"patch\":$graph,\"voice_mode\":\"Poly\",\"param_specs\":[$spec]}"
+    preset_pack(mut s, tail)?
+    let full = plug_preset(s.raw, false)?
+    assert full.patch_json == graph && full.params[0].name == "amount" && full.params[0].label == "Level"
+    assert preset_rejected(s.raw, true)
+    for bad in [tail.replace("is_fx\":true", "is_fx\":false"), tail.replace("0.25", "1e99"), tail.replace("index\":0", "index\":1"),
+                tail.replace("max\":1", "max\":0"), tail.replace(spec, "$spec,$spec")] {
+        preset_pack(mut s, bad)?
+        assert preset_rejected(s.raw, false)
+    }
+}

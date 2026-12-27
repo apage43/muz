@@ -90,25 +90,31 @@ priv struct Leg {
     mods: Vec<Modulator> = []
 }
 
-priv struct Processor {
-    device: u64
-    counts: Counts = Counts {}
+// One prepared insert, independent of mixer routing and automation. The
+// parameter bank can belong to either a score processor or a plugin host.
+priv struct Effect {
     algorithm: Algorithm
-    params: Bank
-    offset: u64 = 0
-    prime: u64 = 0
-    latency: u64 = 0
-    tail: u64 = 0
     sync: u64 = std.u64.MAX
-    key: u64 = std.u64.MAX
-    key_delay: Delay = Delay {}
-    key_gain: f32 = 1.0
-    mods: Vec<Modulator> = []
     kernel: u64 = 0
     dynamics: Vec<fx.Dynamics> = []
     time_fx: Vec<fx.TimeFx> = []
     space: Vec<fx.Space> = []
     color: Vec<fx.Color> = []
+}
+
+priv struct Processor {
+    device: u64
+    counts: Counts = Counts {}
+    effect: Effect
+    params: Bank
+    offset: u64 = 0
+    prime: u64 = 0
+    latency: u64 = 0
+    tail: u64 = 0
+    key: u64 = std.u64.MAX
+    key_delay: Delay = Delay {}
+    key_gain: f32 = 1.0
+    mods: Vec<Modulator> = []
     legs: Vec<Leg> = []
     dry: Delay = Delay {}
     wet: Planes = Planes {}
@@ -127,12 +133,56 @@ priv fn algorithm(d: Device) -> Algorithm fails { roll.Error } {
     }
 }
 
+priv fn prepare_effect(d: Device, opts: Options, meter: Setup, mut kernels: Vec<patch.State>) -> (Effect, u64, u64)
+        needs { patch.Jit } fails { roll.Error } {
+    let state = Effect { algorithm: algorithm(d)? }
+    if d.synced { state.sync = if d.id == "fx.stutter" { 1u64 } else { 0u64 } }
+    let latency = 0u64
+    let tail = 0u64
+    match state.algorithm {
+        .Patch => {
+            if d.program is .Some(program) {
+                state.kernel = kernels.len()
+                kernels.push(prepare_patch(program, opts, meter)?)
+                latency = patch.latency(program)
+            }
+        }
+        .Dynamics => {
+            let fx_state = fx.dynamics_new(d.id, opts.rate, d.values, d.call, d.ir)?
+            latency = fx.dynamics_latency(fx_state)
+            tail = fx.dynamics_tail(fx_state)
+            state.dynamics.push(move fx_state)
+        }
+        .TimeFx => {
+            let fx_state = fx.time_new(d.id, opts.rate, d.values, d.call, d.ir)?
+            latency = fx.time_latency(fx_state)
+            tail = fx.time_tail(fx_state)
+            state.time_fx.push(move fx_state)
+        }
+        .Space => {
+            let fx_state = fx.space_new(d.id, opts.rate, d.values, d.call, d.ir)?
+            latency = fx.space_latency(fx_state)
+            tail = fx.space_tail(fx_state)
+            state.space.push(move fx_state)
+        }
+        .Color => {
+            let fx_state = fx.color_new(d.id, opts.rate, d.values, d.call, d.ir)?
+            latency = fx.color_latency(fx_state)
+            tail = fx.color_tail(fx_state)
+            state.color.push(move fx_state)
+        }
+        .Rack | .Hosted => {} // Routing and external sessions belong to the mixer.
+    }
+    (move state, latency, tail)
+}
+
 priv fn processor(m: score.Score, p: Plan, opts: Options, index: u64, origin: u64, inputs: [Feed],
                   mut kernels: Vec<patch.State>, mut hosts: Vec<Hosted>, mut stages: Vec<Processor>, meter: Setup) -> u64
         needs { patch.Jit, host.Worker } fails { roll.Error } {
     let d = p.devices[index]
     if d.unavailable is .Some(e) { fail e.clone() }
-    let state = Processor { device: index, algorithm: algorithm(d)?, params: controls(m, opts, d) }
+    let (effect, latency, tail) = prepare_effect(d, opts, meter, mut kernels)?
+    let state = Processor { device: index, effect: move effect, latency, tail, params: controls(m, opts, d) }
     let rate = opts.rate
     for link in inputs {
         let e = m.routing.edges[link.edge]
@@ -141,44 +191,13 @@ priv fn processor(m: score.Score, p: Plan, opts: Options, index: u64, origin: u6
             state.key_gain = link_gain(e.db)
         }
     }
-    if d.synced { state.sync = if d.id == "fx.stutter" { 1u64 } else { 0u64 } }
-    match state.algorithm {
+    match state.effect.algorithm {
         .Hosted => {
-            state.kernel = launch(mut hosts, d, opts, m.env.clock, origin, state.key != std.u64.MAX, mut state.params, mut state.counts, meter)?
+            state.effect.kernel = launch(mut hosts, d, opts, m.env.clock, origin, state.key != std.u64.MAX, mut state.params, mut state.counts, meter)?
             state.latency = state.counts.latency
             state.tail = state.counts.tail
         }
-        .Patch => {
-            if d.program is .Some(program) {
-                state.kernel = kernels.len()
-                kernels.push(prepare_patch(program, opts, meter)?)
-                state.latency = patch.latency(program)
-            }
-        }
-        .Dynamics => {
-            let fx_state = fx.dynamics_new(d.id, rate, d.values, d.call, d.ir)?
-            state.latency = fx.dynamics_latency(fx_state)
-            state.tail = fx.dynamics_tail(fx_state)
-            state.dynamics.push(move fx_state)
-        }
-        .TimeFx => {
-            let fx_state = fx.time_new(d.id, rate, d.values, d.call, d.ir)?
-            state.latency = fx.time_latency(fx_state)
-            state.tail = fx.time_tail(fx_state)
-            state.time_fx.push(move fx_state)
-        }
-        .Space => {
-            let fx_state = fx.space_new(d.id, rate, d.values, d.call, d.ir)?
-            state.latency = fx.space_latency(fx_state)
-            state.tail = fx.space_tail(fx_state)
-            state.space.push(move fx_state)
-        }
-        .Color => {
-            let fx_state = fx.color_new(d.id, rate, d.values, d.call, d.ir)?
-            state.latency = fx.color_latency(fx_state)
-            state.tail = fx.color_tail(fx_state)
-            state.color.push(move fx_state)
-        }
+        .Patch | .Dynamics | .TimeFx | .Space | .Color => {}
         .Rack => {
             state.wet = planes(opts.block)
             for j in 0..d.branches.len() {
@@ -221,9 +240,9 @@ priv fn align_insert(mut stages: Vec<Processor>, slot: u64, offset: u64, elapsed
     stages[slot].prime = offset.saturating_sub(elapsed)
     let key = stages[slot].key
     if key != std.u64.MAX { resize_delay(mut stages[slot].key_delay, offset - buses[key].latency) }
-    if stages[slot].algorithm == .Hosted {
+    if stages[slot].effect.algorithm == .Hosted {
         stages[slot].latency = profiles[index].latency
-    } else if stages[slot].algorithm == .Rack {
+    } else if stages[slot].effect.algorithm == .Rack {
         let legs = std.mem.take(mut stages[slot].legs)
         let longest = 0u64
         for leg in mut legs {
@@ -310,7 +329,7 @@ priv fn run_insert(mut stages: Vec<Processor>, slot: u64, p: Plan, clock: conduc
     // input has no scheduled controls and is a separate silence decision.
     let lead = std.num.min(n, stages[slot].prime)
     stages[slot].prime -= lead
-    if stages[slot].algorithm == .Rack {
+    if stages[slot].effect.algorithm == .Rack {
         let legs = std.mem.take(mut stages[slot].legs)
         let wet = std.mem.replace(mut stages[slot].wet, Planes {})
         let offset = stages[slot].offset
@@ -318,8 +337,8 @@ priv fn run_insert(mut stages: Vec<Processor>, slot: u64, p: Plan, clock: conduc
         stages[slot].wet = move wet
         stages[slot].legs = move legs
         blend(mut stages[slot], clock, mut block, times, rate, n, lead)
-    } else if stages[slot].algorithm == .Hosted {
-        let h = stages[slot].kernel
+    } else if stages[slot].effect.algorithm == .Hosted {
+        let h = stages[slot].effect.kernel
         let index = stages[slot].device
         plugin_insert(mut hosts[h], mut stages[slot], p.devices[index], clock, sources, mut block, times, rate, n, lead)?
     } else {
@@ -342,11 +361,28 @@ priv fn quiescent(params: Bank, last: u64) -> bool {
     true
 }
 
+priv fn effect_tick(mut s: Effect, d: Device, mut kernels: Vec<patch.State>, params: [f64], frame: fx.Frame, seconds: f64)
+        -> (f32, f32) needs { patch.Jit } {
+    match s.algorithm {
+        .Dynamics => fx.dynamics_tick(mut s.dynamics[0], params, frame),
+        .TimeFx => fx.time_tick(mut s.time_fx[0], params, frame),
+        .Space => fx.space_tick(mut s.space[0], params, frame),
+        .Color => fx.color_tick(mut s.color[0], params, frame),
+        .Patch => {
+            let .Some(program) = d.program else { assert false; return (0.0, 0.0) }
+            let input = patch.Input { left: frame.left.to_f64(), right: frame.right.to_f64(), beats: frame.beats, seconds, bpm: frame.bpm }
+            let y = patch.process(program, mut kernels[s.kernel], params, input)
+            (y.left.to_f32(), y.right.to_f32())
+        }
+        .Rack | .Hosted => { assert false; return (0.0, 0.0) }
+    }
+}
+
 priv fn process_span(mut proc: Processor, p: Plan, clock: conductor.Clock, mut kernels: Vec<patch.State>,
                      sources: [Bus], mut block: Planes, times: [Time], rate: u64, first: u64, end: u64, priming: bool) needs { patch.Jit } {
-        if proc.algorithm == .Space && proc.key == std.u64.MAX && proc.mods.is_empty() &&
+        if proc.effect.algorithm == .Space && proc.key == std.u64.MAX && proc.mods.is_empty() &&
                 (priming || quiescent(proc.params, behind(times[end - 1].frame, proc.offset))) &&
-                fx.space_skip_silent(proc.space[0], block.left[first..end], block.right[first..end]) { return }
+                fx.space_skip_silent(proc.effect.space[0], block.left[first..end], block.right[first..end]) { return }
         for i in first..end {
             let t = clock_at(clock, times, i, proc.offset, rate)
             let x = Pair { l: block.left[i], r: block.right[i] }
@@ -361,23 +397,11 @@ priv fn process_span(mut proc: Processor, p: Plan, clock: conductor.Clock, mut k
             if !priming { automate(mut proc.params, t) }
             for mod in proc.mods { proc.params.values[mod.slot] = mod.values[i].to_f64() }
             let params = proc.params.values
-            if proc.sync != std.u64.MAX {
+            if proc.effect.sync != std.u64.MAX {
                 frame.synced = true
-                frame.interval = wire.interval(clock, t.tick, params[proc.sync])
+                frame.interval = wire.interval(clock, t.tick, params[proc.effect.sync])
             }
-            let (l, r) = match proc.algorithm {
-                .Dynamics => fx.dynamics_tick(mut proc.dynamics[0], params, frame),
-                .TimeFx => fx.time_tick(mut proc.time_fx[0], params, frame),
-                .Space => fx.space_tick(mut proc.space[0], params, frame),
-                .Color => fx.color_tick(mut proc.color[0], params, frame),
-                .Patch => {
-                    let .Some(program) = p.devices[proc.device].program else { assert false; return }
-                    let input = patch.Input { left: x.l.to_f64(), right: x.r.to_f64(), beats: t.beats, seconds: t.seconds, bpm: t.bpm }
-                    let y = patch.process(program, mut kernels[proc.kernel], params, input)
-                    (y.left.to_f32(), y.right.to_f32())
-                }
-                .Rack | .Hosted => { assert false; return }
-            }
+            let (l, r) = effect_tick(mut proc.effect, p.devices[proc.device], mut kernels, params, frame, t.seconds)
             block.left[i] = l
             block.right[i] = r
         }

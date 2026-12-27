@@ -8,7 +8,7 @@ BUILD := $(CURDIR)/build
 BC := $(BLOOD) --db $(BUILD)/db
 GUI := BLOOD_CC="$(CURDIR)/tools/cc"
 
-.PHONY: bootstrap load worker headless desk studio check plugin test-dsp test-session test-decision test-desk test-writing test-language test-sound test-record test-interchange test-studio test-windows test-compat
+.PHONY: bootstrap load worker headless desk studio check plugin test-clap test-dsp test-session test-decision test-desk test-writing test-language test-sound test-record test-interchange test-studio test-windows test-compat
 bootstrap:
 	@tools/bootstrap $(if $(filter desk studio test-desk test-studio test-windows check,$(MAKECMDGOALS)),desk)
 
@@ -33,8 +33,11 @@ desk: headless
 
 studio: headless desk
 
-plugin: bootstrap
-	$(MAKE) -C pkg/dsp plugin
+plugin: load
+	$(MAKE) -C pkg/clap plugin
+
+test-clap: headless
+	$(MAKE) -C pkg/clap qualify
 
 test-dsp: bootstrap
 	$(MAKE) -C pkg/dsp check
@@ -91,4 +94,4 @@ test-studio: studio
 test-windows: studio
 	python3 tools/check-windows.py "$(BUILD)/bmz"
 
-check: test-session test-decision test-desk test-writing test-language test-sound test-record test-interchange test-studio
+check: test-session test-decision test-desk test-writing test-language test-sound test-record test-interchange test-studio test-clap

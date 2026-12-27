@@ -1,0 +1,236 @@
+namespace sound
+
+// CLAP addresses select the logical keys, not the sounding slots. A mono
+// instrument can have sixteen different addressable keys but only one gate.
+@derive(Copy)
+priv struct PlugKey {
+    channel: i32 = -1
+    key: i32 = -1
+    note_id: i32 = -1
+    tone: u64 = 0
+    held: bool = false
+    released: u64 = 0
+    velocity: f64 = 0.0
+    pitch: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct PlugGesture {
+    slot: u64
+    order: u64
+    tone: u64
+    pitch: f64 = 0.0
+    value: f64 = 0.0
+    lane: u64 = 0
+}
+
+priv const PLUG_GESTURES: u64 = 4096
+
+priv struct PlugVoice {
+    latency: u64 = 0
+    tail: u64 = 0
+    player: Player = Player {}
+    // Fixed, reusable arguments to the engine's event handlers. No score,
+    // transport schedule or growing history is constructed for a live note.
+    live: perform.Plan = perform.Plan { part: "", mode: "", instrument: "" }
+    keys: [PlugKey; 16] = [PlugKey {}; 16]
+    serial: u64 = 1
+    tuning_lane: bool = false
+    pending: Vec<PlugGesture> = []
+}
+
+priv fn plug_voice(d: Device, mode: str, rate: u64, mut kernels: Vec<patch.State>) -> PlugVoice
+        needs { patch.Jit } fails { roll.Error } {
+    let kind = native_source(d)?
+    let s = PlugVoice { player: Player { kind, rate } }
+    // A standalone kit has no pad routes in DeviceState.
+    if kind == .Kit { return s }
+    s.pending = Vec.with_capacity<PlugGesture>(PLUG_GESTURES)
+    s.tuning_lane = d.id is "sampler.sfz" | "sampler.dir" | "sampler.zones" | "synth.string_instrument" | "synth.woodwind"
+    if d.program is .Some(program) { s.tuning_lane = (program.graph.expression_reads & (1u64 << 3)) != 0 }
+    for i in 0..s.keys.len() {
+        s.live.tones.push(perform.Tone { index: i, voice: i, id: 0, group: 0, at: 0, dur: 0,
+            onset: 0.0, release: 0.0, pitch: 0.0, velocity: 0.0, written: roll.Site {},
+            pitch_site: roll.Site {}, call: roll.Site {}, placement: roll.Site {} })
+    }
+    for lane in ["volume", "pan", "expression", "tuning", "level", "vibrato", "brightness", "pressure"] {
+        s.live.controls.push(perform.Control { kind: "expression", at: 0.0, value: 0.0, lane: lane.clone(), site: roll.Site {} })
+    }
+    if kind == .Program || kind == .Sample {
+        s.player.mono = mode is "Mono" | "MonoLegato"
+        s.player.retrigger = mode == "Mono"
+        if s.player.mono { s.player.held = Vec.with_capacity<HeldNote>(s.keys.len()) }
+    }
+    if d.bank is .Some(bank) {
+        let sampler = sampling.start(bank, rate)
+        sampler.poly_legato = mode == "PolyLegato"
+        s.player.samples.push(move sampler)
+    } else {
+        let n = if s.player.mono { 1u64 } else { s.keys.len() }
+        s.player.voices = Vec.filled<Voice>(n, Voice {})
+        prepare_voices(mut s.player, d, s.live, Options { rate }, mut kernels, Setup {})?
+        s.latency = s.player.latency
+    }
+    move s
+}
+
+// Prefer unused slots so the tail of a released key can keep ringing. Then
+// take the oldest release (ties by slot), or the oldest still-held press.
+priv fn plug_slot(keys: [PlugKey]) -> u64 {
+    let best = 0u64
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k.tone == 0 { return i }
+        let old = keys[best]
+        if (old.held && !k.held) || (old.held && k.held && k.tone < old.tone) ||
+            (!old.held && !k.held && k.released < old.released) { best = i }
+    }
+    best
+}
+
+priv fn plug_selects(e: PlugEvent, k: PlugKey) -> bool {
+    k.held && (e.channel == -1 || e.channel == k.channel) && (e.key == -1 || e.key == k.key) &&
+        (e.note_id == -1 || e.note_id == k.note_id)
+}
+
+// Controllers are applied first. Within this frame releases precede attacks,
+// which precede expression, but nothing can pass its own slot's earlier event.
+priv fn plug_queue(mut pending: Vec<PlugGesture>, g: PlugGesture) {
+    let i = pending.len()
+    pending.push(g)
+    while i > 0 && pending[i - 1].order > g.order && pending[i - 1].slot != g.slot {
+        pending[i] = pending[i - 1]
+        i -= 1
+    }
+    pending[i] = g
+}
+
+priv fn plug_note(mut s: PlugVoice, d: Device, mut kernels: Vec<patch.State>, e: PlugEvent, t: Time) needs { patch.Jit } {
+    if s.player.kind == .Kit { return }
+    // At most one outstanding release per slot once other events are barred.
+    let limit = PLUG_GESTURES - s.keys.len()
+    if e.kind == 2 || e.kind == 3 {
+        for i in 0..s.keys.len() {
+            if !plug_selects(e, s.keys[i]) { continue }
+            s.keys[i].held = false
+            s.keys[i].released = t.frame
+            plug_queue(mut s.pending, PlugGesture { slot: i, order: 0, tone: s.keys[i].tone })
+        }
+        return
+    }
+    if !e.value.is_finite() { return }
+    if e.kind == 5 || e.kind == 6 {
+        let bend = e.kind == 5
+        let v = if bend { e.value.to_f32() } else { e.value.to_f32().clamp(0.0, 1.0) }
+        let c = perform.Control { kind: if bend { "bend" } else { "cc" }, number: e.index,
+            value: v.to_f64(), at: t.seconds, site: roll.Site {} }
+        if d.bank is .Some(bank) { sampling.control(mut s.player.samples[0], bank, c) }
+        else if bend { s.player.bend.value = c.value }
+        else { controller(mut s.player, d, c, t.frame, mut kernels) }
+        return
+    }
+    if e.kind == 1 {
+        if e.key < 0 || e.key > 127 || s.pending.len() >= limit { return }
+        let i = plug_slot(s.keys)
+        let k = PlugKey { channel: e.channel, key: e.key, note_id: e.note_id, tone: s.serial, held: true,
+            velocity: e.value.to_f32().clamp(0.0, 1.0).to_f64(), pitch: e.key.to_f64() }
+        s.serial = if s.serial == std.u64.MAX { 1u64 } else { s.serial + 1 }
+        s.keys[i] = k
+        plug_queue(mut s.pending, PlugGesture { slot: i, order: 3, tone: k.tone, pitch: k.pitch, value: k.velocity })
+        return
+    }
+    let lane = if e.kind == 11 { 7u64 } else { match e.index {
+        0 => 0u64, 1 => 1, 2 => 3, 3 => 5, 4 => 2, 5 => 6, 6 => 7, _ => return,
+    } }
+    let value = match lane {
+        0 => e.value.max(0.0), 1 => e.value.clamp(0.0, 1.0) * 2.0 - 1.0, _ => e.value,
+    }
+    for i in 0..s.keys.len() {
+        if s.pending.len() >= limit { break }
+        let k = s.keys[i]
+        if !plug_selects(e, k) { continue }
+        if lane == 3 && !s.tuning_lane {
+            let pitch = k.key.to_f64() + value
+            if pitch == k.pitch { continue }
+            s.keys[i].pitch = pitch
+            plug_queue(mut s.pending, PlugGesture { slot: i, order: 3, tone: k.tone, pitch, value: k.velocity })
+        } else {
+            plug_queue(mut s.pending, PlugGesture { slot: i, order: 4, tone: k.tone, lane, value: value.to_f32().to_f64() })
+        }
+    }
+}
+
+priv fn plug_dispatch(mut p: Player, mut live: perform.Plan, d: Device, mut kernels: Vec<patch.State>,
+                      values: [f64], frame: u64, g: PlugGesture) needs { patch.Jit } {
+    let i = g.slot
+    let e = Event { frame, order: g.order, slot: if p.mono { 0u64 } else { i }, index: i }
+    if g.order == 3 {
+        let old = live.tones[i].id
+        // A stolen mono key is no longer addressable. Drop it before reusing
+        // its tone record, or a later foreground release could resurrect it.
+        if p.mono && old != 0 && old != g.tone {
+            if p.held.find_index({ k => k.tone == old }) is .Some(j) {
+                let _ = try p.held.remove(j)
+                key_lift(mut p, old, frame)
+            }
+        }
+        live.tones[i].legato = old == g.tone
+        live.tones[i].tie_from = if old == g.tone { old } else { 0u64 }
+        live.tones[i].id = g.tone
+        live.tones[i].group = g.tone
+        live.tones[i].pitch = g.pitch
+        live.tones[i].velocity = g.value
+    } else if g.order == 4 {
+        if p.kind == .String && g.lane != 3 {
+            voices.string_expression(mut p.strings[0], g.tone, g.lane, g.value)
+            return
+        }
+        e.index = g.lane
+        e.lane = g.lane
+        e.value = g.value
+        live.controls[g.lane].tone = g.tone
+        live.controls[g.lane].voice = i
+        live.controls[g.lane].value = g.value
+    }
+    if d.bank is .Some(bank) { sample_event(mut p, bank, live, e) }
+    else { voice_event(mut p, d, live, e, values, mut kernels) }
+}
+
+priv fn plug_sample(mut s: PlugVoice, d: Device, mut kernels: Vec<patch.State>, values: [f64], t: Time) -> Pair needs { patch.Jit } {
+    if !s.pending.is_empty() {
+        for g in s.pending {
+            // The shared string bridge collects simultaneous attacks before
+            // assigning fingers. Only the last owner per slot can be present.
+            if s.player.kind == .String && g.tone != s.keys[g.slot].tone { continue }
+            plug_dispatch(mut s.player, mut s.live, d, mut kernels, values, t.frame, g)
+        }
+        s.pending.clear()
+    }
+    voice_frame(mut s.player, d, values, t, mut kernels)
+}
+
+// The caller rewinds the compiled kernels separately. Keep the slot maps,
+// parameter values and every reserved buffer, including the live event queue.
+priv fn plug_voice_reset(mut s: PlugVoice, d: Device) needs { dsp.Math } {
+    s.serial = 1
+    s.keys = [PlugKey {}; 16]
+    s.pending.clear()
+    for tone in mut s.live.tones { tone.id = 0 }
+    s.player.sounding.clear()
+    s.player.held.clear()
+    s.player.ages.clear()
+    s.player.key_cursor = 0
+    for key in mut s.player.keys { key = PlayedKey {} }
+    for v in mut s.player.voices { v = Voice {} }
+    s.player.draining = false
+    s.player.bend = Glide {}
+    s.player.sustain = false
+    s.player.cc = 1.0
+    s.player.breath = 1.0
+    s.player.modulation = -1.0
+    s.player.color = -1.0
+    for v in mut s.player.basic { v = voices.basic_new(d.id, s.player.rate, d.values) }
+    for v in mut s.player.wind { voices.wind_silence(mut v) }
+    for v in mut s.player.strings { voices.string_reset(mut v, d.values) }
+    if d.bank is .Some(bank) { sampling.reset(mut s.player.samples[0], bank) }
+}

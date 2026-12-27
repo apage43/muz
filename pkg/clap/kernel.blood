@@ -1,0 +1,85 @@
+namespace clap
+
+// The host gets a generation-checked handle, never a pointer to a Blood
+// object. The only mutable owner is the current nonblocking box lease. A
+// one-element vector keeps the actual state in place across thread changes.
+priv extern service Describe {
+    fn state(ctx: u64, data: [u8], latency: u64, tail: u64) -> i32 = "bmz_kernel_state"
+    fn param(ctx: u64, name: [u8], unit: [u8], labels: [u8], low: f64, high: f64, initial: f64,
+             value: f64, offset: u64, flags: u32) -> i32 = "bmz_kernel_param"
+}
+
+priv fn describe(ctx: u64, p: sound.PlugPreset, u: sound.PlugUnit) -> bool needs { Describe } {
+    if Describe.state(ctx, p.raw, u.latency, u.tail) == 0 { return false }
+    for param in p.params {
+        let flags = if param.stepped { 1u32 } else { 0u32 }
+        if param.automatable { flags += 2 }
+        let name = if param.label.is_empty() { param.name } else { param.label }
+        if Describe.param(ctx, name, param.unit, param.labels, param.low, param.high, param.initial,
+                          param.value, param.offset, flags) == 0 { return false }
+    }
+    true
+}
+
+@export("bmz_kernel_open")
+pub fn create(ctx: u64, instrument: u32, rate: u32, data: [u8]) -> u64 {
+    // Sample imports run synchronously on the control thread. Don't create
+    // worker threads or attach a task pool to a host which can unload us.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks.Deterministic, waves.Codec, patch.Jit, Describe } {
+        let (p, u) = try { sound.plug_prepare(data, instrument != 0, rate.to_u64())? } catch { _ => return 0 }
+        if !describe(ctx, p, u) { sound.plug_finish(mut u); return 0 }
+        let box = Vec.with_capacity<sound.PlugUnit>(1)
+        box.push(move u)
+        std.hot.box_new_shared(move box)
+    }
+}
+
+@export("bmz_kernel_close")
+pub fn destroy(token: u64) -> i32 {
+    let box = std.hot.box_into_inner<Vec<sound.PlugUnit>>(token)
+    provide { patch.Jit } { sound.plug_finish(mut box[0]) }
+    1
+}
+
+@export("bmz_kernel_reset")
+pub fn reset(token: u64) -> i32 {
+    std.hot.try_with_box_mut<Vec<sound.PlugUnit>, i32>(token) { mut box =>
+        provide { patch.Jit } { sound.plug_reset(mut box[0]) }
+        1
+    } ?? 0
+}
+
+@export("bmz_kernel_event")
+pub fn event(token: u64, kind: i32, channel: i32, key: i32, note_id: i32, index: i32, value: f64) -> i32 {
+    let e = sound.PlugEvent { kind, channel, key, note_id, index, value }
+    std.hot.try_with_box_mut<Vec<sound.PlugUnit>, i32>(token) { mut box =>
+        provide { patch.Jit } { sound.plug_apply(mut box[0], e) }
+        1
+    } ?? 0
+}
+
+@export("bmz_kernel_block")
+pub fn render(token: u64, in_place: u32, mut left: [f32], mut right: [f32],
+              main_l: [f32], main_r: [f32], side_l: [f32], side_r: [f32]) -> i32 {
+    // Mutable output planes must stay in this C entry's borrow scope.
+    let key = std.hot.box_key<Vec<sound.PlugUnit>>()
+    let .Claimed(pair) = std.hot.try_box_lease<Vec<sound.PlugUnit>>(token, key) else { return 0 }
+    let (lease, box) = move pair
+    provide { patch.Jit } {
+        sound.plug_render(mut box[0], mut left, mut right, in_place != 0, main_l, main_r, side_l, side_r)
+    }
+    std.hot.box_restore(move lease, move box)
+    1
+}
+
+// Blood emits IR from a program root. Keep every checked C entry reachable;
+// no program entry or executable constructor survives the shared-library link.
+pub fn main() {
+    let t = create(0, 1, 48000, [])
+    if t == 0 { return }
+    let l = [0.0f32; 256]
+    let r = [0.0f32; 256]
+    assert event(t, 1, 0, 60, -1, 0, 0.8) == 1
+    assert render(t, 0, mut l, mut r, [], [], [], []) == 1
+    assert reset(t) == 1 && destroy(t) == 1
+}

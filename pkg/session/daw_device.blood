@@ -1,7 +1,7 @@
 namespace session
 
-priv const DAW_INSTRUMENT: str = "com.plausiblyreliable.muz2.instrument"
-priv const DAW_EFFECT: str = "com.plausiblyreliable.muz2.fx"
+priv const DAW_INSTRUMENT: str = "com.plausiblyreliable.bmz.instrument"
+priv const DAW_EFFECT: str = "com.plausiblyreliable.bmz.fx"
 
 priv fn daw_member(mut xml: str, mut files: Vec<DawFile>, suffix: str, move data: std.bytes.Bytes) {
     // The envelope, not just the opaque state, participates in host identity.
@@ -59,12 +59,12 @@ priv fn daw_finish(move s: DawNative, voice: str, program: str, asset: Option<st
     s.data.push_str(after)
 
     let plugin = if s.instrument { DAW_INSTRUMENT } else { DAW_EFFECT }
-    let name = if s.instrument { "Muz2" } else { "Muz2 FX" }
+    let name = if s.instrument { "BMZ" } else { "BMZ FX" }
     let role = if s.instrument { "instrument" } else { "audioFX" }
     xml.push("<ClapPlugin id=\"${s.id}\" name=\"${x_xml(s.path)}\" comment=\"muz2-state:")
     let raw = s.data.view_of()[8 + plugin.len()..]
     std.enc.push_base64(mut xml, raw, raw.len(), .Standard)
-    xml.push("\" deviceID=\"$plugin\" deviceName=\"$name\" deviceRole=\"$role\" loaded=\"true\" pluginVersion=\"0.2.0\"><Parameters>")
+    xml.push("\" deviceID=\"$plugin\" deviceName=\"$name\" deviceRole=\"$role\" loaded=\"true\" pluginVersion=\"0.1.0\"><Parameters>")
     xml.push(s.params)
     xml.push("</Parameters><Enabled id=\"${x_id(mut next)}\" name=\"On/Off\" value=\"true\"/>")
     daw_member(mut xml, mut files, "clap-preset", move s.data)

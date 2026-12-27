@@ -119,6 +119,22 @@ pub fn silence(mut state: Player) {
     state.dirty = false
 }
 
+/// Rewind the performance as well as silencing it. Region choice depends
+/// on the event counter, round-robin scopes, keyswitches and controller bank.
+pub fn reset(mut state: Player, bank: Bank) {
+    silence(mut state)
+    state.frame = 0
+    state.event = 0
+    state.next = 0
+    state.unanswered = 0
+    state.switch = bank.program.default_switch
+    state.previous = -1
+    state.musical_previous = -1
+    state.bend = SampleRamp {}
+    for seq in mut state.sequences { seq = Sequence {} }
+    for i in 0..state.cc.len() { state.cc[i] = bank.program.cc[i] }
+}
+
 @overflow(wrap)
 priv fn sample_mix(n: u64) -> u64 {
     let z = n + 0x9e3779b97f4a7c15

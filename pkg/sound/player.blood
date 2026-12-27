@@ -76,6 +76,18 @@ priv struct Player {
     ages: Vec<f64> = []
 }
 
+priv fn native_source(d: Device) -> Source fails { roll.Error } {
+    if d.bank.is_some() { return .Sample }
+    if d.program.is_some() { return .Program }
+    match d.id {
+        "synth.kit" => .Kit,
+        "synth.string_instrument" => .String,
+        "synth.woodwind" | "synth.waveguide" => .Wind,
+        "synth.studio" | "synth.drums" | "sampler.clean_strat" | "vocal.synth" => .Basic,
+        _ => fail issue(d.site, "E0374", "Missing audio source `${d.path}`"),
+    }
+}
+
 priv fn player(m: score.Score, plan: perform.Plan, p: Plan, r: Route, opts: Options, start: u64,
                keys: bool, mut kernels: Vec<patch.State>, meter: Setup) -> Player needs { patch.Jit } fails { roll.Error } {
     let d = p.devices[r.source]
@@ -83,14 +95,7 @@ priv fn player(m: score.Score, plan: perform.Plan, p: Plan, r: Route, opts: Opti
     let out = Player { device: r.source, rate: opts.rate, bank: controls(m, opts, d),
         kit_pad: r.note != std.u64.MAX && !m.routing.tracks[r.track].expanded }
     out.kind = if d.hosted { Source.Hosted } else if !keys && sung_frames(d) != 0 { Source.Sung }
-        else if d.bank.is_some() { Source.Sample } else if d.program.is_some() { Source.Program }
-        else { match d.id {
-            "synth.kit" => Source.Kit,
-            "synth.string_instrument" => Source.String,
-            "synth.woodwind" | "synth.waveguide" => Source.Wind,
-            "synth.studio" | "synth.drums" | "sampler.clean_strat" | "vocal.synth" => Source.Basic,
-            _ => fail issue(d.site, "E0374", "Missing audio source `${d.path}`"),
-        } }
+        else { native_source(d)? }
     if out.kind == .Kit || out.kind == .Sung { return out }
     if keys && r.note != std.u64.MAX && !out.kit_pad && plan.tones[0].pitch.round() != r.note.to_f64() {
         out.kind = .None
@@ -109,6 +114,12 @@ priv fn player(m: score.Score, plan: perform.Plan, p: Plan, r: Route, opts: Opti
         out.samples.push(move sampler)
         return out
     }
+    prepare_voices(mut out, d, plan, opts, mut kernels, meter)?
+    move out
+}
+
+priv fn prepare_voices(mut out: Player, d: Device, plan: perform.Plan, opts: Options,
+                       mut kernels: Vec<patch.State>, meter: Setup) needs { patch.Jit } fails { roll.Error } {
     out.sounding = Vec.with_capacity<u64>(out.voices.len())
     if d.program is .Some(program) {
         out.latency = patch.latency(program)
@@ -122,7 +133,7 @@ priv fn player(m: score.Score, plan: perform.Plan, p: Plan, r: Route, opts: Opti
             out.programs.push(kernels.len())
             kernels.push(move state)
         }
-        return out
+        return
     }
 
     if out.kind == .String {
@@ -139,7 +150,7 @@ priv fn player(m: score.Score, plan: perform.Plan, p: Plan, r: Route, opts: Opti
         // before the first sample. Only tuning follows the hand glide.
         out.events.retain { e => e.order < 7 && !string_expression(e) }
         out.strings.push(move v)
-        return out
+        return
     }
     for i in 0..out.voices.len() {
         match out.kind {
@@ -148,7 +159,6 @@ priv fn player(m: score.Score, plan: perform.Plan, p: Plan, r: Route, opts: Opti
             _ => {},
         }
     }
-    out
 }
 
 priv fn string_expression(e: Event) -> bool {
@@ -199,12 +209,12 @@ priv fn program_voice(mut v: Voice, mut kernel: patch.State, program: patch.Prog
     }
 }
 
-priv fn program_frame(mut s: Player, program: patch.Program, t: Time, mut kernels: Vec<patch.State>) -> Pair needs { patch.Jit } {
+priv fn program_frame(mut s: Player, program: patch.Program, values: [f64], t: Time, mut kernels: Vec<patch.State>) -> Pair needs { patch.Jit } {
     let sum = [0.0f32; 8]
     let j = 0u64
     while j < s.sounding.len() {
         let i = s.sounding[j]
-        program_voice(mut s.voices[i], mut kernels[s.programs[i]], program, s.bank.values,
+        program_voice(mut s.voices[i], mut kernels[s.programs[i]], program, values,
             i, s.rate, t, s.bend.value.to_f32(), mut sum)
         if s.voices[i].active { j += 1 } else { let _ = try s.sounding.remove(j) }
     }
@@ -215,7 +225,7 @@ priv fn program_frame(mut s: Player, program: patch.Program, t: Time, mut kernel
     Pair { l: y.left.to_f32(), r: y.right.to_f32() }
 }
 
-priv fn acoustic(mut s: Player, i: u64, t: Time) -> Pair needs { dsp.Math } {
+priv fn acoustic(mut s: Player, i: u64, values: [f64], t: Time) -> Pair needs { dsp.Math } {
     if s.kind == .String {
         let tuning = s.voices[i].lanes[3]
         let expression = if s.modulation < 0.0 { s.cc } else { (0.3 + 0.9 * s.modulation) * s.cc }
@@ -250,31 +260,37 @@ priv fn acoustic(mut s: Player, i: u64, t: Time) -> Pair needs { dsp.Math } {
         vibrato: defined(x[5], s.modulation) }
     let volume = defined(x[0], 1.0) * defined(x[4], 1.0)
     let pan = defined(x[1], 0.0)
-    let (l, r) = voices.wind_tick(mut s.wind[i], s.bank.values, g, bend, volume, pan, s.breath, s.cc)
+    let (l, r) = voices.wind_tick(mut s.wind[i], values, g, bend, volume, pan, s.breath, s.cc)
     s.voices[i].active = voices.wind_active(s.wind[i])
     Pair { l, r }
 }
 
-priv fn builtin(mut s: Player, t: Time) -> Pair needs { dsp.Math } {
+priv fn voice_frame(mut s: Player, d: Device, values: [f64], t: Time, mut kernels: Vec<patch.State>) -> Pair needs { patch.Jit } {
+    if d.bank is .Some(bank) {
+        let (l, r) = sampling.tick(mut s.samples[0], bank, values)
+        return Pair { l, r }
+    }
+    if s.sounding.is_empty() && !s.draining && s.kind != .String { return Pair {} }
+    if d.program is .Some(program) { return program_frame(mut s, program, values, t, mut kernels) }
     let mix = Pair {}
     let j = 0u64
     while j < s.sounding.len() {
         let i = s.sounding[j]
         if s.kind == .Basic {
-            mix.l += voices.basic_sample(mut s.basic[i], s.bank.values)
+            mix.l += voices.basic_sample(mut s.basic[i], values)
             s.voices[i].active = voices.basic_active(s.basic[i])
         } else {
-            let x = acoustic(mut s, i, t)
+            let x = acoustic(mut s, i, values, t)
             mix.l += x.l
             mix.r += x.r
         }
         if s.voices[i].active { j += 1 } else { let _ = try s.sounding.remove(j) }
     }
     if s.kind == .Basic {
-        mix.l *= dsp.studio_gain(s.bank.values[0])
+        mix.l *= dsp.studio_gain(values[0])
         mix.r = mix.l
     } else if s.kind == .String {
-        let (l, r) = voices.string_mix(mut s.strings[0], s.bank.values, t.frame)
+        let (l, r) = voices.string_mix(mut s.strings[0], values, t.frame)
         mix = Pair { l, r }
     }
     mix
@@ -304,16 +320,9 @@ priv fn play_block(mut s: Player, p: Plan, plan: perform.Plan, mut kernels: Vec<
             let event = s.events[s.cursor]
             s.cursor += 1
             if d.bank is .Some(bank) { sample_event(mut s, bank, plan, event) }
-            else { voice_event(mut s, d, plan, event, mut kernels) }
+            else { voice_event(mut s, d, plan, event, s.bank.values, mut kernels) }
         }
-        let pair = Pair {}
-        if d.bank is .Some(bank) {
-            let (l, r) = sampling.tick(mut s.samples[0], bank, s.bank.values)
-            pair = Pair { l, r }
-        } else if !s.sounding.is_empty() || s.draining || s.kind == .String {
-            if d.program is .Some(program) { pair = program_frame(mut s, program, t, mut kernels) }
-            else { pair = builtin(mut s, t) }
-        }
+        let pair = voice_frame(mut s, d, s.bank.values, t, mut kernels)
         bus.left[i] = pair.l
         bus.right[i] = pair.r
     }

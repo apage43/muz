@@ -1,0 +1,136 @@
+namespace patch
+
+// Stream rows rather than building a recursive JSON value for every sample.
+// The row limit also bounds the per-frame mipmap descriptors for tiny waves.
+priv fn daw_table(mut d: DawRead, data: std.json.Cursor, op: Op) -> u64 fails { std.json.Bad, roll.Error } {
+    let table = Table {}
+    let rows = data
+    let duration = 0.0
+    while rows.next_elem()? is .Some(r) {
+        if d.rows >= 262144 { fail daw_bad("too many table rows") }
+        d.rows += 1
+        let row = Vec.new<f64>()
+        let cells = r
+        while cells.next_elem()? is .Some(cell) {
+            if (op == .Shape && row.len() == 2) || (op == .Mseg && row.len() == 3) { fail daw_bad("oversized table row") }
+            if d.cells >= 4194304 { fail daw_bad("too many table entries") }
+            d.cells += 1
+            row.push(daw_scalar(cell)?)
+        }
+        if op == .Shape {
+            let n = table.rows.len()
+            if row.len() != 2 || (n != 0 && table.rows[n - 1][0] >= row[0]) { fail daw_bad("invalid shape knots") }
+        } else if op == .Mseg {
+            if row.len() != 3 || row[0] < 0.0 { fail daw_bad("invalid envelope segment") }
+            duration += row[0]
+            // Retirement and the segment cursor count samples in u64.
+            if duration > 1.0e13 { fail daw_bad("envelope duration out of range") }
+        } else if row.is_empty() { fail daw_bad("empty wavetable frame") }
+        table.rows.push(move row)
+    }
+    if (op == .Shape && table.rows.len() < 2) || (op == .Wavetable && table.rows.is_empty()) { fail daw_bad("empty table") }
+    let id = d.p.tables.len()
+    d.p.tables.push(move table)
+    id
+}
+
+priv fn daw_read_zone(v: std.json.Cursor) -> muse.Value fails { std.json.Bad, roll.Error } {
+    daw_arity(v, 17)?
+    let z = muse.record()
+    let path = v.field("path")?.as_str()?
+    if path.trim().is_empty() || path.contains("\0") { fail daw_bad("invalid sample path") }
+    muse.put(mut z, "path", muse.Value { kind: "str", text: move path })
+    let warp = match v.field("warp")?.as_str()? {
+        "None" => "none", "BeatsWsola" => "beats_wsola", "Spectral" => "spectral",
+        _ => fail daw_bad("invalid sample warp"),
+    }
+    muse.put(mut z, "warp", muse.string(warp))
+    let pan = daw_scalar(v.field("pan")?)?
+    let stretch = v.field("stretch")?.as_f64()?
+    if pan.abs() > 1.0 || stretch <= 0.0 { fail daw_bad("invalid zone pan or stretch") }
+    muse.put(mut z, "pan", muse.num(pan))
+    muse.put(mut z, "stretch", muse.num(stretch))
+    muse.put(mut z, "gain_db", muse.num(daw_scalar(v.field("gain_db")?)?))
+    muse.put(mut z, "root_midi", muse.num(v.field("root_midi")?.as_f64()?))
+    for key in ["lokey", "hikey", "lovel", "hivel"] { muse.put(mut z, key, muse.num(daw_bounded(v, key, 127)?.to_f64())) }
+    for key in ["one_shot", "reverse"] { muse.put(mut z, key, muse.boolean(v.field(key)?.as_bool()?)) }
+    let offset = v.field("offset_s")?.as_f64()?
+    muse.put(mut z, "offset_s", muse.num(offset))
+    let end = v.field("end_s")?
+    if end.kind()? != .Null {
+        let stop = end.as_f64()?
+        if stop <= offset { fail daw_bad("empty sample slice") }
+        muse.put(mut z, "end_s", muse.num(stop))
+    }
+    let bounds = v.field("loop_bounds_s")?
+    if bounds.kind()? != .Null {
+        let .Some(lo) = bounds.next_elem()? else { fail daw_bad("missing loop start") }
+        let a = lo.as_f64()?
+        let .Some(hi) = bounds.next_elem()? else { fail daw_bad("missing loop end") }
+        let b = hi.as_f64()?
+        if bounds.next_elem()?.is_some() || a < 0.0 || b <= a { fail daw_bad("invalid loop bounds") }
+        muse.put(mut z, "loop_bounds_s", muse.list([muse.num(a), muse.num(b)]))
+    }
+    if v.field("choke_group")?.kind()? != .Null { muse.put(mut z, "choke_group", muse.num(daw_bounded(v, "choke_group", 16)?.to_f64())) }
+    let song = v.field("song_seconds")?
+    if song.kind()? != .Null { muse.put(mut z, "song_seconds", muse.num(song.as_f64()?)) }
+    move z
+}
+
+@derive(Copy)
+priv struct DawBank { first: u64, count: u64 }
+
+// The writer concatenates disjoint banks. Multiple readers (in particular
+// stereo pairs) may address exactly the same span; load that PCM only once.
+priv fn daw_bank(mut d: DawRead, first: u64, count: u64) -> u64 fails { roll.Error } {
+    if count == 0 || first >= d.zones.len() || count > d.zones.len() - first { fail daw_bad("invalid sample bank span") }
+    let id = d.bank_ids[first]
+    if id != NO_REG {
+        if d.banks[id].first != first || d.banks[id].count != count { fail daw_bad("overlapping sample banks") }
+        return id
+    }
+    let next = d.banks.len()
+    for k in first..first + count {
+        if d.bank_ids[k] != NO_REG { fail daw_bad("overlapping sample banks") }
+        d.bank_ids[k] = next
+    }
+    d.banks.push(DawBank { first, count })
+    next
+}
+
+// Charge decoded stereo frames (including repeated files across distinct
+// banks) before load_reader starts decoding the bank in parallel.
+priv fn daw_frames(path: str) -> u64 needs { std.sys.Fs, waves.Codec } fails { roll.Error } {
+    try {
+        let os = std.path.OsPath.from_str(path)
+        if std.sys.Fs.stat_follow_os(os)?.kind != .File { fail daw_bad("expected a regular sample file") }
+        let file = std.sys.Fs.mmap_ro_os(os)?
+        defer file.close()?
+        waves.inspect(path, file.view_of(), false)?.frames
+    } catch {
+        std.sys.IoError { .. } => fail daw_bad("cannot read sample $path"),
+        std.os.Errno { .. } => fail daw_bad("cannot release sample mapping"),
+        _ => ?
+    }
+}
+
+priv fn daw_load_banks(mut d: DawRead) needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { roll.Error } {
+    let remaining = 67108864u64
+    for bank in d.banks {
+        let items = Vec.with_capacity<muse.Value>(bank.count)
+        let files = Set.new<str>()
+        for n in bank.first..bank.first + bank.count {
+            let zone = std.mem.replace(mut d.zones[n], muse.Value {})
+            let path = book.recording(".", muse.field(zone, "path").text)
+            if !files.contains(path) {
+                let frames = daw_frames(path)?
+                if frames > remaining { fail daw_bad("sample banks exceed 512 MiB") }
+                remaining -= frames
+                files.insert(path.clone())
+            }
+            muse.put(mut zone, "path", muse.Value { kind: "str", text: move path })
+            items.push(move zone)
+        }
+        d.p.banks.push(sampling.load_reader(".", muse.list(move items), d.p.graph.site)?)
+    }
+}

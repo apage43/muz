@@ -1,0 +1,132 @@
+namespace fx
+
+// Keep every prepared buffer, including the limiter's lookahead capacity.
+// A zero count invalidates the whole monotone peak queue in one step.
+pub fn dynamics_reset(mut s: Dynamics, values: [f64]) needs { dsp.Math } {
+    for sample in mut s.limiter.line { sample = DynamicsPair {} }
+    let line = std.mem.take(mut s.limiter.line)
+    let queue = std.mem.take(mut s.limiter.queue)
+    s = Dynamics { kind: s.kind, rate: s.rate, limiter: DynamicsLimiter { line: move line, queue: move queue } }
+    if s.kind is .Low | .High | .Band | .Eq | .DynamicEq { dynamics_tune(mut s, values, 0.0) }
+}
+
+priv fn clear_pairs(mut line: [TimePair]) {
+    for sample in mut line { sample = TimePair {} }
+}
+
+pub fn time_reset(mut s: TimeFx) {
+    clear_pairs(mut s.line)
+    s.head = 0
+    s.phase = if s.kind is .Granular { 1.0 } else { 0.0 }
+    s.phase_r = 0.0
+    s.last = TimePair {}
+    s.random = 0x8bbf3f11
+    for grain in mut s.grains { grain = TimeGrain {} }
+    // A new capture increments the epoch before its first read. Keep that
+    // counter monotone rather than clearing sixteen seconds of saved slices.
+    s.capture.holding = false
+    s.capture.fade = TimeFade {}
+    s.capture.speed = 1.0
+    s.tuning = TimeTuning { glide: s.tuning.glide, low_step: s.tuning.low_step }
+    for stage in mut s.stages {
+        // The frequency shifter's quadrature gains are prepared only once.
+        if s.kind is .Frequency { stage.state = [0.0; 2] } else { stage = TimeStage {} }
+    }
+    for mode in mut s.modes { mode.re = 0.0; mode.im = 0.0 }
+}
+
+pub fn color_reset(mut s: Color) {
+    clear_pairs(mut s.line.data)
+    clear_pairs(mut s.dry.data)
+    clear_pairs(mut s.stereo.ring)
+    s.line.cursor = 0
+    s.dry.cursor = 0
+    s.stereo.head = 0
+    s.stereo.bass = 0.0
+    s.phase = [0.0; 2]
+    if s.kind == .Rotary { s.phase[1] = 0.37 }
+    s.speed = [0.0; 2]
+    s.crossover = [0.0; 2]
+    s.rng = 0xdd1f4831
+    s.held = TimePair {}
+    s.remaining = 0.0
+    s.period = 1.0
+    s.last = [std.f64.NAN; 8]
+    for half in mut s.saturation.stages { half = ColorHalf {} }
+    s.saturation.low = [0.0; 2]
+    s.saturation.dc_in = [0.0; 2]
+    s.saturation.dc_out = [0.0; 2]
+    s.filter.svf = [ColorSvf {}; 2]
+    s.filter.envelope = 0.0
+    for bank in mut s.filter.bank { bank = ColorBank { glide: bank.glide, dc_pole: bank.dc_pole } }
+}
+
+priv fn clear_line(mut line: RoomLine) {
+    line.pos = 0
+    for sample in mut line.cells { sample = 0.0 }
+}
+
+priv fn clear_lines(mut lines: [RoomLine]) {
+    for line in mut lines { clear_line(mut line) }
+}
+
+priv fn clear_stage(mut s: SpaceStage, p: [f64]) {
+    clear_line(mut s.sub)
+    clear_lines(mut s.net.scatter)
+    clear_lines(mut s.net.pre)
+    s.net.hp = [0.0; 2]
+    for i in 0..s.net.line.len() {
+        clear_line(mut s.net.line[i].delay)
+        s.net.line[i].phase = i.to_f64() * 0.125
+        s.net.line[i].high = 0.0
+        s.net.line[i].low = 0.0
+    }
+    for ear in mut s.ears {
+        clear_line(mut ear.hi)
+        clear_lines(mut ear.scatter)
+        ear.split = [0.0; 3]
+        ear.tree_dir = 0.0
+        ear.tree_diff = 0.0
+        ear.wide = 0.0
+        ear.early_lp1 = 0.0
+        ear.early_lp2 = 0.0
+    }
+    // The geometry cache is quantized, but its original inputs were not.
+    // Force a fresh calculation even after a sub-quantum parameter change.
+    s.key = [std.f32.NAN; 5]
+    s.tail_energy = 0.0
+    space_stage_tail(mut s, p[7].to_f32(), p[8].to_f32().clamp(0.4, 6.0))
+}
+
+pub fn space_reset(mut state: Space, values: [f64]) needs { dsp.Math } {
+    for s in mut state.room {
+        clear_lines(mut s.lines)
+        clear_lines(mut s.scatter)
+        clear_lines(mut s.pre)
+        for i in 0..8 { s.phase[i] = i.to_f32() / 8.0 }
+        s.damp = [0.0; 8]
+        s.hp = [0.0; 2]
+        s.early_lp = [0.0; 2]
+        s.quiet = 0
+        space_room_tune(mut s, values)
+    }
+    for s in mut state.stage { clear_stage(mut s, values) }
+    for s in mut state.spring {
+        clear_lines(mut s.lines)
+        s.phase = [0.0; 3]
+        s.loss = [0.0; 3]
+        s.dispersion = [0.0; 16]
+        s.input = [0.0; 2]
+        space_spring_tune(mut s, values)
+    }
+    for s in mut state.convolution {
+        // The first hop overwrites the work buffer; filled bounds all reads
+        // of the spectral ring. Neither that ring nor IR partitions move.
+        s.pos = 0
+        s.slot = 0
+        s.filled = 0
+        s.tail = [0.0; 128]
+        for sample in mut s.history { sample = 0.0 }
+        for channel in mut s.channels { channel.overlap = [0.0; 64] }
+    }
+}

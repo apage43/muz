@@ -227,6 +227,16 @@ priv fn str_event(mut v: StringVoice, event: StringTurn) {
     }
 }
 
+/// A live expression can address a pending attack or an already sounding
+/// line. It never enters the score's retained list of future bow controls.
+pub fn string_expression(mut v: StringVoice, tone: u64, lane: u64, value: f64) {
+    let index = match lane {
+        0 => STR_VOLUME, 1 => STR_PAN, 2 => STR_EXPRESSION, 4 => STR_LEVEL,
+        5 => STR_VIBRATO, 6 => STR_BRIGHTNESS, 7 => STR_PRESSURE, _ => return,
+    }
+    str_event(mut v, StringTurn { frame: v.frame, tone, lane: index, value: value.to_f32() })
+}
+
 priv fn str_before(a: StringNote, b: StringNote) -> bool {
     if a.slot == b.slot { return false }
     if a.linked != b.linked { return a.linked }

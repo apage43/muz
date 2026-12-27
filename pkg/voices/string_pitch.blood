@@ -104,6 +104,48 @@ priv fn str_player_resolve(v: PlayerInstrument, i: u64, pitch: f64, tuning: f64,
     .Some(ResolvedPose { string: i, hz: tuned, ratio: str_player_stop_ratio(v, i, tuned) })
 }
 
+priv fn str_performer(seed: u64) -> Performer {
+    Performer { rng: string_stream(seed, 1), drift_rng: string_stream(seed, 2), air_rng: string_stream(seed, 9),
+        intonation_drift_cents: if seed != 0 { 1.5 } else { 0.0 } }
+}
+
+priv fn str_player_pose(mut v: PlayerInstrument) {
+    let seed = v.config.player_seed
+    let vibrato_phase = 0.0f64
+    if seed != 0 {
+        let stream = string_stream(seed, 5)
+        vibrato_phase = string_unit(mut stream) * STRING_TAU
+        v.vibrato_rate_bias = 0.04 * string_draw(mut stream)
+        v.vibrato_delay_scale = 0.6 + 0.9 * string_unit(mut stream)
+    }
+    v.hands = [Hand { coupling: v.calibration.notch_coupling, vibrato_phase }; 5]
+    for i in 0..v.strings.len() {
+        str_bridge_set_coupling(mut v.bridge, i, v.calibration.notch_coupling)
+        let cells = v.base_nut_cells[i]
+        v.drives[i] = StringDrive { stop_cells: cells, dispersion: str_wave_dispersion_for(v.strings[i], 1.0),
+            bow_cells: 0.1 * cells, pluck_cells: 0.2 * cells }
+    }
+    v.targets = v.drives
+    str_player_place_stick(mut v, -0.4)
+}
+
+priv fn str_player_reset(mut v: PlayerInstrument) {
+    for i in 0..v.strings.len() {
+        str_wave_reset(mut v.strings[i])
+        str_wave_set_nut_cells(mut v.strings[i], v.base_nut_cells[i])
+        str_bridge_set_sounding(mut v.bridge, i, 1.0)
+    }
+    str_bridge_clear(mut v.bridge)
+    str_bridge_set_mute(mut v.bridge, 0.0)
+    str_decimator_clear(mut v.decimator)
+    str_corpus_clear(mut v.corpus)
+    v.performer = str_performer(v.config.player_seed)
+    v.diagnostics = Diagnostics {}
+    v.rates = [StringDrive {}; 5]
+    v.pace = [1; 5]
+    str_player_pose(mut v)
+}
+
 priv fn str_player_new(config: PlayerConfig) -> PlayerInstrument needs { dsp.Math } {
     let cal = str_calibration(config.family, config.tier, config.instrument_seed, config.low_extension)
     let oversampling = str_oversampling(config.tier)
@@ -126,35 +168,17 @@ priv fn str_player_new(config: PlayerConfig) -> PlayerInstrument needs { dsp.Mat
         base[i] = cells
         strings.push(move string)
     }
-    let vibrato_phase = 0.0f64
-    let vibrato_rate_bias = 0.0f64
-    let vibrato_delay_scale = 1.0f64
-    let seed = config.player_seed
-    if seed != 0 {
-        let stream = string_stream(seed, 5)
-        vibrato_phase = string_unit(mut stream) * STRING_TAU
-        vibrato_rate_bias = 0.04 * string_draw(mut stream)
-        vibrato_delay_scale = 0.6 + 0.9 * string_unit(mut stream)
-    }
-    let performer = Performer { rng: string_stream(seed, 1), drift_rng: string_stream(seed, 2), air_rng: string_stream(seed, 9),
-        intonation_drift_cents: if seed != 0 { 1.5 } else { 0.0 } }
-    let drives = [StringDrive {}; 5]
-    let hands = [Hand { coupling: cal.notch_coupling, vibrato_phase }; 5]
-    for i in 0..strings.len() {
-        str_bridge_set_coupling(mut bridge, i, cal.notch_coupling)
-        drives[i] = StringDrive { stop_cells: base[i], dispersion: str_wave_dispersion_for(strings[i], 1.0),
-            bow_cells: 0.1 * base[i], pluck_cells: 0.2 * base[i] }
-    }
     let corpus = str_corpus_new(cal, rate)
     let rosin = str_friction_rosin(cal.mu_static, cal.mu_dynamic)
     let v = PlayerInstrument { config, calibration: move cal, oversampling, loop_rate, bowing: str_bowing(config.family),
         stick_params: params, rosin, strings: move strings, bridge: move bridge, decimator: str_decimator_new(oversampling),
-        corpus: move corpus, performer: move performer, hands, drives, vibrato_rate_bias, vibrato_delay_scale,
-        base_nut_cells: base, interval: str_control_interval(config.tier), targets: drives,
+        corpus: move corpus, performer: str_performer(config.player_seed), hands: [Hand {}; 5],
+        drives: [StringDrive {}; 5], vibrato_rate_bias: 0.0, vibrato_delay_scale: 1.0,
+        base_nut_cells: base, interval: str_control_interval(config.tier), targets: [StringDrive {}; 5],
         air_attack: 1.0 - dsp.Math.exp64(-1.0 / (0.006 * rate)), air_release: 1.0 - dsp.Math.exp64(-1.0 / (0.022 * rate)),
         air_decay: dsp.Math.exp64(-1.0 / (0.032 * rate)), air_hp: dsp.Math.exp64(-STRING_TAU * 4200.0 / rate),
         air_lp: 1.0 - dsp.Math.exp64(-STRING_TAU * 11200.0 / rate) }
-    str_player_place_stick(mut v, -0.4)
+    str_player_pose(mut v)
     move v
 }
 

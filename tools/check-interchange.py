@@ -79,7 +79,9 @@ def native_state(archive, plugin):
     magic, size = struct.unpack_from('>4sI', preset)
     device = preset[8:8 + size].decode()
     role = 'instrument' if plugin.get('deviceRole') == 'instrument' else 'fx'
-    assert magic == b'clap' and device == plugin.get('deviceID') == 'com.plausiblyreliable.muz2.' + role
+    assert magic == b'clap' and device == plugin.get('deviceID') == 'com.plausiblyreliable.bmz.' + role
+    assert plugin.get('deviceName') == ('BMZ' if role == 'instrument' else 'BMZ FX')
+    assert plugin.get('pluginVersion') == '0.1.0'
     prefix, comment = plugin.attrib['comment'].split(':', 1)
     chunk = preset[8 + size:]
     assert prefix == 'muz2-state' and b64decode(comment, validate=True) == chunk

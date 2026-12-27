@@ -135,6 +135,10 @@ bmz import midi performance.mid --track 1 --part new_take --piece . -o new_take.
 
 The extension selects editable DAWProject or Standard MIDI (`.mid`, `.midi`). DAWProject carries tracks, notes, form, automation, routing and device presets. Without `--stems` it does not open the plugins. With `--stems` it also renders muted stereo audio tracks, useful when the receiving DAW lacks a device or sample library. Unmute a stem **instead of** its instrument track. The archive does not install plugins or copy external sample libraries.
 
+Run `make plugin` to build `build/BMZ.clap` on Linux x86-64. Put that file in a directory your host scans for CLAP plugins (for example `~/.clap/`), rescan, then open the DAWProject. **BMZ** is the instrument; **BMZ FX** is the stereo insert with a sidechain input. They use the host’s parameter controls and load the exported devices and patches. The old Rust plugin can remain installed: the BMZ device IDs are distinct. Re-export old arrangements to target BMZ.
+
+`make test-clap` runs the plugin through a test host and compares exported chains against fresh stems at 44.1 and 48 kHz. This does not install it or test a particular DAW.
+
 BMZ resolves plugin aliases and saved states as it does for local playback. In particular, a registry alias for a VST3 instrument produces a VST3 preset, even when an older export described that alias as CLAP. A missing, malformed or mismatched preset is reported, not silently attached to the wrong device.
 
 Use `--strict` to refuse a lossy export without replacing the destination (exit 1). `--json` lists `strict_blockers` separately from `outside_format`: MIDI can't carry a mixer, for example, so that omission alone doesn't block a MIDI export.

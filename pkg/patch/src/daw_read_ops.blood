@@ -1,0 +1,181 @@
+namespace patch
+
+priv fn daw_input(tag: str, instrument: bool) -> Op fails { roll.Error } {
+    match tag {
+        "AudioInL" if !instrument => .Left, "AudioInR" if !instrument => .Right,
+        "SampleRate" => .Rate, "NoteFreq" => .Freq, "TargetFreq" => .TargetFreq,
+        "NoteVelocity" => .Velocity, "NoteGate" => .Gate, "NoteAge" => .Age,
+        "SongBeats" => .Beats, "SongSeconds" => .Seconds, "Tempo" => .Tempo,
+        _ => fail daw_bad("unsupported input for patch role"),
+    }
+}
+
+// Named operands are packed in the same signal order as the source lowerer.
+// extra counts the baked fields, excluding the state or delay coordinate.
+priv fn daw_signals(v: std.json.Cursor, op: Op, keys: [str], extra: u64 = 0) -> Instruction fails { std.json.Bad, roll.Error } {
+    let coordinate = state_width(op) != 0 || op is .DelayRead | .DelayWrite | .String
+    daw_arity(v, keys.len() + extra + (if coordinate { 1u64 } else { 0u64 }))?
+    let i = Instruction { op, count: keys.len() }
+    for k in 0..keys.len() { i.args[k] = v.field(keys[k])?.as_u64()? }
+    i
+}
+
+priv fn daw_fixed_arg(v: std.json.Cursor, key: str, op: Op, port: str) -> f64 fails { std.json.Bad, roll.Error } {
+    let x = daw_scalar(v.field(key)?)?
+    if !valid_arg(op, op_fixed(port, "", 0.0), x) { fail daw_bad("$key is out of range") }
+    x
+}
+
+priv fn daw_flag(v: std.json.Cursor, key: str) -> f64 fails { std.json.Bad } {
+    if v.field(key)?.as_bool()? { 1.0 } else { 0.0 }
+}
+
+priv fn daw_operand(mut d: DawRead, tag: str, v: std.json.Cursor) -> Instruction fails { std.json.Bad, roll.Error } {
+    match tag {
+        "Const" => Instruction { op: .Number, value: daw_scalar(v)? },
+        "Param" => {
+            let index = v.as_u64()?
+            if index >= d.p.params.len() { fail daw_bad("invalid parameter index") }
+            Instruction { op: .Param, index, value: d.p.params[index] }
+        },
+        "NoteExpr" => {
+            let i = daw_signals(v, .Expr, [], 1)?
+            let slot = daw_bounded(v, "slot", 255)?
+            i.constants[0] = slot.to_f64()
+            if slot < 8 { d.p.graph.expression_reads |= 1u64 << slot }
+            i
+        },
+        "KeysHeld" | "DetuneRatio" => {
+            let i = daw_signals(v, if tag == "KeysHeld" { .KeysHeld } else { .Detune }, [], 1)?
+            i.constants[0] = if i.op == .KeysHeld { daw_fixed_arg(v, "gap_s", .KeysHeld, "gap")? } else { daw_scalar(v.field("cents")?)? }
+            i
+        },
+        "Add" | "Sub" | "Mul" | "Div" | "Pow" => {
+            let op: Op = match tag { "Add" => .Add, "Sub" => .Sub, "Mul" => .Mul, "Div" => .Div, _ => .Pow }
+            let (x, y) = daw_indices(v)?
+            let i = Instruction { op, count: 2 }
+            i.args[0] = x
+            i.args[1] = y
+            i
+        },
+        "Tanh" | "Abs" | "Recip" | "Exp2" | "Log2" | "Sqrt" => {
+            let op: Op = match tag { "Tanh" => .Tanh, "Abs" => .Abs, "Recip" => .Recip, "Exp2" => .Exp2, "Log2" => .Log2, _ => .Sqrt }
+            let i = Instruction { op, count: 1 }
+            i.args[0] = v.as_u64()?
+            i
+        },
+        "Clamp" => daw_signals(v, .Clamp, ["src", "min", "max"])?,
+        "Clip" => {
+            let i = daw_signals(v, .Clip, ["src"], 2)?
+            i.constants[0] = daw_scalar(v.field("min")?)?
+            i.constants[1] = daw_scalar(v.field("max")?)?
+            if !valid_call(i) { fail daw_bad("reversed clip bounds") }
+            i
+        },
+        "NoiseWhite" => daw_signals(v, .Noise, [])?,
+        "OscSine" | "OscSaw" | "OscSquare" | "OscTriangle" => {
+            let i = if tag == "OscSquare" { daw_signals(v, .Osc, ["freq", "duty"])? } else { daw_signals(v, .Osc, ["freq"])? }
+            i.constants[0] = match tag { "OscSine" => 0.0, "OscSaw" => 1.0, "OscSquare" => 2.0, _ => 3.0 }
+            i
+        },
+        "Osc" => {
+            let i = daw_signals(v, .Osc, ["freq", "duty", "fm", "phase"], 1)?
+            i.constants[0] = daw_bounded(v, "waveform", 4)?.to_f64()
+            i
+        },
+        "Wavetable" => {
+            let i = daw_signals(v, .Wavetable, ["freq", "position", "warp"], 2)?
+            let id = v.field("table_idx")?.as_u64()?
+            if id >= d.waves { fail daw_bad("invalid wavetable index") }
+            i.index = d.shapes + id
+            i.constants[0] = daw_bounded(v, "warp_mode", 4)?.to_f64()
+            i
+        },
+        "Shape" => {
+            let i = daw_signals(v, .Shape, ["src"], 2)?
+            i.index = v.field("table_idx")?.as_u64()?
+            if i.index >= d.shapes { fail daw_bad("invalid shape table index") }
+            i.constants[0] = daw_flag(v, "adaa")?
+            i.constants[1] = 1.0
+            i
+        },
+        "BowJunction" => {
+            let i = daw_signals(v, .Bow, ["v_h", "v_bow", "force", "v_hr", "z_eff"], 4)?
+            let keys = ["mu_s", "mu_d", "v0", "noise"]
+            for k in 0..keys.len() { i.constants[k] = daw_fixed_arg(v, keys[k], .Bow, keys[k])? }
+            i
+        },
+        "Resonator" => daw_signals(v, .Resonator, ["input", "freq_hz", "decay_s"])?,
+        "WaveguideString" => daw_signals(v, .String, ["excite", "freq_hz", "feedback", "damping"])?,
+        "DelayRead" => {
+            let i = daw_signals(v, .DelayRead, ["delay_s"], 2)?
+            i.constants[0] = daw_fixed_arg(v, "max_s", .DelayRead, "max_s")?
+            i.constants[1] = daw_bounded(v, "interp", 2)?.to_f64()
+            i
+        },
+        "DelayWrite" => daw_signals(v, .DelayWrite, ["input", "feedback", "damping"])?,
+        "FilterSvfLp" | "FilterSvfHp" | "FilterSvfBp" | "FilterNotch" => {
+            let op: Op = match tag { "FilterSvfLp" => .SvfLp, "FilterSvfHp" => .SvfHp, "FilterSvfBp" => .SvfBp, _ => .Notch }
+            daw_signals(v, op, ["input", "cutoff_hz", "q"])?
+        },
+        "OnePoleLp" | "OnePoleHp" => daw_signals(v, if tag == "OnePoleLp" { .OnePoleLp } else { .OnePoleHp }, ["input", "cutoff_hz"])?,
+        "Allpass1" => daw_signals(v, .Allpass, ["input", "freq_hz"])?,
+        "EnvAdsr" => {
+            let i = daw_signals(v, .Adsr, [], 5)?
+            i.constants[0] = daw_fixed_arg(v, "attack_s", .Adsr, "attack")?
+            i.constants[1] = daw_fixed_arg(v, "decay_s", .Adsr, "decay")?
+            i.constants[2] = daw_fixed_arg(v, "sustain", .Adsr, "sustain")?
+            i.constants[3] = daw_fixed_arg(v, "release_s", .Adsr, "release")?
+            i.constants[4] = daw_flag(v, "one_shot")?
+            i
+        },
+        "Mseg" => {
+            let i = daw_signals(v, .Mseg, [], 4)?
+            i.index = daw_table(mut d, v.field("attack")?, .Mseg)?
+            i.second = daw_table(mut d, v.field("release")?, .Mseg)?
+            i.constants[0] = daw_fixed_arg(v, "sustain", .Mseg, "sustain")?
+            i.constants[1] = daw_flag(v, "one_shot")?
+            i
+        },
+        "Slew" => daw_signals(v, .Slew, ["input", "rise_s", "fall_s"])?,
+        "Hold" => daw_signals(v, .Hold, ["input", "rate_hz"])?,
+        "ZoneReader" => {
+            let i = daw_signals(v, .ZoneReader, ["speed"], 3)?
+            i.constants[0] = daw_bounded(v, "channel", 2)?.to_f64()
+            i.index = daw_bank(mut d, v.field("first_zone")?.as_u64()?, v.field("zone_count")?.as_u64()?)?
+            i
+        },
+        _ => fail daw_bad("unknown instruction"),
+    }
+}
+
+priv fn daw_read_op(mut d: DawRead, op: std.json.Cursor, names: [str], rate: u64) fails { std.json.Bad, roll.Error } {
+    let tag = ""
+    let i = Instruction { op: .Number }
+    if op.kind()? == .Str {
+        tag = op.as_str()?
+        i.op = daw_input(tag, d.p.graph.instrument)?
+    } else {
+        let fields = op
+        let .Some(field) = fields.next_field()? else { fail daw_bad("empty instruction") }
+        tag = field.key_str()?
+        i = daw_operand(mut d, tag, field.value)?
+        daw_slot(mut d, mut i, field.value, rate)?
+        if fields.next_field()?.is_some() { fail daw_bad("expected one instruction tag") }
+    }
+    let n = d.p.code.len()
+    let node = Node { name: "$tag$n", op: move tag, slot: i.slot }
+    for k in 0..i.count {
+        if i.args[k] >= n { fail daw_bad("invalid or forward register reference at $n") }
+        node.inputs.push(i.args[k])
+    }
+    if i.op == .Param {
+        node.name = names[i.index].clone()
+        node.parameter = i.index.to_i64()
+    }
+    node.fixed = i.op == .Number
+    node.value = i.value
+    node.default_value = i.value
+    d.p.graph.nodes.push(move node)
+    d.p.code.push(i)
+}

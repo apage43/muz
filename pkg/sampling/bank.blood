@@ -35,6 +35,14 @@ pub struct Bank {
     priv defaults: Vec<f64> = []
 }
 
+/// The standalone zone instrument has no region table until one is supplied
+/// by a score. All 128 note and controller indices must still be addressable.
+pub fn empty_zones(values: [f64]) -> Bank {
+    let b = Bank { zones: true, defaults: std.slice.to_vec(values) }
+    for _ in 0..128 { b.keys.push([]); b.controllers.push([]) }
+    move b
+}
+
 priv fn sample_field(v: muse.Value, names: [str]) -> Option<view muse.Value> {
     for name in names {
         for i in 0..v.keys.len() {

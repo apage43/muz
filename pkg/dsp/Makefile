@@ -41,7 +41,7 @@ $(HEADERS): | $(OUT)
 	 echo '$(CLAP_SHA256)  clap.tar.gz' | sha256sum -c - && tar xzf clap.tar.gz clap-1.2.6/include
 $(OUT)/libdsp.a $(OUT)/dsp.h &: $(SOURCES) $(BLOOD) | $(OUT)
 	cd $(ROOT) && $(BC) build dsp --release --emit staticlib --emit-header $(OUT)/dsp.h -o $(OUT)/libdsp.a
-$(OUT)/leaf.o: $(SOURCES) native/leaf.sh $(BLOOD) | $(OUT)
+$(OUT)/leaf.o: $(SOURCES) native/leaf.sh native/isolate.sh $(BLOOD) | $(OUT)
 	cd $(ROOT) && $(BC) build dsp.kernel.main --release --emit ir -o $(OUT)/ir
 	bash native/leaf.sh $(OUT)
 $(OUT)/abi-runtime: native/abi_test.c native/meter.h $(OUT)/libdsp.a $(OUT)/dsp.h

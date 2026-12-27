@@ -1,0 +1,97 @@
+namespace sound
+
+priv fn plug_gate_rig() -> Plan needs { std.sys.Fs, std.sys.Env, std.sys.Process, waves.Codec, std.tasks.Tasks, patch.Jit }
+        fails { roll.Error, std.sys.IoError } {
+    let m = input_score(r#"piece live_keys
+form a:1
+patch key() { out stereo(note.gate * 0.25) }
+track line = note(C4) -> key() -> master @ 0dB
+"#)?
+    let rig = prepare(mut m, "host")?
+    load(mut m, mut rig, ".", "host", Options {})?
+    move rig
+}
+
+test "live mono restores a background expression but never a stolen key" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, std.tasks.PoolTasks } {
+        let rig = plug_gate_rig()?
+        let d = rig.devices[rig.routes[0].source]
+        let kernels: Vec<patch.State> = []
+        let s = plug_voice(d, "MonoLegato", 48000, mut kernels)?
+        defer patch.finish(mut kernels[0])
+        let on = PlugEvent { kind: 1, channel: 2, key: 60, note_id: 0, index: 0, value: 0.8 }
+        for id in 0..17 {
+            plug_note(mut s, d, mut kernels, PlugEvent { note_id: id.to_i32(), ..on }, Time {})
+        }
+        let y = plug_sample(mut s, d, mut kernels, d.values, Time {})
+        assert y.l == 0.25 && y.r == 0.25
+        let t = Time { frame: 1 }
+        plug_note(mut s, d, mut kernels, PlugEvent { kind: 4, note_id: 15, index: 1, value: 0.0, ..on }, t)
+        plug_note(mut s, d, mut kernels, PlugEvent { kind: 2, note_id: 16, ..on }, t)
+        let back = plug_sample(mut s, d, mut kernels, d.values, t)
+        assert back.l == 0.25f32 * 2.0f32.sqrt() && back.r == 0.0
+        let off = PlugEvent { kind: 2, note_id: -1, key: -1, ..on }
+        let pedal = PlugEvent { kind: 6, index: 64, value: 1.0, ..on }
+        let next = Time { frame: 2 }
+        plug_note(mut s, d, mut kernels, off, next)
+        plug_note(mut s, d, mut kernels, pedal, next)
+        let held = plug_sample(mut s, d, mut kernels, d.values, next)
+        assert held.l == back.l && held.r == back.r
+        let end = Time { frame: 3 }
+        plug_note(mut s, d, mut kernels, PlugEvent { value: 0.0, ..pedal }, end)
+        let quiet = plug_sample(mut s, d, mut kernels, d.values, end)
+        assert quiet.l == 0.0 && quiet.r == 0.0
+    }
+}
+
+test "a saturated live expression queue leaves room to release every polyphonic gate" {
+    provide { std.sys.Host, waves.Codec, patch.Jit, std.tasks.PoolTasks } {
+        let rig = plug_gate_rig()?
+        let d = rig.devices[rig.routes[0].source]
+        let kernels: Vec<patch.State> = []
+        let s = plug_voice(d, "Poly", 48000, mut kernels)?
+        defer { for kernel in mut kernels { patch.finish(mut kernel) } }
+        let all = PlugEvent { kind: 3, channel: -1, key: -1, note_id: -1, index: 0, value: 0.0 }
+        for i in 0..16 {
+            plug_note(mut s, d, mut kernels, PlugEvent { kind: 1, channel: i.to_i32(), key: 60, value: 0.5, ..all }, Time {})
+        }
+        let full = plug_sample(mut s, d, mut kernels, d.values, Time {})
+        assert full.l == 4.0 && full.r == 4.0
+        let t = Time { frame: 1 }
+        let pressure = PlugEvent { kind: 11, value: 0.5, ..all }
+        for i in 0..300 { plug_note(mut s, d, mut kernels, pressure, t) }
+        plug_note(mut s, d, mut kernels, all, t)
+        let quiet = plug_sample(mut s, d, mut kernels, d.values, t)
+        assert quiet.l == 0.0 && quiet.r == 0.0
+    }
+}
+
+test "instrument reset discards pending keys and rewinds the sounding player and random streams" {
+    provide { patch.Jit } {
+        let site = roll.Site {}
+        let kernels: Vec<patch.State> = []
+        let attack = PlugEvent { kind: 1, channel: 0, key: 69, note_id: 7, index: 0, value: 0.8 }
+        for id in ["synth.studio", "synth.waveguide", "synth.string_instrument"] {
+            let d = Device { id: id.clone(), path: id.clone(), strip: 0, site, origin: site,
+                instrument: true, values: device.bind(id, [], 120.0, site)?.values }
+            let s = plug_voice(d, "Poly", 48000, mut kernels)?
+            let first = Vec.filled<Pair>(2048, Pair {})
+            let peak = 0.0f32
+            plug_note(mut s, d, mut kernels, attack, Time {})
+            for i in 0..first.len() {
+                first[i] = plug_sample(mut s, d, mut kernels, d.values, Time { frame: i })
+                peak = peak.max(first[i].l.abs())
+            }
+            assert peak > 0.0
+            let t = Time { frame: first.len() }
+            plug_note(mut s, d, mut kernels, PlugEvent { kind: 5, value: -2.0, ..attack }, t)
+            plug_note(mut s, d, mut kernels, PlugEvent { key: 72, note_id: 8, ..attack }, t)
+            plug_voice_reset(mut s, d)
+            plug_note(mut s, d, mut kernels, attack, Time {})
+            for i in 0..first.len() {
+                let y = plug_sample(mut s, d, mut kernels, d.values, Time { frame: i })
+                assert y.l == first[i].l && y.r == first[i].r
+            }
+        }
+    }
+}

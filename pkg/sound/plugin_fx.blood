@@ -1,0 +1,51 @@
+namespace sound
+
+priv struct PlugFx {
+    effect: Effect
+    latency: u64
+    tail: u64
+}
+
+priv fn plug_fx(d: Device, rate: u64, mut kernels: Vec<patch.State>) -> PlugFx needs { patch.Jit } fails { roll.Error } {
+    let (effect, latency, tail) = prepare_effect(d, Options { rate, outputs: [] }, Setup {}, mut kernels)?
+    // The mixer compensates latency separately; a host must still drain the
+    // delayed input when the source stops, even for a lookahead-only effect.
+    PlugFx { effect: move effect, latency, tail: std.num.max(latency, tail) }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn plug_effect(mut s: PlugFx, d: Device, mut kernels: Vec<patch.State>, values: [f64], t: Time,
+                    input: Pair, side: Option<Pair>) -> Pair needs { patch.Jit } {
+    if s.effect.algorithm == .Rack {
+        // Single-device state carries no branch graph. An empty rack uses
+        // its dry signal at every mix setting, followed by the rack trim.
+        let gain = db_gain(values[1])
+        return Pair { l: gain * input.l, r: gain * input.r }
+    }
+    let frame = fx.Frame { left: input.l, right: input.r, at: t.frame, beats: t.beats, bpm: t.bpm }
+    if side is .Some(key) {
+        frame.keyed = true
+        frame.key_left = key.l
+        frame.key_right = key.r
+    }
+    if s.effect.sync != std.u64.MAX {
+        // A host supplies the current tempo, not a score's lookback map.
+        frame.synced = true
+        frame.interval = values[s.effect.sync] * 60.0 / t.bpm
+    }
+    let (l, r) = effect_tick(mut s.effect, d, mut kernels, values, frame, t.seconds)
+    Pair { l, r }
+}
+
+// Patch state belongs to the shared kernel bank and is silenced by its owner.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn plug_fx_reset(mut s: PlugFx, d: Device) needs { dsp.Math } {
+    match s.effect.algorithm {
+        .Dynamics => fx.dynamics_reset(mut s.effect.dynamics[0], d.values)
+        .TimeFx => fx.time_reset(mut s.effect.time_fx[0])
+        .Space => fx.space_reset(mut s.effect.space[0], d.values)
+        .Color => fx.color_reset(mut s.effect.color[0])
+        .Patch | .Rack => {}
+        .Hosted => assert false
+    }
+}

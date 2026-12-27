@@ -1,0 +1,170 @@
+namespace patch
+
+// Wire registers are instruction indices. Scalar state and delay lines have
+// independent address spaces; the execution engine uses one dense slot per
+// stateful operator, with the read/write pair sharing a slot.
+priv struct DawRead {
+    p: Program
+    scalar: Vec<bool>
+    delays: Vec<u64>
+    delay_samples: u64 = 0
+    writers: u64 = 0
+    shapes: u64 = 0
+    waves: u64 = 0
+    cells: u64 = 0
+    rows: u64 = 0
+    zones: Vec<muse.Value> = []
+    bank_ids: Vec<u64> = []
+    banks: Vec<DawBank> = []
+}
+
+priv fn daw_bad(why: str) -> roll.Error { muse.problem(roll.Site {}, "E0249", "invalid native patch: $why") }
+
+// Each named variant reads all of its required members by name. Checking
+// the arity as well rules out duplicated, misspelled and surplus members.
+priv fn daw_arity(v: std.json.Cursor, count: u64) fails { std.json.Bad, roll.Error } {
+    let fields = v
+    for _ in 0..count {
+        if fields.next_field()?.is_none() { fail daw_bad("missing object member") }
+    }
+    if fields.next_field()?.is_some() { fail daw_bad("unexpected object member") }
+}
+
+priv fn daw_indices(v: std.json.Cursor) -> (u64, u64) fails { std.json.Bad, roll.Error } {
+    let items = v
+    let .Some(a) = items.next_elem()? else { fail daw_bad("expected two indices") }
+    let x = a.as_u64()?
+    let .Some(b) = items.next_elem()? else { fail daw_bad("expected two indices") }
+    let y = b.as_u64()?
+    if items.next_elem()?.is_some() { fail daw_bad("expected two indices") }
+    (x, y)
+}
+
+priv fn daw_bounded(v: std.json.Cursor, key: str, max: u64) -> u64 fails { std.json.Bad, roll.Error } {
+    let n = v.field(key)?.as_u64()?
+    if n > max { fail daw_bad("$key is out of range") }
+    n
+}
+
+priv fn daw_scalar(v: std.json.Cursor) -> f64 fails { std.json.Bad, roll.Error } {
+    let x = v.as_f64()?.to_f32()
+    if !x.is_finite() { fail daw_bad("expected a finite f32") }
+    x.to_f64()
+}
+
+priv fn daw_slot(mut d: DawRead, mut i: Instruction, v: std.json.Cursor, rate: u64) fails { std.json.Bad, roll.Error } {
+    let width = state_width(i.op)
+    if width > 0 {
+        let at = v.field("state_slot")?.as_u64()?
+        if at >= d.scalar.len() || width > d.scalar.len() - at { fail daw_bad("scalar state out of bounds") }
+        for k in at..at + width {
+            if d.scalar[k] { fail daw_bad("overlapping scalar state") }
+            d.scalar[k] = true
+        }
+        if i.op == .Noise || (i.op == .Osc && i.constants[0] == 4.0) { i.index = at }
+    } else if i.op is .DelayRead | .String | .DelayWrite {
+        let id = v.field("delay_slot")?.as_u64()?
+        if id >= d.delays.len() { fail daw_bad("delay slot out of bounds") }
+        let read = d.delays[id]
+        if i.op == .DelayWrite {
+            if read == NO_REG || d.p.code[read].op != .DelayRead { fail daw_bad("unmatched delay writer") }
+            i.index = read
+            i.slot = d.p.code[read].slot
+            d.writers += 1
+            return
+        }
+        if read != NO_REG { fail daw_bad("aliased delay slot") }
+        d.delays[id] = d.p.code.len()
+        let frames = if i.op == .String { 4096u64 } else { ((rate * d.p.factor).to_f64() * i.constants[0]).ceil().to_u64() + 4 }
+        d.delay_samples += frames
+        // The per-state allocator has a 256 MiB limit. Enforce it over the
+        // entire plug-in before starting or forking any playback kernels.
+        let voices = if d.p.graph.instrument { 16u64 } else { 1u64 }
+        if d.delay_samples * voices > 67108864 { fail daw_bad("delay memory exceeds 256 MiB") }
+    } else { return }
+    i.slot = d.p.slots.to_i64()
+    d.p.slots += 1
+}
+
+priv fn daw_feedback(mut d: DawRead, v: std.json.Cursor) fails { std.json.Bad, roll.Error } {
+    let edges = v
+    let seen = 0u64
+    while edges.next_elem()? is .Some(pair) {
+        let (writer, read) = daw_indices(pair)?
+        if writer >= d.p.code.len() || read >= writer || d.p.code[writer].op != .DelayWrite || d.p.code[writer].index != read {
+            fail daw_bad("feedback edge does not match delay line")
+        }
+        if !d.p.graph.nodes[read].feedback.is_empty() { fail daw_bad("duplicate feedback edge") }
+        d.p.graph.nodes[read].feedback.push(writer)
+        seen += 1
+    }
+    if seen != d.writers { fail daw_bad("missing feedback edge") }
+    for read in d.delays {
+        if read == NO_REG || (d.p.code[read].op == .DelayRead && d.p.graph.nodes[read].feedback.is_empty()) {
+            fail daw_bad("incomplete delay line")
+        }
+    }
+}
+
+priv fn daw_decode(text: str, instrument: bool, names: [str], values: [f64], rate: u64) -> DawRead fails { std.json.Bad, roll.Error } {
+    if text.len() > 16777216 || names.len() > 128 || names.len() != values.len() || rate < 8000 || rate > 384000 {
+        fail daw_bad("invalid program, parameter count or sample rate")
+    }
+    for key in names {
+        if key.is_empty() || key.len() > 255 || key.contains("\0") { fail daw_bad("invalid control name") }
+    }
+    let stream = std.json.Cursor.new(text)
+    let .Some(doc) = stream.next_doc()? else { fail daw_bad("empty program") }
+    daw_arity(doc, 12)?
+    let name = doc.field("name")?.as_str()?
+    if name.trim().is_empty() || name.contains("\0") || doc.field("is_fx")?.as_bool()? == instrument { fail daw_bad("invalid patch name or role") }
+    let factor = doc.field("oversample")?.as_u64()?
+    if factor != 1 && factor != 2 && factor != 4 { fail daw_bad("invalid oversampling factor") }
+    let p = Program { graph: Graph { name: move name, instrument, oversample: factor }, factor,
+        left: doc.field("out_left")?.as_u64()?, right: doc.field("out_right")?.as_u64()? }
+    for x in values {
+        if !x.to_f32().is_finite() { fail daw_bad("non-finite control") }
+        p.params.push(x)
+    }
+    let d = DawRead { p: move p, scalar: Vec.filled<bool>(daw_bounded(doc, "state_f32_slots", 65535)?, false),
+        delays: Vec.filled<u64>(daw_bounded(doc, "delay_line_slots", 65535)?, NO_REG) }
+    let shapes = doc.field("shape_tables")?
+    while shapes.next_elem()? is .Some(t) { let _ = daw_table(mut d, t, .Shape)? }
+    d.shapes = d.p.tables.len()
+    let waveset = doc.field("wavetables")?
+    while waveset.next_elem()? is .Some(t) { let _ = daw_table(mut d, t, .Wavetable)? }
+    d.waves = d.p.tables.len() - d.shapes
+    let zones = doc.field("sample_zones")?
+    while zones.next_elem()? is .Some(z) {
+        if d.zones.len() >= 16384 { fail daw_bad("too many sample zones") }
+        d.zones.push(daw_read_zone(z)?)
+        d.bank_ids.push(NO_REG)
+    }
+    let ops = doc.field("ops")?
+    while ops.next_elem()? is .Some(op) {
+        if d.p.code.len() >= 65536 { fail daw_bad("too many instructions") }
+        daw_read_op(mut d, op, names, rate)?
+    }
+    if d.p.left >= d.p.code.len() || d.p.right >= d.p.code.len() { fail daw_bad("invalid output register") }
+    if d.scalar.any({ used => !used }) { fail daw_bad("unused scalar state") }
+    if d.bank_ids.any({ id => id == NO_REG }) { fail daw_bad("unreferenced sample zones") }
+    daw_feedback(mut d, doc.field("feedback_edges")?)?
+    if stream.next_doc()?.is_some() { fail daw_bad("trailing JSON") }
+    move d
+}
+
+/// Decode one v2 native program on the control thread. Both the initial
+/// values and later parameter lanes are in wire units (score time in ticks);
+/// the graph itself contains all conversions, including tempo-synced LFOs.
+pub fn read_daw(text: str, instrument: bool, names: [str], values: [f64], rate: u64) -> Program
+        needs { dsp.Math, std.sys.Fs, std.sys.Env, waves.Codec, std.tasks.Tasks } fails { roll.Error } {
+    let d = try { daw_decode(text, instrument, names, values, rate)? } catch {
+        std.json.Bad { expected, .. } => fail daw_bad("expected $expected"),
+        _ => ?
+    }
+    daw_load_banks(mut d)?
+    let p = move d.p
+    p.digest = identity(p)
+    p.assets = prepare_assets(p)?
+    move p
+}

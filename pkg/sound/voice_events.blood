@@ -55,7 +55,7 @@ priv fn release_gate(mut s: Player, d: Device, i: u64, mut kernels: Vec<patch.St
     } else if s.kind == .Basic { voices.basic_off(mut s.basic[i]) }
 }
 
-priv fn play_attack(mut s: Player, plan: perform.Plan, e: Event, a: Attack, mut kernels: Vec<patch.State>) needs { dsp.Math } {
+priv fn play_attack(mut s: Player, plan: perform.Plan, e: Event, a: Attack, values: [f64], mut kernels: Vec<patch.State>) needs { dsp.Math } {
     let i = e.slot
     let t = plan.tones[a.index]
     let previous = s.voices[i].id
@@ -85,9 +85,9 @@ priv fn play_attack(mut s: Player, plan: perform.Plan, e: Event, a: Attack, mut 
     activate(mut s, i)
     s.voices[i] = v
     match s.kind {
-        .Wind => voices.wind_on(mut s.wind[i], t, plan, s.bank.values, e.frame),
-        .String => voices.string_on(mut s.strings[0], t, plan, s.bank.values, e.frame, e.value),
-        .Basic => voices.basic_trigger(mut s.basic, i, t, e.frame, s.bank.values, a.frames),
+        .Wind => voices.wind_on(mut s.wind[i], t, plan, values, e.frame),
+        .String => voices.string_on(mut s.strings[0], t, plan, values, e.frame, e.value),
+        .Basic => voices.basic_trigger(mut s.basic, i, t, e.frame, values, a.frames),
         _ => {},
     }
 }
@@ -160,12 +160,12 @@ priv fn expression_event(mut s: Player, c: perform.Control, e: Event) {
     }
 }
 
-priv fn voice_event(mut s: Player, d: Device, plan: perform.Plan, e: Event, mut kernels: Vec<patch.State>) needs { dsp.Math } {
+priv fn voice_event(mut s: Player, d: Device, plan: perform.Plan, e: Event, values: [f64], mut kernels: Vec<patch.State>) needs { dsp.Math } {
     if e.order == 0 {
         let id = plan.tones[e.index].id
         key_lift(mut s, id, e.frame)
         let .Some(a) = route_release(mut s, plan, e.index) else { return }
-        if a.legato { play_attack(mut s, plan, e, a, mut kernels); return }
+        if a.legato { play_attack(mut s, plan, e, a, values, mut kernels); return }
         let i = e.slot
         if s.voices[i].id != id || !s.voices[i].gate { return }
         if s.sustain { s.voices[i].pedal = true }
@@ -175,6 +175,6 @@ priv fn voice_event(mut s: Player, d: Device, plan: perform.Plan, e: Event, mut 
         for i in s.sounding { s.voices[i].choke = s.rate / 125 }
     } else if e.order == 3 {
         let a = route_attack(mut s, plan, e)
-        play_attack(mut s, plan, e, a, mut kernels)
+        play_attack(mut s, plan, e, a, values, mut kernels)
     } else { expression_event(mut s, plan.controls[e.index], e) }
 }

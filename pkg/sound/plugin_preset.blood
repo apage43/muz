@@ -1,0 +1,160 @@
+namespace sound
+
+// Raw DeviceState v2, without the CLAP preset envelope. The instance owns the
+// validated chunk, so a save changes only the four bytes at each slot offset.
+priv const PRESET_BYTES: u64 = 16 << 20
+priv const PRESET_PARAMS: u64 = 128
+priv const PRESET_TAIL: str = r#"{"voice_mode":"Poly","patch":null,"asset_path":null,"param_specs":[]}"#
+
+priv fn preset_error(detail: str) -> roll.Error {
+    roll.problem(0, 0, "clap", "Invalid DeviceState: $detail")
+}
+
+priv fn preset_bytes(mut r: std.bytes.Reader) -> Option<[u8]> {
+    let size = r.u32_le()?
+    r.take(size.to_u64())
+}
+
+priv fn preset_layout(data: [u8], mut offsets: [u64]) -> Option<(str, u64, u64)> {
+    let r = std.bytes.Reader.new(data)
+    if data.len() > PRESET_BYTES || std.bytes.cmp(r.take(4)?, "MZDS") != .Equal ||
+        r.u16_le()? != 2 || r.u16_le()? != 0 { return .None }
+    let id = std.bytes.to_str(preset_bytes(mut r)?) ?? return .None
+    if id.is_empty() || id.contains("\0") { return .None }
+    let count = r.u32_le()?.to_u64()
+    if count > offsets.len() { return .None }
+    for _ in 0..count {
+        let i = r.u16_le()?.to_u64()
+        // The binary name is descriptive. Only the index identifies a slot.
+        if i >= offsets.len() || offsets[i] != 0 || !std.bytes.is_valid_utf8(preset_bytes(mut r)?) { return .None }
+        offsets[i] = r.pos()
+        r.skip(4)?
+    }
+    let size = r.u32_le()?.to_u64()
+    if size != r.remaining() { return .None }
+    .Some((move id, count, r.pos()))
+}
+
+priv fn preset_builtin(mut s: PlugPreset) fails { roll.Error } {
+    let .Some(index) = device.index(s.id) else { fail preset_error("unknown device") }
+    let spec = device.CATALOGUE[index]
+    if spec.id != s.id || (spec.category is "Instrument" | "VocalSynth") != s.instrument {
+        fail preset_error("wrong device type or role")
+    }
+    for p in spec.params {
+        let initial = p.default_value.to_f32().to_f64()
+        s.params.push(PlugParam {
+            name: p.id.clone(), label: p.id.clone(), unit: p.unit.clone(),
+            labels: if p.scale == "boolean" { "off on" } else { p.labels.clone() },
+            initial, value: initial, low: p.min.to_f32().to_f64(), high: p.max.to_f32().to_f64(),
+            stepped: p.scale is "stepped" | "boolean", automatable: p.automatable
+        })
+    }
+}
+
+priv fn preset_string(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_u32_le(bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+// New devices and sparse states need a writable value for every host slot.
+// Keep the original JSON verbatim, including graph tables and asset metadata.
+priv fn preset_pack(mut s: PlugPreset, tail: [u8]) fails { roll.Error } {
+    let size = 20 + s.id.len() + tail.len()
+    for p in s.params { size += 10 + p.name.len() }
+    if size > PRESET_BYTES { fail preset_error("expanded state exceeds size limit") }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str("MZDS")
+    out.push_u16_le(2)
+    out.push_u16_le(0)
+    preset_string(mut out, s.id)
+    out.push_u32_le(s.params.len().to_u32())
+    for i in 0..s.params.len() {
+        out.push_u16_le(i.to_u16())
+        preset_string(mut out, s.params[i].name)
+        s.params[i].offset = out.len()
+        out.push_u32_le(s.params[i].value.to_f32().to_bits())
+    }
+    preset_string(mut out, tail)
+    s.raw = out.into_vec()
+}
+
+priv fn preset_voice(mut s: PlugPreset, v: std.json.Cursor) fails { std.json.Bad, roll.Error } {
+    if v.kind()? == .Str {
+        s.mode = v.as_str()?
+        if !(s.mode is "Poly" | "Mono" | "MonoLegato" | "PolyLegato") { fail preset_error("unknown voice mode") }
+        return
+    }
+    preset_fields(v, ["Vocal"])?
+    let vocal = v.field("Vocal")?
+    preset_fields(vocal, ["voice", "mode"])?
+    s.mode = vocal.field("mode")?.as_str()?
+    s.voice = vocal.field("voice")?.as_str()?
+    if !(s.mode is "Melody" | "Rap" | "Spoken" | "Choir") || s.voice.contains("\0") { fail preset_error("invalid vocal mode") }
+}
+
+priv fn preset_tail(mut s: PlugPreset, tail: [u8], patch_device: bool) fails { std.json.Bad, roll.Error } {
+    let r = std.json.Pull.with_surrogates(tail, .Reject)
+    r.enter_object()?
+    let seen = 0u64
+    while r.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        preset_mark(mut seen, key, ["voice_mode", "param_specs", "patch", "asset_path"])?
+        if key == "voice_mode" { preset_voice(mut s, std.json.Cursor.new(r.read_raw()?))? }
+        else if key == "param_specs" { preset_specs(mut s, mut r, patch_device)? }
+        else if r.peek_kind()? == .Null { r.read_null()? }
+        else if key == "asset_path" {
+            s.asset = r.read_str()?
+            if s.asset.is_empty() || s.asset.contains("\0") { fail preset_error("invalid asset path") }
+        } else {
+            if !patch_device || r.peek_kind()? != .Object { fail preset_error("unexpected patch program") }
+            let program = r.read_raw()?
+            let graph = std.json.Cursor.new(program)
+            let name = graph.field("name")?.as_str()?
+            let fx = if graph.get_field("is_fx")? is .Some(role) { role.as_bool()? } else { false }
+            if name.is_empty() || s.id != "patch.$name" || fx == s.instrument { fail preset_error("wrong patch name or role") }
+            s.patch_json = std.bytes.to_str(program) ?? fail preset_error("invalid patch text")
+        }
+    }
+    if !r.at_end() || (seen & 3) != 3 || (patch_device && s.patch_json.is_empty()) {
+        fail preset_error("incomplete or trailing JSON")
+    }
+}
+
+priv fn plug_preset(data: [u8], instrument: bool) -> PlugPreset fails { roll.Error } {
+    if data.is_empty() {
+        let s = PlugPreset { id: if instrument { "synth.studio" } else { "fx.gain" }, instrument }
+        preset_builtin(mut s)?
+        preset_pack(mut s, PRESET_TAIL)?
+        return s
+    }
+    let offsets = [0u64; 128]
+    let .Some((id, count, start)) = preset_layout(data, mut offsets) else { fail preset_error("invalid binary layout") }
+    let s = PlugPreset { id, instrument }
+    let patch_device = s.id.starts_with("patch.")
+    if !patch_device { preset_builtin(mut s)? }
+    let tail = data[start..]
+    try { preset_tail(mut s, tail, patch_device)? } catch {
+        std.json.Bad { .. } => fail preset_error("invalid JSON metadata"),
+        _ => ?
+    }
+    for i in 0..offsets.len() {
+        let offset = offsets[i]
+        if offset == 0 { continue }
+        if i >= s.params.len() { fail preset_error("missing parameter schema") }
+        let value = std.f32.from_bits(std.bytes.load_u32_le(data, offset)).to_f64()
+        if !value.is_finite() { fail preset_error("non-finite parameter value") }
+        s.params[i].value = value
+        s.params[i].offset = offset
+    }
+    // A valid saved value can lie outside the author's nominal knob range.
+    for i in 0..s.params.len() {
+        let low = s.params[i].value.min(s.params[i].initial)
+        let high = s.params[i].value.max(s.params[i].initial)
+        s.params[i].low = s.params[i].low.min(low)
+        s.params[i].high = s.params[i].high.max(high)
+    }
+    if count == s.params.len() { s.raw = std.slice.to_vec(data) }
+    else { preset_pack(mut s, tail)? }
+    s
+}

@@ -1,0 +1,200 @@
+namespace sound
+
+// Control-thread description. DeviceState and the DSP both use the plain host
+// units (including score ticks in patch graphs). No C pointer enters the graph.
+pub struct PlugParam {
+    name: str
+    label: str = ""
+    unit: str = ""
+    labels: str = ""
+    low: f64
+    high: f64
+    initial: f64
+    value: f64
+    stepped: bool = false
+    automatable: bool = true
+    synced: bool = false
+    offset: u64 = 0
+}
+
+pub struct PlugPreset {
+    id: str
+    mode: str = "Poly"
+    voice: str = ""
+    asset: str = ""
+    instrument: bool
+    params: Vec<PlugParam> = []
+    patch_json: str = ""
+    raw: Vec<u8> = []
+}
+
+@derive(Copy)
+pub struct PlugEvent { kind: i32, channel: i32, key: i32, note_id: i32, index: i32, value: f64 }
+
+@derive(Copy)
+priv struct PlugRamp { target: f64, stepped: bool, from: f64 = 0.0, start: u64 = 0, end: u64 = 0 }
+
+pub struct PlugUnit {
+    priv d: Device
+    priv rate: u64
+    priv now: Time = Time {}
+    priv ramps: Vec<PlugRamp> = []
+    priv moving: u64 = 0
+    priv kernels: Vec<patch.State> = []
+    priv voice: Vec<PlugVoice> = []
+    priv fx: Vec<PlugFx> = []
+    latency: u64 = 0
+    tail: u64 = 0
+}
+
+priv fn plug_device(p: PlugPreset, rate: u64) -> Device
+        needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, waves.Codec, dsp.Math } fails { roll.Error } {
+    let d = Device { id: p.id.clone(), path: p.id.clone(), instrument: p.instrument, site: roll.Site {},
+        origin: roll.Site {}, strip: 0, call: muse.Value { kind: "device", text: p.id.clone() } }
+    for param in p.params {
+        d.values.push(param.value)
+        if param.synced { d.synced = true }
+    }
+    if !p.patch_json.is_empty() {
+        let names: Vec<str> = []
+        for param in p.params { names.push(param.name.clone()) }
+        d.program = .Some(patch.read_daw(p.patch_json, p.instrument, names, d.values, rate)?)
+    } else if p.id == "sampler.zones" {
+        // A standalone empty zone sampler has no score-side region list.
+        d.bank = .Some(sampling.empty_zones(d.values))
+    } else if p.id is "sampler.sfz" | "sampler.dir" || (p.id == "sampler.clean_strat" && !p.asset.is_empty()) {
+        if p.asset.is_empty() { fail preset_error("missing sample program") }
+        muse.put(mut d.call, "path", muse.string(p.asset))
+        d.bank = .Some(sampling.load(".", d.call, d.site)?)
+    } else if p.id == "fx.convolution" && !p.asset.is_empty() {
+        d.ir = waves.read(p.asset)?
+        if d.ir.frames == 0 { fail preset_error("empty impulse response") }
+    }
+    move d
+}
+
+pub fn plug_prepare(data: [u8], instrument: bool, rate: u64) -> (PlugPreset, PlugUnit)
+        needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, waves.Codec, patch.Jit } fails { roll.Error } {
+    let p = plug_preset(data, instrument)?
+    let u = PlugUnit { d: plug_device(p, rate)?, rate }
+    for param in p.params { u.ramps.push(PlugRamp { target: param.value, stepped: param.stepped }) }
+    errdefer plug_finish(mut u)
+    if instrument {
+        let v = plug_voice(u.d, p.mode, rate, mut u.kernels)?
+        u.latency = v.latency
+        u.voice.push(move v)
+    } else {
+        let f = plug_fx(u.d, rate, mut u.kernels)?
+        u.latency = f.latency
+        u.fx.push(move f)
+    }
+    let changed = patch.NativeCode.audio_begin()
+    defer patch.NativeCode.audio_end(changed)
+    let tail = plug_measure(mut u)
+    plug_reset(mut u)
+    u.tail = tail
+    (move p, move u)
+}
+
+pub fn plug_finish(mut u: PlugUnit) needs { patch.Jit } {
+    for k in mut u.kernels { patch.finish(mut k) }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn plug_reset(mut u: PlugUnit) needs { patch.Jit } {
+    u.now = Time {}
+    u.moving = 0
+    for i in 0..u.ramps.len() {
+        u.ramps[i].end = 0
+        u.d.values[i] = u.ramps[i].target
+    }
+    for k in mut u.kernels { patch.silence(mut k) }
+    if u.d.instrument { plug_voice_reset(mut u.voice[0], u.d) }
+    else { plug_fx_reset(mut u.fx[0], u.d) }
+}
+
+// First-frame controls are the starting state. Live continuous gestures glide
+// for 20 ms; another gesture retargets from the current interpolated value.
+priv fn plug_set(mut u: PlugUnit, i: u64, target: f64) {
+    let old = u.ramps[i]
+    if old.end != 0 { u.moving -= 1 }
+    let ramp = PlugRamp { target, stepped: old.stepped, start: u.now.frame, from: u.d.values[i] }
+    if old.stepped || u.now.frame == 0 || ramp.from == target { u.d.values[i] = target }
+    else {
+        ramp.end = u.now.frame + std.num.max(1u64, (u.rate + 25) / 50)
+        u.moving += 1
+    }
+    u.ramps[i] = ramp
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn plug_apply(mut u: PlugUnit, e: PlugEvent) needs { patch.Jit } {
+    match e.kind {
+        7 => plug_set(mut u, e.index.to_u64(), e.value.to_f32().to_f64()),
+        8 => u.now.bpm = e.value,
+        9 => u.now.beats = e.value,
+        10 => u.now.seconds = e.value,
+        _ => { if u.d.instrument { plug_note(mut u.voice[0], u.d, mut u.kernels, e, u.now) } }
+    }
+}
+
+priv fn plug_advance(mut u: PlugUnit) {
+    for i in 0..u.ramps.len() {
+        let r = u.ramps[i]
+        if r.end == 0 { continue }
+        if u.now.frame >= r.end {
+            u.d.values[i] = r.target
+            u.ramps[i].end = 0
+            u.moving -= 1
+        } else {
+            let a = (u.now.frame - r.start).to_f64() / (r.end - r.start).to_f64()
+            u.d.values[i] = r.from + (r.target - r.from) * a
+        }
+    }
+}
+
+priv fn plug_tick(mut u: PlugUnit, input: Pair, side: Option<Pair>) -> Pair needs { patch.Jit } {
+    let result = if u.d.instrument {
+        plug_sample(mut u.voice[0], u.d, mut u.kernels, u.d.values, u.now)
+    } else {
+        plug_effect(mut u.fx[0], u.d, mut u.kernels, u.d.values, u.now, input, side)
+    }
+    u.now.frame += 1
+    u.now.seconds += 1.0 / u.rate.to_f64()
+    u.now.beats += u.now.bpm / (60.0 * u.rate.to_f64())
+    if u.moving != 0 { plug_advance(mut u) }
+    result
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn plug_render(mut u: PlugUnit, mut left: [f32], mut right: [f32], in_place: bool,
+                   main_l: [f32], main_r: [f32], key_l: [f32], key_r: [f32]) needs { patch.Jit } {
+    for i in 0..left.len() {
+        let side: Option<Pair> = if key_l.is_empty() { .None } else { .Some(Pair { l: key_l[i], r: key_r[i] }) }
+        let input = if in_place { Pair { l: left[i], r: right[i] } }
+            else if main_l.is_empty() { Pair {} } else { Pair { l: main_l[i], r: main_r[i] } }
+        let y = plug_tick(mut u, input, side)
+        left[i] = y.l
+        right[i] = y.r
+    }
+}
+
+// Match the native host's 256-frame probe: an impulse or a short middle-C
+// note, then a quarter second continuously below -96 dBFS. Control thread only.
+priv fn plug_measure(mut u: PlugUnit) -> u64 needs { patch.Jit } {
+    let end = if u.d.instrument { (u.rate + 5) / 10 } else { 1u64 }
+    let silence = (u.rate + 2) / 4
+    let release = PlugEvent { kind: 2, channel: 0, key: 60, note_id: -1, index: 0, value: 0.0 }
+    if u.d.instrument { plug_apply(mut u, PlugEvent { kind: 1, value: 0.8, ..release }) }
+    let last = end
+    while u.now.frame < end + u.rate * 20 {
+        for _ in 0..256 {
+            if u.d.instrument && u.now.frame == end { plug_apply(mut u, release) }
+            let x = if !u.d.instrument && u.now.frame == 0 { 1.0f32 } else { 0.0f32 }
+            let y = plug_tick(mut u, Pair { l: x, r: x }, .None)
+            if !(y.l.abs() <= 1.6e-5 && y.r.abs() <= 1.6e-5) { last = std.num.max(last, u.now.frame) }
+        }
+        if u.now.frame >= last + silence { return last - end }
+    }
+    std.u32.MAX.to_u64()
+}
