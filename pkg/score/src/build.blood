@@ -53,7 +53,7 @@ priv fn group(env: muse.Env, index: Index, part: str) -> Group fails { roll.Erro
         let u = index.units[i]
         if u.kind != "part" && u.kind != "override" { continue }
         let b = header(env.sources[u.site.file].text, part, u.site)?
-        if !b.replacement {
+        if !b.replacement && !b.defaults {
             if mode.is_empty() { mode = b.mode.clone(); first = u.site }
             else if mode != b.mode {
                 let error = issue(u.site, "E0366", "part '$part' changes voice mode from $mode to ${b.mode}")

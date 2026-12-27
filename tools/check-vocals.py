@@ -62,7 +62,7 @@ def sing(phrase):
         out.setparams((1, 2, RATE, 0, 'NONE', 'not compressed'))
         out.writeframes(samples.tobytes())
     return dict(model_sha256=hashlib.sha256(b'bmz-offline-phones-1').hexdigest(), prompt_sha256=None,
-                control='score', fallback=None, notes=rows)
+                control=phrase['control'] or 'score', fallback=None, notes=rows)
 
 
 def worker(mode):
@@ -76,6 +76,9 @@ def worker(mode):
     assert req['request_digest'] == req['phrases'][0]['id']
     assert req['notes'][0]['onset_s'] == req['phrases'][0]['notes'][0]['start_s'] == 0.3
     assert req['notes'][0]['phones'] and req['total_frames'] > 0
+    first = req['phrases'][0]
+    assert req['control_mode'] == first['control']
+    assert all(req[key] == first[key] for key in ('cfg', 'steps', 'seed', 'prompt_text'))
     with (root / 'calls').open('a') as log:
         log.write(json.dumps(req) + '\n')
     if mode == 'malformed':
@@ -136,6 +139,31 @@ track voice = lead -> vocal.synth(take = 2, seed = 41, depends = ["dictionary"])
 '''
 
 
+OVERRIDES = '''piece settings
+meter 4/4
+tempo 120bpm
+form verse:3
+tail 0s
+part lead with { seed: 5, prompt_text: "private guide" }
+part lead in verse : Vocal(voice = "alto", mode = Melody) {
+  score { | c4:h r:h | c4:h r:h | c4:h r:h | }
+  lyrics "see see see"
+  with { cfg: 3.9, steps: 45, control_mode: "melody", seed: 11 }
+}
+override verse / lead [bars 1..2] {
+  score { | c4:h r:h | }
+  lyrics "see"
+  with { seed: 77 }
+}
+override verse / lead [bars 2..3] {
+  score { | c4:h r:h | }
+  lyrics "see"
+  with { seed: 99, control_mode: "score" }
+}
+track voice = lead -> vocal.synth(cfg = 2, steps = 10) -> master
+'''
+
+
 def qualify(binary, root):
     env = {'PATH': os.defpath, 'LC_ALL': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1', 'BMZ_VERIFY_SINGING': '1'}
     for name in ('HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR'):
@@ -186,6 +214,14 @@ def qualify(binary, root):
     plain = invoke('--warm')
     assert plain['realization'] == 'formant' and 'W0363' in plain['disclosure']
     assert 'no singer configured' in plain['disclosure'] and not calls.exists()
+    # A malformed backend fails only when selected. Neither a direct
+    # backend nor the project's valid profile/command consults it.
+    xdg = root / 'XDG_CONFIG_HOME' / 'bmz'
+    xdg.mkdir(exist_ok=True)
+    (xdg / 'vocals.json').write_text('{')
+    (xdg / 'voices.json').write_text('[]')
+    assert b'invalid singer configuration' in invoke('--warm', ok=False).stdout
+    assert invoke('--warm', extra={'BMZ_VOCAL_BACKEND': 'builtin'})['realization'] == 'formant'
     configure()
     inventory = run('check', '--inventory', '--json').stdout
     assert b'quiet passage' not in inventory and b'hold1' not in inventory and bytes(root) not in inventory
@@ -293,6 +329,26 @@ def qualify(binary, root):
     assert sum(p.stat().st_size for p in records()) <= 950000
     assert list(root.glob('XDG_CACHE_HOME/bmz/vocals/*/formants/*.sung'))
     assert not list(root.glob('XDG_CACHE_HOME/mz/*'))
+    configure()
+    path.write_text(OVERRIDES)
+    resolved = invoke('--warm')
+    assert resolved['aligned'] == resolved['stored'] == 3
+    jobs = requests()[-1]['phrases']
+    assert [(p['seed'], p['control']) for p in jobs] == [(77, 'melody'), (99, 'score'), (11, 'melody')]
+    assert all((p['track'], p['cfg'], p['steps'], p['prompt_text']) ==
+               ('alto', 3.9, 45, 'private guide') for p in jobs)
+    report = run('check', '--inventory', '--json').stdout
+    assert b'private guide' not in report
+    groups = json.loads(report)['vocals'][0]['groups']
+    assert [(p['digest'], p['worker']['control']) for g in groups for p in g['phrases']] == [
+        (p['id'], p['control']) for p in jobs]
+    for key, value in [('cfg', 4.25), ('steps', 50), ('control_mode', 'score')]:
+        path.write_text(OVERRIDES.replace('seed: 77', f'seed: 77, {key}: {json.dumps(value)}'))
+        changed = invoke('--warm')
+        assert changed['hits'] == 2 and changed['stored'] == 1 and changed['aligned'] == 3
+        job, = requests()[-1]['phrases']
+        assert job['seed'] == 77 and job['id'] != jobs[0]['id']
+        assert job['control' if key == 'control_mode' else key] == value
     print('H3–5: timed phoneme synthesis, passive checks, identity, progress, interruptions, fallback, eviction and serialization passed')
 
 

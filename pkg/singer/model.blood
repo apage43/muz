@@ -66,7 +66,9 @@ priv struct Backend {
     config: str = ""
 }
 
-priv struct Candidate { path: str, origin: str, profiles_only: bool, doc: std.json.Value }
+priv struct Candidate {
+    path: str, origin: str, profiles_only: bool, doc: std.json.Value = .Null, error: Option<Error> = .None
+}
 
 @derive(std.Json)
 priv struct Profile {
@@ -89,6 +91,7 @@ priv struct Segment {
 priv struct Group { profile: Profile, notes: Vec<Segment> = [], ids: Vec<u64> = [], identity: str = "" }
 priv struct Phrase {
     group: u64, start: i64, frames: u64, notes: Vec<Segment>, ids: Vec<u64>, selections: Vec<str>
+    requested_control: Option<str> = .None
     digest: str = "", preview_key: str = "", request_digest: str = ""
 }
 priv struct Song { frames: u64, groups: Vec<Group> = [], phrases: Vec<Phrase> = [] }

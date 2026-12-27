@@ -139,6 +139,8 @@ priv fn valid_alignment(a: Alignment, phrase: Phrase) -> bool {
     if a.prompt_sha256 is .Some(v) && !valid_hash(v) { return false }
     if !(a.control is "score" | "melody") || a.notes.len() != phrase.notes.len() { return false }
     if a.fallback is .Some(v) && !(v is "unknown_control" | "score_unsupported") { return false }
+    if phrase.requested_control is .Some(mode) && mode != a.control && a.fallback.is_none() { return false }
+    if a.fallback == .Some("score_unsupported") && a.control != "melody" { return false }
     let end = 0u64
     let owner = 0u64
     for i in 0..a.notes.len() {

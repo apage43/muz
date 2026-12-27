@@ -16,12 +16,25 @@ test "a soft limit never separates a marked word or its coda, even across rests"
     assert selected[0] == "g2p" && selected[4] == "g2p"
 }
 
+test "vocal timeouts scale with distinct pending phrases and the configured base" {
+    assert batch_timeout(900000, 1) == 900000
+    assert batch_timeout(900000, 2) == 960000
+    assert batch_timeout(900000, 64) == 4680000
+    assert batch_timeout(700, 4) == 840
+}
+
 test "v3 permits a single reply without alignment but rejects partial or misowned model timings" {
     let single = std.json.decode<Response>(r#"{"protocol":3,"ok":true,"audio_path":"phrase.wav"}"#)?
     assert single.rendered.is_none() && single.alignments.is_none()
     let notes: Vec<Segment> = [sung(0.3, 0.6, "hold"), sung(0.6, 0.9, "")]
     let p = Phrase { group: 0, start: -14400, frames: 60000, ids: [1, 2], notes, selections: ["g2p", "slur"] }
     let a = std.json.decode<Alignment>(r#"{"control":"score","notes":[{"note":0,"start_us":300000,"end_us":600000,"phones":["HH","OW1"],"syllables":[0,0],"selection":"g2p","default_vowel":false},{"note":1,"start_us":600000,"end_us":900000,"phones":["OW1","L","D"],"syllables":[0,0,0],"selection":"slur","default_vowel":false}]}"#)?
+    assert valid_alignment(a, p)
+    p.requested_control = .Some("melody")
+    assert !valid_alignment(a, p)
+    p.requested_control = .Some("score")
+    a.control = "melody"
+    a.fallback = .Some("score_unsupported")
     assert valid_alignment(a, p)
     let batch = std.json.decode<Response>("{\"protocol\":3,\"ok\":true,\"rendered\":[\"one\"],\"alignments\":{\"one\":${std.json.encode(a)}}}")?
     let .Some(by_id) = batch.alignments else { assert false; return }
@@ -94,22 +107,91 @@ track voice = lead -> vocal.synth(take = 2, seed = 41, vibrato_depth = 35c, depe
     }
 }
 
+test "an override on a rest inherits its section voice and synthesis options over part and device defaults" {
+    provide { dsp.Math, std.sys.MemFs, std.sys.Env.Test } {
+        let src = r#"piece overrides
+meter 4/4
+tempo 120bpm
+form verse:3 ender:1
+tail 0s
+part lead with { cfg: 2.5, steps: 32, seed: 5, take: 0, phrase_gap: 750ms }
+part lead in verse : Vocal(voice = "alto", mode = Melody) {
+  score { | r:w | c4:q r:h. | c4:q r:h. | }
+  lyrics "see see"
+  with vibrato(rate = 5.2Hz, depth = 28c, delay = 200ms)
+  with { cfg: 3.9, steps: 45, control_mode: "melody", seed: 11 }
+}
+override verse / lead [bars 1..2] {
+  score { | c4:q r:h. | }
+  lyrics "see"
+  with { seed: 77 }
+}
+override verse / lead [bars 2..3] {
+  score { | c4:q r:h. | }
+  lyrics "see"
+  with { seed: 99, control: "score" }
+}
+part lead in ender : Vocal(voice = "alto", mode = Melody) {
+  score { | c4:q r:h. | }
+  lyrics "see"
+}
+track voice = lead -> vocal.synth(voice = "other", cfg = 1.0, steps = 8, control = "score", take = 3) -> master
+"#
+        let unit = roll.Source { path: "/song.mz", text: src.clone(), decls: syntax.declarations(src, 0)? }
+        let m = score.compile([move unit], 0, false, [], .None)?
+        std.sys.write_text("/vocals.json", r#"{"backends":{"offline":{"command":["/absent"]}}}"#)?
+        let work = session(m, "/", m.tracks[0], m.routing.tracks[0].instrument, "")?
+        let song = work.song
+        assert song.groups.len() == 4 && song.phrases.len() == 4
+        let seeds = [77u64, 99u64, 11u64, 5u64]
+        let controls = ["melody", "score", "melody", "score"]
+        for i in 0..4u64 {
+            let phrase = song.phrases[i]
+            let p = song.groups[phrase.group].profile
+            assert p.voice_id == "alto" && p.seed == .Some(seeds[i])
+            assert p.control_mode == .Some(controls[i].clone()) && p.phrase_gap_s == .Some(0.75)
+            assert phrase.notes[0].take == .Some(0)
+            if i < 3 {
+                assert p.cfg == .Some(3.9) && p.steps == .Some(45)
+                let note = phrase.notes[0]
+                assert (note.vibrato_rate_hz - 5.2).abs() < 0.0001
+                assert (note.vibrato_depth_cents - 28.0).abs() < 0.0001
+                assert (note.vibrato_delay_s - 0.2).abs() < 0.0001
+            } else {
+                assert p.cfg == .Some(2.5) && p.steps == .Some(32)
+            }
+        }
+    }
+}
+
 test "without configuration no project command is inferred; environment command outranks project and XDG" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Fs.make_dir_all("/xdg/mz")?
         std.sys.Fs.make_dir_all("/project")?
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
-        assert resolve(candidates("/project")?, "")?.origin == "unconfigured"
+        assert resolve(candidates("/project"), "")?.origin == "unconfigured"
         std.sys.write_text("/xdg/mz/vocals.json", r#"{"backends":{"x":{"command":["./singer"]}}}"#)?
-        assert resolve(candidates("/project")?, "")?.command == ["/xdg/mz/singer"]
+        assert resolve(candidates("/project"), "")?.command == ["/xdg/mz/singer"]
+        std.sys.write_text("/xdg/mz/vocals.json", "{")?
+        assert (try resolve(candidates("/project"), "")) is .Err(_)
         std.sys.write_text("/project/vocals.json", r#"{"backends":{"p":{"command":["./singer"]}}}"#)?
-        let files = candidates("/project")?
+        let files = candidates("/project")
         assert resolve(files, "")?.command == ["/project/singer"]
         std.sys.Env.Test.set("MZ_VOCAL_BACKEND", "/legacy")
         std.sys.Env.Test.set("BMZ_VOCAL_BACKEND", "/new-program --option")
         assert resolve(files, "")?.command == ["/new-program", "--option"]
         assert resolve(files, "p")?.command == ["/project/singer"]
         assert resolve(files, "builtin")?.command.is_empty()
+        std.sys.write_text("/project/vocals.json", "[]")?
+        std.sys.write_text("/project/voices.json", r#"{"alto":"voice.wav"}"#)?
+        let broken = candidates("/project")
+        assert resolve(broken, "")?.command == ["/new-program", "--option"]
+        assert profile(broken, "alto")?.prompt_wav == .Some("/project/voice.wav")
+        std.sys.Env.Test.set("BMZ_VOCAL_CONFIG", "/chosen.json")
+        std.sys.write_text("/chosen.json", r#"{"backends":{"good":{"command":["/chosen"]}},"voices":{"alto":{}}}"#)?
+        let selected = candidates("/project")
+        assert resolve(selected, "good")?.command == ["/chosen"]
+        assert (try profile(selected, "alto")) is .Err(_)
     }
 }
 

@@ -155,7 +155,7 @@ priv fn choir_job_view(mut v: ui.View<Msg>, s: Studio, voice: session.ChoirVoice
 priv fn choir_view(mut v: ui.View<Msg>, s: Studio, width: f32, body: f32) {
     if s.choir.voice >= s.live.voices.len() {
         v.col("noVoices", ui.Box { h: .Fill, justify: .Center, align: .Center, gap: 10.0, pad: ui.Insets.all(18.0) }) { mut v =>
-            label(mut v, "empty", "No vocal tracks or lyrics in this score", 17.0, INK, ui.FACE_SEMIBOLD)
+            label(mut v, "empty", "No vocals in this score", 17.0, INK, ui.FACE_SEMIBOLD)
             label(mut v, "hint", "Route a sung part through vocal.synth() to inspect phrases and hear the built-in voice.", 13.0, DIM, ui.FACE_REGULAR)
             button(mut v, "back", "1  Arrange", true, .View(.Arrange))
         }

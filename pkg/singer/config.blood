@@ -28,34 +28,47 @@ priv fn file(path: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-priv fn candidate(mut out: Vec<Candidate>, path: str, origin: str, profiles_only: bool) needs { std.sys.Fs } fails { Error } {
-    if out.find_index({ c => c.path == path }).is_some() { return }
+priv fn read_config(path: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { Error } {
     let resolved = try { std.sys.Fs.resolve(path)? } catch {
-        std.sys.IoError { kind: .NotFound, .. } => return,
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
         _ => fail problem("unreadable vocal configuration")
     }
     let doc = try {
         let data = std.sys.Fs.read_regular_bounded_nofollow(resolved, 4194304)?
         std.json.decode<std.json.Value>(data.to_str()?)?
     } catch {
-        std.sys.IoError { kind: .NotFound, .. } => return,
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
         _ => fail fail_config()
     }
     if !(doc is .Object { .. }) { fail fail_config() }
-    out.push(Candidate { path: path.clone(), origin: origin.clone(), profiles_only, doc: move doc })
+    .Some(move doc)
 }
 
-priv fn candidates(root: str) -> Vec<Candidate> needs { std.sys.Fs, std.sys.Env } fails { Error } {
+// Snapshot each file once. Only a backend search that reaches a broken
+// file reports its error. Voice lookup skips unreadable documents, but
+// validates the selected voice entry rather than trying another profile.
+priv fn candidate(mut out: Vec<Candidate>, path: str, origin: str, profiles_only: bool) needs { std.sys.Fs } {
+    if out.find_index({ c => c.path == path }).is_some() { return }
+    let c = Candidate { path: path.clone(), origin: origin.clone(), profiles_only }
+    match try read_config(path) {
+        .Ok(.None) => return,
+        .Ok(.Some(doc)) => c.doc = move doc,
+        .Err(e) => c.error = .Some(move e),
+    }
+    out.push(move c)
+}
+
+priv fn candidates(root: str) -> Vec<Candidate> needs { std.sys.Fs, std.sys.Env } {
     let files: Vec<Candidate> = []
     let explicit = environment("BMZ_VOCAL_CONFIG", "MZ_VOCAL_CONFIG")
-    if explicit != "" { candidate(mut files, expand(std.sys.Fs.resolve(".") ?? ".", explicit), "environment", false)? }
-    candidate(mut files, std.path.join(root, "vocals.json"), "project", false)?
-    candidate(mut files, std.path.join(root, "voices.json"), "project", true)?
+    if explicit != "" { candidate(mut files, expand(std.sys.Fs.resolve(".") ?? ".", explicit), "environment", false) }
+    candidate(mut files, std.path.join(root, "vocals.json"), "project", false)
+    candidate(mut files, std.path.join(root, "voices.json"), "project", true)
     let xdg = location("XDG_CONFIG_HOME", ".config")
     if xdg != "" {
         for ns in ["bmz", "mz"] {
-            candidate(mut files, "$xdg/$ns/vocals.json", "xdg", false)?
-            candidate(mut files, "$xdg/$ns/voices.json", "xdg", true)?
+            candidate(mut files, "$xdg/$ns/vocals.json", "xdg", false)
+            candidate(mut files, "$xdg/$ns/voices.json", "xdg", true)
         }
     }
     files
@@ -153,6 +166,7 @@ priv fn resolve(files: [Candidate], override: str) -> Backend needs { std.sys.Fs
     if std.text.eq_ignore_ascii_case(override, "builtin") { return Backend { origin: "operator" } }
     for config in files {
         if config.profiles_only { continue }
+        if config.error is .Some(e) { fail e.clone() }
         let name = if override != "" { override.clone() } else { string(config.doc, "default_backend") }
         if std.text.eq_ignore_ascii_case(name, "builtin") { return Backend { origin: config.origin.clone() } }
         let .Some(all) = config.doc.get_view("backends") else {

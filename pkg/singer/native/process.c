@@ -125,6 +125,9 @@ int32_t bmz_singer_start(const char *spec, size_t len, const char *line, size_t 
     c->until = now_ms() + timeout;
     int err = acquire(c);
     if (err) { bmz_singer_close((uintptr_t)c); return err; }
+    // Waiting for another session's GPU lease is bounded independently
+    // and must not consume this batch's synthesis allowance.
+    c->until = now_ms() + timeout;
     err = -1;
     int input = -1, log = -1, out[2] = {-1, -1};
     char **envp = NULL, *argv[260];

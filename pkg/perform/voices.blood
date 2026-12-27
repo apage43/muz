@@ -1,5 +1,12 @@
 namespace perform
 
+/// A section's vocal defaults must use the same units and omitted values
+/// as the performed gesture, including when an override replaces its notes.
+pub fn vocal_vibrato(m: roll.Modifier) -> (f64, f64, f64) fails { roll.Error } {
+    let p = params(m)?
+    (p.a, p.b, p.c)
+}
+
 priv fn opted_out(n: roll.Note) -> bool {
     for tag in n.tags {
         let s = std.text.ascii_lower_str(tag)
@@ -11,9 +18,13 @@ priv fn opted_out(n: roll.Note) -> bool {
 priv fn same_meta(a: roll.Note, b: roll.Note) -> bool {
     if a.articulation != b.articulation || a.lyric != b.lyric || a.style != b.style || a.prompt != b.prompt ||
        a.control != b.control || a.take != b.take || a.seed != b.seed || a.has_take != b.has_take ||
-       a.has_seed != b.has_seed || a.singer != b.singer || a.vocal_depends != b.vocal_depends ||
+       a.has_seed != b.has_seed || a.singer != b.singer || a.section_singer != b.section_singer ||
+       a.vocal_depends != b.vocal_depends || a.vocal_options.len() != b.vocal_options.len() ||
        a.bend.to_f32() != b.bend.to_f32() || (a.has_bend || a.bend != 0.0) != (b.has_bend || b.bend != 0.0) ||
        a.ks != b.ks || a.cc.len() != b.cc.len() || a.express.len() != b.express.len() { return false }
+    for x in a.vocal_options {
+        if !b.vocal_options.any({ y => x.name == y.name && x.value == y.value && x.text == y.text }) { return false }
+    }
     for i in 0..a.cc.len() {
         if a.cc[i].number != b.cc[i].number || a.cc[i].value.to_f32() != b.cc[i].value.to_f32() { return false }
     }

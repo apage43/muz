@@ -7,10 +7,10 @@ priv struct Session {
 priv fn session(m: score.Score, root: str, plan: perform.Plan, device: muse.Value, override: str)
         -> Session needs { dsp.Math, std.sys.Fs, std.sys.Env } fails { Error } {
     let base = std.sys.Fs.resolve(root) ?? root.clone()
-    let files = candidates(base)?
+    let files = candidates(base)
     let backend = resolve(files, override)?
     for file in files {
-        if file.origin is "environment" | "project" { backend.config = file.path.clone(); break }
+        if file.error.is_none() && (file.origin is "environment" | "project") { backend.config = file.path.clone(); break }
     }
     assemble(m, base, plan, device, move backend, files)?
 }

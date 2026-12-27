@@ -79,6 +79,12 @@ priv fn record(mut progress: Progress, id: str) needs { Worker } {
     if progress.emit { Worker.report(100 * progress.done.len() / progress.total) }
 }
 
+// A call contains 1..64 distinct misses, not every placement in the song.
+// Extend the configured base by one fifteenth for each additional job.
+priv fn batch_timeout(base_ms: u64, count: u64) -> u64 {
+    base_ms + base_ms * (count - 1) / 15
+}
+
 priv fn call(b: Backend, root: str, dir: str, payload: str, pending: Map<str, u64>, epoch: u64, mut progress: Progress)
         -> Response needs { Worker } fails { Error } {
     if payload.len() > 33554432 { fail problem("vocal request exceeds 32 MiB") }
@@ -92,7 +98,7 @@ priv fn call(b: Backend, root: str, dir: str, payload: str, pending: Map<str, u6
     }
     for arg in b.command { spec.push_str(arg); spec.push_byte(0) }
     let handle = [0u64]
-    let status = Worker.start(spec, payload, b.timeout_ms, epoch, mut handle)
+    let status = Worker.start(spec, payload, batch_timeout(b.timeout_ms, pending.len()), epoch, mut handle)
     if status < 0 { fail process_error(status) }
     defer Worker.close(handle[0])
     let result: Option<Response> = .None

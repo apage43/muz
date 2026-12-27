@@ -29,10 +29,9 @@ priv fn device_profile(mut p: Profile, root: str, d: muse.Value) needs { std.sys
             "prompt_text" => text = v.text.clone(),
             "control" | "control_mode" => p.control_mode = optional(v.text),
             "cfg" => p.cfg = .Some(v.n),
-            "steps" => p.steps = .Some(v.n.to_u64()),
+            "steps" => p.steps = .Some(v.n.round().min(4294967295.0).to_u64()),
             "seed" => p.seed = .Some(v.n.to_u64()),
             "phrase_gap" | "phrase_gap_s" => p.phrase_gap_s = .Some(v.n),
-            "depends" => for path in v.items { p.depends.push(expand(root, path.text)) },
             _ => {},
         }
     }
@@ -50,6 +49,16 @@ priv fn segment(t: perform.Tone, n: roll.Note, d: muse.Value, pitch: Option<f64>
         s.vibrato_rate_hz = t.vibrato_rate
         s.vibrato_depth_cents = t.vibrato_depth
         s.vibrato_delay_s = t.vibrato_delay
+    }
+    for a in n.vocal_options {
+        match a.name {
+            "scoop_cents" => s.scoop_cents = a.value,
+            "fall_cents" => s.fall_cents = a.value,
+            "vibrato_rate_hz" => s.vibrato_rate_hz = a.value,
+            "vibrato_depth_cents" => s.vibrato_depth_cents = a.value,
+            "vibrato_delay_s" => s.vibrato_delay_s = a.value,
+            _ => {},
+        }
     }
     if n.has_take { s.take = .Some(n.take) }
     else if muse.has_field(d, "take") { s.take = .Some(muse.field(d, "take").n.to_u64()) }
@@ -112,24 +121,52 @@ priv fn groups(m: score.Score, root: str, plan: perform.Plan, device: muse.Value
         let n = pattern.notes[t.index]
         let id = if !n.singer.is_empty() && (voice == "" || n.section_singer) { n.singer.clone() }
             else if voice != "" { voice.clone() } else { "default_vocal" }
-        let key = "${id.len()}:$id:${n.prompt.len()}:${n.prompt}:${n.control.len()}:${n.control}:${n.has_seed}:${n.seed}:${std.json.encode(n.vocal_depends)}"
+        if !bases.contains(id) {
+            let base = profile(files, id)?
+            device_profile(mut base, root, device)
+            bases.insert(id.clone(), move base)
+        }
+        let .Some(base) = bases.get_view(id) else { fail fail_config() }
+        let cfg = base.cfg
+        let steps = base.steps
+        let gap = base.phrase_gap_s
+        let seed: Option<u64> = if n.has_seed { .Some(n.seed) } else { base.seed }
+        let control = if n.control != "" { optional(n.control) } else { base.control_mode.clone() }
+        let text = if n.prompt != "" { optional(muse.field(device, "prompt_text").text) } else { base.prompt_text.clone() }
+        let depends = false
+        for a in n.vocal_options {
+            match a.name {
+                "cfg" => cfg = .Some(a.value),
+                "steps" => steps = .Some(a.value.to_u64()),
+                "phrase_gap_s" => gap = .Some(a.value),
+                "prompt_text" => text = optional(a.text),
+                "depends" => depends = true,
+                _ => {},
+            }
+        }
+        // Use effective request settings, not clause order or note-level
+        // gestures, to decide which notes can share a worker phrase.
+        let key = "${id.len()}:$id:${n.prompt.len()}:${n.prompt}:${std.json.encode(text)}:${std.json.encode(control)}"
+        key.push(":${std.json.encode(cfg)}:${std.json.encode(steps)}:${std.json.encode(gap)}:${std.json.encode(seed)}")
+        if depends { key.push(":${std.json.encode(n.vocal_depends)}") }
         let j = positions.lookup(key) ?? out.len()
         if j == out.len() {
-            if !bases.contains(id) {
-                let base = profile(files, id)?
-                device_profile(mut base, root, device)
-                bases.insert(id.clone(), move base)
-            }
-            let .Some(base) = bases.get_view(id) else { fail fail_config() }
             let p: Profile = base.to_owned()
             if n.prompt != "" {
                 p.prompt_wav = .Some(expand(root, n.prompt))
-                p.prompt_text = optional(muse.field(device, "prompt_text").text)
                 p.prompt_meta = .None
             }
-            if n.control != "" { p.control_mode = optional(n.control) }
-            if n.has_seed { p.seed = .Some(n.seed) }
-            for path in n.vocal_depends { p.depends.push(expand(root, path)) }
+            p.prompt_text = move text
+            p.control_mode = move control
+            p.cfg = cfg
+            p.steps = steps
+            p.phrase_gap_s = gap
+            p.seed = seed
+            if depends {
+                for path in n.vocal_depends { p.depends.push(expand(root, path)) }
+            } else {
+                for path in muse.field(device, "depends").items { p.depends.push(expand(root, path.text)) }
+            }
             positions.insert(move key, j)
             out.push(Group { profile: move p })
         }
@@ -228,6 +265,7 @@ priv fn plan_phrases(m: score.Score, root: str, plan: perform.Plan, device: muse
             }
             let duration = tidy(0.65 + (last.min(frames.to_f64() / 48000.0) - first)).max(0.35)
             song.phrases.push(Phrase { group: g, start, frames: (duration * 48000.0).round().to_u64(),
+                requested_control: group.profile.control_mode.clone(),
                 notes: move notes, ids: group.ids.slice(i, end), selections: choices.slice(i, end) })
             i = end
         }

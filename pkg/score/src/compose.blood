@@ -1,44 +1,133 @@
 namespace score
 
-priv fn vocal_options(mut pat: roll.Pattern, value: muse.Value, site: roll.Site, defaults: bool) fails { roll.Error } {
+// Keep each declaration's settings independently of its attacks. An
+// override can start on a rest or replace the entire enclosing section.
+priv struct VocalLayer {
+    start: u64 = 0
+    end: u64 = std.u64.MAX
+    singer: str = ""
+    section_singer: bool = false
+    fields: Vec<roll.Arg> = []
+    depends: Vec<str> = []
+}
+
+priv fn put_setting(mut layer: VocalLayer, move field: roll.Arg) {
+    for i in 0..layer.fields.len() {
+        if layer.fields[i].name == field.name { layer.fields[i] = move field; return }
+    }
+    layer.fields.push(move field)
+}
+
+priv fn vocal_options(mut layer: VocalLayer, value: muse.Value, site: roll.Site) fails { roll.Error } {
     for i in 0..value.keys.len() {
         let key = value.keys[i]
         let v = value.items[i]
-        if key == "take" || key == "seed" {
-            if v.kind != "num" || !v.dim.is_empty() || v.n < 0.0 || v.n > 9007199254740991.0 || v.n != v.n.floor() {
-                fail issue(site, "E0347", "'$key' must be a whole non-negative number")
+        let name = match key {
+            "voice_id" => "voice", "prompt_wav" => "prompt", "control_mode" => "control",
+            "phrase_gap" => "phrase_gap_s", "scoop" => "scoop_cents", "fall" => "fall_cents",
+            "vibrato_rate" => "vibrato_rate_hz", "vibrato_depth" => "vibrato_depth_cents",
+            "vibrato_delay" | "vibrato_delay_ms" => "vibrato_delay_s",
+            _ => key.clone(),
+        }
+        let a = roll.Arg { name }
+        match a.name {
+            "mode" => continue,
+            "take" | "seed" => {
+                if v.kind == "null" { continue }
+                let limit = if key == "take" { 4294967295.0 } else { 9007199254740991.0 }
+                if v.kind != "num" || !v.dim.is_empty() || v.n < 0.0 || v.n > limit || v.n != v.n.floor() {
+                    fail issue(site, "E0347", "'$key' must be a whole non-negative number")
+                }
+                a.value = v.n
+            },
+            "voice" | "style" | "prompt" | "prompt_text" | "control" => {
+                if v.kind != "str" { fail issue(site, "E0346", "'$key' must be text") }
+                a.text = v.text.trim()
+                if a.text.is_empty() { continue }
+                if a.name == "voice" {
+                    layer.singer = move a.text
+                    layer.section_singer = true
+                    continue
+                }
+            },
+            "depends" => {
+                if v.kind == "null" { continue }
+                if v.kind != "list" { fail issue(site, "E0346", "'depends' must be a list of paths") }
+                layer.depends.clear()
+                for path in v.items {
+                    if path.kind != "str" || path.text.trim().is_empty() { fail issue(site, "E0346", "expected a vocal dependency path") }
+                    layer.depends.push(path.text.trim())
+                }
+            },
+            "cfg" | "steps" | "phrase_gap_s" | "scoop_cents" | "fall_cents" |
+            "vibrato_rate_hz" | "vibrato_depth_cents" | "vibrato_delay_s" => {
+                if v.kind != "num" { fail issue(site, "E0346", "'$key' must be numeric") }
+                device.validate("vocal.synth", [roll.Arg { name: key.clone(), value: v.n, unit: v.dim.clone() }], site)?
+                a.value = if v.dim == "st" { v.n * 100.0 }
+                    else if key == "vibrato_delay_ms" && v.dim.is_empty() { v.n * 0.001 }
+                    else if key == "steps" { v.n.round().min(4294967295.0) }
+                    else { v.n }
+            },
+            _ => fail issue(site, "E0353", "unknown vocal option '$key'"),
+        }
+        put_setting(mut layer, move a)
+    }
+}
+
+priv fn with_clause(env: muse.Env, v: muse.Value, site: roll.Site, scope: u64, vocal: bool,
+                    mut layer: VocalLayer, mut modifiers: Vec<roll.Modifier>) fails { roll.Error } {
+    if v.kind == "record" { vocal_options(mut layer, v, site)?; return }
+    if v.kind == "list" {
+        for item in v.items { with_clause(env, item, site, scope, vocal, mut layer, mut modifiers)? }
+        return
+    }
+    let mods = muse.modifiers(env, v, site)?
+    for m in move mods {
+        if vocal && m.name == "vibrato" && !m.args.any({ a => a.name is "only" | "except" }) {
+            let (rate, depth, delay) = perform.vocal_vibrato(m)?
+            put_setting(mut layer, roll.Arg { name: "vibrato_rate_hz", value: rate })
+            put_setting(mut layer, roll.Arg { name: "vibrato_depth_cents", value: depth })
+            put_setting(mut layer, roll.Arg { name: "vibrato_delay_s", value: delay })
+        }
+        m.scope = scope
+        modifiers.push(move m)
+    }
+}
+
+priv fn has_vocal_setting(fields: [roll.Arg], name: str) -> bool {
+    for field in fields { if field.name == name { return true } }
+    false
+}
+
+// Apply from most specific to least specific. Direct note fields and
+// explicit zeroes always outrank the enclosing score or device defaults.
+priv fn apply_vocal(mut pat: roll.Pattern, layer: VocalLayer, start: u64) {
+    if layer.singer.is_empty() && layer.fields.is_empty() { return }
+    for n in mut pat.notes {
+        if n.at + start < layer.start || n.at + start >= layer.end { continue }
+        if n.singer.is_empty() && !layer.singer.is_empty() {
+            n.singer = layer.singer.clone()
+            n.section_singer = layer.section_singer
+        }
+        for a in layer.fields {
+            match a.name {
+                "take" => if !n.has_take { n.take = a.value.to_u64(); n.has_take = true },
+                "seed" => if !n.has_seed { n.seed = a.value.to_u64(); n.has_seed = true },
+                "style" => if n.style.is_empty() { n.style = a.text.clone() },
+                "prompt" => if n.prompt.is_empty() { n.prompt = a.text.clone() },
+                "control" => if n.control.is_empty() { n.control = a.text.clone() },
+                _ => if !has_vocal_setting(n.vocal_options, a.name) {
+                    if a.name == "depends" { n.vocal_depends = layer.depends.clone() }
+                    n.vocal_options.push(a.clone())
+                },
             }
-            for n in mut pat.notes {
-                if key == "take" {
-                    if !defaults || !n.has_take { n.take = v.n.to_u64(); n.has_take = true }
-                } else if !defaults || !n.has_seed { n.seed = v.n.to_u64(); n.has_seed = true }
-            }
-        } else if key == "style" || key == "prompt" || key == "control" {
-            if v.kind != "str" { fail issue(site, "E0346", "'$key' must be text") }
-            for n in mut pat.notes {
-                if key == "style" && (!defaults || n.style.is_empty()) { n.style = v.text.clone() }
-                if key == "prompt" && (!defaults || n.prompt.is_empty()) { n.prompt = v.text.clone() }
-                if key == "control" && (!defaults || n.control.is_empty()) { n.control = v.text.clone() }
-            }
-        } else if key == "voice" {
-            if v.kind != "str" { fail issue(site, "E0346", "'voice' must be text") }
-            for n in mut pat.notes {
-                if !defaults || n.singer.is_empty() { n.singer = v.text.clone(); n.section_singer = !defaults }
-            }
-        } else if key == "depends" {
-            if v.kind != "list" { fail issue(site, "E0346", "'depends' must be a list of paths") }
-            for path in v.items {
-                if path.kind != "str" || path.text.trim().is_empty() { fail issue(site, "E0346", "expected a vocal dependency path") }
-                for n in mut pat.notes { n.vocal_depends.push(path.text.clone()) }
-            }
-        } else if key != "mode" {
-            fail issue(site, "E0353", "unknown vocal option '$key'")
         }
     }
 }
 
 priv fn evaluate(mut env: muse.Env, b: Block, w: Window, voicing: roll.Site,
-                 scope: u64, label: str, mut places: Vec<perform.Placement>, mut lyrics: Map<u64, str>) -> roll.Pattern needs { dsp.Math } fails { roll.Error } {
+                 scope: u64, label: str, mut places: Vec<perform.Placement>, mut lyrics: Map<u64, str>,
+                 vocal: bool, mut layer: VocalLayer) -> roll.Pattern needs { dsp.Math } fails { roll.Error } {
     env.part = b.name.clone()
     env.start = w.start
     let pat = roll.Pattern {}
@@ -76,7 +165,8 @@ priv fn evaluate(mut env: muse.Env, b: Block, w: Window, voicing: roll.Site,
     }
     if !placed && !b.replacement { fail issue(b.site, "E0373", "'${b.name}' has no music") }
     if !b.voice.is_empty() {
-        for n in mut pat.notes { n.singer = b.voice.clone(); n.section_singer = b.rank != 0 || b.replacement }
+        layer.singer = b.voice.clone()
+        layer.section_singer = b.rank != 0
     }
     let policy = if b.replacement { roll.Site {} } else { voicing }
     for e in b.inputs { if e.kind == "voicing" { policy = e.site } }
@@ -98,11 +188,7 @@ priv fn evaluate(mut env: muse.Env, b: Block, w: Window, voicing: roll.Site,
             }
         } else if e.kind == "with" {
             let v = muse.eval_modifier(mut env, e.site)?
-            if v.kind == "record" { vocal_options(mut pat, v, e.site, false)? }
-            else {
-                let mods = muse.modifiers(env, v, e.site)?
-                for m in move mods { pat.modifiers.push(move m) }
-            }
+            with_clause(env, v, e.site, 0, vocal, mut layer, mut pat.modifiers)?
         }
     }
     env.start = 0
@@ -216,21 +302,16 @@ priv fn append(mut out: roll.Pattern, move p: roll.Pattern, env: muse.Env, block
 
 // Part-wide clauses wrap the already placed notes, not a separate musical
 // window. Each declaration is one enclosing scope (including override notes).
-priv fn defaults(mut env: muse.Env, mut out: roll.Pattern, b: Block, scope: u64) needs { dsp.Math } fails { roll.Error } {
+priv fn defaults(mut env: muse.Env, mut out: roll.Pattern, b: Block, scope: u64, vocal: bool) needs { dsp.Math } fails { roll.Error } {
     env.part = b.name.clone()
     let first = out.modifiers.len()
+    let layer = VocalLayer { singer: b.voice.clone() }
     for e in b.inputs {
         if e.kind != "with" { continue }
         let v = muse.eval_modifier(mut env, e.site)?
-        if v.kind == "record" { vocal_options(mut out, v, e.site, true)? }
-        else {
-            let mods = muse.modifiers(env, v, e.site)?
-            for m in move mods {
-                m.scope = scope
-                out.modifiers.push(move m)
-            }
-        }
+        with_clause(env, v, e.site, scope, vocal, mut layer, mut out.modifiers)?
     }
+    apply_vocal(mut out, layer, 0)
     if first != out.modifiers.len() {
         for n in mut out.notes { n.scopes.push(scope) }
     }
@@ -254,6 +335,9 @@ priv fn compose(mut env: muse.Env, blocks: [Block], open_end: bool, mut binding:
     }
     let out = roll.Pattern {}
     let extra: Vec<roll.Error> = []
+    let vocal = false
+    for block in blocks { if block.mode is "Melody" | "Rap" | "Spoken" | "Choir" { vocal = true; break } }
+    let layers = Map.new<u64, Vec<VocalLayer>>()
     for i in 0..order.len() {
         let w = order[i]
         let b = blocks[w.block]
@@ -261,11 +345,30 @@ priv fn compose(mut env: muse.Env, blocks: [Block], open_end: bool, mut binding:
         let place_name = if b.rank == 0 { "the form" } else { env.clock.sections[w.section].id.clone() }
         let label = "$what ${ordinal[w.block]} in $place_name"
         if b.replacement && b.clip { binding.clips.push(w.start) }
-        let p = evaluate(mut env, b, w, voicing, i + 1, label, mut places, mut binding.lyrics)?
+        let layer = VocalLayer {}
+        let p = evaluate(mut env, b, w, voicing, i + 1, label, mut places, mut binding.lyrics, vocal, mut layer)?
+        apply_vocal(mut p, layer, w.start)
+        if b.replacement {
+            // The placement pass orders generic overrides before specific
+            // ones. Inherit their fields before the section and whole form.
+            for key in [w.section, std.u64.MAX] {
+                let .Some(previous) = layers.get_view(key) else { continue }
+                let j = previous.len()
+                while j > 0 {
+                    j -= 1
+                    apply_vocal(mut p, previous[j], w.start)
+                }
+            }
+        }
+        if replacements != 0 && (!layer.singer.is_empty() || !layer.fields.is_empty()) {
+            if b.replacement { layer.start = w.start; layer.end = w.end }
+            let key = if b.rank == 0 { std.u64.MAX } else { w.section }
+            layers.push_entry(key, move layer)
+        }
         append(mut out, move p, env, blocks, w, i + 1, mut extra, mut overlay)?
     }
     for i in 0..blocks.len() {
-        if blocks[i].defaults { defaults(mut env, mut out, blocks[i], scoped(order.len() + i + 1, 0))? }
+        if blocks[i].defaults { defaults(mut env, mut out, blocks[i], scoped(order.len() + i + 1, 0), vocal)? }
     }
     for warning in move extra { env.warnings.push(move warning) }
     out.notes.sort_by { a, b => a.at.cmp(b.at) }
