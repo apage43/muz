@@ -222,11 +222,13 @@ priv fn browse_list(mut v: ui.View<Msg>, s: Studio, ids: [u64], cursor: u64, fir
                 browse_field(mut v, "find", "Name or path", s.shelf.picker.query, .Find)
                 browse_button(mut v, "done", "Cancel", false, .Cancel)
             } else {
+                let prompt = if width < 600.0 { "Name or path" } else { "Scores, folders and archives" }
                 if s.shelf.filter.trim() == s.library.query {
-                    browse_field(mut v, "filter", "Scores, folders and archives", s.shelf.filter, .Filter)
-                } else { browse_field(mut v, "filter", "Scores, folders and archives", s.library.query, .Filter) }
+                    browse_field(mut v, "filter", prompt, s.shelf.filter, .Filter)
+                } else { browse_field(mut v, "filter", prompt, s.library.query, .Filter) }
             }
             browse_button(mut v, "clear", "Clear", false, .Clear)
+            if !picker && s.library.foldable { fold_controls(mut v, .Library(rows)) }
         }
         v.col("rows", ui.Box { h: .Fill }) { mut v =>
             if ids.is_empty() { browse_empty(mut v, s.library.index.nodes.is_empty()) }

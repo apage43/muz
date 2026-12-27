@@ -11,15 +11,17 @@ priv struct InspectEdge { peer: u64, port: u64, kind: InspectWire }
 priv struct InspectVertex {
     inputs: Vec<InspectEdge> = []
     users: Vec<InspectEdge> = []
-    head: u64 = std.u64.MAX
-    members: u64 = 0
+    group: u64 = std.u64.MAX
     left: bool = false
     right: bool = false
     audio: bool = false
 }
 
+priv struct InspectGroup { head: u64, members: u64 }
+
 priv struct InspectIndex {
     vertices: Vec<InspectVertex> = []
+    groups: Vec<InspectGroup> = []
     rails: Vec<Vec<u64>> = []
     outputs: Vec<u64> = []
 }
@@ -48,9 +50,16 @@ priv fn inspect_index(g: patch.Graph) -> InspectIndex {
         let group = g.nodes[i].group
         if !group.is_empty() {
             let head = heads.get(group) ?? i
-            if head == i { heads.insert(group.clone(), i) }
-            ix.vertices[i].head = head
-            ix.vertices[head].members += 1
+            if head == i { heads.insert(group.clone(), i); continue }
+            // A single mapped node has nothing to fold. Allocate a group
+            // only when its second member appears.
+            if ix.vertices[head].group == std.u64.MAX {
+                ix.vertices[head].group = ix.groups.len()
+                ix.groups.push(InspectGroup { head, members: 1 })
+            }
+            let slot = ix.vertices[head].group
+            ix.vertices[i].group = slot
+            ix.groups[slot].members += 1
         }
     }
     for i in 0..g.nodes.len() {
@@ -136,7 +145,35 @@ priv fn inspect_matches(n: patch.Node, q: str) -> bool {
         std.text.ascii_lower_str(n.group).contains(q) || std.text.ascii_lower_str(n.expression).contains(q)
 }
 
+// Search and path isolation show individual matches, regardless of bank state.
+priv fn inspect_folds(x: Inspector) -> bool {
+    !x.expanded.is_empty() && x.isolate == .All && x.query.trim().is_empty()
+}
+
+priv fn inspect_reveal(mut x: Inspector, selected: u64) {
+    if !inspect_folds(x) { return }
+    let group = x.index.vertices[selected].group
+    if group != std.u64.MAX && x.index.groups[group].head != selected { x.expanded[group] = true }
+}
+
+priv fn inspect_group_rows(mut x: Inspector, mut selected: u64) {
+    let group = x.index.vertices[selected].group
+    if group != std.u64.MAX && !x.expanded[group] { selected = x.index.groups[group].head }
+    x.rows.clear()
+    for i in 0..x.index.vertices.len() {
+        let slot = x.index.vertices[i].group
+        if slot != std.u64.MAX && !x.expanded[slot] && x.index.groups[slot].head != i { continue }
+        if selected == i { x.cursor = x.rows.len() }
+        x.rows.push(i)
+    }
+}
+
 priv fn inspect_filter(mut x: Inspector, d: session.DeviceView, mut selected: u64) {
+    if inspect_folds(x) {
+        inspect_group_rows(mut x, mut selected)
+        inspect_peers(mut x, selected)
+        return
+    }
     x.rows.clear()
     x.cursor = 0
     let q = std.text.ascii_lower_str(x.query.trim())
@@ -147,15 +184,7 @@ priv fn inspect_filter(mut x: Inspector, d: session.DeviceView, mut selected: u6
     } else {
         for i in 0..d.graph.nodes.len() {
             if !inspect_in_path(x, i) { continue }
-            if !q.is_empty() {
-                if !inspect_matches(d.graph.nodes[i], q) { continue }
-            } else if x.isolate == .All {
-                let head = x.index.vertices[i].head
-                if head != std.u64.MAX && head != x.expanded && head != i {
-                    if selected == i { selected = head }
-                    continue
-                }
-            }
+            if !q.is_empty() && !inspect_matches(d.graph.nodes[i], q) { continue }
             x.rows.push(i)
         }
     }

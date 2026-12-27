@@ -24,6 +24,7 @@ priv enum BrowseAction {
     Blur
     Navigate { key: ui.KeyIn, rows: u64 }
     Choose { row: u64, rows: u64, fold: bool }
+    FoldAll { expand: bool, rows: u64 }
     Scroll { dy: f32, rows: u64 }
 }
 

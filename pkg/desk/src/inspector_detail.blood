@@ -171,7 +171,10 @@ priv fn inspect_details(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
         v.rect("readingRule", ui.Box { h: .Fixed(1.0), style: surface(mut v, EDGE) })
         caption(mut v, "reading", "READ ONLY   /   Score values, not measured signals")
         if !inspect_opaque(d) {
-            text_block(mut v, "navigation", "Up / Down  nodes    Left / Right  follow port    Alt + Up / Down  input    Shift + Up / Down  consumer    L / Alt+R  outputs    B  expand group", 12.5, DIM, ui.FACE_MEDIUM)
+            text_block(mut v, "navigation", "Up / Down  nodes    Left / Right  follow port    Alt + Up / Down  input    Shift + Up / Down  consumer    L / Alt+R  outputs", 12.5, DIM, ui.FACE_MEDIUM)
+            if inspect_folds(s.inspector) {
+                text_block(mut v, "folds", "B  toggle group    Alt + Left  collapse all    Alt + Right  expand all", 12.5, DIM, ui.FACE_MEDIUM)
+            }
             text_block(mut v, "views", "G  graph / list    U / J  isolate    − / +  zoom    F  fit    /  search    , / .  instance    Tab  next patch or definition    I  details", 12.5, DIM, ui.FACE_MEDIUM)
             text_block(mut v, "links", "Enter  expression    C  device call    H  expansion or binding    D  definition    A  automation    E  failed source    Esc  back", 12.5, DIM, ui.FACE_MEDIUM)
         }

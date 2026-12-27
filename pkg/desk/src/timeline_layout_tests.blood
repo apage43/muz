@@ -31,3 +31,56 @@ test "timeline compact curves leave the selected vocal and its neighbour fully v
     assert tl_height(t, page, 2) + tl_height(t, page, 3) == page.room
     assert tl_height(t, page, 3) - page.extra >= 56.0
 }
+
+test "arrangement bulk folds keep a selected bus member onscreen without seeking or losing individual folds" {
+    provide { std.sys.Host, journal.Os, output.Linux, relay.Os, patch.Jit, host.Worker, waves.Codec } {
+        let tmp = std.r#test.TempDir.with_prefix("bmz-timeline-fold")?
+        defer tmp.close_quiet()
+        let path = tmp.join("song.mz")?
+        std.sys.write_text(path, r#"piece grouped
+form a:1
+part line = note(C4)
+track lead = line -> synth.studio() -> room
+track bass = line -> synth.studio() -> master
+track viola = line -> synth.studio() -> hall
+track flute = line -> synth.studio() -> room
+track cello = line -> synth.studio() -> hall
+bus room = [] -> master
+bus hall = [] -> master
+"#)?
+        let s = studio(session.open(path), false)
+        defer relay.close(mut s.client)
+        assert s.live.playable && s.timeline.groups.len() == 3
+        session.act(mut s.live, .Select(4))
+        timeline_action(mut s, .Resize { track: 0, height: 400.0 })
+        timeline_action(mut s, .Resize { track: 4, height: 116.0 })
+        let scene = ui.Scene.open<Msg>(512, 800.0, 560.0)
+        draw_fake(mut scene, s)
+        key_in(mut scene, mut s, .End)
+        let frame = s.live.frame
+        let event = s.event
+        let lanes = ui.key("desk").child("body").child("lanes")
+        let alt = ui.Mods { opt: true }
+        scene.input_with(mut s, .Key { key: .Left, mods: alt }, studio_draw, enqueue)
+        dispatch(mut s)
+        scene.invalidate()
+        draw_fake(mut scene, s)
+        assert s.timeline.order.len() == 3 && !s.timeline.groups[1].folded
+        let .Some(viewport) = scene.rect_of(lanes) else { assert false; return }
+        let .Some(row) = scene.rect_of(lanes.index(4)) else { assert false; return }
+        assert row.y >= viewport.y && row.y + row.h <= viewport.y + viewport.h
+        assert scene.rect_of(lanes.index(2)).is_none() && geometry_ok(scene)
+        key_in(mut scene, mut s, .Char('g'))
+        assert s.timeline.groups[0].folded && !s.timeline.groups[2].folded
+        scene.input_with(mut s, .Key { key: .Right, mods: alt }, studio_draw, enqueue)
+        dispatch(mut s)
+        scene.invalidate()
+        draw_fake(mut scene, s)
+        assert s.timeline.order.len() == 5 && scene.rect_of(lanes.index(4)).is_some()
+        key_in(mut scene, mut s, .Char('g'))
+        assert !s.timeline.groups[0].folded && s.timeline.groups[2].folded
+        assert s.timeline.lanes[0].height == 400.0 && s.timeline.lanes[4].height == 116.0
+        assert s.live.selected == 4 && s.event == event && s.live.frame == frame && frame > 0
+        assert !s.live.requested && s.client.edit == 0 && s.client.transport == 0
+    }
+}

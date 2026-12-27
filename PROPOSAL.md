@@ -22,6 +22,8 @@ In **5 Sketch**, draw, move or resize notes. Choose a whole part, section occurr
 
 **Ctrl+K** searches the library; **Ctrl+backtick** switches back. Use **Ctrl+1** through **Ctrl+9** while the keyboard is armed, **Ctrl+0** for Vocals. Unpublished Sketch buffers and captures stay with their target and revision in the running window, not on disk. A failed open shows source evidence without replacing the playing score. Use **2 Source** for written notes, call sites, imported modules and pending diffs.
 
+Use **Collapse all** (**Alt+Left**) and **Expand all** (**Alt+Right**) for Library folders, Arrange bus groups and Patch banks. Library filters have temporary folds; clear the filter to return to your folders as you left them.
+
 ```sh
 bmz check examples/polyrhythm_etude --json
 bmz eval examples/polyrhythm_etude/lead.mz --json

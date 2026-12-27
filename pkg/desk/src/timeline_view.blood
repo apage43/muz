@@ -40,18 +40,34 @@ priv fn tl_field(mut v: ui.View<Msg>, id: str, text: str, w: f32, size: f32, col
 priv fn tl_tools(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math } {
     let t = s.timeline
     let unit = match t.unit { .Beat => "Beat", .Bar => "Bar", .Section => "Section", .Time => "Second" }
-    let wide = width >= 1100.0
+    let grouped = tl_grouped(t)
+    // On narrow windows the heading moves above the buttons, leaving the
+    // original lane viewport and the full set of transport controls intact.
+    let stacked = grouped && width < 960.0
+    let available = if grouped && !stacked { width - 167.0 } else { width }
+    let wide = available >= 1100.0
     let count = s.live.tracks.len()
     let tracks = if count == 1 { "1 track" } else { "$count tracks" }
     let time = tl_total(s) / 48000
     let count_bars = s.live.clock.bars[s.live.clock.bars.len() - 1].number
     let bars = if count_bars == 1 { "1 bar" } else { "$count_bars bars" }
     let context = "$bars  ·  ${time / 60}:${two(time % 60)}  ·  $tracks"
-    v.row("timelineTools", ui.Box { h: .Fixed(TL_TOOLS), gap: 3.0, pad: ui.Insets { right: 10.0 }, align: .Center, style: surface(mut v, PANEL) }) { mut v =>
-        v.col("heading", ui.Box { w: .Fixed(LABEL - 3.0), h: .Fill, pad: ui.Insets.xy(12.0, 0.0), justify: .Center }) { mut v =>
-            label(mut v, "title", "Arrangement", 15.0, INK, ui.FACE_SEMIBOLD)
-            tl_field(mut v, "context", context, LABEL - 27.0, 11.5, DIM, ui.FACE_MEDIUM)
+    let heading = if stacked { 18.0f32 } else { 0.0f32 }
+    if stacked {
+        v.row("timelineHeading", ui.Box { h: .Fixed(heading), gap: 6.0, pad: ui.Insets { left: 8.0 }, align: .Center, style: surface(mut v, PANEL) }) { mut v =>
+            label(mut v, "title", "Arrangement", 14.0, INK, ui.FACE_SEMIBOLD)
+            label(mut v, "context", context, 11.5, DIM, ui.FACE_MEDIUM)
         }
+    }
+    let pad = ui.Insets { left: if stacked { 7.0 } else { 0.0 }, right: 10.0 }
+    v.row("timelineTools", ui.Box { h: .Fixed(TL_TOOLS - heading), gap: 3.0, pad, align: .Center, style: surface(mut v, PANEL) }) { mut v =>
+        if !stacked {
+            v.col("heading", ui.Box { w: .Fixed(LABEL - 3.0), h: .Fill, pad: ui.Insets.xy(12.0, 0.0), justify: .Center }) { mut v =>
+                label(mut v, "title", "Arrangement", 15.0, INK, ui.FACE_SEMIBOLD)
+                tl_field(mut v, "context", context, LABEL - 27.0, 11.5, DIM, ui.FACE_MEDIUM)
+            }
+        }
+        if grouped { fold_controls(mut v, .Timeline) }
         if wide { caption(mut v, "step", "Step") }
         tl_button(mut v, "back", "‹", 25.0, 25.0, false, tl_step_msg(s, false))
         tl_button(mut v, "unit", unit, 58.0, 25.0, false, .Timeline(.Unit))
@@ -61,7 +77,7 @@ priv fn tl_tools(mut v: ui.View<Msg>, s: Studio, width: f32) needs { dsp.Math } 
         tl_button(mut v, "in", "In", 30.0, 25.0, false, .Timeline(.Edge(true)))
         tl_button(mut v, "out", "Out", 36.0, 25.0, false, .Timeline(.Edge(false)))
         tl_button(mut v, "snap", if t.snap { "Snap" } else { "Free" }, 48.0, 25.0, t.snap, .Timeline(.Snap))
-        if width >= 960.0 {
+        if available >= 960.0 {
             let span = tl_loop(s)
             let start = std.text.fmt_f64_fixed(span.start.to_f64() / 48000.0, 2)
             let end = std.text.fmt_f64_fixed(span.end.to_f64() / 48000.0, 2)

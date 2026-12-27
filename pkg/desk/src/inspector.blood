@@ -26,7 +26,7 @@ priv struct Inspector {
     outgoing: Vec<InspectEdge> = []
     cursor: u64 = 0
     rows: Vec<u64> = []
-    expanded: u64 = std.u64.MAX
+    expanded: Vec<bool> = []
     isolate: InspectPath = .All
     anchor: u64 = 0
     path: Vec<bool> = []
@@ -44,9 +44,16 @@ priv enum InspectAction {
     Isolate { direction: InspectPath }
     Port { incoming: bool, delta: i64 }
     Fold
+    FoldAll { expand: bool }
     List
     Details
     Zoom { delta: i64 }
+}
+
+priv fn inspect_patch(g: patch.Graph) -> Inspector {
+    let index = inspect_index(g)
+    let expanded = Vec.filled<bool>(index.groups.len(), false)
+    Inspector { index: move index, expanded: move expanded }
 }
 
 priv fn inspector_open(mut s: Studio, index: u64) {
@@ -58,7 +65,7 @@ priv fn inspector_open(mut s: Studio, index: u64) {
         s.inspector = Inspector {}
     } else {
         s.node = initial_node(d.graph)
-        s.inspector = Inspector { index: inspect_index(d.graph) }
+        s.inspector = inspect_patch(d.graph)
     }
     inspect_filter(mut s.inspector, d, mut s.node)
 }
@@ -88,15 +95,29 @@ priv fn inspector_action(mut s: Studio, move action: InspectAction) {
     inspect_update(mut s.inspector, s.live.devices[s.device], mut s.node, move action)
 }
 
+priv fn inspect_fold(mut x: Inspector, mut selected: u64, all: Option<bool>) {
+    if !inspect_folds(x) { return }
+    if all is .Some(expand) {
+        for open in mut x.expanded { open = expand }
+    } else {
+        let group = x.index.vertices[selected].group
+        if group == std.u64.MAX { return }
+        x.expanded[group] = !x.expanded[group]
+    }
+    let before = selected
+    inspect_group_rows(mut x, mut selected)
+    // Keep the chosen input and consumer when folding unrelated banks.
+    if selected != before { inspect_peers(mut x, selected) }
+}
+
 priv fn inspect_update(mut x: Inspector, d: session.DeviceView, mut selected: u64, move action: InspectAction) {
     match move action {
         .Search => x.focus = .Some(ui.key("desk").child("body").child("patch").child("tools").child("search"))
         .Blur => x.focus = .Some(ui.Id.none())
         .Query(text) => {
-            if text.trim().is_empty() && !x.query.trim().is_empty() && !inspect_opaque(d) {
-                x.expanded = x.index.vertices[selected].head
-            }
+            let searching = !x.query.trim().is_empty()
             x.query = move text
+            if searching { inspect_reveal(mut x, selected) }
             inspect_filter(mut x, d, mut selected)
         }
         .List => { x.list = !x.list; x.details = false }
@@ -119,11 +140,10 @@ priv fn inspect_update(mut x: Inspector, d: session.DeviceView, mut selected: u6
                 if index >= d.controls.len() { return }
             } else {
                 if index >= d.graph.nodes.len() || !inspect_in_path(x, index) { return }
-                let group = x.index.vertices[index].head
-                if group != std.u64.MAX && index != group { x.expanded = group }
             }
             selected = index
             x.query = ""
+            inspect_reveal(mut x, selected)
             inspect_filter(mut x, d, mut selected)
         }
         .Isolate(direction) => {
@@ -131,16 +151,11 @@ priv fn inspect_update(mut x: Inspector, d: session.DeviceView, mut selected: u6
             x.isolate = if direction == x.isolate { InspectPath.All } else { direction }
             x.anchor = selected
             x.path = inspect_path(x.index, x.anchor, x.isolate)
+            inspect_reveal(mut x, selected)
             inspect_filter(mut x, d, mut selected)
         }
-        .Fold => {
-            if inspect_opaque(d) { return }
-            let head = x.index.vertices[selected].head
-            if head == std.u64.MAX { return }
-            x.expanded = if head == x.expanded { std.u64.MAX } else { head }
-            x.query = ""
-            inspect_filter(mut x, d, mut selected)
-        }
+        .Fold => inspect_fold(mut x, mut selected, .None)
+        .FoldAll(expand) => inspect_fold(mut x, mut selected, .Some(expand))
         .Port { incoming, delta } => {
             if inspect_opaque(d) { return }
             if incoming && !x.incoming.is_empty() { x.input = offset(x.input, delta, x.incoming.len()) }

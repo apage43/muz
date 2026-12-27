@@ -1,0 +1,30 @@
+namespace desk
+
+@derive(Copy)
+priv enum FoldScope { Library { rows: u64 }, Timeline, Inspector }
+
+priv fn fold_msg(scope: FoldScope, expand: bool) -> Msg {
+    match scope {
+        .Library(rows) => .Browse(.FoldAll { expand, rows })
+        .Timeline => .Timeline(.FoldAll(expand))
+        .Inspector => .Inspect(.FoldAll(expand))
+    }
+}
+
+priv fn fold_keys(mut v: ui.View<Msg>, scope: FoldScope) {
+    let alt = ui.Mods { opt: true }
+    v.key(.Left, alt, fold_msg(scope, false))
+    v.key(.Right, alt, fold_msg(scope, true))
+}
+
+priv fn fold_controls(mut v: ui.View<Msg>, scope: FoldScope) {
+    let style = control_style(mut v, false, true)
+    v.row("folds", ui.Box { w: .Fixed(164.0), h: .Fixed(26.0), gap: 4.0, align: .Center }) { mut v =>
+        v.button_box("collapse", "Collapse all", .Fixed(84.0), .Fixed(26.0), style, fold_msg(scope, false))
+        v.describe(0, "Collapse all · Alt+Left")
+        v.on_key(.Enter, ui.Mods {}, fold_msg(scope, false))
+        v.button_box("expand", "Expand all", .Fixed(76.0), .Fixed(26.0), style, fold_msg(scope, true))
+        v.describe(0, "Expand all · Alt+Right")
+        v.on_key(.Enter, ui.Mods {}, fold_msg(scope, true))
+    }
+}

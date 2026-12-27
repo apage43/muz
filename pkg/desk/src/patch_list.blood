@@ -24,6 +24,7 @@ priv fn inspect_list(mut v: ui.View<Msg>, s: Studio, h: f32, side: bool) {
     let first = inspect_first(x.cursor, x.rows.len(), page)
     let end = std.num.min(first + page, x.rows.len())
     let opaque = inspect_opaque(d)
+    let folds = inspect_folds(x)
     let row = inspect_list_height(x.zoom)
     let style = v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true })
     let inset = ui.Insets.xy(8.0, 0.0)
@@ -75,8 +76,11 @@ priv fn inspect_list(mut v: ui.View<Msg>, s: Studio, h: f32, side: bool) {
                 } else {
                     let n = d.graph.nodes[i]
                     let vertex = x.index.vertices[i]
-                    let folded = vertex.members > 1 && x.expanded != i && x.query.trim().is_empty() && x.isolate == .All
-                    let title = if folded { "+ ${n.group}   ·   ${vertex.members}" } else { n.name.clone() }
+                    let group = vertex.group
+                    let title = if folds && group != std.u64.MAX && x.index.groups[group].head == i {
+                        if x.expanded[group] { "− ${n.group}   ·   ${n.name}" }
+                        else { "+ ${n.group}   ·   ${x.index.groups[group].members}" }
+                    } else { n.name.clone() }
                     inspect_line(mut v, "name", title, 13.0 + x.zoom.to_f32() * 0.5, ink, ui.FACE_MONO)
                     if !side {
                         inspect_line(mut v, "op", n.op, 12.0, DIM, ui.FACE_MONO)

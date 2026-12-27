@@ -36,6 +36,7 @@ priv fn browse_keys(mut v: ui.View<Msg>, s: Studio) {
     if s.shelf.mode == .Tree {
         v.key(.Left, m, .Browse(.Navigate { key: .Left, rows }))
         v.key(.Right, m, .Browse(.Navigate { key: .Right, rows }))
+        if s.library.foldable { fold_keys(mut v, .Library(rows)) }
     }
     v.key(.Char('f'), ui.Mods { cmd: true }, .Browse(.Search))
     v.key(.Char('/'), m, .Browse(.Search))
@@ -221,6 +222,11 @@ priv fn browse_action(mut s: Studio, action: BrowseAction) needs { std.sys.Fs, s
         }
         .Navigate { key, rows } => path = browse_nav(mut s, key, rows)
         .Scroll { dy, rows } => browse_scroll(mut s, dy, rows)
+        .FoldAll { expand, rows } => {
+            if rows != s.library.rows { catalog.viewport(mut s.library, rows) }
+            s.shelf.wheel = 0.0
+            catalog.expand_all(mut s.library, expand)
+        }
         .Choose { row, rows, fold } => {
             if s.shelf.mode == .Picker {
                 if row >= s.shelf.picker.hits.len() { return }

@@ -36,6 +36,7 @@ pub struct Local {
 pub struct Library {
     index: Index = Index {}
     visible: Vec<u64> = []
+    foldable: bool = false
     cursor: u64 = 0
     first: u64 = 0
     rows: u64 = 12
@@ -155,11 +156,14 @@ priv fn rebuild(mut lib: Library, wanted: str) {
         }
     }
     lib.visible.clear()
+    lib.foldable = false
     lib.cursor = 0
     let folded: u64 = std.u64.MAX
     for i in 0..nodes.len() {
         let node = nodes[i]
-        if node.depth > folded || (filtering && !keep[i]) { continue }
+        if filtering && !keep[i] { continue }
+        if node.depth > 0 { lib.foldable = true }
+        if node.depth > folded { continue }
         if node.path == wanted { lib.cursor = lib.visible.len() }
         lib.visible.push(i)
         folded = if node.folder && !node.expanded { node.depth } else { std.u64.MAX }
@@ -230,6 +234,18 @@ pub fn has_children(index: Index, i: u64) -> bool {
     i < index.nodes.len() && i + 1 < index.nodes.len() && index.nodes[i + 1].parent == i
 }
 
+priv fn set_expanded(mut lib: Library, i: u64, expand: bool) {
+    if lib.index.nodes[i].expanded == expand { return }
+    lib.index.nodes[i].expanded = expand
+    let path = lib.index.nodes[i].path
+    if lib.query != "" {
+        if expand { let _ = lib.filtered_folds.remove(path) }
+        else { let _ = lib.filtered_folds.insert(path.clone()) }
+    } else if expand == !lib.index.nodes[i].archived {
+        let _ = lib.expansions.remove(path)
+    } else { lib.expansions.insert(path.clone(), expand) }
+}
+
 // Toggle via the chevron without opening even a playable folder.
 pub fn toggle(mut lib: Library, row: u64) {
     if row >= lib.visible.len() { return }
@@ -237,11 +253,23 @@ pub fn toggle(mut lib: Library, row: u64) {
     if !has_children(lib.index, i) { return }
     let path = lib.index.nodes[i].path.clone()
     let expand = !lib.index.nodes[i].expanded
-    lib.index.nodes[i].expanded = expand
-    if lib.query == "" { lib.expansions.insert(path.clone(), expand) }
-    else if expand { let _ = lib.filtered_folds.remove(path) }
-    else { let _ = lib.filtered_folds.insert(path.clone()) }
+    set_expanded(mut lib, i, expand)
     lib.moved = true
+    rebuild(mut lib, path)
+}
+
+/// Include hidden descendants, but keep search folds separate from the normal tree.
+pub fn expand_all(mut lib: Library, expand: bool) {
+    if !lib.foldable { return }
+    let target = lib.visible[lib.cursor]
+    while !expand && lib.index.nodes[target].parent != std.u64.MAX {
+        target = lib.index.nodes[target].parent
+    }
+    for i in 0..lib.index.nodes.len() {
+        if has_children(lib.index, i) { set_expanded(mut lib, i, expand) }
+    }
+    lib.moved = true
+    let path = lib.index.nodes[target].path.clone()
     rebuild(mut lib, path)
 }
 

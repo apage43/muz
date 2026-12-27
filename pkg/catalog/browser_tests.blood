@@ -18,6 +18,45 @@ priv fn fixture() -> Index {
     index
 }
 
+test "bulk folds cover hidden branches and preserve the selected root across rescans and late opens" {
+    let index = fixture()
+    index.nodes.push(Node { path: "/elsewhere/take.mz", label: "take.mz", search: "elsewhere/take.mz",
+        parent: 6, depth: 1, kind: "playable", project: "/elsewhere" })
+    let lib = browse(index.clone())
+    viewport(mut lib, 1)
+    toggle(mut lib, 0)
+    expand_all(mut lib, true)
+    assert lib.visible.len() == 8 && lib.visible[5] == 5
+    select(mut lib, 7)
+    let ticket = begin(mut lib, "/set/alpha.mz")
+    expand_all(mut lib, false)
+    assert lib.visible.len() == 2 && selected(lib) == "/elsewhere" && lib.first == 1
+    assert lib.active.is_empty() && lib.pending == "/set/alpha.mz"
+    assert finish(mut lib, ticket, "", [0, 48000]) == "reset"
+    refresh(mut lib, move index)
+    assert selected(lib) == "/elsewhere" && lib.active == "/set/alpha.mz" && lib.visible.len() == 2
+    toggle(mut lib, 0)
+    assert lib.visible.len() == 6 && !lib.index.nodes[4].expanded
+    expand_all(mut lib, true)
+    assert lib.visible.len() == 8 && selected(lib) == "/set"
+}
+
+test "expanding filtered results does not overwrite a saved fold or activate a score" {
+    let lib = browse(fixture())
+    expand_all(mut lib, false)
+    filter(mut lib, "alpha")
+    assert lib.visible.len() == 4
+    expand_all(mut lib, false)
+    assert lib.visible.len() == 1 && lib.foldable
+    expand_all(mut lib, true)
+    assert lib.visible.len() == 4 && lib.visible[3] == 5
+    filter(mut lib, "no-such-score")
+    expand_all(mut lib, true)
+    assert lib.visible.is_empty() && !lib.foldable
+    filter(mut lib, "")
+    assert lib.visible.len() == 2 && lib.active.is_empty() && lib.pending.is_empty()
+}
+
 test "Drawer navigation clamps and reveals ancestors; an inline filter does not mutate saved folds" {
     let lib = browse(fixture())
     viewport(mut lib, 2)

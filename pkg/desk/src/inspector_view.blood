@@ -85,15 +85,17 @@ priv fn inspect_toolbar(mut v: ui.View<Msg>, s: Studio, wide: bool) {
         v.on_key(.Down, ui.Mods {}, .Inspect(.Step(1)))
         v.on_key(.Enter, ui.Mods {}, .Inspect(.Blur))
         v.on_key(.Escape, ui.Mods {}, .Inspect(.Blur))
-        inspect_button(mut v, "clear", "Clear", false, .Inspect(.Query("")))
+        if !x.query.is_empty() { inspect_button(mut v, "clear", "Clear", false, .Inspect(.Query(""))) }
         if !opaque {
             inspect_button(mut v, "list", if x.list { "Graph" } else { "List" }, x.list, .Inspect(.List))
             inspect_button(mut v, "upstream", "Upstream", x.isolate == .Upstream, .Inspect(.Isolate(.Upstream)))
             inspect_button(mut v, "downstream", "Downstream", x.isolate == .Downstream, .Inspect(.Isolate(.Downstream)))
-            if !x.rows.is_empty() && x.isolate == .All {
-                let head = x.index.vertices[s.node].head
-                if head != std.u64.MAX {
-                    inspect_button(mut v, "expand", if head == x.expanded { "Fold" } else { "Expand" }, head == x.expanded, .Inspect(.Fold))
+            if inspect_folds(x) {
+                fold_controls(mut v, .Inspector)
+                let group = x.index.vertices[s.node].group
+                if group != std.u64.MAX {
+                    let open = x.expanded[group]
+                    inspect_button(mut v, "expand", if open { "Fold" } else { "Expand" }, open, .Inspect(.Fold))
                 }
             }
         }

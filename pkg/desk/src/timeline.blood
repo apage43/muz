@@ -45,6 +45,7 @@ priv enum TimelineAction {
     Snap
     Listen
     Fold { group: u64 }
+    FoldAll { expand: bool }
     Details
     Control { track: u64 }
     Auxiliary
@@ -81,6 +82,8 @@ priv fn timeline_bind(mut s: Studio) {
     }
     tl_reorder(mut s.timeline)
 }
+
+priv fn tl_grouped(t: Timeline) -> bool { t.lanes.len() > t.groups.len() }
 
 priv fn tl_total(s: Studio) -> u64 { s.live.sections[s.live.sections.len() - 1].end }
 
@@ -173,6 +176,14 @@ priv fn timeline_action(mut s: Studio, action: TimelineAction)
             s.timeline.groups[group].folded = !s.timeline.groups[group].folded
             tl_reorder(mut s.timeline)
         }
+        .FoldAll(expand) => {
+            let rows = if expand { s.timeline.lanes.len() } else { s.timeline.groups.len() }
+            if s.timeline.order.len() == rows { return }
+            for group in mut s.timeline.groups {
+                if group.members.len() > 1 { group.folded = !expand }
+            }
+            tl_reorder(mut s.timeline)
+        }
         .Details => s.timeline.details = !s.timeline.details
         .Control(track) => {
             let channels = tl_channels(s.timeline.plots[track])
@@ -223,7 +234,8 @@ priv fn timeline_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     v.key(.Char('d'), m, .Timeline(.Details))
     v.key(.Char('e'), m, .Timeline(.Control(i)))
     if s.timeline.details && s.timeline.auxiliary.len() > 1 { v.key(.Char('e'), shift, .Timeline(.Auxiliary)) }
-    v.key(.Char('g'), m, .Timeline(.Fold(lane.group)))
+    if tl_grouped(s.timeline) { fold_keys(mut v, .Timeline) }
+    if s.timeline.groups[lane.group].members.len() > 1 { v.key(.Char('g'), m, .Timeline(.Fold(lane.group))) }
     v.key(.Char('h'), m, .Timeline(.Listen))
     v.key(.Char('m'), m, .Act(.Mute(i)))
     v.key(.Char('j'), m, .Act(.Solo(i)))

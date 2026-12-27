@@ -86,7 +86,10 @@ priv fn inspector_keys(mut v: ui.View<Msg>, s: Studio) needs { dsp.Math } {
     v.key(.Char('g'), m, .Inspect(.List))
     v.key(.Char('u'), m, .Inspect(.Isolate(.Upstream)))
     v.key(.Char('j'), m, .Inspect(.Isolate(.Downstream)))
-    if x.isolate == .All { v.key(.Char('b'), m, .Inspect(.Fold)) }
+    if inspect_folds(x) {
+        fold_keys(mut v, .Inspector)
+        if x.index.vertices[s.node].group != std.u64.MAX { v.key(.Char('b'), m, .Inspect(.Fold)) }
+    }
     let n = d.graph.nodes[s.node]
     inspect_source_key(mut v, s, .Enter, n.site)
     inspect_source_key(mut v, s, .Char('h'), n.caller)
